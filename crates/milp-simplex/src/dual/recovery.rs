@@ -134,6 +134,7 @@ impl Recovery {
         if chosen.is_some() || !self.tabu.blocked() || !self.tabu.clear_once() {
             return Ok(Next::first(chosen));
         }
+        basis.clear_shortlist();
 
         Ok(Next::first(self.choose(basis, state, allowance)?))
     }

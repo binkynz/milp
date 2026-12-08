@@ -15,7 +15,7 @@ use milp_lp::{node as lp_node, propagation, solver};
 
 use crate::config;
 use crate::metrics;
-use crate::node::{branch, pseudocost, reduced_costs, state, store, trail};
+use crate::node::{branch, explain, pseudocost, reduced_costs, state, store, trail};
 
 /// Worker identity, monotonic work clock, deterministic PRNG, and node-ID allocator.
 #[non_exhaustive]
@@ -221,11 +221,12 @@ impl WorkerState {
             } else {
                 let mut res = propagation::activity::PropagationVerdict::Holds;
                 for event in self.relaxation.activity_prop.propagated_bounds() {
+                    let event_depth = self.propagated_event_depth(ctx, event, depth);
                     let out = self.relaxation.trail.tighten(
                         event.column,
                         event.side,
                         event.value,
-                        depth,
+                        event_depth,
                         trail::TrailReason::Propagation { row: event.row },
                         ctx.objective.base_validity,
                     );
@@ -251,6 +252,73 @@ impl WorkerState {
         self.relaxation.activity_prop.undo(prop_mark);
 
         verdict
+    }
+
+    fn propagated_event_depth(
+        &self,
+        ctx: &state::LevelContext,
+        event: propagation::activity::PropagatedBound,
+        max_depth: u32,
+    ) -> u32 {
+        if max_depth == 0 {
+            return 0;
+        }
+        let Some(row_def) = ctx.problems.problem.rows().get(event.row) else {
+            return max_depth;
+        };
+        let Some(a_t) = row_def
+            .terms()
+            .iter()
+            .find(|&&(c, coeff)| c == event.column && coeff != 0)
+            .map(|&(_, coeff)| coeff)
+        else {
+            return max_depth;
+        };
+        let from_upper_row = matches!(
+            (event.side, a_t > 0),
+            (domain::Side::Upper, true) | (domain::Side::Lower, false)
+        );
+        let entries = self.relaxation.trail.entries();
+        let mut event_depth = 0_u32;
+        for &(col, coeff) in row_def.terms() {
+            if col == event.column || coeff == 0 {
+                continue;
+            }
+            let (Some(bounds), Some(origin)) = (
+                self.relaxation.trail.bounds(col),
+                self.relaxation.trail.origin(col),
+            ) else {
+                return max_depth;
+            };
+            let ant_side = if from_upper_row {
+                if coeff > 0 {
+                    domain::Side::Lower
+                } else {
+                    domain::Side::Upper
+                }
+            } else if coeff > 0 {
+                domain::Side::Upper
+            } else {
+                domain::Side::Lower
+            };
+            let (val, exact) = match ant_side {
+                domain::Side::Lower => (bounds.lower(), origin.lower == trail::BoundOrigin::Exact),
+                domain::Side::Upper => (bounds.upper(), origin.upper == trail::BoundOrigin::Exact),
+            };
+            if !exact {
+                return max_depth;
+            }
+            if explain::is_root_bound(&ctx.problems.problem, col, ant_side, val) {
+                continue;
+            }
+            let d = explain::premise_depth(col, ant_side, val, entries);
+            event_depth = event_depth.max(d);
+            if event_depth >= max_depth {
+                return max_depth;
+            }
+        }
+
+        event_depth.min(max_depth)
     }
 
     /// Flushes buffered clock, metrics, pseudocost, and cut-scheduler deltas into a

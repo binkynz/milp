@@ -22,7 +22,7 @@ use milp_core::model::{column, level};
 use milp_core::space::{node as space_node, validity};
 use milp_lp::structure;
 
-use crate::node::trail;
+use crate::node::{explain, trail};
 
 /// Default maximum stored non-unit and unit conflict clauses (`4_096`).
 pub const DEFAULT_MAX_CLAUSES: usize = 4_096;
@@ -366,11 +366,16 @@ impl ConflictClauseStore {
                     return ClausePropagationOutcome::Conflict { clause: id, steps };
                 }
                 trail::LiteralState::Open => {
+                    let unit_depth = if val.region() == validity::Region::Global {
+                        0
+                    } else {
+                        depth
+                    };
                     match trail.tighten(
                         lit.column,
                         lit.side,
                         lit.value,
-                        depth,
+                        unit_depth,
                         trail::TrailReason::Clause { id },
                         val,
                     ) {
@@ -545,11 +550,18 @@ impl ConflictClauseStore {
                         let Some(unit_lit) = clause.literals.get(unit_idx).copied() else {
                             continue;
                         };
+                        let asserting_depth =
+                            if clause.validity.region() == validity::Region::Global {
+                                clause_asserting_depth(&clause.literals, unit_idx, trail.entries())
+                                    .min(depth)
+                            } else {
+                                depth
+                            };
                         match trail.tighten(
                             unit_lit.column,
                             unit_lit.side,
                             unit_lit.value,
-                            depth,
+                            asserting_depth,
                             trail::TrailReason::Clause { id: cid },
                             clause.validity,
                         ) {
@@ -577,6 +589,44 @@ impl ConflictClauseStore {
         }
 
         ClausePropagationOutcome::Holds { tightened, steps }
+    }
+
+    pub(crate) fn clause_conflict_depth(
+        &self,
+        id: trail::ClauseId,
+        trail: &trail::DomainTrail,
+        fallback_depth: u32,
+    ) -> u32 {
+        let entries = trail.entries();
+        if let Some(clause) = self.storage.clauses.get(&id) {
+            if clause.validity.region() != validity::Region::Global {
+                return fallback_depth;
+            }
+            let mut max_d = 0_u32;
+            for &lit in &clause.literals {
+                if let Some(neg) = lit.negated() {
+                    let d = explain::premise_depth(neg.column, neg.side, neg.value, entries);
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+            }
+            return max_d.min(fallback_depth);
+        }
+        if let Some(unit) = self.storage.units.iter().find(|u| u.id == id) {
+            if unit.validity.region() != validity::Region::Global {
+                return fallback_depth;
+            }
+            return unit
+                .lit
+                .negated()
+                .map_or(0, |neg| {
+                    explain::premise_depth(neg.column, neg.side, neg.value, entries)
+                })
+                .min(fallback_depth);
+        }
+
+        fallback_depth
     }
 
     fn alloc_id(&mut self) -> trail::ClauseId {
@@ -680,4 +730,25 @@ impl ConflictClauseStore {
             self.remove_clause(id);
         }
     }
+}
+
+fn clause_asserting_depth(
+    literals: &[trail::Literal],
+    unit_idx: usize,
+    entries: &[trail::TrailEntry],
+) -> u32 {
+    let mut max_d = 0_u32;
+    for (idx, &lit) in literals.iter().enumerate() {
+        if idx == unit_idx {
+            continue;
+        }
+        if let Some(neg) = lit.negated() {
+            let d = explain::premise_depth(neg.column, neg.side, neg.value, entries);
+            if d > max_d {
+                max_d = d;
+            }
+        }
+    }
+
+    max_d
 }

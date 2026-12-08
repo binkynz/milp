@@ -295,6 +295,8 @@ pub struct ProbeTaskContext {
     pub lineage: space_node::Lineage,
     /// Bound deltas accumulated along the parent path.
     pub deltas: Vec<store::NodeBoundDelta>,
+    /// Decision depth of the paused parent node.
+    pub depth: u32,
     /// Parent LP warm-start basis snapshot.
     pub parent_basis: basis::BasisSnapshot,
     /// Approximate parent relaxation objective value.

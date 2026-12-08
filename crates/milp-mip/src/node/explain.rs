@@ -1,13 +1,12 @@
 //! Exact integer row-implication and Farkas contradiction explanation helpers.
 
-use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use num_bigint::BigInt;
 use num_traits::{Signed as _, Zero as _};
 
 use milp_core::domain;
-use milp_core::model::{column, level, row};
+use milp_core::model::{column, level, problem, row};
 use milp_core::space::validity;
 
 use crate::node::{conflict, learn, trail};
@@ -34,25 +33,90 @@ pub(crate) fn insert_premise(
         .or_insert(lit.value);
 }
 
+pub(crate) fn is_integer_column(problem: &problem::MipProblem, col: column::Id) -> bool {
+    problem
+        .columns()
+        .get(col)
+        .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+}
+
+pub(crate) fn has_continuous_premise(
+    premises: &BTreeMap<(column::Id, domain::Side), i64>,
+    problem: &problem::MipProblem,
+) -> bool {
+    premises
+        .keys()
+        .any(|&(col, _)| !is_integer_column(problem, col))
+}
+
+pub(crate) fn is_root_bound(
+    problem: &problem::MipProblem,
+    col: column::Id,
+    side: domain::Side,
+    val: i64,
+) -> bool {
+    let Some(col_def) = problem.columns().get(col) else {
+        return false;
+    };
+    match side {
+        domain::Side::Lower => col_def
+            .lower()
+            .finite()
+            .is_some_and(|root_lo| val <= root_lo),
+        domain::Side::Upper => col_def
+            .upper()
+            .finite()
+            .is_some_and(|root_hi| val >= root_hi),
+    }
+}
+
+pub(crate) fn insert_non_root_premise(
+    problem: &problem::MipProblem,
+    premises: &mut BTreeMap<(column::Id, domain::Side), i64>,
+    lit: trail::Literal,
+) {
+    if !is_root_bound(problem, lit.column, lit.side, lit.value) {
+        insert_premise(premises, lit);
+    }
+}
+
+pub(crate) const fn entry_establishes(entry: &trail::TrailEntry, val: i64) -> bool {
+    let met_before = match entry.side {
+        domain::Side::Lower => {
+            matches!(entry.previous_origin.lower, trail::BoundOrigin::Exact)
+                && entry.previous.lower() >= val
+        }
+        domain::Side::Upper => {
+            matches!(entry.previous_origin.upper, trail::BoundOrigin::Exact)
+                && entry.previous.upper() <= val
+        }
+    };
+    let met_after = match entry.side {
+        domain::Side::Lower => entry.new_value >= val,
+        domain::Side::Upper => entry.new_value <= val,
+    };
+
+    !met_before && met_after
+}
+
 pub(crate) fn is_premise_at_current(
     col: column::Id,
     side: domain::Side,
+    val: i64,
     entries: &[trail::TrailEntry],
-    level_start: usize,
+    depth: u32,
 ) -> bool {
-    entries
-        .get(level_start..)
-        .is_some_and(|slice| slice.iter().any(|e| e.column == col && e.side == side))
+    premise_depth(col, side, val, entries) >= depth
 }
 
 pub(crate) fn count_at_current_depth(
     premises: &BTreeMap<(column::Id, domain::Side), i64>,
     entries: &[trail::TrailEntry],
-    level_start: usize,
+    depth: u32,
 ) -> usize {
     premises
-        .keys()
-        .filter(|&&(col, side)| is_premise_at_current(col, side, entries, level_start))
+        .iter()
+        .filter(|&(&(col, side), &val)| is_premise_at_current(col, side, val, entries, depth))
         .count()
 }
 
@@ -62,15 +126,9 @@ pub(crate) fn premise_depth(
     val: i64,
     entries: &[trail::TrailEntry],
 ) -> u32 {
-    for entry in entries.iter().rev() {
-        if entry.column == col && entry.side == side {
-            let met = match side {
-                domain::Side::Lower => entry.new_value >= val,
-                domain::Side::Upper => entry.new_value <= val,
-            };
-            if met {
-                return entry.depth;
-            }
+    for entry in entries {
+        if entry.column == col && entry.side == side && entry_establishes(entry, val) {
+            return entry.depth;
         }
     }
 
@@ -96,19 +154,9 @@ pub(crate) fn premise_tainted_by_symmetry(
     entries: &[trail::TrailEntry],
     earliest_sym_depth: Option<u32>,
 ) -> bool {
-    let mut matching_entry = None;
-    for entry in entries.iter().rev() {
-        if entry.column == col && entry.side == side {
-            let met = match side {
-                domain::Side::Lower => entry.new_value >= val,
-                domain::Side::Upper => entry.new_value <= val,
-            };
-            if met {
-                matching_entry = Some(entry);
-                break;
-            }
-        }
-    }
+    let matching_entry = entries
+        .iter()
+        .find(|entry| entry.column == col && entry.side == side && entry_establishes(entry, val));
     let Some(entry) = matching_entry else {
         return false;
     };
@@ -131,61 +179,111 @@ pub(crate) fn premise_tainted_by_symmetry(
     false
 }
 
+pub(crate) fn compute_clause_lbd_if_untainted(
+    lits: &[trail::Literal],
+    problem: &problem::MipProblem,
+    trail: &trail::DomainTrail,
+    probe: Option<learn::ProbeLiteral>,
+) -> Option<u16> {
+    let entries = trail.entries();
+    let earliest_sym = earliest_symmetry_depth(entries);
+    let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
+    let mut untracked = 0_usize;
+
+    for &lit in lits {
+        let neg = lit.negated_if_integer(problem)?;
+        if premise_tainted_by_symmetry(neg.column, neg.side, neg.value, entries, earliest_sym) {
+            return None;
+        }
+        let satisfied_on_trail = trail
+            .bounds(neg.column)
+            .zip(trail.origin(neg.column))
+            .is_some_and(|(b, orig)| match neg.side {
+                domain::Side::Lower => {
+                    orig.lower == trail::BoundOrigin::Exact && b.lower() >= neg.value
+                }
+                domain::Side::Upper => {
+                    orig.upper == trail::BoundOrigin::Exact && b.upper() <= neg.value
+                }
+            });
+        if satisfied_on_trail {
+            let d = premise_depth(neg.column, neg.side, neg.value, entries);
+            if d > 0 {
+                distinct_depths.insert(d);
+            }
+        } else if let Some(p) = probe
+            && p.column == neg.column
+            && p.side == neg.side
+            && match neg.side {
+                domain::Side::Lower => p.value >= neg.value,
+                domain::Side::Upper => p.value <= neg.value,
+            }
+        {
+            if p.depth > 0 {
+                distinct_depths.insert(p.depth);
+            }
+        } else {
+            untracked = untracked.saturating_add(1);
+        }
+    }
+
+    let lbd = distinct_depths.len().saturating_add(untracked).max(1);
+
+    Some(u16::try_from(lbd).unwrap_or(u16::MAX))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RedundancyCheck<'a> {
+    pub problem: &'a problem::MipProblem,
+    pub entries: &'a [trail::TrailEntry],
+    pub depth: u32,
+    pub clauses: &'a conflict::ConflictClauseStore,
+    pub premises: &'a BTreeMap<(column::Id, domain::Side), i64>,
+    pub level: level::Id,
+}
+
 pub(crate) fn is_redundant_clause_premise(
     target: trail::Literal,
-    entries: &[trail::TrailEntry],
-    level_start: usize,
-    clauses: &conflict::ConflictClauseStore,
-    premises: &BTreeMap<(column::Id, domain::Side), i64>,
+    ctx: RedundancyCheck<'_>,
     scope: &mut validity::Validity,
-    level: level::Id,
 ) -> bool {
     let key = (target.column, target.side);
     let val = target.value;
-    let Some(slice) = entries.get(..level_start) else {
+    let Some(entry) = ctx.entries.iter().find(|entry| {
+        entry.column == key.0
+            && entry.side == key.1
+            && entry.depth < ctx.depth
+            && entry_establishes(entry, val)
+    }) else {
         return false;
     };
-    for entry in slice.iter().rev() {
-        if entry.column != key.0 || entry.side != key.1 {
-            continue;
-        }
-        let met = match key.1 {
-            domain::Side::Lower => entry.new_value >= val,
-            domain::Side::Upper => entry.new_value <= val,
+    if let trail::TrailReason::Clause { id } = entry.reason
+        && let Some(clause) = ctx.clauses.get(id)
+    {
+        let Some(joined) = scope
+            .join(clause.validity)
+            .and_then(|s| s.join(entry.validity))
+        else {
+            return false;
         };
-        if !met {
-            continue;
-        }
-        if let trail::TrailReason::Clause { id } = entry.reason
-            && let Some(clause) = clauses.get(id)
-        {
-            let Some(joined) = scope
-                .join(clause.validity)
-                .and_then(|s| s.join(entry.validity))
-            else {
-                return false;
-            };
-            if !joined.reach().holds_at(level) {
-                return false;
-            }
-            let redundant = clause.literals.iter().all(|lit| {
-                if lit.column == key.0 && lit.side == key.1 {
-                    return true;
-                }
-                lit.negated()
-                    .and_then(|neg| premises.get(&(neg.column, neg.side)).map(|&v| (neg, v)))
-                    .is_some_and(|(neg, pv)| match neg.side {
-                        domain::Side::Lower => pv >= neg.value,
-                        domain::Side::Upper => pv <= neg.value,
-                    })
-            });
-            if redundant {
-                *scope = joined;
-                return true;
-            }
+        if !joined.reach().holds_at(ctx.level) {
             return false;
         }
-        return false;
+        let redundant = clause.literals.iter().all(|lit| {
+            if lit.column == key.0 && lit.side == key.1 {
+                return true;
+            }
+            lit.negated_if_integer(ctx.problem)
+                .and_then(|neg| ctx.premises.get(&(neg.column, neg.side)).map(|&v| (neg, v)))
+                .is_some_and(|(neg, pv)| match neg.side {
+                    domain::Side::Lower => pv >= neg.value,
+                    domain::Side::Upper => pv <= neg.value,
+                })
+        });
+        if redundant {
+            *scope = joined;
+            return true;
+        }
     }
 
     false
@@ -193,6 +291,7 @@ pub(crate) fn is_redundant_clause_premise(
 
 pub(crate) fn explain_row_contradiction(
     row_def: &row::Row,
+    problem: &problem::MipProblem,
     trail: &trail::DomainTrail,
     out: &mut BTreeMap<(column::Id, domain::Side), i64>,
 ) -> bool {
@@ -232,12 +331,14 @@ pub(crate) fn explain_row_contradiction(
                     && let Some(b) = trail.bounds(col)
                 {
                     if coeff > 0 {
-                        insert_premise(
+                        insert_non_root_premise(
+                            problem,
                             out,
                             trail::Literal::new(col, domain::Side::Lower, b.lower()),
                         );
                     } else {
-                        insert_premise(
+                        insert_non_root_premise(
+                            problem,
                             out,
                             trail::Literal::new(col, domain::Side::Upper, b.upper()),
                         );
@@ -282,12 +383,14 @@ pub(crate) fn explain_row_contradiction(
                     && let Some(b) = trail.bounds(col)
                 {
                     if coeff > 0 {
-                        insert_premise(
+                        insert_non_root_premise(
+                            problem,
                             out,
                             trail::Literal::new(col, domain::Side::Upper, b.upper()),
                         );
                     } else {
-                        insert_premise(
+                        insert_non_root_premise(
+                            problem,
                             out,
                             trail::Literal::new(col, domain::Side::Lower, b.lower()),
                         );
@@ -316,6 +419,7 @@ pub(crate) struct RowTarget {
 }
 
 pub(crate) fn explain_row_implication(
+    problem: &problem::MipProblem,
     row_def: &row::Row,
     boxes: &[domain::Bounds],
     origins: &[trail::BoxOrigin],
@@ -396,19 +500,20 @@ pub(crate) fn explain_row_implication(
                     }
                     if let Some(b) = boxes.get(col.slot()).copied() {
                         if coeff > 0 {
-                            insert_premise(
+                            insert_non_root_premise(
+                                problem,
                                 out,
                                 trail::Literal::new(col, domain::Side::Lower, b.lower()),
                             );
                         } else {
-                            insert_premise(
+                            insert_non_root_premise(
+                                problem,
                                 out,
                                 trail::Literal::new(col, domain::Side::Upper, b.upper()),
                             );
                         }
                     }
                 }
-                let _ = Ordering::Equal;
                 return true;
             }
         }
@@ -474,12 +579,14 @@ pub(crate) fn explain_row_implication(
                     }
                     if let Some(b) = boxes.get(col.slot()).copied() {
                         if coeff > 0 {
-                            insert_premise(
+                            insert_non_root_premise(
+                                problem,
                                 out,
                                 trail::Literal::new(col, domain::Side::Upper, b.upper()),
                             );
                         } else {
-                            insert_premise(
+                            insert_non_root_premise(
+                                problem,
                                 out,
                                 trail::Literal::new(col, domain::Side::Lower, b.lower()),
                             );

@@ -24,9 +24,9 @@ mod row_scale;
 mod session;
 #[cfg(test)]
 mod tests;
-mod verify;
+pub(crate) mod verify;
 mod verify_basis;
-mod verify_dual;
+pub(crate) mod verify_dual;
 mod verify_primal;
 
 use thiserror::Error;

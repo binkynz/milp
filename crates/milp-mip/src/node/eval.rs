@@ -3,11 +3,11 @@
 use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
-use milp_core::model::{column, problem, row};
+use milp_core::model::{column, level, problem, row};
 use milp_core::space::{lazy, point, validity};
 use milp_cuts::cut;
 use milp_exact::number;
-use milp_lp::{basis, completion, solver};
+use milp_lp::{basis, completion, node as lp_node, solver};
 use milp_presolve::postsolve;
 
 use crate::config::types;
@@ -326,4 +326,105 @@ pub(crate) fn compute_fractionality_ppm(problem: &problem::MipProblem, primals: 
     }
 
     frac.saturating_mul(metrics::PPM_SCALE) / total
+}
+
+const DUAL_POLISH_GAP_INV_TOL: i128 = 10_000_000;
+
+/// Outcome of an exact dual basis polish attempt on an optimal LP relaxation.
+pub(crate) struct DualPolishOutcome {
+    pub(crate) polished_raw: Option<number::Rational>,
+    pub(crate) polished_lb: Option<number::Rational>,
+    pub(crate) spent_raw: u64,
+}
+
+impl DualPolishOutcome {
+    /// Raises `raw_sb` and `node_lb` monotonically when polishing produced a tighter valid bound.
+    pub(crate) fn apply_monotone(
+        &self,
+        raw_sb: Option<&mut Option<number::Rational>>,
+        node_lb: &mut Option<number::Rational>,
+    ) {
+        if let (Some(slot), Some(raw)) = (raw_sb, &self.polished_raw)
+            && slot.as_ref().is_none_or(|cur| raw > cur)
+        {
+            *slot = Some(raw.clone());
+        }
+        if let Some(lb) = &self.polished_lb
+            && node_lb.as_ref().is_none_or(|cur| lb > cur)
+        {
+            *node_lb = Some(lb.clone());
+        }
+    }
+}
+
+/// Returns `true` when `!certified.is_on()`, `incumbent` exists, and
+/// `0 < inc - node_lb <= 1e-7 * max(1, |inc|)`.
+#[must_use]
+pub(crate) fn should_polish_dual_bound(
+    certified: types::CertifiedMode,
+    incumbent: Option<&number::Rational>,
+    node_lb: Option<&number::Rational>,
+) -> bool {
+    if certified.is_on() {
+        return false;
+    }
+    let (Some(inc), Some(lb)) = (incumbent, node_lb) else {
+        return false;
+    };
+    let gap = inc.clone() - lb;
+    if !gap.is_positive() {
+        return false;
+    }
+    let scale = inc.abs().max(number::Rational::one());
+
+    (gap * number::Rational::from(DUAL_POLISH_GAP_INV_TOL)) <= scale
+}
+
+/// Runs [`lp_node::NodeLp::exact_dual_polish`] when [`should_polish_dual_bound`] holds and
+/// converts any recovered raw bound via `cutoff_config`.
+pub(crate) fn polish_optimal_dual_bound(
+    node_lp: &mut lp_node::NodeLp,
+    cutoff_config: state::LevelCutoffConfig,
+    certified: types::CertifiedMode,
+    incumbent: Option<&number::Rational>,
+    current_lb: Option<&number::Rational>,
+    clock: &mut clock::WorkClock,
+    cancel: Option<&AtomicBool>,
+) -> DualPolishOutcome {
+    if !should_polish_dual_bound(certified, incumbent, current_lb) {
+        return DualPolishOutcome {
+            polished_raw: None,
+            polished_lb: None,
+            spent_raw: 0,
+        };
+    }
+    let before = clock.spent_raw();
+    let polished_raw = node_lp.exact_dual_polish(clock, cancel);
+    let spent_raw = clock.spent_raw().saturating_sub(before);
+    let polished_lb = polished_raw
+        .as_ref()
+        .map(|raw| cutoff_config.bound_from_safe(raw));
+
+    DualPolishOutcome {
+        polished_raw,
+        polished_lb,
+        spent_raw,
+    }
+}
+
+/// Returns `true` when `bound` proves `incumbent` dominates/closes the subproblem under `position`.
+#[must_use]
+pub(crate) fn is_bound_dominated(
+    problem: &problem::MipProblem,
+    position: level::Position,
+    bound: Option<&number::Rational>,
+    incumbent: Option<&number::Rational>,
+) -> bool {
+    match (bound, incumbent) {
+        (Some(lb), Some(inc)) => match position {
+            level::Position::Earlier => lb >= inc,
+            level::Position::Last => lb > inc || (lb == inc && problem.tie().entries().is_empty()),
+        },
+        _ => false,
+    }
 }

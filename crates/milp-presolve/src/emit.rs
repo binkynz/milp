@@ -16,7 +16,7 @@ use crate::postsolve::map;
 use crate::protected;
 use crate::record;
 use crate::working;
-use crate::working::row as working_row;
+use crate::working::{row as working_row, strengthen};
 
 /// Lowers [`working::Working`] back into a canonical, zero-engine-dependency [`problem::MipProblem`] paired
 /// with an exact [`postsolve::Postsolve`] mapping.
@@ -185,6 +185,7 @@ pub(crate) fn run(
     }
 
     let mut fixed_obj_shifts = Vec::with_capacity(working.matrix.objectives.len());
+    let mut emitted_obj_terms = Vec::with_capacity(working.matrix.objectives.len());
     for obj in &working.matrix.objectives {
         let mut terms: Vec<(column::Id, i64)> = Vec::new();
         let mut fixed_shift = 0_i128;
@@ -217,6 +218,7 @@ pub(crate) fn run(
             }
         }
         fixed_obj_shifts.push(fixed_shift);
+        emitted_obj_terms.push(terms.clone());
         if builder.objective(terms).is_err() {
             return (original.clone(), postsolve::Postsolve::identity());
         }
@@ -243,10 +245,19 @@ pub(crate) fn run(
         let Some(new_offset) = base_offset.checked_add(fixed_shift) else {
             return (original.clone(), postsolve::Postsolve::identity());
         };
+        let derived_grid = emitted_obj_terms
+            .get(lvl.objective().slot())
+            .and_then(|terms| derive_grid(&out_columns, terms, new_offset));
+        let new_grid = match (lvl.grid(), derived_grid) {
+            (Some(old_g), Some(new_g)) => Some(new_g.max(old_g)),
+            (Some(old_g), None) => Some(old_g),
+            (None, Some(new_g)) => Some(new_g),
+            (None, None) => None,
+        };
         let new_lvl = level::Level::new(
             lvl.objective(),
             new_offset,
-            lvl.grid(),
+            new_grid,
             lvl.rule(),
             mapped_row,
             lvl.position(),
@@ -264,6 +275,19 @@ pub(crate) fn run(
         ) else {
             continue;
         };
+        let lit_binary = out_columns.get(lit.slot()).is_some_and(|col| {
+            col.integrality() == column::Integrality::Integer
+                && col
+                    .finite()
+                    .is_some_and(|b| b.lower() == 0 && b.upper() == 1)
+        });
+        let forced_positive = out_columns
+            .get(forced.slot())
+            .and_then(column::Column::finite)
+            .is_some_and(|b| b.upper() > 0);
+        if !lit_binary || !forced_positive {
+            continue;
+        }
         if builder.indicator(lit, forced, r).is_err() {
             return (original.clone(), postsolve::Postsolve::identity());
         }
@@ -538,4 +562,156 @@ fn carry_keys(
     }
 
     key::Keys::new(cols, rows)
+}
+
+fn derive_grid(
+    columns: &[column::Column],
+    terms: &[(column::Id, i64)],
+    offset: i128,
+) -> Option<i128> {
+    let mut gcd = 0_u128;
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let info = columns.get(col.slot())?;
+        if info.integrality() != column::Integrality::Integer {
+            return None;
+        }
+        gcd = strengthen::RowMath::gcd_u128(gcd, i128::from(coeff).unsigned_abs());
+    }
+    gcd = strengthen::RowMath::gcd_u128(gcd, offset.unsigned_abs());
+    let step = if gcd == 0 { 1 } else { gcd };
+
+    i128::try_from(step).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+
+    use crate::emit;
+    use crate::primal;
+    use crate::record;
+    use crate::working;
+    use crate::working::substitute;
+
+    #[test]
+    fn emit_restores_integer_grid_after_continuous_objective_column_eliminated() {
+        // min 2*x0 + 4*x1 + 3*c, with `c` continuous (`grid = None` originally) and `c + 2*x0 = 4`.
+        // Substituting `c = 4 - 2*x0` eliminates `c`, leaving `-4*x0 + 4*x1 + 12` (all integer, gcd = 4).
+        let mut pb = builder::Builder::new();
+        let int_bounds = domain::Bounds::new(0, 3).unwrap();
+        let x0 = pb
+            .column_domain(int_bounds, column::Integrality::Integer)
+            .unwrap();
+        let x1 = pb
+            .column_domain(int_bounds, column::Integrality::Integer)
+            .unwrap();
+        let c = pb
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let tag = row::Tag::new(0);
+        let eq_row = pb
+            .row_domain(
+                vec![(c, 1), (x0, 2)],
+                domain::Range::Equal(4),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        let obj = pb.objective(vec![(x0, 2), (x1, 4), (c, 3)]).unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let mip = pb.build();
+        assert_eq!(
+            mip.objectives().level(level::Id::new(0)).unwrap().grid(),
+            None
+        );
+
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+        let formula = substitute::Formula {
+            column: c.get(),
+            rhs: 4,
+            terms: vec![(x0.get(), -2)],
+        };
+        assert!(work.commit_substitution(
+            c,
+            Some(eq_row),
+            formula,
+            record::Record::Substituted {
+                column: c,
+                row: eq_row,
+            },
+            16,
+            12,
+        ));
+
+        let (reduced, postsolve) = emit::run(&work, &mip);
+        assert!(!postsolve.is_identity());
+        let red_lvl = reduced.objectives().level(level::Id::new(0)).unwrap();
+        assert_eq!(red_lvl.offset(), 12);
+        assert_eq!(red_lvl.grid(), Some(4));
+    }
+
+    #[test]
+    fn emit_skips_degenerate_indicator_instead_of_failing_closed() {
+        let mut pb = builder::Builder::new();
+        let lit = pb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let forced = pb
+            .column_domain(
+                domain::Bounds::new(-2, 4).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let tag = row::Tag::new(0);
+        let ind_row = pb
+            .row_domain(
+                vec![(forced, 1), (lit, 4)],
+                domain::Range::AtMost(4),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        pb.indicator(lit, forced, ind_row).unwrap();
+        pb.objective(vec![(lit, 1), (forced, 1)]).unwrap();
+        let mip = pb.build();
+
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+        // Tightening `forced <= 0` makes the indicator redundant (`upper <= 0`) without fixing `forced`.
+        assert_eq!(
+            work.apply_bound(
+                forced.get(),
+                domain::Side::Upper,
+                0,
+                Some(record::Record::Tightened {
+                    column: forced,
+                    side: domain::Side::Upper,
+                    value: 0,
+                    row: ind_row,
+                }),
+                Some(ind_row),
+            ),
+            working::rewrite::BoundUpdate::Updated
+        );
+
+        let (reduced, postsolve) = emit::run(&work, &mip);
+        assert!(!postsolve.is_identity());
+        assert!(reduced.indicators().records().is_empty());
+        assert_eq!(reduced.rows().len(), 1);
+    }
 }

@@ -95,6 +95,7 @@ impl PureIntVar {
 struct PureRow {
     integers: Vec<PureIntVar>,
     upper: i128,
+    row_premises: Vec<(cut::RowPremise, i128)>,
     bound_premises: Vec<(cut::ColumnPremise, i128)>,
     validity: validity::Validity,
 }
@@ -102,12 +103,15 @@ struct PureRow {
 impl PureRow {
     fn from_base(
         env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
         base: &separate::BaseInequality,
     ) -> Option<Self> {
         let mut integers: BTreeMap<model_col::Id, i128> = BTreeMap::new();
         let mut upper = base.derivation.upper();
+        let mut row_premises = base.rows.clone();
         let mut bound_premises = Vec::new();
-        let mut validity = base.validity;
+        let mut validity =
+            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
 
         for (col, coeff) in base.derivation.terms() {
             let info = env.model.problem.columns().get(col)?;
@@ -144,7 +148,28 @@ impl PureRow {
                         let use_fixed_hi =
                             sides.exact_upper().is_some_and(|hi| (hi as f64) < vub_val);
                         if !use_fixed_hi {
-                            validity = joined;
+                            let mut next_val = joined;
+                            let abs_coeff = coeff.abs();
+                            if let Some((vub_rows, row_val)) =
+                                separate::find_vub_row_premise(env, bases, *vub)
+                            {
+                                next_val =
+                                    separate::join_validity(next_val, row_val, env.scope.lineage)?;
+                                for (rp, w) in vub_rows {
+                                    row_premises.push((rp, abs_coeff.checked_mul(w)?));
+                                }
+                            }
+                            if !separate::is_global_binary_column(env.model.problem, vub.binary) {
+                                let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+                                separate::push_local_binary_premises(
+                                    env.model.problem,
+                                    vub.binary,
+                                    false,
+                                    bin_weight,
+                                    &mut bound_premises,
+                                );
+                            }
+                            validity = next_val;
                             let entry = integers.entry(vub.binary).or_insert(0);
                             *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                             upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -191,6 +216,7 @@ impl PureRow {
         Some(Self {
             integers: int_vars,
             upper,
+            row_premises,
             bound_premises,
             validity,
         })
@@ -214,17 +240,13 @@ impl PureRow {
         changed.then(|| Self {
             integers,
             upper: self.upper,
+            row_premises: self.row_premises.clone(),
             bound_premises: self.bound_premises.clone(),
             validity: self.validity,
         })
     }
 
-    fn strengthen(
-        &self,
-        env: &separate::SeparationEnv<'_>,
-        base: &separate::BaseInequality,
-        divisor: i128,
-    ) -> Option<cut::Cut> {
+    fn strengthen(&self, env: &separate::SeparationEnv<'_>, divisor: i128) -> Option<cut::Cut> {
         if divisor <= 1 {
             return None;
         }
@@ -278,8 +300,21 @@ impl PureRow {
             if coeff_x != 0 {
                 restored_terms.push((v.col, coeff_x));
             }
+            let (shift_side, shift_val) = match v.shift {
+                separate::Shift::Lower(lo) => (domain::Side::Lower, lo),
+                separate::Shift::Upper(hi) => (domain::Side::Upper, hi),
+            };
             if cj != 0 {
                 col_premises.push((v.shift.premise(v.col), cj.abs()));
+            } else if s_coeff != 0
+                && !separate::column_bound_is_global(
+                    env.model.problem,
+                    v.col,
+                    shift_side,
+                    shift_val,
+                )
+            {
+                col_premises.push((v.shift.premise(v.col), s_coeff.abs()));
             }
         }
 
@@ -287,7 +322,7 @@ impl PureRow {
         let proof = cut::CutProof::combined(
             self.validity,
             cut::CombinedProof::new(
-                base.rows.clone(),
+                self.row_premises.clone(),
                 col_premises,
                 divisor,
                 cut::RoundMode::IntegerRounded,
@@ -356,8 +391,13 @@ pub fn separate(
                             vub.binary,
                         )
                         && vub.factor != 0
-                        && separate::join_validity(base.validity, vub.validity, env.scope.lineage)
-                            .is_some()
+                        && separate::join_validity(
+                            base.validity,
+                            env.scope.validity,
+                            env.scope.lineage,
+                        )
+                        .and_then(|s| separate::join_validity(s, vub.validity, env.scope.lineage))
+                        .is_some()
                     {
                         let y_val = env
                             .relaxation
@@ -412,8 +452,8 @@ pub fn separate(
         if processed > 0 && work >= env.control.budget {
             break;
         }
-        if let Some(row) = PureRow::from_base(env, base)
-            && let Some(cut) = separate_pure_row(env, base, &row)
+        if let Some(row) = PureRow::from_base(env, bases, base)
+            && let Some(cut) = separate_pure_row(env, &row)
         {
             work = work.saturating_add(u64::try_from(len).unwrap_or(0).saturating_mul(48));
             cuts.push(cut);
@@ -425,11 +465,7 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-fn separate_pure_row(
-    env: &separate::SeparationEnv<'_>,
-    base: &separate::BaseInequality,
-    row: &PureRow,
-) -> Option<cut::Cut> {
+fn separate_pure_row(env: &separate::SeparationEnv<'_>, row: &PureRow) -> Option<cut::Cut> {
     let cfg = env.control.settings.strong_cg;
     let max_divisors = cfg.max_divisors.as_usize();
     let max_complements = cfg.max_complements.as_usize();
@@ -453,7 +489,7 @@ fn separate_pure_row(
                 .into_iter()
                 .filter_map(move |m| d.checked_mul(m))
         })
-        .filter_map(|d| Some((d, row.strengthen(env, base, d)?)))
+        .filter_map(|d| Some((d, row.strengthen(env, d)?)))
         .max_by(|l, r| {
             l.1.efficacy(env.relaxation.point)
                 .total_cmp(&r.1.efficacy(env.relaxation.point))
@@ -475,7 +511,7 @@ fn separate_pure_row(
     let mut current = row.clone();
     for cand in comp_cands.into_iter().take(max_complements) {
         if let Some(flipped) = current.complemented(cand.col)
-            && let Some(cand_cut) = flipped.strengthen(env, base, best_divisor)
+            && let Some(cand_cut) = flipped.strengthen(env, best_divisor)
             && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
         {
             current = flipped;
@@ -594,6 +630,119 @@ mod tests {
             for pt in &feasible {
                 assert!(c.satisfies_exact(pt), "cut violated feasible point {pt:?}");
             }
+            let comb = c.proof().as_combined().expect("combined proof");
+            assert_eq!(
+                comb.rows.len(),
+                2,
+                "expected both base row and VUB row in StrongCG proof: {:?}",
+                comb.rows
+            );
+        }
+    }
+
+    #[test]
+    fn strong_cg_joins_node_validity_and_records_local_binary_vub_premises() {
+        let mut pb = builder::Builder::new();
+        let z0 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let z1 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r1 = pb
+            .add_row(row::Row::at_most(
+                vec![(z0, 6), (z1, 6), (x, -1)],
+                7,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x, y, 3, 0, prob.validity()));
+
+        let int3_sides = milp_lp::node::view::BoundSides::new(
+            milp_core::domain::Bounds::new(0, 3).unwrap(),
+            milp_lp::node::view::SideAuthority::Exact,
+            milp_lp::node::view::SideAuthority::Exact,
+        );
+        let y_local_sides = milp_lp::node::view::BoundSides::new(
+            milp_core::domain::Bounds::new(0, 1).unwrap(),
+            milp_lp::node::view::SideAuthority::Exact,
+            milp_lp::node::view::SideAuthority::Exact,
+        );
+        let col_sides = vec![int3_sides, int3_sides, y_local_sides, int3_sides];
+        let r0_sides = milp_lp::node::view::BoundSides::new(
+            milp_core::domain::Bounds::new(-milp_core::domain::BOUND_LIMIT, 0).unwrap(),
+            milp_lp::node::view::SideAuthority::Steering,
+            milp_lp::node::view::SideAuthority::Exact,
+        );
+        let r1_sides = milp_lp::node::view::BoundSides::new(
+            milp_core::domain::Bounds::new(-milp_core::domain::BOUND_LIMIT, 7).unwrap(),
+            milp_lp::node::view::SideAuthority::Steering,
+            milp_lp::node::view::SideAuthority::Exact,
+        );
+        let row_sides = vec![r0_sides, r1_sides];
+        // Point violates 2*z0 + 2*z1 - y <= 2 (1.0 + 1.0 - 0 = 2? try z0=1.25, z1=0, y=0, x=0.5 -> 6*1.25 - 0.5 = 7 <= 7, 2*1.25 = 2.5 > 2).
+        let point = [1.25_f64, 0.0_f64, 0.0_f64, 0.0_f64];
+
+        let node_scope =
+            milp_core::space::validity::Validity::below(milp_core::space::node::NodeId::new(0, 9));
+        let root_lin =
+            milp_core::space::node::Lineage::root(milp_core::space::node::NodeId::new(0, 0));
+        let lin = milp_core::space::node::Lineage::below(
+            &root_lin,
+            milp_core::space::node::NodeId::new(0, 9),
+        );
+        let mut scope = separate::SeparationScope::root(node_scope, level::Id::new(0));
+        scope.lineage = Some(&lin);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r1_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r1)
+                })
+            })
+            .collect();
+        let res = separate::strong_cg::separate(&env, &r1_only);
+        assert!(!res.cuts.is_empty());
+        for c in &res.cuts {
+            assert_eq!(c.proof().validity(), node_scope);
+            let comb = c.proof().as_combined().expect("combined proof");
+            assert!(
+                comb.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r0)
+                }),
+                "StrongCG must attach VUB row r0: {:?}",
+                comb.rows
+            );
+            assert!(
+                comb.columns.iter().any(|(p, _)| {
+                    p.column == y && p.side == milp_core::domain::Side::Upper && p.value == 1
+                }),
+                "StrongCG must attach local binary Upper(1) premise on y: {:?}",
+                comb.columns
+            );
         }
     }
 }

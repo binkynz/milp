@@ -22,7 +22,7 @@ use crate::protected;
 use crate::record;
 use crate::scheduler;
 use crate::working;
-use crate::working::{probe, row as working_row, strengthen, substitute};
+use crate::working::{probe, rewrite, row as working_row, strengthen, substitute};
 
 const MAX_CLIQUE_TIGHTEN_LEN: usize = 256;
 const MAX_CLIQUE_TIGHTEN_WORK: u64 = 128_000;
@@ -358,10 +358,26 @@ impl CliquePass {
                         let Some((side, bound_val)) = item else {
                             continue;
                         };
-                        let Ok(val) = i64::try_from(bound_val) else {
+                        let wit = if slot_idx == 0 { r_lo_wit } else { r_hi_wit };
+                        let (Some(&cur_b), Some(&cur_o)) = (
+                            working.columns.boxes.get(col_idx),
+                            working.columns.opens.get(col_idx),
+                        ) else {
                             continue;
                         };
-                        let wit = if slot_idx == 0 { r_lo_wit } else { r_hi_wit };
+                        let val = match rewrite::check_side_bound(cur_b, cur_o, side, bound_val) {
+                            rewrite::CheckedBound::Infeasible => {
+                                let contradiction = outcome::Contradiction::CliqueColumn {
+                                    column: column::Id::new(col_slot),
+                                    row: row_id,
+                                    witness: wit.single_row(),
+                                };
+                                working.record_contradiction(contradiction);
+                                return Err(contradiction);
+                            }
+                            rewrite::CheckedBound::Skip => continue,
+                            rewrite::CheckedBound::Apply(val) => val,
+                        };
                         let rec = record::Record::CliqueTightened {
                             column: column::Id::new(col_slot),
                             side,
@@ -370,17 +386,17 @@ impl CliquePass {
                             witness: wit.single_row(),
                         };
                         match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
-                            crate::working::rewrite::BoundUpdate::Updated => {
+                            rewrite::BoundUpdate::Updated => {
                                 scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
                             }
-                            crate::working::rewrite::BoundUpdate::Infeasible => {
+                            rewrite::BoundUpdate::Infeasible => {
                                 return Err(working
                                     .journal
                                     .log
                                     .contradiction
                                     .unwrap_or(outcome::Contradiction::Row(row_id)));
                             }
-                            crate::working::rewrite::BoundUpdate::Unchanged => {}
+                            rewrite::BoundUpdate::Unchanged => {}
                         }
                     }
                 }
@@ -564,6 +580,7 @@ impl CliquePass {
                 return false;
             };
             if working.is_eliminated(col_slot)
+                || working.is_merged_head(col_slot)
                 || working.guards.protected.column(idx) != protected::Guard::Open
                 || !strengthen::RowMath::is_unit_span_integer(
                     idx,
@@ -602,7 +619,7 @@ impl CliquePass {
                     .opens
                     .get(idx)
                     .is_some_and(|o| o.both_bounded())
-                && bounds.lower() + 1 == bounds.upper()
+                && bounds.lower().checked_add(1) == Some(bounds.upper())
             {
                 let engine = probe::ProbeEngine::new(
                     &working.matrix.rows,
@@ -752,5 +769,111 @@ impl CliquePass {
         }
 
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::check;
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::model::{builder, column, row};
+    use milp_core::space::{acceptor, point};
+    use milp_exact::number;
+
+    use crate::clique;
+    use crate::clique::{graph, pass as clique_pass};
+    use crate::emit;
+    use crate::pass::parallel;
+    use crate::primal;
+    use crate::scheduler;
+    use crate::settings;
+    use crate::working;
+    use crate::working::rewrite;
+
+    #[test]
+    fn harvest_scc_never_substitutes_merged_head_or_breaks_emit() {
+        // x0, x1 in [0, 1] are parallel -> merged into head x0 ([0, 2]).
+        // Tighten x0 to [0, 1] and couple x0 <-> x2 (x2 in [0, 1]) in an equivalence SCC.
+        // Without guarding `is_merged_head`, `harvest_scc` substitutes x0 out and `emit::run`
+        // fails closed to `Postsolve::identity()`.
+        let mut pb = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = pb
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x1 = pb
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x2 = pb
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x3 = pb
+            .column_domain(
+                domain::Bounds::new(0, 2).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let tag = row::Tag::new(0);
+        pb.row_domain(
+            vec![(x0, 1), (x1, 1), (x3, 1)],
+            domain::Range::AtLeast(1),
+            row::Origin::Model(tag),
+        )
+        .unwrap();
+        pb.objective(vec![(x0, 2), (x1, 2), (x2, 3), (x3, 1)])
+            .unwrap();
+        let mip = pb.build();
+
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+        assert_eq!(
+            parallel::run(
+                &mut work,
+                &mip,
+                settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
+                acceptor::Acceptance::Every,
+                &mut sched,
+                None,
+            ),
+            Ok(true)
+        );
+        assert!(work.is_merged_head(x0.get()));
+        assert_ne!(
+            work.apply_bound(x0.get(), domain::Side::Upper, 1, None, None),
+            rewrite::BoundUpdate::Infeasible
+        );
+
+        let mut impls = graph::ImplicationGraph::new(4);
+        let l0 = clique::Literal::new(x0.get(), clique::Polarity::Positive).unwrap();
+        let l2 = clique::Literal::new(x2.get(), clique::Polarity::Positive).unwrap();
+        impls.add_implication(l0, l2, graph::Witness::Probing);
+        impls.add_implication(l2, l0, graph::Witness::Probing);
+        impls.normalize();
+
+        assert_eq!(
+            clique_pass::CliquePass::harvest_scc(&mut work, &impls, &mut sched, None),
+            Ok(true)
+        );
+        // Merged head `x0` must remain uneliminated while `x2` is substituted into `x0`.
+        assert!(!work.is_eliminated(x0.get()));
+        assert!(work.is_eliminated(x2.get()));
+
+        let (reduced, postsolve) = emit::run(&work, &mip);
+        assert!(!postsolve.is_identity());
+        assert_eq!(reduced.columns().len(), 2);
+
+        // Verify uncrush restores a valid solution even when head=1 splits across run members.
+        let red_pt = point::Point::new(vec![1, 0]);
+        let orig_pt = postsolve.uncrush(&red_pt);
+        let rat: Vec<number::Rational> = orig_pt
+            .values()
+            .iter()
+            .copied()
+            .map(number::Rational::from)
+            .collect();
+        assert!(check::check_problem(&mip, &rat, check::CheckMode::Integral).is_ok());
     }
 }

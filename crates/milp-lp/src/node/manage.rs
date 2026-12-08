@@ -678,6 +678,10 @@ impl node::NodeLp {
 
     /// Replaces the active objective coefficients in place while keeping the basis,
     /// factorization, and steepest-edge weights warm, recording repricing work on `clock`.
+    ///
+    /// Fails with [`node::NodeError::UnknownTarget`] if any column is not in the model, or
+    /// [`node::NodeError::Lowering`] if any accumulated coefficient exceeds
+    /// [`domain::Coefficient::LIMIT`].
     pub fn replace_objective(
         &mut self,
         terms: &[(model_col::Id, i64)],
@@ -691,25 +695,28 @@ impl node::NodeLp {
                 .column(col)
                 .ok_or(node::NodeError::UnknownTarget)?;
             let entry = combined.entry(eng_col).or_insert(0);
-            *entry = entry.saturating_add(i128::from(coeff));
-        }
-        let pairs: Vec<(simplex_column::Id, i64)> = combined
-            .into_iter()
-            .filter_map(|(eng_col, sum)| {
-                if sum == 0 {
-                    None
-                } else {
-                    let clamped = sum.clamp(
-                        i128::from(-domain::Coefficient::LIMIT),
-                        i128::from(domain::Coefficient::LIMIT),
-                    );
-                    i64::try_from(clamped)
-                        .ok()
-                        .filter(|&v| v != 0)
-                        .map(|v| (eng_col, v))
+            *entry = entry.checked_add(i128::from(coeff)).ok_or({
+                node::NodeError::Lowering {
+                    reason: "objective coefficient sum overflowed exact integer arithmetic",
                 }
-            })
-            .collect();
+            })?;
+        }
+        let limit = i128::from(domain::Coefficient::LIMIT);
+        let mut pairs = Vec::with_capacity(combined.len());
+        for (eng_col, sum) in combined {
+            if sum == 0 {
+                continue;
+            }
+            if !(-limit..=limit).contains(&sum) {
+                return Err(node::NodeError::Lowering {
+                    reason: "objective coefficient exceeds exact limit",
+                });
+            }
+            let coeff = i64::try_from(sum).map_err(|_| node::NodeError::Lowering {
+                reason: "objective coefficient exceeds exact limit",
+            })?;
+            pairs.push((eng_col, coeff));
+        }
         let simplex_terms = simplex_term::Terms::from_values(pairs).map_err(|_| {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::replace_obj"))
         })?;

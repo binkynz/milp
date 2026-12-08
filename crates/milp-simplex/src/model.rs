@@ -108,6 +108,16 @@ impl Model {
         u32::try_from(self.objectives.len()).unwrap_or(u32::MAX)
     }
 
+    /// Returns the identifier of structural column `index`, or `None` if out of range.
+    pub fn column_id(&self, index: u32) -> Option<column::Id> {
+        (index < self.columns()).then(|| column::Id::new(index))
+    }
+
+    /// Returns the identifier of constraint row `index`, or `None` if out of range.
+    pub fn row_id(&self, index: u32) -> Option<row::Id> {
+        (index < self.rows()).then(|| row::Id::new(index))
+    }
+
     /// Returns the built steering-side flags of `target`, or `None` if `target` is out of range.
     ///
     /// For a column, these are the flags supplied when built; during exact reads, a column's side

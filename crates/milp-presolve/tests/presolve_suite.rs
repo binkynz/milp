@@ -967,3 +967,329 @@ fn multi_term_coefficient_tightening_and_rewritten_cleanup_preserve_exact_optimu
 
     Ok(())
 }
+
+#[test]
+fn substitution_zero_cost_counterexample_preserves_optimum_five()
+-> Result<(), Box<dyn std::error::Error>> {
+    // min 5*x0 + 3*x1 + 5*x2 s.t. x0 + x2 = 1, x0 + x1 >= 1, x0, x2 in [0, 1], continuous x1 in [0, inf).
+    // True optimum: (x0, x1, x2) = (1, 0, 0) with objective 5.
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x1 = pb.sided(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Continuous,
+    )?)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(18);
+    pb.row_domain(
+        vec![(x0, 1), (x2, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    let obj = pb.objective(vec![(x0, 5), (x1, 3), (x2, 5)])?;
+    pb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip = pb.build();
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    match out {
+        outcome::Outcome::Reduced(reduced) => {
+            assert!(!reduced.postsolve().is_identity());
+            // Verify x0 was never falsely fixed to 0: (x0=1, x1=0, x2=0) must remain achievable
+            // (either x0 kept with upper=1, or x0 already dual-fixed to 1) with optimum 5.
+            match reduced.postsolve().status(x0) {
+                Some(milp_presolve::postsolve::Fate::Kept(red_x0)) => {
+                    let b = reduced
+                        .problem()
+                        .columns()
+                        .get(red_x0)
+                        .ok_or("missing red_x0")?
+                        .domain_bounds();
+                    assert_eq!(b.upper(), 1);
+                    let mut red_vals = vec![0_i64; reduced.problem().columns().len()];
+                    if let Some(slot) = red_vals.get_mut(red_x0.slot()) {
+                        *slot = 1;
+                    }
+                    let red_pt = point::Point::new(red_vals);
+                    let orig_pt = reduced.postsolve().uncrush(&red_pt);
+                    let vals = check_integral_exact(&mip, orig_pt.values())?;
+                    assert_eq!(vals, vec![number::Rational::from(5_i64)]);
+                }
+                Some(milp_presolve::postsolve::Fate::Fixed { value, .. }) => {
+                    assert_eq!(value, 1, "x0 must never be falsely fixed to 0");
+                    let red_vals = vec![0_i64; reduced.problem().columns().len()];
+                    let red_pt = point::Point::new(red_vals);
+                    let orig_pt = reduced.postsolve().uncrush(&red_pt);
+                    let vals = check_integral_exact(&mip, orig_pt.values())?;
+                    assert_eq!(vals, vec![number::Rational::from(5_i64)]);
+                }
+                other => return Err(format!("unexpected fate for x0: {other:?}").into()),
+            }
+        }
+        outcome::Outcome::Unchanged(_) => {}
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn free_column_wide_bound_is_feasible_and_wide_finite_contradiction_is_infeasible()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Feasible problem with Free-upper variable forced >= 2^53 + 1 via fixed/binary rows.
+    let mut pb_feas = builder::Builder::new();
+    let x = pb_feas.sided(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Continuous,
+    )?)?;
+    let z = pb_feas.column_domain(
+        domain::Bounds::fixed(domain::Bounds::LIMIT)?,
+        column::Integrality::Integer,
+    )?;
+    let b = pb_feas.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(19);
+    pb_feas.row_domain(
+        vec![(x, 1), (z, -1), (b, -1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb_feas.row_domain(
+        vec![(x, 1), (b, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb_feas.objective(vec![(x, 1), (b, 2)])?;
+    let mip_feas = pb_feas.build();
+
+    let out_feas = primal::Presolve::run(
+        &mip_feas,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    assert!(
+        !matches!(out_feas, outcome::Outcome::Infeasible(_)),
+        "feasible model with Free upper bound >= 2^53 + 1 must not be marked Infeasible: {out_feas:?}"
+    );
+
+    // 2. Infeasible finite-bounded problem whose derived bound exceeds i64::MAX.
+    let mut pb_inf = builder::Builder::new();
+    let big = 1_i64 << 45;
+    let y = pb_inf.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Integer)?;
+    let w = pb_inf.column_domain(domain::Bounds::new(0, big)?, column::Integrality::Integer)?;
+    pb_inf.row_domain(
+        vec![(y, 1), (w, -big)],
+        domain::Range::AtLeast(0),
+        row::Origin::Model(tag),
+    )?;
+    pb_inf.row_domain(
+        vec![(w, 1)],
+        domain::Range::AtLeast(big),
+        row::Origin::Model(tag),
+    )?;
+    pb_inf.objective(vec![(y, 1)])?;
+    let mip_inf = pb_inf.build();
+
+    let out_inf = primal::Presolve::run(
+        &mip_inf,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Infeasible(inf) = out_inf else {
+        return Err(format!(
+            "expected Infeasible for > i64::MAX bound crossing [0, 10], got {out_inf:?}"
+        )
+        .into());
+    };
+    assert!(replay::check(&mip_inf, inf.records(), &inf.contradiction()));
+
+    Ok(())
+}
+
+#[test]
+fn presolve_restores_integer_grid_after_continuous_objective_elimination()
+-> Result<(), Box<dyn std::error::Error>> {
+    // min 2*x0 + 4*x1 + 3*c s.t. c + 2*x0 = 4 (continuous c), x0 + x1 >= 1, x0,x1 in [0, 2].
+    // Initial grid is None (continuous objective term `c`). Presolve eliminates `c` -> restores grid = 2 or 4.
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let c = pb.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Continuous)?;
+    let tag = row::Tag::new(20);
+    pb.row_domain(
+        vec![(c, 1), (x0, 2)],
+        domain::Range::Equal(4),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    let obj = pb.objective(vec![(x0, 2), (x1, 4), (c, 3)])?;
+    pb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip = pb.build();
+    assert_eq!(
+        mip.objectives().level(level::Id::new(0)).unwrap().grid(),
+        None
+    );
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    let red_lvl = reduced
+        .problem()
+        .objectives()
+        .level(level::Id::new(0))
+        .ok_or("missing level 0")?;
+    assert!(
+        red_lvl.grid().is_some_and(|g| g > 0),
+        "expected restored integer grid after eliminating continuous objective var, got {:?}",
+        red_lvl.grid()
+    );
+    // Remaining objective `-4*x0 + 4*x1 + 12` has exact gcd = 4 (or if x0/x1 fixed, gcd divides offset).
+    for (_, coeff) in reduced
+        .problem()
+        .objectives()
+        .objective(red_lvl.objective())
+        .ok_or("missing obj")?
+        .terms()
+    {
+        assert_eq!(i128::from(*coeff) % red_lvl.grid().unwrap(), 0);
+    }
+    assert_eq!(red_lvl.offset() % red_lvl.grid().unwrap(), 0);
+
+    Ok(())
+}
+
+#[test]
+fn merged_head_tightened_to_unit_span_and_probed_never_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    // x0, x1 in [0, 1] are parallel -> merged into head ([0, 2]).
+    // Additional row `x0 + x1 + 2*x2 <= 3` and `x0 + x1 + x2 >= 1` + `x0 + x1 <= 1`
+    // tightens merged head to [0, 1], keeping probing/SCC/emit valid without Postsolve::identity().
+    let mut pb = builder::Builder::new();
+    let unit = domain::Bounds::new(0, 1)?;
+    let x0 = pb.column_domain(unit, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(unit, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(unit, column::Integrality::Integer)?;
+    let x3 = pb.column_domain(unit, column::Integrality::Integer)?;
+    let tag = row::Tag::new(21);
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1), (x2, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x2, 1), (x3, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(x0, 2), (x1, 2), (x2, 5), (x3, 1)])?;
+    let mip = pb.build();
+
+    let orig_best = brute_force_binary_optimum(&mip).ok_or("missing orig opt")?;
+    let orig_val = check_integral_exact(&mip, &orig_best)?;
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    assert!(!reduced.postsolve().is_identity());
+    if let Some(red_best) = brute_force_binary_optimum(reduced.problem()) {
+        let red_pt = point::Point::new(red_best);
+        let uncrushed = reduced.postsolve().uncrush(&red_pt);
+        assert_eq!(check_integral_exact(&mip, uncrushed.values())?, orig_val);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn parallel_tightened_merged_head_never_remerges_unsoundly()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Regression test: merging x0, x1 into x0'=[0,2], tightening x0'<=1 (and deleting row 1),
+    // must never re-merge x0' with x2 into a flat run [x0, x1, x2] that forgets x0+x1<=1.
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(7);
+    pb.row_domain(
+        vec![(x0, -1), (x1, -1), (x2, -1)],
+        domain::Range::AtMost(-1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x0, 3), (x1, 5), (x2, 1)],
+        domain::Range::AtMost(6),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(x0, -1), (x1, -1), (x2, -1)])?;
+    let mip = pb.build();
+
+    let orig_opt = brute_force_binary_optimum(&mip).ok_or("expected feasible optimum")?;
+    let orig_val = check_integral_exact(&mip, &orig_opt)?;
+
+    match primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    ) {
+        outcome::Outcome::Reduced(reduced) => {
+            let red_opt = brute_force_binary_optimum(reduced.problem())
+                .ok_or("reduced problem must stay feasible")?;
+            let red_pt = point::Point::new(red_opt);
+            let uncrushed = reduced.postsolve().uncrush(&red_pt);
+            let uncrushed_val = check_integral_exact(&mip, uncrushed.values())?;
+            assert_eq!(uncrushed_val, orig_val);
+        }
+        outcome::Outcome::Unchanged(_) => {}
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    }
+
+    Ok(())
+}

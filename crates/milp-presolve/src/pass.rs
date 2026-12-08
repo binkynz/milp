@@ -187,7 +187,9 @@ impl Clean {
                 {
                     let adj_lo = orig_lower.and_then(|l| l.checked_sub(fixed_sum));
                     let adj_hi = orig_upper.and_then(|u| u.checked_sub(fixed_sum));
-                    if adj_lo.is_some() || adj_hi.is_some() {
+                    let lo_side_ok = orig_lower.is_none() || adj_lo.is_some();
+                    let hi_side_ok = orig_upper.is_none() || adj_hi.is_some();
+                    if lo_side_ok && hi_side_ok && (adj_lo.is_some() || adj_hi.is_some()) {
                         let ded = implied::Implied::from_rest(
                             (Some(0), Some(0)),
                             (adj_lo, adj_hi),
@@ -196,27 +198,44 @@ impl Clean {
                         );
                         for item in ded.into_iter().flatten() {
                             let (side, val_i128) = item;
-                            if let Ok(val) = i64::try_from(val_i128) {
-                                let rec = record::Record::Tightened {
-                                    column: column::Id::new(col_slot),
-                                    side,
-                                    value: val,
-                                    row: row_id,
-                                };
-                                if working.apply_bound(col_slot, side, val, Some(rec), Some(row_id))
-                                    == rewrite::BoundUpdate::Infeasible
-                                {
+                            let (Some(&cur_b), Some(&cur_o)) = (
+                                working.columns.boxes.get(col_idx),
+                                working.columns.opens.get(col_idx),
+                            ) else {
+                                continue;
+                            };
+                            let val = match rewrite::check_side_bound(cur_b, cur_o, side, val_i128)
+                            {
+                                rewrite::CheckedBound::Infeasible => {
+                                    let c = outcome::Contradiction::Column {
+                                        column: column::Id::new(col_slot),
+                                        row: row_id,
+                                    };
+                                    working.record_contradiction(c);
+                                    return Err(c);
+                                }
+                                rewrite::CheckedBound::Skip => continue,
+                                rewrite::CheckedBound::Apply(val) => val,
+                            };
+                            let rec = record::Record::Tightened {
+                                column: column::Id::new(col_slot),
+                                side,
+                                value: val,
+                                row: row_id,
+                            };
+                            match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id))
+                            {
+                                rewrite::BoundUpdate::Updated => {
+                                    scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                                }
+                                rewrite::BoundUpdate::Infeasible => {
                                     return Err(working
                                         .journal
                                         .log
                                         .contradiction
                                         .unwrap_or(outcome::Contradiction::Row(row_id)));
                                 }
-                                scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
-                            } else {
-                                let c = outcome::Contradiction::Row(row_id);
-                                working.record_contradiction(c);
-                                return Err(c);
+                                rewrite::BoundUpdate::Unchanged => {}
                             }
                         }
                         // Re-verify singleton row feasibility & remove if satisfied.
@@ -381,15 +400,25 @@ impl Activity {
                 );
                 for item in ded.into_iter().flatten() {
                     let (side, bound_val) = item;
-                    let Ok(val) = i64::try_from(bound_val) else {
-                        continue;
-                    };
                     let Some(&prev_bounds) = working.columns.boxes.get(col_idx) else {
                         continue;
                     };
                     let Some(&prev_open) = working.columns.opens.get(col_idx) else {
                         continue;
                     };
+                    let val =
+                        match rewrite::check_side_bound(prev_bounds, prev_open, side, bound_val) {
+                            rewrite::CheckedBound::Infeasible => {
+                                let c = outcome::Contradiction::Column {
+                                    column: column::Id::new(col_slot),
+                                    row: row_id,
+                                };
+                                working.record_contradiction(c);
+                                return Err(c);
+                            }
+                            rewrite::CheckedBound::Skip => continue,
+                            rewrite::CheckedBound::Apply(val) => val,
+                        };
                     let rec = record::Record::Tightened {
                         column: column::Id::new(col_slot),
                         side,

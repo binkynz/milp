@@ -369,6 +369,55 @@ impl VerificationContext {
         mapped == self.indicator_sorted
     }
 
+    pub(crate) fn nonfixed_tie_entries(
+        &self,
+        generator: &Generator,
+    ) -> Vec<(u32, column::Id, i64)> {
+        if self.tie_coords.is_empty() || generator.tie_action() != TieAction::Permuting {
+            return Vec::new();
+        }
+        let reverse_coord_lookup = self.reverse_tie_lookup();
+        let mut entries = Vec::new();
+        for (&coord, terms) in &self.tie_coords {
+            let Some(target_coord) =
+                Self::mapped_tie_coord(terms, &reverse_coord_lookup, |col| generator.image(col))
+            else {
+                continue;
+            };
+            if target_coord == coord {
+                continue;
+            }
+            for &(col, scale) in terms {
+                if generator.image(col) != col {
+                    entries.push((coord, col, scale));
+                }
+            }
+        }
+
+        entries
+    }
+
+    fn reverse_tie_lookup(&self) -> BTreeMap<&Vec<(column::Id, i64)>, u32> {
+        self.tie_coords
+            .iter()
+            .map(|(&coord, terms)| (terms, coord))
+            .collect()
+    }
+
+    fn mapped_tie_coord(
+        terms: &[(column::Id, i64)],
+        reverse_coord_lookup: &BTreeMap<&Vec<(column::Id, i64)>, u32>,
+        image_of: impl Fn(column::Id) -> column::Id,
+    ) -> Option<u32> {
+        let mut mapped_terms: Vec<(column::Id, i64)> = terms
+            .iter()
+            .map(|&(col, scale)| (image_of(col), scale))
+            .collect();
+        mapped_terms.sort_unstable_by_key(|&(col, _)| col);
+
+        reverse_coord_lookup.get(&mapped_terms).copied()
+    }
+
     fn verify_tie(
         &self,
         mapping: &[(column::Id, column::Id)],
@@ -389,22 +438,13 @@ impl VerificationContext {
         // permutation that mixes >= 2 moved columns in a non-fixed tie coordinate or assigns
         // conflicting signs across non-fixed tie appearances (tie-breaking).
         let is_moved = |col: column::Id| image_of(col) != col;
-        let reverse_coord_lookup: BTreeMap<&Vec<(column::Id, i64)>, u32> = self
-            .tie_coords
-            .iter()
-            .map(|(&coord, terms)| (terms, coord))
-            .collect();
+        let reverse_coord_lookup = self.reverse_tie_lookup();
 
         let mut moved_nonfixed_sign: BTreeMap<column::Id, i8> = BTreeMap::new();
         let mut coord_images = Vec::with_capacity(self.tie_coords.len());
 
         for (&coord, terms) in &self.tie_coords {
-            let mut mapped_terms: Vec<(column::Id, i64)> = terms
-                .iter()
-                .map(|&(col, scale)| (image_of(col), scale))
-                .collect();
-            mapped_terms.sort_unstable_by_key(|&(col, _)| col);
-            let &target_coord = reverse_coord_lookup.get(&mapped_terms)?;
+            let target_coord = Self::mapped_tie_coord(terms, &reverse_coord_lookup, &image_of)?;
             coord_images.push(target_coord);
 
             if target_coord != coord {

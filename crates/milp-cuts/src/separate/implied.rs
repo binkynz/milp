@@ -76,7 +76,19 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, entry.binary) {
             continue;
         }
-        if let Some(joined) = env.scope.validity.join(entry.validity)
+        let mut col_premises = Vec::new();
+        separate::push_local_binary_premises(
+            env.model.problem,
+            entry.binary,
+            false,
+            entry.factor.abs(),
+            &mut col_premises,
+        );
+        let (rows, row_val) = separate::find_vub_row_premise(env, &[], *entry)
+            .unwrap_or((Vec::new(), entry.validity));
+        if let Some(joined) =
+            separate::join_validity(env.scope.validity, entry.validity, env.scope.lineage)
+                .and_then(|v| separate::join_validity(v, row_val, env.scope.lineage))
             && let Some(neg_factor) = entry.factor.checked_neg()
             && let Some(deriv) = exact::Derivation::new(
                 [(entry.variable, 1_i128), (entry.binary, neg_factor)],
@@ -85,7 +97,7 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         {
             let proof = cut::CutProof::combined(
                 joined,
-                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+                cut::CombinedProof::new(rows, col_premises, 1, cut::RoundMode::Exact),
             );
             if let Some(cut) = deriv.into_cut(
                 cut::SeparatorSlot::Implied,
@@ -115,7 +127,9 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         {
             continue;
         }
-        let Some(joined) = env.scope.validity.join(rec.validity) else {
+        let Some(joined) =
+            separate::join_validity(env.scope.validity, rec.validity, env.scope.lineage)
+        else {
             continue;
         };
         for (when, imp_opt) in [
@@ -154,7 +168,9 @@ pub fn separate(env: &separate::SeparationEnv<'_>) -> separate::SeparationResult
         if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, probe.binary) {
             continue;
         }
-        let Some(joined) = env.scope.validity.join(probe.validity) else {
+        let Some(joined) =
+            separate::join_validity(env.scope.validity, probe.validity, env.scope.lineage)
+        else {
             continue;
         };
         match probe.outcome {

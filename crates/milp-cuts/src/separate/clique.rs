@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use milp_core::domain;
-use milp_core::model::row as model_row;
 use milp_core::space::validity;
 use milp_lp::structure::{self, graph};
 
@@ -24,17 +23,21 @@ const VIOLATION_EPS: f64 = 1e-6;
 #[derive(Clone, Debug)]
 struct ConflictEdge {
     neighbor: graph::BinaryLiteral,
+    rows: Vec<(cut::RowPremise, i128)>,
+    validity: validity::Validity,
+}
+
+#[derive(Clone, Debug)]
+struct IndexedClique {
+    members: Vec<graph::BinaryLiteral>,
+    rows: Vec<(cut::RowPremise, i128)>,
     validity: validity::Validity,
 }
 
 #[derive(Default)]
 struct ConflictAdj {
     adj: BTreeMap<graph::BinaryLiteral, Vec<ConflictEdge>>,
-    cliques: Vec<(
-        Vec<graph::BinaryLiteral>,
-        Option<model_row::Id>,
-        validity::Validity,
-    )>,
+    cliques: Vec<IndexedClique>,
 }
 
 impl ConflictAdj {
@@ -64,9 +67,31 @@ impl ConflictAdj {
                     )
                 })
                 .collect();
-            if valid_members.len() >= 2 {
-                out.add_clique(valid_members, rec.support_row, rec.validity);
+            if valid_members.len() < 2 {
+                continue;
             }
+            let mut scope = rec.validity;
+            if !valid_members
+                .iter()
+                .all(|lit| separate::is_global_binary_column(env.model.problem, lit.column))
+            {
+                let Some(joined) =
+                    separate::join_validity(scope, env.scope.validity, env.scope.lineage)
+                else {
+                    continue;
+                };
+                scope = joined;
+            }
+            let mut rows = Vec::new();
+            if let Some(sr) = rec.support_row
+                && let Some((sr_rows, sr_val)) =
+                    separate::row_premises_from_support(env, bases, sr, &valid_members)
+                && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
+            {
+                rows = sr_rows;
+                scope = joined;
+            }
+            out.add_clique(valid_members, rows, scope);
         }
 
         // 2. Ingest binary-to-binary implications from `Structure::implications`.
@@ -99,14 +124,34 @@ impl ConflictAdj {
                         _ => None,
                     };
                     if let Some(pol_other) = forbidden_other {
-                        out.add_clique(
-                            vec![
-                                graph::BinaryLiteral::new(rec.antecedent, pol_ant),
-                                graph::BinaryLiteral::new(imp.column, pol_other),
-                            ],
-                            rec.support_row,
-                            rec.validity,
-                        );
+                        let pair = vec![
+                            graph::BinaryLiteral::new(rec.antecedent, pol_ant),
+                            graph::BinaryLiteral::new(imp.column, pol_other),
+                        ];
+                        let mut scope = rec.validity;
+                        if !pair.iter().all(|lit| {
+                            separate::is_global_binary_column(env.model.problem, lit.column)
+                        }) {
+                            let Some(joined) = separate::join_validity(
+                                scope,
+                                env.scope.validity,
+                                env.scope.lineage,
+                            ) else {
+                                continue;
+                            };
+                            scope = joined;
+                        }
+                        let mut rows = Vec::new();
+                        if let Some(sr) = rec.support_row
+                            && let Some((sr_rows, sr_val)) =
+                                separate::row_premises_from_support(env, bases, sr, &pair)
+                            && let Some(joined) =
+                                separate::join_validity(scope, sr_val, env.scope.lineage)
+                        {
+                            rows = sr_rows;
+                            scope = joined;
+                        }
+                        out.add_clique(pair, rows, scope);
                     }
                 }
             }
@@ -115,8 +160,8 @@ impl ConflictAdj {
         // 3. Extract 2-literal / packing cliques from unit or 2-term binary bases when structure
         // table was not pre-populated for those rows.
         for base in bases {
-            if let Some((lits, row_id)) = extract_binary_packing(env, base) {
-                out.add_clique(lits, row_id, base.validity);
+            if let Some(indexed) = extract_binary_packing(env, base) {
+                out.add_clique(indexed.members, indexed.rows, indexed.validity);
             }
         }
 
@@ -131,7 +176,7 @@ impl ConflictAdj {
     fn add_clique(
         &mut self,
         mut members: Vec<graph::BinaryLiteral>,
-        support_row: Option<model_row::Id>,
+        rows: Vec<(cut::RowPremise, i128)>,
         scope: validity::Validity,
     ) {
         members.sort();
@@ -148,16 +193,22 @@ impl ConflictAdj {
                     }
                     self.adj.entry(u).or_default().push(ConflictEdge {
                         neighbor: v,
+                        rows: rows.clone(),
                         validity: scope,
                     });
                     self.adj.entry(v).or_default().push(ConflictEdge {
                         neighbor: u,
+                        rows: rows.clone(),
                         validity: scope,
                     });
                 }
             }
         }
-        self.cliques.push((members, support_row, scope));
+        self.cliques.push(IndexedClique {
+            members,
+            rows,
+            validity: scope,
+        });
     }
 
     fn edge_between(
@@ -192,19 +243,25 @@ pub fn separate(
     let mut seen_cuts: BTreeSet<(Vec<graph::BinaryLiteral>, i128)> = BTreeSet::new();
 
     // Pass 1: direct cliques stored in `Structure::cliques` and bases.
-    for (members, support_row, scope) in &graph.cliques {
+    for entry in &graph.cliques {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        let sum: f64 = members
+        let Some(scope) =
+            separate::join_validity(env.scope.validity, entry.validity, env.scope.lineage)
+        else {
+            continue;
+        };
+        let sum: f64 = entry
+            .members
             .iter()
             .map(|&lit| separate::literal_value(lit, env.relaxation.point))
             .sum();
         if sum > 1.0 + VIOLATION_EPS {
-            let mut sorted = members.clone();
+            let mut sorted = entry.members.clone();
             sorted.sort();
             if seen_cuts.insert((sorted.clone(), 1))
-                && let Some(cut) = build_clique_cut(env, &sorted, *support_row, *scope)
+                && let Some(cut) = build_clique_cut(env, &sorted, &entry.rows, scope)
             {
                 cuts.push(cut);
             }
@@ -233,7 +290,8 @@ pub fn separate(
                 break;
             }
             if let Some(edge) = graph.edge_between(u, v)
-                && let Some(joined) = env.scope.validity.join(edge.validity)
+                && let Some(joined) =
+                    separate::join_validity(env.scope.validity, edge.validity, env.scope.lineage)
             {
                 seed_edges.push((val_u + val_v, u, v, joined));
             }
@@ -271,7 +329,8 @@ pub fn separate(
             let mut next_scope = scope;
             let fits = clique.iter().all(|&member| {
                 if let Some(edge) = graph.edge_between(member, cand)
-                    && let Some(joined) = next_scope.join(edge.validity)
+                    && let Some(joined) =
+                        separate::join_validity(next_scope, edge.validity, env.scope.lineage)
                 {
                     next_scope = joined;
                     true
@@ -288,8 +347,9 @@ pub fn separate(
 
         if sum > 1.0 + VIOLATION_EPS {
             clique.sort();
+            let common_rows = shared_clique_rows(&graph, &clique);
             if seen_cuts.insert((clique.clone(), 1))
-                && let Some(cut) = build_clique_cut(env, &clique, None, scope)
+                && let Some(cut) = build_clique_cut(env, &clique, &common_rows, scope)
             {
                 cuts.push(cut);
             }
@@ -397,17 +457,28 @@ fn separate_odd_cycles(
                 .sum();
             let rhs = i128::try_from((cycle.len().saturating_sub(1)) / 2).unwrap_or(0);
             if sum > (rhs as f64) + VIOLATION_EPS {
-                // Verify all cycle edges have compatible validity and join them.
+                // Verify all cycle edges have compatible validity, join them, and accumulate row premises.
                 let mut scope = env.scope.validity;
+                let mut row_premises: Vec<(cut::RowPremise, i128)> = Vec::new();
                 let mut valid_edges = true;
                 for idx in 0..cycle.len() {
                     let u = cycle.get(idx).copied();
                     let v = cycle.get((idx + 1) % cycle.len()).copied();
                     if let (Some(u), Some(v)) = (u, v)
                         && let Some(edge) = graph.edge_between(u, v)
-                        && let Some(joined) = scope.join(edge.validity)
+                        && let Some(joined) =
+                            separate::join_validity(scope, edge.validity, env.scope.lineage)
                     {
                         scope = joined;
+                        for &(premise, mult) in &edge.rows {
+                            if !accumulate_row_premise(&mut row_premises, premise, mult) {
+                                valid_edges = false;
+                                break;
+                            }
+                        }
+                        if !valid_edges {
+                            break;
+                        }
                     } else {
                         valid_edges = false;
                         break;
@@ -418,7 +489,7 @@ fn separate_odd_cycles(
                 }
                 cycle.sort();
                 if seen_cuts.insert((cycle.clone(), rhs))
-                    && let Some(cut) = build_odd_cycle_cut(env, &cycle, rhs, scope)
+                    && let Some(cut) = build_odd_cycle_cut(env, &cycle, row_premises, rhs, scope)
                 {
                     cuts.push(cut);
                 }
@@ -429,10 +500,55 @@ fn separate_odd_cycles(
     cuts
 }
 
+fn accumulate_row_premise(
+    rows: &mut Vec<(cut::RowPremise, i128)>,
+    premise: cut::RowPremise,
+    mult: i128,
+) -> bool {
+    for (existing, weight) in rows.iter_mut() {
+        if *existing == premise {
+            let Some(sum) = weight.checked_add(mult) else {
+                return false;
+            };
+            *weight = sum;
+            return true;
+        }
+    }
+    rows.push((premise, mult));
+    true
+}
+
+fn shared_clique_rows(
+    graph: &ConflictAdj,
+    clique: &[graph::BinaryLiteral],
+) -> Vec<(cut::RowPremise, i128)> {
+    let (Some(&first), Some(&second)) = (clique.first(), clique.get(1)) else {
+        return Vec::new();
+    };
+    let Some(seed_edge) = graph.edge_between(first, second) else {
+        return Vec::new();
+    };
+    if seed_edge.rows.is_empty() {
+        return Vec::new();
+    }
+    let all_same = clique.iter().enumerate().all(|(i, &u)| {
+        clique.iter().skip(i + 1).all(|&v| {
+            graph
+                .edge_between(u, v)
+                .is_some_and(|e| e.rows == seed_edge.rows)
+        })
+    });
+    if all_same {
+        seed_edge.rows.clone()
+    } else {
+        Vec::new()
+    }
+}
+
 fn build_clique_cut(
     env: &separate::SeparationEnv<'_>,
     clique: &[graph::BinaryLiteral],
-    support_row: Option<model_row::Id>,
+    row_premises: &[(cut::RowPremise, i128)],
     scope: validity::Validity,
 ) -> Option<cut::Cut> {
     let mut restored = Vec::with_capacity(clique.len());
@@ -441,22 +557,27 @@ fn build_clique_cut(
     for &lit in clique {
         let (term, constant) = separate::literal_restore(lit, 1)?;
         upper = upper.checked_sub(constant)?;
-        if lit.polarity == graph::LiteralPolarity::Negative {
+        let is_neg = lit.polarity == graph::LiteralPolarity::Negative;
+        if is_neg {
             col_premises.push((
                 cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
                 1_i128,
             ));
         }
+        separate::push_local_binary_premises(
+            env.model.problem,
+            lit.column,
+            is_neg,
+            1_i128,
+            &mut col_premises,
+        );
         restored.push(term);
     }
     let deriv = exact::Derivation::new(restored, upper)?;
-    let row_premises = support_row
-        .map(|row| vec![(cut::RowPremise::problem(row, domain::Side::Upper, 1, 1), 1)])
-        .unwrap_or_default();
     let proof = cut::CutProof::combined(
         scope,
         cut::CombinedProof::new(
-            row_premises,
+            row_premises.to_vec(),
             col_premises,
             1,
             cut::RoundMode::IntegerRounded,
@@ -474,6 +595,7 @@ fn build_clique_cut(
 fn build_odd_cycle_cut(
     env: &separate::SeparationEnv<'_>,
     cycle: &[graph::BinaryLiteral],
+    row_premises: Vec<(cut::RowPremise, i128)>,
     rhs: i128,
     scope: validity::Validity,
 ) -> Option<cut::Cut> {
@@ -483,18 +605,31 @@ fn build_odd_cycle_cut(
     for &lit in cycle {
         let (term, constant) = separate::literal_restore(lit, 1)?;
         upper = upper.checked_sub(constant)?;
-        if lit.polarity == graph::LiteralPolarity::Negative {
+        let is_neg = lit.polarity == graph::LiteralPolarity::Negative;
+        if is_neg {
             col_premises.push((
                 cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
                 1_i128,
             ));
         }
+        separate::push_local_binary_premises(
+            env.model.problem,
+            lit.column,
+            is_neg,
+            1_i128,
+            &mut col_premises,
+        );
         restored.push(term);
     }
     let deriv = exact::Derivation::new(restored, upper)?;
     let proof = cut::CutProof::combined(
         scope,
-        cut::CombinedProof::new(Vec::new(), col_premises, 2, cut::RoundMode::IntegerRounded),
+        cut::CombinedProof::new(
+            row_premises,
+            col_premises,
+            2,
+            cut::RoundMode::IntegerRounded,
+        ),
     );
 
     deriv.into_cut(
@@ -508,15 +643,19 @@ fn build_odd_cycle_cut(
 fn extract_binary_packing(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
-) -> Option<(Vec<graph::BinaryLiteral>, Option<model_row::Id>)> {
+) -> Option<IndexedClique> {
     if base.derivation.len() < 2 {
         return None;
     }
     let mut lits = Vec::with_capacity(base.derivation.len());
     let mut rhs = base.derivation.upper();
+    let mut scope = base.validity;
     for (col, coeff) in base.derivation.terms() {
         if !separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             return None;
+        }
+        if !separate::is_global_binary_column(env.model.problem, col) {
+            scope = separate::join_validity(scope, env.scope.validity, env.scope.lineage)?;
         }
         if coeff == 1 {
             lits.push(graph::BinaryLiteral::new(
@@ -536,10 +675,195 @@ fn extract_binary_packing(
     if rhs != 1 {
         return None;
     }
-    let row_id = match base.rows.first() {
-        Some((cut::RowPremise::Problem { row, .. }, _)) => Some(*row),
-        _ => None,
-    };
 
-    Some((lits, row_id))
+    Some(IndexedClique {
+        members: lits,
+        rows: base.rows.clone(),
+        validity: scope,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+    use milp_core::space::{node as space_node, validity};
+    use milp_lp::node::view as lp_view;
+    use milp_lp::structure::{self, graph};
+
+    use crate::{cut, separate};
+
+    #[test]
+    fn clique_pass1_joins_node_validity_and_records_local_binary_premises() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x2 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+
+        let mut stores = structure::Structure::new();
+        let l0 = graph::BinaryLiteral::new(x0, graph::LiteralPolarity::Positive);
+        let l1 = graph::BinaryLiteral::new(x1, graph::LiteralPolarity::Positive);
+        let l2 = graph::BinaryLiteral::new(x2, graph::LiteralPolarity::Positive);
+        stores.cliques.insert(graph::CliqueRecord::new(
+            vec![l0, l1, l2],
+            graph::CliqueSense::AtMostOne,
+            Some(r0),
+            prob.validity(),
+        ));
+
+        let bin_bounds = domain::Bounds::new(0, 1).unwrap();
+        let side = lp_view::BoundSides::new(
+            bin_bounds,
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![side, side, side];
+        let row_bounds = domain::Bounds::new(-domain::BOUND_LIMIT, 1).unwrap();
+        let rside = lp_view::BoundSides::new(
+            row_bounds,
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        );
+        let row_sides = vec![rside];
+        let point = [0.5_f64, 0.4_f64, 0.3_f64];
+
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 4));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 4));
+        let mut scope = separate::SeparationScope::root(node_scope, level::Id::new(0));
+        scope.lineage = Some(&lin);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+
+        let res = separate::clique::separate(&env, &[]);
+        assert_eq!(res.cuts.len(), 1);
+        let c = res.cuts.first().expect("clique cut");
+        assert_eq!(c.proof().validity(), node_scope);
+        let comb = c.proof().as_combined().expect("combined proof");
+        assert!(
+            comb.rows
+                .iter()
+                .any(|(p, _)| matches!(p, cut::RowPremise::Problem { row: rid, .. } if *rid == r0)),
+            "Pass 1 clique cut must record support row premise r0: {:?}",
+            comb.rows
+        );
+        for col in [x0, x1, x2] {
+            assert!(
+                comb.columns
+                    .iter()
+                    .any(|(p, _)| p.column == col && p.side == domain::Side::Upper && p.value == 1),
+                "expected local binary Upper(1) premise on {col:?}: {:?}",
+                comb.columns
+            );
+        }
+    }
+
+    #[test]
+    fn clique_odd_cycle_records_cycle_row_premises_and_node_validity() {
+        let mut pb = builder::Builder::new();
+        let vars: Vec<milp_core::model::column::Id> = (0..5)
+            .map(|_| {
+                pb.add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for i in 0..5 {
+            let u = *vars.get(i).unwrap();
+            let v = *vars.get((i + 1) % 5).unwrap();
+            let r = pb
+                .add_row(row::Row::at_most(
+                    vec![(u, 1), (v, 1)],
+                    1,
+                    row::Origin::Model(row::Tag::new(u32::try_from(i).unwrap())),
+                ))
+                .unwrap();
+            rows.push(r);
+        }
+        let prob = Arc::new(pb.build());
+
+        let mut stores = structure::Structure::new();
+        for (i, &r) in rows.iter().enumerate() {
+            let u = *vars.get(i).unwrap();
+            let v = *vars.get((i + 1) % 5).unwrap();
+            let lu = graph::BinaryLiteral::new(u, graph::LiteralPolarity::Positive);
+            let lv = graph::BinaryLiteral::new(v, graph::LiteralPolarity::Positive);
+            stores.cliques.insert(graph::CliqueRecord::new(
+                vec![lu, lv],
+                graph::CliqueSense::AtMostOne,
+                Some(r),
+                prob.validity(),
+            ));
+        }
+
+        let bin_bounds = domain::Bounds::new(0, 1).unwrap();
+        let side = lp_view::BoundSides::new(
+            bin_bounds,
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![side; 5];
+        let row_bounds = domain::Bounds::new(-domain::BOUND_LIMIT, 1).unwrap();
+        let rside = lp_view::BoundSides::new(
+            row_bounds,
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        );
+        let row_sides = vec![rside; 5];
+        let point = [0.45_f64; 5];
+
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 5));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 5));
+        let mut scope = separate::SeparationScope::root(node_scope, level::Id::new(0));
+        scope.lineage = Some(&lin);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let res = separate::clique::separate(&env, &bases);
+        let odd_cut = res
+            .cuts
+            .iter()
+            .find(|c| {
+                c.proof()
+                    .as_combined()
+                    .is_some_and(|comb| comb.divisor == 2 && c.terms().len() == 5)
+            })
+            .expect("expected violated 5-cycle odd-cycle cut");
+        assert_eq!(odd_cut.proof().validity(), node_scope);
+        let comb = odd_cut.proof().as_combined().expect("combined proof");
+        for &expected_row in &rows {
+            assert!(
+                comb.rows.iter().any(|(p, _)| matches!(
+                    p,
+                    cut::RowPremise::Problem { row: rid, .. } if *rid == expected_row
+                )),
+                "odd-cycle cut must include edge row premise {expected_row:?}: {:?}",
+                comb.rows
+            );
+        }
+    }
 }

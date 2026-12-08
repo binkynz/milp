@@ -6,9 +6,12 @@ use std::sync::Arc;
 use milp_core::model::{builder, column, level, row};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
+use milp_exact::number;
 use milp_lp::{node as lp_node, solver as lp_solver};
 
+use crate::config;
 use crate::node::{conflict, learn, trail};
+use crate::solve;
 
 #[test]
 fn clause_store_normalizes_propagates_and_respects_level_validity() {
@@ -449,4 +452,481 @@ fn farkas_with_cut_multiplier_and_row_to_clause_respects_validity() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn continuous_premise_4var_counterexample_resolves_to_discrete_clause_and_never_prunes_feasible() {
+    let mut b = builder::Builder::new();
+    let b1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let b2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b
+        .add_column(column::Column::bounded(0, 2, column::Integrality::Continuous).unwrap())
+        .unwrap();
+
+    // 2*b2 + 2*z >= 2
+    let r0 = b
+        .add_row(row::Row::at_least(
+            vec![(b2, 2), (z, 2)],
+            2,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+    // 2*z - b1 - 2*y <= 1
+    let r1 = b
+        .add_row(row::Row::at_most(
+            vec![(z, 2), (b1, -1), (y, -2)],
+            1,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+    // b1 - y >= 0
+    let r2 = b
+        .add_row(row::Row::at_least(
+            vec![(b1, 1), (y, -1)],
+            0,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+    // 2*z + 2*b1 >= 1
+    b.add_row(row::Row::at_least(
+        vec![(z, 2), (b1, 2)],
+        1,
+        row::Origin::Model(row::Tag::new(3)),
+    ))
+    .unwrap();
+    // Unique optimum is (b1, b2, y, z) = (0, 1, 0, 0.5) with objective 1; any solution with
+    // b1 = 1 has objective >= 10.
+    let obj = b.objective(vec![(b1, 10), (b2, 1), (y, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    assert_eq!(
+        trail::Literal::new(z, domain::Side::Lower, 1).negated_if_integer(&problem),
+        None
+    );
+    assert_eq!(
+        trail::Literal::new(b1, domain::Side::Lower, 1).negated_if_integer(&problem),
+        Some(trail::Literal::new(b1, domain::Side::Upper, 0))
+    );
+
+    // Depth 1: branch b2 <= 0 -> r0 propagates continuous premise z >= 1.
+    // Depth 2: branch b1 <= 0 -> r2 propagates y <= 0, causing contradiction on r1.
+    // 1-UIP resolution must resolve continuous z >= 1 back through r0 at depth 1 and emit
+    // (b1 >= 1) OR (b2 >= 1), never an invalid discrete negation (z <= 0).
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        b2,
+        domain::Side::Upper,
+        0,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        z,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Propagation { row: r0 },
+        problem.validity(),
+    );
+    tr.tighten(
+        b1,
+        domain::Side::Upper,
+        0,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        y,
+        domain::Side::Upper,
+        0,
+        2,
+        trail::TrailReason::Propagation { row: r2 },
+        problem.validity(),
+    );
+
+    let mut store = conflict::ConflictClauseStore::default();
+    let outcome = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &tr,
+        learn::ConflictSeed::Row(r1),
+        2,
+        level::Id::new(0),
+        &mut store,
+        &BTreeSet::new(),
+    );
+    let cid = outcome
+        .learned_clause
+        .expect("resolvable continuous premise should yield integer conflict clause");
+    assert_eq!(outcome.lbd, 2);
+    let learned = store.get(cid).expect("learned binary clause stored");
+    assert!(
+        learned.literals.iter().all(|lit| lit.column != z),
+        "learned clause must never contain continuous column z: {:?}",
+        learned.literals
+    );
+    assert_eq!(
+        learned.literals,
+        vec![
+            trail::Literal::new(b1, domain::Side::Lower, 1),
+            trail::Literal::new(b2, domain::Side::Lower, 1),
+        ]
+    );
+
+    // Confirm propagation with the learned clause does not falsify or prune (0, 1, 0, 0.5).
+    let mut check_trail = trail::DomainTrail::from_problem(&problem);
+    check_trail.tighten(
+        b1,
+        domain::Side::Upper,
+        0,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    check_trail.tighten(
+        b2,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let prop = store.propagate(
+        &mut check_trail,
+        level::Id::new(0),
+        Some(&space_node::Lineage::default()),
+        2,
+        64,
+    );
+    assert!(matches!(
+        prop,
+        conflict::ClausePropagationOutcome::Holds { tightened: 0, .. }
+    ));
+    assert_eq!(
+        check_trail.bounds(z).map(|b| (b.lower(), b.upper())),
+        Some((0, 2))
+    );
+
+    // Unresolvable continuous premise must abort discrete clause learning safely.
+    let mut unresolvable_trail = trail::DomainTrail::from_problem(&problem);
+    unresolvable_trail.tighten(
+        z,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    unresolvable_trail.tighten(
+        b1,
+        domain::Side::Upper,
+        0,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    unresolvable_trail.tighten(
+        y,
+        domain::Side::Upper,
+        0,
+        2,
+        trail::TrailReason::Propagation { row: r2 },
+        problem.validity(),
+    );
+    let aborted = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &unresolvable_trail,
+        learn::ConflictSeed::Row(r1),
+        2,
+        level::Id::new(0),
+        &mut store,
+        &BTreeSet::new(),
+    );
+    assert_eq!(aborted.learned_clause, None);
+    assert!(aborted.learned_columns.is_empty());
+
+    // End-to-end MIP solve must prove optimality at (0, 1, 0, 0.5) with objective 1.
+    let prob_arc = Arc::new(problem);
+    let solved = solve::solve(Arc::clone(&prob_arc), &config::EngineConfig::default()).unwrap();
+    assert_eq!(solved.verdict(), solve::LevelVerdict::Optimal);
+    let inc = solved
+        .incumbent()
+        .expect("feasible optimum (0, 1, 0, 0.5) must be found");
+    assert_eq!(inc.candidate.active_value, number::Rational::from(1));
+    assert_eq!(
+        inc.candidate.values,
+        vec![
+            number::Rational::from(0),
+            number::Rational::from(1),
+            number::Rational::from(0),
+            number::Rational::new(1, 2).unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn farkas_row_and_probe_lbd_count_distinct_decision_levels() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let w = b
+        .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+        .unwrap();
+    // Root-slack row so x0 + x1 + x2 <= 2 is only violated when all three are 1.
+    b.add_row(row::Row::at_most(
+        vec![(x0, 1), (x1, 1), (x2, 1)],
+        3,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    // Row violated when w >= 2 and x1 >= 1: x1 + w <= 2.
+    let r_w = b
+        .add_row(row::Row::at_most(
+            vec![(x1, 1), (w, 1)],
+            2,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+    let obj = b
+        .objective(vec![(x0, 1), (x1, 1), (x2, 1), (w, 1)])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = Arc::new(b.build());
+
+    // Build an LP infeasible under cut x0 + x1 + x2 <= 2 and bounds x0 >= 1, x1 >= 1, x2 >= 1.
+    let mut nlp =
+        lp_node::NodeLp::new(Arc::clone(&problem), lp_solver::LpOptions::default()).unwrap();
+    nlp.append_cut(
+        &[(x0, 1), (x1, 1), (x2, 1)],
+        2,
+        problem.validity(),
+        row_origin::RowRef::Conflict(row_origin::ConflictRef::new(0)),
+    )
+    .unwrap();
+    nlp.tighten(x0, domain::Side::Lower, 1).unwrap();
+    nlp.tighten(x1, domain::Side::Lower, 1).unwrap();
+    nlp.tighten(x2, domain::Side::Lower, 1).unwrap();
+
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let lp_out = nlp
+        .solve_with_cancel(lp_node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+    let lp_node::NodeOutcome::Infeasible { farkas } = lp_out else {
+        panic!("expected infeasible LP from 3-literal conflict cut");
+    };
+    let active_cuts = nlp.active_cuts_list();
+    let (row, _cols) = learn::ConflictAnalyzer::analyze_farkas_with_cuts(
+        &farkas,
+        &problem,
+        level::Id::new(0),
+        &space_node::Lineage::default(),
+        16,
+        &active_cuts,
+    )
+    .unwrap();
+
+    // Trail has x0 at depth 1 and both x1, x2 at depth 2: 3 literals but only 2 distinct depths.
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        x0,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        x1,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        x2,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+
+    let from_trail =
+        learn::ConflictAnalyzer::farkas_row_to_clause_with_trail(&row, &problem, &tr, 16)
+            .expect("should convert 3-literal Farkas row against trail");
+    assert_eq!(from_trail.lits.len(), 3);
+    assert_eq!(from_trail.lbd, 2);
+
+    // Probe scenario: x0 (depth 1) & x1 (depth 2) on trail, x2 probed at depth 2 -> LBD == 2.
+    let mut probe_tr = trail::DomainTrail::from_problem(&problem);
+    probe_tr.tighten(
+        x0,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    probe_tr.tighten(
+        x1,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let probe = learn::ProbeLiteral::new(x2, domain::Side::Lower, 1, 2);
+    let from_lp_with_probe = learn::ConflictAnalyzer::farkas_row_to_clause_with_lp_with_trail(
+        &row,
+        &problem,
+        &nlp,
+        &probe_tr,
+        Some(probe),
+        16,
+    )
+    .expect("should convert LP Farkas row with probe LBD");
+    assert_eq!(from_lp_with_probe.lits.len(), 3);
+    assert_eq!(from_lp_with_probe.lbd, 2);
+
+    // Multi-depth tightening on the same column: w >= 1 (depth 1) and w >= 2 (depth 3).
+    // Row x1 + w <= 2 uses w >= 2 (established at depth 3) and x1 >= 1 (depth 2) -> LBD == 2.
+    let mut multi_tr = trail::DomainTrail::from_problem(&problem);
+    multi_tr.tighten(
+        w,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    multi_tr.tighten(
+        x1,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    multi_tr.tighten(
+        w,
+        domain::Side::Lower,
+        2,
+        3,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let mut store = conflict::ConflictClauseStore::default();
+    let multi_res = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &multi_tr,
+        learn::ConflictSeed::Row(r_w),
+        3,
+        level::Id::new(0),
+        &mut store,
+        &BTreeSet::new(),
+    );
+    assert!(multi_res.learned_clause.is_some());
+    assert_eq!(multi_res.lbd, 2);
+}
+
+#[test]
+fn conflict_clause_propagation_uses_true_asserting_decision_level() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj = b.objective(vec![(x, 1), (y, 1), (z, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let mut store = conflict::ConflictClauseStore::default();
+    // Global unit clause z <= 0 and binary clause (x <= 0) OR (y <= 0).
+    let unit_id = store
+        .insert_with_lbd(
+            vec![trail::Literal::new(z, domain::Side::Upper, 0)],
+            1,
+            problem.validity(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    let bin_id = store
+        .insert_with_lbd(
+            vec![
+                trail::Literal::new(x, domain::Side::Upper, 0),
+                trail::Literal::new(y, domain::Side::Upper, 0),
+            ],
+            2,
+            problem.validity(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+    // Branch x >= 1 at depth 1 while propagating at current node depth 3.
+    // Global unit propagation must record depth 0; watched clause propagation of y <= 0
+    // (falsified only by x >= 1 at depth 1) must record asserting depth 1, not 3.
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        x,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let prop = store.propagate(
+        &mut tr,
+        level::Id::new(0),
+        Some(&space_node::Lineage::default()),
+        3,
+        64,
+    );
+    assert!(matches!(
+        prop,
+        conflict::ClausePropagationOutcome::Holds { tightened: 2, .. }
+    ));
+
+    let z_entry = tr
+        .entries()
+        .iter()
+        .find(|e| e.column == z && e.side == domain::Side::Upper && e.new_value == 0)
+        .expect("unit clause should propagate z <= 0");
+    assert_eq!(z_entry.depth, 0);
+    assert_eq!(z_entry.reason, trail::TrailReason::Clause { id: unit_id });
+
+    let y_entry = tr
+        .entries()
+        .iter()
+        .find(|e| e.column == y && e.side == domain::Side::Upper && e.new_value == 0)
+        .expect("watched clause should propagate y <= 0");
+    assert_eq!(y_entry.depth, 1);
+    assert_eq!(y_entry.reason, trail::TrailReason::Clause { id: bin_id });
 }

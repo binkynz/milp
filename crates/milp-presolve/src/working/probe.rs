@@ -16,7 +16,7 @@ use milp_core::model::{column, row};
 
 use crate::implied;
 use crate::scheduler;
-use crate::working::row as working_row;
+use crate::working::{rewrite, row as working_row};
 
 /// Result of propagating one fixed trial branch `(column = value)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,65 +282,35 @@ impl<'a> ProbeEngine<'a> {
                     (col_bounds, col_open),
                     col_kind,
                 );
-                let mut lo = col_bounds.lower();
-                let mut hi = col_bounds.upper();
-                let mut lo_open = col_open.is_lower_open();
-                let mut hi_open = col_open.is_upper_open();
+                let mut cur_bounds = col_bounds;
+                let mut cur_open = col_open;
                 let mut updated = false;
                 for implied_side in sides.into_iter().flatten() {
                     let (side, val) = implied_side;
-                    let Ok(v) = i64::try_from(val) else {
-                        continue;
+                    let v = match rewrite::check_side_bound(cur_bounds, cur_open, side, val) {
+                        rewrite::CheckedBound::Infeasible => {
+                            early_outcome = Some(BranchOutcome::Infeasible {
+                                witness_row: Some(row::Id::new(row_slot)),
+                            });
+                            break;
+                        }
+                        rewrite::CheckedBound::Skip => continue,
+                        rewrite::CheckedBound::Apply(v) => v,
                     };
-                    match side {
-                        domain::Side::Lower => {
-                            if v > domain::Bounds::LIMIT {
-                                early_outcome = Some(BranchOutcome::Infeasible {
-                                    witness_row: Some(row::Id::new(row_slot)),
-                                });
-                                break;
-                            }
-                            if lo_open || v > lo {
-                                lo = lo.max(v);
-                                lo_open = false;
-                                updated = true;
-                            }
-                        }
-                        domain::Side::Upper => {
-                            if v < -domain::Bounds::LIMIT {
-                                early_outcome = Some(BranchOutcome::Infeasible {
-                                    witness_row: Some(row::Id::new(row_slot)),
-                                });
-                                break;
-                            }
-                            if hi_open || v < hi {
-                                hi = hi.min(v);
-                                hi_open = false;
-                                updated = true;
-                            }
-                        }
+                    if let Some((next_b, next_o)) =
+                        rewrite::narrow_box(cur_bounds, cur_open, side, v)
+                    {
+                        cur_bounds = next_b;
+                        cur_open = next_o;
+                        updated = true;
                     }
                 }
                 if early_outcome.is_some() {
                     break;
                 }
                 if updated {
-                    if lo > hi {
-                        early_outcome = Some(BranchOutcome::Infeasible {
-                            witness_row: Some(row::Id::new(row_slot)),
-                        });
-                        break;
-                    }
-                    let Ok(new_bounds) = domain::Bounds::new(lo, hi) else {
-                        early_outcome = Some(BranchOutcome::Infeasible {
-                            witness_row: Some(row::Id::new(row_slot)),
-                        });
-                        break;
-                    };
-                    let new_open = working_row::Open::new(
-                        working_row::SideFreedom::from_open(lo_open),
-                        working_row::SideFreedom::from_open(hi_open),
-                    );
+                    let new_bounds = cur_bounds;
+                    let new_open = cur_open;
                     if let Some(b) = scratch.boxes.get_mut(col_idx) {
                         *b = new_bounds;
                     }
@@ -466,6 +436,12 @@ pub(crate) fn common_branch_tightenings(
                 next_hi_open = false;
             }
         }
+        if next_hi_open && next_lo > next_hi {
+            next_hi = domain::Bounds::LIMIT;
+        }
+        if next_lo_open && next_lo > next_hi {
+            next_lo = -domain::Bounds::LIMIT;
+        }
         let next_open = working_row::Open::new(
             working_row::SideFreedom::from_open(next_lo_open),
             working_row::SideFreedom::from_open(next_hi_open),
@@ -478,4 +454,122 @@ pub(crate) fn common_branch_tightenings(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::model::{column, row};
+
+    use crate::scheduler;
+    use crate::working::{probe, row as working_row};
+
+    #[test]
+    fn probe_branch_keeps_free_column_with_wide_derived_bound_feasible() {
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+
+        // b in [0, 1], z fixed at 2^53, x in [0, +inf) (`Free` upper).
+        // Row: x - z - b >= 1 => when b = 0, x >= 2^53 + 1 (> Bounds::LIMIT).
+        // Because x is Free above, b = 0 is FEASIBLE, not Infeasible!
+        let boxes = vec![
+            domain::Bounds::new(0, 1).unwrap(),
+            domain::Bounds::fixed(domain::Bounds::LIMIT).unwrap(),
+            domain::Bounds::new(0, domain::Bounds::LIMIT).unwrap(),
+        ];
+        let opens = vec![
+            working_row::Open::new(
+                working_row::SideFreedom::Bounded,
+                working_row::SideFreedom::Bounded,
+            ),
+            working_row::Open::new(
+                working_row::SideFreedom::Bounded,
+                working_row::SideFreedom::Bounded,
+            ),
+            working_row::Open::new(
+                working_row::SideFreedom::Bounded,
+                working_row::SideFreedom::Free,
+            ),
+        ];
+        let kinds = vec![
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Continuous,
+        ];
+        let rows = vec![working_row::Row::from_model(
+            &row::Row::from_domain(
+                vec![
+                    (column::Id::new(0), -1),
+                    (column::Id::new(1), -1),
+                    (column::Id::new(2), 1),
+                ],
+                domain::Range::AtLeast(1),
+                row::Origin::Model(row::Tag::new(0)),
+            ),
+            working_row::Guard::Open,
+        )];
+        let by_column = vec![vec![(0, -1)], vec![(0, -1)], vec![(0, 1)]];
+        let engine = probe::ProbeEngine::new(&rows, &by_column, &boxes, &opens, &kinds);
+
+        let outcome = engine.probe_branch(0, 0, 128, &mut sched, None);
+        assert!(
+            matches!(outcome, probe::BranchOutcome::Feasible { .. }),
+            "wide bound on Free-upper column must remain feasible, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn probe_branch_catches_non_i64_contradiction_against_finite_bound() {
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+
+        // b in [0, 1], z in [0, 2^45], y in [0, 10].
+        // Row 0: z + 2^45 * b >= 2^45 => b = 0 forces z = 2^45.
+        // Row 1: -2^45 * z + y >= 0 => with z = 2^45, y >= 2^90 (> i64::MAX), contradicting y <= 10.
+        let coeff = 1_i64 << 45;
+        let boxes = vec![
+            domain::Bounds::new(0, 1).unwrap(),
+            domain::Bounds::new(0, coeff).unwrap(),
+            domain::Bounds::new(0, 10).unwrap(),
+        ];
+        let bounded = working_row::Open::new(
+            working_row::SideFreedom::Bounded,
+            working_row::SideFreedom::Bounded,
+        );
+        let opens = vec![bounded, bounded, bounded];
+        let kinds = vec![
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+            column::Integrality::Integer,
+        ];
+        let rows = vec![
+            working_row::Row::from_model(
+                &row::Row::from_domain(
+                    vec![(column::Id::new(0), coeff), (column::Id::new(1), 1)],
+                    domain::Range::AtLeast(coeff),
+                    row::Origin::Model(row::Tag::new(0)),
+                ),
+                working_row::Guard::Open,
+            ),
+            working_row::Row::from_model(
+                &row::Row::from_domain(
+                    vec![(column::Id::new(1), -coeff), (column::Id::new(2), 1)],
+                    domain::Range::AtLeast(0),
+                    row::Origin::Model(row::Tag::new(0)),
+                ),
+                working_row::Guard::Open,
+            ),
+        ];
+        let by_column = vec![vec![(0, coeff)], vec![(0, 1), (1, -coeff)], vec![(1, 1)]];
+        let engine = probe::ProbeEngine::new(&rows, &by_column, &boxes, &opens, &kinds);
+
+        let outcome = engine.probe_branch(0, 0, 128, &mut sched, None);
+        assert!(
+            matches!(outcome, probe::BranchOutcome::Infeasible { .. }),
+            "exact i128 contradiction exceeding i64::MAX must be detected, got {outcome:?}"
+        );
+    }
 }

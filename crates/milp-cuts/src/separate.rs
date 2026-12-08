@@ -32,7 +32,7 @@ use milp_core::domain;
 use milp_core::model::{column as model_col, level as model_level, problem, row as model_row};
 use milp_core::space::{node as space_node, validity};
 use milp_lp::node::{self as lp_node, view as lp_view};
-use milp_lp::structure::{self, graph};
+use milp_lp::structure::{self, graph, tables};
 
 use crate::{cut, exact, settings};
 
@@ -492,6 +492,245 @@ pub(crate) fn is_binary_column(
     };
 
     sides.exact_lower() == Some(0) && sides.exact_upper() == Some(1)
+}
+
+pub(crate) fn is_global_binary_column(problem: &problem::MipProblem, col: model_col::Id) -> bool {
+    let Some(info) = problem.columns().get(col) else {
+        return false;
+    };
+
+    info.integrality() == model_col::Integrality::Integer
+        && info.lower() == model_col::Side::Finite(0)
+        && info.upper() == model_col::Side::Finite(1)
+}
+
+pub(crate) fn column_bound_is_global(
+    problem: &problem::MipProblem,
+    col: model_col::Id,
+    side: domain::Side,
+    value: i64,
+) -> bool {
+    let Some(info) = problem.columns().get(col) else {
+        return false;
+    };
+    match side {
+        domain::Side::Lower => info.lower() == model_col::Side::Finite(value),
+        domain::Side::Upper => info.upper() == model_col::Side::Finite(value),
+    }
+}
+
+pub(crate) fn push_local_binary_premises(
+    problem: &problem::MipProblem,
+    col: model_col::Id,
+    skip_upper: bool,
+    weight: i128,
+    out: &mut Vec<(cut::ColumnPremise, i128)>,
+) {
+    let Some(info) = problem.columns().get(col) else {
+        return;
+    };
+    if info.integrality() != model_col::Integrality::Integer || weight <= 0 {
+        return;
+    }
+    if info.lower() != model_col::Side::Finite(0) {
+        out.push((cut::ColumnPremise::new(col, domain::Side::Lower, 0), weight));
+    }
+    if !skip_upper && info.upper() != model_col::Side::Finite(1) {
+        out.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), weight));
+    }
+}
+
+fn scale_vub_rows(
+    rows: &[(cut::RowPremise, i128)],
+    scale: i128,
+) -> Option<Vec<(cut::RowPremise, i128)>> {
+    if scale <= 0 {
+        return None;
+    }
+    if scale == 1 {
+        return Some(rows.to_vec());
+    }
+    let [(premise, weight)] = rows else {
+        return None;
+    };
+    if *weight != 1 {
+        return None;
+    }
+    let cut::RowPremise::Problem {
+        row,
+        side,
+        divisor: 1,
+        value,
+    } = *premise
+    else {
+        return None;
+    };
+    if i128::from(value) % scale != 0 {
+        return None;
+    }
+    let div_i64 = i64::try_from(scale).ok()?;
+    let scaled_val = i64::try_from(i128::from(value) / scale).ok()?;
+
+    Some(vec![(
+        cut::RowPremise::problem(row, side, div_i64, scaled_val),
+        1,
+    )])
+}
+
+fn match_vub_derivation(deriv: &exact::Derivation, vub: tables::VubEntry) -> Option<i128> {
+    if deriv.len() != 2 || vub.variable == vub.binary {
+        return None;
+    }
+    let a_var = deriv.coefficient(vub.variable);
+    let a_bin = deriv.coefficient(vub.binary);
+    if a_var <= 0 || a_var.checked_mul(vub.factor) != a_bin.checked_neg() {
+        return None;
+    }
+    if deriv.upper() != a_var.checked_mul(vub.offset)? {
+        return None;
+    }
+
+    Some(a_var)
+}
+
+fn global_row_sides(row_def: &model_row::Row) -> lp_view::BoundSides {
+    let (lo, hi) = row_def.bounds();
+    let bounds = domain::Bounds::new(
+        lo.unwrap_or(-domain::BOUND_LIMIT),
+        hi.unwrap_or(domain::BOUND_LIMIT),
+    )
+    .unwrap_or(domain::Bounds::ZERO);
+    let lo_auth = if lo.is_some() {
+        lp_view::SideAuthority::Exact
+    } else {
+        lp_view::SideAuthority::Steering
+    };
+    let hi_auth = if hi.is_some() {
+        lp_view::SideAuthority::Exact
+    } else {
+        lp_view::SideAuthority::Steering
+    };
+
+    lp_view::BoundSides::new(bounds, lo_auth, hi_auth)
+}
+
+pub(crate) fn find_vub_row_premise(
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    vub: tables::VubEntry,
+) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    for base in bases {
+        if let Some(a_var) = match_vub_derivation(&base.derivation, vub)
+            && let Some(rows) = scale_vub_rows(&base.rows, a_var)
+        {
+            return Some((rows, base.validity));
+        }
+    }
+
+    for (row_id, row_def) in env.model.problem.rows().iter() {
+        if !matches!(row_def.origin(), model_row::Origin::Model(_)) {
+            continue;
+        }
+        let has_var = row_def.terms().iter().any(|&(c, _)| c == vub.variable);
+        let has_bin = row_def.terms().iter().any(|&(c, _)| c == vub.binary);
+        if !has_var || !has_bin {
+            continue;
+        }
+        let (glob_lo, glob_hi) = row_def.bounds();
+        let (sides, from_local) = match env.relaxation.row_sides.get(row_id.slot()).copied() {
+            Some(s) => (s, true),
+            None => (global_row_sides(row_def), false),
+        };
+        for side in [domain::Side::Upper, domain::Side::Lower] {
+            let Some((deriv, val)) =
+                exact::Derivation::of_problem_row(env.model.problem, row_id, side, sides)
+            else {
+                continue;
+            };
+            let Some(a_var) = match_vub_derivation(&deriv, vub) else {
+                continue;
+            };
+            let raw = vec![(cut::RowPremise::problem(row_id, side, 1, val), 1)];
+            let Some(rows) = scale_vub_rows(&raw, a_var) else {
+                continue;
+            };
+            let matches_global = match side {
+                domain::Side::Upper => glob_hi == Some(val),
+                domain::Side::Lower => glob_lo == Some(val),
+            };
+            let premise_validity = if from_local && !matches_global {
+                join_validity(vub.validity, env.scope.validity, env.scope.lineage)?
+            } else {
+                vub.validity
+            };
+
+            return Some((rows, premise_validity));
+        }
+    }
+
+    None
+}
+
+pub(crate) fn row_premises_from_support(
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    support_row: model_row::Id,
+    lits: &[graph::BinaryLiteral],
+) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    let matches_lits = |deriv: &exact::Derivation| {
+        lits.iter().all(|lit| {
+            let c = deriv.coefficient(lit.column);
+            match lit.polarity {
+                graph::LiteralPolarity::Positive => c > 0,
+                graph::LiteralPolarity::Negative => c < 0,
+                _ => false,
+            }
+        })
+    };
+
+    for base in bases {
+        if base
+            .rows
+            .iter()
+            .any(|(p, _)| matches!(p, cut::RowPremise::Problem { row, .. } if *row == support_row))
+            && matches_lits(&base.derivation)
+        {
+            return Some((base.rows.clone(), base.validity));
+        }
+    }
+
+    let row_def = env.model.problem.rows().get(support_row)?;
+    let (glob_lo, glob_hi) = row_def.bounds();
+    let (sides, from_local) = match env.relaxation.row_sides.get(support_row.slot()).copied() {
+        Some(s) => (s, true),
+        None => (global_row_sides(row_def), false),
+    };
+    for side in [domain::Side::Upper, domain::Side::Lower] {
+        let Some((deriv, val)) =
+            exact::Derivation::of_problem_row(env.model.problem, support_row, side, sides)
+        else {
+            continue;
+        };
+        if !matches_lits(&deriv) {
+            continue;
+        }
+        let matches_global = match side {
+            domain::Side::Upper => glob_hi == Some(val),
+            domain::Side::Lower => glob_lo == Some(val),
+        };
+        let row_validity = if from_local && !matches_global {
+            env.scope.validity
+        } else {
+            env.model.problem.validity()
+        };
+
+        return Some((
+            vec![(cut::RowPremise::problem(support_row, side, 1, val), 1)],
+            row_validity,
+        ));
+    }
+
+    None
 }
 
 pub(crate) fn literal_value(lit: graph::BinaryLiteral, point: &[f64]) -> f64 {

@@ -1,5 +1,6 @@
 use crate::dual::{
-    self, iteration, perturbation, pricing, pricing_weight as weight, retry, tests as core,
+    self, iteration, perturbation, pricing, pricing_weight as weight, recovery, retry,
+    tests as core,
 };
 use crate::engine::{settings, tolerance};
 use crate::index::Key as _;
@@ -851,4 +852,171 @@ fn escalating_to_strict_refactors_stale_inverse() {
         dual.session.strictness,
         crate::dual::session::Strictness::Strict
     );
+}
+
+#[test]
+fn tabu_clear_once_and_start_after_blocked_shortlist_never_trip_pricing_choose_list() {
+    const ROWS: usize = 300;
+    let mut builder = builder::Builder::new();
+    let cols: Vec<_> = (0..ROWS)
+        .map(|_| builder.column(fixture::bounds(0, 10)).unwrap())
+        .collect();
+    for (idx, &col) in cols.iter().enumerate() {
+        let lower = if idx == 0 {
+            10
+        } else {
+            i64::try_from(1 + (idx % 5)).unwrap()
+        };
+        builder
+            .row(fixture::terms([(col, 1)]), row::Range::AtLeast(lower))
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms(cols.iter().map(|&col| (col, 1))))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let settings = settings::Settings {
+        perturbation: settings::Perturbation::Off,
+        dual: settings::DualRules {
+            chuzr: settings::Chuzr::Gauged,
+            ..settings::DualRules::default()
+        },
+        ..settings::Settings::default()
+    };
+    let allowance =
+        crate::state::domain::Allowance::Loose(tolerance::Tolerances::default().feasibility.primal);
+
+    // Scenario 1: Block the highest-scoring row (row 0), build a shortlist over rows 1..300
+    // excluding row 0, then reset recovery via `Dual::start` and `Dual::resume`.
+    let mut state1 = state::State::slack(&model, &scaling);
+    let mut dual1 = dual::Dual::new(&scaling, settings);
+    let mut counters = counter::Counters::default();
+    dual1.begin(solve::Pivots::new(1_000), None);
+    dual1
+        .start(&mut state1, &scaling, &mut counters, None)
+        .unwrap();
+    let pos0 = slot::Position::from_slot(0);
+    dual1.step.recovery.forbid(crate::dual::pivot::Change::new(
+        pos0,
+        slot::Var::from_slot(0),
+    ));
+    let first = match dual1
+        .step
+        .recovery
+        .next(&mut dual1.basis, &state1, allowance)
+        .unwrap()
+    {
+        recovery::Next::Leave { leaving, .. } => leaving,
+        recovery::Next::Stop => panic!("expected row 0 to leave before blocking"),
+    };
+    assert_eq!(first.position, pos0);
+    // Running the iteration blocks row 0 because its sole entering choice is tabu.
+    assert_eq!(
+        dual1
+            .iteration()
+            .run(
+                &mut state1,
+                &scaling,
+                &mut counters,
+                first,
+                recovery::Attempt::First,
+                None,
+            )
+            .unwrap(),
+        None
+    );
+    assert!(dual1.step.recovery.blocked());
+    // Next `choose` builds the CHUZR shortlist while row 0 is excluded, picking a lower-score row.
+    let second = match dual1
+        .step
+        .recovery
+        .next(&mut dual1.basis, &state1, allowance)
+        .unwrap()
+    {
+        recovery::Next::Leave { leaving, .. } => leaving,
+        recovery::Next::Stop => panic!("expected non-blocked row to leave"),
+    };
+    assert_ne!(second.position, pos0);
+
+    // Simulating a held basis resumed on a fresh recovery state must discard the tainted shortlist.
+    let mut resumed = dual::Dual::new(&scaling, settings);
+    resumed.resume(&dual1);
+    resumed.begin(solve::Pivots::new(1_000), None);
+    resumed
+        .start(&mut state1, &scaling, &mut counters, None)
+        .unwrap();
+    let after_resume = resumed
+        .step
+        .recovery
+        .choose(&mut resumed.basis, &state1, allowance)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_resume.position, pos0);
+
+    // Restarting `dual1` directly clears recovery exclusions and invalidates the shortlist.
+    dual1.begin(solve::Pivots::new(1_000), None);
+    dual1
+        .start(&mut state1, &scaling, &mut counters, None)
+        .unwrap();
+    let after_restart = dual1
+        .step
+        .recovery
+        .choose(&mut dual1.basis, &state1, allowance)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_restart.position, pos0);
+
+    // Scenario 2: Block all 300 rows so `recovery.next()` triggers `tabu.clear_once()`, invalidates
+    // any shortlist state, re-selects row 0, and solves to optimality.
+    let mut state2 = state::State::slack(&model, &scaling);
+    let mut dual2 = dual::Dual::new(&scaling, settings);
+    dual2.begin(solve::Pivots::new(2_000), None);
+    dual2
+        .start(&mut state2, &scaling, &mut counters, None)
+        .unwrap();
+    for slot in 0..ROWS {
+        let slot_u32 = u32::try_from(slot).unwrap();
+        dual2.step.recovery.forbid(crate::dual::pivot::Change::new(
+            slot::Position::from_slot(slot_u32),
+            slot::Var::from_slot(slot_u32),
+        ));
+    }
+    for _ in 0..ROWS {
+        let recovery::Next::Leave { leaving, attempt } = dual2
+            .step
+            .recovery
+            .next(&mut dual2.basis, &state2, allowance)
+            .unwrap()
+        else {
+            panic!("expected leaving row before all 300 rows are blocked");
+        };
+        assert_eq!(
+            dual2
+                .iteration()
+                .run(&mut state2, &scaling, &mut counters, leaving, attempt, None)
+                .unwrap(),
+            None
+        );
+    }
+    assert!(dual2.step.recovery.blocked());
+
+    let recovered = dual2
+        .step
+        .recovery
+        .next(&mut dual2.basis, &state2, allowance)
+        .unwrap();
+    match recovered {
+        recovery::Next::Leave { leaving, attempt } => {
+            assert_eq!(leaving.position, pos0);
+            assert_eq!(attempt, recovery::Attempt::First);
+        }
+        recovery::Next::Stop => panic!("tabu.clear_once() should have unblocked row 0"),
+    }
+    assert!(!dual2.step.recovery.blocked());
+
+    let exit = dual2
+        .iterate(&mut state2, &scaling, &mut counters, None)
+        .unwrap();
+    assert_eq!(exit, iteration::Exit::Optimal);
 }

@@ -61,7 +61,8 @@ pub(super) fn read_row_activity(
             }
             let (exact_lower, exact_upper) = if ctx.env.control.settings.gomory.fractions.scope
                 == settings::GomoryScope::Level
-                && ctx.env.scope.lineage.is_some()
+                && (ctx.env.scope.validity.region() != validity::Region::Global
+                    || ctx.env.scope.lineage.is_some())
                 && matches!(row_def.origin(), model_row::Origin::Model(_))
             {
                 let (lo, hi) = row_def.bounds();
@@ -127,10 +128,20 @@ pub(super) fn determine_var_shift(
         gomory::TableauVar::Column(col) => {
             let (lo, hi) = if ctx.env.control.settings.gomory.fractions.scope
                 == settings::GomoryScope::Level
-                && ctx.env.scope.lineage.is_some()
+                && (ctx.env.scope.validity.region() != validity::Region::Global
+                    || ctx.env.scope.lineage.is_some())
             {
                 let col_def = ctx.env.model.problem.columns().get(col)?;
-                (col_def.lower().finite(), col_def.upper().finite())
+                (
+                    col_def
+                        .lower()
+                        .finite()
+                        .filter(|&v| domain::Bounds::admits(i128::from(v))),
+                    col_def
+                        .upper()
+                        .finite()
+                        .filter(|&v| domain::Bounds::admits(i128::from(v))),
+                )
             } else {
                 let sides = ctx.env.relaxation.col_sides.get(col.slot())?;
                 (sides.exact_lower(), sides.exact_upper())

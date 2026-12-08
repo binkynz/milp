@@ -412,6 +412,12 @@ pub(crate) fn handle_optimal_root_lp(
             &data.reduced_costs,
         );
     }
+    if let Some(pol) =
+        polish_root_runner_dual_bound(spec, st, runner, tightened_sb.as_ref(), cancel_atomic)
+        && tightened_sb.as_ref().is_none_or(|cur| &pol > cur)
+    {
+        tightened_sb = Some(pol);
+    }
     if let Some(ref sb) = tightened_sb {
         st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
         st.shared.state.metrics.set_root_dual_bound(sb.clone());
@@ -584,6 +590,23 @@ pub(crate) fn handle_optimal_root_lp(
                 res.witnesses.warm_start.crossover = st.root.warm.crossover;
                 return Ok(Some(res));
             }
+            if let Some(ref inc_obj) = st.shared.state.incumbent_objective().cloned()
+                && tightened_sb.as_ref().is_some_and(|sb| {
+                    !level_state::bound_closes_incumbent(&st.shared.ctx, sb, inc_obj)
+                })
+                && let Some(pol) = polish_root_runner_dual_bound(
+                    spec,
+                    st,
+                    runner,
+                    tightened_sb.as_ref(),
+                    cancel_atomic,
+                )
+                && tightened_sb.as_ref().is_none_or(|cur| &pol > cur)
+            {
+                tightened_sb = Some(pol.clone());
+                root_node.bound.lower = root_node.bound.lower.clone().max(Some(pol.clone()));
+                st.shared.state.metrics.set_root_dual_bound(pol);
+            }
             if let Some(ref sb) = tightened_sb
                 && let Some(ref inc_obj) = st.shared.state.incumbent_objective().cloned()
                 && level_state::bound_closes_incumbent(&st.shared.ctx, sb, inc_obj)
@@ -692,6 +715,17 @@ pub(crate) fn handle_optimal_root_lp(
                         &slot.state.relaxation.trail,
                     )
                 });
+                let cand_lb = next_sb
+                    .as_ref()
+                    .map(|sb| st.shared.ctx.objective.cutoff_config.bound_from_safe(sb))
+                    .max(root_node.bound.lower.clone());
+                let polished_lb = polish_root_slot_dual_bound(
+                    spec,
+                    st,
+                    &mut slot,
+                    cand_lb.as_ref(),
+                    cancel_atomic,
+                );
                 drop(slot);
                 st.shared
                     .cache
@@ -708,15 +742,18 @@ pub(crate) fn handle_optimal_root_lp(
                         &reduced_costs,
                     );
                 }
-                if let Some(sb) = &next_sb {
-                    let tightened = st.shared.ctx.objective.cutoff_config.bound_from_safe(sb);
+                let next_tightened = next_sb
+                    .as_ref()
+                    .map(|sb| st.shared.ctx.objective.cutoff_config.bound_from_safe(sb))
+                    .max(polished_lb);
+                if let Some(tightened) = next_tightened {
                     root_node.bound.lower =
                         root_node.bound.lower.clone().max(Some(tightened.clone()));
                     st.shared
                         .state
                         .metrics
                         .set_root_dual_bound(tightened.clone());
-                    tightened_sb = Some(tightened);
+                    tightened_sb = tightened_sb.max(Some(tightened));
                 }
                 root_node.bound.estimate = next_obj;
                 st.root.warm.basis = next_basis;
@@ -729,6 +766,7 @@ pub(crate) fn handle_optimal_root_lp(
 
     if cfg.relaxation.cuts.policy.enabled.is_on()
         && !cfg.runtime.certified.is_on()
+        && !level_state::is_gap_closed(st)
         && tightened_sb.is_some()
         && !root_cands.as_ref().is_some_and(Vec::is_empty)
         && let Some(cut_early) =
@@ -755,6 +793,9 @@ pub(crate) fn handle_optimal_root_lp(
         .state
         .commit_epoch_barrier(vec![root_out], &st.shared.ctx, cfg);
     level_state::emit_progress(spec, st, runtime);
+    if !cfg.runtime.certified.is_on() && level_state::is_gap_closed(st) {
+        return Ok(Some(build_optimal_root_result(st)));
+    }
 
     if !cfg.runtime.certified.is_on()
         && !level_state::is_gap_closed(st)
@@ -800,4 +841,59 @@ pub(crate) fn build_optimal_root_result(st: &level_state::LevelState) -> solve::
     res.witnesses.warm_start.crossover = st.root.warm.crossover;
     level_state::populate_optimal_face_fixings(st, &mut res);
     res
+}
+
+pub(crate) fn polish_root_slot_dual_bound(
+    spec: &solve::LevelSpec,
+    st: &level_state::LevelState,
+    slot: &mut barrier::WorkerSlot,
+    current_lb: Option<&number::Rational>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Option<number::Rational> {
+    let pol = eval::polish_optimal_dual_bound(
+        &mut slot.state.relaxation.node_lp,
+        st.shared.ctx.objective.cutoff_config,
+        spec.execution.cfg.runtime.certified,
+        st.shared.state.incumbent_objective(),
+        current_lb,
+        &mut slot.state.runtime.clock,
+        cancel_atomic,
+    );
+    if pol.spent_raw > 0 {
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootLp, pol.spent_raw);
+        slot.state.pending.metrics.work.node_lp_raw = slot
+            .state
+            .pending
+            .metrics
+            .work
+            .node_lp_raw
+            .saturating_add(pol.spent_raw);
+    }
+
+    pol.polished_lb
+}
+
+pub(crate) fn polish_root_runner_dual_bound(
+    spec: &solve::LevelSpec,
+    st: &level_state::LevelState,
+    runner: &barrier::BarrierRunner,
+    current_lb: Option<&number::Rational>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Option<number::Rational> {
+    if !eval::should_polish_dual_bound(
+        spec.execution.cfg.runtime.certified,
+        st.shared.state.incumbent_objective(),
+        current_lb,
+    ) {
+        return None;
+    }
+    let slot_arc = runner.slots.first()?;
+    let mut slot = slot_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    polish_root_slot_dual_bound(spec, st, &mut slot, current_lb, cancel_atomic)
 }

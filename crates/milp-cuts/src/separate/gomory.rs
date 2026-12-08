@@ -519,12 +519,19 @@ fn derive_gmi_cut(
         if !ok {
             continue;
         }
-        // Record base row multipliers in provenance as well.
+        // Record base row multipliers in provenance using post-sign, post-k effective multipliers.
         for &(origin, mult) in &multipliers {
+            let Some(eff_mult) = i128::from(mult)
+                .checked_mul(sign)
+                .and_then(|v| v.checked_mul(k))
+            else {
+                ok = false;
+                break;
+            };
             if let Some(act) = activities.get(&origin) {
                 match origin {
                     lp_cuts::NodeRowOrigin::Problem(row_id) => {
-                        let premise = if mult >= 0 {
+                        let premise = if eff_mult >= 0 {
                             act.exact_upper
                                 .map(|val| (domain::Side::Upper, val))
                                 .or_else(|| act.exact_lower.map(|val| (domain::Side::Lower, val)))
@@ -536,19 +543,22 @@ fn derive_gmi_cut(
                         if let Some((side, val)) = premise {
                             local_row_premises.push((
                                 cut::RowPremise::problem(row_id, side, act.divisor, val),
-                                i128::from(mult.abs()),
+                                eff_mult.abs(),
                             ));
                         }
                     }
                     lp_cuts::NodeRowOrigin::Cut(rref) => {
                         if let Some(val) = act.exact_upper {
                             local_row_premises
-                                .push((cut::RowPremise::cut(rref, val), i128::from(mult.abs())));
+                                .push((cut::RowPremise::cut(rref, val), eff_mult.abs()));
                         }
                     }
                     lp_cuts::NodeRowOrigin::Unmapped | _ => {}
                 }
             }
+        }
+        if !ok {
+            continue;
         }
 
         let Some(deriv) = exact::Derivation::new(x_terms, rhs) else {
@@ -565,7 +575,8 @@ fn derive_gmi_cut(
         );
         let level_sides: Option<Vec<lp_view::BoundSides>> = (cfg.fractions.scope
             == settings::GomoryScope::Level
-            && ctx.env.scope.lineage.is_some())
+            && (ctx.env.scope.validity.region() != validity::Region::Global
+                || ctx.env.scope.lineage.is_some()))
         .then(|| {
             ctx.env
                 .model
@@ -622,7 +633,18 @@ fn derive_gmi_cut(
 
 #[cfg(test)]
 mod tests {
-    use crate::separate::gomory;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+    use milp_core::space::{node as space_node, validity};
+    use milp_lp::basis;
+    use milp_lp::node::{cuts as lp_cuts, view as lp_view};
+    use milp_lp::structure;
+
+    use crate::separate::{gomory, gomory_tableau};
+    use crate::{cut, separate, settings};
 
     #[test]
     fn support_budget_tapers_monotonically_without_cliff() {
@@ -643,5 +665,116 @@ mod tests {
             assert!(cur <= prev);
             prev = cur;
         }
+    }
+
+    #[test]
+    fn gomory_uses_post_sign_row_premise_side_and_level_scope_ignores_local_bounds_without_lineage()
+    {
+        let stores = structure::Structure::new();
+        let mut col_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 10).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        // Point violates a0 - a1 <= 1 (1.5 - 0 = 1.5 > 1) and sits tightly at Lower(-3) of ra.
+        let point = [1.5_f64, 0.0_f64];
+        let mut cut_settings = settings::CutSettings::default();
+        cut_settings.gomory.fractions.scope = settings::GomoryScope::Level;
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 2));
+
+        let active_cuts = BTreeMap::new();
+        let cut_statuses = BTreeMap::new();
+        let col_statuses = vec![
+            Some(basis::VarBasisStatus::Basic),
+            Some(basis::VarBasisStatus::Lower),
+        ];
+        let row_statuses = vec![Some(basis::VarBasisStatus::Lower)];
+        let statuses = gomory_tableau::TableauStatuses {
+            active_cuts: &active_cuts,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            cut_statuses: &cut_statuses,
+        };
+        let limits = super::GomoryLimits {
+            away_rhs: 0.01,
+            min_eff: 0.0,
+            max_support: 100,
+        };
+
+        // Tableau row from mult = [(ra, +1)]: own_coeff on a0 = -2 => sign = -1, k = 1 => eff_mult = -1!
+        // With `GomoryScope::Level`, `unscoped()` resets validity to global AND must read global bounds (`a1 <= 10`, not local `1`).
+        let mut pb2 = builder::Builder::new();
+        let a0 = pb2
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let a1 = pb2
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let ra = pb2
+            .add_row(
+                row::Row::between(
+                    vec![(a0, -2), (a1, 2)],
+                    -3,
+                    5,
+                    row::Origin::Model(row::Tag::new(0)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let prob2 = Arc::new(pb2.build());
+        let row_sides2 = vec![lp_view::BoundSides::new(
+            domain::Bounds::new(-3, 5).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        )];
+        let env2 = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob2, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides2, &point),
+            separate::SeparationScope::root(node_scope, level::Id::new(0)),
+        )
+        .with_control(separate::PassControl::new(cut_settings, u64::MAX, None));
+        let ctx2 = super::GomoryContext {
+            env: &env2,
+            statuses,
+            limits,
+        };
+
+        let cand = super::CandidateRow {
+            position: 0,
+            var: super::TableauVar::Column(a0),
+            score: 0.5,
+        };
+        let mut work = 0_u64;
+        let derived = super::derive_gmi_cut(
+            &ctx2,
+            cand,
+            &[(lp_cuts::NodeRowOrigin::Problem(ra), 1.0_f64)],
+            &mut work,
+        )
+        .expect("expected derived GMI cut");
+        let comb = derived.proof().as_combined().expect("combined proof");
+        assert!(
+            comb.rows.iter().any(|(p, _)| matches!(
+                p,
+                cut::RowPremise::Problem {
+                    row,
+                    side: domain::Side::Lower,
+                    value: -3,
+                    ..
+                } if *row == ra
+            )),
+            "expected post-sign eff_mult = -1 to pick Lower(-3) premise: {:?}",
+            comb.rows
+        );
+        // `GomoryScope::Level` resets validity to global even when node_scope != global and lineage == None.
+        assert_eq!(derived.proof().validity(), prob2.validity());
+        col_sides.clear();
     }
 }

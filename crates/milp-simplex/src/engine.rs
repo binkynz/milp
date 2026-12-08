@@ -109,6 +109,22 @@ impl Engine {
         self.spec.problem.model()
     }
 
+    /// Returns the identifier of the currently active minimization objective.
+    pub fn active_objective(&self) -> model::objective::Id {
+        self.state.costs().objective()
+    }
+
+    /// Returns `true` when the engine is standing at a verified optimal basis and no state
+    /// mutation has occurred since.
+    pub fn is_optimal(&self) -> bool {
+        self.dual.optimum() == dual::Optimum::Factored
+    }
+
+    /// Returns `true` if `row` is currently deactivated on this engine.
+    pub fn row_deactivated(&self, row: row::Id) -> bool {
+        self.state.rows().deactivated(slot::Row::from(row))
+    }
+
     /// Returns a snapshot of the engine's deterministic work and event [`counter::Counters`].
     ///
     /// Reflects any overflow, unbounded bound, or correction work already triggered by reading an

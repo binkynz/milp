@@ -69,6 +69,14 @@ pub(crate) fn run(
         if working.matrix.objectives.len() > 1 {
             continue;
         }
+        if working
+            .matrix
+            .objectives
+            .first()
+            .is_some_and(|obj| obj.coeff(col_i) != obj_i)
+        {
+            continue;
+        }
         if pairs_checked >= MAX_DOMINATED_PAIRS_CHECKED {
             return Ok(true);
         }
@@ -111,6 +119,7 @@ pub(crate) fn run(
             };
             if working.is_eliminated(col_j)
                 || working.guards.protected.column(c_j) != protected::Guard::Open
+                || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_j))
             {
                 continue;
             }
@@ -130,6 +139,14 @@ pub(crate) fn run(
             let objective::Cost::Fixed(obj_j) = cost_j else {
                 continue;
             };
+            if working
+                .matrix
+                .objectives
+                .first()
+                .is_some_and(|obj| obj.coeff(col_j) != obj_j)
+            {
+                continue;
+            }
             if o_j.both_bounded() && b_j.is_fixed() {
                 continue;
             }

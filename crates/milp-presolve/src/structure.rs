@@ -290,6 +290,9 @@ pub(crate) fn extract(
         let Some(postsolve::Fate::Kept(red_bin)) = postsolve.status(orig_bin) else {
             continue;
         };
+        if postsolve.stands(red_bin) {
+            continue;
+        }
         let implied: Vec<graph::BoundImplication> = obs
             .implied
             .iter()
@@ -299,6 +302,9 @@ pub(crate) fn extract(
                 else {
                     return None;
                 };
+                if postsolve.stands(red_c) {
+                    return None;
+                }
                 Some(graph::BoundImplication::new(red_c, imp.side, imp.value))
             })
             .collect();
@@ -486,4 +492,228 @@ fn classify_problem_rows(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::model::{builder, column, row};
+    use milp_lp::structure as lp_structure;
+
+    use crate::pass::probe as pass_probe;
+    use crate::postsolve;
+    use crate::postsolve::map;
+    use crate::record;
+    use crate::scheduler;
+    use crate::settings;
+    use crate::structure;
+
+    #[test]
+    fn extract_drops_probing_observations_referencing_merged_heads() {
+        let mut orig_b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let wide = domain::Bounds::new(0, 3).unwrap();
+        let x0 = orig_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x1 = orig_b
+            .column_domain(wide, column::Integrality::Integer)
+            .unwrap();
+        let x2 = orig_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x3 = orig_b
+            .column_domain(wide, column::Integrality::Integer)
+            .unwrap();
+        let x4 = orig_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let x5 = orig_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let tag = row::Tag::new(0);
+        orig_b
+            .row_domain(
+                vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1), (x4, 1), (x5, 1)],
+                domain::Range::AtLeast(1),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        let _orig_prob = orig_b.build();
+
+        // Reduced problem keeps x0 (merged head of x0+x2), x1 (merged head of x1+x3), x4, x5.
+        let mut red_b = builder::Builder::new();
+        let red_x0 = red_b
+            .column_domain(
+                domain::Bounds::new(0, 2).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let red_x1 = red_b
+            .column_domain(
+                domain::Bounds::new(0, 6).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let red_x4 = red_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        let red_x5 = red_b
+            .column_domain(unit, column::Integrality::Integer)
+            .unwrap();
+        red_b
+            .row_domain(
+                vec![(red_x0, 1), (red_x1, 1), (red_x4, 1), (red_x5, 1)],
+                domain::Range::AtLeast(1),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        let reduced = red_b.build();
+
+        let post = postsolve::Postsolve::new(
+            map::Map::new(
+                vec![
+                    postsolve::Fate::Kept(red_x0),
+                    postsolve::Fate::Kept(red_x1),
+                    postsolve::Fate::Merged {
+                        into: red_x0,
+                        upper: 1,
+                    },
+                    postsolve::Fate::Merged {
+                        into: red_x1,
+                        upper: 3,
+                    },
+                    postsolve::Fate::Kept(red_x4),
+                    postsolve::Fate::Kept(red_x5),
+                ],
+                vec![postsolve::RowFate::Kept {
+                    row: row::Id::new(0),
+                    constant: 0,
+                }],
+                vec![
+                    map::Run::new(
+                        red_x0,
+                        vec![
+                            map::RunMember {
+                                column: x0,
+                                upper: 1,
+                                tie: None,
+                            },
+                            map::RunMember {
+                                column: x2,
+                                upper: 1,
+                                tie: None,
+                            },
+                        ],
+                    ),
+                    map::Run::new(
+                        red_x1,
+                        vec![
+                            map::RunMember {
+                                column: x1,
+                                upper: 3,
+                                tie: None,
+                            },
+                            map::RunMember {
+                                column: x3,
+                                upper: 3,
+                                tie: None,
+                            },
+                        ],
+                    ),
+                ],
+                Vec::new(),
+            ),
+            vec![record::Record::Merged {
+                column: x2,
+                into: x0,
+                upper: 1,
+            }],
+        );
+        assert!(post.stands(red_x0));
+        assert!(post.stands(red_x1));
+        assert!(!post.stands(red_x4));
+        assert!(!post.stands(red_x5));
+
+        let observations = vec![
+            pass_probe::ProbeObservation {
+                column: x0.get(),
+                value: 1,
+                verdict: pass_probe::ProbeBranchVerdict::Feasible,
+                implied: vec![pass_probe::ProbeImplication {
+                    column: x4.get(),
+                    side: domain::Side::Upper,
+                    value: 0,
+                }],
+            },
+            pass_probe::ProbeObservation {
+                column: x0.get(),
+                value: 0,
+                verdict: pass_probe::ProbeBranchVerdict::Infeasible,
+                implied: Vec::new(),
+            },
+            pass_probe::ProbeObservation {
+                column: x4.get(),
+                value: 1,
+                verdict: pass_probe::ProbeBranchVerdict::Feasible,
+                implied: vec![pass_probe::ProbeImplication {
+                    column: x1.get(),
+                    side: domain::Side::Upper,
+                    value: 1,
+                }],
+            },
+            pass_probe::ProbeObservation {
+                column: x4.get(),
+                value: 0,
+                verdict: pass_probe::ProbeBranchVerdict::Feasible,
+                implied: vec![
+                    pass_probe::ProbeImplication {
+                        column: x1.get(),
+                        side: domain::Side::Upper,
+                        value: 1,
+                    },
+                    pass_probe::ProbeImplication {
+                        column: x5.get(),
+                        side: domain::Side::Upper,
+                        value: 0,
+                    },
+                ],
+            },
+        ];
+
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+        let st = structure::extract(
+            &reduced,
+            &observations,
+            &post,
+            settings::StructureMode::Populate,
+            &mut sched,
+        )
+        .unwrap();
+
+        let recs = st.probing.records();
+        assert_eq!(recs.len(), 1);
+        let kept_rec = recs.first().unwrap();
+        assert_eq!(kept_rec.binary, red_x4);
+        assert_eq!(kept_rec.fixed_value, 0);
+        assert_eq!(
+            kept_rec.outcome,
+            lp_structure::graph::ProbingBranchOutcome::Tightened
+        );
+        assert_eq!(
+            kept_rec.implied,
+            vec![lp_structure::graph::BoundImplication::new(
+                red_x5,
+                domain::Side::Upper,
+                0
+            )]
+        );
+        for rec in recs {
+            assert!(!post.stands(rec.binary));
+            assert!(rec.implied.iter().all(|imp| !post.stands(imp.column)));
+        }
+    }
 }

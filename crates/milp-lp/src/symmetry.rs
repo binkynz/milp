@@ -522,4 +522,119 @@ mod tests {
         );
         assert_eq!(out.model.support_columns(), &[x1, x2]);
     }
+
+    #[test]
+    fn invariant_tie_coordinate_does_not_invert_tau_sign_or_prune_tie_optimum() {
+        // x0 + x1 = 1 with TieOrder:
+        //   coord 0: +x0 + x1 (invariant under x0 <-> x1)
+        //   coord 1: -x0
+        //   coord 2: -x1
+        // Unique tie-optimum maximizing T(x) = (x0 + x1, -x0, -x1) is (x0, x1) = (0, 1).
+        let mut b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x1 = b.column(unit, column::Integrality::Integer).unwrap();
+        b.row(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        b.tie(tie::Entry::new(tie::Coordinate::new(0), x0, 1))
+            .unwrap();
+        b.tie(tie::Entry::new(tie::Coordinate::new(0), x1, 1))
+            .unwrap();
+        b.tie(tie::Entry::new(tie::Coordinate::new(1), x0, -1))
+            .unwrap();
+        b.tie(tie::Entry::new(tie::Coordinate::new(2), x1, -1))
+            .unwrap();
+        let p = b.build();
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = symmetry::detect_symmetries(
+            &p,
+            &default_boxes(&p),
+            &TestHolds {
+                equivariant: true,
+                frozen_cols: Vec::new(),
+            },
+            symmetry::SymmetryOptions::default(),
+            &mut clk,
+        );
+        assert_eq!(out.model.tie_action(), symmetry::TieAction::Permuting);
+        assert_eq!(out.model.lex_count(), 1);
+        assert_eq!(out.model.orbitopal_count(), 0);
+        assert_eq!(out.model.tau_signs(), &[-1_i8, -1_i8]);
+        assert_eq!(out.model.omega_ranks(), &[0_u32, 1_u32]);
+
+        let one = domain::Bounds::new(1, 1).unwrap();
+
+        // Branching to (x0, x1) = (0, 1) must NEVER be pruned.
+        let mut keep_bounds = vec![domain::Bounds::ZERO, one];
+        let keep_deltas = [(x0, domain::Side::Upper, 0)];
+        let keep_ctx = symmetry::PropagationContext::new(1, &keep_deltas, &[], &[]);
+        assert_eq!(
+            symmetry::propagate_symmetry(&out.model, &mut keep_bounds, &keep_ctx),
+            symmetry::SymmetryOutcome::Unchanged
+        );
+
+        // The inferior symmetric branch (x0, x1) = (1, 0) IS pruned.
+        let mut prune_bounds = vec![one, domain::Bounds::ZERO];
+        let prune_deltas = [(x0, domain::Side::Lower, 1)];
+        let prune_ctx = symmetry::PropagationContext::new(1, &prune_deltas, &[], &[]);
+        assert_eq!(
+            symmetry::propagate_symmetry(&out.model, &mut prune_bounds, &prune_ctx),
+            symmetry::SymmetryOutcome::Pruned
+        );
+
+        // Also check when non-fixed tie coordinates swap column order relative to column IDs:
+        // coord 0: x0 + x1 (invariant), coord 1: -x1, coord 2: -x0 -> omega_rank[x1] < omega_rank[x0].
+        let mut b2 = builder::Builder::new();
+        let y0 = b2.column(unit, column::Integrality::Integer).unwrap();
+        let y1 = b2.column(unit, column::Integrality::Integer).unwrap();
+        b2.row(
+            vec![(y0, 1), (y1, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        b2.tie(tie::Entry::new(tie::Coordinate::new(0), y0, 1))
+            .unwrap();
+        b2.tie(tie::Entry::new(tie::Coordinate::new(0), y1, 1))
+            .unwrap();
+        b2.tie(tie::Entry::new(tie::Coordinate::new(1), y1, -1))
+            .unwrap();
+        b2.tie(tie::Entry::new(tie::Coordinate::new(2), y0, -1))
+            .unwrap();
+        let p2 = b2.build();
+        let mut clk2 =
+            clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out2 = symmetry::detect_symmetries(
+            &p2,
+            &default_boxes(&p2),
+            &TestHolds {
+                equivariant: true,
+                frozen_cols: Vec::new(),
+            },
+            symmetry::SymmetryOptions::default(),
+            &mut clk2,
+        );
+        assert_eq!(out2.model.tau_signs(), &[-1_i8, -1_i8]);
+        assert_eq!(out2.model.omega_ranks(), &[1_u32, 0_u32]);
+        // Tie-optimum maximizing (-y1, -y0) is (y0, y1) = (1, 0), so (1, 0) is kept and (0, 1) pruned.
+        let mut keep_y = vec![one, domain::Bounds::ZERO];
+        let keep_y_deltas = [(y1, domain::Side::Upper, 0)];
+        let keep_y_ctx = symmetry::PropagationContext::new(1, &keep_y_deltas, &[], &[]);
+        assert_eq!(
+            symmetry::propagate_symmetry(&out2.model, &mut keep_y, &keep_y_ctx),
+            symmetry::SymmetryOutcome::Unchanged
+        );
+        let mut prune_y = vec![domain::Bounds::ZERO, one];
+        let prune_y_deltas = [(y1, domain::Side::Lower, 1)];
+        let prune_y_ctx = symmetry::PropagationContext::new(1, &prune_y_deltas, &[], &[]);
+        assert_eq!(
+            symmetry::propagate_symmetry(&out2.model, &mut prune_y, &prune_y_ctx),
+            symmetry::SymmetryOutcome::Pruned
+        );
+    }
 }

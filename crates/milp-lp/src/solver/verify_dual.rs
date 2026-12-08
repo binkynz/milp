@@ -88,11 +88,32 @@ pub(crate) fn verify_duals_fast(
     verify_duals_big(ctx, y_n_nums, y_den).map(Some)
 }
 
-fn verify_duals_i128(
+pub(crate) fn verify_duals_and_bound(
+    ctx: &verify::EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    if !y_den.is_positive() {
+        return None;
+    }
+    if let Some(den_i128) = y_den.to_i128()
+        && let Some(y_i128) = y_n_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_duals_and_bound_i128(ctx, &y_i128, den_i128)
+    {
+        return res;
+    }
+
+    verify_duals_and_bound_big(ctx, y_n_nums, y_den)
+}
+
+fn compute_rc_i128(
     ctx: &verify::EvalContext<'_>,
     y_n_nums: &[i128],
     y_den: i128,
-) -> Option<Option<(Vec<number::Rational>, Vec<number::Rational>)>> {
+) -> Option<Option<Vec<i128>>> {
     for (&r_slot, &y) in ctx.basis.nonbasic_rows.iter().zip(y_n_nums) {
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.problem.rows.get(r_idx)?;
@@ -132,6 +153,19 @@ fn verify_duals_i128(
         }
     }
 
+    Some(Some(rc_nums))
+}
+
+fn verify_duals_i128(
+    ctx: &verify::EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<(Vec<number::Rational>, Vec<number::Rational>)>> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
+        Some(rc) => rc,
+        None => return Some(None),
+    };
+
     match ctx.need_duals {
         verify::NeedDuals::No | verify::NeedDuals::ScaledOnly => {
             Some(Some((Vec::new(), Vec::new())))
@@ -153,11 +187,42 @@ fn verify_duals_i128(
     }
 }
 
-fn verify_duals_big(
+fn verify_duals_and_bound_i128(
+    ctx: &verify::EvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<number::Rational>> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
+        Some(rc) => rc,
+        None => return Some(None),
+    };
+
+    let mut obj_num = ctx.problem.offset_min.checked_mul(y_den)?;
+    for (&r_slot, &y) in ctx.basis.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.problem.rows.get(r_idx)?;
+        let side = if y > 0 { row.box_lower } else { row.box_upper };
+        obj_num = obj_num.checked_add(y.checked_mul(i128::from(side))?)?;
+    }
+    for (col, &rc) in ctx.problem.cols.iter().zip(&rc_nums) {
+        if rc == 0 {
+            continue;
+        }
+        let side = if rc > 0 { col.lower } else { col.upper };
+        obj_num = obj_num.checked_add(rc.checked_mul(i128::from(side))?)?;
+    }
+
+    Some(Some(verify::rational_from_i128_pair(obj_num, y_den)))
+}
+
+fn compute_rc_big(
     ctx: &verify::EvalContext<'_>,
     y_n_nums: &[BigInt],
     y_den: &BigInt,
-) -> Option<(Vec<number::Rational>, Vec<number::Rational>)> {
+) -> Option<Vec<BigInt>> {
     for (&r_slot, y) in ctx.basis.nonbasic_rows.iter().zip(y_n_nums) {
         let r_idx = usize::try_from(r_slot).ok()?;
         let row = ctx.problem.rows.get(r_idx)?;
@@ -199,6 +264,16 @@ fn verify_duals_big(
         }
     }
 
+    Some(rc_nums)
+}
+
+fn verify_duals_big(
+    ctx: &verify::EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<(Vec<number::Rational>, Vec<number::Rational>)> {
+    let rc_nums = compute_rc_big(ctx, y_n_nums, y_den)?;
+
     match ctx.need_duals {
         verify::NeedDuals::No | verify::NeedDuals::ScaledOnly => Some((Vec::new(), Vec::new())),
         verify::NeedDuals::Yes => {
@@ -216,4 +291,40 @@ fn verify_duals_big(
             Some((duals, rcs))
         }
     }
+}
+
+fn verify_duals_and_bound_big(
+    ctx: &verify::EvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    let rc_nums = compute_rc_big(ctx, y_n_nums, y_den)?;
+    let mut obj_num = BigInt::from(ctx.problem.offset_min) * y_den;
+
+    for (&r_slot, y) in ctx.basis.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.problem.rows.get(r_idx)?;
+        let side = if y.is_positive() {
+            row.box_lower
+        } else {
+            row.box_upper
+        };
+        obj_num += y * side;
+    }
+    for (col, rc) in ctx.problem.cols.iter().zip(&rc_nums) {
+        if rc.is_zero() {
+            continue;
+        }
+        let side = if rc.is_positive() {
+            col.lower
+        } else {
+            col.upper
+        };
+        obj_num += rc * side;
+    }
+
+    Some(verify::rational_from_big_pair(&obj_num, y_den))
 }

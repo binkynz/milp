@@ -383,6 +383,9 @@ impl Literal {
 
     /// Returns the logical negation of an integer bound literal (`x >= v` <-> `x <= v - 1`),
     /// returning `None` on `i64` overflow/underflow.
+    ///
+    /// Callers must ensure `self.column` is integer-valued; for continuous columns, use
+    /// [`Self::negated_if_integer`].
     #[must_use]
     pub const fn negated(self) -> Option<Self> {
         match self.side {
@@ -395,6 +398,21 @@ impl Literal {
                 None => None,
             },
         }
+    }
+
+    /// Returns the logical negation of `self` only when `self.column` is integer-valued in
+    /// `problem`, returning `None` for continuous columns or `i64` overflow/underflow.
+    #[must_use]
+    pub fn negated_if_integer(self, problem: &problem::MipProblem) -> Option<Self> {
+        let is_int = problem
+            .columns()
+            .get(self.column)
+            .is_some_and(|c| c.integrality() == column::Integrality::Integer);
+        if !is_int {
+            return None;
+        }
+
+        self.negated()
     }
 
     /// Evaluates this literal against `bounds` respecting exact vs steered side origins in `origin`.

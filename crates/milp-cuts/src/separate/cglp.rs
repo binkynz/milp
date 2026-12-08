@@ -57,7 +57,7 @@ pub(super) struct LocalRow {
     pub(super) premise: cut::RowPremise,
     pub(super) terms: Vec<(model_col::Id, i64)>,
     pub(super) rhs: i64,
-    slack: f64,
+    pub(super) slack: f64,
     pub(super) max_abs: i64,
     pub(super) validity: validity::Validity,
 }

@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use milp_core::space::validity;
 use milp_core::{clock, exec, invariant, row_origin};
 use milp_cuts::{cut, pool, scheduler};
 use milp_exact::number;
@@ -21,7 +22,9 @@ use milp_lp::{node as lp_node, solver as lp_solver};
 
 use crate::config;
 use crate::metrics;
-use crate::node::{branch, conflict, probe, pseudocost, reduced_costs, state, store, worker};
+use crate::node::{
+    branch, conflict, probe, pseudocost, reduced_costs, state, store, trail, worker,
+};
 use crate::primal::{dive, submip};
 use crate::schedule::{self, epoch, heuristics};
 use crate::solve::{self, node_tasks, root_tasks, tree_heur};
@@ -680,19 +683,50 @@ fn run_strong_branch_probe_task(
         &context.lineage,
     )?;
     let lp_mark = slot.state.relaxation.node_lp.mark();
+    let trail_mark = slot.state.relaxation.trail.mark();
     slot.state
         .relaxation
         .node_lp
         .set_lineage(context.lineage.clone());
+    for fixing in input.snapshot.tables.global_fixings.iter() {
+        if !fixing
+            .validity
+            .reach()
+            .holds_at(input.env.ctx.objective.active_level)
+            || fixing.validity.region() != validity::Region::Global
+        {
+            continue;
+        }
+        let _ = slot.state.relaxation.trail.tighten(
+            fixing.column,
+            fixing.side,
+            fixing.value,
+            0,
+            trail::TrailReason::GlobalFixing,
+            input.env.ctx.objective.base_validity,
+        );
+    }
     let mut tighten_ok = true;
-    for delta in &context.deltas {
-        if matches!(
-            slot.state
-                .relaxation
-                .node_lp
-                .tighten(delta.column, delta.side, delta.value),
-            Err(_) | Ok(lp_solver::Tightened::Empty)
-        ) {
+    let mut prev_depth = 0_u32;
+    for (idx, delta) in context.deltas.iter().enumerate() {
+        let delta_depth = delta.resolved_depth(idx, prev_depth, context.depth);
+        prev_depth = delta_depth;
+        if slot.state.relaxation.trail.tighten(
+            delta.column,
+            delta.side,
+            delta.value,
+            delta_depth,
+            trail::TrailReason::Branch,
+            input.env.ctx.objective.base_validity,
+        ) == trail::TightenOutcome::Empty
+            || matches!(
+                slot.state
+                    .relaxation
+                    .node_lp
+                    .tighten(delta.column, delta.side, delta.value),
+                Err(_) | Ok(lp_solver::Tightened::Empty)
+            )
+        {
             tighten_ok = false;
             break;
         }
@@ -740,7 +774,8 @@ fn run_strong_branch_probe_task(
         )
         .with_parent_basis(Some(&context.parent_basis))
         .with_cutoff_and_cancel(cutoff, cancel_atomic)
-        .with_max_learned_clause_len(max_clause_len);
+        .with_max_learned_clause_len(max_clause_len)
+        .with_trail(Some(&slot.state.relaxation.trail), context.depth);
 
         let sb_before = slot.state.runtime.clock.spent_raw();
         let mut session = probe::ProbeSession::capture(&mut slot.state.relaxation.node_lp);
@@ -797,6 +832,7 @@ fn run_strong_branch_probe_task(
             .saturating_add(u64::try_from(results.len()).unwrap_or(u64::MAX));
     }
 
+    slot.state.relaxation.trail.undo(trail_mark);
     let _ = slot.state.relaxation.node_lp.undo(lp_mark);
     let out = slot.state.flush_epoch_output();
     let mut res = WorkerEpochResult::empty(out, slot.heur_delta);

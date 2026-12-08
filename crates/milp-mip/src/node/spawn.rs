@@ -85,9 +85,12 @@ pub fn spawn_from_choice(
                 worker.pending.metrics.tree.pruned.saturating_add(1);
         }
         Some(branch::BranchChoice::Fix(fixes)) => {
+            let next_depth = parent.tree.depth.saturating_add(1);
             let mut deltas = parent.payload.deltas.clone();
             for f in fixes {
-                deltas.push(store::NodeBoundDelta::new(f.column, f.side, f.value));
+                deltas.push(
+                    store::NodeBoundDelta::new(f.column, f.side, f.value).with_depth(next_depth),
+                );
             }
             let child_id = worker.runtime.node_allocator.next_id();
             let child_lineage = parent
@@ -98,7 +101,7 @@ pub fn spawn_from_choice(
                 child_id,
                 node_lb,
                 parent_obj,
-                parent.tree.depth.saturating_add(1),
+                next_depth,
                 parent.tree.generation,
                 child_lineage,
                 deltas,
@@ -115,11 +118,10 @@ pub fn spawn_from_choice(
         }) => {
             let next_depth = parent.tree.depth.saturating_add(1);
             let mut down_deltas = parent.payload.deltas.clone();
-            down_deltas.push(store::NodeBoundDelta::new(
-                candidate.column,
-                domain::Side::Upper,
-                candidate.below,
-            ));
+            down_deltas.push(
+                store::NodeBoundDelta::new(candidate.column, domain::Side::Upper, candidate.below)
+                    .with_depth(next_depth),
+            );
             let down_id = worker.runtime.node_allocator.next_id();
             let down_lineage = parent
                 .tree
@@ -146,11 +148,10 @@ pub fn spawn_from_choice(
 
             if let Some(up_val) = candidate.below.checked_add(1) {
                 let mut up_deltas = parent.payload.deltas.clone();
-                up_deltas.push(store::NodeBoundDelta::new(
-                    candidate.column,
-                    domain::Side::Lower,
-                    up_val,
-                ));
+                up_deltas.push(
+                    store::NodeBoundDelta::new(candidate.column, domain::Side::Lower, up_val)
+                        .with_depth(next_depth),
+                );
                 let up_id = worker.runtime.node_allocator.next_id();
                 let up_lineage = parent
                     .tree
@@ -225,7 +226,8 @@ pub(crate) fn branch_fractional_inline(
     )
     .with_parent_basis(Some(&frac.parent_basis))
     .with_cutoff_and_cancel(frac.lp.lp_cutoff, cancel)
-    .with_max_learned_clause_len(max_clause_len);
+    .with_max_learned_clause_len(max_clause_len)
+    .with_trail(Some(&worker.relaxation.trail), node.tree.depth);
     let ordered: Cow<'_, [(branch::BranchCandidate, f64)]> = match ordered {
         Some(pre) => Cow::Borrowed(pre),
         None => Cow::Owned(worker.policies.branch_scheduler.order_candidates(
@@ -449,11 +451,9 @@ fn build_interval_branch_children(
     let mut children = Vec::with_capacity(2);
 
     let mut down_deltas = node.payload.deltas.clone();
-    down_deltas.push(store::NodeBoundDelta::new(
-        col_id,
-        domain::Side::Upper,
-        below,
-    ));
+    down_deltas.push(
+        store::NodeBoundDelta::new(col_id, domain::Side::Upper, below).with_depth(next_depth),
+    );
     let down_id = allocator.next_id();
     let down_lin = node
         .tree
@@ -471,11 +471,9 @@ fn build_interval_branch_children(
 
     if let Some(up_val) = below.checked_add(1) {
         let mut up_deltas = node.payload.deltas.clone();
-        up_deltas.push(store::NodeBoundDelta::new(
-            col_id,
-            domain::Side::Lower,
-            up_val,
-        ));
+        up_deltas.push(
+            store::NodeBoundDelta::new(col_id, domain::Side::Lower, up_val).with_depth(next_depth),
+        );
         let up_id = allocator.next_id();
         let up_lin = node
             .tree

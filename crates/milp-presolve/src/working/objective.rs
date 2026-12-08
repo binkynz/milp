@@ -14,8 +14,8 @@ pub(crate) enum ObjectiveGuard {
     Pinned,
 }
 
-/// Whether a column has zero cost (`Unset`), has an objective coefficient (`Named`/`Set`), or was
-/// touched during objective substitution.
+/// Cost status cached per column across working objectives (`Unset` when zero in every
+/// objective, `Fixed(c)` when single-objective cost `c`, or `Named` in multi-objective models).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cost {
     Unset,
@@ -127,9 +127,13 @@ impl Objective {
         let coeff_limit = domain::Coefficient::LIMIT.unsigned_abs();
         let mut next_terms = BTreeMap::new();
         let mut extra_fixed = 0_i128;
-        let mut touched = Vec::with_capacity(formula.terms.len());
+        let mut touched = Vec::with_capacity(formula.terms.len().saturating_add(1));
+        touched.push(formula.column);
         for (slot, val) in accum {
             if val == 0 {
+                if self.terms.contains_key(&slot) {
+                    touched.push(slot);
+                }
                 continue;
             }
             let col_idx = usize::try_from(slot).ok()?;
@@ -138,6 +142,9 @@ impl Objective {
             if open.both_bounded() && bounds.is_fixed() {
                 extra_fixed =
                     extra_fixed.checked_add(val.checked_mul(i128::from(bounds.lower()))?)?;
+                if self.terms.contains_key(&slot) {
+                    touched.push(slot);
+                }
                 continue;
             }
             let coeff = i64::try_from(val).ok()?;
@@ -226,4 +233,111 @@ pub(crate) fn touches_pinned(objectives: &[Objective], col: column::Id) -> bool 
     objectives
         .iter()
         .any(|obj| obj.guard() == ObjectiveGuard::Pinned && obj.contains(col.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::model::{builder, column, row};
+    use milp_core::space::acceptor;
+
+    use crate::pass::dominated;
+    use crate::primal;
+    use crate::record;
+    use crate::scheduler;
+    use crate::settings;
+    use crate::working;
+    use crate::working::{objective, substitute};
+
+    #[test]
+    fn substitution_cancelling_objective_term_updates_cost_and_blocks_false_dominance() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let x1 = pb
+            .sided(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x2 = pb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let tag = row::Tag::new(0);
+        let eq_row = pb
+            .row_domain(
+                vec![(x0, 1), (x2, 1)],
+                domain::Range::Equal(1),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        pb.row_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            row::Origin::Model(tag),
+        )
+        .unwrap();
+        pb.objective(vec![(x0, 5), (x1, 3), (x2, 5)]).unwrap();
+        let mip = pb.build();
+
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Fixed(5)));
+        assert_eq!(work.columns.costs.get(1), Some(&objective::Cost::Fixed(3)));
+        assert_eq!(work.columns.costs.get(2), Some(&objective::Cost::Fixed(5)));
+
+        let formula = substitute::Formula {
+            column: x2.get(),
+            rhs: 1,
+            terms: vec![(x0.get(), -1)],
+        };
+        assert!(work.commit_substitution(
+            x2,
+            Some(eq_row),
+            formula,
+            record::Record::Substituted {
+                column: x2,
+                row: eq_row,
+            },
+            16,
+            12,
+        ));
+        assert_eq!(
+            work.matrix.objectives.first().map(|o| o.coeff(x0.get())),
+            Some(0)
+        );
+        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Unset));
+        assert!(work.columns.costs.first().is_some_and(|c| c.is_zero()));
+        assert_eq!(work.columns.costs.get(1), Some(&objective::Cost::Fixed(3)));
+        assert_eq!(work.columns.costs.get(2), Some(&objective::Cost::Unset));
+
+        let mut work_clock =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
+        assert!(
+            dominated::run(
+                &mut work,
+                settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
+                acceptor::Acceptance::Every,
+                &mut sched,
+                None,
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            work.columns.boxes.get(x0.slot()).copied(),
+            Some(domain::Bounds::new(0, 1).unwrap())
+        );
+    }
 }

@@ -175,8 +175,29 @@ fn eligible_column(
     if !open.both_bounded() || bounds.lower() != 0 || bounds.upper() <= 0 {
         return false;
     }
+    if !is_unconstrained_run_head(working, col_slot, bounds) {
+        return false;
+    }
     // Check column has at least one live row occurrence.
     working.live_column_degree(col_slot) >= 1
+}
+
+fn is_unconstrained_run_head(
+    working: &working::Working,
+    col_slot: u32,
+    bounds: domain::Bounds,
+) -> bool {
+    let Some(run) = working
+        .journal
+        .merges
+        .runs
+        .iter()
+        .find(|r| r.head == col_slot)
+    else {
+        return true;
+    };
+    let member_sum: i128 = run.members.iter().map(|m| i128::from(m.upper)).sum();
+    bounds.lower() == 0 && i128::from(bounds.upper()) == member_sum
 }
 
 fn column_signature(
@@ -381,6 +402,11 @@ fn commit_pair(
     ) else {
         return false;
     };
+    if !is_unconstrained_run_head(working, head_slot, b_h)
+        || !is_unconstrained_run_head(working, col_slot, b_c)
+    {
+        return false;
+    }
     let col_upper = b_c.upper();
     let Some(new_head_upper) = b_h.upper().checked_add(col_upper) else {
         return false;
@@ -423,6 +449,9 @@ fn commit_pair(
     }
     for obj in &mut working.matrix.objectives {
         obj.remove_col(col_slot);
+    }
+    if let Some(entry) = working.columns.costs.get_mut(c_idx) {
+        *entry = objective::Cost::Unset;
     }
     let head_id = column::Id::new(head_slot);
     let col_id = column::Id::new(col_slot);

@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use milp_core::clock;
 use milp_core::model::{builder, column, level, row};
 use milp_core::space::node as space_node;
+use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_lp::structure;
 use milp_presolve::postsolve;
 
 use crate::config::{self, types};
-use crate::node::{self, candidate, eval, spawn, state, store, worker};
+use crate::node::{self, candidate, eval, reduced_costs, spawn, state, store, worker};
 
 #[test]
 fn unified_node_step_solves_and_branches_root_node() {
@@ -426,4 +426,436 @@ fn infeasible_node_step_emits_short_farkas_clause() {
             crate::node::trail::Literal::new(y, milp_core::domain::Side::Upper, 0),
         ]
     );
+    assert_eq!(rec.lbd, 2);
+}
+
+#[test]
+fn tighten_node_domain_records_per_decision_level_trail_depths() {
+    let mut b = builder::Builder::new();
+    let g = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let r = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let p1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let p2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x3 = b.add_column(column::Column::binary().unwrap()).unwrap();
+
+    // g >= 1 -> r >= 1 (root depth 0 propagation: r - g >= 0)
+    b.add_row(row::Row::at_least(
+        vec![(r, 1), (g, -1)],
+        0,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    // x1 >= 1 -> p1 >= 1 (depth 1 propagation: p1 - x1 >= 0)
+    b.add_row(row::Row::at_least(
+        vec![(p1, 1), (x1, -1)],
+        0,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    // p1 >= 1 && x2 >= 1 -> p2 >= 1 (depth max(1, 2) = 2 propagation: p2 - p1 - x2 >= -1)
+    b.add_row(row::Row::at_least(
+        vec![(p2, 1), (p1, -1), (x2, -1)],
+        -1,
+        row::Origin::Model(row::Tag::new(2)),
+    ))
+    .unwrap();
+
+    let obj = b
+        .objective(vec![
+            (g, 1),
+            (r, 1),
+            (x1, 1),
+            (p1, 1),
+            (x2, 1),
+            (p2, 1),
+            (x3, 1),
+        ])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+    let ps = Arc::new(postsolve::Postsolve::identity());
+    let raw_struct = structure::Structure::new();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        ps,
+        &raw_struct,
+        level::Id::new(0),
+        Vec::new(),
+    ));
+
+    let cfg = config::EngineConfig::default();
+    let mut worker = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let mut shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cfg);
+    shared
+        .tree
+        .global_fixings
+        .push(reduced_costs::GlobalFixing {
+            column: g,
+            side: domain::Side::Lower,
+            value: 1,
+            validity: prob.validity(),
+        });
+
+    let node = store::NodeRecord::new(
+        store::NodeId::new(clock::WorkerId::MAIN, 1),
+        Some(number::Rational::zero()),
+        0.0,
+        3,
+        0,
+        space_node::Lineage::default(),
+        vec![
+            store::NodeBoundDelta::new(x1, domain::Side::Lower, 1).with_depth(1),
+            store::NodeBoundDelta::new(x2, domain::Side::Lower, 1).with_depth(2),
+            store::NodeBoundDelta::new(x3, domain::Side::Lower, 1).with_depth(3),
+        ],
+    );
+    let spec = node::NodeRunSpec {
+        ctx: &ctx,
+        cfg: &cfg,
+        shared: node::NodeSharedSlice {
+            global_fixings: &shared.tree.global_fixings,
+            incumbent_bound: None,
+            topology: node::ExecutionTopology::SingleWorker,
+        },
+        limits: node::NodeRunLimits {
+            slice_mode: node::SliceMode::Whole,
+            tree_cuts: node::TreeCutsMode::Off,
+            effective_cut_families: 0,
+            single_work_remaining: None,
+        },
+    };
+    let mut tables = node::NodeSolveTables {
+        pseudocosts: &shared.tree.pseudocosts,
+        clauses: Some(&mut shared.cuts.conflict_clauses),
+        cut_pool: Some(&mut shared.cuts.cut_pool),
+        cancel: None,
+    };
+
+    let outcome = super::tighten_node_domain(&spec, &node, &mut worker, &mut tables);
+    assert_eq!(outcome, super::TightenDomainOutcome::Open);
+
+    let entries = worker.relaxation.trail.entries();
+    let depth_of = |col: milp_core::model::column::Id| -> Option<u32> {
+        entries
+            .iter()
+            .find(|e| e.column == col && e.side == domain::Side::Lower && e.new_value == 1)
+            .map(|e| e.depth)
+    };
+    assert_eq!(depth_of(g), Some(0));
+    assert_eq!(depth_of(r), Some(0));
+    assert_eq!(depth_of(x1), Some(1));
+    assert_eq!(depth_of(p1), Some(1));
+    assert_eq!(depth_of(x2), Some(2));
+    assert_eq!(depth_of(p2), Some(2));
+    assert_eq!(depth_of(x3), Some(3));
+}
+
+#[test]
+fn dual_polish_trigger_gate_and_monotone_update() {
+    let inc_zero = number::Rational::zero();
+    let inc_neg309 = number::Rational::from(-309);
+    let tiny_below = number::Rational::new(-309_000_000_000_001, 1_000_000_000_000).unwrap();
+    let exact_tol_at_zero = number::Rational::new(-1, 10_000_000).unwrap();
+    let over_tol_at_zero = number::Rational::new(-2, 10_000_000).unwrap();
+    let scaled_tol_at_neg309 =
+        number::Rational::from(-309) - number::Rational::new(309, 10_000_000).unwrap();
+    let over_scaled_tol =
+        number::Rational::from(-309) - number::Rational::new(310, 10_000_000).unwrap();
+
+    assert!(!eval::should_polish_dual_bound(
+        config::EngineConfig::certified().runtime.certified,
+        Some(&inc_neg309),
+        Some(&tiny_below),
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        None,
+        Some(&tiny_below),
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        None,
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        Some(&inc_neg309),
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        Some(&number::Rational::from(-308)),
+    ));
+    assert!(eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_zero),
+        Some(&exact_tol_at_zero),
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_zero),
+        Some(&over_tol_at_zero),
+    ));
+    assert!(eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        Some(&tiny_below),
+    ));
+    assert!(eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        Some(&scaled_tol_at_neg309),
+    ));
+    assert!(!eval::should_polish_dual_bound(
+        types::CertifiedMode::Off,
+        Some(&inc_neg309),
+        Some(&over_scaled_tol),
+    ));
+
+    let pol = eval::DualPolishOutcome {
+        polished_raw: Some(number::Rational::from(-309)),
+        polished_lb: Some(number::Rational::from(-309)),
+        spent_raw: 10,
+    };
+    let mut raw_sb = Some(number::Rational::from(-308));
+    let mut node_lb = Some(number::Rational::from(-308));
+    pol.apply_monotone(Some(&mut raw_sb), &mut node_lb);
+    assert_eq!(raw_sb, Some(number::Rational::from(-308)));
+    assert_eq!(node_lb, Some(number::Rational::from(-308)));
+}
+
+#[test]
+fn run_node_step_polishes_near_zero_gap_non_dyadic_basis_and_closes_dominated() {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x1 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 4), (x1, 3)],
+        7,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 3), (x1, 4)],
+        7,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x0, -150), (x1, -159)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+    let ps = Arc::new(postsolve::Postsolve::identity());
+    let raw_struct = structure::Structure::new();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        prob,
+        ps,
+        &raw_struct,
+        level::Id::new(0),
+        Vec::new(),
+    ));
+    let _ = z;
+
+    let cfg = config::EngineConfig::default();
+    let mut worker = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cfg);
+    let mut node_rec = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        0.0,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let inc_bound = number::Rational::from(-309);
+    let spec = node::NodeRunSpec {
+        ctx: &ctx,
+        cfg: &cfg,
+        shared: node::NodeSharedSlice {
+            global_fixings: &shared.tree.global_fixings,
+            incumbent_bound: Some(&inc_bound),
+            topology: node::ExecutionTopology::SingleWorker,
+        },
+        limits: node::NodeRunLimits {
+            slice_mode: node::SliceMode::Whole,
+            tree_cuts: node::TreeCutsMode::Off,
+            effective_cut_families: 0,
+            single_work_remaining: None,
+        },
+    };
+    let mut tables = node::NodeSolveTables {
+        pseudocosts: &shared.tree.pseudocosts,
+        clauses: None,
+        cut_pool: None,
+        cancel: None,
+    };
+
+    let out = node::run_node_step(
+        &spec,
+        &mut node_rec,
+        &mut worker,
+        &mut tables,
+        |_, _, _, _, _| panic!("polished non-dyadic node must close as dominated"),
+    )
+    .unwrap();
+    assert!(matches!(out.kind, node::NodeStepKind::ClosedDominated));
+
+    let certified_cfg = config::EngineConfig::certified();
+    let mut cert_worker =
+        worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &certified_cfg).unwrap();
+    let cert_spec = node::NodeRunSpec {
+        ctx: &ctx,
+        cfg: &certified_cfg,
+        shared: node::NodeSharedSlice {
+            global_fixings: &shared.tree.global_fixings,
+            incumbent_bound: Some(&inc_bound),
+            topology: node::ExecutionTopology::SingleWorker,
+        },
+        limits: node::NodeRunLimits {
+            slice_mode: node::SliceMode::Whole,
+            tree_cuts: node::TreeCutsMode::Off,
+            effective_cut_families: 0,
+            single_work_remaining: None,
+        },
+    };
+    let cert_out = node::run_node_step(
+        &cert_spec,
+        &mut node_rec,
+        &mut cert_worker,
+        &mut tables,
+        |_, _, _, _, _| panic!("expected integral candidate, not fractional"),
+    )
+    .unwrap();
+    assert!(
+        !matches!(cert_out.kind, node::NodeStepKind::ClosedDominated),
+        "certified mode must not trigger exact_dual_polish"
+    );
+}
+
+#[test]
+fn evaluate_integral_node_polishes_bound_for_newly_found_incumbent() {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x1 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 4), (x1, 3), (z, -1)],
+        6,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 3), (x1, 4), (z, -1)],
+        6,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x0, -150), (x1, -159), (z, 10)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+    let ps = Arc::new(postsolve::Postsolve::identity());
+    let raw_struct = structure::Structure::new();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        prob,
+        ps,
+        &raw_struct,
+        level::Id::new(0),
+        Vec::new(),
+    ));
+
+    let cfg = config::EngineConfig::default();
+    let mut worker = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cfg);
+    let mut node_rec = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        0.0,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let spec = node::NodeRunSpec {
+        ctx: &ctx,
+        cfg: &cfg,
+        shared: node::NodeSharedSlice {
+            global_fixings: &shared.tree.global_fixings,
+            incumbent_bound: None,
+            topology: node::ExecutionTopology::SingleWorker,
+        },
+        limits: node::NodeRunLimits {
+            slice_mode: node::SliceMode::Whole,
+            tree_cuts: node::TreeCutsMode::Off,
+            effective_cut_families: 0,
+            single_work_remaining: None,
+        },
+    };
+    let mut tables = node::NodeSolveTables {
+        pseudocosts: &shared.tree.pseudocosts,
+        clauses: None,
+        cut_pool: None,
+        cancel: None,
+    };
+
+    let out = node::run_node_step(
+        &spec,
+        &mut node_rec,
+        &mut worker,
+        &mut tables,
+        |_, _, _, _, _| panic!("expected integral node, not fractional"),
+    )
+    .unwrap();
+    match out.kind {
+        node::NodeStepKind::IntegralAccepted {
+            children,
+            incumbent: Some(inc),
+            ..
+        } => {
+            assert_eq!(inc.candidate.active_value, number::Rational::from(-299));
+            assert!(
+                children.is_empty(),
+                "exact dual polish must close newly found incumbent without fallback branching"
+            );
+        }
+        _ => panic!("expected IntegralAccepted with closed children"),
+    }
 }

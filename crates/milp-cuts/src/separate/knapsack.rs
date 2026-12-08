@@ -105,6 +105,13 @@ fn extract_knapsack(
                     graph::BinaryLiteral::new(col, graph::LiteralPolarity::Positive),
                     coeff,
                 ));
+                separate::push_local_binary_premises(
+                    env.model.problem,
+                    col,
+                    false,
+                    coeff,
+                    &mut bound_premises,
+                );
             } else {
                 let abs_c = coeff.checked_neg()?;
                 capacity = capacity.checked_add(abs_c)?;
@@ -113,6 +120,13 @@ fn extract_knapsack(
                     abs_c,
                 ));
                 bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
+                separate::push_local_binary_premises(
+                    env.model.problem,
+                    col,
+                    true,
+                    abs_c,
+                    &mut bound_premises,
+                );
             }
             continue;
         }
@@ -434,18 +448,28 @@ fn lift_cover(
     for (lit, coeff) in lifted {
         let (term, constant) = separate::literal_restore(lit, coeff)?;
         final_upper = final_upper.checked_sub(constant)?;
-        if lit.polarity == graph::LiteralPolarity::Negative {
+        let is_neg = lit.polarity == graph::LiteralPolarity::Negative;
+        if is_neg {
             extra_premises.push((
                 cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
                 coeff,
             ));
         }
+        separate::push_local_binary_premises(
+            env.model.problem,
+            lit.column,
+            is_neg,
+            coeff,
+            &mut extra_premises,
+        );
         restored_terms.push(term);
     }
 
+    let joined_validity =
+        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
     let deriv = exact::Derivation::new(restored_terms, final_upper)?;
     let proof = cut::CutProof::combined(
-        base.validity,
+        joined_validity,
         cut::CombinedProof::new(
             base.rows.clone(),
             extra_premises,

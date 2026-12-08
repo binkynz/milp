@@ -348,7 +348,8 @@ fn build_zerohalf_cut(
 
     for &idx in set {
         let base = bases.get(idx)?;
-        joined_validity = joined_validity.join(base.validity)?;
+        joined_validity =
+            separate::join_validity(joined_validity, base.validity, env.scope.lineage)?;
         *work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
         for (col, coeff) in base.derivation.terms() {
             let entry = sum_terms.entry(col).or_insert(0);

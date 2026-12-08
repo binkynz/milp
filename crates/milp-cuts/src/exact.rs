@@ -449,11 +449,7 @@ impl Derivation {
         }
         let divided_upper = relaxed_upper.div_euclid(divisor);
         let check_upper = if relaxed_upper.rem_euclid(divisor) != 0 {
-            if relaxed_upper >= 0 {
-                (relaxed_upper + divisor - 1) / divisor
-            } else {
-                relaxed_upper / divisor
-            }
+            divided_upper.checked_add(1)?
         } else {
             divided_upper
         };
@@ -610,5 +606,54 @@ impl MirRounding {
     #[must_use]
     pub fn rhs(self) -> Option<i128> {
         self.quotient.checked_mul(self.complement)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column as model_col};
+    use milp_lp::node::view as lp_view;
+
+    use crate::exact;
+
+    #[test]
+    fn relax_to_limits_handles_near_i128_max_upper_without_overflow() {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .add_column(
+                model_col::Column::bounded(0, 100, model_col::Integrality::Integer).unwrap(),
+            )
+            .unwrap();
+        let x1 = b
+            .add_column(
+                model_col::Column::bounded(0, 100, model_col::Integrality::Integer).unwrap(),
+            )
+            .unwrap();
+        let _mip = b.build();
+        let bounds = domain::Bounds::new(0, 100).unwrap();
+        let sides = vec![
+            lp_view::BoundSides::new(
+                bounds,
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                bounds,
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+
+        let large_coeff = i128::from(domain::COEFFICIENT_LIMIT) * 2 + 1;
+        let deriv = exact::Derivation::new([(x0, large_coeff), (x1, 1)], i128::MAX - 1)
+            .expect("valid derivation");
+
+        let (relaxed, proof) = deriv
+            .relax_to_limits(&sides)
+            .expect("near-i128::MAX upper must relax without overflow");
+        assert!(proof.divisor > 1);
+        assert!(relaxed.upper() > 0);
+        assert!(relaxed.upper() < i128::MAX);
     }
 }

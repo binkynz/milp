@@ -42,6 +42,7 @@ pub(crate) fn run_pending_strong_branch(
                     context: schedule::ProbeTaskContext {
                         lineage: pending.node_state.node.tree.lineage.clone(),
                         deltas: pending.node_state.node.payload.deltas.clone(),
+                        depth: pending.node_state.node.tree.depth,
                         parent_basis: pending.batch.parent_basis.clone(),
                         parent_obj: pending.node_state.parent_obj,
                     },

@@ -693,4 +693,50 @@ mod tests {
         assert_eq!(header_len, 2);
         assert!(clk.spent_raw() >= before_work);
     }
+
+    #[test]
+    fn replace_objective_rejects_coefficients_above_exact_limit_instead_of_clamping() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let y = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        b.add_row(row::Row::at_least(
+            vec![(x, 1), (y, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = b.objective(vec![(x, 1), (y, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = Arc::new(b.build());
+
+        let mut nlp = node::NodeLp::new(problem, solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        assert!(matches!(
+            nlp.replace_objective(&[(x, domain::Coefficient::LIMIT + 1)], &mut clk),
+            Err(node::NodeError::Lowering { .. })
+        ));
+        assert!(matches!(
+            nlp.replace_objective(
+                &[
+                    (x, domain::Coefficient::LIMIT),
+                    (x, domain::Coefficient::LIMIT),
+                ],
+                &mut clk
+            ),
+            Err(node::NodeError::Lowering { .. })
+        ));
+    }
 }

@@ -392,13 +392,26 @@ impl branch::BranchScheduler {
                                 let clause = req_ctx
                                     .max_learned_clause_len
                                     .filter(|&len| len > 0)
-                                    .and_then(|max_len| {
-                                        learn::ConflictAnalyzer::farkas_row_to_clause_with_lp(
+                                    .and_then(|max_len| match req_ctx.trail {
+                                        Some(trail) => learn::ConflictAnalyzer::farkas_row_to_clause_with_lp_with_trail(
+                                            &row,
+                                            &problem_arc,
+                                            lp,
+                                            trail,
+                                            Some(learn::ProbeLiteral::new(
+                                                candidate.column,
+                                                side,
+                                                bound,
+                                                req_ctx.node_depth.saturating_add(1),
+                                            )),
+                                            max_len,
+                                        ),
+                                        None => learn::ConflictAnalyzer::farkas_row_to_clause_with_lp(
                                             &row,
                                             &problem_arc,
                                             lp,
                                             max_len,
-                                        )
+                                        ),
                                     });
                                 (cols, clause)
                             }

@@ -67,17 +67,79 @@ struct CglpModelVars {
     arm1: ArmVars,
 }
 
+struct ObjectiveScaling {
+    eff_scale: f64,
+    beta_step: i64,
+    beta_cost: i64,
+}
+
+fn compute_objective_scaling(
+    env: &separate::SeparationEnv<'_>,
+    cols: &[model_col::Id],
+) -> Option<ObjectiveScaling> {
+    let mut max_abs_x = 0.0_f64;
+    for &col in cols {
+        let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+        if !x_val.is_finite() {
+            return None;
+        }
+        max_abs_x = max_abs_x.max(x_val.abs());
+    }
+
+    let limit_f = (simplex_coeff::Coefficient::LIMIT as f64) * 0.5;
+    if max_abs_x * OBJ_SCALE <= limit_f {
+        let beta_cost = i64_within_coeff_limit(OBJ_SCALE)?;
+        return Some(ObjectiveScaling {
+            eff_scale: OBJ_SCALE,
+            beta_step: 1,
+            beta_cost,
+        });
+    }
+
+    let raw_scale = limit_f / max_abs_x;
+    if raw_scale >= 1.0 {
+        let floored = raw_scale.floor().min(OBJ_SCALE);
+        let beta_cost = i64_within_coeff_limit(floored)?;
+        return (beta_cost >= 1).then_some(ObjectiveScaling {
+            eff_scale: beta_cost as f64,
+            beta_step: 1,
+            beta_cost,
+        });
+    }
+
+    let mut shift = 1_u32;
+    while shift <= 30 {
+        let step = 1_i64 << shift;
+        let prod = (step as f64) * raw_scale;
+        if prod >= 1.0 {
+            let beta_cost = i64_within_coeff_limit(prod.floor())?;
+            if beta_cost >= 1 {
+                return Some(ObjectiveScaling {
+                    eff_scale: (beta_cost as f64) / (step as f64),
+                    beta_step: step,
+                    beta_cost,
+                });
+            }
+        }
+        shift = shift.saturating_add(1);
+    }
+
+    None
+}
+
 fn build_cglp_model(
     env: &separate::SeparationEnv<'_>,
     disj: cglp::Disjunction,
     sub: &cglp::Submatrix,
 ) -> Option<CglpModelVars> {
+    let scaling = compute_objective_scaling(env, &sub.cols)?;
     let mut builder = simplex_builder::Builder::new();
     let col_limit = 1_i64 << CGLP_COL_LIMIT_BITS;
     let beta_limit = 1_i64 << CGLP_BETA_LIMIT_BITS;
+    let scaled_beta_limit = (beta_limit / scaling.beta_step).max(1);
     let col_upper = simplex_col::Bounds::new(0, col_limit).ok()?;
     let alpha_bounds = simplex_col::Bounds::new(-col_limit, col_limit).ok()?;
-    let beta_bounds = simplex_col::Bounds::new(-beta_limit, beta_limit).ok()?;
+    let beta_bounds = simplex_col::Bounds::new(-scaled_beta_limit, scaled_beta_limit).ok()?;
 
     let m = sub.rows.len();
     let n = sub.cols.len();
@@ -224,8 +286,9 @@ fn build_cglp_model(
             }
         }
     }
-    b0.push((beta_var, -1));
-    b1.push((beta_var, -1));
+    let neg_beta_step = scaling.beta_step.checked_neg()?;
+    b0.push((beta_var, neg_beta_step));
+    b1.push((beta_var, neg_beta_step));
     let sb0 = simplex_term::Terms::from_values(b0).ok()?;
     let sb1 = simplex_term::Terms::from_values(b1).ok()?;
     builder.row(sb0, simplex_row::Range::AtMost(0)).ok()?;
@@ -235,20 +298,17 @@ fn build_cglp_model(
     let mut obj_terms: Vec<(simplex_col::Id, i64)> = Vec::new();
     for (j, &col) in sub.cols.iter().enumerate() {
         let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-        let scaled = (-x_val * OBJ_SCALE).round();
-        if scaled.is_finite()
-            && let Some(c) = i64_within_coeff_limit(scaled)
-            && c != 0
+        let scaled = (-x_val * scaling.eff_scale).round();
+        let c = i64_within_coeff_limit(scaled)?;
+        if c != 0
             && let Some(&av) = alpha_vars.get(j)
         {
             obj_terms.push((av, c));
         }
     }
-    if let Some(b_cost) = i64_within_coeff_limit(OBJ_SCALE) {
-        obj_terms.push((beta_var, b_cost));
-    }
+    obj_terms.push((beta_var, scaling.beta_cost));
     let obj = simplex_term::Terms::from_values(obj_terms).ok()?;
-    let (built, _) = builder.objective(obj).ok()?;
+    let (built, _) = builder.lp_objective(obj).ok()?;
 
     Some(CglpModelVars {
         model: Arc::new(built.build()),
@@ -388,4 +448,127 @@ fn i64_within_coeff_limit(v: f64) -> Option<i64> {
         return None;
     }
     Some(v as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::model::{builder, column as model_col, level, row as model_row};
+    use milp_lp::node::view as lp_view;
+    use milp_lp::structure;
+    use milp_simplex::engine as simplex_engine;
+    use milp_simplex::solve as simplex_solve;
+
+    use crate::separate::cglp;
+    use crate::{cut, separate};
+
+    #[test]
+    fn objective_scaling_preserves_huge_and_extreme_lp_values() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_column(model_col::Column::binary().unwrap()).unwrap();
+        let x1 = b
+            .add_column(
+                model_col::Column::bounded(
+                    0,
+                    domain::BOUND_LIMIT,
+                    model_col::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let r0 = b
+            .add_row(model_row::Row::at_most(
+                vec![(x0, 1), (x1, 1)],
+                100,
+                model_row::Origin::Model(model_row::Tag::new(0)),
+            ))
+            .unwrap();
+        let mip = b.build();
+
+        let col_sides: Vec<lp_view::BoundSides> = mip
+            .columns()
+            .iter()
+            .map(|(_, col)| {
+                let lo_auth = if col.lower().is_free() {
+                    lp_view::SideAuthority::Steering
+                } else {
+                    lp_view::SideAuthority::Exact
+                };
+                let hi_auth = if col.upper().is_free() {
+                    lp_view::SideAuthority::Steering
+                } else {
+                    lp_view::SideAuthority::Exact
+                };
+                lp_view::BoundSides::new(col.domain_bounds(), lo_auth, hi_auth)
+            })
+            .collect();
+
+        let stores = structure::Structure::new();
+        let point = [0.5_f64, 1e15_f64];
+        let row_sides = Vec::new();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&mip, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(mip.validity(), level::Id::new(0)),
+        );
+
+        let scaling =
+            super::compute_objective_scaling(&env, &[x0, x1]).expect("scaling must succeed");
+        assert!(scaling.beta_step >= 1);
+        assert!(scaling.beta_cost >= 1);
+
+        let sub = cglp::Submatrix {
+            rows: vec![cglp::LocalRow {
+                premise: cut::RowPremise::problem(r0, domain::Side::Upper, 1, 100),
+                terms: vec![(x0, 1), (x1, 1)],
+                rhs: 100,
+                slack: 0.0,
+                max_abs: 1,
+                validity: mip.validity(),
+            }],
+            cols: vec![x0, x1],
+            max_abs: 1,
+        };
+        let vars = super::build_cglp_model(
+            &env,
+            cglp::Disjunction {
+                col: x0,
+                floor: 0,
+                ceil: 1,
+            },
+            &sub,
+        )
+        .expect("huge LP values must still build CGLP model");
+        assert_eq!(vars.arm0.row_vars.len(), 1);
+        let mut eng = simplex_engine::Engine::new(
+            Arc::clone(&vars.model),
+            simplex_engine::settings::Settings::default(),
+        );
+        let res = eng.solve_with_cancel(
+            simplex_solve::Request::new(simplex_solve::Budget::new(simplex_solve::Pivots::new(
+                100,
+            ))),
+            None,
+        );
+        assert!(matches!(res, Ok(simplex_solve::Outcome::Optimal(_))));
+    }
+
+    #[test]
+    fn objective_scaling_rejects_non_finite_lp_point() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_column(model_col::Column::binary().unwrap()).unwrap();
+        let mip = b.build();
+        let col_sides = Vec::new();
+        let row_sides = Vec::new();
+        let point = [f64::NAN];
+        let stores = structure::Structure::new();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&mip, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(mip.validity(), level::Id::new(0)),
+        );
+        assert!(super::compute_objective_scaling(&env, &[x0]).is_none());
+    }
 }

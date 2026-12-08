@@ -23,6 +23,102 @@ pub(crate) enum BoundUpdate {
     Infeasible,
 }
 
+/// Classification of a derived exact `i128` bound against current bounds and representability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckedBound {
+    Skip,
+    Apply(i64),
+    Infeasible,
+}
+
+/// Checks an exact `i128` derived bound on `side` against `(cur, open)` before representability
+/// filtering, separating true feasibility contradictions against a finite opposite side from
+/// `> 2^53` representability limits on `Free`-sided columns.
+pub(crate) fn check_side_bound(
+    cur: domain::Bounds,
+    open: working_row::Open,
+    side: domain::Side,
+    value: i128,
+) -> CheckedBound {
+    match side {
+        domain::Side::Lower => {
+            if !open.is_upper_open() && value > i128::from(cur.upper()) {
+                return CheckedBound::Infeasible;
+            }
+            if !domain::Bounds::admits(value) {
+                return CheckedBound::Skip;
+            }
+            let Ok(v) = i64::try_from(value) else {
+                return CheckedBound::Skip;
+            };
+            if open.is_lower_open() || v > cur.lower() {
+                CheckedBound::Apply(v)
+            } else {
+                CheckedBound::Skip
+            }
+        }
+        domain::Side::Upper => {
+            if !open.is_lower_open() && value < i128::from(cur.lower()) {
+                return CheckedBound::Infeasible;
+            }
+            if !domain::Bounds::admits(value) {
+                return CheckedBound::Skip;
+            }
+            let Ok(v) = i64::try_from(value) else {
+                return CheckedBound::Skip;
+            };
+            if open.is_upper_open() || v < cur.upper() {
+                CheckedBound::Apply(v)
+            } else {
+                CheckedBound::Skip
+            }
+        }
+    }
+}
+
+/// Applies a representable bound tightening `value` (`|value| <= domain::Bounds::LIMIT`) onto
+/// `(cur, open)`, expanding any `Free` opposite steering endpoint so the internal box stays valid.
+pub(crate) fn narrow_box(
+    cur: domain::Bounds,
+    open: working_row::Open,
+    side: domain::Side,
+    value: i64,
+) -> Option<(domain::Bounds, working_row::Open)> {
+    let mut lo = cur.lower();
+    let mut hi = cur.upper();
+    let mut lo_open = open.is_lower_open();
+    let mut hi_open = open.is_upper_open();
+    match side {
+        domain::Side::Lower => {
+            if !lo_open && value <= lo {
+                return None;
+            }
+            lo = value;
+            lo_open = false;
+            if hi_open && lo > hi {
+                hi = domain::Bounds::LIMIT;
+            }
+        }
+        domain::Side::Upper => {
+            if !hi_open && value >= hi {
+                return None;
+            }
+            hi = value;
+            hi_open = false;
+            if lo_open && lo > hi {
+                lo = -domain::Bounds::LIMIT;
+            }
+        }
+    }
+    let next_bounds = domain::Bounds::new(lo, hi).ok()?;
+    let next_open = working_row::Open::new(
+        working_row::SideFreedom::from_open(lo_open),
+        working_row::SideFreedom::from_open(hi_open),
+    );
+
+    Some((next_bounds, next_open))
+}
+
 impl working::Working {
     /// Tightens one side of `col_slot`'s domain, returning whether the domain narrowed or emptied.
     pub(crate) fn apply_bound(
@@ -40,66 +136,25 @@ impl working::Working {
         else {
             return BoundUpdate::Unchanged;
         };
-        let mut lo = cur.lower();
-        let mut hi = cur.upper();
-        let mut lo_open = open.is_lower_open();
-        let mut hi_open = open.is_upper_open();
-        let mut narrowed = false;
-        match side {
-            domain::Side::Lower => {
-                if value > domain::Bounds::LIMIT {
-                    self.record_contradiction(outcome::Contradiction::Column {
-                        column: column::Id::new(col_slot),
-                        row: witness.unwrap_or_else(|| row::Id::new(0)),
-                    });
-                    return BoundUpdate::Infeasible;
-                }
-                if lo_open || value > lo {
-                    lo = if lo_open { value } else { lo.max(value) };
-                    lo_open = false;
-                    narrowed = true;
-                }
+        let v = match check_side_bound(cur, open, side, i128::from(value)) {
+            CheckedBound::Infeasible => {
+                self.record_contradiction(outcome::Contradiction::Column {
+                    column: column::Id::new(col_slot),
+                    row: witness.unwrap_or_else(|| row::Id::new(0)),
+                });
+                return BoundUpdate::Infeasible;
             }
-            domain::Side::Upper => {
-                if value < -domain::Bounds::LIMIT {
-                    self.record_contradiction(outcome::Contradiction::Column {
-                        column: column::Id::new(col_slot),
-                        row: witness.unwrap_or_else(|| row::Id::new(0)),
-                    });
-                    return BoundUpdate::Infeasible;
-                }
-                if hi_open || value < hi {
-                    hi = if hi_open { value } else { hi.min(value) };
-                    hi_open = false;
-                    narrowed = true;
-                }
-            }
-        }
-        if !narrowed {
+            CheckedBound::Skip => return BoundUpdate::Unchanged,
+            CheckedBound::Apply(v) => v,
+        };
+        let Some((next_bounds, next_open)) = narrow_box(cur, open, side, v) else {
             return BoundUpdate::Unchanged;
-        }
-        if lo > hi {
-            self.record_contradiction(outcome::Contradiction::Column {
-                column: column::Id::new(col_slot),
-                row: witness.unwrap_or_else(|| row::Id::new(0)),
-            });
-            return BoundUpdate::Infeasible;
-        }
-        let Ok(next_bounds) = domain::Bounds::new(lo, hi) else {
-            self.record_contradiction(outcome::Contradiction::Column {
-                column: column::Id::new(col_slot),
-                row: witness.unwrap_or_else(|| row::Id::new(0)),
-            });
-            return BoundUpdate::Infeasible;
         };
         if let Some(slot) = self.columns.boxes.get_mut(idx) {
             *slot = next_bounds;
         }
         if let Some(slot) = self.columns.opens.get_mut(idx) {
-            *slot = working_row::Open::new(
-                working_row::SideFreedom::from_open(lo_open),
-                working_row::SideFreedom::from_open(hi_open),
-            );
+            *slot = next_open;
         }
         if let Some(entry) = record_entry {
             self.journal.log.records.push(entry);
@@ -353,6 +408,7 @@ impl working::Working {
     ) -> bool {
         if self.guards.protected.column(column.slot()) != protected::Guard::Open
             || self.is_eliminated(column.get())
+            || self.is_merged_head(column.get())
         {
             return false;
         }
@@ -456,6 +512,7 @@ impl working::Working {
             self.journal.dirty.push_rewritten(other_id.get());
         }
         let mut obj_write = 0_u64;
+        let mut touched_cols: Vec<u32> = Vec::new();
         for (obj_idx, patch) in obj_updates {
             for &(lvl_idx, delta) in &patch.level_deltas {
                 if let Some(off) = self.guards.level_offsets.get_mut(lvl_idx) {
@@ -468,12 +525,35 @@ impl working::Working {
                 Vec::new()
             };
             obj_write = obj_write.saturating_add(u64::try_from(touched.len()).unwrap_or(u64::MAX));
-            for col_slot in touched {
-                if let Ok(idx) = usize::try_from(col_slot)
-                    && let Some(entry) = self.columns.costs.get_mut(idx)
+            touched_cols.extend(touched);
+        }
+        touched_cols.sort_unstable();
+        touched_cols.dedup();
+        let single_objective = self.matrix.objectives.len() == 1;
+        for col_slot in touched_cols {
+            if let Ok(idx) = usize::try_from(col_slot)
+                && let Some(entry) = self.columns.costs.get_mut(idx)
+            {
+                *entry = if single_objective {
+                    match self
+                        .matrix
+                        .objectives
+                        .first()
+                        .map_or(0, |obj| obj.coeff(col_slot))
+                    {
+                        0 => objective::Cost::Unset,
+                        coeff => objective::Cost::Fixed(coeff),
+                    }
+                } else if self
+                    .matrix
+                    .objectives
+                    .iter()
+                    .any(|obj| obj.contains(col_slot))
                 {
-                    *entry = objective::Cost::Named;
-                }
+                    objective::Cost::Named
+                } else {
+                    objective::Cost::Unset
+                };
             }
         }
         self.charge(obj_write);
@@ -482,11 +562,16 @@ impl working::Working {
         } else {
             self.journal.log.records.push(journal_record);
         }
-        let sub_terms: Vec<(column::Id, i64)> = formula
-            .terms
-            .iter()
-            .map(|&(slot, coeff)| (column::Id::new(slot), coeff))
-            .collect();
+        let mut sub_terms: Vec<(column::Id, i64)> = Vec::with_capacity(formula.terms.len());
+        for &(slot, coeff) in &formula.terms {
+            if let Some(run) = self.journal.merges.runs.iter().find(|r| r.head == slot) {
+                for member in &run.members {
+                    sub_terms.push((member.column, coeff));
+                }
+            } else {
+                sub_terms.push((column::Id::new(slot), coeff));
+            }
+        }
         self.matrix
             .substitutions
             .push(map::Substitution::new(column, formula.rhs, sub_terms));
@@ -517,5 +602,142 @@ impl working::Working {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column};
+
+    use crate::primal;
+    use crate::working;
+    use crate::working::{rewrite, row as working_row};
+
+    #[test]
+    fn free_sided_wide_bounds_never_trigger_false_infeasibility() {
+        let mut pb = builder::Builder::new();
+        let x_free_both = pb
+            .sided(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x_free_up = pb
+            .sided(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x_free_lo = pb
+            .sided(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(10),
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mip = pb.build();
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+
+        // Tightening past `Bounds::LIMIT` on a `Free` opposite side must skip cleanly, never Infeasible.
+        assert_eq!(
+            work.apply_bound(
+                x_free_up.get(),
+                domain::Side::Lower,
+                domain::Bounds::LIMIT + 1,
+                None,
+                None,
+            ),
+            rewrite::BoundUpdate::Unchanged
+        );
+        assert_eq!(
+            work.apply_bound(
+                x_free_lo.get(),
+                domain::Side::Upper,
+                -domain::Bounds::LIMIT - 1,
+                None,
+                None,
+            ),
+            rewrite::BoundUpdate::Unchanged
+        );
+        assert!(work.journal.log.contradiction.is_none());
+
+        // Simulate tight steering bounds [-1024, 1024] on `x_free_both` while both ends stay `Free`.
+        *work.columns.boxes.get_mut(x_free_both.slot()).unwrap() =
+            domain::Bounds::new(-1024, 1024).unwrap();
+        *work.columns.opens.get_mut(x_free_both.slot()).unwrap() = working_row::Open::new(
+            working_row::SideFreedom::Free,
+            working_row::SideFreedom::Free,
+        );
+        assert_eq!(
+            work.apply_bound(x_free_both.get(), domain::Side::Lower, 5_000, None, None),
+            rewrite::BoundUpdate::Updated
+        );
+        assert_eq!(
+            work.columns
+                .boxes
+                .get(x_free_both.slot())
+                .map(|b| b.lower()),
+            Some(5_000)
+        );
+        assert!(
+            work.columns
+                .opens
+                .get(x_free_both.slot())
+                .is_some_and(|o| o.is_upper_open())
+        );
+        assert!(
+            work.columns
+                .opens
+                .get(x_free_both.slot())
+                .is_some_and(|o| !o.is_lower_open())
+        );
+    }
+
+    #[test]
+    fn check_side_bound_checks_exact_i128_contradiction_before_i64_skip() {
+        let bounded = domain::Bounds::new(0, 10).unwrap();
+        let bounded_open = working_row::Open::new(
+            working_row::SideFreedom::Bounded,
+            working_row::SideFreedom::Bounded,
+        );
+        let free_up_open = working_row::Open::new(
+            working_row::SideFreedom::Bounded,
+            working_row::SideFreedom::Free,
+        );
+        let free_lo_open = working_row::Open::new(
+            working_row::SideFreedom::Free,
+            working_row::SideFreedom::Bounded,
+        );
+
+        let above_i64 = i128::from(i64::MAX) + 7;
+        let below_i64 = i128::from(i64::MIN) - 7;
+        assert_eq!(
+            rewrite::check_side_bound(bounded, bounded_open, domain::Side::Lower, above_i64),
+            rewrite::CheckedBound::Infeasible
+        );
+        assert_eq!(
+            rewrite::check_side_bound(bounded, bounded_open, domain::Side::Upper, below_i64),
+            rewrite::CheckedBound::Infeasible
+        );
+        assert_eq!(
+            rewrite::check_side_bound(bounded, free_up_open, domain::Side::Lower, above_i64),
+            rewrite::CheckedBound::Skip
+        );
+        assert_eq!(
+            rewrite::check_side_bound(bounded, free_lo_open, domain::Side::Upper, below_i64),
+            rewrite::CheckedBound::Skip
+        );
     }
 }

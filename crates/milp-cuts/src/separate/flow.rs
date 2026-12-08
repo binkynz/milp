@@ -49,17 +49,31 @@ struct Candidate {
     ratio: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct VarBoundLink {
     literal: graph::BinaryLiteral,
     vub: Option<(i128, i128)>, // (u0, u1) with u1 > u0
     vlb: Option<(i128, i128)>, // (l0, l1) with l1 > l0
+    vub_rows: Vec<(cut::RowPremise, i128)>,
+    vub_cols: Vec<(cut::ColumnPremise, i128)>,
+    vlb_rows: Vec<(cut::RowPremise, i128)>,
+    vlb_cols: Vec<(cut::ColumnPremise, i128)>,
     validity: validity::Validity,
 }
 
 #[derive(Default)]
 struct VarBoundsIndex {
     by_col: BTreeMap<model_col::Id, Vec<VarBoundLink>>,
+}
+
+struct BoundRecord {
+    col: model_col::Id,
+    lit: graph::BinaryLiteral,
+    lo: i128,
+    hi: i128,
+    scope: validity::Validity,
+    rows: Vec<(cut::RowPremise, i128)>,
+    cols: Vec<(cut::ColumnPremise, i128)>,
 }
 
 impl VarBoundsIndex {
@@ -69,60 +83,90 @@ impl VarBoundsIndex {
 
         let record_vub =
             |raw: &mut BTreeMap<(model_col::Id, graph::BinaryLiteral), VarBoundLink>,
-             col: model_col::Id,
-             lit: graph::BinaryLiteral,
-             u0: i128,
-             u1: i128,
-             scope: validity::Validity| {
-                if u1 <= u0 || col == lit.column {
+             rec: BoundRecord| {
+                if rec.hi <= rec.lo || rec.col == rec.lit.column {
                     return;
                 }
-                let entry = raw.entry((col, lit)).or_insert(VarBoundLink {
-                    literal: lit,
+                let entry = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
+                    literal: rec.lit,
                     vub: None,
                     vlb: None,
-                    validity: scope,
+                    vub_rows: Vec::new(),
+                    vub_cols: Vec::new(),
+                    vlb_rows: Vec::new(),
+                    vlb_cols: Vec::new(),
+                    validity: rec.scope,
                 });
-                if let Some(joined) =
-                    separate::join_validity(entry.validity, scope, env.scope.lineage)
-                {
-                    entry.validity = joined;
-                } else {
+                let Some(joined) =
+                    separate::join_validity(entry.validity, rec.scope, env.scope.lineage)
+                else {
                     return;
+                };
+                match entry.vub {
+                    Some((prev_0, prev_1)) if prev_0 <= rec.lo && prev_1 <= rec.hi => {}
+                    Some((prev_0, prev_1)) if rec.lo <= prev_0 && rec.hi <= prev_1 => {
+                        entry.validity = joined;
+                        entry.vub = Some((rec.lo, rec.hi));
+                        entry.vub_rows = rec.rows;
+                        entry.vub_cols = rec.cols;
+                    }
+                    Some((prev_0, prev_1)) => {
+                        entry.validity = joined;
+                        entry.vub = Some((prev_0.min(rec.lo), prev_1.min(rec.hi)));
+                        entry.vub_rows.extend(rec.rows);
+                        entry.vub_cols.extend(rec.cols);
+                    }
+                    None => {
+                        entry.validity = joined;
+                        entry.vub = Some((rec.lo, rec.hi));
+                        entry.vub_rows = rec.rows;
+                        entry.vub_cols = rec.cols;
+                    }
                 }
-                entry.vub = Some(match entry.vub {
-                    Some((prev_0, prev_1)) => (prev_0.min(u0), prev_1.min(u1)),
-                    None => (u0, u1),
-                });
             };
 
         let record_vlb =
             |raw: &mut BTreeMap<(model_col::Id, graph::BinaryLiteral), VarBoundLink>,
-             col: model_col::Id,
-             lit: graph::BinaryLiteral,
-             l0: i128,
-             l1: i128,
-             scope: validity::Validity| {
-                if l1 <= l0 || col == lit.column {
+             rec: BoundRecord| {
+                if rec.hi <= rec.lo || rec.col == rec.lit.column {
                     return;
                 }
-                let entry = raw.entry((col, lit)).or_insert(VarBoundLink {
-                    literal: lit,
+                let entry = raw.entry((rec.col, rec.lit)).or_insert(VarBoundLink {
+                    literal: rec.lit,
                     vub: None,
                     vlb: None,
-                    validity: scope,
+                    vub_rows: Vec::new(),
+                    vub_cols: Vec::new(),
+                    vlb_rows: Vec::new(),
+                    vlb_cols: Vec::new(),
+                    validity: rec.scope,
                 });
-                if let Some(joined) =
-                    separate::join_validity(entry.validity, scope, env.scope.lineage)
-                {
-                    entry.validity = joined;
-                } else {
+                let Some(joined) =
+                    separate::join_validity(entry.validity, rec.scope, env.scope.lineage)
+                else {
                     return;
+                };
+                match entry.vlb {
+                    Some((prev_0, prev_1)) if prev_0 >= rec.lo && prev_1 >= rec.hi => {}
+                    Some((prev_0, prev_1)) if rec.lo >= prev_0 && rec.hi >= prev_1 => {
+                        entry.validity = joined;
+                        entry.vlb = Some((rec.lo, rec.hi));
+                        entry.vlb_rows = rec.rows;
+                        entry.vlb_cols = rec.cols;
+                    }
+                    Some((prev_0, prev_1)) => {
+                        entry.validity = joined;
+                        entry.vlb = Some((prev_0.max(rec.lo), prev_1.max(rec.hi)));
+                        entry.vlb_rows.extend(rec.rows);
+                        entry.vlb_cols.extend(rec.cols);
+                    }
+                    None => {
+                        entry.validity = joined;
+                        entry.vlb = Some((rec.lo, rec.hi));
+                        entry.vlb_rows = rec.rows;
+                        entry.vlb_cols = rec.cols;
+                    }
                 }
-                entry.vlb = Some(match entry.vlb {
-                    Some((prev_0, prev_1)) => (prev_0.max(l0), prev_1.max(l1)),
-                    None => (l0, l1),
-                });
             };
 
         // 1. Structure VUB entries (`var <= factor * bin + offset`).
@@ -134,17 +178,61 @@ impl VarBoundsIndex {
             {
                 continue;
             }
+            let mut cols = Vec::new();
+            let mut scope = vub.validity;
+            if !separate::is_global_binary_column(env.model.problem, vub.binary) {
+                let Some(joined) =
+                    separate::join_validity(scope, env.scope.validity, env.scope.lineage)
+                else {
+                    continue;
+                };
+                scope = joined;
+                separate::push_local_binary_premises(
+                    env.model.problem,
+                    vub.binary,
+                    false,
+                    vub.factor.abs(),
+                    &mut cols,
+                );
+            }
+            let (rows, row_val) = separate::find_vub_row_premise(env, bases, *vub)
+                .unwrap_or_else(|| (Vec::new(), scope));
+            let Some(scope) = separate::join_validity(scope, row_val, env.scope.lineage) else {
+                continue;
+            };
             if vub.factor > 0 {
                 if let Some(u1) = vub.offset.checked_add(vub.factor) {
                     let lit =
                         graph::BinaryLiteral::new(vub.binary, graph::LiteralPolarity::Positive);
-                    record_vub(&mut raw, vub.variable, lit, vub.offset, u1, vub.validity);
+                    record_vub(
+                        &mut raw,
+                        BoundRecord {
+                            col: vub.variable,
+                            lit,
+                            lo: vub.offset,
+                            hi: u1,
+                            scope,
+                            rows,
+                            cols,
+                        },
+                    );
                 }
             } else if vub.factor < 0
                 && let Some(u0) = vub.offset.checked_add(vub.factor)
             {
                 let lit = graph::BinaryLiteral::new(vub.binary, graph::LiteralPolarity::Negative);
-                record_vub(&mut raw, vub.variable, lit, u0, vub.offset, vub.validity);
+                record_vub(
+                    &mut raw,
+                    BoundRecord {
+                        col: vub.variable,
+                        lit,
+                        lo: u0,
+                        hi: vub.offset,
+                        scope,
+                        rows,
+                        cols,
+                    },
+                );
             }
         }
 
@@ -159,6 +247,23 @@ impl VarBoundsIndex {
                 rec.antecedent,
             ) {
                 continue;
+            }
+            let mut ant_scope = rec.validity;
+            let mut ant_cols = Vec::new();
+            if !separate::is_global_binary_column(env.model.problem, rec.antecedent) {
+                let Some(joined) =
+                    separate::join_validity(ant_scope, env.scope.validity, env.scope.lineage)
+                else {
+                    continue;
+                };
+                ant_scope = joined;
+                separate::push_local_binary_premises(
+                    env.model.problem,
+                    rec.antecedent,
+                    false,
+                    1,
+                    &mut ant_cols,
+                );
             }
             for (trigger_one, imp_opt) in [(true, rec.when_one), (false, rec.when_zero)] {
                 let Some(imp) = imp_opt else {
@@ -175,19 +280,54 @@ impl VarBoundsIndex {
                         if let Some(glob_u) = sides.exact_upper()
                             && imp.value < glob_u
                         {
+                            let mut scope = ant_scope;
+                            if !separate::column_bound_is_global(
+                                env.model.problem,
+                                imp.column,
+                                domain::Side::Upper,
+                                glob_u,
+                            ) {
+                                let Some(joined) = separate::join_validity(
+                                    scope,
+                                    env.scope.validity,
+                                    env.scope.lineage,
+                                ) else {
+                                    continue;
+                                };
+                                scope = joined;
+                            }
+                            let mut cols = ant_cols.clone();
+                            cols.push((
+                                cut::ColumnPremise::new(imp.column, domain::Side::Upper, glob_u),
+                                1,
+                            ));
                             let pol = if trigger_one {
                                 graph::LiteralPolarity::Negative
                             } else {
                                 graph::LiteralPolarity::Positive
                             };
                             let lit = graph::BinaryLiteral::new(rec.antecedent, pol);
+                            let mut rows = Vec::new();
+                            if let Some(sr) = rec.support_row
+                                && let Some((sr_rows, sr_val)) =
+                                    separate::row_premises_from_support(env, bases, sr, &[lit])
+                                && let Some(joined) =
+                                    separate::join_validity(scope, sr_val, env.scope.lineage)
+                            {
+                                rows = sr_rows;
+                                scope = joined;
+                            }
                             record_vub(
                                 &mut raw,
-                                imp.column,
-                                lit,
-                                i128::from(imp.value),
-                                i128::from(glob_u),
-                                rec.validity,
+                                BoundRecord {
+                                    col: imp.column,
+                                    lit,
+                                    lo: i128::from(imp.value),
+                                    hi: i128::from(glob_u),
+                                    scope,
+                                    rows,
+                                    cols,
+                                },
                             );
                         }
                     }
@@ -195,19 +335,54 @@ impl VarBoundsIndex {
                         if let Some(glob_l) = sides.exact_lower()
                             && imp.value > glob_l
                         {
+                            let mut scope = ant_scope;
+                            if !separate::column_bound_is_global(
+                                env.model.problem,
+                                imp.column,
+                                domain::Side::Lower,
+                                glob_l,
+                            ) {
+                                let Some(joined) = separate::join_validity(
+                                    scope,
+                                    env.scope.validity,
+                                    env.scope.lineage,
+                                ) else {
+                                    continue;
+                                };
+                                scope = joined;
+                            }
+                            let mut cols = ant_cols.clone();
+                            cols.push((
+                                cut::ColumnPremise::new(imp.column, domain::Side::Lower, glob_l),
+                                1,
+                            ));
                             let pol = if trigger_one {
                                 graph::LiteralPolarity::Positive
                             } else {
                                 graph::LiteralPolarity::Negative
                             };
                             let lit = graph::BinaryLiteral::new(rec.antecedent, pol);
+                            let mut rows = Vec::new();
+                            if let Some(sr) = rec.support_row
+                                && let Some((sr_rows, sr_val)) =
+                                    separate::row_premises_from_support(env, bases, sr, &[lit])
+                                && let Some(joined) =
+                                    separate::join_validity(scope, sr_val, env.scope.lineage)
+                            {
+                                rows = sr_rows;
+                                scope = joined;
+                            }
                             record_vlb(
                                 &mut raw,
-                                imp.column,
-                                lit,
-                                i128::from(glob_l),
-                                i128::from(imp.value),
-                                rec.validity,
+                                BoundRecord {
+                                    col: imp.column,
+                                    lit,
+                                    lo: i128::from(glob_l),
+                                    hi: i128::from(imp.value),
+                                    scope,
+                                    rows,
+                                    cols,
+                                },
                             );
                         }
                     }
@@ -237,6 +412,52 @@ impl VarBoundsIndex {
                 if a_var == 0 || a_bin == 0 {
                     continue;
                 }
+                let Some(scale_i128) = a_var.checked_abs() else {
+                    continue;
+                };
+                let rows = if scale_i128 == 1 {
+                    base.rows.clone()
+                } else if let [
+                    (
+                        cut::RowPremise::Problem {
+                            row,
+                            side,
+                            divisor: 1,
+                            value,
+                        },
+                        1,
+                    ),
+                ] = base.rows.as_slice()
+                    && i128::from(*value) % scale_i128 == 0
+                    && let (Ok(div_i64), Ok(scaled_val)) = (
+                        i64::try_from(scale_i128),
+                        i64::try_from(i128::from(*value) / scale_i128),
+                    )
+                {
+                    vec![(
+                        cut::RowPremise::problem(*row, *side, div_i64, scaled_val),
+                        1,
+                    )]
+                } else {
+                    continue;
+                };
+                let mut scope = base.validity;
+                let mut cols = Vec::new();
+                if !separate::is_global_binary_column(env.model.problem, bin) {
+                    let Some(joined) =
+                        separate::join_validity(scope, env.scope.validity, env.scope.lineage)
+                    else {
+                        continue;
+                    };
+                    scope = joined;
+                    separate::push_local_binary_premises(
+                        env.model.problem,
+                        bin,
+                        false,
+                        1,
+                        &mut cols,
+                    );
+                }
                 if a_var > 0 && rhs % a_var == 0 && a_bin % a_var == 0 {
                     // VUB: x <= (-a_bin / a_var) * b + (rhs / a_var).
                     if let (Some(factor), Some(offset)) = (
@@ -248,13 +469,35 @@ impl VarBoundsIndex {
                         {
                             let lit =
                                 graph::BinaryLiteral::new(bin, graph::LiteralPolarity::Positive);
-                            record_vub(&mut raw, var, lit, offset, u1, base.validity);
+                            record_vub(
+                                &mut raw,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: offset,
+                                    hi: u1,
+                                    scope,
+                                    rows: rows.clone(),
+                                    cols: cols.clone(),
+                                },
+                            );
                         } else if factor < 0
                             && let Some(u0) = offset.checked_add(factor)
                         {
                             let lit =
                                 graph::BinaryLiteral::new(bin, graph::LiteralPolarity::Negative);
-                            record_vub(&mut raw, var, lit, u0, offset, base.validity);
+                            record_vub(
+                                &mut raw,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: u0,
+                                    hi: offset,
+                                    scope,
+                                    rows: rows.clone(),
+                                    cols: cols.clone(),
+                                },
+                            );
                         }
                     }
                 } else if a_var < 0
@@ -272,13 +515,35 @@ impl VarBoundsIndex {
                         {
                             let lit =
                                 graph::BinaryLiteral::new(bin, graph::LiteralPolarity::Positive);
-                            record_vlb(&mut raw, var, lit, offset, l1, base.validity);
+                            record_vlb(
+                                &mut raw,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: offset,
+                                    hi: l1,
+                                    scope,
+                                    rows,
+                                    cols,
+                                },
+                            );
                         } else if factor < 0
                             && let Some(l0) = offset.checked_add(factor)
                         {
                             let lit =
                                 graph::BinaryLiteral::new(bin, graph::LiteralPolarity::Negative);
-                            record_vlb(&mut raw, var, lit, l0, offset, base.validity);
+                            record_vlb(
+                                &mut raw,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: l0,
+                                    hi: offset,
+                                    scope,
+                                    rows,
+                                    cols,
+                                },
+                            );
                         }
                     }
                 }
@@ -310,9 +575,11 @@ struct FlowGroup {
     offset_gap: i128,
     vlb_jump: i128,
     u0_shift: i128,
+    l0_shift: Option<i128>,
     y_star: f64,
     from_u0_star: f64,
-    from_l0_star: f64,
+    from_l0_star: Option<f64>,
+    lower_premises: Vec<(cut::ColumnPremise, i128)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -336,6 +603,7 @@ struct RelaxedFlowRow {
     outflows: Vec<FlowGroup>,
     slacks: Vec<SlackKind>,
     rhs: i128,
+    row_premises: Vec<(cut::RowPremise, i128)>,
     col_premises: Vec<(cut::ColumnPremise, i128)>,
     validity: validity::Validity,
 }
@@ -461,9 +729,9 @@ fn separate_base(
 
     let mut best: Option<cut::Cut> = None;
     for seed in [CoverSeed::Fraction, CoverSeed::Violation] {
-        let joint = separate_cover(env, base, &row, CoverMode::Joint, seed);
+        let joint = separate_cover(env, &row, CoverMode::Joint, seed);
         let pure_inflow = if row.rhs > 0 && !row.outflows.is_empty() {
-            separate_cover(env, base, &row, CoverMode::InflowOnly, seed)
+            separate_cover(env, &row, CoverMode::InflowOnly, seed)
         } else {
             None
         };
@@ -491,13 +759,38 @@ struct PendingArc {
     offset_gap: i128,
     vlb_jump: i128,
     u0_shift: i128,
-    l0_shift: i128,
+    l0_shift: Option<i128>,
+    lower_premise: Option<(cut::ColumnPremise, i128)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TermSign {
     Negative,
     Positive,
+}
+
+fn push_scaled_rows(
+    out: &mut Vec<(cut::RowPremise, i128)>,
+    rows: &[(cut::RowPremise, i128)],
+    scale: i128,
+) -> Option<()> {
+    for &(premise, weight) in rows {
+        out.push((premise, weight.checked_mul(scale)?));
+    }
+
+    Some(())
+}
+
+fn push_scaled_cols(
+    out: &mut Vec<(cut::ColumnPremise, i128)>,
+    cols: &[(cut::ColumnPremise, i128)],
+    scale: i128,
+) -> Option<()> {
+    for &(premise, weight) in cols {
+        out.push((premise, weight.checked_mul(scale)?));
+    }
+
+    Some(())
 }
 
 fn extract_flow_row(
@@ -511,9 +804,11 @@ fn extract_flow_row(
     let mut direct_in: BTreeMap<graph::BinaryLiteral, i128> = BTreeMap::new();
     let mut direct_out: BTreeMap<graph::BinaryLiteral, i128> = BTreeMap::new();
     let mut slacks: Vec<SlackKind> = Vec::new();
+    let mut row_premises: Vec<(cut::RowPremise, i128)> = base.rows.clone();
     let mut col_premises: Vec<(cut::ColumnPremise, i128)> = Vec::new();
     let mut rhs = base.derivation.upper();
-    let mut validity = base.validity;
+    let mut validity =
+        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
 
     for (col, coeff) in base.derivation.terms() {
         let sides = env.relaxation.col_sides.get(col.slot())?;
@@ -542,19 +837,25 @@ fn extract_flow_row(
             && let Some(joined) =
                 separate::join_validity(validity, selected.validity, env.scope.lineage)
         {
-            validity = joined;
             if coeff > 0 {
                 let mag = coeff;
                 if let Some((u0, u1)) = selected.vub {
                     let (l0, l1) = clamped_lower(sides, selected.vlb)?;
                     if u0 >= l0 && u1 >= l1 && u1 > u0 {
+                        validity = joined;
+                        push_scaled_rows(&mut row_premises, &selected.vub_rows, mag)?;
+                        push_scaled_cols(&mut col_premises, &selected.vub_cols, mag)?;
+                        if selected.vlb.is_some() {
+                            push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
+                            push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
+                        }
                         let l0_w = mag.checked_mul(l0)?;
                         let l1_w = mag.checked_mul(l1)?;
                         let u0_w = mag.checked_mul(u0)?;
                         let u1_w = mag.checked_mul(u1)?;
                         rhs = rhs.checked_sub(l0_w)?;
-                        if sides.exact_lower() == Some(i64::try_from(l0).unwrap_or(i64::MIN))
-                            && let Some(lo_i64) = sides.exact_lower()
+                        if let Some(lo_i64) = sides.exact_lower()
+                            && i128::from(lo_i64) == l0
                         {
                             col_premises.push((
                                 cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
@@ -569,7 +870,8 @@ fn extract_flow_row(
                             offset_gap: u0_w.checked_sub(l0_w)?,
                             vlb_jump: l1_w.checked_sub(l0_w)?.max(0),
                             u0_shift: u0_w,
-                            l0_shift: l0_w,
+                            l0_shift: Some(l0_w),
+                            lower_premise: None,
                         });
                         continue;
                     }
@@ -577,6 +879,18 @@ fn extract_flow_row(
                 if let Some((l0, l1)) = selected.vlb {
                     let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1);
                     if eff_l1 > eff_l0 {
+                        validity = joined;
+                        push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
+                        push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
+                        if let Some(lo_i64) = sides.exact_lower()
+                            && i128::from(lo_i64) == eff_l0
+                            && eff_l0 > l0
+                        {
+                            col_premises.push((
+                                cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                mag,
+                            ));
+                        }
                         let l0_w = mag.checked_mul(eff_l0)?;
                         let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
                         rhs = rhs.checked_sub(l0_w)?;
@@ -591,9 +905,36 @@ fn extract_flow_row(
                     let eff_u0 = sides.exact_upper().map_or(u0, |hi| u0.min(i128::from(hi)));
                     let eff_u1 = sides.exact_upper().map_or(u1, |hi| u1.min(i128::from(hi)));
                     if eff_u1 > eff_u0 {
+                        validity = joined;
+                        push_scaled_rows(&mut row_premises, &selected.vub_rows, mag)?;
+                        push_scaled_cols(&mut col_premises, &selected.vub_cols, mag)?;
+                        if let Some(hi_i64) = sides.exact_upper()
+                            && (i128::from(hi_i64) < u1)
+                        {
+                            col_premises.push((
+                                cut::ColumnPremise::new(col, domain::Side::Upper, hi_i64),
+                                mag,
+                            ));
+                        }
                         let u0_w = mag.checked_mul(eff_u0)?;
                         let u1_w = mag.checked_mul(eff_u1)?;
                         rhs = rhs.checked_add(u0_w)?;
+                        let exact_l0 = sides.exact_lower().map(i128::from);
+                        let l0_shift = match exact_l0 {
+                            Some(l0) => Some(mag.checked_mul(l0.min(eff_u0))?),
+                            None => None,
+                        };
+                        let lower_premise = exact_l0.and_then(|l0| {
+                            (l0 <= eff_u0)
+                                .then(|| sides.exact_lower())
+                                .flatten()
+                                .map(|lo_i64| {
+                                    (
+                                        cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                        mag,
+                                    )
+                                })
+                        });
                         outflow_arcs.push(PendingArc {
                             col,
                             mag,
@@ -602,7 +943,8 @@ fn extract_flow_row(
                             offset_gap: 0,
                             vlb_jump: 0,
                             u0_shift: u0_w,
-                            l0_shift: 0,
+                            l0_shift,
+                            lower_premise,
                         });
                         continue;
                     }
@@ -610,6 +952,18 @@ fn extract_flow_row(
                 if let Some((l0, l1)) = selected.vlb {
                     let (eff_l0, eff_l1) = clamp_vlb(sides, l0, l1);
                     if eff_l1 > eff_l0 {
+                        validity = joined;
+                        push_scaled_rows(&mut row_premises, &selected.vlb_rows, mag)?;
+                        push_scaled_cols(&mut col_premises, &selected.vlb_cols, mag)?;
+                        if let Some(lo_i64) = sides.exact_lower()
+                            && i128::from(lo_i64) == eff_l0
+                            && eff_l0 > l0
+                        {
+                            col_premises.push((
+                                cut::ColumnPremise::new(col, domain::Side::Lower, lo_i64),
+                                mag,
+                            ));
+                        }
                         let l0_w = mag.checked_mul(eff_l0)?;
                         let jump = mag.checked_mul(eff_l1.checked_sub(eff_l0)?)?;
                         rhs = rhs.checked_add(l0_w)?;
@@ -660,6 +1014,7 @@ fn extract_flow_row(
         outflows,
         slacks,
         rhs,
+        row_premises,
         col_premises,
         validity,
     })
@@ -727,7 +1082,7 @@ fn select_bound_link(
     let x_star = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
     let mut best: Option<(bool, bool, f64, VarBoundLink)> = None;
 
-    for &link in bounds_index.links(col) {
+    for link in bounds_index.links(col) {
         if !structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage) {
             continue;
         }
@@ -792,7 +1147,7 @@ fn select_bound_link(
                     == Ordering::Greater
             });
         if better {
-            best = Some((is_shared, has_vub, slack, link));
+            best = Some((is_shared, has_vub, slack, link.clone()));
         }
     }
 
@@ -856,9 +1211,11 @@ fn build_groups(
             offset_gap: 0,
             vlb_jump: 0,
             u0_shift: 0,
+            l0_shift: Some(0),
             y_star,
             from_u0_star: 0.0,
-            from_l0_star: 0.0,
+            from_l0_star: Some(0.0),
+            lower_premises: Vec::new(),
         });
         group.terms.push((arc.col, arc.mag));
         group.capacity = group.capacity.checked_add(arc.capacity)?;
@@ -866,7 +1223,17 @@ fn build_groups(
         group.vlb_jump = group.vlb_jump.checked_add(arc.vlb_jump)?;
         group.u0_shift = group.u0_shift.checked_add(arc.u0_shift)?;
         group.from_u0_star += (arc.mag as f64) * x_star - (arc.u0_shift as f64);
-        group.from_l0_star += (arc.mag as f64) * x_star - (arc.l0_shift as f64);
+        group.l0_shift = match (group.l0_shift, arc.l0_shift) {
+            (Some(acc), Some(shift)) => Some(acc.checked_add(shift)?),
+            _ => None,
+        };
+        group.from_l0_star = match (group.from_l0_star, arc.l0_shift) {
+            (Some(acc), Some(shift)) => Some(acc + (arc.mag as f64) * x_star - (shift as f64)),
+            _ => None,
+        };
+        if let Some(prem) = arc.lower_premise {
+            group.lower_premises.push(prem);
+        }
     }
 
     for (literal, mag) in direct {
@@ -881,16 +1248,18 @@ fn build_groups(
             offset_gap: 0,
             vlb_jump: 0,
             u0_shift: 0,
+            l0_shift: Some(0),
             y_star,
             from_u0_star: 0.0,
-            from_l0_star: 0.0,
+            from_l0_star: Some(0.0),
+            lower_premises: Vec::new(),
         });
         group.terms.push((literal.column, mag));
         group.capacity = group.capacity.checked_add(mag)?;
         group.vlb_jump = group.vlb_jump.checked_add(mag)?;
         let term_star = (mag as f64) * y_star;
         group.from_u0_star += term_star;
-        group.from_l0_star += term_star;
+        group.from_l0_star = group.from_l0_star.map(|acc| acc + term_star);
     }
 
     let mut groups: Vec<FlowGroup> = merged.into_values().filter(|g| g.capacity > 0).collect();
@@ -901,7 +1270,6 @@ fn build_groups(
 
 fn separate_cover(
     env: &separate::SeparationEnv<'_>,
-    base: &separate::BaseInequality,
     row: &RelaxedFlowRow,
     mode: CoverMode,
     seed: CoverSeed,
@@ -918,7 +1286,13 @@ fn separate_cover(
         if cover.c_minus.contains(&idx) {
             continue;
         }
-        if group.capacity > cover.lambda && group.from_u0_star > lambda_f * group.y_star {
+        let to_l_minus = match group.from_l0_star {
+            Some(from_l0_star) => {
+                group.capacity > cover.lambda && from_l0_star > lambda_f * group.y_star
+            }
+            None => group.capacity > cover.lambda,
+        };
+        if to_l_minus {
             l_minus.push(idx);
         } else {
             l_minus_minus.push(idx);
@@ -979,13 +1353,17 @@ fn separate_cover(
         }
     }
 
+    let mut col_premises = row.col_premises.clone();
     for &idx in &cover.c_minus {
         let group = row.outflows.get(idx)?;
         let lifted = lifting.phi(group.capacity)?;
         if lifted > 0 {
-            if (lifted as f64) * group.y_star > group.from_u0_star + frac_tol {
+            if let (Some(l0_shift), Some(from_l0_star)) = (group.l0_shift, group.from_l0_star)
+                && (lifted as f64) * group.y_star > from_l0_star + frac_tol
+            {
                 push_group_terms(group, -1, &mut raw_terms, &mut literal_terms)?;
-                upper = upper.checked_sub(group.u0_shift)?;
+                upper = upper.checked_sub(l0_shift)?;
+                col_premises.extend(group.lower_premises.iter().copied());
             } else {
                 literal_terms.push((group.literal, lifted.checked_neg()?));
             }
@@ -1000,11 +1378,15 @@ fn separate_cover(
 
     for &idx in &l_minus_minus {
         let group = row.outflows.get(idx)?;
-        push_group_terms(group, -1, &mut raw_terms, &mut literal_terms)?;
-        upper = upper.checked_sub(group.u0_shift)?;
+        if let Some(l0_shift) = group.l0_shift {
+            push_group_terms(group, -1, &mut raw_terms, &mut literal_terms)?;
+            upper = upper.checked_sub(l0_shift)?;
+            col_premises.extend(group.lower_premises.iter().copied());
+        } else {
+            literal_terms.push((group.literal, group.capacity.checked_neg()?));
+        }
     }
 
-    let mut col_premises = row.col_premises.clone();
     for &slack in &row.slacks {
         match slack {
             SlackKind::LowerBound {
@@ -1039,19 +1421,33 @@ fn separate_cover(
         }
         let (term, constant) = separate::literal_restore(lit, coeff)?;
         upper = upper.checked_sub(constant)?;
-        if lit.polarity == graph::LiteralPolarity::Negative {
+        let abs_coeff = coeff.abs();
+        let is_neg = lit.polarity == graph::LiteralPolarity::Negative;
+        if is_neg {
             col_premises.push((
                 cut::ColumnPremise::new(lit.column, domain::Side::Upper, 1),
-                coeff.abs(),
+                abs_coeff,
             ));
         }
+        separate::push_local_binary_premises(
+            env.model.problem,
+            lit.column,
+            is_neg,
+            abs_coeff,
+            &mut col_premises,
+        );
         raw_terms.push(term);
     }
 
     let deriv = exact::Derivation::new(raw_terms, upper)?;
     let proof = cut::CutProof::combined(
         row.validity,
-        cut::CombinedProof::new(base.rows.clone(), col_premises, 1, cut::RoundMode::Exact),
+        cut::CombinedProof::new(
+            row.row_premises.clone(),
+            col_premises,
+            1,
+            cut::RoundMode::Exact,
+        ),
     );
     let cut = deriv.into_cut(
         cut::SeparatorSlot::Flow,
@@ -1098,7 +1494,8 @@ fn build_cover(row: &RelaxedFlowRow, mode: CoverMode, seed: CoverSeed) -> Option
             let cost = match seed {
                 CoverSeed::Fraction => 1.0 - y,
                 CoverSeed::Violation => {
-                    let w_frac = (group.from_l0_star / weight_f).clamp(0.0, 1.0);
+                    let from_lo = group.from_l0_star.unwrap_or(group.from_u0_star);
+                    let w_frac = (from_lo / weight_f).clamp(0.0, 1.0);
                     let vub_slack = (cap_f * y - group.from_u0_star).max(0.0) / cap_f;
                     (1.0 - w_frac) + vub_slack
                 }
@@ -1484,6 +1881,434 @@ mod tests {
             for pt in &pts {
                 assert!(c.satisfies_exact(pt), "cut violated feasible point {pt:?}");
             }
+        }
+    }
+
+    fn exact_col_sides(
+        mip: &milp_core::model::problem::MipProblem,
+    ) -> Vec<milp_lp::node::view::BoundSides> {
+        mip.columns()
+            .iter()
+            .map(|(_, col)| {
+                let lo_auth = if col.lower().is_free() {
+                    milp_lp::node::view::SideAuthority::Steering
+                } else {
+                    milp_lp::node::view::SideAuthority::Exact
+                };
+                let hi_auth = if col.upper().is_free() {
+                    milp_lp::node::view::SideAuthority::Steering
+                } else {
+                    milp_lp::node::view::SideAuthority::Exact
+                };
+                milp_lp::node::view::BoundSides::new(col.domain_bounds(), lo_auth, hi_auth)
+            })
+            .collect()
+    }
+
+    fn exact_row_sides(
+        mip: &milp_core::model::problem::MipProblem,
+    ) -> Vec<milp_lp::node::view::BoundSides> {
+        mip.rows()
+            .iter()
+            .map(|(_, row_def)| {
+                let (lo, hi) = row_def.bounds();
+                let bounds = milp_core::domain::Bounds::new(
+                    lo.unwrap_or(-milp_core::domain::BOUND_LIMIT),
+                    hi.unwrap_or(milp_core::domain::BOUND_LIMIT),
+                )
+                .unwrap();
+                let lo_auth = if lo.is_some() {
+                    milp_lp::node::view::SideAuthority::Exact
+                } else {
+                    milp_lp::node::view::SideAuthority::Steering
+                };
+                let hi_auth = if hi.is_some() {
+                    milp_lp::node::view::SideAuthority::Exact
+                } else {
+                    milp_lp::node::view::SideAuthority::Steering
+                };
+                milp_lp::node::view::BoundSides::new(bounds, lo_auth, hi_auth)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flow_outflow_l_minus_minus_uses_lower_bound_shift_counterexample_a() {
+        // Counterexample A: x0 in [0, 10], x1 in [0, 12], y0, y1 binary.
+        // x0 <= 4 + 6*y0 (eff_u0 = 4 > lo = 0), x1 <= 12*y1, x1 - x0 <= 4.
+        let mut pb = builder::Builder::new();
+        let y0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 12, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 1), (y0, -6)],
+                4,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r1 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (y1, -12)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let r2 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (x0, -1)],
+                4,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x0, y0, 6, 4, prob.validity()));
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x1, y1, 12, 0, prob.validity()));
+
+        let col_sides = exact_col_sides(&prob);
+        let row_sides = exact_row_sides(&prob);
+        let point = [0.0_f64, 1.0_f64 / 3.0_f64, 0.0_f64, 4.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r2_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r2)
+                })
+            })
+            .collect();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = separate::flow::separate(&env, &r2_only);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected violated L^{{--}} flow cover cut on Counterexample A"
+        );
+
+        let feasible = [
+            vec![0, 0, 0, 0],
+            vec![0, 1, 0, 4],
+            vec![0, 1, 4, 8],
+            vec![1, 1, 8, 12],
+            vec![1, 1, 6, 10],
+        ];
+        for c in &res.cuts {
+            assert!(
+                c.activity(&point) > (c.upper() as f64) + 1e-6,
+                "expected cut to separate LP point: {c:?}"
+            );
+            for pt in &feasible {
+                assert!(
+                    c.satisfies_exact(pt),
+                    "cut cut off feasible point {pt:?}: {c:?}"
+                );
+            }
+            let comb = c.proof().as_combined().expect("combined proof");
+            let has_vub_r0 = comb.rows.iter().any(|(p, _)| {
+                matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r0)
+            });
+            let _ = r1;
+            assert!(has_vub_r0, "expected outflow VUB row premise in proof");
+        }
+    }
+
+    #[test]
+    fn flow_outflow_c_minus_branch1_uses_lower_bound_shift_counterexample_b() {
+        // Counterexample B: x0 in [0, 15], x1, x2 in [0, 12], y0, y1, y2 binary.
+        // x0 <= 4 + 11*y0, x1 <= 12*y1, x2 <= 12*y2, x1 + x2 - x0 <= 6.
+        let mut pb = builder::Builder::new();
+        let y0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y2 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 15, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 12, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x2 = pb
+            .add_column(column::Column::bounded(0, 12, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (y0, -11)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x1, 1), (y1, -12)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x2, 1), (y2, -12)],
+            0,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+        let r3 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (x2, 1), (x0, -1)],
+                6,
+                row::Origin::Model(row::Tag::new(3)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x0, y0, 11, 4, prob.validity()));
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x1, y1, 12, 0, prob.validity()));
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x2, y2, 12, 0, prob.validity()));
+
+        let col_sides = exact_col_sides(&prob);
+        let row_sides = exact_row_sides(&prob);
+        // LP point: y0 = 1, y1 = 0.5, y2 = 0, x0 = 0, x1 = 6, x2 = 0 -> triggers C^- Branch 1!
+        let point = [1.0_f64, 0.5_f64, 0.0_f64, 0.0_f64, 6.0_f64, 0.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r3_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r3)
+                })
+            })
+            .collect();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = separate::flow::separate(&env, &r3_only);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected violated C^- Branch 1 cut on Counterexample B"
+        );
+
+        let feasible = [
+            vec![0, 0, 0, 0, 0, 0],
+            vec![0, 1, 0, 0, 6, 0],
+            vec![0, 1, 0, 4, 10, 0],
+            vec![0, 1, 1, 4, 5, 5],
+            vec![1, 1, 1, 15, 12, 9],
+            vec![1, 1, 0, 15, 12, 0],
+        ];
+        for c in &res.cuts {
+            assert!(
+                c.activity(&point) > (c.upper() as f64) + 1e-6,
+                "expected cut to separate LP point: {c:?}"
+            );
+            for pt in &feasible {
+                assert!(
+                    c.satisfies_exact(pt),
+                    "cut cut off feasible point {pt:?}: {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flow_outflow_without_exact_lower_bound_stays_sound() {
+        let mut pb = builder::Builder::new();
+        let y0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x0 = pb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(10),
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 12, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (y0, -6)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x1, 1), (y1, -12)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        let r2 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (x0, -1)],
+                4,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x0, y0, 6, 4, prob.validity()));
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x1, y1, 12, 0, prob.validity()));
+
+        let col_sides = exact_col_sides(&prob);
+        let row_sides = exact_row_sides(&prob);
+        let point = [0.0_f64, 1.0_f64 / 3.0_f64, -10.0_f64, 4.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r2_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r2)
+                })
+            })
+            .collect();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = separate::flow::separate(&env, &r2_only);
+        for c in &res.cuts {
+            for pt in [
+                vec![0, 0, -100, 0],
+                vec![0, 1, -10, 0],
+                vec![0, 1, 4, 8],
+                vec![1, 1, 10, 12],
+            ] {
+                assert!(
+                    c.satisfies_exact(&pt),
+                    "cut must respect negative x0 when lower bound is free: {pt:?} -> {c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flow_joins_node_validity_and_records_local_binary_premises() {
+        let mut pb = builder::Builder::new();
+        // Global Integer [0, 5], locally tightened to [0, 1].
+        let y0 = pb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y1 = pb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 12, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (y0, -6)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x1, 1), (y1, -12)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        let r2 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (x0, -1)],
+                4,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x0, y0, 6, 4, prob.validity()));
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x1, y1, 12, 0, prob.validity()));
+
+        let mut col_sides = exact_col_sides(&prob);
+        let bin_bounds = milp_core::domain::Bounds::new(0, 1).unwrap();
+        if let Some(slot) = col_sides.get_mut(y0.slot()) {
+            *slot = milp_lp::node::view::BoundSides::new(
+                bin_bounds,
+                milp_lp::node::view::SideAuthority::Exact,
+                milp_lp::node::view::SideAuthority::Exact,
+            );
+        }
+        if let Some(slot) = col_sides.get_mut(y1.slot()) {
+            *slot = milp_lp::node::view::BoundSides::new(
+                bin_bounds,
+                milp_lp::node::view::SideAuthority::Exact,
+                milp_lp::node::view::SideAuthority::Exact,
+            );
+        }
+
+        let row_sides = exact_row_sides(&prob);
+        let point = [0.0_f64, 1.0_f64 / 3.0_f64, 0.0_f64, 4.0_f64];
+        // Global base inequalities, evaluated at non-root node scope!
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r2_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(|(p, _)| {
+                    matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == r2)
+                })
+            })
+            .collect();
+        let node_scope =
+            milp_core::space::validity::Validity::below(milp_core::space::node::NodeId::new(0, 7));
+        let mut scope = separate::SeparationScope::root(node_scope, level::Id::new(0));
+        let root_lin =
+            milp_core::space::node::Lineage::root(milp_core::space::node::NodeId::new(0, 0));
+        let lin = milp_core::space::node::Lineage::below(
+            &root_lin,
+            milp_core::space::node::NodeId::new(0, 7),
+        );
+        scope.lineage = Some(&lin);
+
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+        let res = separate::flow::separate(&env, &r2_only);
+        assert!(!res.cuts.is_empty());
+        for c in &res.cuts {
+            assert_eq!(
+                c.proof().validity(),
+                node_scope,
+                "cut using node-local col_sides must carry node scope validity"
+            );
+            let comb = c.proof().as_combined().expect("combined proof");
+            assert!(
+                comb.columns.iter().any(|(p, _)| p.column == y1
+                    && p.side == milp_core::domain::Side::Upper
+                    && p.value == 1),
+                "expected local binary Upper(1) premise on y1: {:?}",
+                comb.columns
+            );
         }
     }
 }

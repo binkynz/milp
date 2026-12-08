@@ -196,10 +196,10 @@ pub(crate) fn build_symmetry_model(
     }
 
     let overall_tie_action = aggregate_tie_action(generators.iter());
-    let (omega_rank, tau_sign) = build_omega_order(problem, generators);
+    let verify_ctx = verify::VerificationContext::new(problem, boxes, frozen_cols);
+    let (omega_rank, tau_sign) = build_omega_order(problem, &verify_ctx, generators);
 
     let (comp_cols_list, comp_gen_indices) = decompose_support_components(num_cols, generators);
-    let verify_ctx = verify::VerificationContext::new(problem, boxes, frozen_cols);
 
     let mut support_columns = Vec::new();
     let mut components = Vec::new();
@@ -280,32 +280,17 @@ fn aggregate_tie_action<'a>(
 
 fn build_omega_order(
     problem: &problem::MipProblem,
+    verify_ctx: &verify::VerificationContext,
     generators: &[verify::Generator],
 ) -> (Vec<u32>, Vec<i8>) {
     let num_cols = problem.columns().len();
-    let mut entries: Vec<(u32, column::Id, i64)> = problem
-        .tie()
-        .entries()
-        .iter()
-        .filter(|e| e.scale() != 0)
-        .map(|e| (e.coordinate().get(), e.column(), e.scale()))
-        .collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    // Precompute columns touched by a Permuting generator so `Fixing` columns retain `+1` sign.
-    let mut in_permuting_tie = vec![false; num_cols];
+    let mut entries: Vec<(u32, column::Id, i64)> = Vec::new();
     for generator in generators {
         if generator.tie_action() == verify::TieAction::Permuting {
-            for &(from, to) in generator.mapping() {
-                if let Some(f) = in_permuting_tie.get_mut(from.slot()) {
-                    *f = true;
-                }
-                if let Some(t) = in_permuting_tie.get_mut(to.slot()) {
-                    *t = true;
-                }
-            }
+            entries.extend(verify_ctx.nonfixed_tie_entries(generator));
         }
     }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut omega_rank = vec![0_u32; num_cols];
     let mut tau_sign = vec![1_i8; num_cols];
@@ -322,9 +307,7 @@ fn build_omega_order(
                 *r = next_rank;
             }
             next_rank = next_rank.saturating_add(1);
-            if in_permuting_tie.get(slot).copied().unwrap_or(false)
-                && let Some(s) = tau_sign.get_mut(slot)
-            {
+            if let Some(s) = tau_sign.get_mut(slot) {
                 *s = if scale > 0 { 1 } else { -1 };
             }
         }
@@ -855,4 +838,15 @@ fn build_lex_rules(
     }
 
     rules
+}
+
+#[cfg(test)]
+impl SymmetryModel {
+    pub(crate) fn tau_signs(&self) -> &[i8] {
+        &self.tau_sign
+    }
+
+    pub(crate) fn omega_ranks(&self) -> &[u32] {
+        &self.omega_rank
+    }
 }

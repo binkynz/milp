@@ -91,6 +91,33 @@ impl ResolutionOutcome {
     }
 }
 
+/// Probed bound tightening applied to a relaxation LP at `depth` during strong branching.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProbeLiteral {
+    /// Probed column identifier.
+    pub column: column::Id,
+    /// Tightened bound side.
+    pub side: domain::Side,
+    /// Exact tightened bound value.
+    pub value: i64,
+    /// Decision depth of the probe (`parent_depth + 1`).
+    pub depth: u32,
+}
+
+impl ProbeLiteral {
+    /// Creates a [`ProbeLiteral`].
+    #[must_use]
+    pub const fn new(column: column::Id, side: domain::Side, value: i64, depth: u32) -> Self {
+        Self {
+            column,
+            side,
+            value,
+            depth,
+        }
+    }
+}
+
 /// Stateless exact conflict analysis helpers (Farkas extraction, 1-UIP resolution, and
 /// objective-cutoff propagation).
 #[non_exhaustive]
@@ -312,7 +339,7 @@ impl ConflictAnalyzer {
 
     /// Converts a globally valid [`LearnedConflictRow`] into a short normalized conflict clause
     /// against exact bounds on `trail`, returning `None` if any column is non-integral, lacks an
-    /// exact contradicting bound, or exceeds `max_len` literals.
+    /// exact contradicting bound, is tainted by symmetry, or exceeds `max_len` literals.
     #[must_use]
     pub fn farkas_row_to_clause_with_trail(
         row: &LearnedConflictRow,
@@ -325,28 +352,7 @@ impl ConflictAnalyzer {
             let origin = trail.origin(col)?;
             Some((bounds, origin))
         })?;
-
-        let entries = trail.entries();
-        let earliest_sym = explain::earliest_symmetry_depth(entries);
-        let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
-        for lit in &lits {
-            if let Some(neg) = lit.negated() {
-                if explain::premise_tainted_by_symmetry(
-                    neg.column,
-                    neg.side,
-                    neg.value,
-                    entries,
-                    earliest_sym,
-                ) {
-                    return None;
-                }
-                let d = explain::premise_depth(neg.column, neg.side, neg.value, entries);
-                if d > 0 {
-                    distinct_depths.insert(d);
-                }
-            }
-        }
-        let lbd = u16::try_from(distinct_depths.len().max(1)).unwrap_or(u16::MAX);
+        let lbd = explain::compute_clause_lbd_if_untainted(&lits, problem, trail, None)?;
 
         Some(state::LearnedClauseRecord::new(lits, lbd, row.validity))
     }
@@ -354,6 +360,10 @@ impl ConflictAnalyzer {
     /// Converts a globally valid [`LearnedConflictRow`] into a short normalized conflict clause
     /// against exact active bounds in `lp`, returning `None` if any column is non-integral, lacks
     /// an exact contradicting bound, or exceeds `max_len` literals.
+    ///
+    /// Because [`lp_node::NodeLp`] does not track branching decision levels, this fallback sets
+    /// `lbd = lits.len().max(1)`. Prefer [`Self::farkas_row_to_clause_with_lp_with_trail`] when a
+    /// [`trail::DomainTrail`] is available so LBD counts distinct decision levels.
     #[must_use]
     pub fn farkas_row_to_clause_with_lp(
         row: &LearnedConflictRow,
@@ -361,20 +371,28 @@ impl ConflictAnalyzer {
         lp: &lp_node::NodeLp,
         max_len: usize,
     ) -> Option<state::LearnedClauseRecord> {
-        let lits = farkas_row_to_clause_lits(row, problem, max_len, |col| {
-            let sides = lp.col_bound_sides(col)?;
-            let lo_orig = match sides.lower {
-                lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
-                lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
-            };
-            let hi_orig = match sides.upper {
-                lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
-                lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
-            };
-            Some((sides.bounds, trail::BoxOrigin::new(lo_orig, hi_orig)))
-        })?;
-
+        let lits = farkas_row_to_clause_lits_from_lp(row, problem, lp, max_len)?;
         let lbd = u16::try_from(lits.len().max(1)).unwrap_or(u16::MAX);
+
+        Some(state::LearnedClauseRecord::new(lits, lbd, row.validity))
+    }
+
+    /// Converts a globally valid [`LearnedConflictRow`] into a short normalized conflict clause
+    /// against exact active bounds in `lp`, computing true distinct-decision-level LBD from
+    /// `trail` and an optional probed bound `probe`, and returning `None` if any column is
+    /// non-integral, lacks an exact contradicting bound, is tainted by symmetry, or exceeds
+    /// `max_len` literals.
+    #[must_use]
+    pub fn farkas_row_to_clause_with_lp_with_trail(
+        row: &LearnedConflictRow,
+        problem: &problem::MipProblem,
+        lp: &lp_node::NodeLp,
+        trail: &trail::DomainTrail,
+        probe: Option<ProbeLiteral>,
+        max_len: usize,
+    ) -> Option<state::LearnedClauseRecord> {
+        let lits = farkas_row_to_clause_lits_from_lp(row, problem, lp, max_len)?;
+        let lbd = explain::compute_clause_lbd_if_untainted(&lits, problem, trail, probe)?;
 
         Some(state::LearnedClauseRecord::new(lits, lbd, row.validity))
     }
@@ -391,16 +409,11 @@ impl ConflictAnalyzer {
         live_clauses: &BTreeSet<trail::ClauseId>,
     ) -> ResolutionOutcome {
         if depth == 0 {
-            return ResolutionOutcome {
-                learned_clause: None,
-                learned_columns: Vec::new(),
-                lbd: 0,
-                steps: 0,
-            };
+            return explain::empty_resolution();
         }
 
         let entries = trail.entries();
-        let level_start = entries
+        let min_current_idx = entries
             .iter()
             .position(|e| e.depth >= depth)
             .unwrap_or(entries.len());
@@ -411,19 +424,14 @@ impl ConflictAnalyzer {
         match seed {
             ConflictSeed::Clause(cid) => {
                 let Some(clause) = clauses.get(cid) else {
-                    return ResolutionOutcome {
-                        learned_clause: None,
-                        learned_columns: Vec::new(),
-                        lbd: 0,
-                        steps: 0,
-                    };
+                    return explain::empty_resolution();
                 };
                 scope = match scope.join(clause.validity) {
                     Some(v) => v,
                     None => return explain::empty_resolution(),
                 };
                 for &lit in &clause.literals {
-                    let Some(neg) = lit.negated() else {
+                    let Some(neg) = lit.negated_if_integer(problem) else {
                         return explain::empty_resolution();
                     };
                     explain::insert_premise(&mut premises, neg);
@@ -433,7 +441,7 @@ impl ConflictAnalyzer {
                 let Some(row_def) = problem.rows().get(row_id) else {
                     return explain::empty_resolution();
                 };
-                if !explain::explain_row_contradiction(row_def, trail, &mut premises) {
+                if !explain::explain_row_contradiction(row_def, problem, trail, &mut premises) {
                     return explain::empty_resolution();
                 }
             }
@@ -457,10 +465,12 @@ impl ConflictAnalyzer {
                 trail.origin(col).unwrap_or(trail::BoxOrigin::EXACT)
             })
             .collect();
+        let mut count_at_current = explain::count_at_current_depth(&premises, entries, depth);
+        let mut has_continuous = explain::has_continuous_premise(&premises, problem);
 
-        while explain::count_at_current_depth(&premises, entries, level_start) > 1
-            && cursor > level_start
+        while cursor > 0
             && steps < conflict::MAX_RESOLUTION_STEPS
+            && ((count_at_current > 1 && cursor > min_current_idx) || has_continuous)
         {
             cursor = cursor.saturating_sub(1);
             let Some(item) = entries.get(cursor).copied() else {
@@ -473,24 +483,17 @@ impl ConflictAnalyzer {
                 *slot = item.previous_origin;
             }
 
+            let item_is_integer = explain::is_integer_column(problem, item.column);
+            // Only resolve past the current level or past a single UIP to eliminate continuous
+            // premises that cannot be represented in discrete bound-disjunction clauses.
+            if item_is_integer && (item.depth < depth || count_at_current <= 1) {
+                continue;
+            }
+
             let Some(&req_val) = premises.get(&(item.column, item.side)) else {
                 continue;
             };
-            let met_before = match item.side {
-                domain::Side::Lower => {
-                    item.previous_origin.lower == trail::BoundOrigin::Exact
-                        && item.previous.lower() >= req_val
-                }
-                domain::Side::Upper => {
-                    item.previous_origin.upper == trail::BoundOrigin::Exact
-                        && item.previous.upper() <= req_val
-                }
-            };
-            let met_after = match item.side {
-                domain::Side::Lower => item.new_value >= req_val,
-                domain::Side::Upper => item.new_value <= req_val,
-            };
-            if met_before || !met_after {
+            if !explain::entry_establishes(&item, req_val) {
                 continue;
             }
 
@@ -500,16 +503,13 @@ impl ConflictAnalyzer {
             let resolved = match item.reason {
                 trail::TrailReason::Propagation { row: r_id } => {
                     if let Some(r_def) = problem.rows().get(r_id) {
-                        let integrality = if problem
-                            .columns()
-                            .get(item.column)
-                            .is_some_and(|c| c.integrality() == column::Integrality::Integer)
-                        {
+                        let integrality = if item_is_integer {
                             explain::TargetIntegrality::Integer
                         } else {
                             explain::TargetIntegrality::Continuous
                         };
                         explain::explain_row_implication(
+                            problem,
                             r_def,
                             &sim_boxes,
                             &sim_origins,
@@ -526,26 +526,25 @@ impl ConflictAnalyzer {
                     }
                 }
                 trail::TrailReason::Clause { id: cid } => {
-                    if let Some(clause) = clauses.get(cid) {
-                        if let Some(joined) = scope.join(clause.validity) {
-                            let mut all_negated = true;
-                            for &lit in &clause.literals {
-                                if lit.column == item.column && lit.side == item.side {
-                                    continue;
-                                }
-                                if let Some(neg) = lit.negated() {
-                                    explain::insert_premise(&mut antecedent_premises, neg);
-                                } else {
-                                    all_negated = false;
-                                    break;
-                                }
+                    if item_is_integer
+                        && let Some(clause) = clauses.get(cid)
+                        && let Some(joined) = scope.join(clause.validity)
+                    {
+                        let mut all_negated = true;
+                        for &lit in &clause.literals {
+                            if lit.column == item.column && lit.side == item.side {
+                                continue;
                             }
-                            if all_negated {
-                                scope = joined;
-                                true
+                            if let Some(neg) = lit.negated_if_integer(problem) {
+                                explain::insert_premise(&mut antecedent_premises, neg);
                             } else {
-                                false
+                                all_negated = false;
+                                break;
                             }
+                        }
+                        if all_negated {
+                            scope = joined;
+                            true
                         } else {
                             false
                         }
@@ -579,14 +578,21 @@ impl ConflictAnalyzer {
             if premises.len() > conflict::DEFAULT_MAX_WIDTH.saturating_mul(4) {
                 return explain::empty_resolution();
             }
+            count_at_current = explain::count_at_current_depth(&premises, entries, depth);
+            has_continuous = explain::has_continuous_premise(&premises, problem);
+        }
+
+        if premises.is_empty() || has_continuous {
+            return explain::empty_resolution();
         }
 
         // Clause minimization over earlier-level premises using direct trail clause antecedents.
-        if premises.len() > 1 && level_start > 0 {
+        if premises.len() > 1 && min_current_idx > 0 {
             let earlier_keys: Vec<(column::Id, domain::Side)> = premises
-                .keys()
-                .copied()
-                .filter(|&(c, s)| !explain::is_premise_at_current(c, s, entries, level_start))
+                .iter()
+                .filter_map(|(&(c, s), &val)| {
+                    (!explain::is_premise_at_current(c, s, val, entries, depth)).then_some((c, s))
+                })
                 .collect();
             let mut min_checks = 0_usize;
             for key in earlier_keys {
@@ -597,14 +603,18 @@ impl ConflictAnalyzer {
                 let Some(val) = premises.get(&key).copied() else {
                     continue;
                 };
+                let ctx = explain::RedundancyCheck {
+                    problem,
+                    entries,
+                    depth,
+                    clauses,
+                    premises: &premises,
+                    level,
+                };
                 if explain::is_redundant_clause_premise(
                     trail::Literal::new(key.0, key.1, val),
-                    entries,
-                    level_start,
-                    clauses,
-                    &premises,
+                    ctx,
                     &mut scope,
-                    level,
                 ) {
                     premises.remove(&key);
                 }
@@ -619,7 +629,7 @@ impl ConflictAnalyzer {
             if explain::premise_tainted_by_symmetry(col, side, val, entries, earliest_sym) {
                 return explain::empty_resolution();
             }
-            let Some(neg) = trail::Literal::new(col, side, val).negated() else {
+            let Some(neg) = trail::Literal::new(col, side, val).negated_if_integer(problem) else {
                 return explain::empty_resolution();
             };
             clause_lits.push(neg);
@@ -775,6 +785,26 @@ impl ConflictAnalyzer {
             trail::TightenOutcome::Unchanged
         }
     }
+}
+
+fn farkas_row_to_clause_lits_from_lp(
+    row: &LearnedConflictRow,
+    problem: &problem::MipProblem,
+    lp: &lp_node::NodeLp,
+    max_len: usize,
+) -> Option<Vec<trail::Literal>> {
+    farkas_row_to_clause_lits(row, problem, max_len, |col| {
+        let sides = lp.col_bound_sides(col)?;
+        let lo_orig = match sides.lower {
+            lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
+            lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
+        };
+        let hi_orig = match sides.upper {
+            lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
+            lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
+        };
+        Some((sides.bounds, trail::BoxOrigin::new(lo_orig, hi_orig)))
+    })
 }
 
 fn farkas_row_to_clause_lits<F>(

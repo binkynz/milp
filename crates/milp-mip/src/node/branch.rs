@@ -186,6 +186,10 @@ pub struct BranchRequest<'a> {
     pub budget: BranchBudget,
     /// Optional maximum literal count for Farkas-derived conflict clauses during probing.
     pub max_learned_clause_len: Option<usize>,
+    /// Optional parent-node domain trail used to compute distinct-decision-level LBD on probe closures.
+    pub trail: Option<&'a trail::DomainTrail>,
+    /// Decision depth of the parent node (`probe_depth = node_depth + 1`).
+    pub node_depth: u32,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -209,6 +213,8 @@ impl<'a> BranchRequest<'a> {
             lineage,
             budget,
             max_learned_clause_len: None,
+            trail: None,
+            node_depth: 0,
             cancel: None,
         }
     }
@@ -236,6 +242,18 @@ impl<'a> BranchRequest<'a> {
     #[must_use]
     pub const fn with_max_learned_clause_len(mut self, max_len: Option<usize>) -> Self {
         self.max_learned_clause_len = max_len;
+        self
+    }
+
+    /// Attaches parent-node [`trail::DomainTrail`] and `node_depth` for accurate LBD computation.
+    #[must_use]
+    pub const fn with_trail(
+        mut self,
+        trail: Option<&'a trail::DomainTrail>,
+        node_depth: u32,
+    ) -> Self {
+        self.trail = trail;
+        self.node_depth = node_depth;
         self
     }
 }

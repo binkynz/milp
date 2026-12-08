@@ -146,6 +146,9 @@ impl Dual {
     // the last, and a resume ends any continuation, so it is not copied.
     pub(crate) fn resume(&mut self, held: &Dual) {
         self.basis.resume(&held.basis);
+        // Recovery exclusions are never held, so a shortlist built under prior exclusions cannot
+        // outlive a resume.
+        self.basis.clear_shortlist();
         // The raise rule is the engine's now, which a rule set since the hold may have changed.
         self.step.perturbation = held.step.perturbation.ruled(self.step.perturbation.rule());
         self.session = session::Session {
@@ -291,6 +294,9 @@ impl Dual {
                 return Ok(StartOutcome::Cancelled);
             };
             self.step.budget.charge(work);
+        }
+        if self.step.recovery.blocked() || self.step.recovery.forbidden() {
+            self.basis.clear_shortlist();
         }
         self.step.recovery.begin(state.partition());
 

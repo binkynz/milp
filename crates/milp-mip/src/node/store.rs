@@ -126,6 +126,8 @@ pub struct NodeBoundDelta {
     pub side: domain::Side,
     /// Tightened exact integer bound value.
     pub value: i64,
+    /// Decision depth at which this delta was introduced (`0` when unspecified).
+    pub depth: u32,
 }
 
 impl NodeBoundDelta {
@@ -136,7 +138,27 @@ impl NodeBoundDelta {
             column,
             side,
             value,
+            depth: 0,
         }
+    }
+
+    /// Attaches the decision depth at which this delta was introduced.
+    #[must_use]
+    pub const fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    pub(crate) fn resolved_depth(self, idx: usize, prev_depth: u32, node_depth: u32) -> u32 {
+        let raw = if self.depth > 0 {
+            self.depth
+        } else {
+            u32::try_from(idx.saturating_add(1))
+                .unwrap_or(node_depth)
+                .min(node_depth)
+        };
+
+        raw.max(prev_depth).min(node_depth)
     }
 }
 

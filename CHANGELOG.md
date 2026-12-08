@@ -25,6 +25,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- `fix(cuts)`: tracked exact non-zero variable lower-bound shifts in `flow` separation (`BoundRecord` outflow handling) and recorded explicit `ColumnPremise` and `validity::Region` scopes across node-local `flow`, `mir`, `strong_cg`, `gomory`, `clique`, `implied`, and `cglp_solve` cuts while avoiding near-`i128::MAX` overflow in `Derivation::relax_to_limits`.
+- `fix(mip)`: guarded `1-UIP` and conflict-clause learning in `ConflictAnalyzer` against continuous premises (`has_continuous_premise`), assigned true asserting and conflict trail depths in `ConflictClauseStore` for accurate `compute_clause_lbd_if_untainted` and propagation depths, and added exact rational dual basis polish near zero gap (`NodeLp::exact_dual_polish` / `verify_duals_and_bound`, `polish_optimal_dual_bound`, and `polish_root_{slot,runner}_dual_bound`).
+- `fix(presolve,simplex,lp)`: updated zero-cost column tracking when objective substitutions cancel or fix terms in `Objective::prepare_patch`, avoided false infeasibility on `Free`-sided wide bounds while catching exact `i128` contradictions (`check_side_bound`, `probe`), dropped `probe_observations` referencing merged heads in `structure::extract`, recomputed integer `grid` steps and filtered invalid indicators in `emit::run`; cleared stale dual-simplex `shortlist` caches on `Dual::resume`, blocked/forbidden recovery, and `Recovery` tabu-clear escalation; and restricted `build_omega_order` in `milp_lp::symmetry` to `nonfixed_tie_entries` so invariant tie coordinates do not invert `tau_sign` or misorder `omega_rank`.
 - `fix(mip)`: resolve lexicographic `tie::Order` coordinates via exact sequential post-optimality
   passes (`solve::tie_passes`) in `LexOrchestrator` after all declared levels prove optimal: strip
   tie orders from declared-level solves, capture uncrushed optimal-face reduced-cost fixings

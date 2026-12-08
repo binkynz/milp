@@ -11,7 +11,7 @@ use milp_core::model::{column, level, problem};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, invariant, raw, row_origin};
 use milp_cuts::{cut, round, scheduler};
-use milp_exact::integer;
+use milp_exact::{integer, number};
 use milp_lp::{basis, node as lp_node, solver as lp_solver};
 
 use crate::metrics;
@@ -99,6 +99,7 @@ pub(crate) fn run_root_cuts(
         lp_resolve_work: u64,
         primals: Option<Vec<f64>>,
         basis: Option<basis::BasisSnapshot>,
+        polished_lb: Option<number::Rational>,
     }
 
     for _round_idx in 0..max_rounds {
@@ -147,6 +148,7 @@ pub(crate) fn run_root_cuts(
                     lp_resolve_work: 0,
                     primals: None,
                     basis: None,
+                    polished_lb: None,
                 }
             } else {
                 let rem_cut = cfg
@@ -230,6 +232,7 @@ pub(crate) fn run_root_cuts(
                         lp_resolve_work: 0,
                         primals: None,
                         basis: None,
+                        polished_lb: None,
                     }
                 } else {
                     let lp_before = slot.state.runtime.clock.spent_raw();
@@ -252,6 +255,25 @@ pub(crate) fn run_root_cuts(
                             .node_lp
                             .save_basis(basis::WeightRetention::Keep),
                     );
+                    let polished_lb = if let lp_node::NodeOutcome::Optimal {
+                        safe_bound: ref sb_opt,
+                        ..
+                    } = lo
+                    {
+                        let cand_lb = sb_opt
+                            .as_ref()
+                            .map(|b| st.shared.ctx.objective.cutoff_config.bound_from_safe(b))
+                            .max(root_node.bound.lower.clone());
+                        root::polish_root_slot_dual_bound(
+                            spec,
+                            st,
+                            &mut slot,
+                            cand_lb.as_ref(),
+                            cancel_atomic,
+                        )
+                    } else {
+                        None
+                    };
                     RootCutRoundStep {
                         limit_hit: false,
                         round_out: Some(r_out),
@@ -259,6 +281,7 @@ pub(crate) fn run_root_cuts(
                         lp_resolve_work,
                         primals: prims,
                         basis: bas,
+                        polished_lb,
                     }
                 }
             }
@@ -293,23 +316,31 @@ pub(crate) fn run_root_cuts(
                 )));
             }
             Some(lp_node::NodeOutcome::Optimal {
-                safe_bound: Some(sb),
+                safe_bound: sb_opt,
                 objective_approx,
                 primals_approx,
                 reduced_costs,
                 ..
             }) => {
-                if cfg.relaxation.cuts.policy.root_fixing.is_on() && !cfg.runtime.certified.is_on()
+                if cfg.relaxation.cuts.policy.root_fixing.is_on()
+                    && !cfg.runtime.certified.is_on()
+                    && let Some(ref raw_sb) = sb_opt
                 {
                     level_state::record_root_reduced_costs(
                         spec,
                         st,
                         runner,
-                        Some(&sb),
+                        Some(raw_sb),
                         &reduced_costs,
                     );
                 }
-                let sb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
+                let Some(mut sb) = sb_opt
+                    .as_ref()
+                    .map(|b| st.shared.ctx.objective.cutoff_config.bound_from_safe(b))
+                    .max(step.polished_lb)
+                else {
+                    break;
+                };
                 let improved = Some(&sb) > prev_lb.as_ref();
                 lp_resolve_total = lp_resolve_total.saturating_add(step.lp_resolve_work);
                 if improved {
@@ -386,6 +417,25 @@ pub(crate) fn run_root_cuts(
                     if let Some(inc) = eval_res.incumbent {
                         st.shared.state.offer_incumbent(inc);
                         level_state::refresh_after_incumbent(spec, st);
+                        if let Some(inc_obj) = st.shared.state.incumbent_objective().cloned()
+                            && !level_state::bound_closes_incumbent(&st.shared.ctx, &sb, &inc_obj)
+                            && let Some(pol) = root::polish_root_runner_dual_bound(
+                                spec,
+                                st,
+                                runner,
+                                Some(&sb),
+                                cancel_atomic,
+                            )
+                            && pol > sb
+                        {
+                            sb = pol;
+                            root_node.bound.lower =
+                                root_node.bound.lower.clone().max(Some(sb.clone()));
+                            st.shared
+                                .state
+                                .metrics
+                                .update_bounds(Some(sb.clone()), None);
+                        }
                         if st
                             .shared
                             .state
@@ -405,6 +455,16 @@ pub(crate) fn run_root_cuts(
                             return Ok(Some(res));
                         }
                     }
+                }
+                if st
+                    .shared
+                    .state
+                    .incumbent_objective()
+                    .is_some_and(|inc_obj| {
+                        level_state::bound_closes_incumbent(&st.shared.ctx, &sb, inc_obj)
+                    })
+                {
+                    break;
                 }
                 let applied_len = step.round_out.as_ref().map_or(0, |r| r.applied_refs.len());
                 if !improved

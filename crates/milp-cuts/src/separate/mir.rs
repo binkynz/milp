@@ -113,7 +113,7 @@ enum SlackOrigin {
 struct RestoredSlack {
     terms: Vec<(model_col::Id, i128)>,
     constant: i128,
-    premise: cut::ColumnPremise,
+    premise: Option<cut::ColumnPremise>,
 }
 
 impl SlackOrigin {
@@ -124,7 +124,7 @@ impl SlackOrigin {
                 Some(RestoredSlack {
                     terms: vec![(col, v)],
                     constant: c,
-                    premise: shift.premise(col),
+                    premise: Some(shift.premise(col)),
                 })
             }
             Self::Vub { col, vub } => {
@@ -135,7 +135,7 @@ impl SlackOrigin {
                 Some(RestoredSlack {
                     terms: vec![(col, neg_x), (vub.binary, by)],
                     constant,
-                    premise: cut::ColumnPremise::new(col, domain::Side::Upper, i64::MAX),
+                    premise: None,
                 })
             }
         }
@@ -146,6 +146,8 @@ impl SlackOrigin {
 struct MirTransformed {
     integers: Vec<MirIntVar>,
     slacks: Vec<(i128, SlackOrigin)>,
+    row_premises: Vec<(cut::RowPremise, i128)>,
+    col_premises: Vec<(cut::ColumnPremise, i128)>,
     upper: i128,
     validity: validity::Validity,
 }
@@ -153,12 +155,16 @@ struct MirTransformed {
 impl MirTransformed {
     fn from_base(
         env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
         base: &separate::BaseInequality,
     ) -> Option<Self> {
         let mut integers: BTreeMap<model_col::Id, i128> = BTreeMap::new();
         let mut slacks = Vec::new();
+        let mut row_premises = base.rows.clone();
+        let mut col_premises = Vec::new();
         let mut upper = base.derivation.upper();
-        let mut validity = base.validity;
+        let mut validity =
+            separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
 
         for (col, coeff) in base.derivation.terms() {
             let info = env.model.problem.columns().get(col)?;
@@ -198,6 +204,24 @@ impl MirTransformed {
 
             if let Some(vub) = vub_opt {
                 validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
+                let abs_coeff = coeff.abs();
+                if let Some((vub_rows, row_val)) = separate::find_vub_row_premise(env, bases, *vub)
+                {
+                    validity = separate::join_validity(validity, row_val, env.scope.lineage)?;
+                    for (rp, w) in vub_rows {
+                        row_premises.push((rp, abs_coeff.checked_mul(w)?));
+                    }
+                }
+                if !separate::is_global_binary_column(env.model.problem, vub.binary) {
+                    let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+                    separate::push_local_binary_premises(
+                        env.model.problem,
+                        vub.binary,
+                        false,
+                        bin_weight,
+                        &mut col_premises,
+                    );
+                }
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
                 *binary_entry = binary_entry.checked_add(coeff.checked_mul(vub.factor)?)?;
                 upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
@@ -223,6 +247,8 @@ impl MirTransformed {
                     upper = upper.checked_sub(constant)?;
                     if shifted < 0 {
                         slacks.push((shifted, SlackOrigin::Bound { col, shift }));
+                    } else if shifted > 0 {
+                        col_premises.push((shift.premise(col), shifted));
                     }
                 }
             }
@@ -245,6 +271,8 @@ impl MirTransformed {
         Some(Self {
             integers: int_vars,
             slacks,
+            row_premises,
+            col_premises,
             upper,
             validity,
         })
@@ -268,20 +296,17 @@ impl MirTransformed {
         changed.then(|| Self {
             integers,
             slacks: self.slacks.clone(),
+            row_premises: self.row_premises.clone(),
+            col_premises: self.col_premises.clone(),
             upper: self.upper,
             validity: self.validity,
         })
     }
 
-    fn round(
-        &self,
-        env: &separate::SeparationEnv<'_>,
-        base: &separate::BaseInequality,
-        divisor: i128,
-    ) -> Option<cut::Cut> {
+    fn round(&self, env: &separate::SeparationEnv<'_>, divisor: i128) -> Option<cut::Cut> {
         let mut shifted_terms = Vec::with_capacity(self.integers.len());
         let mut upper = self.upper;
-        let mut col_premises = Vec::new();
+        let mut col_premises = self.col_premises.clone();
         for v in &self.integers {
             let (s_coeff, constant) = v.shift.apply(v.coeff)?;
             upper = upper.checked_sub(constant)?;
@@ -298,16 +323,29 @@ impl MirTransformed {
             if coeff_x != 0 {
                 restored_terms.push((v.col, coeff_x));
             }
+            let (shift_side, shift_val) = match v.shift {
+                separate::Shift::Lower(lo) => (domain::Side::Lower, lo),
+                separate::Shift::Upper(hi) => (domain::Side::Upper, hi),
+            };
             if rounded != 0 {
                 col_premises.push((v.shift.premise(v.col), rounded.abs()));
+            } else if s_coeff != 0
+                && !separate::column_bound_is_global(
+                    env.model.problem,
+                    v.col,
+                    shift_side,
+                    shift_val,
+                )
+            {
+                col_premises.push((v.shift.premise(v.col), s_coeff.abs()));
             }
         }
         for &(s_coeff, origin) in &self.slacks {
             let restored = origin.restore(s_coeff)?;
             final_upper = final_upper.checked_sub(restored.constant)?;
             restored_terms.extend(restored.terms);
-            if !matches!(origin, SlackOrigin::Vub { .. }) {
-                col_premises.push((restored.premise, s_coeff.abs()));
+            if let Some(premise) = restored.premise {
+                col_premises.push((premise, s_coeff.abs()));
             }
         }
 
@@ -319,7 +357,7 @@ impl MirTransformed {
         };
         let proof = cut::CutProof::combined(
             self.validity,
-            cut::CombinedProof::new(base.rows.clone(), col_premises, divisor, round_mode),
+            cut::CombinedProof::new(self.row_premises.clone(), col_premises, divisor, round_mode),
         );
         let cut = deriv.into_cut(
             cut::SeparatorSlot::Mir,
@@ -359,7 +397,7 @@ pub fn separate(
                 .unwrap_or(0)
                 .saturating_mul(6),
         );
-        if let Some(cut) = separate_base(env, base) {
+        if let Some(cut) = separate_base(env, bases, base) {
             cuts.push(cut);
         }
         if work >= env.control.budget {
@@ -382,7 +420,7 @@ pub fn separate(
                     .unwrap_or(0)
                     .saturating_mul(6),
             );
-            if let Some(cut) = separate_base(env, base) {
+            if let Some(cut) = separate_base(env, bases, base) {
                 cuts.push(cut);
             }
         }
@@ -393,9 +431,10 @@ pub fn separate(
 
 fn separate_base(
     env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
     base: &separate::BaseInequality,
 ) -> Option<cut::Cut> {
-    let transformed = MirTransformed::from_base(env, base)?;
+    let transformed = MirTransformed::from_base(env, bases, base)?;
     let mut divisors: Vec<i128> = transformed
         .integers
         .iter()
@@ -414,7 +453,7 @@ fn separate_base(
                 .into_iter()
                 .filter_map(move |m| d.checked_mul(m))
         })
-        .filter_map(|d| Some((d, transformed.round(env, base, d)?)))
+        .filter_map(|d| Some((d, transformed.round(env, d)?)))
         .max_by(|l, r| {
             l.1.efficacy(env.relaxation.point)
                 .total_cmp(&r.1.efficacy(env.relaxation.point))
@@ -435,7 +474,7 @@ fn separate_base(
     let mut current = transformed;
     for (cand_col, _) in comp_cols.into_iter().take(MAX_COMPLEMENTS) {
         if let Some(flipped) = current.complemented(cand_col)
-            && let Some(cand_cut) = flipped.round(env, base, best_divisor)
+            && let Some(cand_cut) = flipped.round(env, best_divisor)
             && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
         {
             current = flipped;
@@ -637,7 +676,9 @@ fn aggregate_seed(
             let Some(next_deriv) = scaled_cur.plus(&partner_base.derivation, f_part) else {
                 continue;
             };
-            let Some(joined_val) = current.validity.join(partner_base.validity) else {
+            let Some(joined_val) =
+                separate::join_validity(current.validity, partner_base.validity, env.scope.lineage)
+            else {
                 continue;
             };
             *work = work.saturating_add(u64::try_from(next_deriv.len()).unwrap_or(1));
@@ -700,4 +741,123 @@ fn continuous_penalty(
     let dist_hi = hi.map_or(f64::INFINITY, |u| ((u as f64) - val).max(0.0));
     let min_dist = dist_lo.min(dist_hi);
     (min_dist > BOUND_DIST_EPS).then_some((false, min_dist))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+    use milp_core::space::{node as space_node, validity};
+    use milp_lp::node::view as lp_view;
+    use milp_lp::structure::{self, tables};
+
+    use crate::{cut, separate};
+
+    #[test]
+    fn mir_attaches_vub_row_premise_and_joins_node_validity() {
+        // Base row: 2*y + x <= 2 (coeff > 0 on x -> VUB SlackOrigin::Vub),
+        // where x <= 2*y (r0) with global y in [0, 5] integer, locally tightened y in [0, 1],
+        // and global x in [-10, 10] continuous, locally tightened x in [0, 10].
+        // Wait: use 2*z + x <= 3, z binary global, x <= 2*y (r0, y local [0, 1]).
+        let mut pb = builder::Builder::new();
+        let y = pb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x = pb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let z = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, -2)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r1 = pb
+            .add_row(row::Row::at_most(
+                vec![(z, 2), (x, 1)],
+                3,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x, y, 2, 0, prob.validity()));
+
+        let bin_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let x_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![bin_sides, x_sides, bin_sides];
+        let r0_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(-domain::BOUND_LIMIT, 0).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        );
+        let r1_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(-domain::BOUND_LIMIT, 3).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        );
+        let row_sides = vec![r0_sides, r1_sides];
+        // Fractional point: y=0.5, x=0.5, z=1.25? No: y=0.5, x=0.9 (slack 0.1 < bound_room 0.9), z=1.05? No z in [0,1]: y=0.5, x=0.9, z=1.0.
+        // Wait: 2*z + x = 2 + 0.9 <= 3; substituted: 2*z + 2*y <= 3 => div 2 => z + y <= 1, at z=1, y=0.5: 1.5 > 1!
+        let point = [0.5_f64, 0.9_f64, 1.0_f64];
+
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 3));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 3));
+        let mut scope = separate::SeparationScope::root(node_scope, level::Id::new(0));
+        scope.lineage = Some(&lin);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let r1_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows.iter().any(
+                    |(p, _)| matches!(p, cut::RowPremise::Problem { row: rid, .. } if *rid == r1),
+                )
+            })
+            .collect();
+        let res = separate::mir::separate(&env, &r1_only);
+        assert!(!res.cuts.is_empty(), "expected MIR cut using VUB");
+        for c in &res.cuts {
+            assert_eq!(c.proof().validity(), node_scope);
+            let comb = c.proof().as_combined().expect("combined proof");
+            assert!(
+                comb.rows.iter().any(|(p, _)| {
+                    matches!(p, cut::RowPremise::Problem { row: rid, .. } if *rid == r0)
+                }),
+                "MIR VUB cut must record VUB row premise r0: {:?}",
+                comb.rows
+            );
+            assert!(
+                !comb.columns.iter().any(|(p, _)| p.value == i64::MAX),
+                "MIR VUB cut must not contain bogus i64::MAX column premise: {:?}",
+                comb.columns
+            );
+            assert!(
+                comb.columns
+                    .iter()
+                    .any(|(p, _)| p.column == y && p.side == domain::Side::Upper && p.value == 1),
+                "expected local binary Upper(1) premise on y: {:?}",
+                comb.columns
+            );
+        }
+    }
 }

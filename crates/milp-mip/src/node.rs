@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
-use milp_core::model::{column, level, row};
+use milp_core::model::{column, row};
 use milp_core::space::{lazy, point, validity};
 use milp_core::{domain, row_origin};
 use milp_cuts::{cut, pool, round};
@@ -340,32 +340,68 @@ where
     let stride = cut_sched.node_depth_stride.get();
     let depth_ok = (shallow_cap > 0 && node.tree.depth <= shallow_cap)
         || (stride > 0 && node.tree.depth > 0 && node.tree.depth.is_multiple_of(stride));
-    if spec.limits.tree_cuts == TreeCutsMode::On
+    let mut basis_polished = false;
+    let slice_elapsed = worker
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(epoch_start_raw);
+    let slice_cap = match spec.shared.topology {
+        ExecutionTopology::SingleWorker => spec.cfg.control.work.slice.epoch_slice.get(),
+        ExecutionTopology::Parallel => effective_lp_slice_cap(spec),
+    };
+    let within_slice =
+        spec.limits.slice_mode == SliceMode::Whole || slice_elapsed < slice_cap || depth_ok;
+    let tree_cuts_eligible = spec.limits.tree_cuts == TreeCutsMode::On
         && budget_outcome == WorkBudgetOutcome::WithinLimit
         && max_node_rounds > 0
+        && spec.cfg.relaxation.cuts.policy.enabled.is_on()
+        && !spec.cfg.runtime.certified.is_on()
+        && within_slice
+        && tables.cut_pool.is_some();
+    if tree_cuts_eligible
+        && let lp_node::NodeOutcome::Optimal {
+            ref mut safe_bound, ..
+        } = lp_outcome
+    {
+        let mut init_lb = safe_bound
+            .as_ref()
+            .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
+            .max(node.bound.lower.clone());
+        if !eval::is_bound_dominated(
+            &spec.ctx.problems.problem,
+            spec.ctx.objective.cutoff_config.position,
+            init_lb.as_ref(),
+            spec.shared.incumbent_bound,
+        ) {
+            polish_worker_dual_bound(
+                spec,
+                worker,
+                spec.shared.incumbent_bound,
+                Some(safe_bound),
+                &mut init_lb,
+                tables.cancel,
+            );
+            basis_polished = true;
+        }
+    }
+    if tree_cuts_eligible
         && let lp_node::NodeOutcome::Optimal {
             safe_bound: ref init_sb,
             ..
         } = lp_outcome
-        && spec.cfg.relaxation.cuts.policy.enabled.is_on()
-        && !spec.cfg.runtime.certified.is_on()
     {
-        let slice_elapsed = worker
-            .runtime
-            .clock
-            .spent_raw()
-            .saturating_sub(epoch_start_raw);
-        let slice_cap = match spec.shared.topology {
-            ExecutionTopology::SingleWorker => spec.cfg.control.work.slice.epoch_slice.get(),
-            ExecutionTopology::Parallel => effective_lp_slice_cap(spec),
-        };
-        let within_slice =
-            spec.limits.slice_mode == SliceMode::Whole || slice_elapsed < slice_cap || depth_ok;
-        if within_slice && let Some(pool) = tables.cut_pool.as_deref_mut() {
-            let prev_lb = init_sb
-                .as_ref()
-                .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
-                .max(node.bound.lower.clone());
+        let prev_lb = init_sb
+            .as_ref()
+            .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
+            .max(node.bound.lower.clone());
+        if !eval::is_bound_dominated(
+            &spec.ctx.problems.problem,
+            spec.ctx.objective.cutoff_config.position,
+            prev_lb.as_ref(),
+            spec.shared.incumbent_bound,
+        ) && let Some(pool) = tables.cut_pool.as_deref_mut()
+        {
             let initial_lp_stalled = prev_lb <= node.bound.lower;
             let prob_rows = spec.ctx.problems.problem.rows().len();
             let prob_cols = spec.ctx.problems.problem.columns().len();
@@ -446,6 +482,7 @@ where
                     .spent_raw()
                     .saturating_sub(lp_re_before);
                 worker.pending.metrics.record_node_lp(lp_re_spent);
+                basis_polished = false;
             }
         }
     }
@@ -537,24 +574,32 @@ where
         ),
         lp_node::NodeOutcome::Optimal {
             objective_approx,
-            safe_bound,
+            mut safe_bound,
             primals_approx,
             ..
         } => {
-            let node_lb = safe_bound
-                .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(&b))
+            let mut node_lb = safe_bound
+                .as_ref()
+                .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
                 .max(node.bound.lower.clone());
+            if !basis_polished {
+                polish_worker_dual_bound(
+                    spec,
+                    worker,
+                    spec.shared.incumbent_bound,
+                    Some(&mut safe_bound),
+                    &mut node_lb,
+                    tables.cancel,
+                );
+            }
+            let _ = &safe_bound;
 
-            let dominated = match (&node_lb, spec.shared.incumbent_bound) {
-                (Some(lb), Some(inc)) => match spec.ctx.objective.cutoff_config.position {
-                    level::Position::Earlier => lb >= inc,
-                    level::Position::Last => {
-                        lb > inc
-                            || (lb == inc && spec.ctx.problems.problem.tie().entries().is_empty())
-                    }
-                },
-                _ => false,
-            };
+            let dominated = eval::is_bound_dominated(
+                &spec.ctx.problems.problem,
+                spec.ctx.objective.cutoff_config.position,
+                node_lb.as_ref(),
+                spec.shared.incumbent_bound,
+            );
 
             if dominated {
                 worker.pending.metrics.tree.processed =
@@ -671,7 +716,7 @@ fn tighten_node_domain(
             fixing.column,
             fixing.side,
             fixing.value,
-            node.tree.depth,
+            0,
             trail::TrailReason::GlobalFixing,
             spec.ctx.objective.base_validity,
         ) == trail::TightenOutcome::Empty
@@ -687,12 +732,15 @@ fn tighten_node_domain(
         }
     }
 
-    for delta in &node.payload.deltas {
+    let mut prev_depth = 0_u32;
+    for (idx, delta) in node.payload.deltas.iter().enumerate() {
+        let delta_depth = delta.resolved_depth(idx, prev_depth, node.tree.depth);
+        prev_depth = delta_depth;
         if worker.relaxation.trail.tighten(
             delta.column,
             delta.side,
             delta.value,
-            node.tree.depth,
+            delta_depth,
             trail::TrailReason::Branch,
             spec.ctx.objective.base_validity,
         ) == trail::TightenOutcome::Empty
@@ -743,11 +791,16 @@ fn tighten_node_domain(
             spec.cfg.search.conflict.work.sweep_cap.get(),
         ) {
             conflict::ClausePropagationOutcome::Conflict { clause, .. } => {
+                let conflict_depth = clauses.clause_conflict_depth(
+                    clause,
+                    &worker.relaxation.trail,
+                    node.tree.depth,
+                );
                 let res = learn::ConflictAnalyzer::resolve_1uip(
                     &spec.ctx.problems.problem,
                     &worker.relaxation.trail,
                     learn::ConflictSeed::Clause(clause),
-                    node.tree.depth,
+                    conflict_depth,
                     spec.ctx.objective.active_level,
                     clauses,
                     &BTreeSet::new(),
@@ -1118,6 +1171,23 @@ fn evaluate_integral_node(
         cancel,
     );
     if let Some(inc) = res.incumbent {
+        let mut polished_lb = node_lb.cloned();
+        let best_inc = spec
+            .shared
+            .incumbent_bound
+            .map_or(&inc.candidate.active_value, |cur| {
+                cur.min(&inc.candidate.active_value)
+            });
+        if !eval::is_bound_dominated(
+            &spec.ctx.problems.problem,
+            spec.ctx.objective.cutoff_config.position,
+            polished_lb.as_ref(),
+            Some(best_inc),
+        ) {
+            polish_worker_dual_bound(spec, worker, Some(best_inc), None, &mut polished_lb, cancel);
+        }
+        let node_lb = polished_lb.as_ref();
+
         let converted = eval::lazy_rows_to_cuts(
             &res.lazy_rows,
             &spec.ctx.problems.postsolve,
@@ -1146,15 +1216,12 @@ fn evaluate_integral_node(
                 lazy_cuts,
             };
         }
-        let dominated_by_new_inc =
-            node_lb.is_some_and(|lb| match spec.ctx.objective.cutoff_config.position {
-                level::Position::Earlier => *lb >= inc.candidate.active_value,
-                level::Position::Last => {
-                    *lb > inc.candidate.active_value
-                        || (*lb == inc.candidate.active_value
-                            && spec.ctx.problems.problem.tie().entries().is_empty())
-                }
-            });
+        let dominated_by_new_inc = eval::is_bound_dominated(
+            &spec.ctx.problems.problem,
+            spec.ctx.objective.cutoff_config.position,
+            node_lb,
+            Some(&inc.candidate.active_value),
+        );
         if res.lazy_rows.is_empty()
             && !dominated_by_new_inc
             && let Some(children) = spawn::fallback_branch_children_around(
@@ -1290,4 +1357,27 @@ fn evaluate_integral_node(
         ),
         updated_node: updated,
     }
+}
+
+fn polish_worker_dual_bound(
+    spec: &NodeRunSpec<'_>,
+    worker: &mut worker::WorkerState,
+    incumbent: Option<&number::Rational>,
+    raw_sb: Option<&mut Option<number::Rational>>,
+    node_lb: &mut Option<number::Rational>,
+    cancel: Option<&AtomicBool>,
+) {
+    let pol = eval::polish_optimal_dual_bound(
+        &mut worker.relaxation.node_lp,
+        spec.ctx.objective.cutoff_config,
+        spec.cfg.runtime.certified,
+        incumbent,
+        node_lb.as_ref(),
+        &mut worker.runtime.clock,
+        cancel,
+    );
+    if pol.spent_raw > 0 {
+        worker.pending.metrics.record_node_lp(pol.spent_raw);
+    }
+    pol.apply_monotone(raw_sb, node_lb);
 }

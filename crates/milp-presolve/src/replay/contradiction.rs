@@ -204,7 +204,7 @@ pub(super) fn apply_box_update(
     let (Some(&cur), Some(&open)) = (boxes.get(slot), opens.get(slot)) else {
         return false;
     };
-    let (lo, hi, lo_open, hi_open) = match side {
+    let (mut lo, mut hi, lo_open, hi_open) = match side {
         domain::Side::Lower => (
             if open.is_lower_open() {
                 value
@@ -226,6 +226,12 @@ pub(super) fn apply_box_update(
             false,
         ),
     };
+    if hi_open && lo > hi {
+        hi = domain::Bounds::LIMIT;
+    }
+    if lo_open && lo > hi {
+        lo = -domain::Bounds::LIMIT;
+    }
     let Ok(next) = domain::Bounds::new(lo, hi) else {
         return false;
     };

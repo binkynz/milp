@@ -899,6 +899,7 @@ fn strong_branch_probe_task_stops_when_probing_work_budget_expires() {
             context: schedule::ProbeTaskContext {
                 lineage: space_node::Lineage::default(),
                 deltas: Vec::new(),
+                depth: 0,
                 parent_basis,
                 parent_obj,
             },
@@ -1563,4 +1564,51 @@ fn single_worker_tree_cuts_ignore_epoch_slice_and_advance_cut_scheduler() {
         "single-worker node must run tree cuts despite epoch_slice=1 and advance cut_scheduler: {stats:?}"
     );
     let _ = (x, y, z);
+}
+
+#[test]
+fn root_dual_polish_closes_non_dyadic_mixed_problem_at_root() {
+    let mut b = builder::Builder::new();
+    let x0 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x1 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 4), (x1, 3), (z, -1)],
+        6,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x0, 3), (x1, 4), (z, -1)],
+        6,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x0, -150), (x1, -159), (z, 10)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+
+    let mut cfg = config::EngineConfig::default();
+    cfg.relaxation.presolve.enabled = types::FeatureSwitch::Off;
+    let outcome = solve::solve(prob, &cfg).unwrap();
+    assert_eq!(outcome.verdict(), solve::LevelVerdict::Optimal);
+    let inc = outcome.incumbent().expect("optimal incumbent expected");
+    assert_eq!(inc.candidate.active_value, number::Rational::from(-299));
+    assert_eq!(
+        outcome.levels.dual_bounds.first().and_then(Option::as_ref),
+        Some(&number::Rational::from(-299))
+    );
+    assert_eq!(outcome.metrics.tree.nodes.processed, 0);
 }
