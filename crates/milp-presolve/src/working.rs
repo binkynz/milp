@@ -1,4 +1,11 @@
 //! Working exact presolve state decomposed into matrix, columns, guards, and journal.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical
+//!   Programming 71(2):221-245.
 
 pub(crate) mod canonical;
 pub(crate) mod objective;
@@ -7,8 +14,6 @@ pub(crate) mod rewrite;
 pub(crate) mod row;
 pub(crate) mod strengthen;
 pub(crate) mod substitute;
-
-use std::collections::BTreeSet;
 
 use milp_core::domain;
 use milp_core::model::{column, problem};
@@ -127,11 +132,121 @@ pub(crate) struct MergeLog {
     pub(crate) fixed_reasons: Vec<Option<record::Fixing>>,
 }
 
-/// Pending dirty rows and rewritten row queue for fixpoint cleanups.
+/// Whether binary-variable domains or binary-row structure changed since the last clique or
+/// implication graph extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryDirty {
+    Clean,
+    Dirty,
+}
+
+/// Pending dirty rows, dirty columns, and rewritten row queue for incremental fixpoint cleanups.
 #[derive(Clone, Debug)]
 pub(crate) struct DirtyQueue {
     pub(crate) rewritten: Vec<u32>,
-    pub(crate) dirty_rows: BTreeSet<u32>,
+    row_bits: Vec<u64>,
+    row_queue: Vec<u32>,
+    col_bits: Vec<u64>,
+    col_queue: Vec<u32>,
+    pub(crate) binary_dirty: BinaryDirty,
+}
+
+impl DirtyQueue {
+    pub(crate) fn new(num_rows: usize, num_cols: usize) -> Self {
+        let row_words = num_rows.div_ceil(64);
+        let col_words = num_cols.div_ceil(64);
+        let mut queue = Self {
+            rewritten: Vec::new(),
+            row_bits: vec![0; row_words],
+            row_queue: Vec::with_capacity(num_rows),
+            col_bits: vec![0; col_words],
+            col_queue: Vec::with_capacity(num_cols),
+            binary_dirty: BinaryDirty::Dirty,
+        };
+        for idx in 0..num_rows {
+            if let Ok(slot) = u32::try_from(idx) {
+                queue.push_row(slot);
+            }
+        }
+        for idx in 0..num_cols {
+            if let Ok(slot) = u32::try_from(idx) {
+                queue.push_col(slot);
+            }
+        }
+
+        queue
+    }
+
+    pub(crate) fn push_row(&mut self, row_slot: u32) {
+        let Ok(idx) = usize::try_from(row_slot) else {
+            return;
+        };
+        let word = idx / 64;
+        let mask = 1_u64 << (idx % 64);
+        if word >= self.row_bits.len() {
+            self.row_bits.resize(word.saturating_add(1), 0);
+        }
+        if let Some(w) = self.row_bits.get_mut(word)
+            && (*w & mask) == 0
+        {
+            *w |= mask;
+            self.row_queue.push(row_slot);
+        }
+    }
+
+    pub(crate) fn push_col(&mut self, col_slot: u32) {
+        let Ok(idx) = usize::try_from(col_slot) else {
+            return;
+        };
+        let word = idx / 64;
+        let mask = 1_u64 << (idx % 64);
+        if word >= self.col_bits.len() {
+            self.col_bits.resize(word.saturating_add(1), 0);
+        }
+        if let Some(w) = self.col_bits.get_mut(word)
+            && (*w & mask) == 0
+        {
+            *w |= mask;
+            self.col_queue.push(col_slot);
+        }
+    }
+
+    pub(crate) fn push_rewritten(&mut self, row_slot: u32) {
+        self.rewritten.push(row_slot);
+        self.push_row(row_slot);
+    }
+
+    pub(crate) fn is_rows_empty(&self) -> bool {
+        self.row_queue.is_empty()
+    }
+
+    pub(crate) fn take_rows_sorted(&mut self) -> Vec<u32> {
+        let mut rows = std::mem::take(&mut self.row_queue);
+        for &r in &rows {
+            if let Ok(idx) = usize::try_from(r)
+                && let Some(w) = self.row_bits.get_mut(idx / 64)
+            {
+                *w &= !(1_u64 << (idx % 64));
+            }
+        }
+        rows.sort_unstable();
+
+        rows
+    }
+
+    pub(crate) fn take_cols_sorted(&mut self) -> Vec<u32> {
+        let mut cols = std::mem::take(&mut self.col_queue);
+        for &c in &cols {
+            if let Ok(idx) = usize::try_from(c)
+                && let Some(w) = self.col_bits.get_mut(idx / 64)
+            {
+                *w &= !(1_u64 << (idx % 64));
+            }
+        }
+        cols.sort_unstable();
+
+        cols
+    }
 }
 
 /// Deterministic reduction journal decomposed into log, merge attributions, and dirty queue.
@@ -212,9 +327,7 @@ impl Working {
             .collect();
         let costs = objective::column_costs(num_cols, &objectives);
 
-        let dirty_rows: BTreeSet<u32> = (0..rows.len())
-            .filter_map(|idx| u32::try_from(idx).ok())
-            .collect();
+        let dirty = DirtyQueue::new(rows.len(), num_cols);
 
         let mut working = Self {
             matrix: Matrix {
@@ -248,10 +361,7 @@ impl Working {
                     joined_rows: vec![None; num_rows],
                     fixed_reasons: vec![None; num_cols],
                 },
-                dirty: DirtyQueue {
-                    rewritten: Vec::new(),
-                    dirty_rows,
-                },
+                dirty,
             },
         };
         working.recompute_locks();
@@ -339,12 +449,41 @@ impl Working {
     }
 
     pub(crate) fn mark_column_dirty(&mut self, col_slot: u32) {
-        if let Ok(idx) = usize::try_from(col_slot)
-            && let Some(inc) = self.matrix.by_column.get(idx)
-        {
-            for &(row_slot, _) in inc {
-                self.journal.dirty.dirty_rows.insert(row_slot);
+        self.journal.dirty.push_col(col_slot);
+        if let Ok(idx) = usize::try_from(col_slot) {
+            if self
+                .columns
+                .kinds
+                .get(idx)
+                .is_some_and(|&k| k == column::Integrality::Integer)
+            {
+                self.journal.dirty.binary_dirty = BinaryDirty::Dirty;
+            }
+            if let Some(inc) = self.matrix.by_column.get(idx) {
+                for &(row_slot, _) in inc {
+                    self.journal.dirty.push_row(row_slot);
+                }
             }
         }
+    }
+
+    pub(crate) fn row_has_binary_term(&self, row_slot: u32) -> bool {
+        let Ok(r_idx) = usize::try_from(row_slot) else {
+            return false;
+        };
+        let Some(listed) = self.matrix.rows.get(r_idx) else {
+            return false;
+        };
+        listed.terms().iter().any(|&(col_slot, a)| {
+            a != 0
+                && usize::try_from(col_slot).ok().is_some_and(|ci| {
+                    strengthen::RowMath::is_unit_span_integer(
+                        ci,
+                        &self.columns.boxes,
+                        &self.columns.opens,
+                        &self.columns.kinds,
+                    )
+                })
+        })
     }
 }

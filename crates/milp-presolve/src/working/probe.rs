@@ -1,4 +1,11 @@
 //! Bounded propagation engine and scratch buffers for binary variable probing.
+//!
+//! # References
+//!
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer
+//!   programming problems. ORSA Journal on Computing 6(4):445-454.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -230,7 +237,7 @@ impl<'a> ProbeEngine<'a> {
                 early_outcome = Some(BranchOutcome::Interrupted);
                 break;
             }
-            let Some(span) =
+            let Some(mut span) =
                 working_row::Span::over(listed.terms(), &scratch.boxes, &scratch.opens)
             else {
                 continue;
@@ -330,16 +337,25 @@ impl<'a> ProbeEngine<'a> {
                         });
                         break;
                     };
+                    let new_open = working_row::Open::new(
+                        working_row::SideFreedom::from_open(lo_open),
+                        working_row::SideFreedom::from_open(hi_open),
+                    );
                     if let Some(b) = scratch.boxes.get_mut(col_idx) {
                         *b = new_bounds;
                     }
                     if let Some(o) = scratch.opens.get_mut(col_idx) {
-                        *o = working_row::Open::new(
-                            working_row::SideFreedom::from_open(lo_open),
-                            working_row::SideFreedom::from_open(hi_open),
-                        );
+                        *o = new_open;
                     }
                     scratch.mark_changed(col_slot);
+                    if span
+                        .update_term(coeff, col_bounds, col_open, new_bounds, new_open)
+                        .is_none()
+                        && let Some(recomputed) =
+                            working_row::Span::over(listed.terms(), &scratch.boxes, &scratch.opens)
+                    {
+                        span = recomputed;
+                    }
                     if let Some(inc) = self.by_column.get(col_idx) {
                         for &(r, _) in inc {
                             if r != row_slot {

@@ -1,4 +1,11 @@
 //! Clique-driven dominance, subsumption, and probing presolve pass.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer
+//!   programming problems. ORSA Journal on Computing 6(4):445-454.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -20,6 +27,12 @@ use crate::working::{probe, row as working_row, strengthen, substitute};
 const MAX_CLIQUE_TIGHTEN_LEN: usize = 256;
 const MAX_CLIQUE_TIGHTEN_WORK: u64 = 128_000;
 const MAX_SUBSUME_SCAN: usize = 64;
+
+#[derive(Clone, Copy)]
+struct TightenRowTarget {
+    row_id: row::Id,
+    max_sweeps: u32,
+}
 
 /// Applies clique-table subsumption removal, clique-partitioned bound/coefficient tightening, and
 /// 2-SAT implication harvesting inside [`working::Working`].
@@ -118,6 +131,7 @@ impl CliquePass {
     pub(crate) fn tighten_bounds(
         working: &mut working::Working,
         cliques: &clique::CliqueTable,
+        coeff_tighten_sweeps: u32,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
@@ -375,7 +389,10 @@ impl CliquePass {
                         working,
                         cliques,
                         &cache,
-                        row_id,
+                        TightenRowTarget {
+                            row_id,
+                            max_sweeps: coeff_tighten_sweeps,
+                        },
                         &mut clique_work,
                         scheduler,
                         cancel,
@@ -391,12 +408,13 @@ impl CliquePass {
         working: &mut working::Working,
         cliques: &clique::CliqueTable,
         cache: &bounds::RowCliqueCache,
-        row_id: row::Id,
+        target: TightenRowTarget,
         clique_work: &mut u64,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) {
-        loop {
+        let TightenRowTarget { row_id, max_sweeps } = target;
+        for _sweep in 0..max_sweeps.max(1) {
             if *clique_work >= MAX_CLIQUE_TIGHTEN_WORK
                 || scheduler::PresolveScheduler::flag_cancelled(cancel)
             {
@@ -410,16 +428,19 @@ impl CliquePass {
             {
                 return;
             }
-            let (cur_lo, cur_hi) = (cur.lower(), cur.upper());
+            let (mut cur_lo, mut cur_hi) = (cur.lower(), cur.upper());
             let coeff_need = match (cur_lo, cur_hi) {
                 (None, Some(_)) => bounds::NeedBound::MostOnly,
                 (Some(_), None) => bounds::NeedBound::LeastOnly,
                 _ => return,
             };
-            let terms = cur.terms().to_vec();
+            let mut terms = cur.terms().to_vec();
             let mut applied = false;
             let row_w = u64::try_from(terms.len()).unwrap_or(1).max(1);
-            for &(col_slot, a) in &terms {
+            for pos in 0..terms.len() {
+                let Some(&(col_slot, a)) = terms.get(pos) else {
+                    continue;
+                };
                 if a.unsigned_abs() <= 1 {
                     continue;
                 }
@@ -493,14 +514,19 @@ impl CliquePass {
                 ) else {
                     continue;
                 };
+                if let Some(term_mut) = terms.get_mut(step.pos) {
+                    term_mut.1 = step.coeff;
+                }
+                cur_lo = step.lower;
+                cur_hi = step.upper;
                 if let Some(row_mut) = working.matrix.rows.get_mut(row_id.slot()) {
                     row_mut.set_coeff_at(step.pos, step.coeff);
-                    row_mut.set_sides(step.lower, step.upper);
+                    row_mut.set_sides(cur_lo, cur_hi);
                 }
                 if let Ok(c_idx) = usize::try_from(col_slot)
                     && let Some(inc) = working.matrix.by_column.get_mut(c_idx)
-                    && let Ok(pos) = inc.binary_search_by_key(&row_id.get(), |&(r, _)| r)
-                    && let Some(entry) = inc.get_mut(pos)
+                    && let Ok(inc_pos) = inc.binary_search_by_key(&row_id.get(), |&(r, _)| r)
+                    && let Some(entry) = inc.get_mut(inc_pos)
                 {
                     entry.1 = step.coeff;
                 }
@@ -514,10 +540,9 @@ impl CliquePass {
                         delta,
                         witness: wit.single_row(),
                     });
-                working.journal.dirty.dirty_rows.insert(row_id.get());
+                working.journal.dirty.push_row(row_id.get());
                 scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
                 applied = true;
-                break;
             }
             if !applied {
                 break;

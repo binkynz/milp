@@ -13,6 +13,7 @@ use milp_core::invariant;
 use milp_core::model::{column, level, problem, row};
 use milp_core::space::acceptor;
 use milp_core::space::hold;
+use milp_lp::structure as lp_structure;
 
 use crate::clique;
 use crate::clique::graph as clique_graph;
@@ -114,13 +115,49 @@ impl Presolve {
                 .sum::<usize>(),
         )
         .unwrap_or(u64::MAX);
-        let entry_cap = caps.entries(nonzeros).max(2_048);
+        let entry_cap = caps
+            .entries(nonzeros)
+            .max(settings.yield_settings.entry_floor.get());
+        let enforce_yield = settings.yield_settings.gate == settings::YieldGateMode::On;
+        if enforce_yield {
+            let ys = settings.yield_settings;
+            scheduler.init_pass_gates(
+                nonzeros,
+                [
+                    ys.spec_for(scheduler::PassKind::PrimalFixpoint),
+                    ys.spec_for(scheduler::PassKind::EmptyColumns),
+                    ys.spec_for(scheduler::PassKind::RowGcd),
+                    ys.spec_for(scheduler::PassKind::ImpliedIntegers),
+                    ys.spec_for(scheduler::PassKind::CoefficientStrengthen),
+                    ys.spec_for(scheduler::PassKind::ParallelRows),
+                    ys.spec_for(scheduler::PassKind::CliqueExtract),
+                    ys.spec_for(scheduler::PassKind::ImplicationGraph),
+                    ys.spec_for(scheduler::PassKind::Probe),
+                    ys.spec_for(scheduler::PassKind::Scc),
+                    ys.spec_for(scheduler::PassKind::DoubletonSubstitute),
+                    ys.spec_for(scheduler::PassKind::ColumnStage),
+                ],
+            );
+        }
         let mut probe_report = pass_probe::ProbeReport::default();
         let mut rounds_done = 0_u32;
         let max_rounds = caps.rounds.get();
+        let fixpoint_cap = settings.yield_settings.fixpoint_rounds.get();
+        let mut hit_work_limit = false;
+        let mut clique_rebuilds = 0_u32;
+        let max_clique_rebuilds = settings.incremental.clique_rebuild_rounds.get();
+        let coeff_sweeps = settings.incremental.coeff_tighten_sweeps.get();
+        let prescreen_max_abs = settings.incremental.prescreen_bits.max_abs();
 
         for round in 0..max_rounds {
+            let round_enforce = enforce_yield && round > 0;
             if !scheduler.poll().is_continue() {
+                if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                    && has_journaled_reductions(&working)
+                {
+                    hit_work_limit = true;
+                    break;
+                }
                 return stopped_outcome(problem, &working, rounds_done, scheduler);
             }
             if round > 0 && working.journal.log.work >= entry_cap {
@@ -128,51 +165,130 @@ impl Presolve {
             }
             rounds_done = rounds_done.saturating_add(1);
             let records_before = working.journal.log.records.len();
+            let live_nnz_before = live_nonzeros(&working);
+            let live_cols_before = live_columns(&working);
 
             // 1. Clean + Activity propagation fixpoint (capped iterations per round).
-            if let Err(c) = Self::run_fixpoint(&mut working, scheduler) {
+            if let Err(c) = Self::run_fixpoint(&mut working, scheduler, fixpoint_cap) {
                 return infeasible_outcome(problem, &working, c, rounds_done);
             }
             if !scheduler.poll().is_continue() {
+                if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                    && has_journaled_reductions(&working)
+                {
+                    hit_work_limit = true;
+                    break;
+                }
                 return stopped_outcome(problem, &working, rounds_done, scheduler);
             }
 
             // 2. Empty column elimination + GCD scaling + Implied integers.
-            match pass::Empty::run(&mut working, acceptance, scheduler, cancel) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+            if scheduler.begin_pass(scheduler::PassKind::EmptyColumns, round_enforce) {
+                let res = pass::Empty::run(&mut working, acceptance, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
-            match pass::Gcd::run(&mut working, scheduler, cancel) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+            if scheduler.begin_pass(scheduler::PassKind::RowGcd, round_enforce) {
+                let res = pass::Gcd::run(&mut working, prescreen_max_abs, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
-            match pass::ImpliedInt::run(&mut working, scheduler, cancel) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+            if scheduler.begin_pass(scheduler::PassKind::ImpliedIntegers, round_enforce) {
+                let res = pass::ImpliedInt::run(&mut working, prescreen_max_abs, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
 
             let trigger_state = pass::ScanTrigger::scan(&working::Primal::new(&working));
-            if trigger_state.live_rows == pass::LiveRowPresence::None {
-                // Only empty/clean column pass may still run, check remaining.
-            }
 
             // 3. Coefficient tightening & parallel rows.
             if settings.strengthen == settings::StrengthenMode::On
                 && trigger_state.binaries == pass::BinaryPresence::Present
+                && scheduler.begin_pass(scheduler::PassKind::CoefficientStrengthen, round_enforce)
             {
-                match coefficient::run(&mut working, scheduler, cancel) {
+                let res = coefficient::run(&mut working, coeff_sweeps, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
                     Ok(true) => {}
                 }
             }
-            if trigger_state.live_rows == pass::LiveRowPresence::Present {
-                match parallel_row::run(&mut working, scheduler, cancel) {
+            if trigger_state.live_rows == pass::LiveRowPresence::Present
+                && scheduler.begin_pass(scheduler::PassKind::ParallelRows, round_enforce)
+            {
+                let res = parallel_row::run(&mut working, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
                     Ok(true) => {}
                 }
             }
@@ -180,7 +296,16 @@ impl Presolve {
             // 4. Clique extraction, subsumption, clique tightening, and probing + SCC.
             if settings.strengthen == settings::StrengthenMode::On
                 && trigger_state.binaries == pass::BinaryPresence::Present
+                && working.journal.dirty.binary_dirty == working::BinaryDirty::Dirty
+                && clique_rebuilds < max_clique_rebuilds
+                && (!round_enforce
+                    || scheduler.pass_allows_more(scheduler::PassKind::CliqueExtract)
+                    || scheduler.pass_allows_more(scheduler::PassKind::ImplicationGraph)
+                    || scheduler.pass_allows_more(scheduler::PassKind::Probe)
+                    || scheduler.pass_allows_more(scheduler::PassKind::Scc))
             {
+                working.journal.dirty.binary_dirty = working::BinaryDirty::Clean;
+                clique_rebuilds = clique_rebuilds.saturating_add(1);
                 let col_view = working.column_view();
                 struct LiveRowSlice {
                     id: row::Id,
@@ -220,108 +345,297 @@ impl Presolve {
                         placement: slice.placement,
                     })
                 };
+                let extract_start = scheduler.elapsed_raw();
                 let Some(clique_table) = clique::CliqueTable::extract(
                     iter_slices(),
                     col_view,
-                    32_768,
+                    settings.yield_settings.clique_limit.get(),
                     Some(scheduler),
                     cancel,
                 ) else {
+                    if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                        && has_journaled_reductions(&working)
+                    {
+                        hit_work_limit = true;
+                        break;
+                    }
                     return stopped_outcome(problem, &working, rounds_done, scheduler);
                 };
-                match clique_pass::CliquePass::remove_subsumed(
-                    &mut working,
-                    &clique_table,
-                    scheduler,
-                    cancel,
-                ) {
-                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                    Ok(true) => {}
+                let extract_ticks = scheduler.elapsed_raw().saturating_sub(extract_start);
+                if scheduler.begin_pass(scheduler::PassKind::CliqueExtract, round_enforce) {
+                    let sub_res = clique_pass::CliquePass::remove_subsumed(
+                        &mut working,
+                        &clique_table,
+                        scheduler,
+                        cancel,
+                    );
+                    let sub_throttled = scheduler.is_pass_throttled();
+                    match sub_res {
+                        Err(c) => {
+                            scheduler.end_pass();
+                            return infeasible_outcome(problem, &working, c, rounds_done);
+                        }
+                        Ok(false) => {
+                            scheduler.end_pass();
+                            if !sub_throttled || !scheduler.poll().is_continue() {
+                                if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                    && has_journaled_reductions(&working)
+                                {
+                                    hit_work_limit = true;
+                                    break;
+                                }
+                                return stopped_outcome(problem, &working, rounds_done, scheduler);
+                            }
+                        }
+                        Ok(true) => {
+                            let tight_res = clique_pass::CliquePass::tighten_bounds(
+                                &mut working,
+                                &clique_table,
+                                coeff_sweeps,
+                                scheduler,
+                                cancel,
+                            );
+                            let tight_throttled = scheduler.is_pass_throttled();
+                            scheduler.end_pass();
+                            match tight_res {
+                                Err(c) => {
+                                    return infeasible_outcome(problem, &working, c, rounds_done);
+                                }
+                                Ok(false) => {
+                                    if !tight_throttled || !scheduler.poll().is_continue() {
+                                        if scheduler.poll().cause()
+                                            == Some(scheduler::StopCause::WorkLimit)
+                                            && has_journaled_reductions(&working)
+                                        {
+                                            hit_work_limit = true;
+                                            break;
+                                        }
+                                        return stopped_outcome(
+                                            problem,
+                                            &working,
+                                            rounds_done,
+                                            scheduler,
+                                        );
+                                    }
+                                }
+                                Ok(true) => {}
+                            }
+                        }
+                    }
+                    scheduler.charge_pass(scheduler::PassKind::CliqueExtract, extract_ticks);
                 }
-                match clique_pass::CliquePass::tighten_bounds(
-                    &mut working,
-                    &clique_table,
-                    scheduler,
-                    cancel,
-                ) {
-                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                    Ok(true) => {}
-                }
-                let mut impls = clique_graph::ImplicationGraph::new(working.columns.boxes.len());
-                if !impls.populate_from(
-                    iter_slices(),
-                    &clique_table,
-                    working.column_view(),
-                    Some(scheduler),
-                    cancel,
-                ) {
-                    return stopped_outcome(problem, &working, rounds_done, scheduler);
-                }
-                match pass_probe::Probe::run(
-                    &mut working,
-                    &mut impls,
-                    &mut probe_report,
-                    scheduler,
-                    cancel,
-                ) {
-                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                    Ok(true) => {}
-                }
-                match clique_pass::CliquePass::harvest_scc(&mut working, &impls, scheduler, cancel)
+
+                if !round_enforce
+                    || scheduler.pass_allows_more(scheduler::PassKind::Probe)
+                    || scheduler.pass_allows_more(scheduler::PassKind::Scc)
                 {
-                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                    Ok(true) => {}
+                    let mut impls =
+                        clique_graph::ImplicationGraph::new(working.columns.boxes.len());
+                    let impl_start = scheduler.elapsed_raw();
+                    if !impls.populate_from(
+                        iter_slices(),
+                        &clique_table,
+                        working.column_view(),
+                        Some(scheduler),
+                        cancel,
+                    ) {
+                        if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                            && has_journaled_reductions(&working)
+                        {
+                            hit_work_limit = true;
+                            break;
+                        }
+                        return stopped_outcome(problem, &working, rounds_done, scheduler);
+                    }
+                    let impl_ticks = scheduler.elapsed_raw().saturating_sub(impl_start);
+                    scheduler.charge_pass(scheduler::PassKind::ImplicationGraph, impl_ticks);
+
+                    if scheduler.begin_pass(scheduler::PassKind::Probe, round_enforce) {
+                        let res = pass_probe::Probe::run(
+                            &mut working,
+                            &mut impls,
+                            &mut probe_report,
+                            scheduler,
+                            cancel,
+                        );
+                        let throttled = scheduler.is_pass_throttled();
+                        scheduler.end_pass();
+                        match res {
+                            Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                            Ok(false) => {
+                                if !throttled || !scheduler.poll().is_continue() {
+                                    if scheduler.poll().cause()
+                                        == Some(scheduler::StopCause::WorkLimit)
+                                        && has_journaled_reductions(&working)
+                                    {
+                                        hit_work_limit = true;
+                                        break;
+                                    }
+                                    return stopped_outcome(
+                                        problem,
+                                        &working,
+                                        rounds_done,
+                                        scheduler,
+                                    );
+                                }
+                            }
+                            Ok(true) => {}
+                        }
+                    }
+                    if scheduler.begin_pass(scheduler::PassKind::Scc, round_enforce) {
+                        let res = clique_pass::CliquePass::harvest_scc(
+                            &mut working,
+                            &impls,
+                            scheduler,
+                            cancel,
+                        );
+                        let throttled = scheduler.is_pass_throttled();
+                        scheduler.end_pass();
+                        match res {
+                            Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                            Ok(false) => {
+                                if !throttled || !scheduler.poll().is_continue() {
+                                    if scheduler.poll().cause()
+                                        == Some(scheduler::StopCause::WorkLimit)
+                                        && has_journaled_reductions(&working)
+                                    {
+                                        hit_work_limit = true;
+                                        break;
+                                    }
+                                    return stopped_outcome(
+                                        problem,
+                                        &working,
+                                        rounds_done,
+                                        scheduler,
+                                    );
+                                }
+                            }
+                            Ok(true) => {}
+                        }
+                    }
                 }
             }
 
             // 5. Substitutions + column-stage reductions + final clean pass.
-            if trigger_state.equalities == pass::EqualityPresence::Present {
-                match substitute::run(&mut working, scheduler, cancel) {
+            if trigger_state.equalities == pass::EqualityPresence::Present
+                && scheduler.begin_pass(scheduler::PassKind::DoubletonSubstitute, round_enforce)
+            {
+                let res = substitute::run(&mut working, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
                     Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                    Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
                     Ok(true) => {}
                 }
             }
-            match parallel::run(
-                &mut working,
-                problem,
-                settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
-                acceptance,
-                scheduler,
-                cancel,
-            ) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+
+            let col_stage_enforce = enforce_yield && round > 0;
+            if (!col_stage_enforce || scheduler.pass_allows_more(scheduler::PassKind::ColumnStage))
+                && scheduler.begin_pass(scheduler::PassKind::ColumnStage, col_stage_enforce)
+            {
+                let par_res = parallel::run(
+                    &mut working,
+                    problem,
+                    settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
+                    acceptance,
+                    scheduler,
+                    cancel,
+                );
+                let par_throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match par_res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !par_throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
-            match dominated::run(
-                &mut working,
-                settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
-                acceptance,
-                scheduler,
-                cancel,
-            ) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+            if (!col_stage_enforce || scheduler.pass_allows_more(scheduler::PassKind::ColumnStage))
+                && scheduler.begin_pass(scheduler::PassKind::ColumnStage, col_stage_enforce)
+            {
+                let dom_res = dominated::run(
+                    &mut working,
+                    settings::ColumnStageMode::On(settings::ColumnReach::DEFAULT),
+                    acceptance,
+                    scheduler,
+                    cancel,
+                );
+                let dom_throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match dom_res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !dom_throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
             let dual_mode = match acceptance {
                 acceptor::Acceptance::Every => settings::DualFixMode::On,
                 acceptor::Acceptance::Refusing | _ => settings::DualFixMode::Off,
             };
-            match dual_fix::run(&mut working, dual_mode, acceptance, scheduler, cancel) {
-                Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
-                Ok(false) => return stopped_outcome(problem, &working, rounds_done, scheduler),
-                Ok(true) => {}
+            if (!col_stage_enforce || scheduler.pass_allows_more(scheduler::PassKind::ColumnStage))
+                && scheduler.begin_pass(scheduler::PassKind::ColumnStage, col_stage_enforce)
+            {
+                let dual_res =
+                    dual_fix::run(&mut working, dual_mode, acceptance, scheduler, cancel);
+                let dual_throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match dual_res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !dual_throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
             }
-            if let Err(c) = Self::run_fixpoint(&mut working, scheduler) {
+
+            if let Err(c) = Self::run_fixpoint(&mut working, scheduler, fixpoint_cap) {
                 return infeasible_outcome(problem, &working, c, rounds_done);
             }
             if !scheduler.poll().is_continue() {
+                if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                    && has_journaled_reductions(&working)
+                {
+                    hit_work_limit = true;
+                    break;
+                }
                 return stopped_outcome(problem, &working, rounds_done, scheduler);
             }
 
@@ -334,18 +648,43 @@ impl Presolve {
             if new_records == 0 {
                 break;
             }
+            if enforce_yield && rounds_done >= settings.yield_settings.min_rounds_before_least.get()
+            {
+                let live_nnz_after = live_nonzeros(&working);
+                let live_cols_after = live_columns(&working);
+                let removed_nnz = live_nnz_before.saturating_sub(live_nnz_after);
+                let removed_cols = live_cols_before.saturating_sub(live_cols_after);
+                if !caps.enough(removed_nnz, live_nnz_before)
+                    && !caps.enough(removed_cols, live_cols_before)
+                {
+                    break;
+                }
+            }
         }
 
-        // Emit reduced problem + Postsolve + Structure.
+        // Emit reduced problem + Postsolve + Structure (falling back to empty Structure on WorkLimit).
         let (reduced, postsolve) = emit::run(&working, problem);
-        let Some(populated) = structure::extract(
+        let populated = if hit_work_limit || !scheduler.poll().is_continue() {
+            if scheduler.poll().cause() == Some(scheduler::StopCause::Cancelled)
+                || !has_journaled_reductions(&working)
+            {
+                return stopped_outcome(problem, &working, rounds_done, scheduler);
+            }
+            lp_structure::Structure::new()
+        } else if let Some(st) = structure::extract(
             &reduced,
             &probe_report.observations,
             &postsolve,
             settings.structure,
             scheduler,
-        ) else {
+        ) {
+            st
+        } else if scheduler.poll().cause() == Some(scheduler::StopCause::Cancelled)
+            || !has_journaled_reductions(&working)
+        {
             return stopped_outcome(problem, &working, rounds_done, scheduler);
+        } else {
+            lp_structure::Structure::new()
         };
         let mut counts = tally_counts(problem, &working, rounds_done);
         counts.totals.rows =
@@ -381,13 +720,15 @@ impl Presolve {
     fn run_fixpoint(
         working: &mut working::Working,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
+        fixpoint_cap: u32,
     ) -> Result<(), outcome::Contradiction> {
         let cancel = scheduler.cancel_token();
-        for _ in 0..8 {
-            if working.journal.dirty.dirty_rows.is_empty() {
+        for _ in 0..fixpoint_cap {
+            working.consume_rewritten();
+            if working.journal.dirty.is_rows_empty() {
                 break;
             }
-            let dirty = std::mem::take(&mut working.journal.dirty.dirty_rows);
+            let dirty = working.journal.dirty.take_rows_sorted();
             if !pass::Clean::run(working, &dirty, scheduler, cancel)? {
                 break;
             }
@@ -398,6 +739,42 @@ impl Presolve {
 
         Ok(())
     }
+}
+
+fn has_journaled_reductions(working: &working::Working) -> bool {
+    !working.journal.log.records.is_empty() || !working.matrix.substitutions.is_empty()
+}
+
+fn live_nonzeros(working: &working::Working) -> u64 {
+    working
+        .matrix
+        .rows
+        .iter()
+        .filter(|r| r.liveness() == working_row::Liveness::Live)
+        .map(|r| u64::try_from(r.terms().len()).unwrap_or(u64::MAX))
+        .fold(0_u64, u64::saturating_add)
+}
+
+fn live_columns(working: &working::Working) -> u64 {
+    let count = (0..working.columns.boxes.len())
+        .filter(|&idx| {
+            let Ok(col_slot) = u32::try_from(idx) else {
+                return false;
+            };
+            if working.is_eliminated(col_slot) {
+                return false;
+            }
+            let (Some(b), Some(o)) = (
+                working.columns.boxes.get(idx),
+                working.columns.opens.get(idx),
+            ) else {
+                return false;
+            };
+            !(o.both_bounded() && b.is_fixed())
+        })
+        .count();
+
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 fn stopped_outcome(

@@ -33,7 +33,7 @@ pub enum StopCause {
 pub enum ScheduleStatus {
     /// Execution may proceed.
     Continue,
-    /// Execution must stop immediately and discard partial reductions.
+    /// Execution must stop early (caller preserves already-journaled reductions on `WorkLimit`).
     Stop(StopCause),
 }
 
@@ -58,6 +58,84 @@ impl ScheduleStatus {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PassGateSet {
+    primal_fixpoint: YieldController,
+    empty_columns: YieldController,
+    row_gcd: YieldController,
+    implied_integers: YieldController,
+    coefficient_strengthen: YieldController,
+    parallel_rows: YieldController,
+    clique_extract: YieldController,
+    implication_graph: YieldController,
+    probe: YieldController,
+    scc: YieldController,
+    doubleton_substitute: YieldController,
+    column_stage: YieldController,
+}
+
+impl PassGateSet {
+    fn new(nonzeros: u64, specs: [EffortSpec; PassKind::COUNT]) -> Self {
+        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = specs;
+        Self {
+            primal_fixpoint: YieldController::with_spec(PassKind::PrimalFixpoint, nonzeros, s0),
+            empty_columns: YieldController::with_spec(PassKind::EmptyColumns, nonzeros, s1),
+            row_gcd: YieldController::with_spec(PassKind::RowGcd, nonzeros, s2),
+            implied_integers: YieldController::with_spec(PassKind::ImpliedIntegers, nonzeros, s3),
+            coefficient_strengthen: YieldController::with_spec(
+                PassKind::CoefficientStrengthen,
+                nonzeros,
+                s4,
+            ),
+            parallel_rows: YieldController::with_spec(PassKind::ParallelRows, nonzeros, s5),
+            clique_extract: YieldController::with_spec(PassKind::CliqueExtract, nonzeros, s6),
+            implication_graph: YieldController::with_spec(PassKind::ImplicationGraph, nonzeros, s7),
+            probe: YieldController::with_spec(PassKind::Probe, nonzeros, s8),
+            scc: YieldController::with_spec(PassKind::Scc, nonzeros, s9),
+            doubleton_substitute: YieldController::with_spec(
+                PassKind::DoubletonSubstitute,
+                nonzeros,
+                s10,
+            ),
+            column_stage: YieldController::with_spec(PassKind::ColumnStage, nonzeros, s11),
+        }
+    }
+
+    const fn get(&self, kind: PassKind) -> &YieldController {
+        match kind {
+            PassKind::PrimalFixpoint => &self.primal_fixpoint,
+            PassKind::EmptyColumns => &self.empty_columns,
+            PassKind::RowGcd => &self.row_gcd,
+            PassKind::ImpliedIntegers => &self.implied_integers,
+            PassKind::CoefficientStrengthen => &self.coefficient_strengthen,
+            PassKind::ParallelRows => &self.parallel_rows,
+            PassKind::CliqueExtract => &self.clique_extract,
+            PassKind::ImplicationGraph => &self.implication_graph,
+            PassKind::Probe => &self.probe,
+            PassKind::Scc => &self.scc,
+            PassKind::DoubletonSubstitute => &self.doubleton_substitute,
+            PassKind::ColumnStage => &self.column_stage,
+        }
+    }
+
+    const fn get_mut(&mut self, kind: PassKind) -> &mut YieldController {
+        match kind {
+            PassKind::PrimalFixpoint => &mut self.primal_fixpoint,
+            PassKind::EmptyColumns => &mut self.empty_columns,
+            PassKind::RowGcd => &mut self.row_gcd,
+            PassKind::ImpliedIntegers => &mut self.implied_integers,
+            PassKind::CoefficientStrengthen => &mut self.coefficient_strengthen,
+            PassKind::ParallelRows => &mut self.parallel_rows,
+            PassKind::CliqueExtract => &mut self.clique_extract,
+            PassKind::ImplicationGraph => &mut self.implication_graph,
+            PassKind::Probe => &mut self.probe,
+            PassKind::Scc => &mut self.scc,
+            PassKind::DoubletonSubstitute => &mut self.doubleton_substitute,
+            PassKind::ColumnStage => &mut self.column_stage,
+        }
+    }
+}
+
 /// Shared deterministic multi-round pass scheduler reading only [`clock::WorkClock`] spent work
 /// (`ClockFrame` / `ClockView::spent_*`) and polling an optional cooperative [`AtomicBool`] cancel
 /// token.
@@ -69,6 +147,9 @@ pub struct PresolveScheduler<'a> {
     start_raw: u64,
     tick_cap: Option<clock::WorkTicks>,
     weighted_yield: u64,
+    pass_gates: Option<PassGateSet>,
+    active_pass: Option<(PassKind, bool)>,
+    pass_throttled: bool,
 }
 
 impl<'a> PresolveScheduler<'a> {
@@ -83,6 +164,9 @@ impl<'a> PresolveScheduler<'a> {
             start_raw,
             tick_cap: None,
             weighted_yield: 0,
+            pass_gates: None,
+            active_pass: None,
+            pass_throttled: false,
         }
     }
 
@@ -188,12 +272,75 @@ impl<'a> PresolveScheduler<'a> {
         clock::CancelToken::flag_cancelled(cancel)
     }
 
+    pub(crate) fn init_pass_gates(&mut self, nonzeros: u64, specs: [EffortSpec; PassKind::COUNT]) {
+        self.pass_gates = Some(PassGateSet::new(nonzeros, specs));
+        self.active_pass = None;
+        self.pass_throttled = false;
+    }
+
+    pub(crate) fn pass_allows_more(&self, kind: PassKind) -> bool {
+        self.pass_gates
+            .as_ref()
+            .is_none_or(|gates| gates.get(kind).status().allows_more())
+    }
+
+    pub(crate) fn begin_pass(&mut self, kind: PassKind, enforce_yield_stop: bool) -> bool {
+        self.pass_throttled = false;
+        if enforce_yield_stop && !self.pass_allows_more(kind) {
+            self.active_pass = None;
+            return false;
+        }
+        self.active_pass = Some((kind, enforce_yield_stop));
+
+        true
+    }
+
+    pub(crate) fn end_pass(&mut self) {
+        self.active_pass = None;
+        self.pass_throttled = false;
+    }
+
+    pub(crate) const fn is_pass_throttled(&self) -> bool {
+        self.pass_throttled
+    }
+
+    pub(crate) fn charge_pass(&mut self, kind: PassKind, ticks: u64) {
+        if let Some(gates) = &mut self.pass_gates {
+            gates.get_mut(kind).charge_work(ticks);
+        }
+    }
+
+    fn record_pass_step(&mut self, count: u64) -> ScheduleStatus {
+        let poll = self.poll();
+        if !poll.is_continue() {
+            return poll;
+        }
+        if let Some((kind, enforce)) = self.active_pass
+            && let Some(gates) = &mut self.pass_gates
+        {
+            let gate = gates.get_mut(kind);
+            if count <= 1 {
+                gate.record_item(count);
+            } else {
+                gate.charge_work(count);
+            }
+            if enforce && !gate.status().allows_more() {
+                self.pass_throttled = true;
+                return ScheduleStatus::Stop(StopCause::WorkLimit);
+            }
+        }
+
+        ScheduleStatus::Continue
+    }
+
     pub(crate) fn record_work(&mut self, count: u64) -> ScheduleStatus {
-        self.step(clock::CounterFamily::Propagation, count)
+        self.clock.record(clock::CounterFamily::Propagation, count);
+        self.record_pass_step(count)
     }
 
     pub(crate) fn step_detection(&mut self, count: u64) -> ScheduleStatus {
-        self.step(clock::CounterFamily::Detection, count)
+        self.clock.record(clock::CounterFamily::Detection, count);
+        self.record_pass_step(count)
     }
 
     /// Returns cumulative weighted reduction yield recorded by presolve passes.
@@ -206,6 +353,11 @@ impl<'a> PresolveScheduler<'a> {
         self.weighted_yield = self
             .weighted_yield
             .saturating_add(kind.weight().saturating_mul(count));
+        if let Some((active, _)) = self.active_pass
+            && let Some(gates) = &mut self.pass_gates
+        {
+            gates.get_mut(active).record_yield(kind, count);
+        }
     }
 }
 
@@ -215,6 +367,12 @@ impl<'a> PresolveScheduler<'a> {
 pub enum PassKind {
     /// Iterative activity-propagation and row clean-up fixpoint.
     PrimalFixpoint,
+    /// Empty-column bound fixing.
+    EmptyColumns,
+    /// Row GCD scaling and integer RHS tightening.
+    RowGcd,
+    /// Implied-integer column upgrading from equality rows.
+    ImpliedIntegers,
     /// Binary literal clique extraction and subsumption.
     CliqueExtract,
     /// Two-literal and VUB implication graph construction.
@@ -225,6 +383,8 @@ pub enum PassKind {
     Probe,
     /// Binary coefficient tightening in one-sided rows.
     CoefficientStrengthen,
+    /// Parallel constraint row merging.
+    ParallelRows,
     /// Implied-free equality substitution.
     DoubletonSubstitute,
     /// Lock-based dual fixing, dominance, and parallel column merging.
@@ -232,6 +392,8 @@ pub enum PassKind {
 }
 
 impl PassKind {
+    pub(crate) const COUNT: usize = 12;
+
     /// Returns the default deterministic effort specification for this pass family.
     #[must_use]
     pub const fn default_spec(self) -> EffortSpec {
@@ -241,6 +403,27 @@ impl PassKind {
                 nnz_multiplier: 4,
                 hard_multiplier: 12,
                 min_samples: 4,
+                min_yield_milli: 1,
+            },
+            Self::EmptyColumns => EffortSpec {
+                min_floor: 4_096,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 64,
+                min_yield_milli: 1,
+            },
+            Self::RowGcd => EffortSpec {
+                min_floor: 4_096,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 32,
+                min_yield_milli: 1,
+            },
+            Self::ImpliedIntegers => EffortSpec {
+                min_floor: 4_096,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 32,
                 min_yield_milli: 1,
             },
             Self::CliqueExtract => EffortSpec {
@@ -278,6 +461,13 @@ impl PassKind {
                 min_samples: 16,
                 min_yield_milli: 3,
             },
+            Self::ParallelRows => EffortSpec {
+                min_floor: 4_096,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 32,
+                min_yield_milli: 2,
+            },
             Self::DoubletonSubstitute => EffortSpec {
                 min_floor: 4_096,
                 nnz_multiplier: 1,
@@ -298,7 +488,7 @@ impl PassKind {
 
 /// Deterministic effort parameters scaling a pass budget from problem nonzeros.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EffortSpec {
     /// Minimum base work budget regardless of problem size.
     pub min_floor: u64,
@@ -535,7 +725,7 @@ impl YieldController {
         if self.work_spent >= self.hard_budget {
             return GateStatus::BudgetExhausted;
         }
-        if self.items_inspected < self.spec.min_samples && self.work_spent < self.base_budget {
+        if self.items_inspected < self.spec.min_samples || self.work_spent < self.base_budget {
             return GateStatus::Warmup;
         }
         let effective = self.effective_budget_u128();

@@ -1,4 +1,11 @@
 //! Mutable working constraint rows, side openness state, and exact variable locks.
+//!
+//! # References
+//!
+//! - A. L. Brearley, G. Mitra, H. P. Williams (1975). Analysis of mathematical programming
+//!   problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use milp_core::domain;
 use milp_core::model::{column, row};
@@ -197,6 +204,67 @@ impl Span {
 
     pub(crate) const fn open(self) -> (u32, u32) {
         (self.open_least, self.open_most)
+    }
+
+    /// Incrementally updates `[least, most, open_least, open_most]` in O(1) when one term's column
+    /// domain changes from `(old_bounds, old_open)` to `(new_bounds, new_open)`.
+    ///
+    /// Returns `None` if an intermediate `i128` addition/subtraction overflows.
+    pub(crate) fn update_term(
+        &mut self,
+        coeff: i64,
+        old_bounds: domain::Bounds,
+        old_open: Open,
+        new_bounds: domain::Bounds,
+        new_open: Open,
+    ) -> Option<()> {
+        if coeff == 0 {
+            return Some(());
+        }
+        let (old_least, old_most) = Self::reach(coeff, old_bounds, old_open);
+        let (new_least, new_most) = Self::reach(coeff, new_bounds, new_open);
+        match (old_least, new_least) {
+            (Some(o), Some(n)) => {
+                if o != n {
+                    let delta = n.checked_sub(o);
+                    self.least = match delta {
+                        Some(d) => self.least.checked_add(d)?,
+                        None => self.least.checked_sub(o)?.checked_add(n)?,
+                    };
+                }
+            }
+            (None, Some(n)) => {
+                self.open_least = self.open_least.checked_sub(1)?;
+                self.least = self.least.checked_add(n)?;
+            }
+            (Some(o), None) => {
+                self.open_least = self.open_least.saturating_add(1);
+                self.least = self.least.checked_sub(o)?;
+            }
+            (None, None) => {}
+        }
+        match (old_most, new_most) {
+            (Some(o), Some(n)) => {
+                if o != n {
+                    let delta = n.checked_sub(o);
+                    self.most = match delta {
+                        Some(d) => self.most.checked_add(d)?,
+                        None => self.most.checked_sub(o)?.checked_add(n)?,
+                    };
+                }
+            }
+            (None, Some(n)) => {
+                self.open_most = self.open_most.checked_sub(1)?;
+                self.most = self.most.checked_add(n)?;
+            }
+            (Some(o), None) => {
+                self.open_most = self.open_most.saturating_add(1);
+                self.most = self.most.checked_sub(o)?;
+            }
+            (None, None) => {}
+        }
+
+        Some(())
     }
 
     /// Returns `(min_contribution, max_contribution)` of one term, with `None` on open ends.

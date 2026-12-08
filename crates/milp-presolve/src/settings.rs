@@ -4,10 +4,14 @@
 //!
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical
+//!   Programming 71(2):221-245.
 
 use std::fmt;
 
 use thiserror::Error;
+
+use crate::scheduler;
 
 /// Validated maximum round count for primal presolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,6 +196,300 @@ pub enum SettingsError {
         /// Supplied value.
         value: u32,
     },
+    /// Clique extraction table limit fell outside `[CliqueLimit::MIN, CliqueLimit::MAX]`.
+    #[error("clique table limit {value} is outside [64, 1048576]")]
+    CliqueLimitOutOfRange {
+        /// Supplied value.
+        value: usize,
+    },
+    /// Entry floor fell outside `[EntryFloor::MIN, EntryFloor::MAX]`.
+    #[error("entry floor {value} is outside [1, 1048576]")]
+    EntryFloorOutOfRange {
+        /// Supplied value.
+        value: u64,
+    },
+    /// Incremental sweep/rebuild cap fell outside `[IncrementalCap::MIN, IncrementalCap::MAX]`.
+    #[error("incremental cap {value} is outside [1, 64]")]
+    IncrementalCapOutOfRange {
+        /// Supplied value.
+        value: u32,
+    },
+    /// Floating-point prescreen bit bound fell outside `[PrescreenBits::MIN, PrescreenBits::MAX]`.
+    #[error("prescreen bit bound {value} is outside [16, 52]")]
+    PrescreenBitsOutOfRange {
+        /// Supplied value.
+        value: u32,
+    },
+}
+
+/// Validated cap for bounded incremental presolve sweeps and clique-table rebuild rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IncrementalCap(u32);
+
+impl IncrementalCap {
+    /// Minimum permitted incremental sweep/rebuild cap (`1`).
+    pub const MIN: u32 = 1;
+    /// Maximum permitted incremental sweep/rebuild cap (`64`).
+    pub const MAX: u32 = 64;
+    /// Default incremental sweep/rebuild cap (`2`).
+    pub const DEFAULT: Self = Self(2);
+
+    /// Constructs a validated incremental cap within `[MIN, MAX]`.
+    pub const fn new(value: u32) -> Result<Self, SettingsError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(SettingsError::IncrementalCapOutOfRange { value });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Returns the underlying `u32` cap.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for IncrementalCap {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Validated bit-width limit for exact-safe `f64` divisibility pre-screening prior to `i128` `%`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrescreenBits(u32);
+
+impl PrescreenBits {
+    /// Minimum permitted bit bound (`16`).
+    pub const MIN: u32 = 16;
+    /// Maximum permitted bit bound (`52`).
+    pub const MAX: u32 = 52;
+    /// Default bit bound (`40`, leaving >= 12 bits of ULP margin under IEEE 754 `f64`).
+    pub const DEFAULT: Self = Self(40);
+
+    /// Constructs a validated bit bound within `[MIN, MAX]`.
+    pub const fn new(value: u32) -> Result<Self, SettingsError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(SettingsError::PrescreenBitsOutOfRange { value });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Returns the maximum exact `i128` magnitude permitted in `f64` pre-screening (`2^bits`).
+    #[must_use]
+    pub const fn max_abs(self) -> i128 {
+        1_i128 << self.0
+    }
+}
+
+impl Default for PrescreenBits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Typed limits controlling incremental presolve sweeps, clique rebuild frequency, and
+/// arithmetic pre-screening.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IncrementalSettings {
+    /// Maximum coefficient-tightening sweeps per row (`1..=64`, default `2`).
+    pub coeff_tighten_sweeps: IncrementalCap,
+    /// Maximum rounds permitted to rebuild the round-local `CliqueTable`/`ImplicationGraph` (`1..=64`, default `2`).
+    pub clique_rebuild_rounds: IncrementalCap,
+    /// Bit bound for exact-safe `f64` divisibility pre-screening (`16..=52`, default `40`).
+    pub prescreen_bits: PrescreenBits,
+}
+
+impl IncrementalSettings {
+    /// Constructs [`IncrementalSettings`] from validated sweep, rebuild, and prescreen caps.
+    #[must_use]
+    pub const fn new(
+        coeff_tighten_sweeps: IncrementalCap,
+        clique_rebuild_rounds: IncrementalCap,
+        prescreen_bits: PrescreenBits,
+    ) -> Self {
+        Self {
+            coeff_tighten_sweeps,
+            clique_rebuild_rounds,
+            prescreen_bits,
+        }
+    }
+}
+
+/// Validated maximum number of cliques extracted per presolve round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CliqueLimit(usize);
+
+impl CliqueLimit {
+    /// Minimum permitted clique extraction cap (`64`).
+    pub const MIN: usize = 64;
+    /// Maximum permitted clique extraction cap (`1_048_576`).
+    pub const MAX: usize = 1_048_576;
+    /// Default clique extraction cap (`32_768`).
+    pub const DEFAULT: Self = Self(32_768);
+
+    /// Constructs a validated clique extraction cap within `[MIN, MAX]`.
+    pub const fn new(value: usize) -> Result<Self, SettingsError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(SettingsError::CliqueLimitOutOfRange { value });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Returns the underlying `usize` cap.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for CliqueLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Validated minimum matrix entry budget floor for primal presolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryFloor(u64);
+
+impl EntryFloor {
+    /// Minimum permitted entry floor (`1`).
+    pub const MIN: u64 = 1;
+    /// Maximum permitted entry floor (`1_048_576`).
+    pub const MAX: u64 = 1_048_576;
+    /// Default entry floor (`2_048`).
+    pub const DEFAULT: Self = Self(2_048);
+
+    /// Constructs a validated entry floor within `[MIN, MAX]`.
+    pub const fn new(value: u64) -> Result<Self, SettingsError> {
+        if value < Self::MIN || value > Self::MAX {
+            return Err(SettingsError::EntryFloorOutOfRange { value });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Returns the underlying `u64` floor.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for EntryFloor {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Enable/disable switch for per-pass yield throttling across rounds.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum YieldGateMode {
+    /// Run passes without adaptive yield throttling (only hard round/entry caps apply).
+    Off,
+    /// Throttle unproductive passes via [`scheduler::YieldController`] and [`Caps::least`].
+    #[default]
+    On,
+}
+
+/// Typed throttling, yield, and work-floor settings for primal presolve passes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct YieldSettings {
+    /// Whether per-pass yield throttling and round-progress gating are active.
+    pub gate: YieldGateMode,
+    /// Minimum completed rounds before [`Caps::enough`] can stop further rounds (`2` runs rounds 0 and 1).
+    pub min_rounds_before_least: Rounds,
+    /// Maximum fixpoint clean/activity iterations per round.
+    pub fixpoint_rounds: Rounds,
+    /// Minimum matrix entry budget floor across all rounds.
+    pub entry_floor: EntryFloor,
+    /// Maximum cliques extracted per round.
+    pub clique_limit: CliqueLimit,
+    /// Effort specification for empty-column fixing.
+    pub empty_columns: scheduler::EffortSpec,
+    /// Effort specification for row GCD scaling.
+    pub row_gcd: scheduler::EffortSpec,
+    /// Effort specification for implied-integer detection.
+    pub implied_integers: scheduler::EffortSpec,
+    /// Effort specification for binary coefficient strengthening.
+    pub coefficient_strengthen: scheduler::EffortSpec,
+    /// Effort specification for parallel-row merging.
+    pub parallel_rows: scheduler::EffortSpec,
+    /// Effort specification for clique extraction and clique bound tightening.
+    pub clique_extract: scheduler::EffortSpec,
+    /// Effort specification for implication graph population.
+    pub implication_graph: scheduler::EffortSpec,
+    /// Effort specification for binary variable probing.
+    pub probe: scheduler::EffortSpec,
+    /// Effort specification for SCC equivalence harvesting.
+    pub scc: scheduler::EffortSpec,
+    /// Effort specification for equality substitution.
+    pub doubleton_substitute: scheduler::EffortSpec,
+    /// Effort specification for column-stage reductions.
+    pub column_stage: scheduler::EffortSpec,
+}
+
+impl Default for YieldSettings {
+    fn default() -> Self {
+        Self {
+            gate: YieldGateMode::On,
+            min_rounds_before_least: const {
+                match Rounds::new(2) {
+                    Ok(r) => r,
+                    Err(_) => Rounds::DEFAULT,
+                }
+            },
+            fixpoint_rounds: const {
+                match Rounds::new(8) {
+                    Ok(r) => r,
+                    Err(_) => Rounds::DEFAULT,
+                }
+            },
+            entry_floor: EntryFloor::DEFAULT,
+            clique_limit: CliqueLimit::DEFAULT,
+            empty_columns: scheduler::PassKind::EmptyColumns.default_spec(),
+            row_gcd: scheduler::PassKind::RowGcd.default_spec(),
+            implied_integers: scheduler::PassKind::ImpliedIntegers.default_spec(),
+            coefficient_strengthen: scheduler::PassKind::CoefficientStrengthen.default_spec(),
+            parallel_rows: scheduler::PassKind::ParallelRows.default_spec(),
+            clique_extract: scheduler::PassKind::CliqueExtract.default_spec(),
+            implication_graph: scheduler::PassKind::ImplicationGraph.default_spec(),
+            probe: scheduler::PassKind::Probe.default_spec(),
+            scc: scheduler::PassKind::Scc.default_spec(),
+            doubleton_substitute: scheduler::PassKind::DoubletonSubstitute.default_spec(),
+            column_stage: scheduler::PassKind::ColumnStage.default_spec(),
+        }
+    }
+}
+
+impl YieldSettings {
+    /// Returns the [`scheduler::EffortSpec`] configured for `kind`.
+    #[must_use]
+    pub const fn spec_for(self, kind: scheduler::PassKind) -> scheduler::EffortSpec {
+        match kind {
+            scheduler::PassKind::PrimalFixpoint => {
+                scheduler::PassKind::PrimalFixpoint.default_spec()
+            }
+            scheduler::PassKind::EmptyColumns => self.empty_columns,
+            scheduler::PassKind::RowGcd => self.row_gcd,
+            scheduler::PassKind::ImpliedIntegers => self.implied_integers,
+            scheduler::PassKind::CoefficientStrengthen => self.coefficient_strengthen,
+            scheduler::PassKind::ParallelRows => self.parallel_rows,
+            scheduler::PassKind::CliqueExtract => self.clique_extract,
+            scheduler::PassKind::ImplicationGraph => self.implication_graph,
+            scheduler::PassKind::Probe => self.probe,
+            scheduler::PassKind::Scc => self.scc,
+            scheduler::PassKind::DoubletonSubstitute => self.doubleton_substitute,
+            scheduler::PassKind::ColumnStage => self.column_stage,
+        }
+    }
 }
 
 /// Size-based work limits and acceptance threshold for primal presolve.
@@ -283,6 +581,10 @@ pub struct Settings {
     pub strengthen: StrengthenMode,
     /// Whether a `milp_lp::structure::Structure` is populated for the reduced problem.
     pub structure: StructureMode,
+    /// Per-pass yield throttling and round progress settings.
+    pub yield_settings: YieldSettings,
+    /// Incremental sweep, clique rebuild, and pre-screening thresholds.
+    pub incremental: IncrementalSettings,
 }
 
 impl Settings {
@@ -297,27 +599,52 @@ impl Settings {
             mode,
             strengthen,
             structure,
+            yield_settings: YieldSettings {
+                gate: YieldGateMode::On,
+                min_rounds_before_least: match Rounds::new(2) {
+                    Ok(r) => r,
+                    Err(_) => Rounds::DEFAULT,
+                },
+                fixpoint_rounds: match Rounds::new(8) {
+                    Ok(r) => r,
+                    Err(_) => Rounds::DEFAULT,
+                },
+                entry_floor: EntryFloor::DEFAULT,
+                clique_limit: CliqueLimit::DEFAULT,
+                empty_columns: scheduler::PassKind::EmptyColumns.default_spec(),
+                row_gcd: scheduler::PassKind::RowGcd.default_spec(),
+                implied_integers: scheduler::PassKind::ImpliedIntegers.default_spec(),
+                coefficient_strengthen: scheduler::PassKind::CoefficientStrengthen.default_spec(),
+                parallel_rows: scheduler::PassKind::ParallelRows.default_spec(),
+                clique_extract: scheduler::PassKind::CliqueExtract.default_spec(),
+                implication_graph: scheduler::PassKind::ImplicationGraph.default_spec(),
+                probe: scheduler::PassKind::Probe.default_spec(),
+                scc: scheduler::PassKind::Scc.default_spec(),
+                doubleton_substitute: scheduler::PassKind::DoubletonSubstitute.default_spec(),
+                column_stage: scheduler::PassKind::ColumnStage.default_spec(),
+            },
+            incremental: IncrementalSettings::new(
+                IncrementalCap::DEFAULT,
+                IncrementalCap::DEFAULT,
+                PrescreenBits::DEFAULT,
+            ),
         }
     }
 
     /// Returns settings with primal presolve disabled.
     #[must_use]
     pub const fn off() -> Self {
-        Self {
-            mode: PresolveMode::Off,
-            strengthen: StrengthenMode::Off,
-            structure: StructureMode::Off,
-        }
+        Self::new(PresolveMode::Off, StrengthenMode::Off, StructureMode::Off)
     }
 
     /// Returns settings with default primal presolve enabled and strengthening disabled.
     #[must_use]
     pub fn on() -> Self {
-        Self {
-            mode: PresolveMode::On(Caps::default()),
-            strengthen: StrengthenMode::Off,
-            structure: StructureMode::Populate,
-        }
+        Self::new(
+            PresolveMode::On(Caps::default()),
+            StrengthenMode::Off,
+            StructureMode::Populate,
+        )
     }
 
     /// Returns settings with default primal presolve, exact strengthening, and structure
@@ -331,6 +658,24 @@ impl Settings {
     #[must_use]
     pub const fn with_structure(self, structure: StructureMode) -> Self {
         Self { structure, ..self }
+    }
+
+    /// Returns a copy with updated [`YieldSettings`].
+    #[must_use]
+    pub const fn with_yield_settings(self, yield_settings: YieldSettings) -> Self {
+        Self {
+            yield_settings,
+            ..self
+        }
+    }
+
+    /// Returns a copy with updated [`IncrementalSettings`].
+    #[must_use]
+    pub const fn with_incremental(self, incremental: IncrementalSettings) -> Self {
+        Self {
+            incremental,
+            ..self
+        }
     }
 }
 

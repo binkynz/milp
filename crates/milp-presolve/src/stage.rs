@@ -87,7 +87,7 @@ impl ColumnStage {
             )? {
                 return Ok(false);
             }
-            let dirty = working.journal.dirty.dirty_rows.clone();
+            let dirty = working.journal.dirty.take_rows_sorted();
             if !dirty.is_empty() && !pass::Clean::run(&mut working, &dirty, scheduler, cancel)? {
                 return Ok(false);
             }

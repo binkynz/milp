@@ -1,4 +1,9 @@
 //! Checked working-state rewrite transactions for bounds, rows, and substitutions.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use milp_core::domain;
 use milp_core::model::{column, row};
@@ -185,6 +190,11 @@ impl working::Working {
             return false;
         }
         let cols: Vec<u32> = cur.terms().iter().map(|&(c, _)| c).collect();
+        if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+            && self.row_has_binary_term(row_id.get())
+        {
+            self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+        }
         for col_slot in cols {
             if let Ok(c_idx) = usize::try_from(col_slot)
                 && let Some(entries) = self.matrix.by_column.get_mut(c_idx)
@@ -192,6 +202,7 @@ impl working::Working {
             {
                 entries.remove(pos);
             }
+            self.journal.dirty.push_col(col_slot);
         }
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.remove();
@@ -232,7 +243,12 @@ impl working::Working {
         };
         listed.set_sides(next.0, next.1);
         self.journal.log.records.push(record_entry);
-        self.journal.dirty.dirty_rows.insert(row_id.get());
+        self.journal.dirty.push_row(row_id.get());
+        if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+            && self.row_has_binary_term(row_id.get())
+        {
+            self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+        }
 
         true
     }
@@ -250,6 +266,11 @@ impl working::Working {
             .get(row_id.slot())
             .map(|listed| listed.terms().iter().map(|&(col, _)| col).collect())
             .unwrap_or_default();
+        if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+            && self.row_has_binary_term(row_id.get())
+        {
+            self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+        }
         let mut sorted_new: Vec<u32> = terms.iter().map(|&(col, _)| col).collect();
         sorted_new.sort_unstable();
         let mut work = u64::try_from(old_cols.len())
@@ -266,6 +287,7 @@ impl working::Working {
                 work = work.saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
                 entries.remove(pos);
             }
+            self.journal.dirty.push_col(col_slot);
         }
         for &(col_slot, a) in &terms {
             if let Ok(idx) = usize::try_from(col_slot)
@@ -289,7 +311,12 @@ impl working::Working {
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.rewrite_sides(terms, lower, upper);
         }
-        self.journal.dirty.dirty_rows.insert(row_id.get());
+        self.journal.dirty.push_row(row_id.get());
+        if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+            && self.row_has_binary_term(row_id.get())
+        {
+            self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+        }
     }
 
     pub(crate) fn upgrade_implied_integer(&mut self, col_id: column::Id, row_id: row::Id) -> bool {
@@ -426,7 +453,7 @@ impl working::Working {
 
         for (other_id, rewritten) in row_updates {
             self.rewrite_row(other_id, rewritten.terms, rewritten.lower, rewritten.upper);
-            self.journal.dirty.rewritten.push(other_id.get());
+            self.journal.dirty.push_rewritten(other_id.get());
         }
         let mut obj_write = 0_u64;
         for (obj_idx, patch) in obj_updates {
@@ -469,5 +496,26 @@ impl working::Working {
         self.mark_column_dirty(column.get());
 
         true
+    }
+
+    /// Consumes pending `rewritten` row slots from substitutions, ensuring each row and its
+    /// constituent columns are queued in `dirty_rows` / `dirty_cols` for incremental fixpoint passes.
+    pub(crate) fn consume_rewritten(&mut self) {
+        if self.journal.dirty.rewritten.is_empty() {
+            return;
+        }
+        let rewritten = std::mem::take(&mut self.journal.dirty.rewritten);
+        for row_slot in rewritten {
+            self.journal.dirty.push_row(row_slot);
+            if let Ok(r_idx) = usize::try_from(row_slot)
+                && let Some(listed) = self.matrix.rows.get(r_idx)
+                && listed.liveness() == working_row::Liveness::Live
+            {
+                let cols: Vec<u32> = listed.terms().iter().map(|&(col, _)| col).collect();
+                for col_slot in cols {
+                    self.journal.dirty.push_col(col_slot);
+                }
+            }
+        }
     }
 }

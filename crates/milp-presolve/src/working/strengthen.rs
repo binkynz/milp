@@ -1,8 +1,16 @@
 //! Exact `i128` row arithmetic for activity folding, GCD scaling, and coefficient tightening.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed integer
+//!   programming problems. ORSA Journal on Computing 6(4):445-454.
 
 use milp_core::domain;
 use milp_core::model::column;
 
+use crate::settings;
 use crate::working::row;
 
 /// Result of folding fixed columns and dividing a row by its term GCD.
@@ -49,6 +57,31 @@ pub(crate) struct FoldedSides {
 pub(crate) struct RowMath;
 
 impl RowMath {
+    pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+
+        a
+    }
+
+    pub(crate) fn prescreen_divides_i128(val: i128, divisor_abs: i128, max_abs: i128) -> bool {
+        if divisor_abs <= 1 {
+            return true;
+        }
+        if val.abs() <= max_abs && divisor_abs <= max_abs {
+            let inv = 1.0_f64 / (divisor_abs as f64);
+            let q = (val as f64) * inv;
+            if (q - q.round()).abs() > 1e-3 {
+                return false;
+            }
+        }
+
+        val % divisor_abs == 0
+    }
+
     pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
         while b != 0 {
             let r = a % b;
@@ -167,13 +200,68 @@ impl RowMath {
         upper: Option<i128>,
         columns: row::ColumnView<'_>,
     ) -> ScaleResult {
+        Self::scale_row_prescreened(
+            terms,
+            lower,
+            upper,
+            columns,
+            settings::PrescreenBits::DEFAULT.max_abs(),
+        )
+    }
+
+    pub(crate) fn scale_row_prescreened(
+        terms: &[(u32, i64)],
+        lower: Option<i128>,
+        upper: Option<i128>,
+        columns: row::ColumnView<'_>,
+        prescreen_max_abs: i128,
+    ) -> ScaleResult {
         if terms.is_empty() {
             return ScaleResult::Unchanged;
         }
-        let mut g = 0_u128;
+        let mut g = 0_u64;
+        let mut unfixed_count = 0_usize;
+        for &(slot, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(slot) else {
+                return ScaleResult::Invalid;
+            };
+            let (Some(&bounds), Some(&open)) = (columns.boxes.get(idx), columns.opens.get(idx))
+            else {
+                return ScaleResult::Invalid;
+            };
+            if open.both_bounded() && bounds.is_fixed() {
+                continue;
+            }
+            unfixed_count = unfixed_count.saturating_add(1);
+            let abs_c = coeff.unsigned_abs();
+            if abs_c == 1 {
+                return ScaleResult::Unchanged;
+            }
+            g = Self::gcd_u64(g, abs_c);
+            if g == 1 {
+                return ScaleResult::Unchanged;
+            }
+        }
+        if unfixed_count == 0 {
+            let Some(folded) = Self::fold_sides(terms, lower, upper, columns.boxes, columns.opens)
+            else {
+                return ScaleResult::Invalid;
+            };
+            if folded.lower.is_some_and(|lo| lo > 0) || folded.upper.is_some_and(|hi| hi < 0) {
+                return ScaleResult::Infeasible;
+            }
+            return ScaleResult::Tautological;
+        }
+        if g <= 1 {
+            return ScaleResult::Unchanged;
+        }
+        let d_i128 = i128::from(g);
         let mut all_integral = true;
         let mut any_fixed = false;
-        let mut unfixed_terms: Vec<(u32, i64)> = Vec::with_capacity(terms.len());
+        let mut unfixed_terms: Vec<(u32, i64)> = Vec::with_capacity(unfixed_count);
         for &(slot, coeff) in terms {
             if coeff == 0 {
                 continue;
@@ -195,32 +283,19 @@ impl RowMath {
             if kind != column::Integrality::Integer {
                 all_integral = false;
             }
-            g = Self::gcd_u128(g, u128::from(coeff.unsigned_abs()));
             unfixed_terms.push((slot, coeff));
         }
-        if unfixed_terms.is_empty() {
-            let Some(folded) = Self::fold_sides(terms, lower, upper, columns.boxes, columns.opens)
-            else {
-                return ScaleResult::Invalid;
-            };
-            if folded.lower.is_some_and(|lo| lo > 0) || folded.upper.is_some_and(|hi| hi < 0) {
-                return ScaleResult::Infeasible;
-            }
-            return ScaleResult::Tautological;
-        }
-        if g <= 1 {
-            return ScaleResult::Unchanged;
-        }
-        let Ok(d_i128) = i128::try_from(g) else {
-            return ScaleResult::Invalid;
-        };
         let Some(folded) = Self::fold_sides(terms, lower, upper, columns.boxes, columns.opens)
         else {
             return ScaleResult::Invalid;
         };
         if !all_integral
-            && (folded.lower.is_some_and(|lo| lo % d_i128 != 0)
-                || folded.upper.is_some_and(|hi| hi % d_i128 != 0))
+            && (folded
+                .lower
+                .is_some_and(|lo| !Self::prescreen_divides_i128(lo, d_i128, prescreen_max_abs))
+                || folded
+                    .upper
+                    .is_some_and(|hi| !Self::prescreen_divides_i128(hi, d_i128, prescreen_max_abs)))
         {
             return ScaleResult::Unchanged;
         }
@@ -257,10 +332,6 @@ impl RowMath {
             };
             scaled.push((slot, new_coeff));
         }
-        // Keep zero-change fixed contributions in `folded` via cleaned unfixed terms; caller
-        // records fixed folding through Clean or only runs Gcd on cleaned rows. If fixed terms
-        // exist alongside scaling, put back their original entries scaled? No: folded subtracted
-        // them cleanly from sides, so dropping fixed terms from `scaled` matches `folded`!
         let _ = any_fixed;
 
         ScaleResult::Scaled {
@@ -348,24 +419,6 @@ impl RowMath {
         }
 
         i64::try_from(clamped).ok()
-    }
-
-    pub(crate) fn max_delta_at_most(most: i128, upper: i128, a: i64) -> Option<i64> {
-        if upper >= most || a == 0 {
-            return None;
-        }
-        let m_slack = Self::global_slack_bound_at_most(most, a)?;
-
-        Self::max_delta_from_slack_at_most(m_slack, upper, a)
-    }
-
-    pub(crate) fn max_delta_at_least(least: i128, lower: i128, a: i64) -> Option<i64> {
-        if least >= lower || a == 0 {
-            return None;
-        }
-        let m_slack = Self::global_slack_bound_at_least(least, a)?;
-
-        Self::max_delta_from_slack_at_least(m_slack, lower, a)
     }
 
     pub(crate) fn step_unit_span_tighten(

@@ -6,6 +6,8 @@
 //!   problems prior to applying the simplex algorithm. Mathematical Programming 8(1):54-83.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
 //!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical
+//!   Programming 71(2):221-245.
 
 pub(crate) mod coefficient;
 pub(crate) mod dominated;
@@ -15,7 +17,6 @@ pub(crate) mod parallel_row;
 pub(crate) mod probe;
 pub(crate) mod substitute;
 
-use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::domain;
@@ -99,13 +100,11 @@ pub(crate) struct Clean;
 impl Clean {
     pub(crate) fn run(
         working: &mut working::Working,
-        dirty: &BTreeSet<u32>,
+        sorted_rows: &[u32],
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
-        let mut sorted_rows: Vec<u32> = dirty.iter().copied().collect();
-        sorted_rows.sort_unstable();
-        for row_slot in sorted_rows {
+        for &row_slot in sorted_rows {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
@@ -270,13 +269,11 @@ pub(crate) struct Activity;
 impl Activity {
     pub(crate) fn run(
         working: &mut working::Working,
-        dirty: &BTreeSet<u32>,
+        sorted_rows: &[u32],
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
-        let mut sorted_rows: Vec<u32> = dirty.iter().copied().collect();
-        sorted_rows.sort_unstable();
-        for row_slot in sorted_rows {
+        for &row_slot in sorted_rows {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
@@ -361,8 +358,6 @@ impl Activity {
             };
             let cur_sides = (updated_row.lower(), updated_row.upper());
             let mut fresh_span = span;
-            let mut span_dirty = false;
-            let mut recomputes = 0_u32;
             for &(col_slot, coeff) in &terms {
                 if coeff == 0 {
                     continue;
@@ -377,21 +372,6 @@ impl Activity {
                 ) else {
                     continue;
                 };
-                if span_dirty {
-                    if recomputes >= 16 {
-                        break;
-                    }
-                    recomputes = recomputes.saturating_add(1);
-                    let Some(recomputed) = working_row::Span::over(
-                        &terms,
-                        &working.columns.boxes,
-                        &working.columns.opens,
-                    ) else {
-                        break;
-                    };
-                    fresh_span = recomputed;
-                    span_dirty = false;
-                }
                 let ded = implied::Implied::of(
                     &fresh_span,
                     cur_sides,
@@ -404,6 +384,12 @@ impl Activity {
                     let Ok(val) = i64::try_from(bound_val) else {
                         continue;
                     };
+                    let Some(&prev_bounds) = working.columns.boxes.get(col_idx) else {
+                        continue;
+                    };
+                    let Some(&prev_open) = working.columns.opens.get(col_idx) else {
+                        continue;
+                    };
                     let rec = record::Record::Tightened {
                         column: column::Id::new(col_slot),
                         side,
@@ -413,7 +399,22 @@ impl Activity {
                     match working.apply_bound(col_slot, side, val, Some(rec), Some(row_id)) {
                         rewrite::BoundUpdate::Updated => {
                             scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
-                            span_dirty = true;
+                            if let (Some(&next_bounds), Some(&next_open)) = (
+                                working.columns.boxes.get(col_idx),
+                                working.columns.opens.get(col_idx),
+                            ) && fresh_span
+                                .update_term(coeff, prev_bounds, prev_open, next_bounds, next_open)
+                                .is_none()
+                            {
+                                let Some(recomputed) = working_row::Span::over(
+                                    &terms,
+                                    &working.columns.boxes,
+                                    &working.columns.opens,
+                                ) else {
+                                    break;
+                                };
+                                fresh_span = recomputed;
+                            }
                         }
                         rewrite::BoundUpdate::Infeasible => {
                             return Err(working
@@ -442,14 +443,15 @@ impl Empty {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
-        for col_idx in 0..working.columns.boxes.len() {
+        let dirty_cols = working.journal.dirty.take_cols_sorted();
+        for col_slot in dirty_cols {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
                 return Ok(false);
             }
-            let Ok(col_slot) = u32::try_from(col_idx) else {
-                break;
+            let Ok(col_idx) = usize::try_from(col_slot) else {
+                continue;
             };
             if working.is_eliminated(col_slot)
                 || working.guards.protected.column(col_idx) != protected::Guard::Open
@@ -526,6 +528,7 @@ pub(crate) struct Gcd;
 impl Gcd {
     pub(crate) fn run(
         working: &mut working::Working,
+        prescreen_max_abs: i128,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
@@ -547,15 +550,62 @@ impl Gcd {
                 continue;
             }
             let row_id = row::Id::new(row_slot);
-            let terms = listed.terms().to_vec();
+            let raw_terms = listed.terms();
             let lower = listed.lower();
             let upper = listed.upper();
-            let term_work = u64::try_from(terms.len() / 8 + 1).unwrap_or(1);
-            working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
+            let term_work = u64::try_from(raw_terms.len() / 8 + 1).unwrap_or(1);
+            let entries = u64::try_from(raw_terms.len()).unwrap_or(u64::MAX);
+            // Fast zero-allocation pre-screen: skip rows with any unfixed |a| == 1 or gcd_u64 == 1.
+            let mut g_screen = 0_u64;
+            let mut unfixed_screen = 0_usize;
+            for &(slot, coeff) in raw_terms {
+                if coeff == 0 {
+                    continue;
+                }
+                let Ok(ci) = usize::try_from(slot) else {
+                    g_screen = 1;
+                    break;
+                };
+                let (Some(&b), Some(&o)) =
+                    (working.columns.boxes.get(ci), working.columns.opens.get(ci))
+                else {
+                    g_screen = 1;
+                    break;
+                };
+                if o.both_bounded() && b.is_fixed() {
+                    continue;
+                }
+                unfixed_screen = unfixed_screen.saturating_add(1);
+                let abs_c = coeff.unsigned_abs();
+                if abs_c == 1 {
+                    g_screen = 1;
+                    break;
+                }
+                g_screen = strengthen::RowMath::gcd_u64(g_screen, abs_c);
+                if g_screen == 1 {
+                    break;
+                }
+            }
+            if unfixed_screen > 0 && g_screen <= 1 {
+                working.charge(entries);
+                if !scheduler.record_work(term_work).is_running() {
+                    return Ok(false);
+                }
+                continue;
+            }
+
+            let terms = raw_terms.to_vec();
+            working.charge(entries);
             if !scheduler.record_work(term_work).is_running() {
                 return Ok(false);
             }
-            match strengthen::RowMath::scale_row(&terms, lower, upper, working.column_view()) {
+            match strengthen::RowMath::scale_row_prescreened(
+                &terms,
+                lower,
+                upper,
+                working.column_view(),
+                prescreen_max_abs,
+            ) {
                 strengthen::ScaleResult::Unchanged | strengthen::ScaleResult::Invalid => {}
                 strengthen::ScaleResult::Infeasible => {
                     let c = outcome::Contradiction::Row(row_id);
@@ -620,6 +670,7 @@ pub(crate) struct ImpliedInt;
 impl ImpliedInt {
     pub(crate) fn run(
         working: &mut working::Working,
+        prescreen_max_abs: i128,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
@@ -647,11 +698,10 @@ impl ImpliedInt {
                 continue;
             }
             let row_entries = listed.entries();
-            let row_terms = listed.terms().to_vec();
-            working.charge(row_entries);
+            let row_terms = listed.terms();
             let mut candidate: Option<(u32, i64)> = None;
             let mut multiple_continuous = false;
-            for &(col_slot, a) in &row_terms {
+            for &(col_slot, a) in row_terms {
                 if a == 0 {
                     continue;
                 }
@@ -679,35 +729,47 @@ impl ImpliedInt {
                 }
             }
             let Some((cont_slot, a_cont)) = candidate else {
+                working.charge(row_entries);
                 continue;
             };
             if multiple_continuous || a_cont == 0 {
+                working.charge(row_entries);
                 continue;
             }
             let a_abs = i128::from(a_cont).abs();
-            let exact_div = lo % a_abs == 0
-                && row_terms.iter().all(|&(col_slot, a)| {
-                    if col_slot == cont_slot || a == 0 {
-                        return true;
-                    }
-                    let Ok(ci) = usize::try_from(col_slot) else {
-                        return false;
-                    };
-                    let fixed_int = working
-                        .columns
-                        .boxes
-                        .get(ci)
-                        .zip(working.columns.opens.get(ci))
-                        .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
-                    if fixed_int {
-                        i128::from(a).saturating_mul(i128::from(
-                            working.columns.boxes.get(ci).map_or(0, |b| b.lower()),
-                        )) % a_abs
-                            == 0
-                    } else {
-                        i128::from(a) % a_abs == 0
-                    }
-                });
+            let exact_div =
+                strengthen::RowMath::prescreen_divides_i128(lo, a_abs, prescreen_max_abs)
+                    && row_terms.iter().all(|&(col_slot, a)| {
+                        if col_slot == cont_slot || a == 0 {
+                            return true;
+                        }
+                        let Ok(ci) = usize::try_from(col_slot) else {
+                            return false;
+                        };
+                        let fixed_int = working
+                            .columns
+                            .boxes
+                            .get(ci)
+                            .zip(working.columns.opens.get(ci))
+                            .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
+                        if fixed_int {
+                            let prod = i128::from(a).saturating_mul(i128::from(
+                                working.columns.boxes.get(ci).map_or(0, |b| b.lower()),
+                            ));
+                            strengthen::RowMath::prescreen_divides_i128(
+                                prod,
+                                a_abs,
+                                prescreen_max_abs,
+                            )
+                        } else {
+                            strengthen::RowMath::prescreen_divides_i128(
+                                i128::from(a),
+                                a_abs,
+                                prescreen_max_abs,
+                            )
+                        }
+                    });
+            working.charge(row_entries);
             if exact_div {
                 let col_id = column::Id::new(cont_slot);
                 let row_id = row::Id::new(row_slot);

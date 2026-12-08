@@ -775,3 +775,195 @@ fn free_column_implied_bounds_and_bound_substitution_replay()
 
     Ok(())
 }
+
+#[test]
+fn partial_work_limit_emits_journaled_reductions_and_exact_postsolve()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Build a problem with obvious round-0 reductions (`dead` empty column + `x0 + x1 <= 1`
+    // subsumed by `x0 + x1 + x2 <= 1`), then cap ticks so `WorkLimit` fires mid-presolve.
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let dead = pb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(14);
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x0, 1), (x1, 1), (x2, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(x0, -3), (x1, -2), (x2, -1), (dead, 5)])?;
+    let mip = pb.build();
+
+    let orig_best = brute_force_binary_optimum(&mip).ok_or("missing brute-force optimum")?;
+    let orig_val = check_integral_exact(&mip, &orig_best)?;
+
+    // Run once unlimited to inspect total raw work, then cap strictly below full completion
+    // but high enough to journal the initial Empty / Clean / Activity reductions.
+    let mut full_clock =
+        clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+    let mut full_sched = scheduler::PresolveScheduler::new(&mut full_clock, None);
+    let _full_out = primal::Presolve::run_scheduled(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+        &mut full_sched,
+    );
+    let total_ticks = full_sched.elapsed_raw();
+    assert!(total_ticks > 10, "expected >10 ticks, got {total_ticks}");
+
+    for cap in [8_u64, total_ticks / 2] {
+        let mut clock_cap =
+            clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
+        let mut sched_cap = scheduler::PresolveScheduler::new(&mut clock_cap, None)
+            .with_tick_cap(clock::WorkTicks::new(cap));
+        let out = primal::Presolve::run_scheduled(
+            &mip,
+            settings::Settings::strengthened(),
+            &primal::NoHold::new(),
+            acceptor::Acceptance::Every,
+            &mut sched_cap,
+        );
+        let outcome::Outcome::Reduced(reduced) = out else {
+            return Err(format!("expected partial Reduced at cap={cap}, got {out:?}").into());
+        };
+        assert!(reduced.problem().columns().len() < mip.columns().len());
+        let red_best =
+            brute_force_binary_optimum(reduced.problem()).ok_or("reduced must stay feasible")?;
+        let red_pt = point::Point::new(red_best);
+        let uncrushed = reduced.postsolve().uncrush(&red_pt);
+        let uncrushed_val = check_integral_exact(&mip, uncrushed.values())?;
+        assert_eq!(uncrushed_val, orig_val);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn yield_gate_throttles_unproductive_passes_and_honors_caps_least()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Integer)?;
+    let tag = row::Tag::new(15);
+    pb.row_domain(
+        vec![(x0, 2), (x1, 2), (x2, 2)],
+        domain::Range::AtMost(11),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(x0, -1), (x1, -2), (x2, -3)])?;
+    let mip = pb.build();
+
+    let strict_caps = settings::Caps::new(
+        settings::Rounds::DEFAULT,
+        settings::Effort::DEFAULT,
+        settings::LeastRemovedPerMille::new(500)?,
+    );
+    let gated_settings = settings::Settings::new(
+        settings::PresolveMode::On(strict_caps),
+        settings::StrengthenMode::On,
+        settings::StructureMode::Populate,
+    );
+    let out = primal::Presolve::run(
+        &mip,
+        gated_settings,
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    assert!(reduced.counts().work.rounds <= 2);
+
+    Ok(())
+}
+
+#[test]
+fn incremental_span_updates_tighten_more_than_sixteen_columns_in_one_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    // `sum_{i=0..20} x_i <= 1` with `x_i in [0, 5]` must tighten EVERY `x_i <= 1` in one Activity pass.
+    let mut pb = builder::Builder::new();
+    let mut cols = Vec::new();
+    for _ in 0..20 {
+        cols.push(pb.column_domain(domain::Bounds::new(0, 5)?, column::Integrality::Integer)?);
+    }
+    let tag = row::Tag::new(16);
+    let terms: Vec<(column::Id, i64)> = cols.iter().map(|&c| (c, 1)).collect();
+    pb.row_domain(terms, domain::Range::AtMost(1), row::Origin::Model(tag))?;
+    let obj: Vec<(column::Id, i64)> = cols.iter().map(|&c| (c, -1)).collect();
+    pb.objective(obj)?;
+    let mip = pb.build();
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::on(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    for (_, col) in reduced.problem().columns().iter() {
+        assert_eq!(col.domain_bounds().upper(), 1);
+    }
+    assert!(reduced.counts().columns.tightened >= 20);
+
+    Ok(())
+}
+
+#[test]
+fn multi_term_coefficient_tightening_and_rewritten_cleanup_preserve_exact_optimum()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Multiple binary terms with large coefficients in one row (`5*x0 + 5*x1 + 5*x2 <= 7`)
+    // plus an equality substitution (`s + x0 = 1`) that rewrites a coupled row.
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let s = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Continuous)?;
+    let tag = row::Tag::new(17);
+    pb.row_domain(
+        vec![(x0, 5), (x1, 5), (x2, 5)],
+        domain::Range::AtMost(7),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(s, 1), (x0, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(s, 2), (x1, 2)],
+        domain::Range::AtMost(3),
+        row::Origin::Model(tag),
+    )?;
+    pb.objective(vec![(x0, -4), (x1, -3), (x2, -2), (s, 1)])?;
+    let mip = pb.build();
+
+    let orig_best = brute_force_binary_optimum(&mip).ok_or("missing brute-force opt")?;
+    let orig_val = check_integral_exact(&mip, &orig_best)?;
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    let red_best =
+        brute_force_binary_optimum(reduced.problem()).ok_or("reduced must stay feasible")?;
+    let red_pt = point::Point::new(red_best);
+    let uncrushed = reduced.postsolve().uncrush(&red_pt);
+    assert_eq!(check_integral_exact(&mip, uncrushed.values())?, orig_val);
+
+    Ok(())
+}

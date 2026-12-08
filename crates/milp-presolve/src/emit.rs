@@ -1,5 +1,12 @@
 //! Lowering of presolved [`working::Working`] state into reduced [`problem::MipProblem`] and
 //! [`postsolve::Postsolve`] uncrush maps.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020).
+//!   Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical
+//!   Programming 71(2):221-245.
 
 use milp_core::domain;
 use milp_core::model::{annotation, builder, column, key, level, problem, row, tie};
@@ -20,6 +27,31 @@ pub(crate) fn run(
     let num_cols = working.columns.boxes.len();
     let num_rows = working.matrix.rows.len();
 
+    let mut merged_head_flags = vec![false; num_cols];
+    for run in &working.journal.merges.runs {
+        if let Ok(idx) = usize::try_from(run.head)
+            && let Some(slot) = merged_head_flags.get_mut(idx)
+        {
+            *slot = true;
+        }
+    }
+    let mut nonzero_tie_flags = vec![false; num_cols];
+    for entry in original.tie().entries() {
+        if entry.scale() != 0
+            && let Some(slot) = nonzero_tie_flags.get_mut(entry.column().slot())
+        {
+            *slot = true;
+        }
+    }
+    let mut lazy_col_flags = vec![false; num_cols];
+    for family in original.families().iter() {
+        for col in family.support().iter().chain(family.owned().iter()) {
+            if let Some(slot) = lazy_col_flags.get_mut(col.slot()) {
+                *slot = true;
+            }
+        }
+    }
+
     let mut kept_col_map: Vec<Option<column::Id>> = vec![None; num_cols];
     let mut originals: Vec<column::Id> = Vec::new();
     let mut out_columns: Vec<column::Column> = Vec::new();
@@ -38,20 +70,13 @@ pub(crate) fn run(
         ) else {
             continue;
         };
-        let is_merged_head = working.is_merged_head(col_slot);
+        let is_merged_head = merged_head_flags.get(col_idx).copied().unwrap_or(false);
         let keep_for_interior_run = is_merged_head && b.lower() != 0;
         let keep_for_nonzero_tie = working.guards.protected.column(col_idx)
             == protected::Guard::Ranked
             && b.lower() != 0
-            && original
-                .tie()
-                .entries()
-                .iter()
-                .any(|e| e.column().get() == col_slot && e.scale() != 0);
-        let keep_for_lazy = original.families().iter().any(|family| {
-            let col = column::Id::new(col_slot);
-            family.support().contains(&col) || family.owned().contains(&col)
-        });
+            && nonzero_tie_flags.get(col_idx).copied().unwrap_or(false);
+        let keep_for_lazy = lazy_col_flags.get(col_idx).copied().unwrap_or(false);
         let is_fixed_removed = open.both_bounded()
             && b.is_fixed()
             && !keep_for_interior_run
