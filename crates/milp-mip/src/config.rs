@@ -518,6 +518,8 @@ pub struct ConflictLimits {
     pub max_clauses: types::CapacityCount,
     /// Maximum literals allowed in a learned conflict clause (default `64`).
     pub max_width: types::CapacityCount,
+    /// Maximum literal count for a Farkas-derived conflict clause emitted into the shared store (default `16`).
+    pub max_learned_clause_len: types::CapacityCount,
     /// Maximum kept support size for extracted conflict rows (default `256`).
     pub support_cap: types::CapacityCount,
 }

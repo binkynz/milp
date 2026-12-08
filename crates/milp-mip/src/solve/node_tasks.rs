@@ -100,10 +100,9 @@ pub(crate) fn process_node_in_epoch(
         None => None,
     };
 
-    let mut local_clauses = (!view.snapshot.conflict_clauses.is_empty()
-        && view.env.cfg.search.conflict.switches.clauses.is_on()
-        && !view.env.cfg.runtime.certified.is_on())
-    .then(|| view.snapshot.conflict_clauses.clone());
+    let clauses_enabled = sync_worker_clauses(slot, view);
+    let mut local_clauses =
+        clauses_enabled.then(|| std::mem::take(&mut slot.clauses.local_clauses));
     let need_cut_pool = options.tree_cuts == schedule::TreeCutDirective::Separate
         && view.env.cfg.relaxation.cuts.policy.enabled.is_on()
         && !view.env.cfg.runtime.certified.is_on();
@@ -111,20 +110,31 @@ pub(crate) fn process_node_in_epoch(
         need_cut_pool.then(|| pool::CutPool::fork_overlay(Arc::clone(view.cuts.pool)));
 
     let node_id = node.id;
-    let mut tables = NodeLoopTables {
-        clauses: local_clauses.as_mut(),
-        cut_pool: local_cut_pool.as_mut(),
-        cancel: cancel_atomic,
+    let step_res = {
+        let mut tables = NodeLoopTables {
+            clauses: local_clauses.as_mut(),
+            cut_pool: local_cut_pool.as_mut(),
+            cancel: cancel_atomic,
+        };
+        execute_node_step_once(
+            slot,
+            &mut node,
+            options,
+            view,
+            &mut tables,
+            #[cfg(feature = "vipr")]
+            &mut vipr_ctx,
+        )
     };
-    let step_out = execute_node_step_once(
-        slot,
-        &mut node,
-        options,
-        view,
-        &mut tables,
-        #[cfg(feature = "vipr")]
-        &mut vipr_ctx,
-    )?;
+    if let Some(clauses) = local_clauses {
+        if clauses.clause_count() != view.snapshot.conflict_clauses.clause_count()
+            || clauses.unit_count() != view.snapshot.conflict_clauses.unit_count()
+        {
+            slot.clauses.clauses_dirty = true;
+        }
+        slot.clauses.local_clauses = clauses;
+    }
+    let step_out = step_res?;
     if let Some(ref pool) = local_cut_pool {
         slot.cuts
             .locally_deactivated_globals
@@ -162,9 +172,9 @@ fn process_parallel_local_subtree(
     view: &barrier::NodeEpochView<'_>,
     cancel_atomic: Option<&AtomicBool>,
 ) -> Result<barrier::WorkerEpochResult, solve::SolveError> {
-    let mut local_clauses = (!view.snapshot.conflict_clauses.is_empty()
-        && view.env.cfg.search.conflict.switches.clauses.is_on())
-    .then(|| view.snapshot.conflict_clauses.clone());
+    let clauses_enabled = sync_worker_clauses(slot, view);
+    let mut local_clauses =
+        clauses_enabled.then(|| std::mem::take(&mut slot.clauses.local_clauses));
     let cut_sched = &view.env.cfg.relaxation.cuts.schedule;
     let need_cut_pool = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
         && !view.env.cfg.runtime.certified.is_on()
@@ -172,11 +182,6 @@ fn process_parallel_local_subtree(
         && root_node.tree.depth <= cut_sched.node_max_depth.get();
     let mut local_cut_pool =
         need_cut_pool.then(|| pool::CutPool::fork_overlay(Arc::clone(view.cuts.pool)));
-    let mut tables = NodeLoopTables {
-        clauses: local_clauses.as_mut(),
-        cut_pool: local_cut_pool.as_mut(),
-        cancel: cancel_atomic,
-    };
 
     let root_id = root_node.id;
     let epoch_start_raw = slot.state.runtime.clock.spent_raw();
@@ -202,6 +207,7 @@ fn process_parallel_local_subtree(
     let mut last_node_primals = None;
     let mut root_paused: Option<(store::PausedTask, Option<store::NodeRecord>)> = None;
 
+    let mut loop_err: Option<solve::SolveError> = None;
     while let Some(mut cur_node) = local_queue.pop() {
         if local_nodes_run > 0 {
             sync_subtree_node_cuts(
@@ -260,15 +266,29 @@ fn process_parallel_local_subtree(
         };
         #[cfg(feature = "vipr")]
         let mut no_vipr: OptViprCtx<'_> = None;
-        let step_out = execute_node_step_once(
-            slot,
-            &mut cur_node,
-            cur_options,
-            view,
-            &mut tables,
-            #[cfg(feature = "vipr")]
-            &mut no_vipr,
-        )?;
+        let step_res = {
+            let mut tables = NodeLoopTables {
+                clauses: local_clauses.as_mut(),
+                cut_pool: local_cut_pool.as_mut(),
+                cancel: cancel_atomic,
+            };
+            execute_node_step_once(
+                slot,
+                &mut cur_node,
+                cur_options,
+                view,
+                &mut tables,
+                #[cfg(feature = "vipr")]
+                &mut no_vipr,
+            )
+        };
+        let step_out = match step_res {
+            Ok(out) => out,
+            Err(err) => {
+                loop_err = Some(err);
+                break;
+            }
+        };
         local_nodes_run = local_nodes_run.saturating_add(1);
         accumulated_cuts.extend(step_out.emitted_cuts);
         dive_outcomes.extend(step_out.dive_outcomes);
@@ -321,6 +341,18 @@ fn process_parallel_local_subtree(
         {
             break;
         }
+    }
+
+    if let Some(clauses) = local_clauses {
+        if clauses.clause_count() != view.snapshot.conflict_clauses.clause_count()
+            || clauses.unit_count() != view.snapshot.conflict_clauses.unit_count()
+        {
+            slot.clauses.clauses_dirty = true;
+        }
+        slot.clauses.local_clauses = clauses;
+    }
+    if let Some(err) = loop_err {
+        return Err(err);
     }
 
     if let Some(ref pool) = local_cut_pool {
@@ -800,4 +832,20 @@ pub(super) fn sync_subtree_node_cuts(
             deactivated_batch_cuts.remove(&rref);
         }
     }
+}
+
+fn sync_worker_clauses(slot: &mut barrier::WorkerSlot, view: &barrier::NodeEpochView<'_>) -> bool {
+    let clauses_enabled = !view.snapshot.conflict_clauses.is_empty()
+        && view.env.cfg.search.conflict.switches.clauses.is_on()
+        && !view.env.cfg.runtime.certified.is_on();
+    if !clauses_enabled {
+        return false;
+    }
+    if slot.clauses.synced_clauses_rev != view.snapshot.clauses_rev || slot.clauses.clauses_dirty {
+        slot.clauses.local_clauses = view.snapshot.conflict_clauses.clone();
+        slot.clauses.synced_clauses_rev = view.snapshot.clauses_rev;
+        slot.clauses.clauses_dirty = false;
+    }
+
+    true
 }

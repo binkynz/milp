@@ -11,7 +11,7 @@ use milp_exact::number;
 use milp_lp::basis;
 
 use crate::metrics;
-use crate::node::{self, branch, pseudocost, state, store, trail, worker};
+use crate::node::{self, branch, branch_select, pseudocost, state, store, trail, worker};
 
 /// Parent context passed to [`spawn_from_choice`].
 #[non_exhaustive]
@@ -207,6 +207,15 @@ pub(crate) fn branch_fractional_inline(
         cancel,
     } = input;
     let sb_before = worker.runtime.clock.spent_raw();
+    let max_clause_len = (!spec.cfg.runtime.certified.is_on()
+        && spec.cfg.search.conflict.switches.clauses.is_on()
+        && spec.cfg.search.conflict.switches.proofs.is_on())
+    .then(|| {
+        usize::try_from(spec.cfg.search.conflict.limits.max_learned_clause_len.get())
+            .unwrap_or(0)
+            .min(usize::try_from(spec.cfg.search.conflict.limits.max_width.get()).unwrap_or(0))
+    })
+    .filter(|&len| len > 0);
     let branch_req = branch::BranchRequest::new(
         &spec.cfg.search.branch,
         frac.lp.objective_approx,
@@ -215,7 +224,8 @@ pub(crate) fn branch_fractional_inline(
         budget,
     )
     .with_parent_basis(Some(&frac.parent_basis))
-    .with_cutoff_and_cancel(frac.lp.lp_cutoff, cancel);
+    .with_cutoff_and_cancel(frac.lp.lp_cutoff, cancel)
+    .with_max_learned_clause_len(max_clause_len);
     let ordered: Cow<'_, [(branch::BranchCandidate, f64)]> = match ordered {
         Some(pre) => Cow::Borrowed(pre),
         None => Cow::Owned(worker.policies.branch_scheduler.order_candidates(
@@ -234,7 +244,10 @@ pub(crate) fn branch_fractional_inline(
                     &ordered,
                     &branch_req,
                     pseudocosts,
-                    &mut worker.pending.pseudocosts,
+                    branch_select::BranchLearningSink {
+                        pseudocosts: &mut worker.pending.pseudocosts,
+                        learned_clauses: Some(&mut worker.pending.learned_clauses),
+                    },
                     &mut worker.runtime.clock,
                 )
         } else {

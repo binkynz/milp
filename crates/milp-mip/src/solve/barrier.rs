@@ -41,6 +41,14 @@ pub struct WorkerCutSync {
     pub synced_cuts_rev: u64,
 }
 
+/// Per-worker conflict-clause cache synchronization bookkeeping paired inside [`WorkerSlot`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkerClauseSync {
+    pub local_clauses: conflict::ConflictClauseStore,
+    pub synced_clauses_rev: u64,
+    pub clauses_dirty: bool,
+}
+
 /// Persistent worker slot holding lock-free search state, cut tracking, sub-MIP session, and
 /// per-epoch heuristic ledger deltas.
 #[non_exhaustive]
@@ -49,6 +57,8 @@ pub struct WorkerSlot {
     pub state: worker::WorkerState,
     /// Local cut references and synchronized global cut revision.
     pub cuts: WorkerCutSync,
+    /// Cached worker-local conflict-clause store and revision state.
+    pub(crate) clauses: WorkerClauseSync,
     /// Active chunked sub-MIP session carried across epochs on this worker, if any.
     pub submip_session: Option<submip::SubMipSession>,
     /// Per-epoch heuristic ledger delta reset at each task start.
@@ -64,6 +74,7 @@ impl WorkerSlot {
         Self {
             state: worker_state,
             cuts: WorkerCutSync::default(),
+            clauses: WorkerClauseSync::default(),
             submip_session: None,
             heur_delta: heuristics::HeuristicDelta::new(wid),
         }
@@ -117,6 +128,8 @@ pub struct EpochTableSnapshot {
     pub pseudocosts: Arc<pseudocost::PseudocostTable>,
     /// Global 1-UIP learned conflict clause database.
     pub conflict_clauses: Arc<conflict::ConflictClauseStore>,
+    /// Monotonic revision of `conflict_clauses` across the current generation.
+    pub clauses_rev: u64,
     /// Valid global bound fixings.
     pub global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
     /// Root LP primal values if resolved, for `Linesearch` diving and sub-MIPs.
@@ -199,6 +212,7 @@ pub(crate) struct EpochSnapshotView<'a> {
     pub incumbent_values: Option<&'a [i64]>,
     pub pseudocosts: &'a pseudocost::PseudocostTable,
     pub conflict_clauses: &'a conflict::ConflictClauseStore,
+    pub clauses_rev: u64,
     pub global_fixings: &'a [reduced_costs::GlobalFixing],
     pub root_primals: Option<&'a [f64]>,
 }
@@ -257,6 +271,7 @@ impl<'a> NodeEpochView<'a> {
                     .map(Vec::as_slice),
                 pseudocosts: &input.snapshot.tables.pseudocosts,
                 conflict_clauses: &input.snapshot.tables.conflict_clauses,
+                clauses_rev: input.snapshot.tables.clauses_rev,
                 global_fixings: &input.snapshot.tables.global_fixings,
                 root_primals: input
                     .snapshot
@@ -698,6 +713,24 @@ fn run_strong_branch_probe_task(
 
     let mut results = Vec::with_capacity(candidates.len());
     if tighten_ok && !candidates.is_empty() {
+        let max_clause_len = (!input.env.cfg.runtime.certified.is_on()
+            && input.env.cfg.search.conflict.switches.clauses.is_on()
+            && input.env.cfg.search.conflict.switches.proofs.is_on())
+        .then(|| {
+            usize::try_from(
+                input
+                    .env
+                    .cfg
+                    .search
+                    .conflict
+                    .limits
+                    .max_learned_clause_len
+                    .get(),
+            )
+            .unwrap_or(0)
+            .min(usize::try_from(input.env.cfg.search.conflict.limits.max_width.get()).unwrap_or(0))
+        })
+        .filter(|&len| len > 0);
         let req = branch::BranchRequest::new(
             &input.env.cfg.search.branch,
             context.parent_obj,
@@ -706,7 +739,8 @@ fn run_strong_branch_probe_task(
             budget,
         )
         .with_parent_basis(Some(&context.parent_basis))
-        .with_cutoff_and_cancel(cutoff, cancel_atomic);
+        .with_cutoff_and_cancel(cutoff, cancel_atomic)
+        .with_max_learned_clause_len(max_clause_len);
 
         let sb_before = slot.state.runtime.clock.spent_raw();
         let mut session = probe::ProbeSession::capture(&mut slot.state.relaxation.node_lp);
@@ -726,6 +760,20 @@ fn run_strong_branch_probe_task(
                 &req,
                 frame.clock_mut(),
             );
+            if let probe::SideProbeOutcome::Closed {
+                learned_clause: Some(ref clause_rec),
+                ..
+            } = res.down
+            {
+                slot.state.pending.learned_clauses.push(clause_rec.clone());
+            }
+            if let probe::SideProbeOutcome::Closed {
+                learned_clause: Some(ref clause_rec),
+                ..
+            } = res.up
+            {
+                slot.state.pending.learned_clauses.push(clause_rec.clone());
+            }
             results.push(res);
         }
         let _ = frame.finish();

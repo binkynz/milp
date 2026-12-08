@@ -415,6 +415,7 @@ impl Default for config::ConflictLimits {
         Self {
             max_clauses: const_capacity(4_096),
             max_width: const_capacity(64),
+            max_learned_clause_len: const_capacity(16),
             support_cap: const_capacity(256),
         }
     }

@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_lp::node as lp_node;
 
 use crate::metrics;
-use crate::node::{branch, pseudocost};
+use crate::node::{branch, pseudocost, state};
 
 /// Outcome of probing one side (`Down` or `Up`) of a candidate variable.
 #[non_exhaustive]
@@ -26,6 +26,8 @@ pub enum SideProbeOutcome {
     Closed {
         /// Columns extracted from any global Farkas conflict row.
         learned_columns: Vec<column::Id>,
+        /// Optional short conflict clause extracted from a global Farkas certificate.
+        learned_clause: Option<state::LearnedClauseRecord>,
     },
     /// Child LP hit pivot budget or numerical stop without proving optimality or infeasibility.
     Unfinished {
@@ -234,10 +236,16 @@ pub(crate) fn reduce_with_sink(
             let d_closed = res.down.is_closed();
             let u_closed = res.up.is_closed();
 
-            if let SideProbeOutcome::Closed { learned_columns } = &res.down {
+            if let SideProbeOutcome::Closed {
+                learned_columns, ..
+            } = &res.down
+            {
                 sink.record_conflict_bumps(learned_columns);
             }
-            if let SideProbeOutcome::Closed { learned_columns } = &res.up {
+            if let SideProbeOutcome::Closed {
+                learned_columns, ..
+            } = &res.up
+            {
                 sink.record_conflict_bumps(learned_columns);
             }
 

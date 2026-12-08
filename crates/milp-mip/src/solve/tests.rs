@@ -818,6 +818,7 @@ fn build_test_epoch_input(
             tables: barrier::EpochTableSnapshot {
                 pseudocosts: Arc::new(pseudocosts),
                 conflict_clauses: Arc::new(conflict::ConflictClauseStore::new(0, 0)),
+                clauses_rev: 0,
                 global_fixings: Arc::new(Vec::new()),
                 root_primals: None,
             },
@@ -1535,6 +1536,7 @@ fn single_worker_tree_cuts_ignore_epoch_slice_and_advance_cut_scheduler() {
             incumbent_values: None,
             pseudocosts: &shared_state.tree.pseudocosts,
             conflict_clauses: &shared_state.cuts.conflict_clauses,
+            clauses_rev: cache.learning.clauses_rev,
             global_fixings: &shared_state.tree.global_fixings,
             root_primals: None,
         },

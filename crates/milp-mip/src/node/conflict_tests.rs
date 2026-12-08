@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use milp_core::model::{builder, column, level, row};
-use milp_core::space::node as space_node;
-use milp_core::{clock, domain};
+use milp_core::space::{node as space_node, validity};
+use milp_core::{clock, domain, row_origin};
 use milp_lp::{node as lp_node, solver as lp_solver};
 
 use crate::node::{conflict, learn, trail};
@@ -299,4 +299,154 @@ fn farkas_signs_and_unjustified_row_implication_fail_closed() {
             row.terms
         );
     }
+}
+
+#[test]
+fn empty_trail_skips_watched_clause_scans() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj = b.objective(vec![(x, 1), (y, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let mut store = conflict::ConflictClauseStore::default();
+    store
+        .insert_with_lbd(
+            vec![
+                trail::Literal::new(x, domain::Side::Upper, 0),
+                trail::Literal::new(y, domain::Side::Upper, 0),
+            ],
+            1,
+            problem.validity(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+    let mut empty_trail = trail::DomainTrail::from_problem(&problem);
+    let out = store.propagate(&mut empty_trail, level::Id::new(0), None, 0, 100);
+    assert_eq!(
+        out,
+        conflict::ClausePropagationOutcome::Holds {
+            tightened: 0,
+            steps: 0
+        }
+    );
+}
+
+#[test]
+fn farkas_with_cut_multiplier_and_row_to_clause_respects_validity() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    // x + y + z <= 3 (slack) and global conflict cut x + y <= 1, while node fixes x=1, y=1.
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (y, 1), (z, 1)],
+        3,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x, 1), (y, 1), (z, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = Arc::new(b.build());
+
+    let mut nlp =
+        lp_node::NodeLp::new(Arc::clone(&problem), lp_solver::LpOptions::default()).unwrap();
+    nlp.append_cut(
+        &[(x, 1), (y, 1)],
+        1,
+        problem.validity(),
+        row_origin::RowRef::Conflict(row_origin::ConflictRef::new(0)),
+    )
+    .unwrap();
+    nlp.tighten(x, domain::Side::Lower, 1).unwrap();
+    nlp.tighten(y, domain::Side::Lower, 1).unwrap();
+
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let out = nlp
+        .solve_with_cancel(lp_node::NodeSolveRequest::default(), &mut clk, None)
+        .unwrap();
+    let lp_node::NodeOutcome::Infeasible { farkas } = out else {
+        panic!("expected infeasible LP from conflict cut + x=1, y=1");
+    };
+
+    let active_cuts = nlp.active_cuts_list();
+    let (row, cols) = learn::ConflictAnalyzer::analyze_farkas_with_cuts(
+        &farkas,
+        &problem,
+        level::Id::new(0),
+        &space_node::Lineage::default(),
+        16,
+        &active_cuts,
+    )
+    .expect("global cut multiplier should yield conflict row");
+    assert_eq!(cols, vec![x, y]);
+
+    let clause_from_lp =
+        learn::ConflictAnalyzer::farkas_row_to_clause_with_lp(&row, &problem, &nlp, 16)
+            .expect("should convert Farkas row into 2-literal clause");
+    assert_eq!(
+        clause_from_lp.lits,
+        vec![
+            trail::Literal::new(x, domain::Side::Upper, 0),
+            trail::Literal::new(y, domain::Side::Upper, 0),
+        ]
+    );
+
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        x,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        y,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let clause_from_trail =
+        learn::ConflictAnalyzer::farkas_row_to_clause_with_trail(&row, &problem, &tr, 16)
+            .expect("should convert Farkas row against trail");
+    assert_eq!(clause_from_trail.lits, clause_from_lp.lits);
+    assert_eq!(clause_from_trail.lbd, 2);
+
+    // Subtree-local cut validity must fail closed.
+    let mut local_cuts = active_cuts;
+    if let Some(first) = local_cuts.first_mut() {
+        first.validity = validity::Validity::below(space_node::NodeId::new(0, 1));
+    }
+    assert!(
+        learn::ConflictAnalyzer::analyze_farkas_with_cuts(
+            &farkas,
+            &problem,
+            level::Id::new(0),
+            &space_node::Lineage::default(),
+            16,
+            &local_cuts,
+        )
+        .is_none()
+    );
 }

@@ -41,6 +41,7 @@ pub(crate) struct CutArcSnapshot {
 pub(crate) struct LearningArcSnapshot {
     pub global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
     pub conflict_clauses: Arc<conflict::ConflictClauseStore>,
+    pub clauses_rev: u64,
     pub pseudocosts: Arc<pseudocost::PseudocostTable>,
 }
 
@@ -64,6 +65,7 @@ impl SharedArcCache {
             learning: LearningArcSnapshot {
                 global_fixings: Arc::new(shared.tree.global_fixings.clone()),
                 conflict_clauses: Arc::new(shared.cuts.conflict_clauses.clone()),
+                clauses_rev: 1,
                 pseudocosts: Arc::new(shared.tree.pseudocosts.clone()),
             },
         }
@@ -84,6 +86,7 @@ impl SharedArcCache {
 
     pub(crate) fn refresh_clauses(&mut self, shared: &state::SharedState) {
         self.learning.conflict_clauses = Arc::new(shared.cuts.conflict_clauses.clone());
+        self.learning.clauses_rev = self.learning.clauses_rev.saturating_add(1);
     }
 
     pub(crate) fn refresh_pseudocosts(&mut self, shared: &state::SharedState) {

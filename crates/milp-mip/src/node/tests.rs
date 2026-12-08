@@ -313,3 +313,117 @@ fn integral_node_with_rejection_and_unfixed_integers_branches_instead_of_fathomi
         Some(&candidate::RejectionReason::Cutoff)
     ));
 }
+
+#[test]
+fn infeasible_node_step_emits_short_farkas_clause() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let y = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let z = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let w = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let u = b.add_column(column::Column::binary().unwrap()).unwrap();
+    // Odd-set LP infeasibility at x=1, y=1 with unit slack on every row so single-row
+    // activity propagation tightens zero bounds while LP Farkas proves x + y <= 1.
+    b.add_row(row::Row::at_most(
+        vec![(z, 1), (w, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(z, 1), (u, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(w, 1), (u, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(2)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_most(
+        vec![(x, 1), (y, 1), (z, -1), (w, -1), (u, -1)],
+        0,
+        row::Origin::Model(row::Tag::new(3)),
+    ))
+    .unwrap();
+    let obj = b
+        .objective(vec![(x, 1), (y, 1), (z, 1), (w, 1), (u, 1)])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(b.build());
+    let ps = Arc::new(postsolve::Postsolve::identity());
+    let raw_struct = structure::Structure::new();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        prob,
+        ps,
+        &raw_struct,
+        level::Id::new(0),
+        Vec::new(),
+    ));
+
+    let cfg = config::EngineConfig::default();
+    let mut worker = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let mut shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cfg);
+    let mut leaf = store::NodeRecord::new(
+        store::NodeId::new(clock::WorkerId::MAIN, 1),
+        Some(number::Rational::zero()),
+        0.0,
+        2,
+        0,
+        space_node::Lineage::default(),
+        vec![
+            store::NodeBoundDelta::new(x, milp_core::domain::Side::Lower, 1),
+            store::NodeBoundDelta::new(y, milp_core::domain::Side::Lower, 1),
+        ],
+    );
+    let spec = node::NodeRunSpec {
+        ctx: &ctx,
+        cfg: &cfg,
+        shared: node::NodeSharedSlice {
+            global_fixings: &shared.tree.global_fixings,
+            incumbent_bound: None,
+            topology: node::ExecutionTopology::SingleWorker,
+        },
+        limits: node::NodeRunLimits {
+            slice_mode: node::SliceMode::Whole,
+            tree_cuts: node::TreeCutsMode::Off,
+            effective_cut_families: 0,
+            single_work_remaining: None,
+        },
+    };
+    let mut tables = node::NodeSolveTables {
+        pseudocosts: &shared.tree.pseudocosts,
+        clauses: Some(&mut shared.cuts.conflict_clauses),
+        cut_pool: Some(&mut shared.cuts.cut_pool),
+        cancel: None,
+    };
+    let out = node::run_node_step(
+        &spec,
+        &mut leaf,
+        &mut worker,
+        &mut tables,
+        |_, _, _, _, _| panic!("node is LP infeasible"),
+    )
+    .unwrap();
+    assert!(matches!(out.kind, node::NodeStepKind::ClosedInfeasible));
+    assert_eq!(worker.pending.learned_clauses.len(), 1);
+    let rec = worker.pending.learned_clauses.first().unwrap();
+    assert_eq!(
+        rec.lits,
+        vec![
+            crate::node::trail::Literal::new(x, milp_core::domain::Side::Upper, 0),
+            crate::node::trail::Literal::new(y, milp_core::domain::Side::Upper, 0),
+        ]
+    );
+}

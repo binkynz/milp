@@ -57,6 +57,8 @@ pub struct WorkerPolicies {
 pub struct WorkerPendingDeltas {
     /// Pending pseudocost delta buffered for the next epoch barrier.
     pub pseudocosts: pseudocost::PseudocostDelta,
+    /// Pending learned conflict clauses buffered for the next epoch barrier.
+    pub learned_clauses: Vec<state::LearnedClauseRecord>,
     /// Pending metrics delta buffered for the next epoch barrier.
     pub metrics: metrics::MetricsDelta,
 }
@@ -123,6 +125,7 @@ impl WorkerState {
             },
             pending: WorkerPendingDeltas {
                 pseudocosts: pseudocost::PseudocostDelta::new(worker_id),
+                learned_clauses: Vec::new(),
                 metrics: metrics::MetricsDelta::new(worker_id),
             },
         })
@@ -242,6 +245,7 @@ impl WorkerState {
             &mut self.pending.pseudocosts,
             pseudocost::PseudocostDelta::new(wid),
         );
+        out.learning.cuts.learned_clauses = std::mem::take(&mut self.pending.learned_clauses);
         out.learning.cuts.cut_snapshot = self.policies.cut_scheduler.take_worker_snapshot(wid);
 
         out

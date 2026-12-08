@@ -297,6 +297,7 @@ pub(crate) fn run_epoch_dispatch(
             tables: barrier::EpochTableSnapshot {
                 pseudocosts: Arc::clone(&st.shared.cache.learning.pseudocosts),
                 conflict_clauses: Arc::clone(&st.shared.cache.learning.conflict_clauses),
+                clauses_rev: st.shared.cache.learning.clauses_rev,
                 global_fixings: Arc::clone(&st.shared.cache.learning.global_fixings),
                 root_primals: st.shared.cache.root_primals.clone(),
             },

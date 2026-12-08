@@ -184,6 +184,8 @@ pub struct BranchRequest<'a> {
     pub lineage: &'a space_node::Lineage,
     /// Depth-adjusted probe budget limits.
     pub budget: BranchBudget,
+    /// Optional maximum literal count for Farkas-derived conflict clauses during probing.
+    pub max_learned_clause_len: Option<usize>,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -206,6 +208,7 @@ impl<'a> BranchRequest<'a> {
             active_level,
             lineage,
             budget,
+            max_learned_clause_len: None,
             cancel: None,
         }
     }
@@ -226,6 +229,13 @@ impl<'a> BranchRequest<'a> {
     ) -> Self {
         self.cutoff = cutoff;
         self.cancel = cancel;
+        self
+    }
+
+    /// Sets the optional maximum literal count for Farkas-derived conflict clauses during probing.
+    #[must_use]
+    pub const fn with_max_learned_clause_len(mut self, max_len: Option<usize>) -> Self {
+        self.max_learned_clause_len = max_len;
         self
     }
 }

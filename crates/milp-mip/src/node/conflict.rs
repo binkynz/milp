@@ -398,13 +398,9 @@ impl ConflictClauseStore {
                 queue.push_back(entry.column);
             }
         }
-        // Also seed all watched columns if trail has no entries yet.
+        // Skip watched-clause scans when trail is empty and no unit clause tightened a bound.
         if queue.is_empty() {
-            for &col in self.storage.watches.keys() {
-                if in_queue.insert(col) {
-                    queue.push_back(col);
-                }
-            }
+            return ClausePropagationOutcome::Holds { tightened, steps };
         }
 
         while let Some(col) = queue.pop_front() {

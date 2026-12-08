@@ -1,5 +1,12 @@
 //! Strong-branching probe loop execution and indicator/priority candidate selection for
 //! [`crate::node::branch::BranchScheduler`].
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Thorsten Koch, Alexander Martin (2005). Branching rules revisited.
+//!   Operations Research Letters 33(1):42-54.
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -7,11 +14,17 @@ use std::sync::atomic::Ordering;
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::model::{column, priority, problem};
-use milp_lp::{node as lp_node, solver};
+use milp_lp::node::{self as lp_node, cuts as lp_cuts};
+use milp_lp::solver;
 
-use crate::node::{self, branch, learn, probe, pseudocost, trail};
+use crate::node::{self, branch, learn, probe, pseudocost, state, trail};
 
 const FARKAS_BRANCH_SUPPORT_CAP: usize = 128;
+
+pub(crate) struct BranchLearningSink<'a> {
+    pub pseudocosts: &'a mut pseudocost::PseudocostDelta,
+    pub learned_clauses: Option<&'a mut Vec<state::LearnedClauseRecord>>,
+}
 
 impl branch::BranchScheduler {
     pub(crate) fn probe_candidate_warm(
@@ -81,14 +94,14 @@ impl branch::BranchScheduler {
 
     /// Runs sequential reliability + strong-branching selection over pre-ordered `(candidate, score)`
     /// pairs without cloning `pseudocosts`, recording all probe/closure/conflict observations into
-    /// `delta`.
+    /// `sink`.
     pub(crate) fn select_branch_ordered_into_delta(
         &self,
         lp: &mut lp_node::NodeLp,
         ordered: &[(branch::BranchCandidate, f64)],
         req: &branch::BranchRequest<'_>,
         pseudocosts: &pseudocost::PseudocostTable,
-        delta: &mut pseudocost::PseudocostDelta,
+        sink: BranchLearningSink<'_>,
         clock: &mut clock::WorkClock,
     ) -> (
         Option<branch::BranchChoice>,
@@ -99,13 +112,31 @@ impl branch::BranchScheduler {
             return (None, None, 0);
         }
         let (results, probes_done) = self.run_probe_loop(lp, ordered, req, pseudocosts, clock);
+        if let Some(clauses_out) = sink.learned_clauses {
+            for res in &results {
+                if let probe::SideProbeOutcome::Closed {
+                    learned_clause: Some(rec),
+                    ..
+                } = &res.down
+                {
+                    clauses_out.push(rec.clone());
+                }
+                if let probe::SideProbeOutcome::Closed {
+                    learned_clause: Some(rec),
+                    ..
+                } = &res.up
+                {
+                    clauses_out.push(rec.clone());
+                }
+            }
+        }
         let (choice, witness) = probe::reduce_with_sink(
             ordered,
             &results,
             req.parent_obj,
             probe::ProbeSink::Delta {
                 base: pseudocosts,
-                delta,
+                delta: sink.pseudocosts,
             },
         );
 
@@ -130,7 +161,17 @@ impl branch::BranchScheduler {
     ) {
         let ordered = self.order_candidates(candidates, pseudocosts, req.cfg.hybrid);
 
-        self.select_branch_ordered_into_delta(lp, &ordered, req, pseudocosts, delta, clock)
+        self.select_branch_ordered_into_delta(
+            lp,
+            &ordered,
+            req,
+            pseudocosts,
+            BranchLearningSink {
+                pseudocosts: delta,
+                learned_clauses: None,
+            },
+            clock,
+        )
     }
 
     /// Runs sequential reliability + strong-branching selection on `lp` bounded by `req.budget`
@@ -303,6 +344,7 @@ impl branch::BranchScheduler {
                 let _ = lp.undo(mark);
                 return probe::SideProbeOutcome::Closed {
                     learned_columns: Vec::new(),
+                    learned_clause: None,
                 };
             }
             Err(_) => {
@@ -329,18 +371,47 @@ impl branch::BranchScheduler {
                     exact_bound: safe_bound,
                 },
                 lp_node::NodeOutcome::Infeasible { farkas } => {
-                    let learned_columns = learn::ConflictAnalyzer::analyze_farkas(
-                        &farkas,
-                        &problem_arc,
-                        req_ctx.active_level,
-                        req_ctx.lineage,
-                        FARKAS_BRANCH_SUPPORT_CAP,
-                    )
-                    .map_or_else(Vec::new, |(_, cols)| cols);
-                    probe::SideProbeOutcome::Closed { learned_columns }
+                    let has_cut_mult = farkas.multipliers.iter().any(|(origin, mult)| {
+                        !mult.is_zero() && matches!(origin, lp_cuts::NodeRowOrigin::Cut(_))
+                    });
+                    let active_cuts = if has_cut_mult {
+                        lp.active_cuts_list()
+                    } else {
+                        Vec::new()
+                    };
+                    let (learned_columns, learned_clause) =
+                        match learn::ConflictAnalyzer::analyze_farkas_with_cuts(
+                            &farkas,
+                            &problem_arc,
+                            req_ctx.active_level,
+                            req_ctx.lineage,
+                            FARKAS_BRANCH_SUPPORT_CAP,
+                            &active_cuts,
+                        ) {
+                            Some((row, cols)) => {
+                                let clause = req_ctx
+                                    .max_learned_clause_len
+                                    .filter(|&len| len > 0)
+                                    .and_then(|max_len| {
+                                        learn::ConflictAnalyzer::farkas_row_to_clause_with_lp(
+                                            &row,
+                                            &problem_arc,
+                                            lp,
+                                            max_len,
+                                        )
+                                    });
+                                (cols, clause)
+                            }
+                            None => (Vec::new(), None),
+                        };
+                    probe::SideProbeOutcome::Closed {
+                        learned_columns,
+                        learned_clause,
+                    }
                 }
                 lp_node::NodeOutcome::Cutoff { .. } => probe::SideProbeOutcome::Closed {
                     learned_columns: Vec::new(),
+                    learned_clause: None,
                 },
                 lp_node::NodeOutcome::Unsolved { safe_bound, .. } => {
                     probe::SideProbeOutcome::Unfinished {

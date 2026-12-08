@@ -433,6 +433,7 @@ fn run_epoch_loop(
                             .map(Vec::as_slice),
                         pseudocosts: &st.shared.state.tree.pseudocosts,
                         conflict_clauses: &st.shared.state.cuts.conflict_clauses,
+                        clauses_rev: st.shared.cache.learning.clauses_rev,
                         global_fixings: &st.shared.state.tree.global_fixings,
                         root_primals: st.root.primals.as_deref(),
                     },

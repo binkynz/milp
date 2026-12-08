@@ -9,7 +9,7 @@ use milp_lp::{basis, node as lp_node, solver};
 
 use crate::config;
 use crate::config::types;
-use crate::node::{branch, pseudocost, trail};
+use crate::node::{branch, branch_select, pseudocost, trail};
 
 #[test]
 fn pseudocost_hybrid_scoring_and_canonical_tie_break() {
@@ -210,7 +210,10 @@ fn select_branch_ordered_into_delta_matches_select_branch_into_delta() {
         &ordered,
         &req_b,
         &pc,
-        &mut delta_b,
+        branch_select::BranchLearningSink {
+            pseudocosts: &mut delta_b,
+            learned_clauses: None,
+        },
         &mut clk_b,
     );
 

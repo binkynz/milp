@@ -53,7 +53,8 @@ use milp_core::row_origin;
 use milp_core::space::{lazy, point, validity};
 use milp_cuts::{cut, pool, round};
 use milp_exact::number;
-use milp_lp::{basis, node as lp_node, propagation, solver};
+use milp_lp::node::{self as lp_node, cuts as lp_cuts};
+use milp_lp::{basis, propagation, solver};
 
 use crate::config;
 use crate::metrics;
@@ -446,25 +447,59 @@ where
 
     let kind = match lp_outcome {
         lp_node::NodeOutcome::Infeasible { farkas } => {
-            if let Some((_row, cols)) = learn::ConflictAnalyzer::analyze_farkas(
-                &farkas,
-                &spec.ctx.problems.problem,
-                spec.ctx.objective.active_level,
-                &node.tree.lineage,
-                usize::try_from(spec.cfg.search.conflict.limits.support_cap.get()).unwrap_or(256),
-            ) && !cols.is_empty()
-            {
-                worker
-                    .pending
-                    .pseudocosts
-                    .conflict_bumps
-                    .extend(cols.into_iter().map(|c| (c, 1.0)));
-                worker.pending.metrics.cuts.conflicts_learned = worker
-                    .pending
-                    .metrics
-                    .cuts
-                    .conflicts_learned
-                    .saturating_add(1);
+            if spec.cfg.search.conflict.switches.proofs.is_on() {
+                let has_cut_mult = farkas.multipliers.iter().any(|(origin, mult)| {
+                    !mult.is_zero() && matches!(origin, lp_cuts::NodeRowOrigin::Cut(_))
+                });
+                let active_cuts = if has_cut_mult {
+                    worker.relaxation.node_lp.active_cuts_list()
+                } else {
+                    Vec::new()
+                };
+                if let Some((row, cols)) = learn::ConflictAnalyzer::analyze_farkas_with_cuts(
+                    &farkas,
+                    &spec.ctx.problems.problem,
+                    spec.ctx.objective.active_level,
+                    &node.tree.lineage,
+                    usize::try_from(spec.cfg.search.conflict.limits.support_cap.get())
+                        .unwrap_or(256),
+                    &active_cuts,
+                ) {
+                    if !cols.is_empty() {
+                        worker
+                            .pending
+                            .pseudocosts
+                            .conflict_bumps
+                            .extend(cols.into_iter().map(|c| (c, 1.0)));
+                        worker.pending.metrics.cuts.conflicts_learned = worker
+                            .pending
+                            .metrics
+                            .cuts
+                            .conflicts_learned
+                            .saturating_add(1);
+                    }
+                    let max_clause_len = usize::try_from(
+                        spec.cfg.search.conflict.limits.max_learned_clause_len.get(),
+                    )
+                    .unwrap_or(0)
+                    .min(
+                        usize::try_from(spec.cfg.search.conflict.limits.max_width.get())
+                            .unwrap_or(0),
+                    );
+                    if !spec.cfg.runtime.certified.is_on()
+                        && spec.cfg.search.conflict.switches.clauses.is_on()
+                        && max_clause_len > 0
+                        && let Some(clause_rec) =
+                            learn::ConflictAnalyzer::farkas_row_to_clause_with_trail(
+                                &row,
+                                &spec.ctx.problems.problem,
+                                &worker.relaxation.trail,
+                                max_clause_len,
+                            )
+                    {
+                        worker.pending.learned_clauses.push(clause_rec);
+                    }
+                }
             }
             worker.pending.metrics.tree.processed =
                 worker.pending.metrics.tree.processed.saturating_add(1);
@@ -682,35 +717,58 @@ fn tighten_node_domain(
 
     if spec.cfg.search.conflict.switches.clauses.is_on()
         && let Some(clauses) = tables.clauses.as_deref_mut()
-        && let conflict::ClausePropagationOutcome::Conflict { clause, .. } = clauses.propagate(
+    {
+        let before_clause_len = worker.relaxation.trail.entries().len();
+        match clauses.propagate(
             &mut worker.relaxation.trail,
             spec.ctx.objective.active_level,
             Some(&node.tree.lineage),
             node.tree.depth,
             spec.cfg.search.conflict.work.sweep_cap.get(),
-        )
-    {
-        let res = learn::ConflictAnalyzer::resolve_1uip(
-            &spec.ctx.problems.problem,
-            &worker.relaxation.trail,
-            learn::ConflictSeed::Clause(clause),
-            node.tree.depth,
-            spec.ctx.objective.active_level,
-            clauses,
-            &BTreeSet::new(),
-        );
-        if !res.learned_columns.is_empty() {
-            for col in res.learned_columns {
-                worker.pending.pseudocosts.conflict_bumps.push((col, 1.0));
+        ) {
+            conflict::ClausePropagationOutcome::Conflict { clause, .. } => {
+                let res = learn::ConflictAnalyzer::resolve_1uip(
+                    &spec.ctx.problems.problem,
+                    &worker.relaxation.trail,
+                    learn::ConflictSeed::Clause(clause),
+                    node.tree.depth,
+                    spec.ctx.objective.active_level,
+                    clauses,
+                    &BTreeSet::new(),
+                );
+                if !res.learned_columns.is_empty() {
+                    for col in res.learned_columns {
+                        worker.pending.pseudocosts.conflict_bumps.push((col, 1.0));
+                    }
+                    worker.pending.metrics.cuts.conflicts_learned = worker
+                        .pending
+                        .metrics
+                        .cuts
+                        .conflicts_learned
+                        .saturating_add(1);
+                }
+                return true;
             }
-            worker.pending.metrics.cuts.conflicts_learned = worker
-                .pending
-                .metrics
-                .cuts
-                .conflicts_learned
-                .saturating_add(1);
+            conflict::ClausePropagationOutcome::Holds { tightened, .. } if tightened > 0 => {
+                if let Some(new_entries) =
+                    worker.relaxation.trail.entries().get(before_clause_len..)
+                {
+                    for entry in new_entries {
+                        if matches!(
+                            worker.relaxation.node_lp.tighten(
+                                entry.column,
+                                entry.side,
+                                entry.new_value,
+                            ),
+                            Ok(solver::Tightened::Empty)
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        return true;
     }
 
     false

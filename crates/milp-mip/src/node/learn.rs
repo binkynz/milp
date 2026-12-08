@@ -1,4 +1,13 @@
 //! 1-UIP conflict clause analysis and Farkas cut extraction.
+//!
+//! # References
+//!
+//! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
+//!   Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Joao P. Marques-Silva, Karem A. Sakallah (1999). GRASP: A search algorithm for
+//!   propositional satisfiability. IEEE Transactions on Computers 48(5):506-521.
+//! - Matthew W. Moskewicz, Conor F. Madigan, Ying Zhao, Lintao Zhang, Sharad Malik (2001).
+//!   Chaff: Engineering an efficient SAT solver. In Proceedings of DAC 2001, ACM, pp. 530-535.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,12 +16,12 @@ use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::model::{column, level, problem, row};
 use milp_core::space::{node as space_node, validity};
-use milp_core::{clock, domain};
+use milp_core::{clock, domain, row_origin};
 use milp_exact::integer;
-use milp_lp::node::{self as lp_node, cuts as lp_cuts};
+use milp_lp::node::{self as lp_node, cuts as lp_cuts, view as lp_view};
 use milp_lp::structure;
 
-use crate::node::{conflict, explain, trail};
+use crate::node::{conflict, explain, state, trail};
 
 /// Validated conflict row extracted from an exact [`lp_node::NodeFarkas`] certificate.
 #[non_exhaustive]
@@ -105,18 +114,48 @@ impl ConflictAnalyzer {
         lineage: &space_node::Lineage,
         max_support: usize,
     ) -> Option<(LearnedConflictRow, Vec<column::Id>)> {
-        let validity_scope = farkas.proof.validity();
+        Self::analyze_farkas_with_cuts(farkas, problem, level, lineage, max_support, &[])
+    }
+
+    /// Extracts a globally valid integer conflict row from an exact [`lp_node::NodeFarkas`]
+    /// certificate over problem rows and active global cuts, returning `None` if validity is
+    /// local, a cut multiplier sign is invalid, or scaling exceeds `i64`.
+    #[must_use]
+    pub fn analyze_farkas_with_cuts(
+        farkas: &lp_node::NodeFarkas,
+        problem: &problem::MipProblem,
+        active_level: level::Id,
+        lineage: &space_node::Lineage,
+        max_support: usize,
+        active_cuts: &[lp_cuts::ActiveCut],
+    ) -> Option<(LearnedConflictRow, Vec<column::Id>)> {
+        let mut validity_scope = farkas.proof.validity();
         if validity_scope.region() != validity::Region::Global
-            || !structure::is_valid_at(validity_scope, level, Some(lineage))
+            || !structure::is_valid_at(validity_scope, active_level, Some(lineage))
         {
             return None;
         }
 
-        // Scale rational Farkas multipliers to exact BigInt integers and sum problem rows.
+        let cut_map: BTreeMap<row_origin::RowRef, &lp_cuts::ActiveCut> = if active_cuts.is_empty() {
+            BTreeMap::new()
+        } else {
+            active_cuts.iter().map(|ac| (ac.row_ref, ac)).collect()
+        };
+
+        // Scale rational Farkas multipliers to exact BigInt integers and sum problem/cut rows.
         let mut common_den = BigInt::from(1_i64);
         for (origin, mult) in &farkas.multipliers {
-            if mult.is_zero() || !matches!(origin, lp_cuts::NodeRowOrigin::Problem(_)) {
-                return None;
+            if mult.is_zero() {
+                continue;
+            }
+            match origin {
+                lp_cuts::NodeRowOrigin::Problem(_) => {}
+                lp_cuts::NodeRowOrigin::Cut(row_ref) => {
+                    if !cut_map.contains_key(row_ref) {
+                        return None;
+                    }
+                }
+                lp_cuts::NodeRowOrigin::Unmapped | _ => return None,
             }
             let r = mult.to_big_rational();
             let d = r.denom();
@@ -128,24 +167,64 @@ impl ConflictAnalyzer {
         let mut acc: BTreeMap<column::Id, BigInt> = BTreeMap::new();
         let mut rhs = BigInt::from(0_i64);
         for (origin, mult) in &farkas.multipliers {
-            let lp_cuts::NodeRowOrigin::Problem(row_id) = origin else {
-                return None;
-            };
-            let row_def = problem.rows().get(*row_id)?;
             let r = mult.to_big_rational();
             let int_mult = (&common_den / r.denom()) * r.numer();
             if int_mult.is_zero() {
                 continue;
             }
-            let (lo, hi) = row_def.bounds();
-            let row_rhs = if int_mult.is_positive() { lo? } else { hi? };
             let neg_mult = -int_mult;
-            rhs += &neg_mult * BigInt::from(row_rhs);
-            for &(col, coeff) in row_def.terms() {
-                let delta = &neg_mult * BigInt::from(coeff);
-                let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
-                *entry += delta;
+
+            match origin {
+                lp_cuts::NodeRowOrigin::Problem(row_id) => {
+                    let row_def = problem.rows().get(*row_id)?;
+                    let row_validity = match row_def.origin() {
+                        row::Origin::Model(_) => problem.validity(),
+                        row::Origin::Level(lvl) => {
+                            let view = level::View::new(lvl, level::Position::Earlier);
+                            if active_level > lvl {
+                                view.after()
+                            } else {
+                                level::View::new(active_level, level::Position::Last).at_cutoff()
+                            }
+                        }
+                    };
+                    validity_scope = validity_scope.join(row_validity)?;
+                    let (lo, hi) = row_def.bounds();
+                    let row_rhs = if neg_mult.is_negative() { lo? } else { hi? };
+                    rhs += &neg_mult * BigInt::from(row_rhs);
+                    for &(col, coeff) in row_def.terms() {
+                        let delta = &neg_mult * BigInt::from(coeff);
+                        let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
+                        *entry += delta;
+                    }
+                }
+                lp_cuts::NodeRowOrigin::Cut(row_ref) => {
+                    // Cut rows represent `sum(terms) <= upper` only, so `neg_mult` must be > 0.
+                    if neg_mult.is_negative() {
+                        return None;
+                    }
+                    let ac = cut_map.get(row_ref)?;
+                    if ac.validity.region() != validity::Region::Global
+                        || !structure::is_valid_at(ac.validity, active_level, Some(lineage))
+                    {
+                        return None;
+                    }
+                    validity_scope = validity_scope.join(ac.validity)?;
+                    rhs += &neg_mult * BigInt::from(ac.upper);
+                    for &(col, coeff) in &ac.terms {
+                        let delta = &neg_mult * BigInt::from(coeff);
+                        let entry = acc.entry(col).or_insert_with(|| BigInt::from(0_i64));
+                        *entry += delta;
+                    }
+                }
+                lp_cuts::NodeRowOrigin::Unmapped | _ => return None,
             }
+        }
+
+        if validity_scope.region() != validity::Region::Global
+            || !structure::is_valid_at(validity_scope, active_level, Some(lineage))
+        {
+            return None;
         }
 
         acc.retain(|col, coeff| {
@@ -229,6 +308,65 @@ impl ConflictAnalyzer {
             },
             cols,
         ))
+    }
+
+    /// Converts a globally valid [`LearnedConflictRow`] into a short normalized conflict clause
+    /// against exact bounds on `trail`, returning `None` if any column is non-integral, lacks an
+    /// exact contradicting bound, or exceeds `max_len` literals.
+    #[must_use]
+    pub fn farkas_row_to_clause_with_trail(
+        row: &LearnedConflictRow,
+        problem: &problem::MipProblem,
+        trail: &trail::DomainTrail,
+        max_len: usize,
+    ) -> Option<state::LearnedClauseRecord> {
+        let lits = farkas_row_to_clause_lits(row, problem, max_len, |col| {
+            let bounds = trail.bounds(col)?;
+            let origin = trail.origin(col)?;
+            Some((bounds, origin))
+        })?;
+
+        let entries = trail.entries();
+        let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
+        for lit in &lits {
+            if let Some(neg) = lit.negated() {
+                let d = explain::premise_depth(neg.column, neg.side, neg.value, entries);
+                if d > 0 {
+                    distinct_depths.insert(d);
+                }
+            }
+        }
+        let lbd = u16::try_from(distinct_depths.len().max(1)).unwrap_or(u16::MAX);
+
+        Some(state::LearnedClauseRecord::new(lits, lbd, row.validity))
+    }
+
+    /// Converts a globally valid [`LearnedConflictRow`] into a short normalized conflict clause
+    /// against exact active bounds in `lp`, returning `None` if any column is non-integral, lacks
+    /// an exact contradicting bound, or exceeds `max_len` literals.
+    #[must_use]
+    pub fn farkas_row_to_clause_with_lp(
+        row: &LearnedConflictRow,
+        problem: &problem::MipProblem,
+        lp: &lp_node::NodeLp,
+        max_len: usize,
+    ) -> Option<state::LearnedClauseRecord> {
+        let lits = farkas_row_to_clause_lits(row, problem, max_len, |col| {
+            let sides = lp.col_bound_sides(col)?;
+            let lo_orig = match sides.lower {
+                lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
+                lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
+            };
+            let hi_orig = match sides.upper {
+                lp_view::SideAuthority::Exact => trail::BoundOrigin::Exact,
+                lp_view::SideAuthority::Steering | _ => trail::BoundOrigin::Steered,
+            };
+            Some((sides.bounds, trail::BoxOrigin::new(lo_orig, hi_orig)))
+        })?;
+
+        let lbd = u16::try_from(lits.len().max(1)).unwrap_or(u16::MAX);
+
+        Some(state::LearnedClauseRecord::new(lits, lbd, row.validity))
     }
 
     /// Performs bounded 1-UIP resolution over `trail` at `depth > 0`, inserting the learned
@@ -620,4 +758,86 @@ impl ConflictAnalyzer {
             trail::TightenOutcome::Unchanged
         }
     }
+}
+
+fn farkas_row_to_clause_lits<F>(
+    row: &LearnedConflictRow,
+    problem: &problem::MipProblem,
+    max_len: usize,
+    mut query_bounds: F,
+) -> Option<Vec<trail::Literal>>
+where
+    F: FnMut(column::Id) -> Option<(domain::Bounds, trail::BoxOrigin)>,
+{
+    if max_len == 0 || row.validity.region() != validity::Region::Global || row.terms.is_empty() {
+        return None;
+    }
+
+    let mut min_act = 0_i128;
+    let mut lits = Vec::with_capacity(row.terms.len().min(max_len));
+
+    for &(col, coeff) in &row.terms {
+        if coeff == 0 {
+            continue;
+        }
+        let col_def = problem.columns().get(col)?;
+        if col_def.integrality() != column::Integrality::Integer {
+            return None;
+        }
+        let (bounds, origin) = query_bounds(col)?;
+        if coeff > 0 {
+            if origin.lower != trail::BoundOrigin::Exact {
+                return None;
+            }
+            let lo = bounds.lower();
+            let contrib = i128::from(coeff).checked_mul(i128::from(lo))?;
+            min_act = min_act.checked_add(contrib)?;
+            let at_root = col_def
+                .lower()
+                .finite()
+                .is_some_and(|root_lo| lo <= root_lo);
+            if !at_root {
+                if lits.len() >= max_len {
+                    return None;
+                }
+                lits.push(trail::Literal::new(
+                    col,
+                    domain::Side::Upper,
+                    lo.checked_sub(1)?,
+                ));
+            }
+        } else {
+            if origin.upper != trail::BoundOrigin::Exact {
+                return None;
+            }
+            let hi = bounds.upper();
+            let contrib = i128::from(coeff).checked_mul(i128::from(hi))?;
+            min_act = min_act.checked_add(contrib)?;
+            let at_root = col_def
+                .upper()
+                .finite()
+                .is_some_and(|root_hi| hi >= root_hi);
+            if !at_root {
+                if lits.len() >= max_len {
+                    return None;
+                }
+                lits.push(trail::Literal::new(
+                    col,
+                    domain::Side::Lower,
+                    hi.checked_add(1)?,
+                ));
+            }
+        }
+    }
+
+    if min_act <= i128::from(row.upper) || lits.is_empty() {
+        return None;
+    }
+
+    let norm = trail::normalize_disjunction(lits)?;
+    if norm.is_empty() || norm.len() > max_len {
+        return None;
+    }
+
+    Some(norm)
 }
