@@ -752,3 +752,64 @@ pub enum SymmetryDetectionPoint {
     /// Detect eagerly before branching begins (root node).
     Root,
 }
+
+/// Activation gate controlling when dynamic orbital symmetry propagation runs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SymmetryGateMode {
+    /// Never activate dynamic orbital propagation regardless of `orbital`.
+    Off,
+    /// Activate dynamic orbital propagation at every branching node (`depth >= 1`).
+    Always,
+    /// Activate dynamic orbital propagation once `nodes_processed >= min_nodes` OR `depth >= min_depth`.
+    AnyOf {
+        /// Minimum processed tree nodes before orbital propagation activates.
+        min_nodes: u64,
+        /// Minimum branch depth before orbital propagation activates.
+        min_depth: u32,
+    },
+    /// Activate dynamic orbital propagation only when `nodes_processed >= min_nodes` AND `depth >= min_depth`.
+    AllOf {
+        /// Minimum processed tree nodes required before orbital propagation activates.
+        min_nodes: u64,
+        /// Minimum branch depth required before orbital propagation activates.
+        min_depth: u32,
+    },
+}
+
+impl SymmetryGateMode {
+    /// Default minimum processed nodes for [`Self::AnyOf`] (`16`).
+    pub const DEFAULT_MIN_NODES: u64 = 16;
+    /// Default minimum branch depth for [`Self::AnyOf`] (`4`).
+    pub const DEFAULT_MIN_DEPTH: u32 = 4;
+
+    /// Returns `true` when dynamic orbital symmetry propagation is allowed at `(nodes_processed, depth)`.
+    #[must_use]
+    pub const fn allows(self, nodes_processed: u64, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match self {
+            Self::Off => false,
+            Self::Always => true,
+            Self::AnyOf {
+                min_nodes,
+                min_depth,
+            } => nodes_processed >= min_nodes || depth >= min_depth,
+            Self::AllOf {
+                min_nodes,
+                min_depth,
+            } => nodes_processed >= min_nodes && depth >= min_depth,
+        }
+    }
+}
+
+impl Default for SymmetryGateMode {
+    fn default() -> Self {
+        Self::AnyOf {
+            min_nodes: Self::DEFAULT_MIN_NODES,
+            min_depth: Self::DEFAULT_MIN_DEPTH,
+        }
+    }
+}

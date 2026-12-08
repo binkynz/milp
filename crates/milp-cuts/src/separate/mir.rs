@@ -9,7 +9,8 @@
 //! - Kati Wolter (2006). Implementation of Cutting Plane Separators for Mixed Integer Programs.
 //!   Diplomarbeit, Technische Universität Berlin.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::domain;
 use milp_core::model::column as model_col;
@@ -18,14 +19,30 @@ use milp_lp::structure::{self, tables};
 
 use crate::{cut, exact, separate};
 
-const MAX_DIVISORS: usize = 8;
-const MAX_COMPLEMENTS: usize = 8;
+const MAX_STEERING_DIVISORS: usize = 64;
+const MEDIUM_STEERING_DIVISORS: usize = 32;
+const LARGE_STEERING_DIVISORS: usize = 16;
+const MEDIUM_INT_LEN: usize = 64;
+const LARGE_INT_LEN: usize = 256;
+const MAX_ROW_DIVISOR_PROBES: usize = 256;
+const MAX_COMPLEMENTS: usize = 64;
+const MAX_RESCUE_CANDIDATES: usize = 24;
 const MAX_AGGR_STEPS: usize = 2;
-const MAX_AGGR_PARTNERS: usize = 2;
+const MAX_AGGR_TARGETS: usize = 4;
+const MAX_AGGR_PARTNERS: usize = 4;
+const MAX_AGGR_SEEDS: usize = 128;
+const MAX_AGGR_DERIV_LEN: usize = 512;
+const AGGR_SCORE_DIVISORS: usize = 8;
 const TIGHT_SLACK: f64 = 1e-4;
 const BOUND_DIST_EPS: f64 = 0.05;
+const RESCUE_AWAY_FRAC: f64 = 0.01;
+const MIN_F0_FRAC: f64 = 1e-7;
+const COMPLEMENT_IMPROVE_TOL: f64 = 1e-10;
 const MIN_EFFICACY: f64 = 1e-4;
+const MIN_STEERING_EFFICACY: f64 = 5e-5;
 const MAX_DYNAMISM: u128 = 1_000_000;
+const DIVISOR_SCALES: [i128; 3] = [1, 2, 4];
+const AGGR_SCORE_SCALES: [i128; 3] = [1, 2, 4];
 
 #[derive(Clone, Copy, Debug)]
 struct MirIntVar {
@@ -80,13 +97,6 @@ impl MirIntVar {
             separate::Shift::Lower(lo) => (self.val - (lo as f64)).max(0.0),
             separate::Shift::Upper(hi) => ((hi as f64) - self.val).max(0.0),
         }
-    }
-
-    fn range(&self) -> Option<f64> {
-        let lo = self.lower?;
-        let hi = self.upper?;
-        let span = i128::from(hi) - i128::from(lo);
-        (span > 0).then_some(span as f64)
     }
 
     fn complemented(self) -> Option<Self> {
@@ -152,15 +162,34 @@ struct MirTransformed {
     validity: validity::Validity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PremiseMode {
+    Exact,
+    SteeringOnly,
+}
+
 impl MirTransformed {
     fn from_base(
         env: &separate::SeparationEnv<'_>,
         bases: &[separate::BaseInequality],
         base: &separate::BaseInequality,
     ) -> Option<Self> {
+        Self::from_base_with_mode(env, bases, base, PremiseMode::Exact)
+    }
+
+    fn from_base_with_mode(
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        base: &separate::BaseInequality,
+        mode: PremiseMode,
+    ) -> Option<Self> {
         let mut integers: BTreeMap<model_col::Id, i128> = BTreeMap::new();
         let mut slacks = Vec::new();
-        let mut row_premises = base.rows.clone();
+        let mut row_premises = if mode == PremiseMode::Exact {
+            base.rows.clone()
+        } else {
+            Vec::new()
+        };
         let mut col_premises = Vec::new();
         let mut upper = base.derivation.upper();
         let mut validity =
@@ -204,23 +233,26 @@ impl MirTransformed {
 
             if let Some(vub) = vub_opt {
                 validity = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
-                let abs_coeff = coeff.abs();
-                if let Some((vub_rows, row_val)) = separate::find_vub_row_premise(env, bases, *vub)
-                {
-                    validity = separate::join_validity(validity, row_val, env.scope.lineage)?;
-                    for (rp, w) in vub_rows {
-                        row_premises.push((rp, abs_coeff.checked_mul(w)?));
+                if mode == PremiseMode::Exact {
+                    let abs_coeff = coeff.abs();
+                    if let Some((vub_rows, row_val)) =
+                        separate::find_vub_row_premise(env, bases, *vub)
+                    {
+                        validity = separate::join_validity(validity, row_val, env.scope.lineage)?;
+                        for (rp, w) in vub_rows {
+                            row_premises.push((rp, abs_coeff.checked_mul(w)?));
+                        }
                     }
-                }
-                if !separate::is_global_binary_column(env.model.problem, vub.binary) {
-                    let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
-                    separate::push_local_binary_premises(
-                        env.model.problem,
-                        vub.binary,
-                        false,
-                        bin_weight,
-                        &mut col_premises,
-                    );
+                    if !separate::is_global_binary_column(env.model.problem, vub.binary) {
+                        let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+                        separate::push_local_binary_premises(
+                            env.model.problem,
+                            vub.binary,
+                            false,
+                            bin_weight,
+                            &mut col_premises,
+                        );
+                    }
                 }
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
                 *binary_entry = binary_entry.checked_add(coeff.checked_mul(vub.factor)?)?;
@@ -247,7 +279,7 @@ impl MirTransformed {
                     upper = upper.checked_sub(constant)?;
                     if shifted < 0 {
                         slacks.push((shifted, SlackOrigin::Bound { col, shift }));
-                    } else if shifted > 0 {
+                    } else if shifted > 0 && mode == PremiseMode::Exact {
                         col_premises.push((shift.premise(col), shifted));
                     }
                 }
@@ -278,13 +310,16 @@ impl MirTransformed {
         })
     }
 
-    fn complemented(&self, target: model_col::Id) -> Option<Self> {
+    fn complemented_cols(&self, targets: &BTreeSet<model_col::Id>) -> Option<Self> {
+        if targets.is_empty() {
+            return Some(self.clone());
+        }
         let mut changed = false;
         let integers = self
             .integers
             .iter()
             .map(|v| {
-                if v.col == target {
+                if targets.contains(&v.col) {
                     changed = true;
                     v.complemented()
                 } else {
@@ -357,18 +392,216 @@ impl MirTransformed {
         };
         let proof = cut::CutProof::combined(
             self.validity,
-            cut::CombinedProof::new(self.row_premises.clone(), col_premises, divisor, round_mode),
+            cut::CombinedProof::new(
+                self.row_premises.clone(),
+                col_premises.clone(),
+                divisor,
+                round_mode,
+            ),
         );
-        let cut = deriv.into_cut(
+        if let Some(cut) = deriv.into_cut(
+            cut::SeparatorSlot::Mir,
+            env.model.problem,
+            env.relaxation.col_sides,
+            proof.clone(),
+        ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+        {
+            let eff = cut.efficacy(env.relaxation.point);
+            return (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut);
+        }
+
+        // Repair excessive dynamism via exact tiny-term bound substitution before falling back to
+        // power-of-two coefficient coarsening.
+        if let Some((repaired_deriv, extra_col_premises)) =
+            deriv.relax_tiny_terms(env.relaxation.col_sides, MAX_DYNAMISM)
+        {
+            let mut repaired_cols = col_premises;
+            repaired_cols.extend(extra_col_premises);
+            let repaired_proof = cut::CutProof::combined(
+                self.validity,
+                cut::CombinedProof::new(
+                    self.row_premises.clone(),
+                    repaired_cols,
+                    divisor,
+                    round_mode,
+                ),
+            );
+            if let Some(cut) = repaired_deriv.into_cut(
+                cut::SeparatorSlot::Mir,
+                env.model.problem,
+                env.relaxation.col_sides,
+                repaired_proof,
+            ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+            {
+                let eff = cut.efficacy(env.relaxation.point);
+                if eff.is_finite() && eff >= MIN_EFFICACY {
+                    return Some(cut);
+                }
+            }
+        }
+
+        let cut = deriv.into_cut_bounded_dynamism(
             cut::SeparatorSlot::Mir,
             env.model.problem,
             env.relaxation.col_sides,
             proof,
+            MAX_DYNAMISM,
         )?;
-        let dyn_ok = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
         let eff = cut.efficacy(env.relaxation.point);
 
-        (dyn_ok && eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
+        (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SteeringInt {
+    col: model_col::Id,
+    s_coeff: i128,
+    x_tilde: f64,
+    span: i128,
+    range: Option<f64>,
+    midpoint_dist: f64,
+    is_interior: bool,
+    complementable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MirSteering {
+    ints: Vec<SteeringInt>,
+    b_tilde: i128,
+    sigma: f64,
+    slack_norm_sq: f64,
+}
+
+impl MirSteering {
+    fn from_transformed(transformed: &MirTransformed, point: &[f64]) -> Option<Self> {
+        let mut sigma = 0.0_f64;
+        let mut slack_norm_sq = 0.0_f64;
+        for &(s_coeff, origin) in &transformed.slacks {
+            let s_val = match origin {
+                SlackOrigin::Bound { col, shift } => {
+                    let val = point.get(col.slot()).copied().unwrap_or(0.0);
+                    match shift {
+                        separate::Shift::Lower(lo) => (val - (lo as f64)).max(0.0),
+                        separate::Shift::Upper(hi) => ((hi as f64) - val).max(0.0),
+                    }
+                }
+                SlackOrigin::Vub { col, vub } => {
+                    let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
+                    let y_val = point.get(vub.binary.slot()).copied().unwrap_or(0.0);
+                    ((vub.factor as f64) * y_val + (vub.offset as f64) - x_val).max(0.0)
+                }
+            };
+            sigma += (s_coeff.abs() as f64) * s_val;
+            slack_norm_sq += (s_coeff as f64).powi(2);
+        }
+
+        let mut b_tilde = transformed.upper;
+        let mut ints = Vec::with_capacity(transformed.integers.len());
+        for v in &transformed.integers {
+            let (s_coeff, constant) = v.shift.apply(v.coeff)?;
+            b_tilde = b_tilde.checked_sub(constant)?;
+            let span = match (v.lower, v.upper) {
+                (Some(lo), Some(hi)) => i128::from(hi) - i128::from(lo),
+                _ => 0,
+            };
+            let range = (span > 0).then_some(span as f64);
+            let midpoint_dist = match (v.lower, v.upper) {
+                (Some(lo), Some(hi)) => ((lo as f64 + hi as f64) - 2.0 * v.val).abs(),
+                _ => f64::INFINITY,
+            };
+            ints.push(SteeringInt {
+                col: v.col,
+                s_coeff,
+                x_tilde: v.distance(),
+                span,
+                range,
+                midpoint_dist,
+                is_interior: v.interior(),
+                complementable: v.complementable() && span > 0,
+            });
+        }
+
+        Some(Self {
+            ints,
+            b_tilde,
+            sigma,
+            slack_norm_sq,
+        })
+    }
+
+    fn evaluate(&self, divisor: i128, rescue_idx: Option<usize>) -> Option<f64> {
+        if divisor <= 0 {
+            return None;
+        }
+        let eff_b_tilde = match rescue_idx {
+            Some(idx) => {
+                let term = self.ints.get(idx)?;
+                self.b_tilde
+                    .checked_sub(term.s_coeff.checked_mul(term.span)?)?
+            }
+            None => self.b_tilde,
+        };
+        let r_0 = eff_b_tilde.rem_euclid(divisor);
+        if r_0 == 0 {
+            return None;
+        }
+        let delta = divisor as f64;
+        let f_0 = (r_0 as f64) / delta;
+        if !(MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0) {
+            return None;
+        }
+        let rem_comp = divisor.checked_sub(r_0)?;
+        let one_minus_f0 = (rem_comp as f64) / delta;
+        let q_0 = eff_b_tilde.div_euclid(divisor);
+
+        let mut viol = -(q_0 as f64) - (self.sigma / delta) / one_minus_f0;
+        let denom_cont = delta * one_minus_f0;
+        let mut norm_sq = self.slack_norm_sq / (denom_cont * denom_cont);
+        let rem_comp_f64 = rem_comp as f64;
+
+        for (i, term) in self.ints.iter().enumerate() {
+            let (s_coeff, x_tilde) = if Some(i) == rescue_idx {
+                (
+                    term.s_coeff.checked_neg()?,
+                    ((term.span as f64) - term.x_tilde).max(0.0),
+                )
+            } else {
+                (term.s_coeff, term.x_tilde)
+            };
+            let q_j = s_coeff.div_euclid(divisor);
+            let r_j = s_coeff.rem_euclid(divisor);
+            let alpha = if r_j > r_0 {
+                (q_j as f64) + ((r_j - r_0) as f64) / rem_comp_f64
+            } else {
+                q_j as f64
+            };
+            norm_sq += alpha * alpha;
+            if x_tilde > 0.0 {
+                viol += alpha * x_tilde;
+            }
+        }
+        if !viol.is_finite() || !norm_sq.is_finite() || viol <= 0.0 || norm_sq <= 0.0 {
+            return None;
+        }
+        let eff_sq = (viol * viol) / norm_sq;
+        (eff_sq.is_finite() && eff_sq >= MIN_STEERING_EFFICACY * MIN_STEERING_EFFICACY)
+            .then_some(eff_sq)
+    }
+
+    fn flip_in_place(&mut self, idx: usize) -> Option<model_col::Id> {
+        let term = self.ints.get_mut(idx)?;
+        if !term.complementable || term.span <= 0 {
+            return None;
+        }
+        let delta_b = term.s_coeff.checked_mul(term.span)?;
+        let new_b = self.b_tilde.checked_sub(delta_b)?;
+        let new_s = term.s_coeff.checked_neg()?;
+        self.b_tilde = new_b;
+        term.s_coeff = new_s;
+        term.x_tilde = ((term.span as f64) - term.x_tilde).max(0.0);
+
+        Some(term.col)
     }
 }
 
@@ -429,12 +662,7 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-fn separate_base(
-    env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
-    base: &separate::BaseInequality,
-) -> Option<cut::Cut> {
-    let transformed = MirTransformed::from_base(env, bases, base)?;
+fn collect_candidate_divisors(transformed: &MirTransformed, max_divisors: usize) -> Vec<i128> {
     let mut divisors: Vec<i128> = transformed
         .integers
         .iter()
@@ -444,45 +672,204 @@ fn separate_base(
         .collect();
     divisors.sort_unstable_by(|l, r| r.cmp(l));
     divisors.dedup();
+    divisors.truncate(max_divisors);
 
-    let (best_divisor, mut best_cut) = divisors
-        .into_iter()
-        .take(MAX_DIVISORS)
-        .flat_map(|d| {
-            [1_i128, 2, 4]
-                .into_iter()
-                .filter_map(move |m| d.checked_mul(m))
-        })
-        .filter_map(|d| Some((d, transformed.round(env, d)?)))
-        .max_by(|l, r| {
-            l.1.efficacy(env.relaxation.point)
-                .total_cmp(&r.1.efficacy(env.relaxation.point))
-                .then_with(|| r.0.cmp(&l.0))
-        })?;
+    divisors
+}
 
-    let mut comp_cols: Vec<(model_col::Id, f64)> = transformed
-        .integers
-        .iter()
-        .filter(|v| v.complementable() && v.interior())
-        .map(|v| {
-            let share = v.range().map_or(0.0, |rng| v.distance() / rng);
-            (v.col, share)
-        })
-        .collect();
-    comp_cols.sort_by(|l, r| r.1.total_cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
-
-    let mut current = transformed;
-    for (cand_col, _) in comp_cols.into_iter().take(MAX_COMPLEMENTS) {
-        if let Some(flipped) = current.complemented(cand_col)
-            && let Some(cand_cut) = flipped.round(env, best_divisor)
-            && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
-        {
-            current = flipped;
-            best_cut = cand_cut;
+fn find_f0_rescue(steering: &MirSteering, divisor: i128, rescue_cands: &[usize]) -> Option<usize> {
+    for &idx in rescue_cands {
+        let Some(term) = steering.ints.get(idx) else {
+            continue;
+        };
+        let Some(delta_b) = term.s_coeff.checked_mul(term.span) else {
+            continue;
+        };
+        let Some(new_b) = steering.b_tilde.checked_sub(delta_b) else {
+            continue;
+        };
+        let r_0 = new_b.rem_euclid(divisor);
+        if r_0 == 0 {
+            continue;
+        }
+        let f_0 = (r_0 as f64) / (divisor as f64);
+        if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
+            return Some(idx);
         }
     }
 
-    Some(best_cut)
+    None
+}
+
+fn select_divisor_steering(
+    transformed: &MirTransformed,
+    steering: &MirSteering,
+    max_divisors: usize,
+    scales: &[i128],
+) -> Vec<(f64, i128, Option<usize>)> {
+    let divisors = collect_candidate_divisors(transformed, max_divisors);
+    if divisors.is_empty() {
+        return Vec::new();
+    }
+
+    let mut rescue_cands: Vec<(f64, f64, model_col::Id, usize)> = steering
+        .ints
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.complementable
+                && t.s_coeff != 0
+                && t.s_coeff
+                    .checked_mul(t.span)
+                    .and_then(|d| steering.b_tilde.checked_sub(d))
+                    .is_some()
+        })
+        .map(|(idx, t)| {
+            let impact = (t.span as f64) * (t.s_coeff.abs() as f64);
+            (impact, t.midpoint_dist, t.col, idx)
+        })
+        .collect();
+    rescue_cands.sort_by(|l, r| {
+        r.0.total_cmp(&l.0)
+            .then_with(|| l.1.total_cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+    });
+    let rescue_indices: Vec<usize> = rescue_cands
+        .into_iter()
+        .take(MAX_RESCUE_CANDIDATES)
+        .map(|(_, _, _, idx)| idx)
+        .collect();
+
+    let mut scored: Vec<(f64, i128, Option<usize>)> = Vec::new();
+    let mut probes = 0_usize;
+    'outer: for d in divisors {
+        for &m in scales {
+            if probes >= MAX_ROW_DIVISOR_PROBES {
+                break 'outer;
+            }
+            let Some(divisor) = d.checked_mul(m) else {
+                continue;
+            };
+            probes = probes.saturating_add(1);
+            let r_0 = steering.b_tilde.rem_euclid(divisor);
+            let f_0 = (r_0 as f64) / (divisor as f64);
+            if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
+                if let Some(eff_sq) = steering.evaluate(divisor, None) {
+                    scored.push((eff_sq, divisor, None));
+                }
+                continue;
+            }
+            if let Some(r_idx) = find_f0_rescue(steering, divisor, &rescue_indices)
+                && let Some(eff_sq) = steering.evaluate(divisor, Some(r_idx))
+            {
+                scored.push((eff_sq, divisor, Some(r_idx)));
+            } else if r_0 != 0
+                && (MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0)
+                && let Some(eff_sq) = steering.evaluate(divisor, None)
+            {
+                scored.push((eff_sq, divisor, None));
+            }
+        }
+    }
+
+    scored.sort_by(|l, r| {
+        r.0.total_cmp(&l.0)
+            .then_with(|| l.1.cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+    });
+    scored
+}
+
+fn separate_base(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    base: &separate::BaseInequality,
+) -> Option<cut::Cut> {
+    let transformed = MirTransformed::from_base(env, bases, base)?;
+    let mut steering = MirSteering::from_transformed(&transformed, env.relaxation.point)?;
+    let max_divs = if steering.ints.len() <= MEDIUM_INT_LEN {
+        MAX_STEERING_DIVISORS
+    } else if steering.ints.len() <= LARGE_INT_LEN {
+        MEDIUM_STEERING_DIVISORS
+    } else {
+        LARGE_STEERING_DIVISORS
+    };
+
+    let candidates = select_divisor_steering(&transformed, &steering, max_divs, &DIVISOR_SCALES);
+    let &(mut best_eff_sq, best_divisor, best_rescue) = candidates.first()?;
+
+    let mut flipped_cols: BTreeSet<model_col::Id> = BTreeSet::new();
+    if let Some(r_idx) = best_rescue
+        && let Some(col) = steering.flip_in_place(r_idx)
+    {
+        flipped_cols.insert(col);
+    }
+
+    let mut comp_order: Vec<(f64, model_col::Id, usize)> = steering
+        .ints
+        .iter()
+        .enumerate()
+        .filter(|(idx, t)| {
+            t.complementable && t.is_interior && Some(*idx) != best_rescue && t.s_coeff != 0
+        })
+        .map(|(idx, t)| {
+            let share = t.range.map_or(0.0, |rng| t.x_tilde / rng);
+            (share, t.col, idx)
+        })
+        .collect();
+    comp_order.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
+
+    for (_, _, idx) in comp_order.into_iter().take(MAX_COMPLEMENTS) {
+        let Some(col) = steering.flip_in_place(idx) else {
+            continue;
+        };
+        if let Some(cand_eff_sq) = steering.evaluate(best_divisor, None)
+            && cand_eff_sq > best_eff_sq + COMPLEMENT_IMPROVE_TOL
+        {
+            best_eff_sq = cand_eff_sq;
+            flipped_cols.insert(col);
+        } else {
+            let _ = steering.flip_in_place(idx);
+        }
+    }
+
+    // Re-derive the winning candidate from scratch in exact `i128` via `MirTransformed`.
+    if let Some(exact_comp) = transformed.complemented_cols(&flipped_cols)
+        && let Some(cut) = exact_comp.round(env, best_divisor)
+    {
+        return Some(cut);
+    }
+
+    // Fall back cleanly if greedy complementation overflowed `i128` or lost exact efficacy.
+    if let Some(r_idx) = best_rescue
+        && let Some(r_term) = steering.ints.get(r_idx)
+    {
+        let mut rescue_only = BTreeSet::new();
+        rescue_only.insert(r_term.col);
+        if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
+            && let Some(cut) = exact_rescue.round(env, best_divisor)
+        {
+            return Some(cut);
+        }
+    }
+
+    for &(_, fallback_divisor, fallback_rescue) in candidates.iter().take(3) {
+        if let Some(r_idx) = fallback_rescue
+            && let Some(r_term) = steering.ints.get(r_idx)
+        {
+            let mut rescue_only = BTreeSet::new();
+            rescue_only.insert(r_term.col);
+            if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
+                && let Some(cut) = exact_rescue.round(env, fallback_divisor)
+            {
+                return Some(cut);
+            }
+        } else if let Some(cut) = transformed.round(env, fallback_divisor) {
+            return Some(cut);
+        }
+    }
+
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -591,6 +978,7 @@ fn collect_aggregated_bases(
             .then_with(|| l.3.cmp(&r.3))
             .then_with(|| l.4.cmp(&r.4))
     });
+    seeds.truncate(MAX_AGGR_SEEDS);
 
     let mut aggregated = Vec::new();
     for (_, _, _, _, seed_idx) in seeds {
@@ -608,6 +996,39 @@ fn collect_aggregated_bases(
     aggregated
 }
 
+fn score_aggregated_candidate(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    cand: &separate::BaseInequality,
+) -> (f64, usize) {
+    let mut bad_cont = 0_usize;
+    for (col, coeff) in cand.derivation.terms() {
+        if env
+            .model
+            .problem
+            .columns()
+            .get(col)
+            .is_some_and(|c| c.integrality() == model_col::Integrality::Continuous)
+        {
+            let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            if continuous_penalty(env, col, coeff, val).is_some() {
+                bad_cont = bad_cont.saturating_add(1);
+            }
+        }
+    }
+    let best_eff_sq =
+        MirTransformed::from_base_with_mode(env, bases, cand, PremiseMode::SteeringOnly)
+            .and_then(|t| {
+                let st = MirSteering::from_transformed(&t, env.relaxation.point)?;
+                let scored =
+                    select_divisor_steering(&t, &st, AGGR_SCORE_DIVISORS, &AGGR_SCORE_SCALES);
+                scored.first().map(|&(eff_sq, _, _)| eff_sq)
+            })
+            .unwrap_or(0.0);
+
+    (best_eff_sq, bad_cont)
+}
+
 fn aggregate_seed(
     env: &separate::SeparationEnv<'_>,
     seed: &separate::BaseInequality,
@@ -616,12 +1037,14 @@ fn aggregate_seed(
     work: &mut u64,
 ) -> Option<separate::BaseInequality> {
     let mut current = seed.clone();
-    let mut used = vec![];
+    let mut used = Vec::new();
+    let mut best_overall: Option<(f64, separate::BaseInequality)> = None;
+
     for _step in 0..MAX_AGGR_STEPS {
-        if *work >= env.control.budget {
+        if *work >= env.control.budget || env.is_cancelled() {
             break;
         }
-        let mut target: Option<(bool, f64, model_col::Id, i128)> = None;
+        let mut targets: Vec<(bool, f64, model_col::Id, i128)> = Vec::new();
         for (col, coeff) in current.derivation.terms() {
             if !env
                 .model
@@ -632,92 +1055,137 @@ fn aggregate_seed(
             {
                 continue;
             }
+            let Some(bucket) = index.get(&col) else {
+                continue;
+            };
+            let partners = if coeff >= 0 { &bucket.neg } else { &bucket.pos };
+            if partners.is_empty() {
+                continue;
+            }
             let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
             if let Some((is_unbounded, score)) = continuous_penalty(env, col, coeff, val) {
-                let replace = target.is_none_or(|(tu, ts, tc, _)| {
-                    (is_unbounded && !tu)
-                        || (is_unbounded == tu
-                            && (score > ts || ((score - ts).abs() <= 1e-12 && col < tc)))
-                });
+                targets.push((is_unbounded, score, col, coeff));
+            }
+        }
+        targets.sort_by(|l, r| {
+            r.0.cmp(&l.0)
+                .then_with(|| r.1.total_cmp(&l.1))
+                .then_with(|| r.3.abs().cmp(&l.3.abs()))
+                .then_with(|| l.2.cmp(&r.2))
+        });
+        targets.truncate(MAX_AGGR_TARGETS);
+
+        let mut best_step: Option<(f64, usize, usize, usize, separate::BaseInequality)> = None;
+        for (_, _, col, coeff) in targets {
+            let Some(bucket) = index.get(&col) else {
+                continue;
+            };
+            let candidates = if coeff >= 0 { &bucket.neg } else { &bucket.pos };
+            for partner in candidates.iter().take(MAX_AGGR_PARTNERS) {
+                if *work >= env.control.budget {
+                    break;
+                }
+                if used.contains(&partner.base_idx) {
+                    continue;
+                }
+                if current.derivation.len().saturating_add(partner.len) > MAX_AGGR_DERIV_LEN {
+                    continue;
+                }
+                let Some(partner_base) = bases.get(partner.base_idx) else {
+                    continue;
+                };
+                let g = milp_exact::integer::gcd_u128(
+                    coeff.unsigned_abs(),
+                    partner.coeff.unsigned_abs(),
+                );
+                let Ok(g_i128) = i128::try_from(g) else {
+                    continue;
+                };
+                if g_i128 <= 0 {
+                    continue;
+                }
+                let f_cur = partner.coeff.abs() / g_i128;
+                let f_part = coeff.abs() / g_i128;
+                if f_cur <= 0 || f_part <= 0 {
+                    continue;
+                }
+                let Some(scaled_cur) = current.derivation.scale(f_cur) else {
+                    continue;
+                };
+                let Some(next_deriv) = scaled_cur.plus(&partner_base.derivation, f_part) else {
+                    continue;
+                };
+                if next_deriv.len() > MAX_AGGR_DERIV_LEN || next_deriv.is_empty() {
+                    continue;
+                }
+                let Some(joined_val) = separate::join_validity(
+                    current.validity,
+                    partner_base.validity,
+                    env.scope.lineage,
+                ) else {
+                    continue;
+                };
+                *work = work.saturating_add(u64::try_from(next_deriv.len()).unwrap_or(1));
+                let mut next_rows =
+                    Vec::with_capacity(current.rows.len() + partner_base.rows.len());
+                let mut overflowed = false;
+                for &(rp, w) in &current.rows {
+                    if let Some(nw) = w.checked_mul(f_cur) {
+                        next_rows.push((rp, nw));
+                    } else {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                for &(rp, w) in &partner_base.rows {
+                    if let Some(nw) = w.checked_mul(f_part) {
+                        next_rows.push((rp, nw));
+                    } else {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                if overflowed {
+                    continue;
+                }
+                let cand_base = separate::BaseInequality {
+                    derivation: next_deriv,
+                    rows: next_rows,
+                    validity: joined_val,
+                };
+                let (eff_sq, bad_after) = score_aggregated_candidate(env, bases, &cand_base);
+                let cand_len = cand_base.derivation.len();
+                let replace = best_step
+                    .as_ref()
+                    .is_none_or(|&(b_eff, b_bad, b_len, b_idx, _)| {
+                        eff_sq.total_cmp(&b_eff) == Ordering::Greater
+                            || (eff_sq.total_cmp(&b_eff) == Ordering::Equal
+                                && (bad_after < b_bad
+                                    || (bad_after == b_bad
+                                        && (cand_len < b_len
+                                            || (cand_len == b_len && partner.base_idx < b_idx)))))
+                    });
                 if replace {
-                    target = Some((is_unbounded, score, col, coeff));
+                    best_step = Some((eff_sq, bad_after, cand_len, partner.base_idx, cand_base));
                 }
             }
         }
-        let Some((_, _, col, coeff)) = target else {
+
+        let Some((step_eff, _, _, partner_idx, next)) = best_step else {
             break;
         };
-        let bucket = index.get(&col)?;
-        let candidates = if coeff >= 0 { &bucket.neg } else { &bucket.pos };
-        let mut improved = None;
-        for partner in candidates.iter().take(MAX_AGGR_PARTNERS) {
-            if used.contains(&partner.base_idx) {
-                continue;
-            }
-            let Some(partner_base) = bases.get(partner.base_idx) else {
-                continue;
-            };
-            let g =
-                milp_exact::integer::gcd_u128(coeff.unsigned_abs(), partner.coeff.unsigned_abs());
-            let Ok(g_i128) = i128::try_from(g) else {
-                continue;
-            };
-            if g_i128 <= 0 {
-                continue;
-            }
-            let f_cur = partner.coeff.abs() / g_i128;
-            let f_part = coeff.abs() / g_i128;
-            if f_cur <= 0 || f_part <= 0 {
-                continue;
-            }
-            let Some(scaled_cur) = current.derivation.scale(f_cur) else {
-                continue;
-            };
-            let Some(next_deriv) = scaled_cur.plus(&partner_base.derivation, f_part) else {
-                continue;
-            };
-            let Some(joined_val) =
-                separate::join_validity(current.validity, partner_base.validity, env.scope.lineage)
-            else {
-                continue;
-            };
-            *work = work.saturating_add(u64::try_from(next_deriv.len()).unwrap_or(1));
-            let mut next_rows = Vec::with_capacity(current.rows.len() + partner_base.rows.len());
-            let mut overflowed = false;
-            for &(rp, w) in &current.rows {
-                if let Some(nw) = w.checked_mul(f_cur) {
-                    next_rows.push((rp, nw));
-                } else {
-                    overflowed = true;
-                    break;
-                }
-            }
-            for &(rp, w) in &partner_base.rows {
-                if let Some(nw) = w.checked_mul(f_part) {
-                    next_rows.push((rp, nw));
-                } else {
-                    overflowed = true;
-                    break;
-                }
-            }
-            if overflowed {
-                continue;
-            }
-            used.push(partner.base_idx);
-            improved = Some(separate::BaseInequality {
-                derivation: next_deriv,
-                rows: next_rows,
-                validity: joined_val,
-            });
-            break;
+        used.push(partner_idx);
+        if step_eff > 0.0
+            && best_overall
+                .as_ref()
+                .is_none_or(|&(b_eff, _)| step_eff > b_eff)
+        {
+            best_overall = Some((step_eff, next.clone()));
         }
-        let Some(next) = improved else {
-            break;
-        };
         current = next;
     }
 
-    (!used.is_empty()).then_some(current)
+    best_overall.map(|(_, best)| best)
 }
 
 fn continuous_penalty(
@@ -859,5 +1327,218 @@ mod tests {
                 comb.columns
             );
         }
+    }
+
+    #[test]
+    fn mir_f0_rescue_and_full_greedy_complementation_find_cut_beyond_8_vars() {
+        // 2*sum_{i=0..9} x_i + z <= 10 at x_0..x_8 = 0.528 (Upper(1)), x_9 = 0.003 (Lower(0)),
+        // z = 0.49 (Lower(0)). Without rescue, b_tilde = -8 (f_0 = 0 for divisor 2).
+        // Flipping z yields b_tilde = -9 (f_0 = 0.5) and separates sum x_i + z <= 5.
+        let mut pb2 = builder::Builder::new();
+        let mut xs2 = Vec::new();
+        for _ in 0..10 {
+            xs2.push(pb2.add_column(column::Column::binary().unwrap()).unwrap());
+        }
+        let z2 = pb2.add_column(column::Column::binary().unwrap()).unwrap();
+        let mut terms2: Vec<(column::Id, i64)> = xs2.iter().map(|&c| (c, 2)).collect();
+        terms2.push((z2, 1));
+        pb2.add_row(row::Row::at_most(
+            terms2,
+            10,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let prob2 = Arc::new(pb2.build());
+        let stores = structure::Structure::new();
+        let bin_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![bin_sides; 11];
+        let row_sides2 = vec![lp_view::BoundSides::new(
+            domain::Bounds::new(-domain::BOUND_LIMIT, 10).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        )];
+        let mut pt = vec![0.528_f64; 9];
+        pt.push(0.003_f64);
+        pt.push(0.49_f64);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob2, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides2, &pt),
+            separate::SeparationScope::root(prob2.validity(), level::Id::new(0)),
+        );
+        let bases = separate::collect_base_inequalities(&prob2, &row_sides2, prob2.validity());
+        let res = separate::mir::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected f0-rescue to separate sum x_i + z <= 5 when initial b_tilde is even"
+        );
+        for c in &res.cuts {
+            assert!(c.efficacy(&pt) >= super::MIN_EFFICACY);
+            // Verify feasibility on all {0,1}^11 points satisfying 2*sum(x)+z <= 10.
+            let mut feasible_pt = vec![0_i128; 11];
+            for k in 0..=10 {
+                feasible_pt.fill(0);
+                for slot in feasible_pt.iter_mut().take(k.min(10)) {
+                    *slot = 1;
+                }
+                if 2 * k <= 10 {
+                    assert!(c.satisfies_exact(&feasible_pt));
+                }
+                if 2 * k < 10 {
+                    if let Some(slot) = feasible_pt.get_mut(10) {
+                        *slot = 1;
+                    }
+                    assert!(c.satisfies_exact(&feasible_pt));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mir_repairs_excessive_dynamism_and_preserves_feasible_points() {
+        // 4_000_002*x0 + 4_000_002*x1 - s <= 6_000_003 (s in [0, 10]) yields raw MIR dynamism > 2M;
+        // exact tiny-term bound substitution + power-of-two coarsening repairs dynamism <= MAX_DYNAMISM.
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let s = pb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 4_000_002), (x1, 4_000_002), (s, -1)],
+            6_000_003,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let prob = Arc::new(pb.build());
+        let stores = structure::Structure::new();
+        let bin_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let s_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![bin_sides, bin_sides, s_sides];
+        let row_sides = vec![lp_view::BoundSides::new(
+            domain::Bounds::new(-domain::BOUND_LIMIT, 6_000_003).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        )];
+        // x0 = 0.8, x1 = 0.7, s = 0.0 -> 4_000_002 * 1.5 = 6_000_003 <= 6_000_003!
+        let pt = [0.8_f64, 0.7_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &pt),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let res = separate::mir::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected dynamism repair to rescue high-dynamism MIR cut"
+        );
+        for c in &res.cuts {
+            assert!(c.dynamism().is_some_and(|d| d <= super::MAX_DYNAMISM));
+            assert!(c.efficacy(&pt) >= super::MIN_EFFICACY);
+            for [x0, x1, x2] in [[0_i128, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 3_000_000]] {
+                if 4_000_002 * x0 + 4_000_002 * x1 - x2 <= 6_000_003 && x2 <= 10 {
+                    let pt_i = [x0, x1, x2];
+                    assert!(c.satisfies_exact(&pt_i));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mir_aggregation_scores_partner_scale_pairs_for_stronger_cut() {
+        // Seed r0: 2*x - 2*s <= 0 (s = 0.5 > BOUND_DIST_EPS).
+        // Partner r1 (len 2): 2*y + 2*s <= 2 gives unviolated 2*x + 2*y <= 2.
+        // Partner r2 (len 3): 2*y + 2*z + 4*s <= 3 gives 4*x + 2*y + 2*z <= 3 -> violated 2*x + y + z <= 1.
+        let mut pb = builder::Builder::new();
+        let x = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let z = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let s = pb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 2), (s, -2)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let _r1 = pb
+            .add_row(row::Row::at_most(
+                vec![(y, 2), (s, 2)],
+                2,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let _r2 = pb
+            .add_row(row::Row::at_most(
+                vec![(y, 2), (z, 2), (s, 4)],
+                3,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let stores = structure::Structure::new();
+        let bin_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 1).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let s_sides = lp_view::BoundSides::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let col_sides = vec![bin_sides, bin_sides, bin_sides, s_sides];
+        let row_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-domain::BOUND_LIMIT, 0).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-domain::BOUND_LIMIT, 2).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-domain::BOUND_LIMIT, 3).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        let pt = [0.5_f64, 0.5_f64, 0.0_f64, 0.5_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &pt),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let res = separate::mir::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected scored aggregation with partner r2 to find violated cut"
+        );
+        assert!(
+            res.cuts.iter().any(|c| {
+                c.efficacy(&pt) >= super::MIN_EFFICACY
+                    && c.proof()
+                        .as_combined()
+                        .is_some_and(|comb| comb.rows.iter().any(|(p, _)| matches!(p, cut::RowPremise::Problem { row, .. } if *row == r0)))
+            }),
+            "expected aggregated cut using r0 + r2"
+        );
     }
 }

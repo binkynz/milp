@@ -331,10 +331,11 @@ impl Postsolve {
                 && !self.records.iter().any(|listed| {
                     matches!(
                         listed,
-                        record::Record::Fixed {
-                            fixing: record::Fixing::Dominated | record::Fixing::Dual,
-                            ..
-                        }
+                        record::Record::SlackFolded { .. }
+                            | record::Record::Fixed {
+                                fixing: record::Fixing::Dominated | record::Fixing::Dual,
+                                ..
+                            }
                     )
                 })
         })

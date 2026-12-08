@@ -117,7 +117,37 @@ fn symmetry_config_defaults_and_certified_disable() {
     );
     assert!(default.search.symmetry.orbitopal.is_on());
     assert!(default.search.symmetry.lex.is_off());
-    assert!(default.search.symmetry.orbital.is_off());
+    assert!(default.search.symmetry.orbital.is_on());
+    assert_eq!(
+        default.search.symmetry.orbital_gate,
+        types::SymmetryGateMode::AnyOf {
+            min_nodes: 16,
+            min_depth: 4,
+        }
+    );
+    assert!(default.search.symmetry.orbital_backoff.enabled.is_on());
+    assert_eq!(
+        default.search.symmetry.orbital_backoff.trigger_rounds.get(),
+        8
+    );
+    assert_eq!(
+        default
+            .search
+            .symmetry
+            .orbital_backoff
+            .base_cooldown_calls
+            .get(),
+        2
+    );
+    assert_eq!(
+        default
+            .search
+            .symmetry
+            .orbital_backoff
+            .max_backoff_shift
+            .get(),
+        4
+    );
 
     let certified = config::EngineConfig::certified();
     assert!(certified.runtime.certified.is_on());
@@ -125,6 +155,10 @@ fn symmetry_config_defaults_and_certified_disable() {
     assert!(certified.search.symmetry.orbitopal.is_off());
     assert!(certified.search.symmetry.lex.is_off());
     assert!(certified.search.symmetry.orbital.is_off());
+    assert_eq!(
+        certified.search.symmetry.orbital_gate,
+        types::SymmetryGateMode::Off
+    );
 }
 
 #[test]

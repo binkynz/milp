@@ -41,6 +41,12 @@ pub(crate) struct Evaluation {
     effort: effort::Effort,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CorrectionPolicy {
+    Allow,
+    Skip,
+}
+
 // What an exact evaluation gave: the value of the rounded multipliers, the value after the
 // correction that keeps every reduced cost off a steering side, an overflow of the 384-bit sum,
 // no bound at all because a reduced cost picked a steering side, where the side's true value is
@@ -116,9 +122,31 @@ impl Evaluation {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         objective: &[(slot::Var, i64)],
     ) -> Reading {
+        self.evaluate_bound_with(
+            multipliers,
+            model,
+            (boxes, rows),
+            objective,
+            CorrectionPolicy::Allow,
+        )
+    }
+
+    // `evaluate_bound` parameterized by whether free-column correction is permitted when a
+    // reduced cost picks a steering side.
+    pub(crate) fn evaluate_bound_with(
+        &mut self,
+        multipliers: &multiplier::Multipliers,
+        model: &model::Model,
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        objective: &[(slot::Var, i64)],
+        correction: CorrectionPolicy,
+    ) -> Reading {
         self.correction = None;
         let reading = self.evaluate(multipliers, model, boxes, objective);
-        if reading != Reading::Unbounded || multipliers.lean_on_steering(model) {
+        if reading != Reading::Unbounded
+            || multipliers.lean_on_steering(model)
+            || correction == CorrectionPolicy::Skip
+        {
             return reading;
         }
 

@@ -212,10 +212,49 @@ impl Proof {
         binding: certificate::Binding,
         counters: &mut counter::Counters,
     ) -> Result<Option<value::Value>, engine::InvariantError> {
+        self.current_with(
+            model,
+            scaling,
+            state,
+            binding,
+            counters,
+            evaluation::CorrectionPolicy::Allow,
+        )
+    }
+
+    // Like `current`, skipping free-column correction and wide widening when a reduced cost picks
+    // a steering side.
+    pub(crate) fn current_direct(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        binding: certificate::Binding,
+        counters: &mut counter::Counters,
+    ) -> Result<Option<value::Value>, engine::InvariantError> {
+        self.current_with(
+            model,
+            scaling,
+            state,
+            binding,
+            counters,
+            evaluation::CorrectionPolicy::Skip,
+        )
+    }
+
+    fn current_with(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        binding: certificate::Binding,
+        counters: &mut counter::Counters,
+        correction: evaluation::CorrectionPolicy,
+    ) -> Result<Option<value::Value>, engine::InvariantError> {
         let scratch = self
             .scratch
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
-        let reading = scratch.evaluate(model, scaling, state)?;
+        let reading = scratch.evaluate_with(model, scaling, state, correction)?;
         self.current = Some(binding);
         counters.passed_bound(model.pass());
         counters.corrected(scratch.effort());
@@ -415,11 +454,21 @@ impl Evaluated {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<evaluation::Reading, engine::InvariantError> {
+        self.evaluate_with(model, scaling, state, evaluation::CorrectionPolicy::Allow)
+    }
+
+    pub(crate) fn evaluate_with(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        correction: evaluation::CorrectionPolicy,
+    ) -> Result<evaluation::Reading, engine::InvariantError> {
         let objective = model
             .objective(state.costs().objective())
             .unwrap_or_default();
 
-        self.evaluate_at(
+        self.evaluate_at_with(
             model,
             scaling,
             (
@@ -430,6 +479,7 @@ impl Evaluated {
             ),
             (state.domain().boxes(), state.rows()),
             objective,
+            correction,
         )
     }
 
@@ -445,13 +495,36 @@ impl Evaluated {
         (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
         objective: &[(slot::Var, i64)],
     ) -> Result<evaluation::Reading, engine::InvariantError> {
+        self.evaluate_at_with(
+            model,
+            scaling,
+            (exponent, duals),
+            (boxes, rows),
+            objective,
+            evaluation::CorrectionPolicy::Allow,
+        )
+    }
+
+    fn evaluate_at_with(
+        &mut self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        (exponent, duals): (i32, impl Iterator<Item = f64> + Clone),
+        (boxes, rows): (&index::Vec<slot::Var, column::Bounds>, &state::domain::Rows),
+        objective: &[(slot::Var, i64)],
+        correction: evaluation::CorrectionPolicy,
+    ) -> Result<evaluation::Reading, engine::InvariantError> {
         self.reading = None;
         self.multipliers.round(scaling, exponent, duals)?;
         self.multipliers.clamp(model)?;
 
-        let reading =
-            self.evaluation
-                .evaluate_bound(&self.multipliers, model, (boxes, rows), objective);
+        let reading = self.evaluation.evaluate_bound_with(
+            &self.multipliers,
+            model,
+            (boxes, rows),
+            objective,
+            correction,
+        );
         self.reading = Some(reading);
         Ok(reading)
     }

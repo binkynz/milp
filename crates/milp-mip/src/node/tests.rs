@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use milp_core::model::{builder, column, level, row};
+use milp_core::model::{builder, column, level, row, value as model_value};
 use milp_core::space::node as space_node;
 use milp_core::{clock, domain};
 use milp_exact::number;
-use milp_lp::structure;
+use milp_lp::{node as lp_node, structure};
 use milp_presolve::postsolve;
 
 use crate::config::{self, types};
@@ -65,6 +65,7 @@ fn unified_node_step_solves_and_branches_root_node() {
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: None,
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -195,6 +196,7 @@ fn fallback_or_pause_resolves_all_fixed_integer_node_instead_of_looping() {
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: None,
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -274,6 +276,7 @@ fn integral_node_with_rejection_and_unfixed_integers_branches_instead_of_fathomi
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: Some(&inc_bound),
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -394,6 +397,7 @@ fn infeasible_node_step_emits_short_farkas_clause() {
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: None,
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -527,6 +531,7 @@ fn tighten_node_domain_records_per_decision_level_trail_depths() {
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: None,
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -701,6 +706,7 @@ fn run_node_step_polishes_near_zero_gap_non_dyadic_basis_and_closes_dominated() 
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: Some(&inc_bound),
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -736,6 +742,7 @@ fn run_node_step_polishes_near_zero_gap_non_dyadic_basis_and_closes_dominated() 
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: Some(&inc_bound),
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -821,6 +828,7 @@ fn evaluate_integral_node_polishes_bound_for_newly_found_incumbent() {
             global_fixings: &shared.tree.global_fixings,
             incumbent_bound: None,
             topology: node::ExecutionTopology::SingleWorker,
+            nodes_processed: 0,
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Whole,
@@ -858,4 +866,225 @@ fn evaluate_integral_node_polishes_bound_for_newly_found_incumbent() {
         }
         _ => panic!("expected IntegralAccepted with closed children"),
     }
+}
+
+fn unsolved_budget(bound: Option<(i128, i128)>) -> lp_node::NodeOutcome {
+    let safe_bound = bound.map(|(n, d)| number::Rational::new(n, d).unwrap());
+    let safe_value = bound.and_then(|(n, d)| model_value::Value::ratio(n, d));
+
+    lp_node::NodeOutcome::Unsolved {
+        cause: lp_node::NodeUnsolvedCause::Budget,
+        safe_bound,
+        safe_value,
+    }
+}
+
+#[test]
+fn chunk_bound_tracker_retains_monotonic_best_across_refused_and_weaker_chunks() {
+    // Sequence: certified (10) -> certified (3043/2) -> refused (None) -> weaker (1500) ->
+    // final refused (None) must return 3043/2.
+    let mut tracker = eval::ChunkBoundTracker::default();
+    tracker.record(&unsolved_budget(Some((10, 1))));
+    tracker.record(&unsolved_budget(Some((3043, 2))));
+    tracker.record(&unsolved_budget(None));
+    tracker.record(&unsolved_budget(Some((1500, 1))));
+    let final_refused = lp_node::NodeOutcome::Unsolved {
+        cause: lp_node::NodeUnsolvedCause::Budget,
+        safe_bound: None,
+        safe_value: None,
+    };
+    tracker.record(&final_refused);
+
+    let out = tracker.finalize(
+        final_refused,
+        eval::ReducedCostBoundPairing::PreserveWhenPresent,
+    );
+    match out {
+        lp_node::NodeOutcome::Unsolved {
+            cause: lp_node::NodeUnsolvedCause::Budget,
+            safe_bound,
+            safe_value,
+        } => {
+            assert_eq!(safe_bound, Some(number::Rational::new(3043, 2).unwrap()));
+            assert_eq!(safe_value, model_value::Value::ratio(3043, 2));
+        }
+        other => panic!("expected Unsolved with retained 3043/2 bound, got {other:?}"),
+    }
+
+    // Cancelled final chunk also retains the earlier certified bound.
+    let mut cancel_tracker = eval::ChunkBoundTracker::default();
+    cancel_tracker.record(&unsolved_budget(Some((19811, 10))));
+    let cancelled = lp_node::NodeOutcome::Unsolved {
+        cause: lp_node::NodeUnsolvedCause::Cancelled,
+        safe_bound: None,
+        safe_value: None,
+    };
+    cancel_tracker.record(&cancelled);
+    match cancel_tracker.finalize(cancelled, eval::ReducedCostBoundPairing::MonotonicAll) {
+        lp_node::NodeOutcome::Unsolved {
+            cause: lp_node::NodeUnsolvedCause::Cancelled,
+            safe_bound,
+            safe_value,
+        } => {
+            assert_eq!(safe_bound, Some(number::Rational::new(19811, 10).unwrap()));
+            assert_eq!(safe_value, model_value::Value::ratio(19811, 10));
+        }
+        other => panic!("expected Cancelled with retained 19811/10 bound, got {other:?}"),
+    }
+
+    // Optimal with safe_bound: None recovers best_unsolved, while Optimal with non-empty
+    // reduced_costs preserves its own safe_bound under PreserveWhenPresent.
+    let mut opt_none_tracker = eval::ChunkBoundTracker::default();
+    opt_none_tracker.record(&unsolved_budget(Some((15, 1))));
+    let opt_none = lp_node::NodeOutcome::Optimal {
+        objective_approx: 15.0,
+        safe_bound: None,
+        safe_value: None,
+        primals_approx: Vec::new(),
+        reduced_costs: Vec::new(),
+    };
+    match opt_none_tracker.finalize(opt_none, eval::ReducedCostBoundPairing::PreserveWhenPresent) {
+        lp_node::NodeOutcome::Optimal {
+            safe_bound,
+            safe_value,
+            ..
+        } => {
+            assert_eq!(safe_bound, Some(number::Rational::from(15)));
+            assert_eq!(safe_value, model_value::Value::ratio(15, 1));
+        }
+        other => panic!("expected Optimal with retained bound, got {other:?}"),
+    }
+
+    let mut rc_tracker = eval::ChunkBoundTracker::default();
+    rc_tracker.record(&unsolved_budget(Some((16, 1))));
+    let opt_with_rc = lp_node::NodeOutcome::Optimal {
+        objective_approx: 15.0,
+        safe_bound: Some(number::Rational::from(15)),
+        safe_value: model_value::Value::ratio(15, 1),
+        primals_approx: Vec::new(),
+        reduced_costs: vec![lp_node::SafeReducedCost::new(
+            column::Id::new(0),
+            number::Rational::from(2),
+        )],
+    };
+    match rc_tracker.clone().finalize(
+        opt_with_rc.clone(),
+        eval::ReducedCostBoundPairing::PreserveWhenPresent,
+    ) {
+        lp_node::NodeOutcome::Optimal { safe_bound, .. } => {
+            assert_eq!(safe_bound, Some(number::Rational::from(15)));
+        }
+        other => panic!("expected Optimal preserving reduced-cost bound, got {other:?}"),
+    }
+    match rc_tracker.finalize(opt_with_rc, eval::ReducedCostBoundPairing::MonotonicAll) {
+        lp_node::NodeOutcome::Optimal { safe_bound, .. } => {
+            assert_eq!(safe_bound, Some(number::Rational::from(16)));
+        }
+        other => panic!("expected Optimal upgrading under MonotonicAll, got {other:?}"),
+    }
+}
+
+#[test]
+fn corrector_throttle_cadence_backs_off_deterministically_on_expensive_refusals() {
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let mut throttle = eval::CorrectorThrottle::new();
+
+    // Chunk 0 always uses Each; zero correction work keeps stride 1.
+    assert_eq!(
+        throttle.policy_for_chunk(eval::FinalChunk::No),
+        lp_node::BoundEvaluationPolicy::Each
+    );
+    let m0 = eval::CorrectorThrottle::snapshot_clock(&clk);
+    clk.record(clock::CounterFamily::Engine, 100_000);
+    throttle.finish_chunk(
+        lp_node::BoundEvaluationPolicy::Each,
+        &unsolved_budget(Some((10, 1))),
+        m0,
+        &clk,
+    );
+
+    // Chunk 1 uses Each; cheap succeeding correction (corr <= simplex) keeps stride 1.
+    assert_eq!(
+        throttle.policy_for_chunk(eval::FinalChunk::No),
+        lp_node::BoundEvaluationPolicy::Each
+    );
+    let m1 = eval::CorrectorThrottle::snapshot_clock(&clk);
+    clk.record(clock::CounterFamily::Engine, 100_000);
+    clk.record(clock::CounterFamily::Correction384, 5_000);
+    throttle.finish_chunk(
+        lp_node::BoundEvaluationPolicy::Each,
+        &unsolved_budget(Some((20, 1))),
+        m1,
+        &clk,
+    );
+
+    // Chunk 2 uses Each and hits expensive refusal -> backs off to stride 4 (chunks 3,4,5 Direct).
+    assert_eq!(
+        throttle.policy_for_chunk(eval::FinalChunk::No),
+        lp_node::BoundEvaluationPolicy::Each
+    );
+    let m2 = eval::CorrectorThrottle::snapshot_clock(&clk);
+    clk.record(clock::CounterFamily::Engine, 100_000);
+    clk.record(clock::CounterFamily::Correction384, 20_000_000);
+    throttle.finish_chunk(
+        lp_node::BoundEvaluationPolicy::Each,
+        &unsolved_budget(None),
+        m2,
+        &clk,
+    );
+
+    for chunk in 3..6 {
+        assert_eq!(
+            throttle.policy_for_chunk(eval::FinalChunk::No),
+            lp_node::BoundEvaluationPolicy::Direct,
+            "chunk {chunk} must use Direct"
+        );
+        // Final pivot-cap chunk always overrides throttling to Each.
+        assert_eq!(
+            throttle.policy_for_chunk(eval::FinalChunk::Yes),
+            lp_node::BoundEvaluationPolicy::Each
+        );
+        let m = eval::CorrectorThrottle::snapshot_clock(&clk);
+        clk.record(clock::CounterFamily::Engine, 100_000);
+        throttle.finish_chunk(
+            lp_node::BoundEvaluationPolicy::Direct,
+            &unsolved_budget(None),
+            m,
+            &clk,
+        );
+    }
+
+    // Chunk 6 probes Each again; another refusal doubles stride to 8 (chunks 7..13 Direct).
+    assert_eq!(
+        throttle.policy_for_chunk(eval::FinalChunk::No),
+        lp_node::BoundEvaluationPolicy::Each
+    );
+    let m6 = eval::CorrectorThrottle::snapshot_clock(&clk);
+    clk.record(clock::CounterFamily::Engine, 100_000);
+    clk.record(clock::CounterFamily::Correction384, 20_000_000);
+    throttle.finish_chunk(
+        lp_node::BoundEvaluationPolicy::Each,
+        &unsolved_budget(None),
+        m6,
+        &clk,
+    );
+    for chunk in 7..14 {
+        assert_eq!(
+            throttle.policy_for_chunk(eval::FinalChunk::No),
+            lp_node::BoundEvaluationPolicy::Direct,
+            "chunk {chunk} must use Direct"
+        );
+        let m = eval::CorrectorThrottle::snapshot_clock(&clk);
+        clk.record(clock::CounterFamily::Engine, 100_000);
+        throttle.finish_chunk(
+            lp_node::BoundEvaluationPolicy::Direct,
+            &unsolved_budget(None),
+            m,
+            &clk,
+        );
+    }
+    assert_eq!(
+        throttle.policy_for_chunk(eval::FinalChunk::No),
+        lp_node::BoundEvaluationPolicy::Each
+    );
 }

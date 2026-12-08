@@ -4,7 +4,7 @@ use crate::dual::{iteration, pricing, pricing_account as account};
 use crate::engine::{self, basis, cut, settings, tests};
 use crate::index::Key as _;
 use crate::model::{
-    column, objective, row, term, {fixture, generator},
+    builder, column, objective, row, term, {fixture, generator},
 };
 use crate::{bound, solve};
 
@@ -906,4 +906,84 @@ fn snapshot_and_restore_preserve_crossover_arms_and_statistics() {
     assert_eq!(barred.crossover_snapshot(), barred_before);
     assert_eq!(barred.dual().pricing().mode(), pricing::Mode::Dse);
     let _ = account::PricingArm::Dse;
+}
+
+#[test]
+fn bound_direct_matches_each_on_boxed_and_skips_correction_on_steered() {
+    let mut boxed_each = engine();
+    let mut boxed_direct = engine();
+    let req = |bound| solve::Request {
+        budget: solve::Budget {
+            pivots: solve::Pivots::new(5),
+        },
+        cutoff: None,
+        bound,
+    };
+    let each_out = match boxed_each.solve(req(solve::Bound::Each)).unwrap() {
+        solve::Outcome::Unsolved(u) => u,
+        other => panic!("expected unsolved on boxed each, got {other:?}"),
+    };
+    let direct_out = match boxed_direct.solve(req(solve::Bound::Direct)).unwrap() {
+        solve::Outcome::Unsolved(u) => u,
+        other => panic!("expected unsolved on boxed direct, got {other:?}"),
+    };
+    assert_eq!(each_out, direct_out);
+    assert!(each_out.bound.is_some());
+    assert_eq!(boxed_each.counters(), boxed_direct.counters());
+
+    // Build a feasible steered LP whose equality constraint on a steering column requires a
+    // non-dyadic dual multiplier (1/3), forcing Evaluation::evaluate to refuse while
+    // Corrector::bound recovers the exact dual bound, and leave enough violated boxed rows that
+    // the 4-pivot chunk ends Unsolved.
+    let mut b = builder::Builder::new();
+    let w = b
+        .steered(fixture::bounds(-(1 << 30), 1 << 30), column::Steering::BOTH)
+        .unwrap();
+    let x0 = b.column(fixture::bounds(0, 4)).unwrap();
+    b.row(fixture::terms([(w, 3), (x0, 1)]), row::Range::Equal(0))
+        .unwrap();
+    let mut blocks = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let u = b.column(fixture::bounds(0, 4)).unwrap();
+        let v = b.column(fixture::bounds(0, 4)).unwrap();
+        b.row(fixture::terms([(u, 1), (v, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        blocks.push((u, v));
+    }
+    let costs = [(w, 1), (x0, 1)]
+        .into_iter()
+        .chain(blocks.iter().flat_map(|&(u, v)| [(u, 2), (v, 3)]));
+    let (b, _) = b.objective(fixture::terms(costs)).unwrap();
+    let model = Arc::new(b.build());
+
+    let mut steered_each = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+    let mut steered_direct = engine::Engine::new(Arc::clone(&model), settings::Settings::default());
+    let s_req = |bound| solve::Request {
+        budget: solve::Budget {
+            pivots: solve::Pivots::new(4),
+        },
+        cutoff: None,
+        bound,
+    };
+    let se = match steered_each.solve(s_req(solve::Bound::Each)).unwrap() {
+        solve::Outcome::Unsolved(u) => u,
+        other => panic!("expected unsolved on steered each, got {other:?}"),
+    };
+    let sd = match steered_direct.solve(s_req(solve::Bound::Direct)).unwrap() {
+        solve::Outcome::Unsolved(u) => u,
+        other => panic!("expected unsolved on steered direct, got {other:?}"),
+    };
+    assert_eq!(
+        steered_each.counters().pivots,
+        steered_direct.counters().pivots
+    );
+    assert_eq!(steered_direct.diagnostics().exact.corrections_tried, 0);
+    assert_eq!(steered_direct.counters().touched.correction.integer, 0);
+    assert_eq!(steered_direct.counters().touched.correction.fraction, 0);
+    assert_eq!(steered_direct.counters().touched.widened.integer, 0);
+    assert!(se.bound.is_some());
+    assert_eq!(sd.bound, None);
+
+    // Asking on-demand afterwards recovers the exact corrected bound identical to Bound::Each.
+    assert_eq!(steered_direct.bound().unwrap(), se.bound);
 }

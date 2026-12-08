@@ -531,10 +531,10 @@ impl Presolve {
             }
 
             // 5. Substitutions + column-stage reductions + final clean pass.
-            if trigger_state.equalities == pass::EqualityPresence::Present
+            if trigger_state.live_rows == pass::LiveRowPresence::Present
                 && scheduler.begin_pass(scheduler::PassKind::DoubletonSubstitute, round_enforce)
             {
-                let res = substitute::run(&mut working, scheduler, cancel);
+                let res = substitute::run(&mut working, acceptance, scheduler, cancel);
                 let throttled = scheduler.is_pass_throttled();
                 scheduler.end_pass();
                 match res {
@@ -859,6 +859,7 @@ pub(crate) fn tally_counts(
             }
             record::Record::Substituted { .. }
             | record::Record::ScaledSubstituted { .. }
+            | record::Record::SlackFolded { .. }
             | record::Record::BoundSubstituted { .. } => {
                 counts.columns.substituted = counts.columns.substituted.saturating_add(1);
             }

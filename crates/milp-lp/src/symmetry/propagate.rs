@@ -58,6 +58,19 @@ pub enum SymmetryOutcome {
     Pruned,
 }
 
+/// Per-component execution summary recorded by [`propagate_symmetry_with_statuses`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ComponentStepStatus {
+    /// Component did not run (clean, gated at depth 0, or propagation work budget exhausted).
+    #[default]
+    Skipped,
+    /// Component ran and yielded zero bound tightenings and no pruning conflict.
+    ZeroYield,
+    /// Component ran and produced one or more bound tightenings or proved pruning.
+    Productive,
+}
+
 /// Inputs passed to [`propagate_symmetry`] describing the current node's bounds and history.
 #[non_exhaustive]
 pub struct PropagationContext<'a> {
@@ -131,6 +144,33 @@ pub fn propagate_symmetry_with_work(
     work_bounds: &mut [domain::Bounds],
     ctx: &PropagationContext<'_>,
 ) -> (SymmetryOutcome, u64) {
+    propagate_symmetry_inner(model, work_bounds, ctx, None)
+}
+
+/// Applies symmetry propagation like [`propagate_symmetry_with_work`] and writes per-component
+/// execution statuses into `statuses` (resized to `model.component_count()`).
+///
+/// Updates `work_bounds` in place for all valid tightenings emitted in [`SymmetryOutcome::Narrowed`].
+#[must_use]
+pub fn propagate_symmetry_with_statuses(
+    model: &factors::SymmetryModel,
+    work_bounds: &mut [domain::Bounds],
+    ctx: &PropagationContext<'_>,
+    statuses: &mut Vec<ComponentStepStatus>,
+) -> (SymmetryOutcome, u64) {
+    propagate_symmetry_inner(model, work_bounds, ctx, Some(statuses))
+}
+
+fn propagate_symmetry_inner(
+    model: &factors::SymmetryModel,
+    work_bounds: &mut [domain::Bounds],
+    ctx: &PropagationContext<'_>,
+    mut statuses: Option<&mut Vec<ComponentStepStatus>>,
+) -> (SymmetryOutcome, u64) {
+    if let Some(st) = statuses.as_deref_mut() {
+        st.resize(model.component_count(), ComponentStepStatus::Skipped);
+        st.fill(ComponentStepStatus::Skipped);
+    }
     if model.is_empty() || ctx.work_cap == 0 {
         return (SymmetryOutcome::Unchanged, 0);
     }
@@ -168,6 +208,7 @@ pub fn propagate_symmetry_with_work(
             if ctx.depth == 0 {
                 continue;
             }
+            let emitted_before = emitted.len();
             let view = OrbitalComponentView {
                 model,
                 comp_idx,
@@ -177,7 +218,15 @@ pub fn propagate_symmetry_with_work(
                 col_gen_offsets,
                 col_gen_edges,
             };
-            if propagate_orbital(&view, work_bounds, ctx, &mut emitted, &mut ops) {
+            let conflict = propagate_orbital(&view, work_bounds, ctx, &mut emitted, &mut ops);
+            if let Some(slot) = statuses.as_deref_mut().and_then(|s| s.get_mut(comp_idx)) {
+                *slot = if conflict || emitted.len() > emitted_before {
+                    ComponentStepStatus::Productive
+                } else {
+                    ComponentStepStatus::ZeroYield
+                };
+            }
+            if conflict {
                 return (SymmetryOutcome::Pruned, ops);
             }
             continue;
@@ -192,6 +241,7 @@ pub fn propagate_symmetry_with_work(
             break;
         }
 
+        let emitted_before = emitted.len();
         let conflict = match &comp.method {
             factors::ComponentMethod::Orbitopal(spec) => propagate_orbitopal(
                 spec,
@@ -211,6 +261,13 @@ pub fn propagate_symmetry_with_work(
             ),
             factors::ComponentMethod::Orbital { .. } => false,
         };
+        if let Some(slot) = statuses.as_deref_mut().and_then(|s| s.get_mut(comp_idx)) {
+            *slot = if (conflict && ctx.depth >= 1) || emitted.len() > emitted_before {
+                ComponentStepStatus::Productive
+            } else {
+                ComponentStepStatus::ZeroYield
+            };
+        }
         if conflict && ctx.depth >= 1 {
             return (SymmetryOutcome::Pruned, ops);
         }

@@ -151,10 +151,19 @@ impl<'e> Run<'e> {
         // proved more than the iterate the solve stops at: the larger of the two is the bound,
         // and a held one leaves no multipliers behind, since the scratch holds the iterate's.
         let bound = match request.bound {
-            solve::Bound::Each => {
-                let current =
+            solve::Bound::Each | solve::Bound::Direct => {
+                let current = if request.bound == solve::Bound::Each {
                     self.proof
-                        .current(model, scaling, self.state, self.binding, self.counters)?;
+                        .current(model, scaling, self.state, self.binding, self.counters)?
+                } else {
+                    self.proof.current_direct(
+                        model,
+                        scaling,
+                        self.state,
+                        self.binding,
+                        self.counters,
+                    )?
+                };
                 let (value, held) = retry::Held::better(current, self.dual.held(self.binding));
                 if held {
                     self.proof.unbind();

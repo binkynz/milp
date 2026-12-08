@@ -126,6 +126,7 @@ impl node::NodeLp {
         .with_cutoff(request.cutoff)
         .with_bound(match request.bound_policy {
             node::BoundEvaluationPolicy::Each => simplex_solve::Bound::Each,
+            node::BoundEvaluationPolicy::Direct => simplex_solve::Bound::Direct,
             node::BoundEvaluationPolicy::OnDemand => simplex_solve::Bound::Asked,
         });
         let classified = {

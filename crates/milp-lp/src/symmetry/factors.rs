@@ -229,6 +229,28 @@ impl SymmetryModel {
                 if spec.prefix_all_packing.first().copied().unwrap_or(false)
         )
     }
+
+    /// Returns `true` when component `comp_idx` uses dynamic orbital propagation.
+    #[must_use]
+    pub fn is_orbital_component(&self, comp_idx: usize) -> bool {
+        matches!(
+            self.components.get(comp_idx).map(|c| &c.method),
+            Some(ComponentMethod::Orbital { .. })
+        )
+    }
+
+    /// Returns the canonical branching side (`Upper` or `Lower`) if `comp_idx` uses dynamic
+    /// orbital propagation, or `None` otherwise.
+    #[must_use]
+    pub fn orbital_branch_side(&self, comp_idx: usize) -> Option<domain::Side> {
+        match self.components.get(comp_idx).map(|c| &c.method) {
+            Some(ComponentMethod::Orbital { direction, .. }) => Some(match direction {
+                OrbitalDirection::Upper => domain::Side::Upper,
+                OrbitalDirection::Lower => domain::Side::Lower,
+            }),
+            _ => None,
+        }
+    }
 }
 
 struct ComponentFactorEnv<'a> {

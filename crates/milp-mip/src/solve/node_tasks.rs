@@ -406,6 +406,7 @@ fn execute_node_step_once(
                 barrier::EpochConcurrency::Parallel => node::ExecutionTopology::Parallel,
                 barrier::EpochConcurrency::Inline => node::ExecutionTopology::SingleWorker,
             },
+            nodes_processed: view.snapshot.metrics.nodes_processed(),
         },
         limits: node::NodeRunLimits {
             slice_mode: node::SliceMode::Chunked,

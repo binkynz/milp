@@ -289,6 +289,7 @@ impl config::SymmetryConfig {
             orbitopal: types::FeatureSwitch::Off,
             lex: types::FeatureSwitch::Off,
             orbital: types::FeatureSwitch::Off,
+            orbital_gate: types::SymmetryGateMode::Off,
             ..Self::default()
         }
     }

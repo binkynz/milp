@@ -142,6 +142,9 @@ impl Default for NodeSolveRequest {
 pub enum BoundEvaluationPolicy {
     /// Evaluate the exact safe dual bound before returning [`NodeOutcome::Unsolved`].
     Each,
+    /// Evaluate only direct dyadic safe bounds on [`NodeOutcome::Unsolved`] without running
+    /// free-column correction or wide widening passes.
+    Direct,
     /// Defer exact dual-bound evaluation on [`NodeOutcome::Unsolved`].
     OnDemand,
 }

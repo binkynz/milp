@@ -498,6 +498,17 @@ impl Default for config::ConflictWorkCaps {
     }
 }
 
+impl Default for config::SymmetryBackoffConfig {
+    fn default() -> Self {
+        Self {
+            enabled: types::FeatureSwitch::On,
+            trigger_rounds: const_round_cap(8),
+            base_cooldown_calls: const_round_cap(2),
+            max_backoff_shift: const_shift_cap(4),
+        }
+    }
+}
+
 impl Default for config::SymmetryConfig {
     fn default() -> Self {
         Self {
@@ -508,7 +519,9 @@ impl Default for config::SymmetryConfig {
             max_generators: const_pos_capacity(128),
             orbitopal: types::FeatureSwitch::On,
             lex: types::FeatureSwitch::Off,
-            orbital: types::FeatureSwitch::Off,
+            orbital: types::FeatureSwitch::On,
+            orbital_gate: types::SymmetryGateMode::default(),
+            orbital_backoff: config::SymmetryBackoffConfig::default(),
         }
     }
 }

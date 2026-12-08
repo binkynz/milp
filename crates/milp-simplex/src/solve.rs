@@ -99,6 +99,9 @@ impl From<Pivots> for u32 {
 pub enum Bound {
     /// Evaluate the exact safe dual bound before returning and populate [`Unsolved::bound`].
     Each,
+    /// Evaluate only the direct dyadic safe dual bound on [`Outcome::Unsolved`] without running
+    /// free-column correction or wide widening passes.
+    Direct,
     /// Leave [`Unsolved::bound`] as `None`; callers may evaluate it on demand via
     /// [`engine::Engine::bound`] or defer it via [`engine::Engine::defer_bound`].
     Asked,

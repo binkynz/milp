@@ -5,16 +5,16 @@ use std::sync::atomic::AtomicBool;
 use num_traits::ToPrimitive as _;
 
 use milp_core::clock;
-use milp_core::model::{column, level, problem, row};
+use milp_core::model::{column, level, problem, row, value as model_value};
 use milp_core::space::{lazy, point, validity};
 use milp_cuts::{cut, scheduler};
 use milp_exact::number;
 use milp_lp::{basis, completion, node as lp_node, solver, symmetry as lp_symmetry};
 use milp_presolve::postsolve;
 
-use crate::config::types;
+use crate::config::{self, types};
 use crate::metrics;
-use crate::node::{self, candidate, reduced_costs, spawn, state, store, trail, worker};
+use crate::node::{self, candidate, spawn, state, store, trail, worker};
 
 pub(crate) fn is_exact_integral_rejection(
     certified: types::CertifiedMode,
@@ -533,16 +533,26 @@ pub(crate) fn fathom_round_outcome_summary(
     )
 }
 
-/// Populates worker symmetry scratch buffers and dirty component flags for the active node.
+/// Populates worker symmetry scratch buffers, orbital gating, and dirty component flags for the
+/// active node.
 ///
 /// Returns `false` when no symmetry component can possibly fire at this node.
 pub(crate) fn prepare_symmetry_inputs(
     sym_model: &lp_symmetry::SymmetryModel,
-    spec_ctx: &state::LevelContext,
-    global_fixings: &[reduced_costs::GlobalFixing],
+    spec: &node::NodeRunSpec<'_>,
     node: &store::NodeRecord,
     worker: &mut worker::WorkerState,
 ) -> bool {
+    let nodes_processed = spec
+        .shared
+        .nodes_processed
+        .saturating_add(worker.pending.metrics.tree.processed);
+    let sym_cfg = &spec.cfg.search.symmetry;
+    let orbital_allowed = sym_cfg.orbital.is_on()
+        && sym_cfg
+            .orbital_gate
+            .allows(nodes_processed, node.tree.depth);
+
     let worker::WorkerRelaxation {
         ref trail,
         ref mut symmetry_scratch,
@@ -551,8 +561,17 @@ pub(crate) fn prepare_symmetry_inputs(
 
     let num_comps = sym_model.component_count();
     symmetry_scratch.dirty_components.resize(num_comps, false);
+    symmetry_scratch
+        .orbital_canonical_touched
+        .resize(num_comps, false);
+    symmetry_scratch.orbital_canonical_touched.fill(false);
+    symmetry_scratch
+        .component_backoff
+        .resize(num_comps, worker::ComponentBackoff::default());
     if node.tree.depth == 0 {
-        symmetry_scratch.dirty_components.fill(true);
+        for (idx, flag) in symmetry_scratch.dirty_components.iter_mut().enumerate() {
+            *flag = !sym_model.is_orbital_component(idx);
+        }
     } else {
         for (idx, flag) in symmetry_scratch.dirty_components.iter_mut().enumerate() {
             *flag = sym_model.is_packing_orbitopal_component(idx);
@@ -564,26 +583,34 @@ pub(crate) fn prepare_symmetry_inputs(
         symmetry_scratch
             .branch_deltas
             .push((d.column, d.side, d.value));
-        if let Some(comp_idx) = sym_model.component_index_of(d.column)
-            && let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx)
-        {
-            *slot = true;
+        if let Some(comp_idx) = sym_model.component_index_of(d.column) {
+            if let Some(canon_side) = sym_model.orbital_branch_side(comp_idx) {
+                if d.side == canon_side
+                    && let Some(slot) = symmetry_scratch.orbital_canonical_touched.get_mut(comp_idx)
+                {
+                    *slot = true;
+                }
+            } else if let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx) {
+                *slot = true;
+            }
         }
     }
 
     symmetry_scratch.active_fixings.clear();
-    for fixing in global_fixings {
+    for fixing in spec.shared.global_fixings {
         if fixing
             .validity
             .reach()
-            .holds_at(spec_ctx.objective.active_level)
+            .holds_at(spec.ctx.objective.active_level)
             && fixing.validity.region() == validity::Region::Global
             && let Some(comp_idx) = sym_model.component_index_of(fixing.column)
         {
             symmetry_scratch
                 .active_fixings
                 .push((fixing.column, fixing.side, fixing.value));
-            if let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx) {
+            if !sym_model.is_orbital_component(comp_idx)
+                && let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx)
+            {
                 *slot = true;
             }
         }
@@ -592,6 +619,7 @@ pub(crate) fn prepare_symmetry_inputs(
     symmetry_scratch.extra_stabilized.clear();
     for entry in trail.entries() {
         if let Some(comp_idx) = sym_model.component_index_of(entry.column)
+            && !sym_model.is_orbital_component(comp_idx)
             && let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx)
         {
             *slot = true;
@@ -606,6 +634,30 @@ pub(crate) fn prepare_symmetry_inputs(
             )
         {
             symmetry_scratch.extra_stabilized.push(entry.column);
+        }
+    }
+
+    if orbital_allowed {
+        let backoff_enabled = sym_cfg.orbital_backoff.enabled.is_on();
+        for comp_idx in 0..num_comps {
+            if !symmetry_scratch
+                .orbital_canonical_touched
+                .get(comp_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if backoff_enabled
+                && let Some(backoff) = symmetry_scratch.component_backoff.get_mut(comp_idx)
+                && backoff.cooldown_remaining > 0
+            {
+                backoff.cooldown_remaining = backoff.cooldown_remaining.saturating_sub(1);
+                continue;
+            }
+            if let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx) {
+                *slot = true;
+            }
         }
     }
 
@@ -635,4 +687,287 @@ pub(crate) fn prepare_symmetry_inputs(
     }
 
     true
+}
+
+/// Minimum deterministic chunk stride after an expensive or refused free-column correction.
+const MIN_CORRECTOR_STRIDE: u32 = 4;
+/// Maximum deterministic chunk stride under repeated free-column correction refusals.
+const MAX_CORRECTOR_STRIDE: u32 = 16;
+
+/// Indicates whether a chunk is the final pivot-cap chunk of an LP relaxation loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinalChunk {
+    No,
+    Yes,
+}
+
+impl FinalChunk {
+    /// Converts a boolean final-chunk indicator into [`FinalChunk`].
+    #[must_use]
+    pub(crate) const fn from_last(is_last: bool) -> Self {
+        if is_last { Self::Yes } else { Self::No }
+    }
+}
+
+/// Policy controlling whether [`ChunkBoundTracker::finalize`] must preserve `Optimal`'s own
+/// `safe_bound` when `reduced_costs` is non-empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReducedCostBoundPairing {
+    /// Preserve `Optimal`'s own `safe_bound` whenever `reduced_costs` is non-empty.
+    PreserveWhenPresent,
+    /// Upgrade `Optimal.safe_bound` monotonically across all chunk bounds.
+    MonotonicAll,
+}
+
+/// Accumulates the monotonic best `(safe_bound, safe_value)` across intermediate `Unsolved` LP
+/// chunks so a later `Reading::Refused(Steering)` or `Cancelled` chunk never discards an earlier
+/// certified dual bound.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChunkBoundTracker {
+    best_unsolved: Option<(number::Rational, Option<model_value::Value>)>,
+}
+
+impl ChunkBoundTracker {
+    /// Records `outcome`'s certified `safe_bound` if it is `Unsolved` and strictly tighter than the
+    /// best bound recorded so far.
+    pub(crate) fn record(&mut self, outcome: &lp_node::NodeOutcome) {
+        if let lp_node::NodeOutcome::Unsolved {
+            safe_bound: Some(sb),
+            safe_value,
+            ..
+        } = outcome
+        {
+            let upgrade = match &self.best_unsolved {
+                None => true,
+                Some((best_sb, best_sv)) => {
+                    should_upgrade_bound(Some(best_sb), *best_sv, sb, *safe_value)
+                }
+            };
+            if upgrade {
+                self.best_unsolved = Some((sb.clone(), *safe_value));
+            }
+        }
+    }
+
+    /// Ensures the terminal chunk `outcome` retains the monotonic best `(safe_bound, safe_value)`
+    /// seen across earlier `Unsolved` chunks.
+    #[must_use]
+    pub(crate) fn finalize(
+        self,
+        mut outcome: lp_node::NodeOutcome,
+        pairing: ReducedCostBoundPairing,
+    ) -> lp_node::NodeOutcome {
+        let Some((best_sb, best_sv)) = self.best_unsolved else {
+            return outcome;
+        };
+        match &mut outcome {
+            lp_node::NodeOutcome::Unsolved {
+                safe_bound,
+                safe_value,
+                ..
+            } => {
+                if should_upgrade_bound(safe_bound.as_ref(), *safe_value, &best_sb, best_sv) {
+                    *safe_bound = Some(best_sb);
+                    *safe_value = best_sv;
+                }
+            }
+            lp_node::NodeOutcome::Optimal {
+                safe_bound,
+                safe_value,
+                reduced_costs,
+                ..
+            } => {
+                let can_replace = match pairing {
+                    ReducedCostBoundPairing::MonotonicAll => true,
+                    ReducedCostBoundPairing::PreserveWhenPresent => {
+                        safe_bound.is_none() || reduced_costs.is_empty()
+                    }
+                };
+                if can_replace
+                    && should_upgrade_bound(safe_bound.as_ref(), *safe_value, &best_sb, best_sv)
+                {
+                    *safe_bound = Some(best_sb);
+                    *safe_value = best_sv;
+                }
+            }
+            lp_node::NodeOutcome::Infeasible { .. } | lp_node::NodeOutcome::Cutoff { .. } => {}
+            _ => {}
+        }
+
+        outcome
+    }
+}
+
+const fn should_upgrade_bound_value(
+    cur_val: Option<model_value::Value>,
+    cand_val: Option<model_value::Value>,
+) -> bool {
+    cur_val.is_none() && cand_val.is_some()
+}
+
+fn should_upgrade_bound(
+    cur: Option<&number::Rational>,
+    cur_val: Option<model_value::Value>,
+    cand: &number::Rational,
+    cand_val: Option<model_value::Value>,
+) -> bool {
+    match cur {
+        None => true,
+        Some(existing) => {
+            cand > existing || (cand == existing && should_upgrade_bound_value(cur_val, cand_val))
+        }
+    }
+}
+
+/// Snapshot of deterministic cumulative work before running one LP chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChunkWorkMark {
+    total_raw: u64,
+    correction_raw: u64,
+}
+
+/// Deterministic cadence controller throttling expensive free-column correction (`Corrector::bound`)
+/// across unfinished LP chunks without inspecting wall clock or remaining budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CorrectorThrottle {
+    chunk_index: u32,
+    next_full_chunk: u32,
+    stride: u32,
+}
+
+impl Default for CorrectorThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CorrectorThrottle {
+    /// Creates a fresh throttle evaluating full correction on chunk `0` with initial stride `1`.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            chunk_index: 0,
+            next_full_chunk: 0,
+            stride: 1,
+        }
+    }
+
+    /// Selects the deterministic [`lp_node::BoundEvaluationPolicy`] for the next chunk.
+    #[must_use]
+    pub(crate) const fn policy_for_chunk(
+        &self,
+        final_chunk: FinalChunk,
+    ) -> lp_node::BoundEvaluationPolicy {
+        if self.chunk_index == 0
+            || self.chunk_index >= self.next_full_chunk
+            || matches!(final_chunk, FinalChunk::Yes)
+        {
+            lp_node::BoundEvaluationPolicy::Each
+        } else {
+            lp_node::BoundEvaluationPolicy::Direct
+        }
+    }
+
+    /// Captures cumulative deterministic total and correction work from `clock` prior to a chunk.
+    #[must_use]
+    pub(crate) fn snapshot_clock(clock: &clock::WorkClock) -> ChunkWorkMark {
+        ChunkWorkMark {
+            total_raw: clock.spent_raw(),
+            correction_raw: correction_raw_work(clock),
+        }
+    }
+
+    /// Updates deterministic throttling cadence from the chunk's observed correction work and
+    /// certification outcome.
+    pub(crate) fn finish_chunk(
+        &mut self,
+        policy: lp_node::BoundEvaluationPolicy,
+        outcome: &lp_node::NodeOutcome,
+        before: ChunkWorkMark,
+        clock: &clock::WorkClock,
+    ) {
+        let cur_chunk = self.chunk_index;
+        self.chunk_index = self.chunk_index.saturating_add(1);
+        if policy != lp_node::BoundEvaluationPolicy::Each {
+            return;
+        }
+        let after = Self::snapshot_clock(clock);
+        let total_spent = after.total_raw.saturating_sub(before.total_raw);
+        let corr_spent = after.correction_raw.saturating_sub(before.correction_raw);
+        let simplex_spent = total_spent.saturating_sub(corr_spent);
+        let has_bound = matches!(
+            outcome,
+            lp_node::NodeOutcome::Unsolved {
+                safe_bound: Some(_),
+                ..
+            } | lp_node::NodeOutcome::Cutoff { .. }
+                | lp_node::NodeOutcome::Optimal {
+                    safe_bound: Some(_),
+                    ..
+                }
+        );
+
+        if corr_spent == 0 || (has_bound && corr_spent <= simplex_spent) {
+            self.stride = 1;
+            self.next_full_chunk = cur_chunk.saturating_add(1);
+        } else if has_bound {
+            self.stride = MIN_CORRECTOR_STRIDE;
+            self.next_full_chunk = cur_chunk.saturating_add(self.stride);
+        } else {
+            self.stride = self
+                .stride
+                .saturating_mul(2)
+                .clamp(MIN_CORRECTOR_STRIDE, MAX_CORRECTOR_STRIDE);
+            self.next_full_chunk = cur_chunk.saturating_add(self.stride);
+        }
+    }
+}
+
+fn correction_raw_work(clock: &clock::WorkClock) -> u64 {
+    let weights = clock.weights();
+    let c384 = u128::from(clock.family_count(clock::CounterFamily::Correction384))
+        * u128::from(weights.rate(clock::CounterFamily::Correction384));
+    let cwide = u128::from(clock.family_count(clock::CounterFamily::CorrectionWide))
+        * u128::from(weights.rate(clock::CounterFamily::CorrectionWide));
+    let raw = (c384 + cwide).div_ceil(u128::from(clock::FamilyWeights::DENOMINATOR));
+
+    u64::try_from(raw).unwrap_or(u64::MAX)
+}
+
+/// Updates deterministic per-component zero-yield backoff counters after orbital propagation.
+pub(crate) fn update_symmetry_backoff(
+    sym_model: &lp_symmetry::SymmetryModel,
+    cfg: &config::SymmetryBackoffConfig,
+    scratch: &mut worker::SymmetryScratch,
+) {
+    let trigger = cfg.trigger_rounds.get();
+    let base = cfg.base_cooldown_calls.get();
+    let max_shift = cfg.max_backoff_shift.get();
+
+    for (comp_idx, &status) in scratch.component_statuses.iter().enumerate() {
+        if !sym_model.is_orbital_component(comp_idx) {
+            continue;
+        }
+        let Some(backoff) = scratch.component_backoff.get_mut(comp_idx) else {
+            continue;
+        };
+        match status {
+            lp_symmetry::ComponentStepStatus::Productive => {
+                *backoff = worker::ComponentBackoff::default();
+            }
+            lp_symmetry::ComponentStepStatus::ZeroYield => {
+                if cfg.enabled.is_off() {
+                    *backoff = worker::ComponentBackoff::default();
+                    continue;
+                }
+                let streak = backoff.zero_yield_streak.saturating_add(1);
+                backoff.zero_yield_streak = streak;
+                if trigger > 0 && base > 0 && streak >= trigger {
+                    let shift = streak.saturating_sub(trigger).min(max_shift);
+                    backoff.cooldown_remaining = base.checked_shl(shift).unwrap_or(u32::MAX);
+                }
+            }
+            lp_symmetry::ComponentStepStatus::Skipped | _ => {}
+        }
+    }
 }

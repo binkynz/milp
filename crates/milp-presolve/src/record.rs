@@ -153,6 +153,15 @@ pub enum Record {
         /// Positive GCD-reduced pivot denominator (`denom > 1`) of the formula.
         denom: i64,
     },
+    /// Degree-at-most-two continuous column eliminated by folding an inequality slack to zero.
+    SlackFolded {
+        /// Eliminated continuous column identifier.
+        column: column::Id,
+        /// One-sided inequality row folded and removed.
+        row: row::Id,
+        /// Positive GCD-reduced pivot denominator (`denom >= 1`) of the formula.
+        denom: i64,
+    },
     /// Zero-cost degree-one column eliminated by shifting its bounds into its equality row range.
     BoundSubstituted {
         /// Eliminated column identifier.

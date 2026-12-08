@@ -11,7 +11,7 @@ use milp_core::space::validity;
 use milp_core::{clock, domain};
 use milp_cuts::{pool, scheduler};
 use milp_exact::number;
-use milp_lp::{node as lp_node, propagation, solver};
+use milp_lp::{node as lp_node, propagation, solver, symmetry as lp_symmetry};
 
 use crate::config;
 use crate::metrics;
@@ -30,6 +30,13 @@ pub struct WorkerRuntime {
     pub node_allocator: store::WorkerNodeAllocator,
 }
 
+/// Per-component zero-yield exponential cooldown state for dynamic orbital propagation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ComponentBackoff {
+    pub(crate) zero_yield_streak: u32,
+    pub(crate) cooldown_remaining: u32,
+}
+
 /// Reusable worker-local buffers for node symmetry propagation.
 pub(crate) struct SymmetryScratch {
     pub(crate) bounds: Vec<domain::Bounds>,
@@ -39,6 +46,9 @@ pub(crate) struct SymmetryScratch {
     pub(crate) extra_stabilized: Vec<column::Id>,
     pub(crate) extra_activity_bounds: Vec<(column::Id, domain::Side, i64)>,
     pub(crate) dirty_components: Vec<bool>,
+    pub(crate) orbital_canonical_touched: Vec<bool>,
+    pub(crate) component_statuses: Vec<lp_symmetry::ComponentStepStatus>,
+    pub(crate) component_backoff: Vec<ComponentBackoff>,
 }
 
 impl SymmetryScratch {
@@ -51,6 +61,9 @@ impl SymmetryScratch {
             extra_stabilized: Vec::new(),
             extra_activity_bounds: Vec::new(),
             dirty_components: Vec::new(),
+            orbital_canonical_touched: Vec::new(),
+            component_statuses: Vec::new(),
+            component_backoff: Vec::new(),
         }
     }
 }

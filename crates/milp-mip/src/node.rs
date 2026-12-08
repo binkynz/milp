@@ -140,6 +140,7 @@ pub(crate) struct NodeSharedSlice<'a> {
     pub global_fixings: &'a [reduced_costs::GlobalFixing],
     pub incumbent_bound: Option<&'a number::Rational>,
     pub topology: ExecutionTopology,
+    pub nodes_processed: u64,
 }
 
 /// Feature and work-budget toggles governing one node step.
@@ -958,15 +959,7 @@ fn run_node_symmetry_propagation(
         return None;
     }
     let sym_model = spec.ctx.symmetry.as_deref()?;
-    if sym_model.is_empty()
-        || !eval::prepare_symmetry_inputs(
-            sym_model,
-            spec.ctx,
-            spec.shared.global_fixings,
-            node,
-            worker,
-        )
-    {
+    if sym_model.is_empty() || !eval::prepare_symmetry_inputs(sym_model, spec, node, worker) {
         return None;
     }
 
@@ -986,8 +979,18 @@ fn run_node_symmetry_propagation(
         .with_dirty_components(Some(&scratch.dirty_components))
         .with_work_cap(sym_work_cap);
 
-        lp_symmetry::propagate_symmetry_with_work(sym_model, &mut scratch.bounds, &sym_ctx)
+        lp_symmetry::propagate_symmetry_with_statuses(
+            sym_model,
+            &mut scratch.bounds,
+            &sym_ctx,
+            &mut scratch.component_statuses,
+        )
     };
+    eval::update_symmetry_backoff(
+        sym_model,
+        &spec.cfg.search.symmetry.orbital_backoff,
+        &mut worker.relaxation.symmetry_scratch,
+    );
     if sym_ops > 0 {
         let sym_before = worker.runtime.clock.spent_raw();
         worker
@@ -1121,18 +1124,25 @@ fn solve_node_lp_relaxation(
     let slice_cap = effective_lp_slice_cap(spec);
     let mut pivots_rem = chunk_pivots;
     let mut budget_outcome = WorkBudgetOutcome::WithinLimit;
+    let mut bound_tracker = eval::ChunkBoundTracker::default();
+    let mut corrector_throttle = eval::CorrectorThrottle::new();
     let lp_before = worker.runtime.clock.spent_raw();
     let lp_outcome = loop {
         let step_pivots = pivots_rem.clamp(1, NODE_LP_STEP_PIVOTS);
+        let final_chunk = eval::FinalChunk::from_last(pivots_rem <= step_pivots);
+        let bound_policy = corrector_throttle.policy_for_chunk(final_chunk);
         let mut req = lp_node::NodeSolveRequest::default();
         req.pivot_limit = solver::PivotLimit::new(step_pivots);
         req.cutoff = lp_cutoff;
-        req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+        req.bound_policy = bound_policy;
+        let mark = eval::CorrectorThrottle::snapshot_clock(&worker.runtime.clock);
         let step_out =
             worker
                 .relaxation
                 .node_lp
                 .solve_with_cancel(req, &mut worker.runtime.clock, cancel)?;
+        corrector_throttle.finish_chunk(bound_policy, &step_out, mark, &worker.runtime.clock);
+        bound_tracker.record(&step_out);
         pivots_rem = pivots_rem.saturating_sub(step_pivots);
         let elapsed_slice = worker
             .runtime
@@ -1158,7 +1168,7 @@ fn solve_node_lp_relaxation(
             || cancel.is_some_and(|c| c.load(Ordering::Acquire))
             || (spec.shared.topology == ExecutionTopology::Parallel && elapsed_slice >= slice_cap);
         if stop_chunk {
-            break step_out;
+            break bound_tracker.finalize(step_out, eval::ReducedCostBoundPairing::MonotonicAll);
         }
     };
     let lp_spent = worker.runtime.clock.spent_raw().saturating_sub(lp_before);

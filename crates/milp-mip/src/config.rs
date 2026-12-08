@@ -739,6 +739,22 @@ pub struct RelaxationConfig {
     pub pure_lp: types::FeatureSwitch,
 }
 
+/// Per-component zero-yield exponential cooldown policy for dynamic orbital propagation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct SymmetryBackoffConfig {
+    /// Master switch for per-component zero-yield orbital cooldown (default `On`).
+    pub enabled: types::FeatureSwitch,
+    /// Consecutive zero-yield orbital calls on a component before entering cooldown (`0` disables, default `8`).
+    pub trigger_rounds: types::RoundCap,
+    /// Base number of eligible orbital calls skipped in cooldown after triggering (default `2`).
+    pub base_cooldown_calls: types::RoundCap,
+    /// Maximum exponential doubling shift applied to `base_cooldown_calls` (default `4`).
+    pub max_backoff_shift: types::ShiftCap,
+}
+
 /// Exact symmetry detection and per-component symmetry-breaking settings for [`SearchConfig`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -763,8 +779,13 @@ pub struct SymmetryConfig {
     /// Enable static `Omega`-lex propagation when orbitopal fixing does not apply (default `Off`).
     pub lex: types::FeatureSwitch,
     /// Enable dynamic orbital fixing on `tie-fixing` components where static lex is inactive
-    /// (default `Off`).
+    /// (default `On`, governed by `orbital_gate` and `orbital_backoff`).
     pub orbital: types::FeatureSwitch,
+    /// Activation gate controlling when dynamic orbital propagation runs (default
+    /// `AnyOf { min_nodes: 16, min_depth: 4 }`).
+    pub orbital_gate: types::SymmetryGateMode,
+    /// Per-component zero-yield exponential cooldown policy for orbital propagation.
+    pub orbital_backoff: SymmetryBackoffConfig,
 }
 
 /// Tree search, branching, diving, heuristic, and conflict-learning settings for [`EngineConfig`].

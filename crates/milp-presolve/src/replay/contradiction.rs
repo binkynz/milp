@@ -167,15 +167,45 @@ pub(super) fn verify_contradiction(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AbsorbMode {
+    Continuous,
+    SameWeightInteger(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushDirection {
+    Max,
+    Min,
+}
+
+struct MarginalContext<'a> {
+    rows: &'a [working_row::Row],
+    by_column: &'a [Vec<(u32, i64)>],
+    boxes: &'a [domain::Bounds],
+    opens: &'a [working_row::Open],
+    kinds: &'a [column::Integrality],
+}
+
 pub(super) fn verify_dual_fix(
     rows: &[working_row::Row],
     by_column: &[Vec<(u32, i64)>],
+    boxes: &[domain::Bounds],
+    opens: &[working_row::Open],
+    kinds: &[column::Integrality],
     column: column::Id,
     value: i64,
-    bounds: domain::Bounds,
-    open: working_row::Open,
 ) -> bool {
+    let (Some(&bounds), Some(&open), Some(&kind)) = (
+        boxes.get(column.slot()),
+        opens.get(column.slot()),
+        kinds.get(column.slot()),
+    ) else {
+        return false;
+    };
     let mut locks = working_row::Locks::default();
+    let mut single_row: Option<(usize, i64)> = None;
+    let mut live_count = 0_u32;
     if let Some(inc) = by_column.get(column.slot()) {
         for &(r_slot, coeff) in inc {
             if let Ok(r_idx) = usize::try_from(r_slot)
@@ -187,11 +217,211 @@ pub(super) fn verify_dual_fix(
                     working_row::SideBound::from_present(listed.lower().is_some()),
                     working_row::SideBound::from_present(listed.upper().is_some()),
                 );
+                if coeff != 0 {
+                    live_count = live_count.saturating_add(1);
+                    single_row = Some((r_idx, coeff));
+                }
             }
         }
     }
-    (!open.is_lower_open() && value == bounds.lower() && locks.down() == 0)
+    if (!open.is_lower_open() && value == bounds.lower() && locks.down() == 0)
         || (!open.is_upper_open() && value == bounds.upper() && locks.up() == 0)
+    {
+        return true;
+    }
+
+    // Marginal degree-1 fix: `column` sits in a single live open row where absorbable degree-1
+    // columns guarantee feasibility under worst-case activities of all remaining columns.
+    let (1, Some((r_idx, coeff))) = (live_count, single_row) else {
+        return false;
+    };
+    if !open.both_bounded() || bounds.lower() >= bounds.upper() {
+        return false;
+    }
+    let Some(listed) = rows.get(r_idx) else {
+        return false;
+    };
+    if listed.liveness() != working_row::Liveness::Live
+        || listed.guard() != working_row::Guard::Open
+    {
+        return false;
+    }
+    let direction =
+        if (coeff > 0 && value == bounds.upper()) || (coeff < 0 && value == bounds.lower()) {
+            PushDirection::Max
+        } else if (coeff > 0 && value == bounds.lower()) || (coeff < 0 && value == bounds.upper()) {
+            PushDirection::Min
+        } else {
+            return false;
+        };
+    let Some(col_act) = i128::from(coeff).checked_mul(i128::from(value)) else {
+        return false;
+    };
+    let ctx = MarginalContext {
+        rows,
+        by_column,
+        boxes,
+        opens,
+        kinds,
+    };
+
+    if marginal_row_absorbs(
+        &ctx,
+        listed,
+        column.slot(),
+        col_act,
+        direction,
+        AbsorbMode::Continuous,
+    ) {
+        return true;
+    }
+    if kind == column::Integrality::Integer {
+        return marginal_row_absorbs(
+            &ctx,
+            listed,
+            column.slot(),
+            col_act,
+            direction,
+            AbsorbMode::SameWeightInteger(coeff.unsigned_abs()),
+        );
+    }
+    false
+}
+
+fn has_single_live_row(
+    rows: &[working_row::Row],
+    by_column: &[Vec<(u32, i64)>],
+    col: usize,
+) -> bool {
+    let Some(inc) = by_column.get(col) else {
+        return false;
+    };
+    let mut live_count = 0_u32;
+    for &(r_slot, coeff) in inc {
+        if coeff != 0
+            && let Ok(r_idx) = usize::try_from(r_slot)
+            && let Some(listed) = rows.get(r_idx)
+            && listed.liveness() == working_row::Liveness::Live
+        {
+            live_count = live_count.saturating_add(1);
+            if live_count > 1 {
+                return false;
+            }
+        }
+    }
+    live_count == 1
+}
+
+fn term_activity_bounds(
+    coeff: i64,
+    bounds: domain::Bounds,
+    open: working_row::Open,
+) -> Option<(Option<i128>, Option<i128>)> {
+    let a = i128::from(coeff);
+    if coeff > 0 {
+        let min = if open.is_lower_open() {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.lower()))?)
+        };
+        let max = if open.is_upper_open() {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.upper()))?)
+        };
+        Some((min, max))
+    } else {
+        let min = if open.is_upper_open() {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.upper()))?)
+        };
+        let max = if open.is_lower_open() {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.lower()))?)
+        };
+        Some((min, max))
+    }
+}
+
+fn marginal_row_absorbs(
+    ctx: &MarginalContext<'_>,
+    listed: &working_row::Row,
+    col_slot: usize,
+    col_act: i128,
+    direction: PushDirection,
+    mode: AbsorbMode,
+) -> bool {
+    let mut absorbers_bound = 0_i128;
+    let mut rest_bound = 0_i128;
+    for &(slot, coeff) in listed.terms() {
+        if coeff == 0 {
+            continue;
+        }
+        let Ok(idx) = usize::try_from(slot) else {
+            return false;
+        };
+        if idx == col_slot {
+            continue;
+        }
+        let (Some(&bounds), Some(&open), Some(&kind)) =
+            (ctx.boxes.get(idx), ctx.opens.get(idx), ctx.kinds.get(idx))
+        else {
+            return false;
+        };
+        let Some((min_opt, max_opt)) = term_activity_bounds(coeff, bounds, open) else {
+            return false;
+        };
+        let is_absorber_kind = match mode {
+            AbsorbMode::Continuous => kind == column::Integrality::Continuous,
+            AbsorbMode::SameWeightInteger(w) => {
+                kind == column::Integrality::Integer && coeff.unsigned_abs() == w
+            }
+        };
+        let is_absorber = o_both_bounded(open, bounds)
+            && is_absorber_kind
+            && has_single_live_row(ctx.rows, ctx.by_column, idx);
+        if is_absorber {
+            let add = match direction {
+                PushDirection::Max => min_opt,
+                PushDirection::Min => max_opt,
+            };
+            let Some(val) = add else {
+                return false;
+            };
+            let Some(next) = absorbers_bound.checked_add(val) else {
+                return false;
+            };
+            absorbers_bound = next;
+        } else {
+            let add = match direction {
+                PushDirection::Max => max_opt,
+                PushDirection::Min => min_opt,
+            };
+            let Some(val) = add else {
+                return false;
+            };
+            let Some(next) = rest_bound.checked_add(val) else {
+                return false;
+            };
+            rest_bound = next;
+        }
+    }
+    let Some(total) = col_act
+        .checked_add(absorbers_bound)
+        .and_then(|v| v.checked_add(rest_bound))
+    else {
+        return false;
+    };
+    match direction {
+        PushDirection::Max => listed.upper().is_some_and(|u| total <= u),
+        PushDirection::Min => listed.lower().is_some_and(|l| total >= l),
+    }
+}
+
+fn o_both_bounded(open: working_row::Open, bounds: domain::Bounds) -> bool {
+    open.both_bounded() && bounds.lower() < bounds.upper()
 }
 
 pub(super) fn apply_box_update(

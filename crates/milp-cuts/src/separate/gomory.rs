@@ -22,8 +22,9 @@ use milp_core::model::{column as model_col, row as model_row};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, validity};
 use milp_exact::integer;
+use milp_lp::basis;
 use milp_lp::node::{self as lp_node, cuts as lp_cuts, view as lp_view};
-use milp_lp::{basis, structure};
+use milp_lp::structure::{self, tables};
 
 use crate::separate::gomory_tableau;
 use crate::{cut, exact, separate, settings};
@@ -241,6 +242,12 @@ pub fn separate(
         return separate::SeparationResult::cancelled(Vec::new(), work);
     }
 
+    let limits = GomoryLimits {
+        away_rhs,
+        min_eff,
+        max_support,
+        max_range: u128::from(cfg.limits.max_range.get()),
+    };
     let mut cuts = Vec::new();
     for (cand, raw_rho) in inv_rows {
         if env.is_cancelled() {
@@ -257,11 +264,7 @@ pub fn separate(
                 row_statuses: &row_statuses,
                 cut_statuses: &cut_statuses,
             },
-            limits: GomoryLimits {
-                away_rhs,
-                min_eff,
-                max_support,
-            },
+            limits,
         };
         if let Some(cut) = derive_gmi_cut(&ctx, cand, &raw_rho, &mut work) {
             cuts.push(cut);
@@ -276,6 +279,7 @@ pub(super) struct GomoryLimits {
     away_rhs: f64,
     min_eff: f64,
     max_support: usize,
+    max_range: u128,
 }
 
 pub(super) struct GomoryContext<'a> {
@@ -348,11 +352,17 @@ fn derive_gmi_cut(
             }
         }
     };
+    let is_level_scope = cfg.fractions.scope == settings::GomoryScope::Level;
+    let effective_lineage = if is_level_scope {
+        None
+    } else {
+        ctx.env.scope.lineage
+    };
 
     for &(origin, mult) in &multipliers {
         let info = gomory_tableau::read_row_activity(ctx, origin)?;
         joined_validity =
-            separate::join_validity(joined_validity, info.validity, ctx.env.scope.lineage)?;
+            separate::join_validity(joined_validity, info.validity, effective_lineage)?;
         *work = work.saturating_add(u64::try_from(info.terms.len()).unwrap_or(0));
         let m128 = i128::from(mult);
         for &(col, coeff) in &info.terms {
@@ -378,14 +388,56 @@ fn derive_gmi_cut(
     let sign = own_coeff.signum();
     let bound_limit = cfg.multipliers.bound_limit.power();
 
-    // Determine exact Shift for every variable in `terms`.
-    let mut shifted_terms = Vec::with_capacity(terms.len());
+    struct VubSlackTerm {
+        col: model_col::Id,
+        vub: tables::VubEntry,
+        signed_coeff: i128,
+        row_premises: Vec<(cut::RowPremise, i128)>,
+        col_premises: Vec<(cut::ColumnPremise, i128)>,
+    }
+
+    // Determine exact Shift (or active VUB substitution on continuous columns) for every variable in `terms`.
+    let mut bound_terms: BTreeMap<TableauVar, (i128, separate::Shift)> = BTreeMap::new();
+    let mut vub_int_deltas: BTreeMap<model_col::Id, i128> = BTreeMap::new();
+    let mut vub_slacks: Vec<VubSlackTerm> = Vec::new();
     let mut upper = 0_i128;
-    let mut shifts: BTreeMap<TableauVar, separate::Shift> = BTreeMap::new();
+
     for (&var, &coeff) in &terms {
-        let shift = gomory_tableau::determine_var_shift(ctx, &activities, var, bound_limit)?;
-        shifts.insert(var, shift);
         let signed_coeff = coeff.checked_mul(sign)?;
+        match gomory_tableau::determine_var_shift(ctx, &activities, var, cand.var, bound_limit)? {
+            gomory_tableau::VarShift::Bound(shift) => {
+                bound_terms.insert(var, (signed_coeff, shift));
+            }
+            gomory_tableau::VarShift::Vub(sub) => {
+                joined_validity =
+                    separate::join_validity(joined_validity, sub.validity, effective_lineage)?;
+                upper = upper.checked_sub(signed_coeff.checked_mul(sub.vub.offset)?)?;
+                let bin_delta = signed_coeff.checked_mul(sub.vub.factor)?;
+                let entry = vub_int_deltas.entry(sub.vub.binary).or_insert(0);
+                *entry = entry.checked_add(bin_delta)?;
+                vub_slacks.push(VubSlackTerm {
+                    col: sub.col,
+                    vub: sub.vub,
+                    signed_coeff,
+                    row_premises: sub.row_premises,
+                    col_premises: sub.col_premises,
+                });
+            }
+        }
+    }
+
+    for (bin_col, delta) in vub_int_deltas {
+        let key = TableauVar::Column(bin_col);
+        if let Some((coeff_ref, _)) = bound_terms.get_mut(&key) {
+            *coeff_ref = coeff_ref.checked_add(delta)?;
+        } else {
+            let shift = gomory_tableau::determine_bound_shift(ctx, &activities, key, bound_limit)?;
+            bound_terms.insert(key, (delta, shift));
+        }
+    }
+
+    let mut shifted_terms = Vec::with_capacity(bound_terms.len());
+    for (var, (signed_coeff, shift)) in bound_terms {
         let (s_coeff, constant) = shift.apply(signed_coeff)?;
         upper = upper.checked_sub(constant)?;
         shifted_terms.push((var, s_coeff, shift));
@@ -447,6 +499,17 @@ fn derive_gmi_cut(
                 rounding.continuous_coeff(scaled)
             };
             if rounded == 0 {
+                if scaled != 0
+                    && let TableauVar::Column(col) = var
+                {
+                    let (side, val) = match shift {
+                        separate::Shift::Lower(lo) => (domain::Side::Lower, lo),
+                        separate::Shift::Upper(hi) => (domain::Side::Upper, hi),
+                    };
+                    if !separate::column_bound_is_global(ctx.env.model.problem, col, side, val) {
+                        col_premises.push((shift.premise(col), scaled.abs()));
+                    }
+                }
                 continue;
             }
             let Some((restored_coeff, constant)) = shift.restore(rounded) else {
@@ -514,6 +577,63 @@ fn derive_gmi_cut(
                     };
                     local_row_premises.push((cut::RowPremise::cut(rref, val), rounded.abs()));
                 }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for vs in &vub_slacks {
+            let Some(vub_weight) = vs.signed_coeff.checked_mul(k).and_then(i128::checked_abs)
+            else {
+                ok = false;
+                break;
+            };
+            for &(rp, w) in &vs.row_premises {
+                let Some(rw) = vub_weight.checked_mul(w) else {
+                    ok = false;
+                    break;
+                };
+                local_row_premises.push((rp, rw));
+            }
+            if !ok {
+                break;
+            }
+            for &(cp, w) in &vs.col_premises {
+                let Some(cw) = vub_weight.checked_mul(w) else {
+                    ok = false;
+                    break;
+                };
+                col_premises.push((cp, cw));
+            }
+            if !ok {
+                break;
+            }
+            let Some(scaled_s) = vs.signed_coeff.checked_neg().and_then(|v| v.checked_mul(k))
+            else {
+                ok = false;
+                break;
+            };
+            let rounded_s = rounding.continuous_coeff(scaled_s);
+            if rounded_s != 0 {
+                let Some(by) = rounded_s.checked_mul(vs.vub.factor) else {
+                    ok = false;
+                    break;
+                };
+                let Some(neg_x) = rounded_s.checked_neg() else {
+                    ok = false;
+                    break;
+                };
+                let Some(constant) = rounded_s.checked_mul(vs.vub.offset) else {
+                    ok = false;
+                    break;
+                };
+                let Some(next_rhs) = rhs.checked_sub(constant) else {
+                    ok = false;
+                    break;
+                };
+                rhs = next_rhs;
+                x_terms.push((vs.col, neg_x));
+                x_terms.push((vs.vub.binary, by));
             }
         }
         if !ok {
@@ -612,8 +732,7 @@ fn derive_gmi_cut(
         if cut.support() > ctx.limits.max_support {
             continue;
         }
-        let max_range = u128::from(cfg.limits.max_range.get());
-        if !cut.dynamism().is_some_and(|d| d <= max_range) {
+        if !cut.dynamism().is_some_and(|d| d <= ctx.limits.max_range) {
             continue;
         }
         let eff = cut.efficacy(ctx.env.relaxation.point);
@@ -706,6 +825,7 @@ mod tests {
             away_rhs: 0.01,
             min_eff: 0.0,
             max_support: 100,
+            max_range: 1_000_000,
         };
 
         // Tableau row from mult = [(ra, +1)]: own_coeff on a0 = -2 => sign = -1, k = 1 => eff_mult = -1!
@@ -776,5 +896,301 @@ mod tests {
         // `GomoryScope::Level` resets validity to global even when node_scope != global and lineage == None.
         assert_eq!(derived.proof().validity(), prob2.validity());
         col_sides.clear();
+    }
+
+    #[test]
+    fn gomory_substitutes_vub_and_enforces_level_vs_node_isolation() {
+        // 2*x_b + 3*x = 4, x <= 2*y + 1 (r0), x_b in {0, 1}, y in [0, 5] globally (locally [0, 1]),
+        // x >= 0 continuous. At LP point (x_b = 0.5, x = 1.0, y = 0.0), bound_room for x is 1.0
+        // (Lower(0)) while VUB room = 2*0 + 1 - 1 = 0.0 < 1.0!
+        let mut pb = builder::Builder::new();
+        let x_b = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x = pb
+            .add_column(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, -2)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r1 = pb
+            .add_row(row::Row::equal(
+                vec![(x_b, 2), (x, 3)],
+                4,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+
+        let node_id = space_node::NodeId::new(0, 4);
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, node_id);
+        let node_scope = validity::Validity::below(node_id);
+
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(structure::tables::VubEntry::new(x, y, 2, 1, node_scope));
+
+        let col_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, domain::BOUND_LIMIT).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Steering,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        let row_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-domain::BOUND_LIMIT, 1).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(4, 4).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        let point = [0.5_f64, 1.0_f64, 0.0_f64];
+        let active_cuts = BTreeMap::new();
+        let cut_statuses = BTreeMap::new();
+        let col_statuses = vec![
+            Some(basis::VarBasisStatus::Basic),
+            Some(basis::VarBasisStatus::Lower),
+            Some(basis::VarBasisStatus::Lower),
+        ];
+        let row_statuses = vec![
+            Some(basis::VarBasisStatus::Upper),
+            Some(basis::VarBasisStatus::Upper),
+        ];
+        let statuses = gomory_tableau::TableauStatuses {
+            active_cuts: &active_cuts,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            cut_statuses: &cut_statuses,
+        };
+        let limits = super::GomoryLimits {
+            away_rhs: 0.01,
+            min_eff: 1e-6,
+            max_support: 100,
+            max_range: 1_000_000,
+        };
+        let cand = super::CandidateRow {
+            position: 0,
+            var: super::TableauVar::Column(x_b),
+            score: 0.5,
+        };
+
+        // 1. Node scope must substitute the node-local VUB, keep Below(node) validity, and attach premises.
+        let mut node_cfg = settings::CutSettings::default();
+        node_cfg.gomory.fractions.scope = settings::GomoryScope::Node;
+        let node_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(node_scope, level::Id::new(0)).with_lineage(Some(&lin)),
+        )
+        .with_control(separate::PassControl::new(node_cfg, u64::MAX, None));
+        let node_ctx = super::GomoryContext {
+            env: &node_env,
+            statuses,
+            limits,
+        };
+        let mut work = 0_u64;
+        let node_cut = super::derive_gmi_cut(
+            &node_ctx,
+            cand,
+            &[(lp_cuts::NodeRowOrigin::Problem(r1), 1.0_f64)],
+            &mut work,
+        )
+        .expect("expected Node-scope GMI cut with VUB substitution");
+        assert_eq!(node_cut.validity(), node_scope);
+        assert!(node_cut.efficacy(&point) > 0.1);
+        let comb = node_cut.proof().as_combined().expect("combined proof");
+        assert!(
+            comb.rows.iter().any(|(p, _)| matches!(
+                p,
+                cut::RowPremise::Problem { row, side: domain::Side::Upper, value: 1, .. } if *row == r0
+            )),
+            "expected VUB row premise r0: {:?}",
+            comb.rows
+        );
+        assert!(
+            comb.columns
+                .iter()
+                .any(|(p, _)| { p.column == y && p.side == domain::Side::Upper && p.value == 1 }),
+            "expected local binary Upper(1) premise on y: {:?}",
+            comb.columns
+        );
+        // Check all feasible integer points for y in {0, 1}, x_b in {0, 1}, 2*x_b + 3*x = 4, 0 <= x <= 2*y + 1:
+        // Only y=1, x_b=0, x=4/3? For integer test points: check x_b=0, y=1, x=1 (within box) and x_b=1, y=0, x=0 (not on eq? check eq points!).
+        // Check points satisfying 2*x_b + 3*x <= 4 and x <= 2*y + 1:
+        for pt in [vec![0, 0, 0], vec![1, 0, 0], vec![0, 1, 1], vec![0, 0, 1]] {
+            assert!(
+                node_cut.satisfies_exact(&pt),
+                "cut {:?} <= {} violated feasible point {:?}",
+                node_cut.terms(),
+                node_cut.upper(),
+                pt
+            );
+        }
+
+        // 2. Level scope MUST ignore the node-local VUB (Below(node)), staying Global (or producing no local cut).
+        let mut level_cfg = settings::CutSettings::default();
+        level_cfg.gomory.fractions.scope = settings::GomoryScope::Level;
+        let level_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(node_scope, level::Id::new(0)).with_lineage(Some(&lin)),
+        )
+        .with_control(separate::PassControl::new(level_cfg, u64::MAX, None));
+        let level_ctx = super::GomoryContext {
+            env: &level_env,
+            statuses,
+            limits,
+        };
+        let mut level_work = 0_u64;
+        if let Some(level_cut) = super::derive_gmi_cut(
+            &level_ctx,
+            cand,
+            &[(lp_cuts::NodeRowOrigin::Problem(r1), 1.0_f64)],
+            &mut level_work,
+        ) {
+            assert_eq!(level_cut.validity().region(), validity::Region::Global);
+            assert!(!level_cut.terms().iter().any(|&(c, _)| c == y));
+        }
+
+        // 3. Global VUB under Level scope MUST work at a node while keeping Global validity and NOT leaking local y<=1!
+        let mut pb_g = builder::Builder::new();
+        let gx_b = pb_g.add_column(column::Column::binary().unwrap()).unwrap();
+        let gx = pb_g
+            .add_column(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let gy = pb_g.add_column(column::Column::binary().unwrap()).unwrap();
+        let gr0 = pb_g
+            .add_row(row::Row::at_most(
+                vec![(gx, 1), (gy, -2)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let gr1 = pb_g
+            .add_row(row::Row::equal(
+                vec![(gx_b, 2), (gx, 3)],
+                4,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let prob_g = Arc::new(pb_g.build());
+        let mut stores_g = structure::Structure::new();
+        stores_g.vubs.insert(structure::tables::VubEntry::new(
+            gx,
+            gy,
+            2,
+            1,
+            prob_g.validity(),
+        ));
+        let g_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob_g, &stores_g),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(node_scope, level::Id::new(0)).with_lineage(Some(&lin)),
+        )
+        .with_control(separate::PassControl::new(level_cfg, u64::MAX, None));
+        let g_ctx = super::GomoryContext {
+            env: &g_env,
+            statuses,
+            limits,
+        };
+        let mut g_work = 0_u64;
+        let g_cut = super::derive_gmi_cut(
+            &g_ctx,
+            super::CandidateRow {
+                position: 0,
+                var: super::TableauVar::Column(gx_b),
+                score: 0.5,
+            },
+            &[(lp_cuts::NodeRowOrigin::Problem(gr1), 1.0_f64)],
+            &mut g_work,
+        )
+        .expect("expected Level-scope GMI cut using Global VUB");
+        assert_eq!(g_cut.validity(), prob_g.validity());
+        let g_comb = g_cut.proof().as_combined().expect("combined proof");
+        assert!(
+            g_comb.rows.iter().any(|(p, _)| matches!(
+                p,
+                cut::RowPremise::Problem { row, .. } if *row == gr0
+            )),
+            "expected global VUB row premise gr0"
+        );
+
+        // 4. Local row tightening on gr0 under Node scope still attaches the global VUB row premise.
+        let mut tight_row_sides = row_sides.clone();
+        if let Some(slot0) = tight_row_sides.get_mut(gr0.slot()) {
+            *slot0 = lp_view::BoundSides::new(
+                domain::Bounds::new(-domain::BOUND_LIMIT, 0).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            );
+        }
+        let tight_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob_g, &stores_g),
+            separate::RelaxationState::new(&col_sides, &tight_row_sides, &point),
+            separate::SeparationScope::root(node_scope, level::Id::new(0)).with_lineage(Some(&lin)),
+        )
+        .with_control(separate::PassControl::new(node_cfg, u64::MAX, None));
+        let tight_ctx = super::GomoryContext {
+            env: &tight_env,
+            statuses,
+            limits,
+        };
+        let mut tight_work = 0_u64;
+        let tight_cut = super::derive_gmi_cut(
+            &tight_ctx,
+            super::CandidateRow {
+                position: 0,
+                var: super::TableauVar::Column(gx_b),
+                score: 0.5,
+            },
+            &[(lp_cuts::NodeRowOrigin::Problem(gr1), 1.0_f64)],
+            &mut tight_work,
+        )
+        .expect("expected Node-scope GMI cut when VUB row has locally tightened row_sides");
+        let tight_comb = tight_cut.proof().as_combined().expect("combined proof");
+        assert!(
+            tight_comb.rows.iter().any(|(p, _)| matches!(
+                p,
+                cut::RowPremise::Problem { row, side: domain::Side::Upper, value: 1, .. } if *row == gr0
+            )),
+            "expected global VUB row premise gr0 even when row_sides is locally tightened: {:?}",
+            tight_comb.rows
+        );
     }
 }

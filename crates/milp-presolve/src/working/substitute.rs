@@ -32,6 +32,13 @@ pub(crate) enum Limits {
     Enforced,
 }
 
+/// Direction a continuous pivot moves when tightening a one-sided inequality slack to zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FoldDirection {
+    Increase,
+    Decrease,
+}
+
 /// Exact substitution arithmetic on linear rows and column aggregations.
 pub(crate) struct SubMath;
 
@@ -258,31 +265,257 @@ impl SubMath {
         ))
     }
 
-    /// Returns `true` when `formula` implies `bounds` for `formula.column` under active bounds.
-    pub(crate) fn is_implied_free(
+    /// Returns `true` when `formula` (possibly assisted by `witnesses`) implies `[lower, upper]`
+    /// for `formula.column` under active bounds.
+    pub(crate) fn is_implied_free_with_witness<'a, I>(
         formula: &Formula,
         bounds: domain::Bounds,
         open: row::Open,
         boxes: &[domain::Bounds],
         opens: &[row::Open],
-    ) -> bool {
-        if open.is_lower_open() && open.is_upper_open() {
+        witnesses: I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = &'a row::Row>,
+    {
+        let mut lo_ok = open.is_lower_open();
+        let mut hi_ok = open.is_upper_open();
+        if lo_ok && hi_ok {
             return true;
         }
         let denom = i128::from(formula.denom);
-
-        Self::formula_span(formula, boxes, opens).is_some_and(|(num_min, num_max)| {
-            let lo_ok = open.is_lower_open()
-                || i128::from(bounds.lower())
+        if let Some((num_min, num_max)) = Self::formula_span(formula, boxes, opens) {
+            if !lo_ok
+                && i128::from(bounds.lower())
                     .checked_mul(denom)
-                    .is_some_and(|scaled_lo| num_min >= scaled_lo);
-            let hi_ok = open.is_upper_open()
-                || i128::from(bounds.upper())
+                    .is_some_and(|scaled_lo| num_min >= scaled_lo)
+            {
+                lo_ok = true;
+            }
+            if !hi_ok
+                && i128::from(bounds.upper())
                     .checked_mul(denom)
-                    .is_some_and(|scaled_hi| num_max <= scaled_hi);
+                    .is_some_and(|scaled_hi| num_max <= scaled_hi)
+            {
+                hi_ok = true;
+            }
+        }
+        if lo_ok && hi_ok {
+            return true;
+        }
 
-            lo_ok && hi_ok
-        })
+        for witness in witnesses {
+            if !lo_ok
+                && Self::row_implies_column_side(
+                    witness,
+                    formula.column,
+                    domain::Side::Lower,
+                    bounds.lower(),
+                    boxes,
+                    opens,
+                )
+            {
+                lo_ok = true;
+            }
+            if !hi_ok
+                && Self::row_implies_column_side(
+                    witness,
+                    formula.column,
+                    domain::Side::Upper,
+                    bounds.upper(),
+                    boxes,
+                    opens,
+                )
+            {
+                hi_ok = true;
+            }
+            if lo_ok && hi_ok {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns `true` when `listed` (`Live && Open`) alone implies `x_{col_slot} >= bound` (`Lower`)
+    /// or `x_{col_slot} <= bound` (`Upper`) over active column boxes.
+    pub(crate) fn row_implies_column_side(
+        listed: &row::Row,
+        col_slot: u32,
+        side: domain::Side,
+        bound: i64,
+        boxes: &[domain::Bounds],
+        opens: &[row::Open],
+    ) -> bool {
+        if listed.liveness() != row::Liveness::Live || listed.guard() != row::Guard::Open {
+            return false;
+        }
+        let mut target_coeff: Option<i64> = None;
+        let mut rest_min = 0_i128;
+        let mut rest_max = 0_i128;
+        let mut open_min = 0_u32;
+        let mut open_max = 0_u32;
+
+        for &(slot, coeff) in listed.terms() {
+            if slot == col_slot {
+                if target_coeff.is_some() || coeff == 0 {
+                    return false;
+                }
+                target_coeff = Some(coeff);
+                continue;
+            }
+            if coeff == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(slot) else {
+                return false;
+            };
+            let (Some(&b), Some(&o)) = (boxes.get(idx), opens.get(idx)) else {
+                return false;
+            };
+            let a = i128::from(coeff);
+            if coeff > 0 {
+                if o.is_lower_open() {
+                    open_min = open_min.saturating_add(1);
+                } else {
+                    let Some(next) = a
+                        .checked_mul(i128::from(b.lower()))
+                        .and_then(|v| rest_min.checked_add(v))
+                    else {
+                        return false;
+                    };
+                    rest_min = next;
+                }
+                if o.is_upper_open() {
+                    open_max = open_max.saturating_add(1);
+                } else {
+                    let Some(next) = a
+                        .checked_mul(i128::from(b.upper()))
+                        .and_then(|v| rest_max.checked_add(v))
+                    else {
+                        return false;
+                    };
+                    rest_max = next;
+                }
+            } else {
+                if o.is_upper_open() {
+                    open_min = open_min.saturating_add(1);
+                } else {
+                    let Some(next) = a
+                        .checked_mul(i128::from(b.upper()))
+                        .and_then(|v| rest_min.checked_add(v))
+                    else {
+                        return false;
+                    };
+                    rest_min = next;
+                }
+                if o.is_lower_open() {
+                    open_max = open_max.saturating_add(1);
+                } else {
+                    let Some(next) = a
+                        .checked_mul(i128::from(b.lower()))
+                        .and_then(|v| rest_max.checked_add(v))
+                    else {
+                        return false;
+                    };
+                    rest_max = next;
+                }
+            }
+        }
+
+        let Some(a_k) = target_coeff.map(i128::from) else {
+            return false;
+        };
+        let bound_i128 = i128::from(bound);
+        match side {
+            domain::Side::Lower => {
+                if a_k > 0 {
+                    open_max == 0
+                        && listed.lower().is_some_and(|l| {
+                            l.checked_sub(rest_max)
+                                .zip(a_k.checked_mul(bound_i128))
+                                .is_some_and(|(lhs, rhs)| lhs >= rhs)
+                        })
+                } else {
+                    open_min == 0
+                        && listed.upper().is_some_and(|u| {
+                            rest_min
+                                .checked_sub(u)
+                                .zip(
+                                    a_k.checked_neg()
+                                        .and_then(|abs_a| abs_a.checked_mul(bound_i128)),
+                                )
+                                .is_some_and(|(lhs, rhs)| lhs >= rhs)
+                        })
+                }
+            }
+            domain::Side::Upper => {
+                if a_k > 0 {
+                    open_min == 0
+                        && listed.upper().is_some_and(|u| {
+                            u.checked_sub(rest_min)
+                                .zip(a_k.checked_mul(bound_i128))
+                                .is_some_and(|(lhs, rhs)| lhs <= rhs)
+                        })
+                } else {
+                    open_max == 0
+                        && listed.lower().is_some_and(|l| {
+                            rest_max
+                                .checked_sub(l)
+                                .zip(
+                                    a_k.checked_neg()
+                                        .and_then(|abs_a| abs_a.checked_mul(bound_i128)),
+                                )
+                                .is_some_and(|(lhs, rhs)| lhs <= rhs)
+                        })
+                }
+            }
+        }
+    }
+
+    /// Returns `(rhs, dir)` when `(lower, upper)` is a strictly one-sided inequality and
+    /// `def_coeff != 0`, where moving the pivot column in `dir` drives the slack toward zero.
+    pub(crate) fn fold_direction(
+        def_coeff: i64,
+        lower: Option<i128>,
+        upper: Option<i128>,
+    ) -> Option<(i128, FoldDirection)> {
+        if def_coeff == 0 {
+            return None;
+        }
+        match (lower, upper) {
+            (None, Some(hi)) => Some((
+                hi,
+                if def_coeff > 0 {
+                    FoldDirection::Increase
+                } else {
+                    FoldDirection::Decrease
+                },
+            )),
+            (Some(lo), None) => Some((
+                lo,
+                if def_coeff > 0 {
+                    FoldDirection::Decrease
+                } else {
+                    FoldDirection::Increase
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `other` imposes a finite lock opposing movement of the pivot column in `dir`.
+    pub(crate) fn row_blocks_fold(other: &row::Row, other_coeff: i64, dir: FoldDirection) -> bool {
+        match dir {
+            FoldDirection::Increase => {
+                (other_coeff > 0 && other.upper().is_some())
+                    || (other_coeff < 0 && other.lower().is_some())
+            }
+            FoldDirection::Decrease => {
+                (other_coeff > 0 && other.lower().is_some())
+                    || (other_coeff < 0 && other.upper().is_some())
+            }
+        }
     }
 }
 

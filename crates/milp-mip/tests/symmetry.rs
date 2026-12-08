@@ -346,3 +346,128 @@ fn orbital_lower_direction_preserves_covering_optimum() {
         Some(&number::Rational::from(3_i64))
     );
 }
+
+#[test]
+fn gated_orbital_and_backoff_preserve_optima_and_determinism() {
+    // 1. Overlapping V4-pair 6-variable binary MILP (`2x2` matrices intersecting on columns).
+    let mut overlap_mb = builder::Builder::new();
+    let unit = domain::Bounds::new(0, 1).unwrap();
+    let o_cols: Vec<column::Id> = (0..6)
+        .map(|_| {
+            overlap_mb
+                .column(unit, column::Integrality::Integer)
+                .unwrap()
+        })
+        .collect();
+    let templates: [[i64; 6]; 4] = [
+        [2, 3, 5, 7, 11, 13],
+        [3, 2, 7, 5, 11, 13],
+        [2, 3, 7, 5, 13, 11],
+        [3, 2, 5, 7, 13, 11],
+    ];
+    for (tag_idx, weights) in templates.iter().enumerate() {
+        let terms: Vec<(column::Id, i64)> = o_cols
+            .iter()
+            .zip(weights.iter())
+            .map(|(&c, &w)| (c, w))
+            .collect();
+        overlap_mb
+            .row(
+                terms,
+                domain::Range::AtLeast(10),
+                row::Origin::Model(row::Tag::new(u32::try_from(tag_idx).unwrap())),
+            )
+            .unwrap();
+    }
+    let o_obj = overlap_mb
+        .objective(o_cols.iter().map(|&c| (c, 1)).collect())
+        .unwrap();
+    overlap_mb
+        .level(level::Level::new(
+            o_obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let overlap_prob = Arc::new(overlap_mb.build());
+
+    // 2. Non-binary 2x3 integer `[0, 3]` orbitope MILP.
+    let mut nonbin_mb = builder::Builder::new();
+    let dom = domain::Bounds::new(0, 3).unwrap();
+    let nb_cols: Vec<column::Id> = (0..6)
+        .map(|_| nonbin_mb.column(dom, column::Integrality::Integer).unwrap())
+        .collect();
+    for c in 0..3 {
+        let u = *nb_cols.get(c * 2).unwrap();
+        let v = *nb_cols.get(c * 2 + 1).unwrap();
+        nonbin_mb
+            .row(
+                vec![(u, 1), (v, 2)],
+                domain::Range::AtLeast(4),
+                row::Origin::Model(row::Tag::new(u32::try_from(c).unwrap())),
+            )
+            .unwrap();
+    }
+    let nb_obj = nonbin_mb
+        .objective(nb_cols.iter().map(|&c| (c, 1)).collect())
+        .unwrap();
+    nonbin_mb
+        .level(level::Level::new(
+            nb_obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let nonbin_prob = Arc::new(nonbin_mb.build());
+
+    let make_cfg = |sym_cfg: config::SymmetryConfig| {
+        let mut cfg = config::EngineConfig::without_heuristics();
+        cfg.relaxation.cuts = config::CutConfig::off();
+        cfg.relaxation.presolve = config::PresolveConfig::off();
+        cfg.search.symmetry = sym_cfg;
+        cfg
+    };
+
+    let mut cfg_always = config::SymmetryConfig::default();
+    cfg_always.detection_point = types::SymmetryDetectionPoint::Root;
+    cfg_always.orbital_gate = types::SymmetryGateMode::Always;
+
+    let mut cfg_all_of = config::SymmetryConfig::default();
+    cfg_all_of.detection_point = types::SymmetryDetectionPoint::Root;
+    cfg_all_of.orbital_gate = types::SymmetryGateMode::AllOf {
+        min_nodes: 2,
+        min_depth: 1,
+    };
+
+    for (prob, expected_name) in [
+        (&overlap_prob, "overlap"),
+        (&nonbin_prob, "nonbin"),
+        (&build_symmetric_pigeonhole(7), "pigeon7"),
+    ] {
+        let ref_res =
+            solve::solve(Arc::clone(prob), &make_cfg(config::SymmetryConfig::off())).unwrap();
+        assert_eq!(ref_res.status.verdict, solve::LevelVerdict::Optimal);
+
+        for sym_cfg in [cfg_always, cfg_all_of, config::SymmetryConfig::default()] {
+            let r1 = solve::solve(Arc::clone(prob), &make_cfg(sym_cfg)).unwrap();
+            let r2 = solve::solve(Arc::clone(prob), &make_cfg(sym_cfg)).unwrap();
+            assert_eq!(
+                r1.status.verdict,
+                solve::LevelVerdict::Optimal,
+                "failed optimality on {expected_name}"
+            );
+            assert_eq!(
+                r1.levels.level_values, ref_res.levels.level_values,
+                "objective mismatch on {expected_name}"
+            );
+            assert_eq!(r1.metrics.nodes_processed(), r2.metrics.nodes_processed());
+            assert_eq!(r1.metrics.total_raw(), r2.metrics.total_raw());
+        }
+    }
+}

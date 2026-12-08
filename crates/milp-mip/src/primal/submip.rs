@@ -274,6 +274,7 @@ impl SubMipSession {
                     global_fixings: &[],
                     incumbent_bound: inc_ref.as_ref(),
                     topology: node::ExecutionTopology::SingleWorker,
+                    nodes_processed: 0,
                 },
                 limits: node::NodeRunLimits {
                     slice_mode: node::SliceMode::Whole,

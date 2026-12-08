@@ -288,20 +288,29 @@ pub(crate) fn solve_root_lp_chunked(
     let cfg = &spec.execution.cfg;
     let lp_before = slot.state.runtime.clock.spent_raw();
     let mut pivots_rem = cfg.relaxation.lp.pivots.max_node_pivots.get();
+    let mut bound_tracker = eval::ChunkBoundTracker::default();
+    let mut corrector_throttle = eval::CorrectorThrottle::new();
     let outcome = loop {
         let step_pivots = pivots_rem.min(ROOT_LP_CHUNK_PIVOTS);
+        let final_chunk = eval::FinalChunk::from_last(pivots_rem <= step_pivots);
+        let bound_policy = corrector_throttle.policy_for_chunk(final_chunk);
         let mut req = lp_node::NodeSolveRequest::default();
         req.pivot_limit = lp_solver::PivotLimit::new(step_pivots);
         req.cutoff = lp_cutoff;
-        req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+        req.bound_policy = bound_policy;
         if cfg.relaxation.cuts.policy.root_fixing.is_on() && !cfg.runtime.certified.is_on() {
             req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
         }
         let step_out = {
             let w = &mut slot.state;
-            w.relaxation
-                .node_lp
-                .solve_with_cancel(req, &mut w.runtime.clock, cancel_atomic)?
+            let mark = eval::CorrectorThrottle::snapshot_clock(&w.runtime.clock);
+            let out =
+                w.relaxation
+                    .node_lp
+                    .solve_with_cancel(req, &mut w.runtime.clock, cancel_atomic)?;
+            corrector_throttle.finish_chunk(bound_policy, &out, mark, &w.runtime.clock);
+            bound_tracker.record(&out);
+            out
         };
         pivots_rem = pivots_rem.saturating_sub(step_pivots);
         let spent_total = st
@@ -325,7 +334,8 @@ pub(crate) fn solve_root_lp_chunked(
             }
         ) || stop_now
         {
-            break step_out;
+            break bound_tracker
+                .finalize(step_out, eval::ReducedCostBoundPairing::PreserveWhenPresent);
         }
     };
     let lp_spent = slot

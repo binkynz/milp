@@ -364,6 +364,104 @@ impl Derivation {
         relaxed.try_build_cut(slot, proof)
     }
 
+    /// Eliminates coefficients smaller than `max_abs.div_ceil(max_dynamism)` using exact active
+    /// column bounds so remaining coefficients satisfy `max_dynamism` without coarsening large
+    /// terms.
+    #[must_use]
+    pub fn relax_tiny_terms(
+        &self,
+        bound_sides: &[lp_view::BoundSides],
+        max_dynamism: u128,
+    ) -> Option<(Self, Vec<(cut::ColumnPremise, i128)>)> {
+        if self.terms.is_empty() || max_dynamism == 0 {
+            return None;
+        }
+        let max_abs = self
+            .terms
+            .iter()
+            .map(|&(_, v)| v.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        let min_allowed = max_abs.div_ceil(max_dynamism).max(1);
+        if min_allowed <= 1 {
+            return None;
+        }
+
+        let mut kept = Vec::with_capacity(self.terms.len());
+        let mut upper = self.upper;
+        let mut used_bounds = Vec::new();
+        for &(col, coeff) in self.terms.iter() {
+            if coeff.unsigned_abs() < min_allowed
+                && let Some(sides) = bound_sides.get(col.slot())
+            {
+                let bound_opt = if coeff > 0 {
+                    sides.exact_lower().map(|lo| (domain::Side::Lower, lo))
+                } else {
+                    sides.exact_upper().map(|hi| (domain::Side::Upper, hi))
+                };
+                if let Some((side, bound)) = bound_opt {
+                    upper = upper.checked_sub(coeff.checked_mul(i128::from(bound))?)?;
+                    used_bounds.push((
+                        cut::ColumnPremise::new(col, side, bound),
+                        coeff.checked_abs()?,
+                    ));
+                    continue;
+                }
+            }
+            kept.push((col, coeff));
+        }
+        if used_bounds.is_empty() || kept.is_empty() {
+            return None;
+        }
+
+        Some((
+            Self {
+                terms: Arc::from(kept),
+                upper,
+            },
+            used_bounds,
+        ))
+    }
+
+    /// Relaxes coefficients by a power-of-two divisor so the resulting cut's dynamism does not
+    /// exceed `max_dynamism` and fits within [`domain::COEFFICIENT_LIMIT`].
+    #[must_use]
+    pub fn into_cut_bounded_dynamism(
+        &self,
+        slot: cut::SeparatorSlot,
+        problem: &problem::MipProblem,
+        bound_sides: &[lp_view::BoundSides],
+        mut proof: cut::CutProof,
+        max_dynamism: u128,
+    ) -> Option<cut::Cut> {
+        let (reduced, _divisor, round_mode) = self.gcd_reduce(problem)?;
+        if let cut::ProofOrigin::Combined(ref mut comb) = proof.origin
+            && round_mode == cut::RoundMode::IntegerRounded
+        {
+            comb.round_mode = cut::RoundMode::IntegerRounded;
+        }
+        if let Some(cut) = reduced.try_build_cut(slot, proof.clone())
+            && cut.dynamism().is_some_and(|d| d <= max_dynamism)
+        {
+            return Some(cut);
+        }
+
+        let limit = u128::try_from(domain::COEFFICIENT_LIMIT).ok()?;
+        let cap = max_dynamism.min(limit / 2);
+        if cap == 0 {
+            return None;
+        }
+        let (relaxed, relaxed_proof) = reduced.relax_to_cap(bound_sides, cap)?;
+        match &mut proof.origin {
+            cut::ProofOrigin::Combined(comb) => comb.relaxed = Some(relaxed_proof),
+            cut::ProofOrigin::Split(split) => split.relaxed = Some(relaxed_proof),
+        }
+
+        relaxed
+            .try_build_cut(slot, proof)
+            .filter(|c| c.dynamism().is_some_and(|d| d <= max_dynamism))
+    }
+
     fn try_build_cut(&self, slot: cut::SeparatorSlot, proof: cut::CutProof) -> Option<cut::Cut> {
         if self.terms.is_empty() {
             return None;
@@ -387,17 +485,29 @@ impl Derivation {
         &self,
         bound_sides: &[lp_view::BoundSides],
     ) -> Option<(Self, cut::RelaxedProof)> {
+        let limit = u128::try_from(domain::COEFFICIENT_LIMIT).ok()?;
+
+        self.relax_to_cap(bound_sides, limit / 2)
+    }
+
+    fn relax_to_cap(
+        &self,
+        bound_sides: &[lp_view::BoundSides],
+        cap: u128,
+    ) -> Option<(Self, cut::RelaxedProof)> {
         let max_abs = self
             .terms
             .iter()
             .map(|&(_, v)| v.unsigned_abs())
             .max()
             .unwrap_or(0);
-        let limit = u128::try_from(domain::COEFFICIENT_LIMIT).ok()?;
+        if cap == 0 {
+            return None;
+        }
         let mut shift = 1_u32;
         while shift < 80 {
             let d = 1_u128 << shift;
-            if max_abs.div_ceil(d) <= limit / 2 {
+            if max_abs.div_ceil(d) <= cap {
                 break;
             }
             shift = shift.saturating_add(1);

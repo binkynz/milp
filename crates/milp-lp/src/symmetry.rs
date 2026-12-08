@@ -45,8 +45,9 @@ use milp_core::space::hold;
 pub use factors::{FactorOptions, SymmetryModel};
 pub use graph::ColumnBox;
 pub use propagate::{
-    DEFAULT_PROPAGATION_WORK_CAP, PropagateReason, PropagationContext, SymmetryOutcome, Tightening,
-    propagate_symmetry, propagate_symmetry_with_work,
+    ComponentStepStatus, DEFAULT_PROPAGATION_WORK_CAP, PropagateReason, PropagationContext,
+    SymmetryOutcome, Tightening, propagate_symmetry, propagate_symmetry_with_statuses,
+    propagate_symmetry_with_work,
 };
 pub use verify::TieAction;
 
@@ -786,5 +787,88 @@ mod tests {
             symmetry::propagate_symmetry_with_work(&out.model, &mut clean_bounds, &zero_cap_ctx);
         assert_eq!(capped_outcome, symmetry::SymmetryOutcome::Unchanged);
         assert_eq!(capped_ops, 0);
+    }
+
+    #[test]
+    fn propagate_symmetry_with_statuses_tracks_productive_zero_yield_and_skipped() {
+        let mut b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x1 = b.column(unit, column::Integrality::Integer).unwrap();
+        b.row(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        add_linear_objective(&mut b, vec![(x0, 1), (x1, 1)]);
+        let p = b.build();
+
+        let opts = symmetry::SymmetryOptions {
+            factors: symmetry::FactorOptions {
+                orbitopal: false,
+                lex: false,
+                orbital: true,
+            },
+            ..symmetry::SymmetryOptions::default()
+        };
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = symmetry::detect_symmetries(
+            &p,
+            &default_boxes(&p),
+            &TestHolds {
+                equivariant: true,
+                frozen_cols: Vec::new(),
+            },
+            opts,
+            &mut clk,
+        );
+        assert_eq!(out.model.orbital_count(), 1);
+        assert!(out.model.is_orbital_component(0));
+        assert_eq!(out.model.orbital_branch_side(0), Some(domain::Side::Upper));
+
+        let mut statuses = Vec::new();
+
+        // Clean dirty flag skips the component cleanly.
+        let mut skip_bounds = default_bounds(&p);
+        let skip_deltas = [(x0, domain::Side::Upper, 0)];
+        let clean = vec![false];
+        let skip_ctx = symmetry::PropagationContext::new(1, &skip_deltas, &[], &[])
+            .with_dirty_components(Some(&clean));
+        let (res_skip, _) = symmetry::propagate_symmetry_with_statuses(
+            &out.model,
+            &mut skip_bounds,
+            &skip_ctx,
+            &mut statuses,
+        );
+        assert_eq!(res_skip, symmetry::SymmetryOutcome::Unchanged);
+        assert_eq!(statuses, vec![symmetry::ComponentStepStatus::Skipped]);
+
+        // Non-canonical branch yields ZeroYield.
+        let one = domain::Bounds::new(1, 1).unwrap();
+        let mut zy_bounds = vec![one, unit];
+        let zy_deltas = [(x0, domain::Side::Lower, 1)];
+        let zy_ctx = symmetry::PropagationContext::new(1, &zy_deltas, &[], &[]);
+        let (res_zy, _) = symmetry::propagate_symmetry_with_statuses(
+            &out.model,
+            &mut zy_bounds,
+            &zy_ctx,
+            &mut statuses,
+        );
+        assert_eq!(res_zy, symmetry::SymmetryOutcome::Unchanged);
+        assert_eq!(statuses, vec![symmetry::ComponentStepStatus::ZeroYield]);
+
+        // Canonical branch tightens x1 <= 0 -> Productive.
+        let mut prod_bounds = vec![domain::Bounds::ZERO, unit];
+        let prod_deltas = [(x0, domain::Side::Upper, 0)];
+        let prod_ctx = symmetry::PropagationContext::new(1, &prod_deltas, &[], &[]);
+        let (res_prod, _) = symmetry::propagate_symmetry_with_statuses(
+            &out.model,
+            &mut prod_bounds,
+            &prod_ctx,
+            &mut statuses,
+        );
+        assert!(matches!(res_prod, symmetry::SymmetryOutcome::Narrowed(_)));
+        assert_eq!(statuses, vec![symmetry::ComponentStepStatus::Productive]);
     }
 }

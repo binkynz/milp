@@ -123,6 +123,18 @@ pub(super) fn step(
                 },
             )
         }
+        record::Record::SlackFolded { column, row, denom } => replay_slack_folded(
+            rows,
+            by_column,
+            boxes,
+            opens,
+            kinds,
+            EqualitySpec {
+                column,
+                row,
+                expected_denom: denom,
+            },
+        ),
         record::Record::BoundSubstituted { column, row } => {
             let Some(def) = rows.get(row.slot()) else {
                 return false;
@@ -325,9 +337,9 @@ pub(super) fn step(
                                 })
                     })
                 }),
-                record::Fixing::Dual => {
-                    contradiction::verify_dual_fix(rows, by_column, column, value, b, o)
-                }
+                record::Fixing::Dual => contradiction::verify_dual_fix(
+                    rows, by_column, boxes, opens, kinds, column, value,
+                ),
                 record::Fixing::Dominated => false,
             };
             if !ok {
@@ -390,10 +402,7 @@ fn replay_equality_substitution(
     else {
         return false;
     };
-    if !substitute::SubMath::is_implied_free(&formula, bounds, open, boxes, opens) {
-        return false;
-    }
-    let mut row_updates = Vec::new();
+    let mut incident_indices = Vec::new();
     for (r_idx, r) in rows.iter().enumerate() {
         if r.liveness() != working_row::Liveness::Live || r_idx == spec.row.slot() {
             continue;
@@ -408,6 +417,19 @@ fn replay_equality_substitution(
         if r.guard() != working_row::Guard::Open {
             return false;
         }
+        incident_indices.push(r_idx);
+    }
+    let witnesses: Option<&working_row::Row> = None;
+    if !substitute::SubMath::is_implied_free_with_witness(
+        &formula, bounds, open, boxes, opens, witnesses,
+    ) {
+        return false;
+    }
+    let mut row_updates = Vec::with_capacity(incident_indices.len());
+    for r_idx in incident_indices {
+        let Some(r) = rows.get(r_idx) else {
+            return false;
+        };
         let Some(rw) = substitute::SubMath::substitute_into_row(
             r.terms(),
             r.lower(),
@@ -430,6 +452,137 @@ fn replay_equality_substitution(
         def_mut.remove();
     }
     *by_column = contradiction::build_incidence(rows, boxes.len());
+
+    true
+}
+
+struct FoldReplayContext<'a> {
+    column: column::Id,
+    row: row::Id,
+    denom: i64,
+    boxes: &'a [domain::Bounds],
+    opens: &'a [working_row::Open],
+    kinds: &'a [column::Integrality],
+}
+
+fn replay_slack_folded(
+    rows: &mut [working_row::Row],
+    by_column: &mut Vec<Vec<(u32, i64)>>,
+    boxes: &[domain::Bounds],
+    opens: &[working_row::Open],
+    kinds: &[column::Integrality],
+    spec: EqualitySpec,
+) -> bool {
+    if spec.expected_denom < 1
+        || kinds.get(spec.column.slot()).copied() != Some(column::Integrality::Continuous)
+    {
+        return false;
+    }
+    let ctx = FoldReplayContext {
+        column: spec.column,
+        row: spec.row,
+        denom: spec.expected_denom,
+        boxes,
+        opens,
+        kinds,
+    };
+    verify_and_apply_fold(rows, by_column, &ctx)
+}
+
+fn verify_and_apply_fold(
+    rows: &mut [working_row::Row],
+    by_column: &mut Vec<Vec<(u32, i64)>>,
+    ctx: &FoldReplayContext<'_>,
+) -> bool {
+    let Some(def) = rows.get(ctx.row.slot()) else {
+        return false;
+    };
+    if def.liveness() != working_row::Liveness::Live
+        || def.guard() != working_row::Guard::Open
+        || def.terms().len() < 2
+    {
+        return false;
+    }
+    let def_coeff = def
+        .terms()
+        .iter()
+        .find(|&&(c, a)| c == ctx.column.get() && a != 0)
+        .map_or(0, |&(_, a)| a);
+    let Some((rhs, dir)) = substitute::SubMath::fold_direction(def_coeff, def.lower(), def.upper())
+    else {
+        return false;
+    };
+    let Some(formula) = substitute::SubMath::extract_equality_formula(
+        def.terms(),
+        Some(rhs),
+        Some(rhs),
+        ctx.column.get(),
+        ctx.kinds,
+        substitute::Limits::Enforced,
+    ) else {
+        return false;
+    };
+    if formula.denom != ctx.denom {
+        return false;
+    }
+    let (Some(&bounds), Some(&open)) = (
+        ctx.boxes.get(ctx.column.slot()),
+        ctx.opens.get(ctx.column.slot()),
+    ) else {
+        return false;
+    };
+
+    let mut other_row: Option<(usize, i64)> = None;
+    for (r_idx, r) in rows.iter().enumerate() {
+        if r.liveness() != working_row::Liveness::Live || r_idx == ctx.row.slot() {
+            continue;
+        }
+        let coeff = r
+            .terms()
+            .iter()
+            .find(|&&(c, a)| c == ctx.column.get() && a != 0)
+            .map_or(0, |&(_, a)| a);
+        if coeff == 0 {
+            continue;
+        }
+        if r.guard() != working_row::Guard::Open || other_row.is_some() {
+            return false;
+        }
+        if substitute::SubMath::row_blocks_fold(r, coeff, dir) {
+            return false;
+        }
+        other_row = Some((r_idx, coeff));
+    }
+    let other_ref = other_row.and_then(|(idx, _)| rows.get(idx));
+    if !substitute::SubMath::is_implied_free_with_witness(
+        &formula, bounds, open, ctx.boxes, ctx.opens, other_ref,
+    ) {
+        return false;
+    }
+
+    if let Some((other_idx, _)) = other_row {
+        let Some(other_r) = rows.get(other_idx) else {
+            return false;
+        };
+        let Some(rw) = substitute::SubMath::substitute_into_row(
+            other_r.terms(),
+            other_r.lower(),
+            other_r.upper(),
+            ctx.boxes,
+            ctx.opens,
+            &formula,
+            substitute::Limits::Enforced,
+        ) else {
+            return false;
+        };
+        if let Some(other_mut) = rows.get_mut(other_idx) {
+            other_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
+        }
+    }
+    if let Some(def_mut) = rows.get_mut(ctx.row.slot()) {
+        def_mut.remove();
+    }
+    *by_column = contradiction::build_incidence(rows, ctx.boxes.len());
 
     true
 }

@@ -619,11 +619,22 @@ pub(crate) fn find_vub_row_premise(
     bases: &[BaseInequality],
     vub: tables::VubEntry,
 ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
-    for base in bases {
-        if let Some(a_var) = match_vub_derivation(&base.derivation, vub)
-            && let Some(rows) = scale_vub_rows(&base.rows, a_var)
-        {
-            return Some((rows, base.validity));
+    find_vub_row_premise_with_scope(env, bases, vub, true)
+}
+
+pub(crate) fn find_vub_row_premise_with_scope(
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    vub: tables::VubEntry,
+    use_local_sides: bool,
+) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    if use_local_sides {
+        for base in bases {
+            if let Some(a_var) = match_vub_derivation(&base.derivation, vub)
+                && let Some(rows) = scale_vub_rows(&base.rows, a_var)
+            {
+                return Some((rows, base.validity));
+            }
         }
     }
 
@@ -637,34 +648,41 @@ pub(crate) fn find_vub_row_premise(
             continue;
         }
         let (glob_lo, glob_hi) = row_def.bounds();
-        let (sides, from_local) = match env.relaxation.row_sides.get(row_id.slot()).copied() {
-            Some(s) => (s, true),
-            None => (global_row_sides(row_def), false),
-        };
-        for side in [domain::Side::Upper, domain::Side::Lower] {
-            let Some((deriv, val)) =
-                exact::Derivation::of_problem_row(env.model.problem, row_id, side, sides)
-            else {
-                continue;
-            };
-            let Some(a_var) = match_vub_derivation(&deriv, vub) else {
-                continue;
-            };
-            let raw = vec![(cut::RowPremise::problem(row_id, side, 1, val), 1)];
-            let Some(rows) = scale_vub_rows(&raw, a_var) else {
-                continue;
-            };
-            let matches_global = match side {
-                domain::Side::Upper => glob_hi == Some(val),
-                domain::Side::Lower => glob_lo == Some(val),
-            };
-            let premise_validity = if from_local && !matches_global {
-                join_validity(vub.validity, env.scope.validity, env.scope.lineage)?
-            } else {
-                vub.validity
-            };
+        let glob_sides = global_row_sides(row_def);
+        let local = use_local_sides
+            .then(|| env.relaxation.row_sides.get(row_id.slot()).copied())
+            .flatten()
+            .filter(|&s| s != glob_sides);
+        for (sides, from_local) in local
+            .into_iter()
+            .map(|s| (s, true))
+            .chain(std::iter::once((glob_sides, false)))
+        {
+            for side in [domain::Side::Upper, domain::Side::Lower] {
+                let Some((deriv, val)) =
+                    exact::Derivation::of_problem_row(env.model.problem, row_id, side, sides)
+                else {
+                    continue;
+                };
+                let Some(a_var) = match_vub_derivation(&deriv, vub) else {
+                    continue;
+                };
+                let raw = vec![(cut::RowPremise::problem(row_id, side, 1, val), 1)];
+                let Some(rows) = scale_vub_rows(&raw, a_var) else {
+                    continue;
+                };
+                let matches_global = match side {
+                    domain::Side::Upper => glob_hi == Some(val),
+                    domain::Side::Lower => glob_lo == Some(val),
+                };
+                let premise_validity = if from_local && !matches_global {
+                    join_validity(vub.validity, env.scope.validity, env.scope.lineage)?
+                } else {
+                    vub.validity
+                };
 
-            return Some((rows, premise_validity));
+                return Some((rows, premise_validity));
+            }
         }
     }
 
