@@ -1,4 +1,5 @@
-//! Strong Chvátal-Gomory cuts with exact Letchford-Lodi superadditive strengthening.
+//! Strong Chvátal-Gomory cuts with exact Letchford-Lodi superadditive strengthening and
+//! continuous variable-upper-bound elimination.
 //!
 //! # References
 //!
@@ -15,12 +16,7 @@ use milp_lp::structure;
 
 use crate::{cut, exact, separate};
 
-const MAX_DIVISORS: usize = 8;
-const MAX_COMPLEMENTS: usize = 8;
-const MIN_EFFICACY: f64 = 1e-2;
-const MAX_DYNAMISM: u128 = 1_000_000;
-const FRAC_WINDOW_DENOM: i128 = 20;
-const SELECTIVE_MIN_MAX_ABS: i128 = 3;
+const INTERIOR_TOL: f64 = 1e-6;
 
 #[derive(Clone, Copy, Debug)]
 struct PureIntVar {
@@ -59,9 +55,11 @@ impl PureIntVar {
 
     fn interior(&self) -> bool {
         match (self.lower, self.upper) {
-            (Some(lo), Some(hi)) => self.val > (lo as f64) + 1e-6 && self.val < (hi as f64) - 1e-6,
-            (Some(lo), None) => self.val > (lo as f64) + 1e-6,
-            (None, Some(hi)) => self.val < (hi as f64) - 1e-6,
+            (Some(lo), Some(hi)) => {
+                self.val > (lo as f64) + INTERIOR_TOL && self.val < (hi as f64) - INTERIOR_TOL
+            }
+            (Some(lo), None) => self.val > (lo as f64) + INTERIOR_TOL,
+            (None, Some(hi)) => self.val < (hi as f64) - INTERIOR_TOL,
             (None, None) => false,
         }
     }
@@ -132,14 +130,26 @@ impl PureRow {
                             env.relaxation.col_sides,
                             vub.binary,
                         )
-                        && vub.factor > 0
+                        && vub.factor != 0
+                        && let Some(joined) =
+                            separate::join_validity(validity, vub.validity, env.scope.lineage)
                     {
-                        validity =
-                            separate::join_validity(validity, vub.validity, env.scope.lineage)?;
-                        let entry = integers.entry(vub.binary).or_insert(0);
-                        *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
-                        upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
-                        continue;
+                        let y_val = env
+                            .relaxation
+                            .point
+                            .get(vub.binary.slot())
+                            .copied()
+                            .unwrap_or(0.0);
+                        let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
+                        let use_fixed_hi =
+                            sides.exact_upper().is_some_and(|hi| (hi as f64) < vub_val);
+                        if !use_fixed_hi {
+                            validity = joined;
+                            let entry = integers.entry(vub.binary).or_insert(0);
+                            *entry = entry.checked_add(coeff.checked_mul(vub.factor)?)?;
+                            upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
+                            continue;
+                        }
                     }
                     if coeff > 0
                         && let Some(lo) = sides.exact_lower()
@@ -218,6 +228,11 @@ impl PureRow {
         if divisor <= 1 {
             return None;
         }
+        let cfg = env.control.settings.strong_cg;
+        let frac_window_denom = i128::from(cfg.remainder_denom.get());
+        let min_eff = cfg.min_efficacy.approximate();
+        let max_dyn = u128::from(cfg.max_dynamism.get());
+
         let mut shifted = Vec::with_capacity(self.integers.len());
         let mut upper = self.upper;
         for v in &self.integers {
@@ -231,8 +246,8 @@ impl PureRow {
             return None;
         }
         let keep = divisor.checked_sub(remainder)?;
-        if remainder.checked_mul(FRAC_WINDOW_DENOM)? < divisor
-            || keep.checked_mul(FRAC_WINDOW_DENOM)? < divisor
+        if remainder.checked_mul(frac_window_denom)? < divisor
+            || keep.checked_mul(frac_window_denom)? < divisor
         {
             return None;
         }
@@ -284,14 +299,14 @@ impl PureRow {
             env.relaxation.col_sides,
             proof,
         )?;
-        let dyn_ok = cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM);
+        let dyn_ok = cut.dynamism().is_some_and(|d| d <= max_dyn);
         let eff = cut.efficacy(env.relaxation.point);
 
-        (dyn_ok && eff.is_finite() && eff > MIN_EFFICACY).then_some(cut)
+        (dyn_ok && eff.is_finite() && eff > min_eff).then_some(cut)
     }
 }
 
-/// Separates strong Chvátal-Gomory cuts over pure-integer (or VUB-eliminated) bases.
+/// Separates strong Chvátal-Gomory cuts over pure-integer (or VUB/bound-eliminated) bases.
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
@@ -300,6 +315,7 @@ pub fn separate(
     if env.control.budget == 0 {
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
+    let min_max_abs = i128::from(env.control.settings.strong_cg.min_max_abs.get());
     let mut work = 0_u64;
     let mut ranked: Vec<(f64, usize, usize, &separate::BaseInequality)> = Vec::new();
 
@@ -308,25 +324,73 @@ pub fn separate(
         if len == 0 {
             continue;
         }
-        let mut pure = true;
+        let mut eliminable = true;
         let mut max_abs = 0_i128;
         let mut activity = 0.0_f64;
         for (col, coeff) in base.derivation.terms() {
-            if env
-                .model
-                .problem
-                .columns()
-                .get(col)
-                .is_none_or(|c| c.integrality() != model_col::Integrality::Integer)
-            {
-                pure = false;
+            let Some(info) = env.model.problem.columns().get(col) else {
+                eliminable = false;
                 break;
+            };
+            let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+            match info.integrality() {
+                model_col::Integrality::Integer => {
+                    max_abs = max_abs.max(coeff.saturating_abs());
+                    activity += (coeff as f64) * x_val;
+                }
+                model_col::Integrality::Continuous => {
+                    let Some(sides) = env.relaxation.col_sides.get(col.slot()) else {
+                        eliminable = false;
+                        break;
+                    };
+                    if coeff < 0
+                        && let Some(vub) =
+                            env.model
+                                .structure
+                                .vubs
+                                .of(col, env.scope.level, env.scope.lineage)
+                        && structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
+                        && separate::is_binary_column(
+                            env.model.problem,
+                            env.relaxation.col_sides,
+                            vub.binary,
+                        )
+                        && vub.factor != 0
+                        && separate::join_validity(base.validity, vub.validity, env.scope.lineage)
+                            .is_some()
+                    {
+                        let y_val = env
+                            .relaxation
+                            .point
+                            .get(vub.binary.slot())
+                            .copied()
+                            .unwrap_or(0.0);
+                        let vub_val = (vub.factor as f64) * y_val + (vub.offset as f64);
+                        if let Some(hi) = sides.exact_upper()
+                            && (hi as f64) < vub_val
+                        {
+                            activity += (coeff as f64) * (hi as f64);
+                        } else {
+                            max_abs =
+                                max_abs.max(coeff.saturating_mul(vub.factor).saturating_abs());
+                            activity += (coeff as f64) * vub_val;
+                        }
+                    } else if coeff > 0
+                        && let Some(lo) = sides.exact_lower()
+                    {
+                        activity += (coeff as f64) * (lo as f64);
+                    } else if coeff < 0
+                        && let Some(hi) = sides.exact_upper()
+                    {
+                        activity += (coeff as f64) * (hi as f64);
+                    } else {
+                        eliminable = false;
+                        break;
+                    }
+                }
             }
-            max_abs = max_abs.max(coeff.saturating_abs());
-            activity +=
-                (coeff as f64) * env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
         }
-        if !pure || max_abs < SELECTIVE_MIN_MAX_ABS || !activity.is_finite() {
+        if !eliminable || max_abs < min_max_abs || !activity.is_finite() {
             continue;
         }
         work = work.saturating_add(u64::try_from(len).unwrap_or(0));
@@ -366,6 +430,11 @@ fn separate_pure_row(
     base: &separate::BaseInequality,
     row: &PureRow,
 ) -> Option<cut::Cut> {
+    let cfg = env.control.settings.strong_cg;
+    let max_divisors = cfg.max_divisors.as_usize();
+    let max_complements = cfg.max_complements.as_usize();
+    let min_eff = cfg.min_efficacy.approximate();
+
     let mut divisors: Vec<i128> = row
         .integers
         .iter()
@@ -378,7 +447,7 @@ fn separate_pure_row(
 
     let (best_divisor, mut best_cut) = divisors
         .into_iter()
-        .take(MAX_DIVISORS)
+        .take(max_divisors)
         .flat_map(|d| {
             [1_i128, 2, 4, 8]
                 .into_iter()
@@ -404,7 +473,7 @@ fn separate_pure_row(
     });
 
     let mut current = row.clone();
-    for cand in comp_cands.into_iter().take(MAX_COMPLEMENTS) {
+    for cand in comp_cands.into_iter().take(max_complements) {
         if let Some(flipped) = current.complemented(cand.col)
             && let Some(cand_cut) = flipped.strengthen(env, base, best_divisor)
             && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
@@ -414,10 +483,7 @@ fn separate_pure_row(
         }
     }
 
-    (best_cut
-        .efficacy(env.relaxation.point)
-        .cmp_opt(MIN_EFFICACY)
-        == Ordering::Greater)
+    (best_cut.efficacy(env.relaxation.point).cmp_opt(min_eff) == Ordering::Greater)
         .then_some(best_cut)
 }
 
@@ -431,6 +497,103 @@ impl CmpFloatExt for f64 {
             Ordering::Less
         } else {
             self.total_cmp(&threshold)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+    use milp_core::model::{builder, column, level, row};
+    use milp_lp::structure::tables;
+    use milp_lp::{node, solver, structure};
+
+    use crate::{exact, separate};
+
+    #[test]
+    fn strong_cg_eliminates_continuous_vub_and_separates_valid_cut() {
+        // Row: 6*z0 + 6*z1 - x <= 7, VUB: x <= 3*y + 0, y binary, z0,z1 in [0, 3] integer.
+        // Eliminating x <= 3*y yields 6*z0 + 6*z1 - 3*y <= 7, strong-CG /3 -> 2*z0 + 2*z1 - y <= 2.
+        let mut pb = builder::Builder::new();
+        let z0 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let z1 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x, 1), (y, -3)],
+            0,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(z0, 6), (z1, 6), (x, -1)],
+            7,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        let obj = pb
+            .objective(vec![(z0, -6), (z1, -6), (x, 1), (y, 1)])
+            .unwrap();
+        pb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut lp = node::NodeLp::new(Arc::clone(&prob), solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let _ = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+
+        let mut stores = structure::Structure::new();
+        stores
+            .vubs
+            .insert(tables::VubEntry::new(x, y, 3, 0, prob.validity()));
+
+        let col_sides = exact::read_col_bound_sides(&lp);
+        let row_sides = exact::read_row_bound_sides(&lp);
+        let point = lp.iterate().unwrap().col_values();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = separate::strong_cg::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected strong-CG cut after continuous VUB elimination"
+        );
+
+        let mut feasible = Vec::new();
+        for vz0 in 0_i128..=3 {
+            for vz1 in 0_i128..=3 {
+                for vy in 0_i128..=1 {
+                    for vx in [0_i128, 3 * vy] {
+                        if 6 * vz0 + 6 * vz1 - vx <= 7 {
+                            feasible.push(vec![vz0, vz1, vy, vx]);
+                        }
+                    }
+                }
+            }
+        }
+        for c in &res.cuts {
+            for pt in &feasible {
+                assert!(c.satisfies_exact(pt), "cut violated feasible point {pt:?}");
+            }
         }
     }
 }

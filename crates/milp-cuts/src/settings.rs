@@ -674,6 +674,78 @@ impl CglpConfig {
     }
 }
 
+/// Configuration for lifted simple generalized flow cover separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlowConfig {
+    /// Maximum base inequality support length considered for flow extraction.
+    pub max_base_len: Count,
+    /// Minimum fractional distance from `{0, 1}` to treat a controlling binary as fractional.
+    pub fractional_tol: ratio::Ratio,
+    /// Maximum coefficient dynamism permitted on an emitted flow cover cut.
+    pub max_dynamism: Factor,
+    /// Minimum Euclidean efficacy required for an emitted flow cover cut.
+    pub min_efficacy: ratio::Ratio,
+}
+
+impl Default for FlowConfig {
+    fn default() -> Self {
+        Self {
+            max_base_len: Count::new(256),
+            fractional_tol: const { const_ratio(1, 1_000_000) },
+            max_dynamism: Factor::new(1_000_000),
+            min_efficacy: const { const_ratio(1, 1_000) },
+        }
+    }
+}
+
+impl FlowConfig {
+    /// Creates a [`FlowConfig`] with default thresholds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Configuration for Letchford-Lodi strong Chvátal-Gomory separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrongCgConfig {
+    /// Maximum distinct candidate divisors tested per reduced pure-integer row.
+    pub max_divisors: Count,
+    /// Maximum variable complementation flips tested per row.
+    pub max_complements: Count,
+    /// Minimum integer coefficient magnitude required to attempt strengthening.
+    pub min_max_abs: Count,
+    /// Minimum fractional remainder share from `{0, 1}` (`1 / remainder_denom`).
+    pub remainder_denom: Count,
+    /// Maximum coefficient dynamism permitted on an emitted strong-CG cut.
+    pub max_dynamism: Factor,
+    /// Minimum Euclidean efficacy required for an emitted strong-CG cut.
+    pub min_efficacy: ratio::Ratio,
+}
+
+impl Default for StrongCgConfig {
+    fn default() -> Self {
+        Self {
+            max_divisors: Count::new(8),
+            max_complements: Count::new(8),
+            min_max_abs: Count::new(3),
+            remainder_denom: Count::new(20),
+            max_dynamism: Factor::new(1_000_000),
+            min_efficacy: const { const_ratio(1, 100) },
+        }
+    }
+}
+
+impl StrongCgConfig {
+    /// Creates a [`StrongCgConfig`] with default thresholds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Complete cutting-plane separation, selection, and pool management configuration.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -690,6 +762,10 @@ pub struct CutSettings {
     pub implied: ImpliedConfig,
     /// Disjunctive lift-and-project (CGLP) separator settings.
     pub cglp: CglpConfig,
+    /// Generalized flow cover separator settings.
+    pub flow: FlowConfig,
+    /// Strong Chvátal-Gomory separator settings.
+    pub strong_cg: StrongCgConfig,
 }
 
 impl Default for CutSettings {
@@ -701,6 +777,8 @@ impl Default for CutSettings {
             gomory: GomoryConfig::default(),
             implied: ImpliedConfig::default(),
             cglp: CglpConfig::default(),
+            flow: FlowConfig::default(),
+            strong_cg: StrongCgConfig::default(),
         }
     }
 }
@@ -758,5 +836,14 @@ mod tests {
         );
         assert_eq!(cfg.cglp.min_frac, ratio::Ratio::new(5, 100).unwrap());
         assert_eq!(cfg.cglp.min_efficacy, ratio::Ratio::new(1, 1_000).unwrap());
+        assert_eq!(
+            cfg.flow.fractional_tol,
+            ratio::Ratio::new(1, 1_000_000).unwrap()
+        );
+        assert_eq!(cfg.flow.min_efficacy, ratio::Ratio::new(1, 1_000).unwrap());
+        assert_eq!(
+            cfg.strong_cg.min_efficacy,
+            ratio::Ratio::new(1, 100).unwrap()
+        );
     }
 }
