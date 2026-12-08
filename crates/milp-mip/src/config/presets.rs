@@ -251,7 +251,7 @@ impl config::LpConfig {
             .with_pivot_limit(Some(lp_solver::PivotLimit::new(
                 self.pivots.max_node_pivots.get(),
             )));
-        const DEFAULT_REFACTOR_AMORTISED_ROWS: usize = 10_000;
+        const DEFAULT_REFACTOR_AMORTISED_ROWS: usize = 4_000;
         opts.refactor_amortised_rows = usize::try_from(self.refactor_amortised_rows.get())
             .unwrap_or(DEFAULT_REFACTOR_AMORTISED_ROWS);
 

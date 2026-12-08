@@ -786,3 +786,69 @@ fn a_round_rescales_the_best_objective_with_the_costs() {
         assert_eq!(*now, *was * 0.25);
     }
 }
+
+// Escalating from Loose to Strict confirmation with a stale Forrest-Tomlin update chain refactors
+// the basis before running Strict confirmation so stale LU drift does not trigger a false fault.
+#[test]
+fn escalating_to_strict_refactors_stale_inverse() {
+    let mut builder = builder::Builder::new();
+    let cols: Vec<_> = (0..16)
+        .map(|_| builder.column(fixture::bounds(0, 100)).unwrap())
+        .collect();
+    for (idx, &col) in cols.iter().enumerate() {
+        let lower = i64::try_from(idx + 1).unwrap();
+        builder
+            .row(fixture::terms([(col, 1)]), row::Range::AtLeast(lower))
+            .unwrap();
+    }
+    let (builder, _) = builder
+        .objective(fixture::terms(cols.iter().map(|&col| (col, 1))))
+        .unwrap();
+    let model = builder.build();
+    let scaling = scale::Scaling::new(&model);
+    let mut state = state::State::slack(&model, &scaling);
+    let settings = settings::Settings::default();
+    let mut dual = dual::Dual::new(&scaling, settings);
+    let mut counters = crate::counter::Counters::default();
+    dual.begin(crate::solve::Pivots::new(1_000), None);
+    dual.start(&mut state, &scaling, &mut counters, None)
+        .unwrap();
+    dual.basis
+        .refactor(&mut state, &scaling, &mut counters, None, None)
+        .unwrap();
+
+    let allowance = crate::state::domain::Allowance::Loose(
+        crate::engine::tolerance::Tolerances::default()
+            .feasibility
+            .primal,
+    );
+    while !dual.basis.inverse().stale() {
+        let row = dual
+            .basis
+            .leaving(&state, allowance, |_| false)
+            .unwrap()
+            .unwrap();
+        let _ = dual
+            .iteration()
+            .run(
+                &mut state,
+                &scaling,
+                &mut counters,
+                row,
+                crate::dual::recovery::Attempt::First,
+                None,
+            )
+            .unwrap();
+    }
+    assert!(dual.basis.inverse().stale());
+
+    let outcome = dual
+        .unconfirmed(&model, &mut state, &scaling, &mut counters, None)
+        .unwrap();
+    assert!(outcome.is_none());
+    assert!(!dual.basis.inverse().stale());
+    assert_eq!(
+        dual.session.strictness,
+        crate::dual::session::Strictness::Strict
+    );
+}

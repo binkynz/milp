@@ -78,7 +78,7 @@ impl Default for solver::PivotLimit {
 
 impl solver::LpOptions {
     /// Default row threshold above which amortised refactorization triggers activate.
-    pub const DEFAULT_AMORTISED_ROWS: usize = 10_000;
+    pub const DEFAULT_AMORTISED_ROWS: usize = 4_000;
 
     /// Returns default [`solver::LpOptions`] (`Equilibrated`, `PolishMode::Auto`, `PresolveMode::Auto`).
     #[must_use]

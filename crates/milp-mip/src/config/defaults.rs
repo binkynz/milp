@@ -521,7 +521,7 @@ impl Default for config::LpConfig {
         Self {
             equilibrated_scaling: types::FeatureSwitch::On,
             pivots: config::LpPivotConfig::default(),
-            refactor_amortised_rows: const_pos_capacity(10_000),
+            refactor_amortised_rows: const_pos_capacity(4_000),
             simplex_presolve: types::FeatureSwitch::On,
         }
     }

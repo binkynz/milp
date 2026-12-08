@@ -73,6 +73,12 @@ fn engine(model: &Arc<model::Model>) -> engine::Engine {
     engine::Engine::new(Arc::clone(model), settings::Settings::default())
 }
 
+fn engine_update_limit(model: &Arc<model::Model>) -> engine::Engine {
+    let mut cfg = settings::Settings::default();
+    cfg.dual.refactor = settings::Trigger::UpdateLimit;
+    engine::Engine::new(Arc::clone(model), cfg)
+}
+
 fn solve(engine: &mut engine::Engine) -> solve::Outcome<'_> {
     engine
         .solve(solve::Request {
@@ -127,10 +133,10 @@ fn report(counters: &counter::Counters) -> String {
 #[test]
 fn a_corrupted_entry_of_u_is_refactorised_away_at_acceptance() {
     let (model, columns) = covering();
-    let mut theirs = engine(&model);
+    let mut theirs = engine_update_limit(&model);
     close_bought(&mut theirs, &columns);
     let expected = optimum(&mut theirs);
-    let mut ours = engine(&model);
+    let mut ours = engine_update_limit(&model);
     close_bought(&mut ours, &columns);
 
     inverse(&mut ours).corrupt(4.0).unwrap();

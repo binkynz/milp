@@ -70,7 +70,7 @@ pub(crate) fn build_engine_settings(
     let refactor = if num_rows > options.refactor_amortised_rows {
         simplex_settings::Trigger::Amortised
     } else {
-        simplex_settings::DualRules::default().refactor
+        simplex_settings::Trigger::UpdateLimit
     };
 
     let mut settings = simplex_settings::Settings::default();

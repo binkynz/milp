@@ -1,4 +1,8 @@
 //! Manage per-solve session state, strict-tolerance fallback, and objective-exponent retries separately, because isolating session lifecycle keeps the core dual simplex iteration loop focused.
+//!
+//! # References
+//!
+//! - I. Maros, *Computational Techniques of the Simplex Method*, Kluwer, 2003.
 
 use std::sync::atomic::AtomicBool;
 
@@ -222,6 +226,19 @@ impl super::Dual {
                 self.basis.recall_devex();
                 self.basis.relist();
                 self.basis.distrust();
+                if self.basis.inverse().status() == inverse::Status::Unfactored
+                    || self.basis.inverse().stale()
+                {
+                    let Some(work) = self
+                        .basis
+                        .refactor(state, scaling, counters, None, cancel)?
+                    else {
+                        return Ok(Some(solve::Cause::Cancelled));
+                    };
+                    self.step.budget.charge(work);
+                }
+                state.lose_moved();
+                self.basis.primal(state, scaling)?;
                 Ok(None)
             }
             Strictness::Strict => {

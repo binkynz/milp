@@ -225,15 +225,25 @@ pub(crate) fn solve_scaled_impl(
             cancel,
         )),
         Ok(simplex_solve::Outcome::Unsolved(u)) => {
-            let verdict = match u.cause {
-                simplex_solve::Cause::Cancelled => solver::LpVerdict::Cancelled,
-                simplex_solve::Cause::Budget => solver::LpVerdict::PivotLimit,
-                simplex_solve::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
-            };
-            let scaled_bound = u.bound.map(|b| number::Rational::from_value(b.value()));
-            DirectStop::Unsolved {
-                verdict,
-                scaled_bound,
+            if matches!(
+                u.cause,
+                simplex_solve::Cause::Numerical(
+                    simplex_solve::Trouble::Dual | simplex_solve::Trouble::Vertex
+                )
+            ) && options.polish == solver::PolishMode::Auto
+            {
+                DirectStop::Optimal(verify::BasisCheck::InvalidBasis)
+            } else {
+                let verdict = match u.cause {
+                    simplex_solve::Cause::Cancelled => solver::LpVerdict::Cancelled,
+                    simplex_solve::Cause::Budget => solver::LpVerdict::PivotLimit,
+                    simplex_solve::Cause::Numerical(_) | _ => solver::LpVerdict::Unsolved,
+                };
+                let scaled_bound = u.bound.map(|b| number::Rational::from_value(b.value()));
+                DirectStop::Unsolved {
+                    verdict,
+                    scaled_bound,
+                }
             }
         }
         Ok(simplex_solve::Outcome::Cutoff(_)) => DirectStop::Cutoff,

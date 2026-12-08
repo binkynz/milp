@@ -89,7 +89,7 @@ impl Sampling {
 
 /// Configurable dual simplex rule switches beyond numerical tolerances.
 ///
-/// [`DualRules::default`] selects [`Window::Kept`], [`Devex::Account`], [`Trigger::UpdateLimit`],
+/// [`DualRules::default`] selects [`Window::Kept`], [`Devex::Account`], [`Trigger::Amortised`],
 /// [`Chuzr::Gauged`], [`Raise::Steps`], [`Crash::Off`], and [`Scaling::BoxRow`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -195,10 +195,10 @@ pub enum Raise {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Trigger {
     /// Refactorize after a fixed update count.
-    #[default]
     UpdateLimit,
     /// Scale the maximum update ceiling with row count and refactorize earlier once average
     /// work per update stops decreasing.
+    #[default]
     Amortised,
 }
 

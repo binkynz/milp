@@ -351,7 +351,7 @@ impl Problem {
             self.rows,
             self.structurals,
             settings::Hypersparsity::On,
-            settings::Trigger::default(),
+            settings::Trigger::UpdateLimit,
             tolerance::DenseBump::default(),
         )
     }
