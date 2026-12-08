@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use num_bigint::BigInt;
@@ -1633,5 +1634,890 @@ fn bare_vs_maximal_differential_oracle_64_instances() {
     assert!(stats.cuts_generated > 0);
     assert!(stats.cuts_applied > 0);
     assert!(stats.detection_ticks > 0);
+    assert!(stats.presolve_ticks > 0);
+}
+
+fn gen_compact_block_assign_part(rng: &mut SplitMix64, idx: usize) -> Arc<problem::MipProblem> {
+    let blocks = rng.range_usize(4, 6);
+    let tasks = rng.range_usize(2, 3);
+    let resources = rng.range_usize(3, 4);
+    let with_setup = idx.is_multiple_of(2);
+    let levels = 3 + (idx % 3); // 3..=5 levels
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::new();
+    let mut tag = 0_u32;
+
+    let mut block_x: Vec<Vec<Vec<column::Id>>> = Vec::with_capacity(blocks);
+    let mut block_y: Vec<Vec<column::Id>> = Vec::with_capacity(blocks);
+    let mut planted: Vec<Vec<usize>> = Vec::with_capacity(blocks);
+
+    for _b in 0..blocks {
+        let mut t_cols = Vec::with_capacity(tasks);
+        let mut ref_r = Vec::with_capacity(tasks);
+        let mut used = vec![0_i64; resources];
+        let mut weights = Vec::with_capacity(tasks);
+
+        for _i in 0..tasks {
+            let mut r_cols = Vec::with_capacity(resources);
+            let mut r_w = Vec::with_capacity(resources);
+            for _j in 0..resources {
+                let col = column::Column::binary().unwrap();
+                col_defs.push(col);
+                r_cols.push(mb.add_column(col).unwrap());
+                r_w.push(rng.range_i64(3, 11));
+            }
+            let chosen = rng.range_usize(0, resources - 1);
+            if let Some(u) = used.get_mut(chosen) {
+                *u += r_w.get(chosen).copied().unwrap_or(3);
+            }
+            ref_r.push(chosen);
+            t_cols.push(r_cols);
+            weights.push(r_w);
+        }
+
+        for r_cols in &t_cols {
+            let terms: Vec<(column::Id, i64)> = r_cols.iter().map(|&c| (c, 1)).collect();
+            if add_reachable_row(&mut mb, terms, domain::Range::Equal(1), tag) {
+                tag += 1;
+            }
+        }
+        for j in 0..resources {
+            let mut cap_terms = Vec::with_capacity(tasks);
+            for i in 0..tasks {
+                if let (Some(cid), Some(wt)) = (
+                    t_cols.get(i).and_then(|v| v.get(j)).copied(),
+                    weights.get(i).and_then(|v| v.get(j)).copied(),
+                ) {
+                    cap_terms.push((cid, wt));
+                }
+            }
+            let cap = used.get(j).copied().unwrap_or(0).max(3) + rng.range_i64(0, 2);
+            if add_reachable_row(&mut mb, cap_terms, domain::Range::AtMost(cap), tag) {
+                tag += 1;
+            }
+        }
+
+        let mut setup_cols = Vec::new();
+        if with_setup {
+            for j in 0..resources {
+                let col = column::Column::binary().unwrap();
+                col_defs.push(col);
+                let y = mb.add_column(col).unwrap();
+                setup_cols.push(y);
+                for row_cols in &t_cols {
+                    if let Some(&x) = row_cols.get(j)
+                        && add_reachable_row(
+                            &mut mb,
+                            vec![(x, 1), (y, -1)],
+                            domain::Range::AtMost(0),
+                            tag,
+                        )
+                    {
+                        tag += 1;
+                    }
+                }
+            }
+        }
+
+        block_x.push(t_cols);
+        block_y.push(setup_cols);
+        planted.push(ref_r);
+    }
+
+    if idx % 2 == 1 && blocks >= 2 {
+        // Weak coupling across block 0 and block 1 satisfied by planted assignment.
+        let mut terms = Vec::new();
+        let mut rhs = 0_i64;
+        for b in 0..2 {
+            if let (Some(bx), Some(pr)) = (block_x.get(b), planted.get(b)) {
+                for i in 0..tasks {
+                    let j = i % resources;
+                    if let Some(&c) = bx.get(i).and_then(|v| v.get(j)) {
+                        terms.push((c, 2));
+                        if pr.get(i).copied() == Some(j) {
+                            rhs += 2;
+                        }
+                    }
+                }
+            }
+        }
+        if add_reachable_row(&mut mb, terms, domain::Range::AtMost(rhs + 1), tag) {
+            let _ = tag;
+        }
+    }
+
+    for lvl_slot in 0..levels {
+        let mut obj_terms = Vec::new();
+        for (b, bx) in block_x.iter().enumerate() {
+            for (i, row_cols) in bx.iter().enumerate() {
+                for (j, &cid) in row_cols.iter().enumerate() {
+                    let w = match lvl_slot {
+                        0 => i64::try_from(((b * 3 + i * 5 + j * 7) % 3) + 1).unwrap_or(1),
+                        _ => rng.range_i64(1, 13),
+                    };
+                    obj_terms.push((cid, w));
+                }
+            }
+            if let Some(by) = block_y.get(b) {
+                for &yid in by {
+                    let w = if lvl_slot == 0 {
+                        3
+                    } else {
+                        rng.range_i64(1, 7)
+                    };
+                    obj_terms.push((yid, w));
+                }
+            }
+        }
+        let is_last = lvl_slot + 1 == levels;
+        push_level_with_optional_row(
+            &mut mb,
+            &col_defs,
+            obj_terms,
+            LevelSpec {
+                offset: 0,
+                rule: level::Rule::Exact,
+                pos: if is_last {
+                    level::Position::Last
+                } else {
+                    level::Position::Earlier
+                },
+                attach_hold_row: !is_last && lvl_slot.is_multiple_of(2),
+                level_slot: u32::try_from(lvl_slot).unwrap_or(0),
+            },
+        );
+    }
+
+    // Break residual ties cleanly across all integer columns on coordinate 0/1.
+    let coord0 = tie::Coordinate::new(0);
+    for (pos, cid) in block_x
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(block_y.iter().flatten())
+        .enumerate()
+    {
+        let scale = i64::try_from((pos % 7) + 1).unwrap_or(1);
+        let sign = if pos.is_multiple_of(2) { scale } else { -scale };
+        mb.tie(tie::Entry::new(coord0, *cid, sign)).unwrap();
+    }
+
+    Arc::new(mb.build())
+}
+
+fn gen_compact_fac_cap_minmax(rng: &mut SplitMix64, idx: usize) -> Arc<problem::MipProblem> {
+    let sites = rng.range_usize(5, 7);
+    let customers = rng.range_usize(12, 18);
+    let degree = rng.range_usize(3, 4);
+    let capacitated = idx.is_multiple_of(2);
+    let cont_flow = idx % 3 == 1;
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::new();
+    let mut tag = 0_u32;
+
+    let mut open_vars = Vec::with_capacity(sites);
+    for _ in 0..sites {
+        let col = column::Column::binary().unwrap();
+        col_defs.push(col);
+        open_vars.push(mb.add_column(col).unwrap());
+    }
+
+    let k_max = (sites / 2).max(2);
+    let mut site_perm: Vec<usize> = (0..sites).collect();
+    for i in (1..site_perm.len()).rev() {
+        let j = rng.range_usize(0, i);
+        site_perm.swap(i, j);
+    }
+    let open_list: Vec<usize> = site_perm.iter().take(k_max).copied().collect();
+
+    let card_terms: Vec<(column::Id, i64)> = open_vars.iter().map(|&u| (u, 1)).collect();
+    if add_reachable_row(
+        &mut mb,
+        card_terms,
+        domain::Range::AtMost(i64::try_from(k_max).unwrap_or(2)),
+        tag,
+    ) {
+        tag += 1;
+    }
+
+    let flow_kind = if cont_flow {
+        column::Integrality::Continuous
+    } else {
+        column::Integrality::Integer
+    };
+    let z_def = column::Column::bounded(0, 500, flow_kind).unwrap();
+    col_defs.push(z_def);
+    let z_col = mb.add_column(z_def).unwrap();
+
+    let mut site_demands = vec![0_i64; sites];
+    let mut site_arcs: Vec<Vec<(column::Id, i64)>> = vec![Vec::new(); sites];
+    let mut routing_terms = Vec::new();
+
+    for i in 0..customers {
+        let demand = rng.range_i64(2, 6);
+        let home_site = open_list.get(i % open_list.len()).copied().unwrap_or(0);
+        if let Some(d_slot) = site_demands.get_mut(home_site) {
+            *d_slot += demand;
+        }
+        let mut nbrs = BTreeSet::new();
+        nbrs.insert(home_site);
+        while nbrs.len() < degree.min(sites) {
+            nbrs.insert(rng.range_usize(0, sites - 1));
+        }
+
+        let mut assign_terms = Vec::with_capacity(nbrs.len());
+        let mut epi_terms = Vec::with_capacity(nbrs.len() + 1);
+        epi_terms.push((z_col, 1));
+        for site_idx in nbrs {
+            let x_def = column::Column::bounded(0, 1, flow_kind).unwrap();
+            col_defs.push(x_def);
+            let x = mb.add_column(x_def).unwrap();
+            let cost = rng.range_i64(5, 45);
+            assign_terms.push((x, 1));
+            epi_terms.push((x, -cost));
+            routing_terms.push((x, cost));
+            if let Some(&u) = open_vars.get(site_idx)
+                && add_reachable_row(
+                    &mut mb,
+                    vec![(x, 1), (u, -1)],
+                    domain::Range::AtMost(0),
+                    tag,
+                )
+            {
+                tag += 1;
+            }
+            if let Some(arcs) = site_arcs.get_mut(site_idx) {
+                arcs.push((x, demand));
+            }
+        }
+        if add_reachable_row(&mut mb, assign_terms, domain::Range::Equal(1), tag) {
+            tag += 1;
+        }
+        if add_reachable_row(&mut mb, epi_terms, domain::Range::AtLeast(0), tag) {
+            tag += 1;
+        }
+    }
+
+    if capacitated {
+        for (site_idx, arcs) in site_arcs.into_iter().enumerate() {
+            if arcs.is_empty() {
+                continue;
+            }
+            let Some(&u) = open_vars.get(site_idx) else {
+                continue;
+            };
+            let min_cap = site_demands.get(site_idx).copied().unwrap_or(0);
+            let total_possible: i64 = arcs.iter().map(|(_, d)| *d).sum();
+            let cap = (min_cap + rng.range_i64(1, 6))
+                .max(6)
+                .min(total_possible.max(6));
+            let mut cap_terms = arcs;
+            cap_terms.push((u, -cap));
+            if add_reachable_row(&mut mb, cap_terms, domain::Range::AtMost(0), tag) {
+                tag += 1;
+            }
+        }
+    }
+
+    let open_cost: Vec<(column::Id, i64)> = open_vars
+        .iter()
+        .enumerate()
+        .map(|(j, &u)| {
+            (
+                u,
+                15 + i64::try_from(j * 3).unwrap_or(0) + rng.range_i64(1, 10),
+            )
+        })
+        .collect();
+    push_level_with_optional_row(
+        &mut mb,
+        &col_defs,
+        open_cost,
+        LevelSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: true,
+            level_slot: 0,
+        },
+    );
+    push_level_with_optional_row(
+        &mut mb,
+        &col_defs,
+        vec![(z_col, 1)],
+        LevelSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: false,
+            level_slot: 1,
+        },
+    );
+    push_level_with_optional_row(
+        &mut mb,
+        &col_defs,
+        routing_terms,
+        LevelSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Last,
+            attach_hold_row: false,
+            level_slot: 2,
+        },
+    );
+
+    Arc::new(mb.build())
+}
+
+fn gen_compact_sparse_bundle_setpack(rng: &mut SplitMix64, idx: usize) -> Arc<problem::MipProblem> {
+    let vars = rng.range_usize(48, 84);
+    let levels = if idx.is_multiple_of(2) { 2 } else { 3 };
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::with_capacity(vars);
+    let mut cols = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        let col = column::Column::binary().unwrap();
+        col_defs.push(col);
+        cols.push(mb.add_column(col).unwrap());
+    }
+
+    let mut planted = vec![false; vars];
+    let mut ones = Vec::new();
+    let mut zeros = Vec::new();
+    for (pos, flag) in planted.iter_mut().enumerate() {
+        if rng.coin(3, 10) {
+            *flag = true;
+            ones.push(pos);
+        } else {
+            zeros.push(pos);
+        }
+    }
+    if ones.is_empty() {
+        if let Some(f) = planted.first_mut() {
+            *f = true;
+        }
+        ones.push(0);
+    }
+
+    let mut tag = 0_u32;
+    let num_cliques = vars / 2;
+    for r in 0..num_cliques {
+        let sz = rng.range_usize(3, 6);
+        let mut chosen = BTreeSet::new();
+        if rng.coin(1, 2)
+            && let Some(&one_idx) = ones.get((r * 5) % ones.len())
+        {
+            chosen.insert(one_idx);
+        }
+        while chosen.len() < sz && !zeros.is_empty() {
+            let z_pos = rng.range_usize(0, zeros.len() - 1);
+            if let Some(&z_idx) = zeros.get(z_pos) {
+                chosen.insert(z_idx);
+            }
+        }
+        if chosen.len() >= 2 {
+            let terms: Vec<(column::Id, i64)> = chosen
+                .into_iter()
+                .filter_map(|p| cols.get(p).map(|&c| (c, 1)))
+                .collect();
+            if add_reachable_row(&mut mb, terms, domain::Range::AtMost(1), tag) {
+                tag += 1;
+            }
+        }
+    }
+
+    for _ in 0..6 {
+        let sz = rng.range_usize(6, 12);
+        let mut used = BTreeSet::new();
+        while used.len() < sz {
+            used.insert(rng.range_usize(0, vars - 1));
+        }
+        let mut terms = Vec::with_capacity(used.len());
+        let mut rhs = 0_i64;
+        for pos in used {
+            let w = rng.range_i64(2, 9);
+            if let Some(&cid) = cols.get(pos) {
+                terms.push((cid, w));
+                if planted.get(pos).copied() == Some(true) {
+                    rhs += w;
+                }
+            }
+        }
+        if add_reachable_row(
+            &mut mb,
+            terms,
+            domain::Range::AtMost(rhs + rng.range_i64(0, 3)),
+            tag,
+        ) {
+            tag += 1;
+        }
+    }
+
+    for r in 0..10 {
+        let sz = rng.range_usize(4, 8);
+        let mut chosen = BTreeSet::new();
+        if let Some(&one_idx) = ones.get((r * 3 + 1) % ones.len()) {
+            chosen.insert(one_idx);
+        }
+        while chosen.len() < sz {
+            chosen.insert(rng.range_usize(0, vars - 1));
+        }
+        let mut terms = Vec::with_capacity(chosen.len());
+        let mut rhs_max = 0_i64;
+        for pos in chosen {
+            let a = rng.range_i64(1, 3);
+            if let Some(&cid) = cols.get(pos) {
+                terms.push((cid, a));
+                if planted.get(pos).copied() == Some(true) {
+                    rhs_max += a;
+                }
+            }
+        }
+        if add_reachable_row(
+            &mut mb,
+            terms,
+            domain::Range::AtLeast(rhs_max.clamp(1, 2)),
+            tag,
+        ) {
+            tag += 1;
+        }
+    }
+
+    // Level 0: zero cost on ~80% of columns, non-zero weights on sparse core.
+    let mut lvl0_terms = Vec::new();
+    for (pos, &cid) in cols.iter().enumerate() {
+        if pos < 8 || rng.coin(1, 5) {
+            let w = rng.range_i64(-7, 7);
+            if w != 0 {
+                lvl0_terms.push((cid, w));
+            }
+        }
+    }
+    if lvl0_terms.is_empty() {
+        lvl0_terms.push((*cols.first().unwrap(), -3));
+    }
+    push_level_with_optional_row(
+        &mut mb,
+        &col_defs,
+        lvl0_terms,
+        LevelSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: true,
+            level_slot: 0,
+        },
+    );
+
+    for lvl_slot in 1..levels {
+        let mut terms = Vec::with_capacity(vars);
+        for &cid in &cols {
+            let w = rng.range_i64(-11, 11);
+            if w != 0 {
+                terms.push((cid, w));
+            }
+        }
+        let is_last = lvl_slot + 1 == levels;
+        push_level_with_optional_row(
+            &mut mb,
+            &col_defs,
+            terms,
+            LevelSpec {
+                offset: 0,
+                rule: level::Rule::Exact,
+                pos: if is_last {
+                    level::Position::Last
+                } else {
+                    level::Position::Earlier
+                },
+                attach_hold_row: !is_last,
+                level_slot: u32::try_from(lvl_slot).unwrap_or(1),
+            },
+        );
+    }
+
+    let coord0 = tie::Coordinate::new(0);
+    for (pos, &cid) in cols.iter().enumerate() {
+        let scale = i64::try_from((pos % 9) + 1).unwrap_or(1);
+        let sign = if pos.is_multiple_of(2) { scale } else { -scale };
+        mb.tie(tie::Entry::new(coord0, cid, sign)).unwrap();
+    }
+
+    Arc::new(mb.build())
+}
+
+fn gen_compact_multi_knap_fixed(rng: &mut SplitMix64, idx: usize) -> Arc<problem::MipProblem> {
+    let use_indicators = idx.is_multiple_of(2);
+    let items = if use_indicators {
+        rng.range_usize(15, 24)
+    } else {
+        rng.range_usize(22, 34)
+    };
+    let levels = 2 + (idx % 3); // 2..=4 levels
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::new();
+    let mut tag = 0_u32;
+
+    let mut x_cols = Vec::with_capacity(items);
+    let mut y_cols = Vec::with_capacity(items);
+    let mut planted_x = Vec::with_capacity(items);
+    let mut planted_y = Vec::with_capacity(items);
+
+    for k in 0..items {
+        let cap_u = rng.range_i64(4, 10);
+        // Keep integer activity when tolerances + TieOrder pin unique optimal face, or mix
+        // continuous on Exact-only variants.
+        let kind = if k.is_multiple_of(3) && idx.is_multiple_of(3) {
+            column::Integrality::Continuous
+        } else {
+            column::Integrality::Integer
+        };
+        let x_def = column::Column::bounded(0, cap_u, kind).unwrap();
+        let y_def = column::Column::binary().unwrap();
+        col_defs.push(x_def);
+        let x = mb.add_column(x_def).unwrap();
+        col_defs.push(y_def);
+        let y = mb.add_column(y_def).unwrap();
+
+        let active = rng.coin(1, 2);
+        let px = if active { rng.range_i64(1, cap_u) } else { 0 };
+        let py = i64::from(active);
+
+        if use_indicators {
+            col_defs.push(y_def);
+            let y_off = mb.add_column(y_def).unwrap();
+            let _ = add_reachable_row(
+                &mut mb,
+                vec![(y, 1), (y_off, 1)],
+                domain::Range::Equal(1),
+                tag,
+            );
+            tag += 1;
+            let ind_row = mb
+                .row_domain(
+                    vec![(x, 1), (y_off, cap_u)],
+                    domain::Range::AtMost(cap_u),
+                    row::Origin::Model(row::Tag::new(tag)),
+                )
+                .unwrap();
+            tag += 1;
+            mb.indicator(y_off, x, ind_row).unwrap();
+        } else {
+            let _ = add_reachable_row(
+                &mut mb,
+                vec![(x, 1), (y, -cap_u)],
+                domain::Range::AtMost(0),
+                tag,
+            );
+            tag += 1;
+        }
+
+        x_cols.push(x);
+        y_cols.push(y);
+        planted_x.push(px);
+        planted_y.push(py);
+    }
+
+    for _ in 0..4 {
+        let mut terms = Vec::new();
+        let mut used = 0_i64;
+        for k in 0..items {
+            if !rng.coin(1, 2) {
+                continue;
+            }
+            let wx = rng.range_i64(1, 4);
+            let sy = rng.range_i64(2, 7);
+            if let (Some(&xk), Some(&yk)) = (x_cols.get(k), y_cols.get(k)) {
+                terms.push((xk, wx));
+                terms.push((yk, sy));
+                used += wx * planted_x.get(k).copied().unwrap_or(0)
+                    + sy * planted_y.get(k).copied().unwrap_or(0);
+            }
+        }
+        if !terms.is_empty()
+            && add_reachable_row(
+                &mut mb,
+                terms,
+                domain::Range::AtMost(used + rng.range_i64(1, 6)),
+                tag,
+            )
+        {
+            tag += 1;
+        }
+    }
+
+    for g in 0..3 {
+        let mut terms = Vec::new();
+        let mut used = 0_i64;
+        for k in (g..items).step_by(3) {
+            if let Some(&xk) = x_cols.get(k) {
+                terms.push((xk, 1));
+                used += planted_x.get(k).copied().unwrap_or(0);
+            }
+        }
+        if !terms.is_empty()
+            && used > 0
+            && add_reachable_row(
+                &mut mb,
+                terms,
+                domain::Range::AtLeast((used * 2 / 3).max(1)),
+                tag,
+            )
+        {
+            tag += 1;
+        }
+    }
+
+    for lvl_slot in 0..levels {
+        let mut terms = Vec::new();
+        for k in 0..items {
+            let Some(&xk) = x_cols.get(k) else {
+                continue;
+            };
+            let Some(&yk) = y_cols.get(k) else {
+                continue;
+            };
+            terms.push((yk, rng.range_i64(-6, 9)));
+            terms.push((xk, rng.range_i64(-5, 5)));
+        }
+        terms.retain(|&(_, c)| c != 0);
+        if terms.is_empty() {
+            terms.push((*y_cols.first().unwrap(), 1));
+        }
+        let is_last = lvl_slot + 1 == levels;
+        let rule = if is_last || idx.is_multiple_of(3) {
+            level::Rule::Exact
+        } else if (idx + lvl_slot).is_multiple_of(2) {
+            level::Rule::Tolerance {
+                numerator: 1,
+                denominator: 10,
+            }
+        } else {
+            level::Rule::AbsoluteRatio {
+                numerator: 3,
+                denominator: 2,
+            }
+        };
+        push_level_with_optional_row(
+            &mut mb,
+            &col_defs,
+            terms,
+            LevelSpec {
+                offset: 0,
+                rule,
+                pos: if is_last {
+                    level::Position::Last
+                } else {
+                    level::Position::Earlier
+                },
+                attach_hold_row: !is_last && rule == level::Rule::Exact,
+                level_slot: u32::try_from(lvl_slot).unwrap_or(0),
+            },
+        );
+    }
+
+    Arc::new(mb.build())
+}
+
+fn hold_upper_limit(rule: level::Rule, val: &number::Rational) -> number::Rational {
+    match rule {
+        level::Rule::Exact => val.clone(),
+        level::Rule::Absolute { amount } => val.clone() + number::Rational::from(amount),
+        level::Rule::AbsoluteRatio {
+            numerator,
+            denominator,
+        } => {
+            val.clone()
+                + number::Rational::new(numerator, denominator)
+                    .unwrap_or_else(|_| number::Rational::zero())
+        }
+        level::Rule::Tolerance {
+            numerator,
+            denominator,
+        } => {
+            if numerator == 0 || val.is_zero() {
+                return val.clone();
+            }
+            let ratio = number::Rational::new(i128::from(numerator), i128::from(denominator))
+                .unwrap_or_else(|_| number::Rational::zero());
+            let abs_val = if *val < number::Rational::zero() {
+                -val.clone()
+            } else {
+                val.clone()
+            };
+            val.clone() + abs_val * ratio
+        }
+    }
+}
+
+fn assert_multilevel_agreement(
+    label: &str,
+    prob: &Arc<problem::MipProblem>,
+    seed: u64,
+    stats: &mut CoverageStats,
+) {
+    let all_exact = prob
+        .objectives()
+        .levels()
+        .all(|(_, lvl)| lvl.rule() == level::Rule::Exact);
+    if all_exact {
+        assert_differential_agreement(label, prob, seed, stats);
+        return;
+    }
+
+    let bare_cfg = bare_reference_config().with_seed(seed);
+    let max_w1_cfg = maximal_config(1, seed);
+    let max_w4_cfg = maximal_config(4, seed);
+
+    let bare_out = solve::solve(Arc::clone(prob), &bare_cfg).unwrap();
+    let w1_a = solve::solve(Arc::clone(prob), &max_w1_cfg).unwrap();
+    let w1_b = solve::solve(Arc::clone(prob), &max_w1_cfg).unwrap();
+    let w4_a = solve::solve(Arc::clone(prob), &max_w4_cfg).unwrap();
+    let w4_b = solve::solve(Arc::clone(prob), &max_w4_cfg).unwrap();
+
+    verify_outcome(label, "bare", prob, &bare_out);
+    verify_outcome(label, "max-w1-a", prob, &w1_a);
+    verify_outcome(label, "max-w1-b", prob, &w1_b);
+    verify_outcome(label, "max-w4-a", prob, &w4_a);
+    verify_outcome(label, "max-w4-b", prob, &w4_b);
+
+    let s_bare = summarize(&bare_out);
+    let s_w1_a = summarize(&w1_a);
+    let s_w1_b = summarize(&w1_b);
+    let s_w4_a = summarize(&w4_a);
+    let s_w4_b = summarize(&w4_b);
+
+    assert_eq!(
+        s_w1_a, s_w1_b,
+        "{label}: workers=1 repeatability failed across identical runs"
+    );
+    assert_eq!(
+        s_w4_a, s_w4_b,
+        "{label}: workers=4 repeatability failed across identical runs"
+    );
+    assert_eq!(
+        s_bare.verdict, s_w1_a.verdict,
+        "{label}: bare vs w1 verdict"
+    );
+    assert_eq!(s_w1_a.verdict, s_w4_a.verdict, "{label}: w1 vs w4 verdict");
+    assert_eq!(
+        s_bare.dual_bounds, s_w1_a.dual_bounds,
+        "{label}: bare vs max-w1 dual_bounds mismatch"
+    );
+    assert_eq!(
+        s_w1_a.dual_bounds, s_w4_a.dual_bounds,
+        "{label}: max-w1 vs max-w4 dual_bounds mismatch"
+    );
+    assert_eq!(
+        s_bare.level_values.last(),
+        s_w1_a.level_values.last(),
+        "{label}: bare vs max-w1 final level value mismatch"
+    );
+    assert_eq!(
+        s_w1_a.level_values.last(),
+        s_w4_a.level_values.last(),
+        "{label}: max-w1 vs max-w4 final level value mismatch"
+    );
+
+    // Every earlier held level must lie inside `[dual_bound, hold_upper_limit(dual_bound)]`.
+    for (mode, sum) in [("bare", &s_bare), ("w1", &s_w1_a), ("w4", &s_w4_a)] {
+        for (slot, (_, lvl)) in prob.objectives().levels().enumerate() {
+            let Some(val) = sum.level_values.get(slot) else {
+                continue;
+            };
+            let Some(bnd) = sum.dual_bounds.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            assert!(
+                val >= bnd,
+                "{label} [{mode}] level {slot} value {val} < dual bound {bnd}"
+            );
+            if lvl.position() == level::Position::Earlier {
+                let lim = hold_upper_limit(lvl.rule(), bnd);
+                assert!(
+                    val <= &lim,
+                    "{label} [{mode}] level {slot} value {val} > hold limit {lim}"
+                );
+            }
+        }
+    }
+
+    match s_bare.verdict {
+        solve::LevelVerdict::Optimal => stats.optimal += 1,
+        solve::LevelVerdict::Infeasible => stats.infeasible += 1,
+        solve::LevelVerdict::Unbounded => stats.unbounded += 1,
+        _ => {}
+    }
+    stats.bare_nodes += s_bare.nodes_processed;
+    stats.max_w1_nodes += s_w1_a.nodes_processed;
+    stats.max_w4_nodes += s_w4_a.nodes_processed;
+    stats.cuts_generated += s_w1_a.cuts_generated;
+    stats.cuts_applied += s_w1_a.cuts_applied;
+    stats.detection_ticks += w1_a
+        .metrics
+        .work
+        .global_clock
+        .stats()
+        .get(clock::CounterFamily::Detection);
+    stats.presolve_ticks += w1_a.metrics.phase_raw(metrics::Phase::Presolve);
+}
+
+#[test]
+fn bare_vs_maximal_multilevel_or_families_differential_oracle() {
+    let mut rng = SplitMix64::new(SUITE_SEED ^ 0x4242_1357_9bdf_2468);
+    let mut instances: Vec<(String, Arc<problem::MipProblem>)> = Vec::with_capacity(16);
+
+    for i in 0..4 {
+        instances.push((
+            format!("block_assign_part_{i}"),
+            gen_compact_block_assign_part(&mut rng, i),
+        ));
+    }
+    for i in 0..4 {
+        instances.push((
+            format!("fac_cap_minmax_{i}"),
+            gen_compact_fac_cap_minmax(&mut rng, i),
+        ));
+    }
+    for i in 0..4 {
+        instances.push((
+            format!("sparse_bundle_setpack_{i}"),
+            gen_compact_sparse_bundle_setpack(&mut rng, i),
+        ));
+    }
+    for i in 0..4 {
+        instances.push((
+            format!("multi_knap_fixed_{i}"),
+            gen_compact_multi_knap_fixed(&mut rng, i),
+        ));
+    }
+
+    assert_eq!(instances.len(), 16);
+    for (label, prob) in &instances {
+        let ncols = prob.columns().len();
+        let nlevels = prob.objectives().levels().count();
+        assert!(
+            (40..=120).contains(&ncols),
+            "{label} has {ncols} cols outside 40..=120"
+        );
+        assert!(
+            (2..=5).contains(&nlevels),
+            "{label} has {nlevels} levels outside 2..=5"
+        );
+    }
+
+    let mut stats = CoverageStats::default();
+    for (idx, (label, prob)) in instances.iter().enumerate() {
+        let seed = rng.next_u64() ^ u64::try_from(idx).unwrap_or(0);
+        assert_multilevel_agreement(label, prob, seed, &mut stats);
+    }
+
+    assert_eq!(stats.optimal, 16);
+    assert!(stats.bare_nodes > 0 || stats.max_w1_nodes > 0);
+    assert!(stats.cuts_generated > 0);
     assert!(stats.presolve_ticks > 0);
 }

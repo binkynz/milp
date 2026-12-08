@@ -27,6 +27,8 @@ pub struct SummaryCounts {
     pub wrong: usize,
     /// Rows with `timeout` status/verdict.
     pub timeout: usize,
+    /// Cumulative settled lexicographic levels across rows.
+    pub levels_done: usize,
 }
 
 impl SummaryCounts {
@@ -41,6 +43,7 @@ impl SummaryCounts {
             bnd: 0,
             wrong: 0,
             timeout: 0,
+            levels_done: 0,
         }
     }
 
@@ -56,7 +59,9 @@ impl SummaryCounts {
             if matches!(r.outcome.verdict.as_str(), "exact" | "pass") {
                 c.proven += 1;
             }
-            if r.outcome.objective != "-" && !r.outcome.objective.is_empty() {
+            if r.anytime.has_incumbent
+                || (r.outcome.objective != "-" && !r.outcome.objective.is_empty())
+            {
                 c.inc += 1;
             }
             if r.outcome.bound != "-" && !r.outcome.bound.is_empty() {
@@ -68,6 +73,7 @@ impl SummaryCounts {
             if r.outcome.verdict == "timeout" || r.outcome.status == "timeout" {
                 c.timeout += 1;
             }
+            c.levels_done = c.levels_done.saturating_add(r.anytime.levels_done);
         }
         c
     }
@@ -119,6 +125,8 @@ pub enum Gate {
         /// Maximum allowed drop in incumbent count when compensated by proven/dual/gap gains.
         max_inc_drop: usize,
     },
+    /// Enforce smooth aggregate low-budget regression gate across permutations.
+    LowBudget,
 }
 
 /// Wall-clock timing comparison over instances verified `exact` in both ledgers.
@@ -168,6 +176,26 @@ pub struct GapComparison {
     pub mean_cand_gap: f64,
     /// Shifted geometric mean gap ratio `(cand_gap + 0.01) / (base_gap + 0.01)` across common pairs.
     pub geomean_gap_ratio: f64,
+}
+
+/// Aggregate deterministic work, level-adjusted gap, and root phase-share comparison.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AnytimeComparison {
+    /// Total baseline deterministic work units across paired rows.
+    pub base_work: u128,
+    /// Total candidate deterministic work units across paired rows.
+    pub cand_work: u128,
+    /// Shifted geometric mean work ratio `(cand + 1000) / (base + 1000)` across paired rows.
+    pub geomean_work_ratio: f64,
+    /// Number of comparable pairs contributing to `level_adjusted_gap_ratio`.
+    pub level_gap_common: usize,
+    /// Level-adjusted shifted geometric mean relative gap ratio across comparable pairs.
+    pub level_adjusted_gap_ratio: f64,
+    /// Mean root heuristic work share (%) on candidate rows with phase telemetry.
+    pub cand_mean_root_heur_pct: Option<f64>,
+    /// Mean root LP work share (%) on candidate rows with phase telemetry.
+    pub cand_mean_root_lp_pct: Option<f64>,
 }
 
 /// Per-instance aggregation across multi-permutation paired rows.
@@ -236,6 +264,8 @@ pub struct DiffSummary {
     pub primal_wl: WinLossComparison,
     /// Relative gap comparison over rows with both objective and bound in both ledgers.
     pub gap: GapComparison,
+    /// Aggregate deterministic work, level-adjusted gap, and root phase-share telemetry.
+    pub anytime: AnytimeComparison,
     /// Per-instance multi-permutation aggregation in sorted `(suite, instance)` order (empty for
     /// single-permutation ledgers without repeated `(suite, instance)` keys).
     pub permutation_summary: Vec<PermutationInstanceAggregate>,
@@ -277,6 +307,16 @@ struct PairAccumulator<'a> {
     base_gap_sum: f64,
     cand_gap_sum: f64,
     gap_log_sum: f64,
+    base_work_sum: u128,
+    cand_work_sum: u128,
+    work_log_sum: f64,
+    work_pairs: usize,
+    level_gap_pairs: usize,
+    level_gap_log_sum: f64,
+    cand_root_heur_sum: f64,
+    cand_root_heur_count: usize,
+    cand_root_lp_sum: f64,
+    cand_root_lp_count: usize,
     saw_perm_suffix: bool,
     perm_groups: BTreeMap<(String, String), Vec<(&'a crate::BenchRow, &'a crate::BenchRow)>>,
 }
@@ -348,8 +388,40 @@ pub fn evaluate_diff(
         Vec::new()
     };
 
+    let anytime = AnytimeComparison {
+        base_work: acc.base_work_sum,
+        cand_work: acc.cand_work_sum,
+        geomean_work_ratio: if acc.work_pairs > 0 {
+            (acc.work_log_sum / (acc.work_pairs as f64)).exp()
+        } else {
+            1.0
+        },
+        level_gap_common: acc.level_gap_pairs,
+        level_adjusted_gap_ratio: if acc.level_gap_pairs > 0 {
+            (acc.level_gap_log_sum / (acc.level_gap_pairs as f64)).exp()
+        } else {
+            1.0
+        },
+        cand_mean_root_heur_pct: (acc.cand_root_heur_count > 0)
+            .then(|| acc.cand_root_heur_sum / (acc.cand_root_heur_count as f64)),
+        cand_mean_root_lp_pct: (acc.cand_root_lp_count > 0)
+            .then(|| acc.cand_root_lp_sum / (acc.cand_root_lp_count as f64)),
+    };
+
     let all_cand_wrong = cand_rows.iter().filter(|r| r.is_wrong()).count();
-    let gate_failures = evaluate_gate(gate, &acc, &base_counts, &cand_counts, &gap, all_cand_wrong);
+    let all_cand_timeout = cand_rows
+        .iter()
+        .filter(|r| r.outcome.verdict == "timeout" || r.outcome.status == "timeout")
+        .count();
+    let gate_failures = evaluate_gate(
+        gate,
+        &acc,
+        &base_counts,
+        &cand_counts,
+        &gap,
+        &anytime,
+        (all_cand_wrong, all_cand_timeout),
+    );
 
     Ok(DiffSummary {
         paired: base_counts.total,
@@ -365,6 +437,7 @@ pub fn evaluate_diff(
         dual_wl: acc.dual_wl,
         primal_wl: acc.primal_wl,
         gap,
+        anytime,
         permutation_summary,
         findings: DiffFindings {
             gains: acc.gains,
@@ -375,7 +448,7 @@ pub fn evaluate_diff(
     })
 }
 
-/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel]`.
+/// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel|--gate-low-budget]`.
 pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
     if args.max_inc_drop.is_some() && !args.gate_miplib && !args.gate_panel {
         return Err(crate::BenchError::InvalidArg(
@@ -396,6 +469,8 @@ pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
         Gate::Panel {
             max_inc_drop: args.max_inc_drop.unwrap_or(1),
         }
+    } else if args.gate_low_budget {
+        Gate::LowBudget
     } else {
         Gate::None
     };
@@ -468,6 +543,26 @@ impl<'a> PairAccumulator<'a> {
             self.base_gap_sum += b_gap;
             self.cand_gap_sum += c_gap;
             self.gap_log_sum += ((c_gap + 0.01) / (b_gap + 0.01)).ln();
+        }
+
+        self.base_work_sum = self.base_work_sum.saturating_add(u128::from(b.stats.work));
+        self.cand_work_sum = self.cand_work_sum.saturating_add(u128::from(c.stats.work));
+        let b_work_s = (b.stats.work as f64) + 1000.0;
+        let c_work_s = (c.stats.work as f64) + 1000.0;
+        self.work_log_sum += (c_work_s / b_work_s).ln();
+        self.work_pairs += 1;
+
+        if let Some((b_eff, c_eff)) = level_adjusted_pair_gaps(b, c) {
+            self.level_gap_pairs += 1;
+            self.level_gap_log_sum += ((c_eff + 0.01) / (b_eff + 0.01)).ln();
+        }
+        if let Some(p) = c.anytime.root_heur_pct {
+            self.cand_root_heur_sum += p;
+            self.cand_root_heur_count += 1;
+        }
+        if let Some(p) = c.anytime.root_lp_pct {
+            self.cand_root_lp_sum += p;
+            self.cand_root_lp_count += 1;
         }
 
         if let Some(flip_msg) = detect_flip(label, b, c) {
@@ -589,7 +684,8 @@ fn evaluate_gate(
     base_counts: &SummaryCounts,
     cand_counts: &SummaryCounts,
     gap: &GapComparison,
-    all_cand_wrong: usize,
+    anytime: &AnytimeComparison,
+    (all_cand_wrong, all_cand_timeout): (usize, usize),
 ) -> Vec<String> {
     let mut gate_failures = Vec::new();
     for flip in &acc.flips {
@@ -672,6 +768,44 @@ fn evaluate_gate(
                 }
             }
         }
+        Gate::LowBudget => {
+            if all_cand_wrong > 0 {
+                gate_failures.push(format!(
+                    "low-budget gate: candidate has {all_cand_wrong} wrong/error rows"
+                ));
+            }
+            if all_cand_timeout > 0 {
+                gate_failures.push(format!(
+                    "low-budget gate: candidate has {all_cand_timeout} timeout rows"
+                ));
+            }
+            if cand_counts.inc < base_counts.inc {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate has_incumbent dropped {} -> {}",
+                    base_counts.inc, cand_counts.inc
+                ));
+            }
+            if cand_counts.levels_done < base_counts.levels_done {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate levels_done dropped {} -> {}",
+                    base_counts.levels_done, cand_counts.levels_done
+                ));
+            }
+            if anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio > 1.01 {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate optimality gap regressed (level_adjusted_gap_ratio={:.4}x > 1.01x)",
+                    anytime.level_adjusted_gap_ratio
+                ));
+            }
+            let improved_progress = cand_counts.levels_done > base_counts.levels_done
+                || (anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio < 0.99);
+            if anytime.geomean_work_ratio > 1.02 && !improved_progress {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate deterministic work regressed (geomean_work_ratio={:.4}x > 1.02x)",
+                    anytime.geomean_work_ratio
+                ));
+            }
+        }
     }
 
     gate_failures
@@ -724,20 +858,22 @@ fn print_diff_summary(summary: &DiffSummary, base_total: usize, cand_total: usiz
         summary.paired, base_total, cand_total
     );
     println!(
-        "base: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
+        "base: exact={} proven={} inc={} bnd={} levels_done={} wrong={} timeout={}",
         summary.base_counts.exact,
         summary.base_counts.proven,
         summary.base_counts.inc,
         summary.base_counts.bnd,
+        summary.base_counts.levels_done,
         summary.base_counts.wrong,
         summary.base_counts.timeout
     );
     println!(
-        "cand: exact={} proven={} inc={} bnd={} wrong={} timeout={}",
+        "cand: exact={} proven={} inc={} bnd={} levels_done={} wrong={} timeout={}",
         summary.cand_counts.exact,
         summary.cand_counts.proven,
         summary.cand_counts.inc,
         summary.cand_counts.bnd,
+        summary.cand_counts.levels_done,
         summary.cand_counts.wrong,
         summary.cand_counts.timeout
     );
@@ -778,6 +914,22 @@ fn print_diff_summary(summary: &DiffSummary, base_total: usize, cand_total: usiz
         summary.gap.common,
         summary.gap.mean_base_gap,
         summary.gap.mean_cand_gap
+    );
+    let root_heur_str = summary
+        .anytime
+        .cand_mean_root_heur_pct
+        .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
+    let root_lp_str = summary
+        .anytime
+        .cand_mean_root_lp_pct
+        .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
+    println!(
+        "anytime: geomean_work_ratio={:.4}x level_gap_ratio={:.4}x (n={}) cand_root_heur_pct={} cand_root_lp_pct={}",
+        summary.anytime.geomean_work_ratio,
+        summary.anytime.level_adjusted_gap_ratio,
+        summary.anytime.level_gap_common,
+        root_heur_str,
+        root_lp_str,
     );
 
     if !summary.permutation_summary.is_empty() {
@@ -935,10 +1087,36 @@ fn infer_sense(base: &crate::BenchRow, cand: &crate::BenchRow) -> ObjectiveSense
     ObjectiveSense::Minimise
 }
 
-fn row_relative_gap(row: &crate::BenchRow) -> Option<f64> {
-    let obj = parse_row_number(&row.outcome.objective)?;
-    let bnd = parse_row_number(&row.outcome.bound)?;
+pub(crate) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f64> {
+    let obj = parse_row_number(obj_str)?;
+    let bnd = parse_row_number(bnd_str)?;
     Some((obj - bnd).abs() / obj.abs().max(1.0))
+}
+
+fn row_relative_gap(row: &crate::BenchRow) -> Option<f64> {
+    if row.anytime.rel_gap.is_some() {
+        return row.anytime.rel_gap;
+    }
+    if row.id.suite == "multilevel"
+        || (row.anytime.levels_done > 0 && row.outcome.status != "optimal")
+    {
+        return None;
+    }
+
+    compute_relative_gap_str(&row.outcome.objective, &row.outcome.bound)
+}
+
+fn level_adjusted_pair_gaps(b: &crate::BenchRow, c: &crate::BenchRow) -> Option<(f64, f64)> {
+    let b_gap = row_relative_gap(b);
+    let c_gap = row_relative_gap(c);
+    match c.anytime.levels_done.cmp(&b.anytime.levels_done) {
+        std::cmp::Ordering::Equal => match (b_gap, c_gap) {
+            (Some(bg), Some(cg)) => Some((bg, cg)),
+            _ => None,
+        },
+        std::cmp::Ordering::Greater => Some((b_gap.unwrap_or(1.0), 0.0)),
+        std::cmp::Ordering::Less => Some((0.0, c_gap.unwrap_or(1.0))),
+    }
 }
 
 fn compare_dual_bound(base_bnd: f64, cand_bnd: f64, sense: ObjectiveSense) -> ComparisonOutcome {
@@ -1072,6 +1250,13 @@ mod tests {
                 pivots: 0,
                 wall_ms,
             },
+            anytime: crate::BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: false,
+                root_heur_pct: None,
+                root_lp_pct: None,
+                rel_gap: None,
+            },
         }
     }
 
@@ -1144,6 +1329,13 @@ mod tests {
                 nodes: 10,
                 pivots: 0,
                 wall_ms,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: obj != "-",
+                root_heur_pct: Some(10.0),
+                root_lp_pct: Some(25.0),
+                rel_gap: None,
             },
         }
     }
@@ -1438,5 +1630,165 @@ mod tests {
                 .gate_failures
                 .is_empty()
         );
+    }
+
+    fn low_budget_row(
+        name: &str,
+        status: &str,
+        verdict: &str,
+        work: u64,
+        levels_done: usize,
+        has_incumbent: bool,
+        rel_gap: Option<f64>,
+    ) -> crate::BenchRow {
+        crate::BenchRow {
+            id: crate::BenchIdentity {
+                suite: "multilevel".to_owned(),
+                instance: name.to_owned(),
+                group: "block_assign_part".to_owned(),
+                rows: 200,
+                cols: 500,
+            },
+            outcome: crate::BenchOutcome {
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: if has_incumbent { "100" } else { "-" }.to_owned(),
+                bound: if rel_gap.is_some() { "80" } else { "-" }.to_owned(),
+                published: "levels:3".to_owned(),
+                check: if has_incumbent { "met" } else { "none" }.to_owned(),
+                detail: format!("levels={levels_done}/3"),
+            },
+            stats: crate::BenchStats {
+                work,
+                nodes: 12,
+                pivots: 0,
+                wall_ms: 40,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done,
+                has_incumbent,
+                root_heur_pct: Some(12.0),
+                root_lp_pct: Some(20.0),
+                rel_gap,
+            },
+        }
+    }
+
+    #[test]
+    fn low_budget_gate_aggregates_across_permutations_and_rejects_regressions() {
+        let base = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+
+        // Single-seed incumbent flip compensated by another permutation/instance => PASS.
+        let cand_smooth = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 1, true, Some(0.18)),
+            low_budget_row(
+                "instA#p1",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.22),
+            ),
+            low_budget_row("instB#p0", "feasible", "open", 500_000, 2, true, Some(0.10)),
+        ];
+        let ok = diff::evaluate_diff(&base, &cand_smooth, diff::Gate::LowBudget).unwrap();
+        assert!(ok.findings.gate_failures.is_empty());
+
+        // Aggregate drop in levels_done => FAIL.
+        let cand_lvl_drop = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 0, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let lvl_fail = diff::evaluate_diff(&base, &cand_lvl_drop, diff::Gate::LowBudget).unwrap();
+        assert!(!lvl_fail.findings.gate_failures.is_empty());
+
+        // Aggregate drop in has_incumbent => FAIL.
+        let cand_inc_drop = vec![
+            low_budget_row(
+                "instA#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.20),
+            ),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let inc_fail = diff::evaluate_diff(&base, &cand_inc_drop, diff::Gate::LowBudget).unwrap();
+        assert!(!inc_fail.findings.gate_failures.is_empty());
+
+        // Timeout => FAIL.
+        let cand_timeout = vec![
+            low_budget_row(
+                "instA#p0",
+                "timeout",
+                "timeout",
+                500_000,
+                1,
+                true,
+                Some(0.20),
+            ),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let to_fail = diff::evaluate_diff(&base, &cand_timeout, diff::Gate::LowBudget).unwrap();
+        assert!(!to_fail.findings.gate_failures.is_empty());
+
+        // Aggregate work regression without compensating progress => FAIL.
+        let cand_slow = vec![
+            low_budget_row("instA#p0", "feasible", "open", 650_000, 1, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 650_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                650_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let slow_fail = diff::evaluate_diff(&base, &cand_slow, diff::Gate::LowBudget).unwrap();
+        assert!(!slow_fail.findings.gate_failures.is_empty());
     }
 }

@@ -6,14 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::ToPrimitive as _;
+use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp_core::{check, clock, exec as core_exec, model::problem, raw, scale};
 use milp_exact::decimal;
 use milp_format::mps;
 use milp_mip::config::types as config_types;
-use milp_mip::{config, solve};
+use milp_mip::{config, metrics, solve};
 use milp_testkit::manifest;
 
 use crate::runner;
@@ -61,6 +62,8 @@ pub struct MiplibRunRequest<'a> {
     pub data_dir: &'a Path,
     /// Calibrated deterministic work budget multiplier (each unit = `441_706` work units).
     pub budget_multiple: u32,
+    /// Optional direct deterministic work-unit limit overriding `budget_multiple`.
+    pub raw_work_limit: Option<u64>,
     /// Number of parallel solver worker threads (`>= 1`).
     pub threads: u16,
     /// Base `milp-mip` engine configuration.
@@ -192,7 +195,10 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     };
 
     let mut cfg = req.engine_config;
-    cfg.control.work.work_limit = Some(crate::work_unit_budget(req.budget_multiple));
+    let work_limit = req
+        .raw_work_limit
+        .unwrap_or_else(|| crate::work_unit_budget(req.budget_multiple));
+    cfg.control.work.work_limit = Some(work_limit);
     let (cfg_exec, core_exec) = if req.threads <= 1 {
         (
             config_types::ExecutionMode::Inline,
@@ -383,6 +389,35 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         }
     };
 
+    let levels_done = lex_out
+        .levels
+        .records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status.verdict,
+                solve::LevelVerdict::Optimal
+                    | solve::LevelVerdict::Infeasible
+                    | solve::LevelVerdict::Unbounded
+            )
+        })
+        .count();
+    let rel_gap = if status == "optimal" {
+        Some(0.0)
+    } else if matches!(
+        status,
+        "infeasible" | "unbounded" | "infeasible-or-unbounded"
+    ) {
+        None
+    } else if let (Some(obj), Some(bnd)) = (&objective, &bound) {
+        let diff = (obj - bnd).abs();
+        let one = BigRational::from_integer(BigInt::from(1));
+        let scale = obj.abs().max(one);
+        (diff / scale).to_f64().filter(|g| g.is_finite())
+    } else {
+        None
+    };
+
     crate::BenchRow {
         id: crate::BenchIdentity {
             suite: "miplib".to_owned(),
@@ -406,7 +441,26 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             pivots: 0,
             wall_ms: started.elapsed().as_millis(),
         },
+        anytime: crate::BenchAnytime {
+            levels_done,
+            has_incumbent: unscaled_primals.is_some(),
+            root_heur_pct: Some(phase_share_pct(
+                &lex_out.metrics,
+                metrics::Phase::RootHeuristics,
+            )),
+            root_lp_pct: Some(phase_share_pct(&lex_out.metrics, metrics::Phase::RootLp)),
+            rel_gap,
+        },
     }
+}
+
+fn phase_share_pct(m: &metrics::SearchMetrics, phase: metrics::Phase) -> f64 {
+    let total = m.total_raw();
+    if total == 0 {
+        return 0.0;
+    }
+
+    (100.0 * (m.phase_raw(phase) as f64) / (total as f64)).clamp(0.0, 100.0)
 }
 
 fn judge_trivial_infeasible(
@@ -453,6 +507,13 @@ fn judge_trivial_infeasible(
             pivots: 0,
             wall_ms: started.elapsed().as_millis(),
         },
+        anytime: crate::BenchAnytime {
+            levels_done: 1,
+            has_incumbent: false,
+            root_heur_pct: Some(0.0),
+            root_lp_pct: Some(0.0),
+            rel_gap: None,
+        },
     }
 }
 
@@ -488,5 +549,6 @@ fn error_row(
             pivots: 0,
             wall_ms: started.elapsed().as_millis(),
         },
+        anytime: crate::BenchAnytime::default(),
     }
 }

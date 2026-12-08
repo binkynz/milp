@@ -202,6 +202,7 @@ pub fn run_instance(
                 pivots,
                 wall_ms: started.elapsed().as_millis(),
             },
+            anytime: crate::BenchAnytime::default(),
         },
         lp_solver::LpVerdict::Infeasible => infeasible_row(
             entry,
@@ -262,6 +263,13 @@ pub fn run_instance(
                     pivots,
                     wall_ms: started.elapsed().as_millis(),
                 },
+                anytime: crate::BenchAnytime {
+                    levels_done: usize::from(status == "unbounded"),
+                    has_incumbent: false,
+                    root_heur_pct: None,
+                    root_lp_pct: None,
+                    rel_gap: None,
+                },
             }
         }
         other => {
@@ -301,6 +309,7 @@ pub fn run_instance(
                     pivots,
                     wall_ms: started.elapsed().as_millis(),
                 },
+                anytime: crate::BenchAnytime::default(),
             }
         }
     }
@@ -372,6 +381,7 @@ fn evaluate_optimal(
                     pivots,
                     wall_ms: started.elapsed().as_millis(),
                 },
+                anytime: crate::BenchAnytime::default(),
             };
         }
     };
@@ -406,6 +416,7 @@ fn evaluate_optimal(
                 pivots,
                 wall_ms: started.elapsed().as_millis(),
             },
+            anytime: crate::BenchAnytime::default(),
         };
     }
 
@@ -440,6 +451,7 @@ fn evaluate_optimal(
                 pivots,
                 wall_ms: started.elapsed().as_millis(),
             },
+            anytime: crate::BenchAnytime::default(),
         };
     }
 
@@ -480,6 +492,7 @@ fn evaluate_optimal(
         detail = "safe bound lies above published optimum".to_owned();
     }
 
+    let is_exact = verdict == "exact";
     crate::BenchRow {
         id: crate::BenchIdentity {
             suite: "netlib".to_owned(),
@@ -508,6 +521,13 @@ fn evaluate_optimal(
             nodes: 0,
             pivots,
             wall_ms: started.elapsed().as_millis(),
+        },
+        anytime: crate::BenchAnytime {
+            levels_done: usize::from(is_exact),
+            has_incumbent: exact_without_const.is_some(),
+            root_heur_pct: None,
+            root_lp_pct: None,
+            rel_gap: if is_exact { Some(0.0) } else { None },
         },
     }
 }
@@ -557,6 +577,13 @@ fn infeasible_row(
             pivots,
             wall_ms: started.elapsed().as_millis(),
         },
+        anytime: crate::BenchAnytime {
+            levels_done: 1,
+            has_incumbent: false,
+            root_heur_pct: None,
+            root_lp_pct: None,
+            rel_gap: None,
+        },
     }
 }
 
@@ -591,5 +618,6 @@ fn make_row(
             pivots: 0,
             wall_ms: started.elapsed().as_millis(),
         },
+        anytime: crate::BenchAnytime::default(),
     }
 }

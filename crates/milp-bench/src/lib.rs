@@ -1,9 +1,10 @@
 //! Unified benchmark fetcher, parallel exact runner, and paired TSV diff/gate driver for
-//! Netlib+Kennington (109) and MIPLIB 2017 (185).
+//! Netlib+Kennington (109), MIPLIB 2017 (185), and synthetic multi-objective OR benchmarks.
 
 pub mod diff;
 mod fetch;
 pub mod miplib;
+pub mod multilevel;
 pub mod netlib;
 mod runner;
 
@@ -72,6 +73,8 @@ pub enum SuiteKind {
     Netlib,
     /// MIPLIB 2017 benchmark suite (185 instances).
     Miplib,
+    /// Deterministic multi-objective OR benchmark suite (16 instances across 4 families).
+    Multilevel,
 }
 
 /// LP scaling mode for Netlib runs.
@@ -91,7 +94,7 @@ pub enum ScaleMode {
 pub enum BenchCommand {
     /// Fetch and SHA-256-verify benchmark files into the local cache using `curl`.
     Fetch(FetchArgs),
-    /// Run a unified exact benchmark sweep over Netlib or MIPLIB 2017.
+    /// Run a unified exact benchmark sweep over Netlib, MIPLIB 2017, or Multilevel.
     Run(RunArgs),
     /// Compare two benchmark TSV outputs and optionally enforce regression gates.
     Diff(DiffArgs),
@@ -101,7 +104,7 @@ pub enum BenchCommand {
 #[non_exhaustive]
 #[derive(Debug, Args)]
 pub struct FetchArgs {
-    /// Benchmark suite to fetch (`netlib` or `miplib`).
+    /// Benchmark suite to fetch (`netlib`, `miplib`, or `multilevel`).
     #[arg(long, value_enum)]
     pub suite: SuiteKind,
     /// Override benchmark cache directory (defaults to `$MILP_BENCH_CACHE` or `~/.cache/milp/benchmarks/`).
@@ -119,7 +122,7 @@ pub struct FetchArgs {
 #[non_exhaustive]
 #[derive(Debug, Args)]
 pub struct RunTargetArgs {
-    /// Benchmark suite to execute (`netlib` or `miplib`).
+    /// Benchmark suite to execute (`netlib`, `miplib`, or `multilevel`).
     #[arg(long, value_enum)]
     pub suite: SuiteKind,
     /// Override manifest TSV path (defaults to `bench/manifests/<suite>.tsv`).
@@ -128,7 +131,7 @@ pub struct RunTargetArgs {
     /// Directory containing benchmark files (defaults to `<cache>/<suite>`).
     #[arg(long)]
     pub data: Option<PathBuf>,
-    /// Comma-separated filter of instance names or MIPLIB panel tags (`tight-gap`, `no-inc`, `proven`, `near-opt`).
+    /// Comma-separated filter of instance names, multilevel families, or MIPLIB panel tags.
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -140,12 +143,15 @@ pub struct RunExecArgs {
     /// Number of parallel outer benchmark worker threads (running distinct instances concurrently).
     #[arg(long, default_value_t = 1)]
     pub workers: usize,
-    /// Number of parallel solver threads per MIPLIB instance.
+    /// Number of parallel solver threads per MIPLIB/multilevel instance.
     #[arg(long, default_value_t = 1)]
     pub threads: u16,
-    /// Calibrated deterministic work budget multiplier for MIPLIB (default: 16).
+    /// Calibrated deterministic work budget multiplier for MIPLIB/multilevel (default: 16).
     #[arg(long, default_value_t = 16)]
     pub budget: u32,
+    /// Direct deterministic work-unit limit per instance (conflicts with `--budget`).
+    #[arg(long, conflicts_with = "budget")]
+    pub raw_work_limit: Option<u64>,
     /// LP matrix scaling mode for Netlib (`equilibrated` or `none`).
     #[arg(long, value_enum, default_value_t = ScaleMode::Equilibrated)]
     pub scale: ScaleMode,
@@ -184,20 +190,24 @@ pub struct DiffArgs {
     /// Candidate benchmark TSV ledger.
     pub cand: PathBuf,
     /// Enforce Netlib regression gate (zero new wrong/unsolved, no loss in exact count).
-    #[arg(long, conflicts_with_all = ["gate_miplib", "gate_panel", "max_inc_drop"])]
+    #[arg(long, conflicts_with_all = ["gate_miplib", "gate_panel", "gate_low_budget", "max_inc_drop"])]
     pub gate_netlib: bool,
     /// Enforce MIPLIB regression gate (zero wrong, no loss in proven/bounded counts, incumbent
     /// drop bounded by `--max-inc-drop`, default 0).
-    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_panel"])]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_panel", "gate_low_budget"])]
     pub gate_miplib: bool,
     /// Enforce panel regression gate (zero wrong, no loss in proven/bounded counts; allows up
     /// to `--max-inc-drop` lost incumbents, default 1, when `proven` strictly increases or
     /// `Dual W/L` wins > losses and `geomean_gap_ratio < 0.99`).
-    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib"])]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_low_budget"])]
     pub gate_panel: bool,
+    /// Enforce smooth aggregate low-budget gate (zero wrong/timeout, no aggregate drop in
+    /// `has_incumbent` or `levels_done` across permutations, non-regressing aggregate gap/work).
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib", "gate_panel", "max_inc_drop"])]
+    pub gate_low_budget: bool,
     /// Maximum allowed incumbent count drop for `--gate-miplib` (default 0) or `--gate-panel`
     /// (default 1).
-    #[arg(long, conflicts_with = "gate_netlib")]
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_low_budget"])]
     pub max_inc_drop: Option<usize>,
 }
 
@@ -251,9 +261,25 @@ pub struct BenchStats {
     pub wall_ms: u128,
 }
 
-/// Unified benchmark result row shared identically across Netlib and MIPLIB runs.
+/// Anytime progress and phase-share telemetry recorded in [`BenchRow`].
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BenchAnytime {
+    /// Number of lexicographic levels settled (`Optimal`, `Infeasible`, or `Unbounded`).
+    pub levels_done: usize,
+    /// Whether a verified primal incumbent was found (`1` or `0` in TSV).
+    pub has_incumbent: bool,
+    /// Root heuristic phase share percentage (`0.0..=100.0`) of total deterministic work.
+    pub root_heur_pct: Option<f64>,
+    /// Root LP phase share percentage (`0.0..=100.0`) of total deterministic work.
+    pub root_lp_pct: Option<f64>,
+    /// Active-level relative optimality gap `|obj - bnd| / max(1, |obj|)` at stop.
+    pub rel_gap: Option<f64>,
+}
+
+/// Unified benchmark result row shared identically across Netlib, MIPLIB, and Multilevel runs.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BenchRow {
     /// Suite, instance identifier, group, and matrix dimensions.
     #[serde(flatten)]
@@ -264,11 +290,14 @@ pub struct BenchRow {
     /// Work units, node/pivot counts, and wall-clock duration.
     #[serde(flatten)]
     pub stats: BenchStats,
+    /// Anytime level progress, incumbent flag, root phase percentages, and optimality gap.
+    #[serde(flatten)]
+    pub anytime: BenchAnytime,
 }
 
 impl BenchRow {
     /// Tab-separated header line for the unified benchmark schema.
-    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail";
+    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap";
 
     /// Constructs a new empty [`BenchRow`] with default fields.
     #[must_use]
@@ -276,12 +305,27 @@ impl BenchRow {
         Self::default()
     }
 
+    /// Returns branch-and-bound nodes processed (`self.stats.nodes`).
+    #[must_use]
+    pub const fn nodes_processed(&self) -> u64 {
+        self.stats.nodes
+    }
+
     /// Formats this row as a single TSV line (sanitizing tabs/newlines in string fields).
     #[must_use]
     pub fn to_tsv_line(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+        let fmt_pct = |v: Option<f64>| match v {
+            Some(p) => format!("{p:.2}"),
+            None => "-".to_owned(),
+        };
+        let fmt_gap = |v: Option<f64>| match v {
+            Some(g) if g == 0.0 || (1e-4..1e6).contains(&g) => format!("{g:.6}"),
+            Some(g) => format!("{g:.6e}"),
+            None => "-".to_owned(),
+        };
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             clean(&self.id.suite),
             clean(&self.id.instance),
             clean(&self.id.group),
@@ -298,13 +342,18 @@ impl BenchRow {
             self.stats.pivots,
             self.stats.wall_ms,
             clean(&self.outcome.detail),
+            self.anytime.levels_done,
+            u8::from(self.anytime.has_incumbent),
+            fmt_pct(self.anytime.root_heur_pct),
+            fmt_pct(self.anytime.root_lp_pct),
+            fmt_gap(self.anytime.rel_gap),
         )
     }
 
-    /// Parses one TSV line conforming to [`BenchRow::HEADER`].
+    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16-column rows).
     pub fn parse_tsv_line(line: &str, line_num: usize) -> Result<Self, BenchError> {
         let parts: Vec<&str> = line.split('\t').collect();
-        let [
+        let (
             suite,
             instance,
             group,
@@ -321,12 +370,82 @@ impl BenchRow {
             pivots,
             wall_ms,
             detail,
-        ] = parts.as_slice()
-        else {
-            return Err(BenchError::Ledger(format!(
-                "line {line_num}: expected 16 tab-separated fields, found {}",
-                parts.len()
-            )));
+            extra,
+        ) = match parts.as_slice() {
+            [
+                suite,
+                instance,
+                group,
+                rows,
+                cols,
+                status,
+                verdict,
+                objective,
+                bound,
+                published,
+                check,
+                work,
+                nodes,
+                pivots,
+                wall_ms,
+                detail,
+            ] => (
+                *suite, *instance, *group, *rows, *cols, *status, *verdict, *objective, *bound,
+                *published, *check, *work, *nodes, *pivots, *wall_ms, *detail, None,
+            ),
+            [
+                suite,
+                instance,
+                group,
+                rows,
+                cols,
+                status,
+                verdict,
+                objective,
+                bound,
+                published,
+                check,
+                work,
+                nodes,
+                pivots,
+                wall_ms,
+                detail,
+                levels_done,
+                has_incumbent,
+                root_heur_pct,
+                root_lp_pct,
+                rel_gap,
+            ] => (
+                *suite,
+                *instance,
+                *group,
+                *rows,
+                *cols,
+                *status,
+                *verdict,
+                *objective,
+                *bound,
+                *published,
+                *check,
+                *work,
+                *nodes,
+                *pivots,
+                *wall_ms,
+                *detail,
+                Some((
+                    *levels_done,
+                    *has_incumbent,
+                    *root_heur_pct,
+                    *root_lp_pct,
+                    *rel_gap,
+                )),
+            ),
+            _ => {
+                return Err(BenchError::Ledger(format!(
+                    "line {line_num}: expected 16 or 21 tab-separated fields, found {}",
+                    parts.len()
+                )));
+            }
         };
 
         let parse_usize = |s: &str, f: &str| {
@@ -341,23 +460,66 @@ impl BenchRow {
             s.parse::<u128>()
                 .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))
         };
+        let parse_opt_f64 = |s: &str, f: &str| -> Result<Option<f64>, BenchError> {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "-" {
+                return Ok(None);
+            }
+            let val = trimmed
+                .parse::<f64>()
+                .map_err(|_| BenchError::Ledger(format!("line {line_num}: invalid {f} '{s}'")))?;
+            if !val.is_finite() {
+                return Err(BenchError::Ledger(format!(
+                    "line {line_num}: non-finite {f} '{s}'"
+                )));
+            }
+            Ok(Some(val))
+        };
+
+        let anytime = match extra {
+            Some((levels_s, inc_s, heur_s, lp_s, gap_s)) => {
+                let has_incumbent = match inc_s.trim() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => {
+                        return Err(BenchError::Ledger(format!(
+                            "line {line_num}: invalid has_incumbent '{inc_s}'"
+                        )));
+                    }
+                };
+                BenchAnytime {
+                    levels_done: parse_usize(levels_s, "levels_done")?,
+                    has_incumbent,
+                    root_heur_pct: parse_opt_f64(heur_s, "root_heur_pct")?,
+                    root_lp_pct: parse_opt_f64(lp_s, "root_lp_pct")?,
+                    rel_gap: parse_opt_f64(gap_s, "rel_gap")?,
+                }
+            }
+            None => BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: objective != "-" && !objective.is_empty(),
+                root_heur_pct: None,
+                root_lp_pct: None,
+                rel_gap: diff::compute_relative_gap_str(objective, bound),
+            },
+        };
 
         Ok(Self {
             id: BenchIdentity {
-                suite: (*suite).to_owned(),
-                instance: (*instance).to_owned(),
-                group: (*group).to_owned(),
+                suite: suite.to_owned(),
+                instance: instance.to_owned(),
+                group: group.to_owned(),
                 rows: parse_usize(rows, "rows")?,
                 cols: parse_usize(cols, "cols")?,
             },
             outcome: BenchOutcome {
-                status: (*status).to_owned(),
-                verdict: (*verdict).to_owned(),
-                objective: (*objective).to_owned(),
-                bound: (*bound).to_owned(),
-                published: (*published).to_owned(),
-                check: (*check).to_owned(),
-                detail: (*detail).to_owned(),
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: objective.to_owned(),
+                bound: bound.to_owned(),
+                published: published.to_owned(),
+                check: check.to_owned(),
+                detail: detail.to_owned(),
             },
             stats: BenchStats {
                 work: parse_u64(work, "work")?,
@@ -365,6 +527,7 @@ impl BenchRow {
                 pivots: parse_u64(pivots, "pivots")?,
                 wall_ms: parse_u128(wall_ms, "wall_ms")?,
             },
+            anytime,
         })
     }
 
@@ -428,6 +591,11 @@ pub fn resolve_manifest_path(
     let rel = match suite {
         SuiteKind::Netlib => "bench/manifests/netlib.tsv",
         SuiteKind::Miplib => "bench/manifests/miplib.tsv",
+        SuiteKind::Multilevel => {
+            return Err(BenchError::InvalidArg(
+                "multilevel suite is generated in-memory and has no manifest file".to_owned(),
+            ));
+        }
     };
     let cwd_candidate = PathBuf::from(rel);
     if cwd_candidate.exists() {
@@ -464,4 +632,18 @@ pub fn load_engine_config_json(path: &Path) -> Result<config::EngineConfig, Benc
 pub fn work_unit_budget(multiple: u32) -> u64 {
     let mult = if multiple == 0 { 1 } else { multiple };
     WORK_UNITS_PER_BUDGET_UNIT.saturating_mul(u64::from(mult))
+}
+
+/// Resolves the deterministic work limit from `--raw-work-limit` or `--budget`.
+pub fn resolve_work_limit(exec: &RunExecArgs) -> Result<u64, BenchError> {
+    if let Some(raw_limit) = exec.raw_work_limit {
+        if raw_limit == 0 {
+            return Err(BenchError::InvalidArg(
+                "--raw-work-limit must be at least 1".to_owned(),
+            ));
+        }
+        return Ok(raw_limit);
+    }
+
+    Ok(work_unit_budget(exec.budget.max(1)))
 }

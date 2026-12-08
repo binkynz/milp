@@ -40,6 +40,63 @@ fn help_and_argument_validation_work_cleanly() {
 
     let bad_threads = run_bench_cli(&["run", "--suite", "miplib", "--threads", "0"]);
     assert!(!bad_threads.status.success());
+
+    let conflict_budget = run_bench_cli(&[
+        "run",
+        "--suite",
+        "multilevel",
+        "--budget",
+        "1",
+        "--raw-work-limit",
+        "500000",
+    ]);
+    assert!(!conflict_budget.status.success());
+
+    let zero_raw = run_bench_cli(&["run", "--suite", "multilevel", "--raw-work-limit", "0"]);
+    assert!(!zero_raw.status.success());
+}
+
+#[test]
+fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
+    let dir = temp_dir("multilevel");
+    let out_tsv = dir.join("ml.tsv");
+    let run_res = run_bench_cli(&[
+        "run",
+        "--suite",
+        "multilevel",
+        "--only",
+        "bap_01_disjoint_4l",
+        "--raw-work-limit",
+        "100000",
+        "--workers",
+        "1",
+        "--threads",
+        "1",
+        "--out",
+        out_tsv.to_str().unwrap(),
+    ]);
+    assert!(
+        run_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_res.stderr)
+    );
+    let content = fs::read_to_string(&out_tsv).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let parsed = milp_bench::BenchRow::parse_tsv_line(lines.get(1).unwrap(), 2).unwrap();
+    assert_eq!(parsed.id.suite, "multilevel");
+    assert_eq!(parsed.id.instance, "bap_01_disjoint_4l");
+    assert!(!parsed.is_wrong());
+
+    let self_diff = run_bench_cli(&[
+        "diff",
+        out_tsv.to_str().unwrap(),
+        out_tsv.to_str().unwrap(),
+        "--gate-low-budget",
+    ]);
+    assert!(self_diff.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

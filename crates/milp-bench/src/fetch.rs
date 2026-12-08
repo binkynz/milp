@@ -80,6 +80,9 @@ pub(crate) fn run_fetch(args: crate::FetchArgs) -> Result<ExitCode, crate::Bench
             );
             Ok(ExitCode::SUCCESS)
         }
+        crate::SuiteKind::Multilevel => Err(crate::BenchError::InvalidArg(
+            "suite 'multilevel' is generated in-memory and does not require fetching".to_owned(),
+        )),
     }
 }
 
