@@ -105,3 +105,23 @@ fn cut_schedule_and_stall_cglp_default_disabled_with_explicit_opt_in() {
     assert!(opt_in.allows_cglp_node(64, 128, 4, true));
     assert!(!opt_in.allows_cglp_node(64, 128, 5, true));
 }
+
+#[test]
+fn symmetry_config_defaults_and_certified_disable() {
+    let default = config::EngineConfig::default();
+    assert!(default.search.symmetry.enabled.is_on());
+    assert_eq!(
+        default.search.symmetry.detection_point,
+        types::SymmetryDetectionPoint::FirstBranch
+    );
+    assert!(default.search.symmetry.orbitopal.is_on());
+    assert!(default.search.symmetry.lex.is_off());
+    assert!(default.search.symmetry.orbital.is_off());
+
+    let certified = config::EngineConfig::certified();
+    assert!(certified.runtime.certified.is_on());
+    assert!(certified.search.symmetry.enabled.is_off());
+    assert!(certified.search.symmetry.orbitopal.is_off());
+    assert!(certified.search.symmetry.lex.is_off());
+    assert!(certified.search.symmetry.orbital.is_off());
+}

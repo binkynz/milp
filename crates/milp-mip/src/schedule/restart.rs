@@ -155,12 +155,26 @@ pub fn execute_restart(
                         } else {
                             acceptor::Acceptance::Refusing
                         };
-                        let presolve_out = primal::Presolve::run_scheduled(
+                        let mut kept_columns: Vec<column::Id> = Vec::new();
+                        if cfg.search.symmetry.enabled.is_on()
+                            && let Some(sym) = ctx.symmetry.as_deref()
+                            && !sym.is_empty()
+                        {
+                            kept_columns = sym
+                                .support_columns()
+                                .iter()
+                                .filter_map(|&col| ctx.problems.postsolve.original(col))
+                                .collect();
+                            kept_columns.sort_unstable();
+                            kept_columns.dedup();
+                        }
+                        let presolve_out = primal::Presolve::run_scheduled_with_kept(
                             &tightened_orig_arc,
                             pset,
                             &no_hold,
                             acceptance,
                             &mut sched,
+                            &kept_columns,
                         );
                         let _ = limit_frame.finish();
                         match presolve_out {

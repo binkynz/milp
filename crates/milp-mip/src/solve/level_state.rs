@@ -3,19 +3,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use milp_core::certificate;
-use milp_core::clock;
 #[cfg(feature = "vipr")]
 use milp_core::invariant;
 use milp_core::model::{level, problem};
 use milp_core::row_origin;
-use milp_core::space::acceptor;
+use milp_core::space::{acceptor, validity};
+use milp_core::{certificate, clock, domain};
 use milp_cuts::{cut, pool};
 use milp_exact::number;
-use milp_lp::{basis, node as lp_node, structure};
+use milp_lp::{basis, node as lp_node, structure, symmetry as lp_symmetry};
 use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
 
-use crate::config;
+use crate::config::{self, types};
 use crate::metrics;
 use crate::node::{conflict, pseudocost, reduced_costs, state, store};
 use crate::schedule;
@@ -157,6 +156,7 @@ pub(crate) struct SearchSchedulerState {
     pub paused_nodes: BTreeMap<clock::WorkerId, store::NodeRecord>,
     pub pending_sb: Option<schedule::PendingStrongBranch>,
     pub generation: u16,
+    pub nodes_at_generation_start: u64,
 }
 
 #[derive(Default)]
@@ -223,6 +223,63 @@ pub(crate) fn attach_early_presolve_vipr(
     }
 
     Ok(res)
+}
+
+pub(crate) fn maybe_detect_symmetry(spec: &solve::LevelSpec, st: &mut LevelState) {
+    let cfg = &spec.execution.cfg;
+    if cfg.runtime.certified.is_on()
+        || !cfg.search.symmetry.enabled.is_on()
+        || st.shared.ctx.symmetry.is_some()
+    {
+        return;
+    }
+    let should_trigger = match cfg.search.symmetry.detection_point {
+        types::SymmetryDetectionPoint::Root => true,
+        types::SymmetryDetectionPoint::FirstBranch => {
+            st.shared.state.metrics.nodes_processed() > st.scheduler.nodes_at_generation_start
+        }
+    };
+    if !should_trigger {
+        return;
+    }
+
+    let prob = &st.shared.ctx.problems.problem;
+    let active_level = st.shared.ctx.objective.active_level;
+    let mut boxes: Vec<lp_symmetry::ColumnBox> = prob
+        .columns()
+        .iter()
+        .map(|(_, c)| {
+            let b = c.domain_bounds();
+            lp_symmetry::ColumnBox::new(b.lower(), b.upper())
+        })
+        .collect();
+    for fixing in &st.shared.state.tree.global_fixings {
+        if fixing.validity.reach().holds_at(active_level)
+            && fixing.validity.region() == validity::Region::Global
+            && let Some(cb) = boxes.get_mut(fixing.column.slot())
+        {
+            match fixing.side {
+                domain::Side::Lower if fixing.value > cb.lower => cb.lower = fixing.value,
+                domain::Side::Upper if fixing.value < cb.upper => cb.upper = fixing.value,
+                _ => {}
+            }
+        }
+    }
+
+    let mut det_clock =
+        clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
+    let opts = cfg.search.symmetry.to_symmetry_options();
+    let no_hold = primal::NoHold::new();
+    let out = lp_symmetry::detect_symmetries(prob, &boxes, &no_hold, opts, &mut det_clock);
+    let clock_delta = det_clock.take_delta();
+    let raw_spent = clock_delta.raw_units();
+    if raw_spent > 0 {
+        let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d.record_phase(metrics::Phase::PropagationConflict, raw_spent);
+        d.work.clock_delta = Some(clock_delta);
+        st.shared.state.metrics.merge_delta(d);
+    }
+    Arc::make_mut(&mut st.shared.ctx).symmetry = Some(Arc::new(out.model));
 }
 
 pub(crate) fn early_presolve_result(

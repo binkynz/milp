@@ -778,3 +778,15 @@ impl DiveBatchPolicy {
         usize::try_from(cap).unwrap_or(usize::MAX)
     }
 }
+
+/// Trigger point for lazy exact symmetry detection within a level solve.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SymmetryDetectionPoint {
+    /// Detect lazily once branching begins (`depth >= 1`) so root-solved instances pay zero cost.
+    #[default]
+    FirstBranch,
+    /// Detect eagerly before branching begins (root node).
+    Root,
+}

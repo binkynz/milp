@@ -158,4 +158,12 @@ pub trait HoldLowering {
 
     /// Returns `(columns, rows)` that problem rewrites must preserve for this lowering's caps.
     fn support(&self, level: level::Id) -> (Vec<column::Id>, Vec<row::Id>);
+
+    /// Returns whether this hold lowering commutes with problem symmetries.
+    ///
+    /// Non-equivariant implementations (`false`, the default) freeze any columns in their
+    /// support as singleton graph colors during symmetry detection.
+    fn is_equivariant(&self) -> bool {
+        false
+    }
 }

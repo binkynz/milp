@@ -6,6 +6,7 @@ use std::sync::Arc;
 use milp_core::clock;
 use milp_core::model::level;
 
+use crate::config::types;
 use crate::metrics;
 use crate::node::state;
 use crate::schedule::{self, epoch, heuristics};
@@ -212,6 +213,7 @@ pub(crate) fn run_epoch_coordinator(
             paused_nodes: BTreeMap::new(),
             pending_sb: None,
             generation: 0,
+            nodes_at_generation_start: 0,
         },
         proof: level_state::LevelProofState {
             #[cfg(feature = "vipr")]
@@ -225,6 +227,10 @@ pub(crate) fn run_epoch_coordinator(
         st.shared.state.offer_incumbent(inc.clone());
         level_state::refresh_after_incumbent(&spec, &mut st);
         level_state::emit_progress(&spec, &mut st, &mut runtime);
+    }
+
+    if cfg.search.symmetry.detection_point == types::SymmetryDetectionPoint::Root {
+        level_state::maybe_detect_symmetry(&spec, &mut st);
     }
 
     if let Some(early) = root::run_root_stage(&spec, &mut st, &mut runner, &mut runtime)? {
@@ -269,6 +275,11 @@ fn run_epoch_loop(
         }
         if st.root.status.verified_ray.is_some() && st.shared.state.incumbent.is_some() {
             return Ok(solve::StopReason::Completed);
+        }
+
+        level_state::maybe_detect_symmetry(spec, st);
+        if level_state::work_limit_reached(spec, st) {
+            return Ok(solve::StopReason::WorkLimit);
         }
 
         let inc_presence = if st.shared.state.incumbent.is_some() {

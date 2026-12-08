@@ -327,9 +327,19 @@ impl ConflictAnalyzer {
         })?;
 
         let entries = trail.entries();
+        let earliest_sym = explain::earliest_symmetry_depth(entries);
         let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
         for lit in &lits {
             if let Some(neg) = lit.negated() {
+                if explain::premise_tainted_by_symmetry(
+                    neg.column,
+                    neg.side,
+                    neg.value,
+                    entries,
+                    earliest_sym,
+                ) {
+                    return None;
+                }
                 let d = explain::premise_depth(neg.column, neg.side, neg.value, entries);
                 if d > 0 {
                     distinct_depths.insert(d);
@@ -543,6 +553,9 @@ impl ConflictAnalyzer {
                         false
                     }
                 }
+                trail::TrailReason::Symmetry | trail::TrailReason::Order => {
+                    return explain::empty_resolution();
+                }
                 _ => false,
             };
 
@@ -598,10 +611,14 @@ impl ConflictAnalyzer {
             }
         }
 
+        let earliest_sym = explain::earliest_symmetry_depth(entries);
         let mut clause_lits = Vec::with_capacity(premises.len());
         let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
         let mut learned_columns = Vec::with_capacity(premises.len());
         for ((col, side), val) in premises {
+            if explain::premise_tainted_by_symmetry(col, side, val, entries, earliest_sym) {
+                return explain::empty_resolution();
+            }
             let Some(neg) = trail::Literal::new(col, side, val).negated() else {
                 return explain::empty_resolution();
             };

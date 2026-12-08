@@ -341,6 +341,7 @@ impl SubMipSession {
             let accepted_inc = match outcome {
                 Ok(step_res) => match step_res.kind {
                     node::NodeStepKind::DomainCrossed
+                    | node::NodeStepKind::Narrowed
                     | node::NodeStepKind::ClosedInfeasible
                     | node::NodeStepKind::ClosedCutoff
                     | node::NodeStepKind::ClosedDominated

@@ -598,6 +598,13 @@ fn execute_node_step_once(
                 let _ = leaf::derive_crossed_leaf_into_fragment(frag, frag_bounds, node_id)?;
             }
         }
+        node::NodeStepKind::Narrowed => {
+            spawn::record_node_clock_ops(worker, node, 0);
+            #[cfg(feature = "vipr")]
+            if vipr_ctx.is_some() {
+                return Err(vipr::ViprError::NonCertifiableLeafLp("symmetry narrowed leaf").into());
+            }
+        }
         node::NodeStepKind::ClosedInfeasible => {
             spawn::record_node_clock_ops(worker, node, 0);
             #[cfg(feature = "vipr")]

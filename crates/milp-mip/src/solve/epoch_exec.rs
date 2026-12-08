@@ -203,6 +203,8 @@ pub(crate) fn evaluate_and_run_barrier_restart(
                     st.shared.ctx = new_ctx;
                     st.scheduler.generation = st.shared.state.tree.node_store.generation();
                     if scope == types::RestartScope::RestartRoot {
+                        st.scheduler.nodes_at_generation_start =
+                            st.shared.state.metrics.nodes_processed();
                         st.scheduler.paused_nodes.clear();
                         st.scheduler.pending_sb = None;
                         st.root.primals = None;

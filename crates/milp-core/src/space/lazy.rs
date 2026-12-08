@@ -112,6 +112,14 @@ pub trait LazyFamily {
     /// Returns conservative up/down lock counts on `column`, or `None` to disable dual reductions
     /// on that column.
     fn locks(&self, column: column::Id) -> Option<Locks>;
+
+    /// Returns whether this lazy family commutes with problem symmetries.
+    ///
+    /// Non-equivariant families (`false`, the default) freeze every column they lock or touch as a
+    /// singleton color during symmetry detection.
+    fn is_equivariant(&self) -> bool {
+        false
+    }
 }
 
 /// Separation capability declared by a [`LazyFamily`].

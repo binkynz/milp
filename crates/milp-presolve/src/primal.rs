@@ -96,6 +96,20 @@ impl Presolve {
         acceptance: acceptor::Acceptance,
         scheduler: &mut scheduler::PresolveScheduler<'_>,
     ) -> outcome::Outcome {
+        Self::run_scheduled_with_kept(problem, settings, lowering, acceptance, scheduler, &[])
+    }
+
+    /// Presolves `problem` under `settings`, preserving `kept_columns` (such as symmetry-support
+    /// columns across root restarts) against elimination.
+    #[must_use]
+    pub fn run_scheduled_with_kept(
+        problem: &problem::MipProblem,
+        settings: settings::Settings,
+        lowering: &impl hold::HoldLowering,
+        acceptance: acceptor::Acceptance,
+        scheduler: &mut scheduler::PresolveScheduler<'_>,
+        kept_columns: &[column::Id],
+    ) -> outcome::Outcome {
         let caps = match settings.mode {
             settings::PresolveMode::Off => {
                 let mut counts = outcome::Counts::new();
@@ -105,7 +119,7 @@ impl Presolve {
             settings::PresolveMode::On(caps) => caps,
         };
 
-        let mut working = working::Working::from_problem(problem, lowering);
+        let mut working = working::Working::from_problem_with_kept(problem, lowering, kept_columns);
         let cancel = scheduler.cancel_token();
         let nonzeros = u64::try_from(
             problem

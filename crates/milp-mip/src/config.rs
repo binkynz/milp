@@ -640,6 +640,34 @@ pub struct RelaxationConfig {
     pub pure_lp: types::FeatureSwitch,
 }
 
+/// Exact symmetry detection and per-component symmetry-breaking settings for [`SearchConfig`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct SymmetryConfig {
+    /// Master switch enabling symmetry detection and propagation (default `On`, automatically
+    /// skipped when `RuntimeConfig::certified` is enabled).
+    pub enabled: types::FeatureSwitch,
+    /// Deterministic trigger point for symmetry detection within a solve generation (default
+    /// `FirstBranch`).
+    pub detection_point: types::SymmetryDetectionPoint,
+    /// Deterministic DFS work cap metered on [`milp_core::clock::CounterFamily::Detection`]
+    /// (default `1_000_000`).
+    pub detection_work_cap: types::WorkUnits,
+    /// Deterministic DFS node cap for generator search (default `4_096`).
+    pub detection_node_cap: types::NodeCount,
+    /// Maximum generating automorphisms retained per generation (default `128`).
+    pub max_generators: types::PositiveCapacity,
+    /// Enable walk-consistent block `S_k` orbitopal fixing (default `On`).
+    pub orbitopal: types::FeatureSwitch,
+    /// Enable static `Omega`-lex propagation when orbitopal fixing does not apply (default `Off`).
+    pub lex: types::FeatureSwitch,
+    /// Enable dynamic orbital fixing on `tie-fixing` components where static lex is inactive
+    /// (default `Off`).
+    pub orbital: types::FeatureSwitch,
+}
+
 /// Tree search, branching, diving, heuristic, and conflict-learning settings for [`EngineConfig`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -654,6 +682,8 @@ pub struct SearchConfig {
     pub heur: HeurConfig,
     /// Conflict analysis and clause learning settings.
     pub conflict: ConflictConfig,
+    /// Symmetry detection and component-separated breaking settings.
+    pub symmetry: SymmetryConfig,
 }
 
 /// Deterministic control-loop settings covering restarts, memory caps, and work limits.

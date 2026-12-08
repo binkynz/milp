@@ -77,6 +77,60 @@ pub(crate) fn premise_depth(
     0
 }
 
+pub(crate) fn earliest_symmetry_depth(entries: &[trail::TrailEntry]) -> Option<u32> {
+    entries
+        .iter()
+        .find(|e| {
+            matches!(
+                e.reason,
+                trail::TrailReason::Symmetry | trail::TrailReason::Order
+            )
+        })
+        .map(|e| e.depth)
+}
+
+pub(crate) fn premise_tainted_by_symmetry(
+    col: column::Id,
+    side: domain::Side,
+    val: i64,
+    entries: &[trail::TrailEntry],
+    earliest_sym_depth: Option<u32>,
+) -> bool {
+    let mut matching_entry = None;
+    for entry in entries.iter().rev() {
+        if entry.column == col && entry.side == side {
+            let met = match side {
+                domain::Side::Lower => entry.new_value >= val,
+                domain::Side::Upper => entry.new_value <= val,
+            };
+            if met {
+                matching_entry = Some(entry);
+                break;
+            }
+        }
+    }
+    let Some(entry) = matching_entry else {
+        return false;
+    };
+    if matches!(
+        entry.reason,
+        trail::TrailReason::Symmetry | trail::TrailReason::Order
+    ) {
+        return true;
+    }
+    if let Some(sym_d) = earliest_sym_depth {
+        return entry.depth >= sym_d
+            && !matches!(
+                entry.reason,
+                trail::TrailReason::Root
+                    | trail::TrailReason::Branch
+                    | trail::TrailReason::GlobalFixing
+            );
+    }
+
+    false
+}
+
 pub(crate) fn is_redundant_clause_premise(
     target: trail::Literal,
     entries: &[trail::TrailEntry],

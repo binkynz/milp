@@ -271,7 +271,16 @@ impl Working {
         problem: &problem::MipProblem,
         lowering: &impl hold::HoldLowering,
     ) -> Self {
-        let protected_map = protected::Protected::of(problem, lowering);
+        Self::from_problem_with_kept(problem, lowering, &[])
+    }
+
+    pub(crate) fn from_problem_with_kept(
+        problem: &problem::MipProblem,
+        lowering: &impl hold::HoldLowering,
+        kept_columns: &[column::Id],
+    ) -> Self {
+        let protected_map =
+            protected::Protected::with_kept_columns(problem, lowering, kept_columns);
         let num_cols = problem.columns().len();
         let num_rows = problem.rows().len();
 

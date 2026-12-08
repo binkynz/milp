@@ -115,4 +115,8 @@ impl lazy::LazyFamily for ReducedFamily {
     fn locks(&self, col: column::Id) -> Option<lazy::Locks> {
         self.family.locks(self.postsolve.original(col)?)
     }
+
+    fn is_equivariant(&self) -> bool {
+        self.family.is_equivariant()
+    }
 }

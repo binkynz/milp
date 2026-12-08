@@ -3,7 +3,7 @@
 
 use milp_core::model;
 use milp_cuts::{cut, settings as cut_settings};
-use milp_lp::solver as lp_solver;
+use milp_lp::{solver as lp_solver, symmetry as lp_symmetry};
 use milp_presolve::settings as presolve_settings;
 
 use crate::config;
@@ -280,6 +280,36 @@ impl Default for config::RuntimeConfig {
     }
 }
 
+impl config::SymmetryConfig {
+    /// Returns a configuration with symmetry detection and propagation completely disabled.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            enabled: types::FeatureSwitch::Off,
+            orbitopal: types::FeatureSwitch::Off,
+            lex: types::FeatureSwitch::Off,
+            orbital: types::FeatureSwitch::Off,
+            ..Self::default()
+        }
+    }
+
+    /// Converts this configuration into [`milp_lp::symmetry::SymmetryOptions`].
+    #[must_use]
+    pub fn to_symmetry_options(self) -> lp_symmetry::SymmetryOptions {
+        let mut opts = lp_symmetry::SymmetryOptions::default();
+        opts.work_limit = self.detection_work_cap.get();
+        opts.node_limit = self.detection_node_cap.get();
+        opts.max_generators = usize::try_from(self.max_generators.get()).unwrap_or(128);
+        let mut factors = lp_symmetry::FactorOptions::default();
+        factors.orbitopal = self.orbitopal.is_on();
+        factors.lex = self.lex.is_on();
+        factors.orbital = self.orbital.is_on();
+        opts.factors = factors;
+
+        opts
+    }
+}
+
 impl config::EngineConfig {
     /// Creates the default calibrated solver configuration.
     #[must_use]
@@ -355,6 +385,7 @@ impl config::EngineConfig {
                     },
                     ..config::ConflictConfig::default()
                 },
+                symmetry: config::SymmetryConfig::off(),
             },
             control: config::ControlConfig {
                 restart: config::RestartConfig {

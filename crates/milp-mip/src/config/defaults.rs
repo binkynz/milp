@@ -430,6 +430,29 @@ impl Default for config::ConflictWorkCaps {
     }
 }
 
+impl Default for config::SymmetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: types::FeatureSwitch::On,
+            detection_point: types::SymmetryDetectionPoint::FirstBranch,
+            detection_work_cap: const_work_units(1_000_000),
+            detection_node_cap: const_node_count(4_096),
+            max_generators: const_pos_capacity(128),
+            orbitopal: types::FeatureSwitch::On,
+            lex: types::FeatureSwitch::Off,
+            orbital: types::FeatureSwitch::Off,
+        }
+    }
+}
+
+impl config::SymmetryConfig {
+    /// Creates default symmetry detection and propagation settings.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl config::ConflictConfig {
     /// Creates default conflict analysis and clause learning settings.
     #[must_use]

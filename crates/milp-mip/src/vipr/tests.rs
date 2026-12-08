@@ -53,6 +53,9 @@ fn prerequisites_accept_multiworker_and_reject_presolve_cuts_clauses_and_non_ide
     ));
 
     cfg.search.conflict.switches.clauses = types::FeatureSwitch::Off;
+    cfg.search.symmetry.enabled = types::FeatureSwitch::On;
+    assert!(vipr::verify_prerequisites(&cfg, &exec::Execution::Inline, None).is_ok());
+
     let non_id = scale::Rescale::new(vec![number::Rational::from(2)], Vec::new());
     assert!(matches!(
         vipr::verify_prerequisites(&cfg, &ded4, Some(&non_id)),

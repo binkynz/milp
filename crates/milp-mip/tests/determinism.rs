@@ -517,6 +517,7 @@ fn parity_tree_memory_limit_halts_cleanly_on_w1_and_w4() {
     let mut cfg1 = config::EngineConfig::without_heuristics().with_tree_memory_limit(tiny_mem);
     cfg1.relaxation.presolve = config::PresolveConfig::off();
     cfg1.relaxation.cuts = config::CutConfig::off();
+    cfg1.search.symmetry = config::SymmetryConfig::off();
     cfg1.control.work.slice.epoch_slice = types::PositiveWork::new(16).unwrap();
 
     let mut cfg4 = cfg1.with_execution(types::ExecutionMode::Dedicated(

@@ -22,7 +22,7 @@ use milp_core::space::{hold, solution, validity};
 use milp_core::{clock, raw, scale};
 use milp_cuts::{cut, pool, scheduler, separate};
 use milp_exact::number;
-use milp_lp::structure;
+use milp_lp::{structure, symmetry as lp_symmetry};
 use milp_presolve::postsolve;
 
 use crate::config;
@@ -184,6 +184,8 @@ pub struct LevelContext {
     pub objective: LevelObjective,
     /// Optional unscaled raw model and rescaling handles.
     pub raw: LevelRawModel,
+    /// Lazily detected symmetry components for this generation (`None` until detected or skipped).
+    pub symmetry: Option<Arc<lp_symmetry::SymmetryModel>>,
 }
 
 impl LevelContext {
@@ -245,7 +247,16 @@ impl LevelContext {
                 base_validity,
             },
             raw: LevelRawModel::default(),
+            symmetry: None,
         }
+    }
+
+    /// Attaches a detected [`lp_symmetry::SymmetryModel`] for this search generation.
+    #[must_use]
+    pub fn with_symmetry(mut self, symmetry: Arc<lp_symmetry::SymmetryModel>) -> Self {
+        self.symmetry = Some(symmetry);
+
+        self
     }
 
     /// Replaces `problems.structure` and `objective.base_validity` after outer lexicographic

@@ -6,7 +6,7 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
-use milp_core::model::{problem, row};
+use milp_core::model::{column, problem, row};
 use milp_core::space::hold;
 
 /// Protection classification for each column and row during presolve.
@@ -31,7 +31,11 @@ pub(crate) enum Guard {
 }
 
 impl Protected {
-    pub(crate) fn of(problem: &problem::MipProblem, lowering: &impl hold::HoldLowering) -> Self {
+    pub(crate) fn with_kept_columns(
+        problem: &problem::MipProblem,
+        lowering: &impl hold::HoldLowering,
+        kept_columns: &[column::Id],
+    ) -> Self {
         let mut columns = vec![Guard::Open; problem.columns().len()];
         let mut rows: Vec<Guard> = problem
             .rows()
@@ -81,6 +85,9 @@ impl Protected {
                 }
             }
         }
+        for col in kept_columns {
+            keep_column(col.slot());
+        }
 
         Self { columns, rows }
     }
@@ -91,5 +98,57 @@ impl Protected {
 
     pub(crate) fn row(&self, slot: usize) -> Guard {
         self.rows.get(slot).copied().unwrap_or(Guard::Kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, problem, row, tie};
+    use milp_core::space::hold;
+
+    use crate::protected;
+
+    struct NoHolds;
+
+    impl hold::HoldLowering for NoHolds {
+        fn hold(
+            &self,
+            _level: level::Id,
+            _value: i128,
+        ) -> Result<hold::Effect, milp_core::invariant::Error> {
+            Ok(hold::Effect::new(Vec::new(), Vec::new()))
+        }
+
+        fn cap(
+            &self,
+            _level: level::Id,
+            _value: i128,
+        ) -> Result<hold::Effect, milp_core::invariant::Error> {
+            Ok(hold::Effect::new(Vec::new(), Vec::new()))
+        }
+
+        fn support(&self, _level: level::Id) -> (Vec<column::Id>, Vec<row::Id>) {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    #[test]
+    fn kept_columns_upgrade_open_and_ranked_guards_to_kept() {
+        let mut b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x1 = b.column(unit, column::Integrality::Integer).unwrap();
+        b.tie(tie::Entry::new(tie::Coordinate::new(0), x1, 1))
+            .unwrap();
+        let problem: problem::MipProblem = b.build();
+
+        let p0 = protected::Protected::with_kept_columns(&problem, &NoHolds, &[]);
+        assert_eq!(p0.column(x0.slot()), protected::Guard::Open);
+        assert_eq!(p0.column(x1.slot()), protected::Guard::Ranked);
+
+        let p1 = protected::Protected::with_kept_columns(&problem, &NoHolds, &[x0, x1]);
+        assert_eq!(p1.column(x0.slot()), protected::Guard::Kept);
+        assert_eq!(p1.column(x1.slot()), protected::Guard::Kept);
     }
 }

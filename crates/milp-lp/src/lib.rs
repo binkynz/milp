@@ -25,6 +25,7 @@ pub mod node;
 pub mod propagation;
 pub mod solver;
 pub mod structure;
+pub mod symmetry;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

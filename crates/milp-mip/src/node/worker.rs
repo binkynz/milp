@@ -6,9 +6,9 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
-use milp_core::clock;
-use milp_core::model::{problem, value};
+use milp_core::model::{column, problem, value};
 use milp_core::space::validity;
+use milp_core::{clock, domain};
 use milp_cuts::{pool, scheduler};
 use milp_exact::number;
 use milp_lp::{node as lp_node, propagation, solver};
@@ -151,6 +151,18 @@ impl WorkerState {
         max_entries: u64,
         depth: u32,
     ) -> propagation::activity::PropagationVerdict {
+        self.propagate_activity_with_extra(ctx, fixings, deltas, &[], max_entries, depth)
+    }
+
+    pub(crate) fn propagate_activity_with_extra(
+        &mut self,
+        ctx: &state::LevelContext,
+        fixings: &[reduced_costs::GlobalFixing],
+        deltas: &[store::NodeBoundDelta],
+        extra_bounds: &[(column::Id, domain::Side, i64)],
+        max_entries: u64,
+        depth: u32,
+    ) -> propagation::activity::PropagationVerdict {
         let prop_mark = self.relaxation.activity_prop.mark();
         if depth == 0 {
             self.relaxation.activity_prop.enqueue_all();
@@ -175,6 +187,16 @@ impl WorkerState {
                     .relaxation
                     .activity_prop
                     .tighten(delta.column, delta.side, delta.value)
+                    == propagation::activity::PropagationVerdict::Empty
+                {
+                    domain_empty = true;
+                    break;
+                }
+            }
+        }
+        if !domain_empty {
+            for &(col, side, val) in extra_bounds {
+                if self.relaxation.activity_prop.tighten(col, side, val)
                     == propagation::activity::PropagationVerdict::Empty
                 {
                     domain_empty = true;

@@ -51,6 +51,10 @@ pub enum TrailReason {
     GlobalFixing,
     /// Strong-branching single-side closure fixing.
     StrongProbe,
+    /// Dynamic orbital symmetry deduction conditioned on the active branching stabilizer.
+    Symmetry,
+    /// Static canonical lexicographic or orbitopal symmetry-breaking order deduction.
+    Order,
 }
 
 /// Origin classification of a column bound side inside [`DomainTrail`].
