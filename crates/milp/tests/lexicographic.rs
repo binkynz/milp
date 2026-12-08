@@ -2,7 +2,9 @@
 
 use std::str::FromStr as _;
 
-use milp::{check, exact, exec, model, options, solve};
+#[cfg(feature = "vipr")]
+use milp::certificate;
+use milp::{check, exact, exec, lazy, model, options, solve};
 
 #[test]
 fn lexicographic_relative_tolerance_and_tie_break() {
@@ -1061,4 +1063,792 @@ fn lexicographic_fractional_continuous_bounds_minimize_maximize_and_rescaled_hol
 
     let checked = check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap();
     assert_eq!(checked, vec![rat(5, 4), rat(51, 40), rat(13, 60)]);
+}
+
+#[test]
+fn bit_packed_tie_10_choose_3_single_and_16_coordinates() {
+    // Variant A: N = 10 binary vars, K = 3 (2 * sum x_i <= 7 forces fractional LP 3.5),
+    // side constraint x_9 + x_8 <= 1, single bit-packed coordinate peaking at 1 << 43 on x_9.
+    let mut b_single = model::Builder::new();
+    let vars_single: Vec<model::Var> = (0..10).map(|_| b_single.add_binary().unwrap()).collect();
+    b_single
+        .add_le(vars_single.iter().map(|&v| (v, 2_i64)), 7)
+        .unwrap();
+    b_single
+        .add_le(
+            [
+                (*vars_single.get(9).unwrap(), 1),
+                (*vars_single.get(8).unwrap(), 1),
+            ],
+            1,
+        )
+        .unwrap();
+    b_single
+        .set_objective(
+            model::Sense::Maximize,
+            vars_single.iter().map(|&v| (v, 1_i64)),
+        )
+        .unwrap();
+    let tie_terms_single: Vec<(model::Var, i64)> = vars_single
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, 1_i64 << (7 + 4 * i)))
+        .collect();
+    b_single
+        .add_tie_coordinate(tie_terms_single, model::TieDirection::Maximize)
+        .unwrap();
+    let mdl_single = b_single.build().unwrap();
+    let out_single = mdl_single.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_single.status(), solve::Status::Optimal);
+    assert_eq!(out_single.objective(), Some(&exact::Rational::from(3)));
+    let sol_single = out_single.solution().unwrap();
+    let ones_single: Vec<usize> = vars_single
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (sol_single.int_value(v) == Some(1)).then_some(i))
+        .collect();
+    assert_eq!(ones_single, vec![6, 7, 9]);
+
+    // Variant B: N = 10, K = 3 with 16 tie coordinates (including 1 << 43 bit-packed leading coords)
+    // and N = 16, K = 3 single bit-packed 1 << 43 coordinate.
+    let mut b_16_coords = model::Builder::new();
+    let vars_16c: Vec<model::Var> = (0..10).map(|_| b_16_coords.add_binary().unwrap()).collect();
+    b_16_coords
+        .add_le(vars_16c.iter().map(|&v| (v, 2_i64)), 7)
+        .unwrap();
+    b_16_coords
+        .add_le(
+            [
+                (*vars_16c.get(9).unwrap(), 1),
+                (*vars_16c.get(8).unwrap(), 1),
+            ],
+            1,
+        )
+        .unwrap();
+    b_16_coords
+        .set_objective(model::Sense::Maximize, vars_16c.iter().map(|&v| (v, 1_i64)))
+        .unwrap();
+    b_16_coords
+        .add_tie_coordinate(
+            [
+                (*vars_16c.get(9).unwrap(), 1_i64 << 43),
+                (*vars_16c.get(8).unwrap(), 1_i64 << 10),
+            ],
+            model::TieDirection::Maximize,
+        )
+        .unwrap();
+    for coord_idx in 1..16_usize {
+        let var_idx = 9_usize.saturating_sub(coord_idx % 10);
+        b_16_coords
+            .add_tie_coordinate(
+                [(*vars_16c.get(var_idx).unwrap(), 1)],
+                model::TieDirection::Maximize,
+            )
+            .unwrap();
+    }
+    let out_16c = b_16_coords
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_16c.status(), solve::Status::Optimal);
+    assert_eq!(out_16c.objective(), Some(&exact::Rational::from(3)));
+    let sol_16c = out_16c.solution().unwrap();
+    let ones_16c: Vec<usize> = vars_16c
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (sol_16c.int_value(v) == Some(1)).then_some(i))
+        .collect();
+    assert_eq!(ones_16c, vec![6, 7, 9]);
+
+    let mut b_n16 = model::Builder::new();
+    let vars_n16: Vec<model::Var> = (0..16).map(|_| b_n16.add_binary().unwrap()).collect();
+    b_n16
+        .add_le(vars_n16.iter().map(|&v| (v, 2_i64)), 7)
+        .unwrap();
+    b_n16
+        .add_le(
+            [
+                (*vars_n16.get(15).unwrap(), 1),
+                (*vars_n16.get(14).unwrap(), 1),
+            ],
+            1,
+        )
+        .unwrap();
+    b_n16
+        .set_objective(model::Sense::Maximize, vars_n16.iter().map(|&v| (v, 1_i64)))
+        .unwrap();
+    let tie_n16: Vec<(model::Var, i64)> = vars_n16
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, 1_i64 << (13 + 2 * i)))
+        .collect();
+    b_n16
+        .add_tie_coordinate(tie_n16, model::TieDirection::Maximize)
+        .unwrap();
+    let out_n16 = b_n16
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_n16.status(), solve::Status::Optimal);
+    let sol_n16 = out_n16.solution().unwrap();
+    let ones_n16: Vec<usize> = vars_n16
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (sol_n16.int_value(v) == Some(1)).then_some(i))
+        .collect();
+    assert_eq!(ones_n16, vec![12, 13, 15]);
+}
+
+#[test]
+fn bit_packed_tie_15_choose_3_solves_within_50000_work_units() {
+    let mut b = model::Builder::new();
+    let vars: Vec<model::Var> = (0..15).map(|_| b.add_binary().unwrap()).collect();
+    b.add_le(vars.iter().map(|&v| (v, 2_i64)), 7).unwrap();
+    b.add_le(
+        [(*vars.get(14).unwrap(), 1), (*vars.get(13).unwrap(), 1)],
+        1,
+    )
+    .unwrap();
+    b.set_objective(model::Sense::Maximize, vars.iter().map(|&v| (v, 1_i64)))
+        .unwrap();
+    let tie_terms: Vec<(model::Var, i64)> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, 1_i64 << (1 + 3 * i)))
+        .collect();
+    b.add_tie_coordinate(tie_terms, model::TieDirection::Maximize)
+        .unwrap();
+
+    let mdl = b.build().unwrap();
+    let opts = options::Options::default()
+        .with_budget(options::Budget::Units(options::work_units!(50_000)));
+    let out = mdl.solve(&opts).unwrap();
+
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.stop_reason(), solve::StopReason::Completed);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
+    assert!(
+        out.stats().work.work_units <= 50_000,
+        "expected <= 50_000 work units, got {}",
+        out.stats().work.work_units
+    );
+    let sol = out.solution().unwrap();
+    let ones: Vec<usize> = vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (sol.int_value(v) == Some(1)).then_some(i))
+        .collect();
+    assert_eq!(ones, vec![11, 12, 14]);
+}
+
+#[test]
+fn tie_non_superincreasing_carries_100_60_50_beats_greedy_split() {
+    // 2*x0 + x1 + x2 <= 2 admits both (1, 0, 0) [tie = 100] and (0, 1, 1) [tie = 110].
+    // Non-superincreasing weights [100, 60, 50] must NOT split [100] from [60, 50].
+    for scale in [1_i64, 1_i64 << 20] {
+        let mut b = model::Builder::new();
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_binary().unwrap();
+        b.add_le([(x0, 2), (x1, 1), (x2, 1)], 2).unwrap();
+        b.set_objective(model::Sense::Maximize, [(x0, 2), (x1, 1), (x2, 1)])
+            .unwrap();
+        b.add_tie_coordinate(
+            [(x0, 100 * scale), (x1, 60 * scale), (x2, 50 * scale)],
+            model::TieDirection::Maximize,
+        )
+        .unwrap();
+
+        let out = b
+            .build()
+            .unwrap()
+            .solve(&options::Options::default())
+            .unwrap();
+        assert_eq!(out.status(), solve::Status::Optimal);
+        assert_eq!(out.objective(), Some(&exact::Rational::from(2)));
+        let sol = out.solution().unwrap();
+        assert_eq!(sol.int_value(x0), Some(0));
+        assert_eq!(sol.int_value(x1), Some(1));
+        assert_eq!(sol.int_value(x2), Some(1));
+    }
+}
+
+#[test]
+fn tie_unique_optimum_fast_collapses_within_one_node() {
+    let mut b = model::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_binary().unwrap();
+    b.add_ge([(x0, 1), (x1, 1), (x2, 1)], 1).unwrap();
+    b.add_le([(x0, 1), (x1, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x0, 1), (x1, 2), (x2, 3)])
+        .unwrap();
+    b.add_tie_coordinate(
+        [(x0, 1), (x1, 1_i64 << 21), (x2, 1_i64 << 43)],
+        model::TieDirection::Maximize,
+    )
+    .unwrap();
+
+    let out = b
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(1)));
+    assert!(
+        out.stats().tree.nodes <= 1,
+        "expected unique-optimum fast collapse with nodes <= 1, got {}",
+        out.stats().tree.nodes
+    );
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(x0), Some(1));
+    assert_eq!(sol.int_value(x1), Some(0));
+    assert_eq!(sol.int_value(x2), Some(0));
+
+    // Also verify optimal-face propagation collapses fixed equalities across coordinates at root.
+    let mut b_eq = model::Builder::new();
+    let y0 = b_eq.add_binary().unwrap();
+    let y1 = b_eq.add_binary().unwrap();
+    b_eq.add_eq([(y0, 1), (y1, 1)], 1).unwrap();
+    b_eq.set_objective(model::Sense::Minimize, [(y0, 1)])
+        .unwrap();
+    b_eq.add_tie_coordinate([(y0, 1_i64 << 43), (y1, 1)], model::TieDirection::Maximize)
+        .unwrap();
+    b_eq.add_tie_break(y1, model::TieDirection::Minimize)
+        .unwrap();
+    let out_eq = b_eq
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert_eq!(out_eq.status(), solve::Status::Optimal);
+    assert!(
+        out_eq.stats().tree.nodes <= 1,
+        "expected equality propagation fast collapse with nodes <= 1, got {}",
+        out_eq.stats().tree.nodes
+    );
+    let sol_eq = out_eq.solution().unwrap();
+    assert_eq!(sol_eq.int_value(y0), Some(0));
+    assert_eq!(sol_eq.int_value(y1), Some(1));
+}
+
+#[test]
+fn multilevel_relative_tolerance_flat_last_level_and_tie_break() {
+    let mut b = model::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_binary().unwrap();
+    b.add_eq([(x0, 1), (x1, 1), (x2, 1)], 2).unwrap();
+
+    // L0 opt = 20 (x0=1, x1=1, x2=0); RelativeTolerance(1/10) holds <= 22, admitting x2=1.
+    let l0 = b
+        .add_level(
+            model::Sense::Minimize,
+            [(x0, 10), (x1, 10), (x2, 12)],
+            0,
+            model::HoldRule::relative(options::tolerance_ratio!(1 / 10)),
+        )
+        .unwrap();
+    // L1 is completely flat constant = 5.
+    let l1 = b
+        .add_level(
+            model::Sense::Minimize,
+            std::iter::empty::<(model::Var, i64)>(),
+            5,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    b.add_tie_coordinate(
+        [(x2, 1_i64 << 30), (x1, 1_i64 << 10), (x0, 1)],
+        model::TieDirection::Maximize,
+    )
+    .unwrap();
+
+    let mdl = b.build().unwrap();
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.levels().len(), 2);
+    assert_eq!(out.levels().first().unwrap().level, l0);
+    assert_eq!(
+        out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::Relative
+    );
+    assert_eq!(
+        out.levels().first().unwrap().objective,
+        Some(exact::Rational::from(22))
+    );
+    assert_eq!(out.levels().get(1).unwrap().level, l1);
+    assert_eq!(out.levels().get(1).unwrap().status, solve::Status::Optimal);
+    assert_eq!(
+        out.levels().get(1).unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+    assert_eq!(
+        out.levels().get(1).unwrap().objective,
+        Some(exact::Rational::from(5))
+    );
+
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(x0), Some(0));
+    assert_eq!(sol.int_value(x1), Some(1));
+    assert_eq!(sol.int_value(x2), Some(1));
+    assert_eq!(
+        check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap(),
+        vec![exact::Rational::from(22), exact::Rational::from(5)]
+    );
+}
+
+#[test]
+fn work_limit_expiry_during_tie_breaking_reports_feasible_with_optimal_levels() {
+    // Easy declared level on (x0, x1) followed by a branching tie-breaking knapsack over 20 vars.
+    let mut b = model::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    b.add_ge([(x0, 1), (x1, 1)], 1).unwrap();
+    let z: Vec<model::Var> = (0..20).map(|_| b.add_binary().unwrap()).collect();
+    let weights = [
+        11_i64, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
+    ];
+    let values = [
+        17_i64, 20, 26, 29, 35, 44, 47, 56, 62, 65, 71, 80, 89, 92, 101, 107, 110, 119, 125, 134,
+    ];
+    b.add_le(z.iter().copied().zip(weights), 311).unwrap();
+    let l0 = b
+        .add_level(
+            model::Sense::Minimize,
+            [(x0, 1), (x1, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    b.add_tie_coordinate(z.iter().copied().zip(values), model::TieDirection::Maximize)
+        .unwrap();
+    let mdl = b.build().unwrap();
+
+    let full_opts = options::Options::default()
+        .with_heuristics(options::Heuristics::Off)
+        .with_cuts(options::Cuts::Off);
+    let full_out = mdl.solve(&full_opts).unwrap();
+    assert_eq!(full_out.status(), solve::Status::Optimal);
+    let declared_work = full_out.levels().first().unwrap().stats.work.work_units;
+    assert!(
+        full_out.stats().work.work_units > declared_work + 50,
+        "tie-breaking work ({}) must exceed declared level work ({declared_work})",
+        full_out.stats().work.work_units
+    );
+
+    let tight_budget = options::WorkUnits::new(declared_work.saturating_add(5)).unwrap();
+    let tight_opts = full_opts.with_budget(options::Budget::Units(tight_budget));
+    let tight_out = mdl.solve(&tight_opts).unwrap();
+
+    assert_eq!(tight_out.status(), solve::Status::Feasible);
+    assert_eq!(tight_out.stop_reason(), solve::StopReason::WorkLimit);
+    assert_eq!(tight_out.levels().len(), 1);
+    assert_eq!(tight_out.levels().first().unwrap().level, l0);
+    assert_eq!(
+        tight_out.levels().first().unwrap().status,
+        solve::Status::Optimal
+    );
+    assert_eq!(
+        tight_out.levels().first().unwrap().hold_kind,
+        solve::HoldKind::None
+    );
+    let sol = tight_out.solution().unwrap();
+    assert_eq!(
+        check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap(),
+        vec![exact::Rational::from(1)]
+    );
+}
+
+#[test]
+fn certified_solve_with_tie_breaking_verifies_vipr() {
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(64 MiB));
+
+    // Single-level model with non-trivial tie-break.
+    let mut b_single = model::Builder::new();
+    let x0 = b_single
+        .add_named_var("x0", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x1 = b_single
+        .add_named_var("x1", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let x2 = b_single
+        .add_named_var("x2", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b_single.add_le([(x0, 2), (x1, 2), (x2, 2)], 5).unwrap();
+    b_single
+        .set_objective(model::Sense::Maximize, [(x0, 1), (x1, 1), (x2, 1)])
+        .unwrap();
+    b_single
+        .add_tie_coordinate([(x2, 1_i64 << 25), (x1, 1)], model::TieDirection::Maximize)
+        .unwrap();
+    let mdl_single = b_single.build().unwrap();
+    let out_single = mdl_single.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out_single.status(), solve::Status::Optimal);
+    assert_eq!(out_single.objective(), Some(&exact::Rational::from(2)));
+    let sol_single = out_single.solution().unwrap();
+    assert_eq!(sol_single.int_value(x0), Some(0));
+    assert_eq!(sol_single.int_value(x1), Some(1));
+    assert_eq!(sol_single.int_value(x2), Some(1));
+
+    let cert_single = out_single.certificate().unwrap();
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert_single.is_certified());
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert_single.is_certified());
+        let path = std::env::temp_dir().join("milp-test-certified-tie-single.vipr");
+        cert_single.write_vipr(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        certificate::verify_vipr(&text).unwrap();
+    }
+
+    // Multi-level model with tie-break.
+    let mut b_multi = model::Builder::new();
+    let a0 = b_multi
+        .add_named_var("a0", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let a1 = b_multi
+        .add_named_var("a1", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let a2 = b_multi
+        .add_named_var("a2", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    let a3 = b_multi
+        .add_named_var("a3", model::Bounds::binary(), model::VarKind::Integer)
+        .unwrap();
+    b_multi.add_ge([(a0, 1), (a1, 1)], 1).unwrap();
+    b_multi.add_ge([(a2, 1), (a3, 1)], 1).unwrap();
+    let l0 = b_multi
+        .add_level(
+            model::Sense::Minimize,
+            [(a0, 1), (a1, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    let l1 = b_multi
+        .add_level(
+            model::Sense::Minimize,
+            [(a2, 1), (a3, 1)],
+            0,
+            model::HoldRule::exact(),
+        )
+        .unwrap();
+    b_multi
+        .add_tie_coordinate([(a1, 1), (a3, 2)], model::TieDirection::Maximize)
+        .unwrap();
+    let mdl_multi = b_multi.build().unwrap();
+    let out_multi = mdl_multi.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out_multi.status(), solve::Status::Optimal);
+    let sol_multi = out_multi.solution().unwrap();
+    assert_eq!(sol_multi.int_value(a0), Some(0));
+    assert_eq!(sol_multi.int_value(a1), Some(1));
+    assert_eq!(sol_multi.int_value(a2), Some(0));
+    assert_eq!(sol_multi.int_value(a3), Some(1));
+
+    let cert_multi = out_multi.certificate().unwrap();
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert_multi.is_certified());
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert_multi.is_certified());
+        assert_eq!(
+            cert_multi.level_status(l0),
+            certificate::LevelCertification::Certified
+        );
+        assert_eq!(
+            cert_multi.level_status(l1),
+            certificate::LevelCertification::Certified
+        );
+        let dir = std::env::temp_dir().join("milp-test-certified-tie-multi");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert_multi.write_dir(&dir).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let lvl1_text = std::fs::read_to_string(dir.join("level-1.vipr")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        certificate::verify_vipr(&lvl0_text).unwrap();
+        certificate::verify_vipr(&lvl1_text).unwrap();
+    }
+    let _ = (l0, l1);
+}
+
+#[test]
+fn parallel_determinism_workers_1_vs_4_with_tie_breaking() {
+    let mut b = model::Builder::new();
+    let vars: Vec<model::Var> = (0..12).map(|_| b.add_binary().unwrap()).collect();
+    b.add_le(vars.iter().map(|&v| (v, 2_i64)), 7).unwrap();
+    b.add_le(
+        [(*vars.get(11).unwrap(), 1), (*vars.get(10).unwrap(), 1)],
+        1,
+    )
+    .unwrap();
+    b.add_le([(*vars.get(9).unwrap(), 1), (*vars.get(8).unwrap(), 1)], 1)
+        .unwrap();
+    b.set_objective(model::Sense::Maximize, vars.iter().map(|&v| (v, 1_i64)))
+        .unwrap();
+    let tie_terms: Vec<(model::Var, i64)> = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, 1_i64 << (10 + 3 * i)))
+        .collect();
+    b.add_tie_coordinate(tie_terms, model::TieDirection::Maximize)
+        .unwrap();
+    b.add_tie_coordinate(
+        [(*vars.get(6).unwrap(), 1), (*vars.get(5).unwrap(), 2)],
+        model::TieDirection::Maximize,
+    )
+    .unwrap();
+    let mdl = b.build().unwrap();
+
+    let w1_opts = options::Options::default().with_execution(exec::Execution::Dedicated(
+        exec::WorkerCount::new(1).unwrap(),
+    ));
+    let w4_opts = options::Options::default().with_execution(exec::Execution::Dedicated(
+        exec::WorkerCount::new(4).unwrap(),
+    ));
+
+    let out_w1 = mdl.solve(&w1_opts).unwrap();
+    let out_w4_a = mdl.solve(&w4_opts).unwrap();
+    let out_w4_b = mdl.solve(&w4_opts).unwrap();
+
+    assert_eq!(out_w1.status(), solve::Status::Optimal);
+    assert_eq!(out_w4_a.status(), solve::Status::Optimal);
+    assert_eq!(out_w1.stop_reason(), out_w4_a.stop_reason());
+    assert_eq!(out_w1.objective(), out_w4_a.objective());
+    assert_eq!(out_w1.bound(), out_w4_a.bound());
+    assert_eq!(
+        out_w1.solution().unwrap().as_slice(),
+        out_w4_a.solution().unwrap().as_slice()
+    );
+    assert_eq!(
+        out_w4_a.solution().unwrap().as_slice(),
+        out_w4_b.solution().unwrap().as_slice()
+    );
+    assert_eq!(out_w4_a.stats(), out_w4_b.stats());
+
+    let ones: Vec<usize> = vars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (out_w4_a.solution().unwrap().int_value(v) == Some(1)).then_some(i))
+        .collect();
+    assert_eq!(ones, vec![7, 9, 11]);
+}
+
+#[test]
+fn root_prop_reduced_cost_anchor_presolve_disabled_with_tie_break() {
+    // Bug 1 regression: with Presolve::Disabled, root activity propagation derives x >= 2 from
+    // 2*x >= 3, tightening node_lp before root LP. If SafeReducedCostTable anchors x at 0
+    // instead of node_lp's tightened lower bound 2, exact_zero_gap_fixings emits x <= 0 which
+    // contradicts 2*x >= 3 and turns Optimal into Feasible.
+    let mut b = model::Builder::new();
+    let x = b.add_integer(0, 10).unwrap();
+    let y0 = b.add_binary().unwrap();
+    let y1 = b.add_binary().unwrap();
+    b.add_ge([(x, 2)], 3).unwrap();
+    b.add_eq([(y0, 1), (y1, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 1)]).unwrap();
+    b.add_tie_break(y0, model::TieDirection::Maximize).unwrap();
+    let mdl = b.build().unwrap();
+
+    let opts = options::Options::default().with_presolve(options::Presolve::Disabled);
+    let out = mdl.solve(&opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(2)));
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(x), Some(2));
+    assert_eq!(sol.int_value(y0), Some(1));
+    assert_eq!(sol.int_value(y1), Some(0));
+
+    // Also exercise non-zero-gap B&B reduced-cost derive_fixings when root prop tightens x >= 3
+    // from 2*x >= 5 on Presolve::Disabled: optimal is (x=3, z=1) with obj=13 < (5, 0) obj=15.
+    let mut b2 = model::Builder::new();
+    let x2 = b2.add_integer(0, 10).unwrap();
+    let z2 = b2.add_binary().unwrap();
+    b2.add_ge([(x2, 2)], 5).unwrap();
+    b2.add_ge([(x2, 1), (z2, 3)], 5).unwrap();
+    b2.set_objective(model::Sense::Minimize, [(x2, 3), (z2, 4)])
+        .unwrap();
+    b2.add_tie_break(z2, model::TieDirection::Maximize).unwrap();
+    let out2 = b2.build().unwrap().solve(&opts).unwrap();
+    assert_eq!(out2.status(), solve::Status::Optimal);
+    assert_eq!(out2.objective(), Some(&exact::Rational::from(13)));
+    let sol2 = out2.solution().unwrap();
+    assert_eq!(sol2.int_value(x2), Some(3));
+    assert_eq!(sol2.int_value(z2), Some(1));
+}
+
+#[test]
+fn wide_integer_box_tie_break_solves_end_to_end() {
+    // Bug 2 end-to-end regression: x0 in [0, 2^53], x1/x2 in {0, 1} with tie weights
+    // (2^40, 2^39, 1). Merging [x0, x1] exceeds Bounds::LIMIT (2^53); splitting x0 alone solves
+    // to Optimal.
+    let mut b = model::Builder::new();
+    let max_b = 1_i64 << 53;
+    let x0 = b.add_integer(0, max_b).unwrap();
+    let x1 = b.add_binary().unwrap();
+    let x2 = b.add_binary().unwrap();
+    let y0 = b.add_binary().unwrap();
+
+    b.add_le([(x0, 1), (y0, 1)], max_b).unwrap();
+    b.add_ge([(y0, 1)], 1).unwrap();
+    b.add_eq([(x1, 1), (x2, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(y0, 1)]).unwrap();
+    b.add_tie_coordinate(
+        [(x0, 1_i64 << 40), (x1, 1_i64 << 39), (x2, 1)],
+        model::TieDirection::Maximize,
+    )
+    .unwrap();
+
+    let opts = options::Options::default().with_presolve(options::Presolve::Disabled);
+    let out = b.build().unwrap().solve(&opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(x0), Some(i128::from(max_b - 1)));
+    assert_eq!(sol.int_value(x1), Some(1));
+    assert_eq!(sol.int_value(x2), Some(0));
+    assert_eq!(sol.int_value(y0), Some(1));
+}
+
+#[test]
+fn tie_break_presolve_lazy_continuous_relative_tol_and_i64_min() {
+    struct CapX0 {
+        x0: model::Var,
+        z: model::Var,
+        support: [model::Var; 2],
+    }
+    impl lazy::LazyFamily for CapX0 {
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            if point.int_value(self.x0) == Some(1) && point.int_value(self.z) == Some(1) {
+                lazy::LazyVerdict::Reject(vec![lazy::LazyCut::le([(self.x0, 1), (self.z, 1)], 1)])
+            } else {
+                lazy::LazyVerdict::Accept
+            }
+        }
+    }
+
+    // Exercise a continuous variable, non-identity presolve (extra fixed column + substitution),
+    // earlier RelativeTolerance level, LazyFamily, fixed tie column, and extreme COEFFICIENT_LIMIT
+    // (2^46) tie coordinates.
+    let mut b = model::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let z = b.add_binary().unwrap();
+    let fixed_aux = b.add_integer(3, 3).unwrap();
+    let cont = b
+        .add_var(
+            model::Bounds::new(Some(0), Some(10)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+
+    b.add_ge([(cont, 2), (x0, 2)], 3).unwrap();
+    b.add_eq([(x0, 1), (x1, 1)], 1).unwrap();
+    b.add_eq([(z, 1)], 1).unwrap();
+    b.add_le([(fixed_aux, 1)], 3).unwrap();
+
+    // L0 = 2*cont + 2*x0 + b0 has min 3; RelativeTolerance(1/3) holds <= 4 so L1 maximizes b0=1.
+    let b0 = b.add_binary().unwrap();
+    let _l0 = b
+        .add_level(
+            model::Sense::Minimize,
+            [(cont, 2), (x0, 2), (b0, 1)],
+            0,
+            model::HoldRule::RelativeTolerance(options::tolerance_ratio!(1 / 3)),
+        )
+        .unwrap();
+    let _l1 = b
+        .add_level(model::Sense::Maximize, [(b0, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    b.add_lazy_family(CapX0 {
+        x0,
+        z,
+        support: [x0, z],
+    })
+    .unwrap();
+    // Extreme COEFFICIENT_LIMIT (2^46) weights together with fixed_aux and x1.
+    let coeff_lim = 1_i64 << 46;
+    b.add_tie_coordinate([(x0, -coeff_lim)], model::TieDirection::Minimize)
+        .unwrap();
+    b.add_tie_coordinate(
+        [(x0, -coeff_lim), (fixed_aux, 7), (x1, 1)],
+        model::TieDirection::Maximize,
+    )
+    .unwrap();
+
+    let mdl = b.build().unwrap();
+    let out_nopre = mdl
+        .solve(&options::Options::default().with_presolve(options::Presolve::Disabled))
+        .unwrap();
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_nopre.status(), solve::Status::Optimal);
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(
+        out_nopre.solution().unwrap().as_slice(),
+        out.solution().unwrap().as_slice()
+    );
+    let sol = out.solution().unwrap();
+    // CapX0 rejects x0=1 since z=1, so x0=0, x1=1, z=1, b0=1, cont=3/2.
+    assert_eq!(sol.int_value(x0), Some(0));
+    assert_eq!(sol.int_value(x1), Some(1));
+    assert_eq!(sol.int_value(b0), Some(1));
+    assert_eq!(
+        sol.value(cont),
+        Some(&exact::Rational::from_str("3/2").unwrap())
+    );
+}
+
+#[test]
+fn certified_preserves_vipr_validity_with_root_prop_and_tie() {
+    let mut b = model::Builder::new();
+    let x = b.add_integer(0, 5).unwrap();
+    let y0 = b.add_binary().unwrap();
+    let y1 = b.add_binary().unwrap();
+    let cont = b
+        .add_var(
+            model::Bounds::new(Some(0), Some(4)).unwrap(),
+            model::VarKind::Continuous,
+        )
+        .unwrap();
+    b.add_ge([(x, 2)], 3).unwrap();
+    b.add_ge([(cont, 2)], 1).unwrap();
+    b.add_eq([(y0, 1), (y1, 1)], 1).unwrap();
+    b.set_objective(model::Sense::Minimize, [(x, 1), (cont, 2)])
+        .unwrap();
+    b.add_tie_break(y0, model::TieDirection::Maximize).unwrap();
+    let mdl = b.build().unwrap();
+
+    let cert_opts = options::CertifiedOptions::new(options::memory_limit!(32 MiB));
+    let out = mdl.solve_certified(&cert_opts).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    assert_eq!(out.objective(), Some(&exact::Rational::from(3)));
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(x), Some(2));
+    assert_eq!(sol.int_value(y0), Some(1));
+    assert_eq!(sol.int_value(y1), Some(0));
+    assert_eq!(
+        sol.value(cont),
+        Some(&exact::Rational::from_str("1/2").unwrap())
+    );
+
+    let cert = out.certificate().unwrap();
+    #[cfg(not(feature = "vipr"))]
+    assert!(!cert.is_certified());
+    #[cfg(feature = "vipr")]
+    {
+        assert!(cert.is_certified());
+        let dir = std::env::temp_dir().join("milp-test-certified-root-prop-tie");
+        let _ = std::fs::remove_dir_all(&dir);
+        cert.write_dir(&dir).unwrap();
+        let lvl0_text = std::fs::read_to_string(dir.join("level-0.vipr")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        certificate::verify_vipr(&lvl0_text).unwrap();
+    }
 }

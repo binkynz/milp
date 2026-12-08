@@ -301,7 +301,13 @@ pub(crate) fn run_root_cuts(
             }) => {
                 if cfg.relaxation.cuts.policy.root_fixing.is_on() && !cfg.runtime.certified.is_on()
                 {
-                    level_state::record_root_reduced_costs(spec, st, Some(&sb), &reduced_costs);
+                    level_state::record_root_reduced_costs(
+                        spec,
+                        st,
+                        runner,
+                        Some(&sb),
+                        &reduced_costs,
+                    );
                 }
                 let sb = st.shared.ctx.objective.cutoff_config.bound_from_safe(&sb);
                 let improved = Some(&sb) > prev_lb.as_ref();

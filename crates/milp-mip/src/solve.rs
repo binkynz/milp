@@ -27,6 +27,7 @@ mod root_heuristics;
 mod root_tasks;
 #[cfg(test)]
 mod tests;
+mod tie_passes;
 mod tree_heur;
 mod walk_tasks;
 
@@ -36,9 +37,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use milp_core::certificate;
-use milp_core::model::{level, problem};
+use milp_core::model::{column, level, problem};
 use milp_core::space::hold;
-use milp_core::{clock, exec, invariant, raw, scale};
+use milp_core::{clock, domain, exec, invariant, raw, scale};
 use milp_cuts::cut;
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, solver as lp_solver};
@@ -91,6 +92,9 @@ pub struct LevelWarmResult {
     pub basis: Option<basis::BasisSnapshot>,
     /// Opaque crossover selector snapshot for cross-level warm-starting.
     pub crossover: Option<basis::CrossoverSnapshot>,
+    /// Exact zero-gap reduced-cost bound fixings valid on the optimal face when presolve preserved
+    /// original column coordinates.
+    pub(crate) optimal_face_fixings: Vec<(column::Id, domain::Side, i64)>,
 }
 
 /// Incumbent, dual bound, recession ray, and warm-start witnesses inside [`LevelResult`].

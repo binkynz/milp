@@ -222,6 +222,24 @@ fn safe_reduced_cost_table_fixes_within_exact_rational_gap() {
     .unwrap();
     let early_fixes = tbl_early.derive_fixings(&number::Rational::new(29, 2).unwrap());
     assert_eq!(early_fixes.first().map(|f| f.value), Some(1));
+
+    // Zero-gap optimal-face fixings ignore mutable `opposite_bound` cursors consumed by `derive_fixings`.
+    assert!(
+        tbl.exact_zero_gap_fixings(&number::Rational::new(22, 2).unwrap())
+            .is_empty()
+    );
+    assert!(
+        !tbl.derive_fixings(&number::Rational::new(21, 2).unwrap())
+            .is_empty()
+    );
+    assert!(
+        tbl.derive_fixings(&number::Rational::new(21, 2).unwrap())
+            .is_empty()
+    );
+    assert_eq!(
+        tbl.exact_zero_gap_fixings(&number::Rational::new(21, 2).unwrap()),
+        vec![(x0, domain::Side::Upper, 0), (x1, domain::Side::Lower, 3)]
+    );
 }
 
 #[test]

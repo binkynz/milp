@@ -8,6 +8,7 @@ use milp_core::space::{lazy, point, validity};
 use milp_cuts::cut;
 use milp_exact::number;
 use milp_lp::{basis, completion, solver};
+use milp_presolve::postsolve;
 
 use crate::config::types;
 use crate::metrics;
@@ -94,13 +95,13 @@ pub(crate) fn fallback_or_pause_node(
         cancel,
     );
     if let Some(inc) = res.incumbent {
-        let lazy_cuts = res.lazy_rows.len();
-        if !res.lazy_rows.is_empty() {
-            emitted_cuts.extend(lazy_rows_to_cuts(
-                &res.lazy_rows,
-                spec.ctx.objective.base_validity,
-            ));
-        }
+        let converted = lazy_rows_to_cuts(
+            &res.lazy_rows,
+            &spec.ctx.problems.postsolve,
+            spec.ctx.objective.base_validity,
+        );
+        let lazy_cuts = converted.cuts.len();
+        emitted_cuts.extend(converted.cuts);
         worker.pending.metrics.tree.processed =
             worker.pending.metrics.tree.processed.saturating_add(1);
         worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
@@ -111,28 +112,39 @@ pub(crate) fn fallback_or_pause_node(
         };
     }
     if !res.lazy_rows.is_empty() {
-        emitted_cuts.extend(lazy_rows_to_cuts(
+        let converted = lazy_rows_to_cuts(
             &res.lazy_rows,
+            &spec.ctx.problems.postsolve,
             spec.ctx.objective.base_validity,
-        ));
-        let child_id = worker.runtime.node_allocator.next_id();
-        let child_basis = worker
-            .relaxation
-            .node_lp
-            .save_basis(basis::WeightRetention::Keep);
-        let child = store::NodeRecord::new(
-            child_id,
-            node_lb,
-            node.bound.estimate,
-            node.tree.depth.saturating_add(1),
-            node.tree.generation,
-            node.tree.lineage.clone(),
-            node.payload.deltas.clone(),
-        )
-        .with_basis(Some(child_basis));
-        worker.pending.metrics.tree.processed =
-            worker.pending.metrics.tree.processed.saturating_add(1);
-        return node::NodeStepKind::LazyReenqueue { child };
+        );
+        if converted.proved_infeasible {
+            worker.pending.metrics.tree.processed =
+                worker.pending.metrics.tree.processed.saturating_add(1);
+            worker.pending.metrics.tree.pruned =
+                worker.pending.metrics.tree.pruned.saturating_add(1);
+            return node::NodeStepKind::IntegralRejected;
+        }
+        if !converted.cuts.is_empty() {
+            emitted_cuts.extend(converted.cuts);
+            let child_id = worker.runtime.node_allocator.next_id();
+            let child_basis = worker
+                .relaxation
+                .node_lp
+                .save_basis(basis::WeightRetention::Keep);
+            let child = store::NodeRecord::new(
+                child_id,
+                node_lb,
+                node.bound.estimate,
+                node.tree.depth.saturating_add(1),
+                node.tree.generation,
+                node.tree.lineage.clone(),
+                node.payload.deltas.clone(),
+            )
+            .with_basis(Some(child_basis));
+            worker.pending.metrics.tree.processed =
+                worker.pending.metrics.tree.processed.saturating_add(1);
+            return node::NodeStepKind::LazyReenqueue { child };
+        }
     }
     if is_exact_integral_rejection(spec.cfg.runtime.certified, res.rejection.as_ref()) {
         worker.pending.metrics.tree.processed =
@@ -209,42 +221,47 @@ pub(crate) fn evaluate_candidate_with_limit(
     }
 }
 
-/// Converts separated globally valid lazy rows into canonical [`cut::Cut`] entries.
+/// Reduced-space cuts and exact constant-contradiction flag converted from original-space
+/// separated lazy rows via [`postsolve::Postsolve::crush_row`].
+pub(crate) struct LazyCutConversion {
+    pub(crate) cuts: Vec<cut::Cut>,
+    pub(crate) proved_infeasible: bool,
+}
+
+/// Converts separated globally valid original-space lazy rows into canonical reduced-space
+/// [`cut::Cut`] entries via `postsolve`.
 #[must_use]
-pub fn lazy_rows_to_cuts(rows: &[(lazy::Id, row::Row)], base: validity::Validity) -> Vec<cut::Cut> {
+pub(crate) fn lazy_rows_to_cuts(
+    rows: &[(lazy::Id, row::Row)],
+    postsolve: &postsolve::Postsolve,
+    base: validity::Validity,
+) -> LazyCutConversion {
     let mut out = Vec::new();
+    let mut proved_infeasible = false;
     let proof = cut::CutProof::combined(
         base,
         cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
     );
     for (_, r) in rows {
-        let mut sorted: Vec<(column::Id, i64)> = Vec::with_capacity(r.terms().len());
-        for &(col, coeff) in r.terms() {
-            if coeff == 0 {
-                continue;
-            }
-            if let Some(last) = sorted.last_mut()
-                && last.0 == col
-            {
-                last.1 = last.1.saturating_add(coeff);
-            } else {
-                sorted.push((col, coeff));
-            }
-        }
-        sorted.sort_by_key(|(c, _)| *c);
-        sorted.dedup_by(|(c1, k1), (c2, k2)| {
-            if c1 == c2 {
-                *k2 = k2.saturating_add(*k1);
-                true
-            } else {
-                false
-            }
-        });
-        sorted.retain(|&(_, coeff)| coeff != 0);
+        let Some((crushed_terms, crushed_range)) = postsolve.crush_row(r.terms(), r.domain_range())
+        else {
+            continue;
+        };
+        let Some(summed) = row::Sum::new(
+            crushed_terms
+                .into_iter()
+                .map(|(col, coeff)| (col, i128::from(coeff))),
+        ) else {
+            continue;
+        };
+        let sorted = summed.into_terms();
+        let (lo, hi) = crushed_range.bounds();
         if sorted.is_empty() {
+            if lo.is_some_and(|l| l > 0) || hi.is_some_and(|h| h < 0) {
+                proved_infeasible = true;
+            }
             continue;
         }
-        let (lo, hi) = r.domain_range().bounds();
         if let Some(u) = hi
             && let Ok(c) = cut::Cut::new(sorted.clone(), u, cut::SeparatorSlot::Mir, proof.clone())
         {
@@ -265,7 +282,10 @@ pub fn lazy_rows_to_cuts(rows: &[(lazy::Id, row::Row)], base: validity::Validity
         }
     }
 
-    out
+    LazyCutConversion {
+        cuts: out,
+        proved_infeasible,
+    }
 }
 
 /// Computes node validity joined along `node.lineage` back to `ctx.objective.base_validity`.

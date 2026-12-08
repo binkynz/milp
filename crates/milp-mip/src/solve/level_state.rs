@@ -18,7 +18,7 @@ use crate::config::{self, types};
 use crate::metrics;
 use crate::node::{conflict, pseudocost, reduced_costs, state, store};
 use crate::schedule;
-use crate::solve;
+use crate::solve::{self, barrier};
 #[cfg(feature = "vipr")]
 use crate::vipr::{self, basis as vipr_basis, leaf};
 
@@ -309,6 +309,7 @@ pub(crate) fn set_root_primals(st: &mut LevelState, primals: Option<Vec<f64>>) {
 pub(crate) fn record_root_reduced_costs(
     spec: &solve::LevelSpec,
     st: &mut LevelState,
+    runner: &barrier::BarrierRunner,
     safe_bound: Option<&number::Rational>,
     reduced_costs: &[lp_node::SafeReducedCost],
 ) {
@@ -319,6 +320,39 @@ pub(crate) fn record_root_reduced_costs(
     let Some(sb) = safe_bound else {
         return;
     };
+    let mut effective_fixings = st.shared.state.tree.global_fixings.clone();
+    if let Some(slot_arc) = runner.slots.first() {
+        let slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let validity = st.shared.ctx.objective.base_validity;
+        for entry in slot.state.relaxation.trail.entries() {
+            if entry.depth == 0 {
+                effective_fixings.push(reduced_costs::GlobalFixing::new(
+                    entry.column,
+                    entry.side,
+                    entry.new_value,
+                    entry.validity,
+                ));
+            }
+        }
+        for src in reduced_costs {
+            if let Some(lp_bounds) = slot.state.relaxation.node_lp.col_bounds(src.column) {
+                effective_fixings.push(reduced_costs::GlobalFixing::new(
+                    src.column,
+                    domain::Side::Lower,
+                    lp_bounds.lower(),
+                    validity,
+                ));
+                effective_fixings.push(reduced_costs::GlobalFixing::new(
+                    src.column,
+                    domain::Side::Upper,
+                    lp_bounds.upper(),
+                    validity,
+                ));
+            }
+        }
+    }
     let Some(table) = reduced_costs::SafeReducedCostTable::from_root_outcome(
         st.shared.ctx.objective.active_level,
         &st.shared.ctx.problems.problem,
@@ -326,7 +360,7 @@ pub(crate) fn record_root_reduced_costs(
         st.shared.ctx.objective.base_validity,
         sb,
         reduced_costs,
-        &st.shared.state.tree.global_fixings,
+        &effective_fixings,
     ) else {
         return;
     };
@@ -453,8 +487,22 @@ pub(crate) fn assemble_result(
     res.witnesses.ray = st.root.status.verified_ray.clone();
     res.witnesses.warm_start.basis = st.root.warm.basis.clone();
     res.witnesses.warm_start.crossover = st.root.warm.crossover;
+    populate_optimal_face_fixings(st, &mut res);
 
     res
+}
+
+pub(crate) fn populate_optimal_face_fixings(st: &LevelState, res: &mut solve::LevelResult) {
+    if res.verdict == solve::LevelVerdict::Optimal
+        && st.shared.ctx.problems.postsolve.is_identity()
+        && let (Some(inc), Some(rc_table)) = (
+            res.witnesses.incumbent.as_ref(),
+            st.root.warm.reduced_costs.as_ref(),
+        )
+    {
+        res.witnesses.warm_start.optimal_face_fixings =
+            rc_table.exact_zero_gap_fixings(&inc.candidate.active_value);
+    }
 }
 
 #[cfg(feature = "vipr")]

@@ -1118,13 +1118,13 @@ fn evaluate_integral_node(
         cancel,
     );
     if let Some(inc) = res.incumbent {
-        let lazy_cuts = res.lazy_rows.len();
-        if !res.lazy_rows.is_empty() {
-            emitted_cuts.extend(eval::lazy_rows_to_cuts(
-                &res.lazy_rows,
-                spec.ctx.objective.base_validity,
-            ));
-        }
+        let converted = eval::lazy_rows_to_cuts(
+            &res.lazy_rows,
+            &spec.ctx.problems.postsolve,
+            spec.ctx.objective.base_validity,
+        );
+        let lazy_cuts = converted.cuts.len();
+        emitted_cuts.extend(converted.cuts);
         if res.lazy_rows.is_empty()
             && let Some(children) = spawn::tie_branch_children(
                 &spec.ctx.problems.problem,
@@ -1189,30 +1189,41 @@ fn evaluate_integral_node(
     }
 
     if !res.lazy_rows.is_empty() {
-        let lazy_cuts = res.lazy_rows.len();
-        emitted_cuts.extend(eval::lazy_rows_to_cuts(
+        let converted = eval::lazy_rows_to_cuts(
             &res.lazy_rows,
+            &spec.ctx.problems.postsolve,
             spec.ctx.objective.base_validity,
-        ));
-        let child_id = worker.runtime.node_allocator.next_id();
-        let child_basis = worker
-            .relaxation
-            .node_lp
-            .save_basis(basis::WeightRetention::Keep);
-        let child = store::NodeRecord::new(
-            child_id,
-            node_lb.cloned(),
-            node.bound.estimate,
-            node.tree.depth.saturating_add(1),
-            node.tree.generation,
-            node.tree.lineage.clone(),
-            node.payload.deltas.clone(),
-        )
-        .with_basis(Some(child_basis));
-        worker.pending.metrics.tree.processed =
-            worker.pending.metrics.tree.processed.saturating_add(1);
-        let _ = lazy_cuts;
-        return NodeStepKind::LazyReenqueue { child };
+        );
+        if converted.proved_infeasible {
+            worker.pending.metrics.tree.processed =
+                worker.pending.metrics.tree.processed.saturating_add(1);
+            worker.pending.metrics.tree.pruned =
+                worker.pending.metrics.tree.pruned.saturating_add(1);
+            return NodeStepKind::IntegralRejected;
+        }
+        let lazy_cuts = converted.cuts.len();
+        if lazy_cuts > 0 {
+            emitted_cuts.extend(converted.cuts);
+            let child_id = worker.runtime.node_allocator.next_id();
+            let child_basis = worker
+                .relaxation
+                .node_lp
+                .save_basis(basis::WeightRetention::Keep);
+            let child = store::NodeRecord::new(
+                child_id,
+                node_lb.cloned(),
+                node.bound.estimate,
+                node.tree.depth.saturating_add(1),
+                node.tree.generation,
+                node.tree.lineage.clone(),
+                node.payload.deltas.clone(),
+            )
+            .with_basis(Some(child_basis));
+            worker.pending.metrics.tree.processed =
+                worker.pending.metrics.tree.processed.saturating_add(1);
+            let _ = lazy_cuts;
+            return NodeStepKind::LazyReenqueue { child };
+        }
     }
 
     if matches!(res.rejection, Some(candidate::RejectionReason::Cancelled)) {

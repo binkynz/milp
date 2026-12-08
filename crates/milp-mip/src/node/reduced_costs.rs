@@ -169,6 +169,30 @@ impl SafeReducedCostTable {
         &self.raw_lp_lb
     }
 
+    /// Returns exact `(column, side, value)` bound fixings valid across the optimal face whenever
+    /// `incumbent <= raw_lp_lb` and the table's basis and cutoff validity scopes overlap.
+    ///
+    /// Independent of mutable `opposite_bound` tightening cursors mutated by [`Self::derive_fixings`].
+    #[must_use]
+    pub fn exact_zero_gap_fixings(
+        &self,
+        incumbent: &number::Rational,
+    ) -> Vec<(column::Id, domain::Side, i64)> {
+        if self
+            .basis_validity
+            .join(self.cutoff_config.at_cutoff_validity)
+            .is_none()
+            || incumbent > &self.raw_lp_lb
+        {
+            return Vec::new();
+        }
+
+        self.entries
+            .iter()
+            .map(|entry| (entry.column, entry.anchor_side.other(), entry.anchor_value))
+            .collect()
+    }
+
     /// Derives exact sound [`GlobalFixing`]s against `incumbent`, monotonically tightening
     /// opposite bounds stored in `self` so repeated calls never emit duplicate fixings.
     pub fn derive_fixings(&mut self, incumbent: &number::Rational) -> Vec<GlobalFixing> {

@@ -10,7 +10,7 @@ use milp_lp::solver as lp_solver;
 use crate::config;
 use crate::metrics;
 use crate::node::state;
-use crate::solve::{self, holds};
+use crate::solve::{self, holds, tie_passes};
 #[cfg(feature = "vipr")]
 use crate::vipr;
 
@@ -77,8 +77,11 @@ pub(crate) fn solve_components_with_observer(
     let mut final_ray: Option<solve::RayWitness> = None;
     let mut any_unsettled = false;
     let mut first_unsettled_stop: Option<solve::StopReason> = None;
+    let mut last_level_face_fixings: Vec<Vec<(column::Id, domain::Side, i64)>> =
+        vec![Vec::new(); components.len()];
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
+        let is_last = lvl_idx + 1 == level_defs.len();
         let level_override = opts.level_overrides.get(&lvl_id);
         let level_work_limit = level_override.and_then(holds::LevelOptions::work_limit);
         let mut level_cfg = level_override.map_or(*cfg, |ov| ov.apply_to(cfg));
@@ -126,15 +129,20 @@ pub(crate) fn solve_components_with_observer(
         for (c_idx, comp) in components.iter().enumerate() {
             let held_limits = hold_table.active_holds_for_component(c_idx, lvl_idx);
             let exact_held_limits = hold_table.active_exact_holds_for_component(c_idx, lvl_idx);
-            let held_problem =
+            let held_problem_with_tie =
                 match holds::apply_exact_holds_to_problem(&comp.problem, &exact_held_limits) {
-                    Ok(p) => Arc::new(p),
+                    Ok(p) => p,
                     Err(holds::HoldError::Infeasible) => {
                         any_infeasible = true;
                         break;
                     }
                     Err(err) => return Err(err.into()),
                 };
+            let held_problem = if held_problem_with_tie.tie().entries().is_empty() {
+                Arc::new(held_problem_with_tie)
+            } else {
+                Arc::new(tie_passes::strip_tie_order(&held_problem_with_tie)?)
+            };
 
             let (warm_basis, warm_cross) = handoffs
                 .get(c_idx)
@@ -235,9 +243,25 @@ pub(crate) fn solve_components_with_observer(
                 }
             }
 
-            if let Some(ref inc) = res.witnesses.incumbent {
+            if let Some(ref mut inc) = res.witnesses.incumbent {
+                let wrapped =
+                    state::IncumbentState::from_accepted(&comp.problem, inc.candidate.clone());
+                *inc = wrapped.clone();
                 if let Some(dst) = comp_incumbents.get_mut(c_idx) {
-                    *dst = Some(inc.clone());
+                    let keep_prev = dst.as_ref().is_some_and(|prev| {
+                        prev.candidate.level_values.get(lvl_id.slot())
+                            == Some(&wrapped.candidate.active_value)
+                            && prev.exact_tie > wrapped.exact_tie
+                            && check::check_problem(
+                                &held_problem,
+                                &prev.candidate.values,
+                                check::CheckMode::Integral,
+                            )
+                            .is_ok()
+                    });
+                    if !keep_prev {
+                        *dst = Some(wrapped);
+                    }
                 }
             } else if let Some(prev_inc) = comp_incumbents.get(c_idx).and_then(|o| o.as_ref())
                 && check::check_problem(
@@ -250,6 +274,12 @@ pub(crate) fn solve_components_with_observer(
                 && res.verdict == solve::LevelVerdict::Unknown
             {
                 res.verdict = solve::LevelVerdict::Feasible;
+            }
+            if is_last
+                && res.verdict == solve::LevelVerdict::Optimal
+                && let Some(slot) = last_level_face_fixings.get_mut(c_idx)
+            {
+                *slot = std::mem::take(&mut res.witnesses.warm_start.optimal_face_fixings);
             }
 
             if let Some(handoff) = handoffs.get_mut(c_idx) {
@@ -318,8 +348,6 @@ pub(crate) fn solve_components_with_observer(
         let level_dual = combine_dual_bounds(combine, &comp_results);
         dual_bounds.push(level_dual.clone());
         let level_obj_val = combine_incumbent_values(combine, &readings);
-
-        let is_last = lvl_idx + 1 == level_defs.len();
         let global_budget_exhausted = cfg
             .control
             .work
@@ -479,6 +507,35 @@ pub(crate) fn solve_components_with_observer(
         }
     }
 
+    if final_verdict == solve::LevelVerdict::Optimal {
+        for (c_idx, comp) in components.iter().enumerate() {
+            if comp.problem.tie().entries().is_empty() {
+                continue;
+            }
+            let face_fixings = last_level_face_fixings
+                .get(c_idx)
+                .map_or(&[][..], Vec::as_slice);
+            let ctx = tie_passes::TiePassContext {
+                comp_idx: c_idx,
+                comp,
+                level_defs: &level_defs,
+                hold_table: &hold_table,
+                last_level_face_fixings: face_fixings,
+                cfg,
+                opts,
+                base_execution: &base_execution,
+                solve_id,
+            };
+            let outcome =
+                tie_passes::resolve_component_ties(&ctx, &mut comp_incumbents, &mut agg_metrics)?;
+            if !outcome.settled {
+                final_verdict = solve::LevelVerdict::Feasible;
+                final_stop = outcome.stop_reason;
+                break;
+            }
+        }
+    }
+
     let single_incumbent = if components.len() == 1 {
         comp_incumbents.first().cloned().flatten()
     } else {
@@ -581,7 +638,7 @@ fn combine_incumbent_values(
     }
 }
 
-fn metrics_to_delta(m: &metrics::SearchMetrics) -> metrics::MetricsDelta {
+pub(crate) fn metrics_to_delta(m: &metrics::SearchMetrics) -> metrics::MetricsDelta {
     let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
     for phase in metrics::Phase::ALL {
         d.record_phase(phase, m.phase_raw(phase));

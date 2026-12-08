@@ -25,6 +25,14 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- `fix(mip)`: resolve lexicographic `tie::Order` coordinates via exact sequential post-optimality
+  passes (`solve::tie_passes`) in `LexOrchestrator` after all declared levels prove optimal: strip
+  tie orders from declared-level solves, capture uncrushed optimal-face reduced-cost fixings
+  (`SafeReducedCostTable::exact_zero_gap_fixings` -> `LevelWarmResult::optimal_face_fixings`),
+  apply exact integer bound propagation and domain-bound fast-collapse on the held optimal face,
+  decompose wide superincreasing tie weights into GCD-reduced range-safe chunks, and crush
+  separated original-space lazy rows through `postsolve` in `eval::lazy_rows_to_cuts`
+  (`LazyCutConversion`).
 - `perf(simplex,lp,mip)`: defaulted `DualRules::refactor` to `Trigger::Amortised` and lowered `LpOptions::DEFAULT_AMORTISED_ROWS` / `LpConfig::refactor_amortised_rows` from `10_000` to `4_000` (keeping `Trigger::UpdateLimit` below the row threshold in `milp-lp`), refactored unfactored or stale LU bases and recomputed primal basic values (`Basis::refactor`, `Basis::primal`, `State::lose_moved`) when `Dual::unconfirmed` escalates from `Strictness::Loose` to `Strictness::Strict`, and routed `Cause::Numerical(Trouble::Dual | Trouble::Vertex)` under `PolishMode::Auto` to `DirectStop::Optimal(BasisCheck::InvalidBasis)` in `solve_scaled_impl` for exact-polish recovery.
 - `perf(presolve)`: incrementalized presolve dirty tracking, probing/activity span updates, and per-pass yield gating (`YieldSettings`, `YieldGateMode`, `EntryFloor`, `CliqueLimit`, `Settings::with_yield_settings`, `IncrementalSettings`, `IncrementalCap`, `PrescreenBits`, `Settings::with_incremental`): replaced `BTreeSet` dirty-row tracking in `DirtyQueue` with bitset-deduplicated row/column queues, `BinaryDirty` clique-rebuild gating, and `Working::consume_rewritten`; added O(1) incremental `Span::update_term` updates across `Activity`, `ProbeEngine`, `pass::coefficient`, and `CliquePass::tighten_bounds` plus bounded `coeff_tighten_sweeps`, `RowMath::{gcd_u64, prescreen_divides_i128}` fast paths, precomputed `emit::run` column flag tables, and per-pass `YieldController` gating across presolve stages.
 - `feat(cuts)`: generalized lifted flow-cover and strong Chvátal-Gomory separation over `milp-cuts` (`FlowConfig`, `StrongCgConfig`, and `CutSettings::{flow, strong_cg}`): indexed variable upper and lower bounds from `Structure::{vubs, implications}` and two-variable base rows over `BinaryLiteral`s (`VarBoundsIndex`, `VarBoundLink`), supported non-zero variable lower bounds, variable-bound offsets, and VLB-bounded inflow/outflow terms via capacity/breakpoint-shift/lower-bound-jump decomposition (`SlackKind::{LowerBound, VlbResidual}`), and extended `strong_cg` continuous elimination to support non-zero/negative-factor VUBs and finite column lower/upper bounds.

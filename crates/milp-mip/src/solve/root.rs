@@ -407,6 +407,7 @@ pub(crate) fn handle_optimal_root_lp(
         level_state::record_root_reduced_costs(
             spec,
             st,
+            runner,
             data.safe_bound.as_ref(),
             &data.reduced_costs,
         );
@@ -555,10 +556,12 @@ pub(crate) fn handle_optimal_root_lp(
         };
         if let Some(inc) = eval_res.incumbent {
             if !eval_res.lazy_rows.is_empty() {
-                for cut_item in eval::lazy_rows_to_cuts(
+                let converted = eval::lazy_rows_to_cuts(
                     &eval_res.lazy_rows,
+                    &st.shared.ctx.problems.postsolve,
                     st.shared.ctx.objective.base_validity,
-                ) {
+                );
+                for cut_item in converted.cuts {
                     let _ = st.shared.state.cuts.cut_pool.commit_cut(cut_item, None, 0);
                 }
             }
@@ -601,8 +604,24 @@ pub(crate) fn handle_optimal_root_lp(
         if eval_res.lazy_rows.is_empty() {
             break;
         }
-        let new_cuts =
-            eval::lazy_rows_to_cuts(&eval_res.lazy_rows, st.shared.ctx.objective.base_validity);
+        let converted = eval::lazy_rows_to_cuts(
+            &eval_res.lazy_rows,
+            &st.shared.ctx.problems.postsolve,
+            st.shared.ctx.objective.base_validity,
+        );
+        if converted.proved_infeasible {
+            st.root.status.verified_ray = None;
+            let out = runner.flush_main_slot();
+            st.shared
+                .state
+                .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
+            return Ok(Some(solve::LevelResult::new(
+                solve::LevelVerdict::Infeasible,
+                solve::StopReason::Completed,
+                st.shared.state.metrics.clone(),
+            )));
+        }
+        let new_cuts = converted.cuts;
         if new_cuts.is_empty() {
             break;
         }
@@ -684,6 +703,7 @@ pub(crate) fn handle_optimal_root_lp(
                     level_state::record_root_reduced_costs(
                         spec,
                         st,
+                        runner,
                         next_sb.as_ref(),
                         &reduced_costs,
                     );
@@ -778,5 +798,6 @@ pub(crate) fn build_optimal_root_result(st: &level_state::LevelState) -> solve::
     res.witnesses.incumbent = st.shared.state.incumbent.clone();
     res.witnesses.warm_start.basis = st.root.warm.basis.clone();
     res.witnesses.warm_start.crossover = st.root.warm.crossover;
+    level_state::populate_optimal_face_fixings(st, &mut res);
     res
 }
