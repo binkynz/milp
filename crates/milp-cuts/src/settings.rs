@@ -707,6 +707,64 @@ impl FlowConfig {
     }
 }
 
+/// Controls variable upper/lower bound substitution into knapsack rows.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoundSubstitution {
+    /// Substitute valid variable upper and lower bounds to expose linked binaries.
+    #[default]
+    Enabled,
+    /// Only extract binary variables that appear directly in the base inequality.
+    Disabled,
+}
+
+impl BoundSubstitution {
+    /// Returns `true` when variable bound substitution is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+/// Configuration for lifted 0-1 knapsack cover separation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KnapsackConfig {
+    /// Maximum minimal-cover cardinality handled by exact dynamic-programming lifting.
+    pub max_dp_cover: Count,
+    /// Maximum right-hand-side DP table length used when down-lifting fixed-at-one items.
+    pub max_dp_rhs: Count,
+    /// Maximum number of fixed-at-one variables down-lifted per candidate cover pass.
+    pub max_f1: Count,
+    /// Variable upper and lower bound substitution policy during knapsack extraction.
+    pub bound_substitution: BoundSubstitution,
+    /// Tolerance for classifying binary LP values near `0` or `1`.
+    pub fix_tol: ratio::Ratio,
+    /// Minimum Euclidean efficacy required for an emitted knapsack cover cut.
+    pub min_efficacy: ratio::Ratio,
+}
+
+impl Default for KnapsackConfig {
+    fn default() -> Self {
+        Self {
+            max_dp_cover: Count::new(256),
+            max_dp_rhs: Count::new(1024),
+            max_f1: Count::new(64),
+            bound_substitution: BoundSubstitution::Enabled,
+            fix_tol: const { const_ratio(1, 1_000_000) },
+            min_efficacy: const { const_ratio(1, 1_000_000) },
+        }
+    }
+}
+
+impl KnapsackConfig {
+    /// Creates a [`KnapsackConfig`] with default thresholds.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Configuration for Letchford-Lodi strong Chvátal-Gomory separation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -766,6 +824,8 @@ pub struct CutSettings {
     pub flow: FlowConfig,
     /// Strong Chvátal-Gomory separator settings.
     pub strong_cg: StrongCgConfig,
+    /// Lifted 0-1 knapsack cover separator settings.
+    pub knapsack: KnapsackConfig,
 }
 
 impl Default for CutSettings {
@@ -779,6 +839,7 @@ impl Default for CutSettings {
             cglp: CglpConfig::default(),
             flow: FlowConfig::default(),
             strong_cg: StrongCgConfig::default(),
+            knapsack: KnapsackConfig::default(),
         }
     }
 }
@@ -844,6 +905,14 @@ mod tests {
         assert_eq!(
             cfg.strong_cg.min_efficacy,
             ratio::Ratio::new(1, 100).unwrap()
+        );
+        assert_eq!(
+            cfg.knapsack.fix_tol,
+            ratio::Ratio::new(1, 1_000_000).unwrap()
+        );
+        assert_eq!(
+            cfg.knapsack.min_efficacy,
+            ratio::Ratio::new(1, 1_000_000).unwrap()
         );
     }
 }

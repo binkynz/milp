@@ -25,10 +25,7 @@ use crate::config::types;
 use crate::node::{self, candidate};
 use crate::primal::{self, dive, pump_lp};
 
-const INITIAL_LP_PIVOTS: u32 = 5_000;
-const BINARY_STALL_CAP: u32 = 70;
-const GENERAL_STALL_CAP: u32 = 200;
-const BINARY_BLEND_PPM: u64 = 500_000;
+const PPM_SCALE: u64 = 1_000_000;
 const NEAR_INTEGRAL_TOL: f64 = 1e-4;
 const MAX_NEAR_VIOLS: usize = 256;
 const DEFAULT_RANDOM_FLIPS: usize = 10;
@@ -37,10 +34,19 @@ const NOISE_SCALE: f64 = 1_000.0;
 const NOISE_OFFSET: f64 = 0.3;
 const FLIP_SCORE_THRESHOLD: f64 = 0.5;
 const HISTORY_WINDOW: usize = 3;
-const BLEND_MIN_PPM: u64 = 10_000;
-const BLEND_DECAY_NUM: u64 = 7;
-const BLEND_DECAY_DEN: u64 = 10;
 const DIST_IMPROVEMENT_RATIO: f64 = 0.9;
+
+fn decay_blend_share(blend_share: u64, stall_rounds: u32, blend: &config::PumpBlendConfig) -> u64 {
+    if blend_share == 0 || stall_rounds >= blend.stall_zero_rounds.get() {
+        return 0;
+    }
+    let next = blend_share.saturating_mul(u64::from(blend.decay_ppm.get())) / PPM_SCALE;
+    if next < u64::from(blend.min_ppm.get()) {
+        0
+    } else {
+        next
+    }
+}
 
 /// Request bundle for [`FeasibilityPump::run`].
 #[non_exhaustive]
@@ -163,7 +169,11 @@ impl FeasibilityPump {
             Some(s) if s.len() == problem.columns().len() => s.to_vec(),
             _ => match base_pump_lp.as_mut().and_then(|base| {
                 base.lp
-                    .solve_steered_primals(INITIAL_LP_PIVOTS, frame.clock_mut(), cancel)
+                    .solve_steered_primals(
+                        cfg.pump.pivots.initial_lp.get(),
+                        frame.clock_mut(),
+                        cancel,
+                    )
                     .ok()
                     .flatten()
                     .map(|mut v| {
@@ -176,6 +186,7 @@ impl FeasibilityPump {
                     problem,
                     active_level,
                     &boxes,
+                    cfg.pump.pivots.initial_lp.get(),
                     frame,
                     cancel,
                 ) {
@@ -206,14 +217,14 @@ impl FeasibilityPump {
             stages.push(PumpStageSpec {
                 scope: pump_lp::PumpStageScope::BinaryOnly,
                 max_rounds: cfg.pump.bounds.binary_rounds.get(),
-                stall_cap: BINARY_STALL_CAP,
+                stall_cap: cfg.pump.bounds.binary_stall.get(),
             });
         }
         if !general_int_cols.is_empty() {
             stages.push(PumpStageSpec {
                 scope: pump_lp::PumpStageScope::AllIntegers,
                 max_rounds: cfg.pump.bounds.integer_rounds.get(),
-                stall_cap: GENERAL_STALL_CAP,
+                stall_cap: cfg.pump.bounds.integer_stall.get(),
             });
         }
         if stages.is_empty() {
@@ -234,7 +245,7 @@ impl FeasibilityPump {
             let mut stall_rounds = 0_u32;
             let mut best_dist: Option<f64> = None;
             let mut blend_share = if cfg.pump.mode == types::PumpMode::Objective {
-                BINARY_BLEND_PPM
+                u64::from(cfg.pump.blend.initial_ppm.get())
             } else {
                 0_u64
             };
@@ -272,6 +283,7 @@ impl FeasibilityPump {
                             problem,
                             &costs,
                             &rounded,
+                            &cfg.pump.pivots,
                             frame,
                             cancel,
                         );
@@ -353,6 +365,7 @@ impl FeasibilityPump {
                     costs: &costs,
                     blend_share_ppm: blend_share,
                     scope,
+                    pivots: &cfg.pump.pivots,
                 };
                 let Some(next_lp) =
                     pump_lp::solve_projection_lp(&mut base_pump_lp, &proj, frame, cancel)
@@ -360,9 +373,6 @@ impl FeasibilityPump {
                     break;
                 };
                 lp_vals = next_lp;
-                if blend_share >= BLEND_MIN_PPM {
-                    blend_share = blend_share.saturating_mul(BLEND_DECAY_NUM) / BLEND_DECAY_DEN;
-                }
 
                 let dist: f64 = active_cols
                     .iter()
@@ -391,6 +401,7 @@ impl FeasibilityPump {
                                 problem,
                                 &costs,
                                 &final_pt,
+                                &cfg.pump.pivots,
                                 frame,
                                 cancel,
                             );
@@ -415,6 +426,7 @@ impl FeasibilityPump {
                         break;
                     }
                 }
+                blend_share = decay_blend_share(blend_share, stall_rounds, &cfg.pump.blend);
             }
         }
 
@@ -522,5 +534,25 @@ mod tests {
             .with_seed(Some(&[1.4, 1.4]));
         let p_out = pump::FeasibilityPump::new().run(&preq, &mut rng, &mut p_frame);
         assert!(matches!(p_out, dive::DiveOutcome::Candidate(_)));
+    }
+
+    #[test]
+    fn decay_blend_share_zeros_below_min_and_on_stall_limit() {
+        let blend = config::PumpBlendConfig::default();
+        let decayed = super::decay_blend_share(blend.initial_ppm.get().into(), 0, &blend);
+        assert!(decayed > 0 && decayed < u64::from(blend.initial_ppm.get()));
+
+        assert_eq!(
+            super::decay_blend_share(u64::from(blend.min_ppm.get()), 0, &blend),
+            0
+        );
+        assert_eq!(
+            super::decay_blend_share(
+                u64::from(blend.initial_ppm.get()),
+                blend.stall_zero_rounds.get(),
+                &blend,
+            ),
+            0
+        );
     }
 }

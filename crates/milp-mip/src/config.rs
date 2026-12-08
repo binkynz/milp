@@ -74,8 +74,11 @@ pub struct CutScheduleConfig {
     pub node_epoch_depth_factor: types::ScaleMultiple,
     /// Periodic depth stride in the extended `[node_max_depth + 1, node_max_depth * factor]` band (default `4`).
     pub node_epoch_depth_stride: types::DepthBound,
-    /// Denominator bounding cumulative tree-cut work as `lp_ref / denom + floor` (default `3`).
+    /// Denominator bounding cumulative tree-cut work as `lp_ref / denom + floor` (default `8`).
     pub node_work_share_denom: types::PositiveCapacity,
+    /// Minimum cumulative deterministic work floor (in raw units) granted to tree-node cutting
+    /// planes before enforcing `node_work_share_denom` (default `16_384`).
+    pub node_work_floor: types::WorkUnits,
 }
 
 /// Cutting-plane work budgets and Gomory pass limits.
@@ -138,6 +141,12 @@ pub struct LookaheadConfig {
     pub parallel_sb_depth: types::DepthBound,
     /// Depth half-life for adaptive strong-branching scaling (default `8`).
     pub depth_half_life: types::DepthHalfLife,
+    /// Minimum search depth (`depth >= share_abort_min_depth`) eligible for adaptive SB share abort (default `2`).
+    pub share_abort_min_depth: types::DepthBound,
+    /// Absolute score improvement floor (in `1e-12` units) required to reset lookahead fails (default `100`, i.e. `1e-10`).
+    pub score_improve_abs_picos: types::ScoreImprovementFloor,
+    /// Relative score improvement floor (in PPM) required to reset lookahead fails (default `1`, i.e. `1e-6`).
+    pub score_improve_rel_ppm: types::RatioPpm,
 }
 
 /// Simplex pivot caps applied to strong-branching child probes.
@@ -160,15 +169,43 @@ pub struct ProbePivotCaps {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct ProbeBudgetConfig {
-    /// Per-slice deterministic strong-branching probe work budget (default `4_096`).
+    /// Per-node deterministic strong-branching probe work budget ceiling (default `4_096`).
     pub work: types::PositiveWork,
+    /// Minimum per-node deterministic strong-branching probe work budget under scaling and backoff (default `2_048`).
+    pub min_work: types::PositiveWork,
+    /// Safety multiplier on `work_cap` bounding single-probe continuation before chunk stop (default `3`).
+    pub hard_work_mult: types::ScaleMultiple,
     /// Optional depth-scaled strong-branching ceiling per node.
     pub node_probe_cap: types::NodeProbeCapMode,
     /// Base probe count per node in adaptive mode (default `16`).
     pub base_node_probes: types::ProbeCount,
+    /// Probe-count multiplier used at shallow depths (`depth <= 1`, default `4`).
+    pub shallow_probe_mult: types::ScaleMultiple,
+    /// Strong-branching work share denominator (`sb_ticks * factor > lp_ticks` triggers abort, default `3`).
+    pub share_abort_factor: types::ScaleMultiple,
 }
 
-/// Strong-branching probe pivot caps, probe work budget, and observation scaling.
+/// Cross-node cooldown policy triggered when consecutive strong-branching rounds yield zero dual gain.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct StrongBranchBackoffConfig {
+    /// Master switch for cross-node zero-gain strong-branching cooldown (default `On`).
+    pub enabled: types::FeatureSwitch,
+    /// Consecutive zero-gain rounds required before entering cooldown (`0` disables cooldown trigger, default `4`).
+    pub trigger_rounds: types::RoundCap,
+    /// Base number of processed nodes skipped in cooldown after triggering (default `4`).
+    pub base_cooldown_nodes: types::NodeCount,
+    /// Maximum exponential doubling shift applied to `base_cooldown_nodes` (default `5`).
+    pub max_backoff_shift: types::ShiftCap,
+    /// Absolute per-side LP objective gain floor (in `1e-12` units) below which a solved probe counts as zero-gain (default `1_000`, i.e. `1e-9`).
+    pub zero_gain_abs_picos: types::ScoreImprovementFloor,
+    /// Relative LP objective gain floor (in PPM of `|parent_obj|`) below which a solved probe counts as zero-gain (default `1`, i.e. `1e-6`).
+    pub zero_gain_rel_ppm: types::RatioPpm,
+}
+
+/// Strong-branching probe pivot caps, probe work budget, observation scaling, and backoff.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -178,6 +215,8 @@ pub struct ProbeConfig {
     pub pivots: ProbePivotCaps,
     /// Probe work budget and node probe ceilings.
     pub budget: ProbeBudgetConfig,
+    /// Cross-node zero-gain strong-branching cooldown parameters.
+    pub backoff: StrongBranchBackoffConfig,
     /// Target fraction (in PPM) of strong-branching probes resolving to an LP optimum (default `750_000`).
     pub observation_target_ppm: types::RatioPpm,
     /// Minimum strong-branching scale floor in PPM (default `250_000`).
@@ -270,12 +309,50 @@ pub struct RootSprintConfig {
 pub struct PumpBoundsConfig {
     /// Maximum projection rounds in binary pump stage (default `10_000`).
     pub binary_rounds: types::RoundCap,
+    /// Consecutive non-improving rounds tolerated in binary pump stage (default `24`).
+    pub binary_stall: types::RoundCap,
     /// Maximum projection rounds in general-integer pump stage (default `2_000`).
     pub integer_rounds: types::RoundCap,
+    /// Consecutive non-improving rounds tolerated in general-integer pump stage (default `64`).
+    pub integer_stall: types::RoundCap,
     /// Root LP work multiplier bounding feasibility pump effort (default `2`).
     pub work_factor: types::WorkFactor,
     /// Grain multiplier added to feasibility pump cap (default `8`).
     pub grains: types::WorkFactor,
+}
+
+/// Objective-blending weight and decay schedule for the objective feasibility pump.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct PumpBlendConfig {
+    /// Starting normalized objective weight in PPM (default `500_000`).
+    pub initial_ppm: types::RatioPpm,
+    /// Per-round multiplicative decay applied to objective weight in PPM (default `650_000`).
+    pub decay_ppm: types::RatioPpm,
+    /// Minimum positive objective weight in PPM before snapping to pure `0` feasibility (default `10_000`).
+    pub min_ppm: types::RatioPpm,
+    /// Consecutive distance-stall rounds before dropping objective blending to `0` (default `8`).
+    pub stall_zero_rounds: types::RoundCap,
+}
+
+/// Simplex pivot limits for feasibility pump initial, projection, and continuous completion LPs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct PumpPivotConfig {
+    /// Pivot cap when solving the pump's fallback initial LP relaxation (default `5_000`).
+    pub initial_lp: types::PivotCap,
+    /// Base projection-LP pivot limit floor (default `2_000`).
+    pub projection_min: types::PivotCap,
+    /// Maximum row-scaled projection-LP pivot limit (default `8_192`).
+    pub projection_max: types::PivotCap,
+    /// Minimum continuous-completion LP pivot limit floor (default `1_000`).
+    pub completion_min: types::PivotCap,
+    /// Maximum row-scaled continuous-completion LP pivot limit (default `16_384`).
+    pub completion_max: types::PivotCap,
 }
 
 /// Minimum and maximum variable flips applied on feasibility pump cycle stalls.
@@ -300,6 +377,10 @@ pub struct PumpConfig {
     pub mode: types::PumpMode,
     /// Projection round and work limits.
     pub bounds: PumpBoundsConfig,
+    /// Objective blending weight and decay parameters.
+    pub blend: PumpBlendConfig,
+    /// Adaptive initial, projection, and continuous-completion LP pivot caps.
+    pub pivots: PumpPivotConfig,
     /// Cycle-stall random flip bounds.
     pub flips: PumpFlipsConfig,
 }
@@ -464,7 +545,29 @@ pub struct SubMipConfig {
     pub budget: SubMipBudgetConfig,
 }
 
-/// Adaptive heuristic manager priors, cooldowns, and LNS sub-MIP parameters.
+/// ROI-adaptive throttling and per-call tree/exploratory sub-MIP budget bounds.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct HeurRoiConfig {
+    /// Maximum miss-streak shift multiplier (`1 << shift`) in failed-cost backoff (default `4` = 16x).
+    pub miss_backoff_shift: types::ShiftCap,
+    /// Upper cap on failed-cost proportional cooldown in raw work units (default `8_388_608`).
+    pub fail_cooldown_cap: types::WorkUnits,
+    /// Node-LP share per-mille tolerated for zero-success tree LP heuristics before extra ROI throttle (default `50` = 5%).
+    pub lp_heavy_fail_share_per_mille: types::PerMille,
+    /// Node-LP share per-mille tolerated for zero-success LP-free tree heuristics before extra ROI throttle (default `25` = 2.5%).
+    pub lp_free_fail_share_per_mille: types::PerMille,
+    /// Single-call work cap for in-tree LP diving passes (default `1_048_576`).
+    pub tree_dive_cap: types::WorkUnits,
+    /// Single-call work cap for in-tree feasibility-jump passes (default `524_288`).
+    pub tree_jump_cap: types::WorkUnits,
+    /// Work slice ceiling for zero-success exploratory neighborhood sub-MIPs (`LocalBranching`/`Proximity`, default `131_072`).
+    pub exploratory_submip_cap: types::WorkUnits,
+}
+
+/// Adaptive heuristic manager priors, cooldowns, ROI throttling, and LNS sub-MIP parameters.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -474,6 +577,8 @@ pub struct HeurConfig {
     pub cooldowns: HeurCooldownConfig,
     /// Backoff shift, LP stabilization floor, and breakout toggle.
     pub pace: HeurPaceConfig,
+    /// ROI-adaptive throttling shares and single-call tree/exploratory caps.
+    pub roi: HeurRoiConfig,
     /// Tree-stage RENS cadence and cap.
     pub tree_rens: TreeRensConfig,
     /// LNS sub-MIP policies and work budgets.

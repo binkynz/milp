@@ -3,7 +3,7 @@
 use milp_core::clock;
 use milp_core::model::{column, problem};
 
-use crate::config::types;
+use crate::config::{self, types};
 use crate::metrics;
 
 pub(crate) const SCORE_FLOOR: f64 = 1e-6;
@@ -103,6 +103,22 @@ impl PseudocostObservation {
     }
 }
 
+/// Outcome of a strong-branching probing round used for cross-node zero-gain backoff.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SbRoundOutcome {
+    /// At least one candidate closed a child branch or achieved non-trivial dual objective gain.
+    Productive,
+    /// No candidate closed a branch or achieved dual objective gain above tolerance.
+    ZeroGain,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SbBackoffState {
+    consecutive_zero_gain: u32,
+    cooldown_until_node: u64,
+}
+
 /// Worker-local pseudocost and conflict/inference observation delta merged at epoch barriers.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -117,6 +133,8 @@ pub struct PseudocostDelta {
     pub closures: Vec<column::Id>,
     /// Inference activity bumps `(column, count)`.
     pub inferences: Vec<(column::Id, f64)>,
+    /// Strong-branching round outcomes observed by this worker in processing order.
+    pub sb_rounds: Vec<SbRoundOutcome>,
 }
 
 impl PseudocostDelta {
@@ -127,6 +145,16 @@ impl PseudocostDelta {
             worker: Some(worker),
             ..Self::default()
         }
+    }
+
+    /// Returns `true` when this delta contains no pseudocost, conflict, closure, inference, or SB round records.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.observations.is_empty()
+            && self.conflict_bumps.is_empty()
+            && self.closures.is_empty()
+            && self.inferences.is_empty()
+            && self.sb_rounds.is_empty()
     }
 }
 
@@ -167,6 +195,7 @@ pub struct PseudocostTable {
     columns: Vec<ColumnScore>,
     global: GlobalScores,
     updates_since_restart: u64,
+    sb_backoff: SbBackoffState,
 }
 
 impl PseudocostTable {
@@ -177,6 +206,7 @@ impl PseudocostTable {
             columns: vec![ColumnScore::default(); num_columns],
             global: GlobalScores::default(),
             updates_since_restart: 0,
+            sb_backoff: SbBackoffState::default(),
         }
     }
 
@@ -347,9 +377,62 @@ impl PseudocostTable {
         }
     }
 
-    /// Resets `updates_since_restart` after a search-tree restart.
+    /// Resets `updates_since_restart` and cross-node SB backoff state after a search-tree restart.
     pub fn clear_restart_updates(&mut self) {
         self.updates_since_restart = 0;
+        self.sb_backoff = SbBackoffState::default();
+    }
+
+    /// Returns the consecutive strong-branching rounds with zero dual gain.
+    #[must_use]
+    pub const fn sb_zero_gain_streak(&self) -> u32 {
+        self.sb_backoff.consecutive_zero_gain
+    }
+
+    /// Returns the processed-node watermark until which strong branching stays in cooldown.
+    #[must_use]
+    pub const fn cooldown_until_node(&self) -> u64 {
+        self.sb_backoff.cooldown_until_node
+    }
+
+    /// Returns `true` when cross-node zero-gain cooldown suppresses strong branching at `nodes_processed`.
+    #[must_use]
+    pub const fn is_sb_in_cooldown(&self, nodes_processed: u64) -> bool {
+        nodes_processed < self.sb_backoff.cooldown_until_node
+    }
+
+    /// Records a strong-branching round outcome and updates exponential zero-gain cooldown.
+    pub fn record_sb_round(
+        &mut self,
+        outcome: SbRoundOutcome,
+        nodes_processed: u64,
+        cfg: &config::StrongBranchBackoffConfig,
+    ) {
+        if cfg.enabled.is_off() {
+            self.sb_backoff = SbBackoffState::default();
+            return;
+        }
+
+        match outcome {
+            SbRoundOutcome::Productive => {
+                self.sb_backoff = SbBackoffState::default();
+            }
+            SbRoundOutcome::ZeroGain => {
+                let streak = self.sb_backoff.consecutive_zero_gain.saturating_add(1);
+                self.sb_backoff.consecutive_zero_gain = streak;
+                let trigger = cfg.trigger_rounds.get();
+                let base = cfg.base_cooldown_nodes.get();
+                if trigger > 0 && base > 0 && streak >= trigger {
+                    let shift = streak
+                        .saturating_sub(trigger)
+                        .min(cfg.max_backoff_shift.get());
+                    let duration = base.checked_shl(shift).unwrap_or(u64::MAX);
+                    let until = nodes_processed.saturating_add(duration);
+                    self.sb_backoff.cooldown_until_node =
+                        self.sb_backoff.cooldown_until_node.max(until);
+                }
+            }
+        }
     }
 
     /// Returns updates recorded since the last search-tree restart.
@@ -411,6 +494,24 @@ impl PseudocostTable {
 
     /// Deterministically merges a slice of worker [`PseudocostDelta`]s sorted by [`clock::WorkerId`].
     pub fn merge_deltas(&mut self, deltas: &[PseudocostDelta]) {
+        self.merge_deltas_inner(deltas, None);
+    }
+
+    /// Deterministically merges worker deltas and applies strong-branching round backoff outcomes.
+    pub fn merge_deltas_with_backoff(
+        &mut self,
+        deltas: &[PseudocostDelta],
+        nodes_processed: u64,
+        cfg: &config::StrongBranchBackoffConfig,
+    ) {
+        self.merge_deltas_inner(deltas, Some((nodes_processed, cfg)));
+    }
+
+    fn merge_deltas_inner(
+        &mut self,
+        deltas: &[PseudocostDelta],
+        backoff: Option<(u64, &config::StrongBranchBackoffConfig)>,
+    ) {
         let mut sorted: Vec<&PseudocostDelta> = deltas.iter().collect();
         sorted.sort_by_key(|d| d.worker);
 
@@ -429,6 +530,11 @@ impl PseudocostTable {
             }
             for &(col, cnt) in &delta.inferences {
                 self.record_inference(col, cnt);
+            }
+            if let Some((nodes_processed, cfg)) = backoff {
+                for &outcome in &delta.sb_rounds {
+                    self.record_sb_round(outcome, nodes_processed, cfg);
+                }
             }
         }
     }

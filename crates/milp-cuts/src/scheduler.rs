@@ -489,8 +489,13 @@ impl CutScheduler {
         let clean_delta = summary.dual_bound_delta.is_finite() && summary.dual_bound_delta > 0.0;
         let round_total_work = summary.lp_work.saturating_add(round_cut_work).max(1);
         let gain_per_64k = rel_gain * 65_536.0 / (round_total_work as f64);
-        let stalled = !clean_delta
-            || (summary.grid_step == GridStep::None && gain_per_64k < Self::MARGINAL_GAIN_PER_64K);
+        let stalled = if self.node.mode == ContextMode::Root {
+            !clean_delta
+        } else {
+            !clean_delta
+                || (summary.grid_step == GridStep::None
+                    && gain_per_64k < Self::MARGINAL_GAIN_PER_64K)
+        };
         self.node.dual_stalls = if stalled {
             self.node.dual_stalls.saturating_add(1)
         } else {
@@ -551,7 +556,11 @@ impl CutScheduler {
             ContextMode::Root => Self::ROOT_BASE_FLOOR,
             ContextMode::TreeNode => Self::NODE_BASE_FLOOR,
         };
-        let raw_budget = self.pressure.last.saturating_add(floor);
+        let lp_anchor = match self.node.mode {
+            ContextMode::Root => self.pressure.last.max(self.pressure.initial),
+            ContextMode::TreeNode => self.pressure.last,
+        };
+        let raw_budget = lp_anchor.saturating_add(floor);
         let lp_ref = self
             .totals
             .total_lp_work
@@ -616,12 +625,11 @@ impl CutScheduler {
             (ContextMode::Root, true) => 2,
             (ContextMode::Root, false) => 3,
         };
+        let lp_work_ref = self.totals.total_lp_work.max(self.pressure.initial);
         let cut_dominated = self.node.mode == ContextMode::Root
             && self.node.round_index >= Self::CUT_DOMINATION_MIN_ROUND
             && self.totals.total_cut_work
-                > self
-                    .totals
-                    .total_lp_work
+                > lp_work_ref
                     .saturating_mul(Self::MAX_CUT_TO_LP_MULTIPLE)
                     .max(Self::CUT_DOMINATION_FLOOR_WORK);
 

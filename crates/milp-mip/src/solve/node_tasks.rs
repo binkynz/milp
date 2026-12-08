@@ -1,6 +1,6 @@
 //! Worker-slot node processing and cut synchronization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,7 +11,7 @@ use milp_cuts::{cut, pool};
 use milp_lp::node as lp_node;
 
 use crate::metrics;
-use crate::node::{self, conflict, spawn, state, store};
+use crate::node::{self, branch, conflict, spawn, state, store};
 use crate::schedule::{self};
 #[cfg(feature = "vipr")]
 use crate::solve::commit;
@@ -59,7 +59,10 @@ pub(crate) fn process_node_in_epoch(
         view.cuts.rev,
         &node.tree.lineage,
     )?;
-    let _ = view.cuts.cut_scheduler;
+    slot.state
+        .policies
+        .cut_scheduler
+        .sync_from_coordinator(view.cuts.cut_scheduler);
 
     // Enforce distributed TreeMemoryLimit locally before branching children.
     if view.snapshot.committed_mem_bytes >= view.env.cfg.control.memory.limit.bytes() {
@@ -135,14 +138,15 @@ pub(crate) fn process_node_in_epoch(
         slot.clauses.local_clauses = clauses;
     }
     let step_out = step_res?;
-    if let Some(ref pool) = local_cut_pool {
-        slot.cuts
-            .locally_deactivated_globals
-            .extend(pool.parked_base_refs());
-    }
+    let pool_delta = local_cut_pool
+        .as_ref()
+        .map_or_else(pool::PoolDelta::new, |pool| {
+            record_worker_overlay_pool_changes(&mut slot.cuts, pool)
+        });
     let mut out = slot.state.flush_epoch_output();
     out.incumbent = step_out.out_incumbent;
     out.nodes.spawned = step_out.spawned_nodes;
+    out.learning.cuts.pool_delta = pool_delta;
     out.learning.cuts.cuts = step_out.emitted_cuts;
     out.nodes.paused_task = step_out.paused_task;
     if out.nodes.paused_task.is_none() {
@@ -246,14 +250,14 @@ fn process_parallel_local_subtree(
                 .nodes_processed()
                 .saturating_add(u64::try_from(local_nodes_run).unwrap_or(u64::MAX));
             let work_denom = u64::from(cut_sched.node_work_share_denom.get());
+            let work_floor = cut_sched.node_work_floor.get();
             let run_cuts = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
                 && !view.env.cfg.runtime.certified.is_on()
                 && cut_sched.node_rounds.get() > 0
                 && cur_node.tree.depth <= cut_sched.node_max_depth.get()
                 && total_processed >= cut_sched.node_min_processed.get()
                 && cum_tree_cuts
-                    <= (cum_node_lp.max(lp_floor) / work_denom)
-                        .saturating_add(schedule::epoch::TREE_CUTS_WORK_FLOOR);
+                    <= (cum_node_lp.max(lp_floor) / work_denom).saturating_add(work_floor);
             schedule::NodeTaskOptions {
                 tree_heur: None,
                 tree_cuts: if run_cuts {
@@ -355,15 +359,16 @@ fn process_parallel_local_subtree(
         return Err(err);
     }
 
-    if let Some(ref pool) = local_cut_pool {
-        slot.cuts
-            .locally_deactivated_globals
-            .extend(pool.parked_base_refs());
-    }
+    let pool_delta = local_cut_pool
+        .as_ref()
+        .map_or_else(pool::PoolDelta::new, |pool| {
+            record_worker_overlay_pool_changes(&mut slot.cuts, pool)
+        });
 
     let mut out = slot.state.flush_epoch_output();
     out.incumbent = out_incumbent;
     out.nodes.spawned = local_queue;
+    out.learning.cuts.pool_delta = pool_delta;
     out.learning.cuts.cuts = accumulated_cuts;
     let mut side_paused = None;
     if let Some((task, pnode)) = root_paused {
@@ -469,13 +474,18 @@ fn execute_node_step_once(
                     .metrics
                     .node_lp_raw()
                     .saturating_add(view.env.cfg.search.heur.pace.lp_floor.get());
-                let budget = w.policies.branch_scheduler.budget_for_depth(
-                    &view.env.cfg.search.branch,
-                    n_rec.tree.depth,
-                    rel_ppm,
-                    sb_ticks,
-                    eff_lp,
-                );
+                let nodes_processed = view
+                    .snapshot
+                    .metrics
+                    .nodes_processed()
+                    .saturating_add(w.pending.metrics.tree.processed);
+                let budget_ctx =
+                    branch::BranchBudgetContext::new(n_rec.tree.depth, rel_ppm, sb_ticks, eff_lp)
+                        .with_pseudocost_backoff(n_tables.pseudocosts, nodes_processed);
+                let budget = w
+                    .policies
+                    .branch_scheduler
+                    .budget_for_node(&view.env.cfg.search.branch, budget_ctx);
                 let ordered = w.policies.branch_scheduler.order_candidates(
                     &frac.candidates,
                     n_tables.pseudocosts,
@@ -734,6 +744,27 @@ fn execute_node_step_once(
     })
 }
 
+fn record_worker_overlay_pool_changes(
+    cuts_state: &mut barrier::WorkerCutSync,
+    pool: &pool::CutPool,
+) -> pool::PoolDelta {
+    let delta = pool.overlay_delta();
+    for ov in &delta.overrides {
+        let rref = row_origin::RowRef::Pool(ov.slot);
+        if ov.evicted || !ov.life.is_active_in_lp() {
+            if !cuts_state.locally_deactivated_globals.contains(&rref) {
+                cuts_state.locally_deactivated_globals.push(rref);
+            }
+        } else {
+            cuts_state
+                .locally_deactivated_globals
+                .retain(|existing| *existing != rref);
+        }
+    }
+
+    delta
+}
+
 pub(crate) fn sync_worker_cuts(
     slot: &mut barrier::WorkerSlot,
     active_level: level::Id,
@@ -752,15 +783,53 @@ pub(crate) fn sync_worker_cuts(
             .forget_deactivated_cuts(&local_refs);
         slot.cuts.local_cut_refs.clear();
     }
-    let had_local_deactivations = !slot.cuts.locally_deactivated_globals.is_empty();
-    slot.cuts.locally_deactivated_globals.clear();
-    if !had_local_deactivations && cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev {
+
+    if cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev {
+        if !slot.cuts.locally_deactivated_globals.is_empty() {
+            let parked: BTreeSet<row_origin::RowRef> = slot
+                .cuts
+                .locally_deactivated_globals
+                .iter()
+                .copied()
+                .collect();
+            let to_deactivate: Vec<row_origin::RowRef> = slot
+                .state
+                .relaxation
+                .node_lp
+                .active_cuts_list()
+                .iter()
+                .filter(|ac| parked.contains(&ac.row_ref))
+                .map(|ac| ac.row_ref)
+                .collect();
+            if !to_deactivate.is_empty() {
+                let _ = slot
+                    .state
+                    .relaxation
+                    .node_lp
+                    .deactivate_cuts(&to_deactivate);
+            }
+        }
         return Ok(());
     }
 
+    let shared_refs: BTreeSet<row_origin::RowRef> =
+        shared_cuts.iter().map(|(rref, _)| *rref).collect();
+    slot.cuts
+        .locally_deactivated_globals
+        .retain(|rref| shared_refs.contains(rref));
+    let parked_globals: BTreeSet<row_origin::RowRef> = slot
+        .cuts
+        .locally_deactivated_globals
+        .iter()
+        .copied()
+        .collect();
+
     let mut to_deactivate = Vec::new();
     for ac in slot.state.relaxation.node_lp.active_cuts_list() {
+        let is_pool_row = matches!(ac.row_ref, row_origin::RowRef::Pool(_));
         let keep = !slot.cuts.local_cut_refs.contains(&ac.row_ref)
+            && !parked_globals.contains(&ac.row_ref)
+            && (!is_pool_row || shared_refs.contains(&ac.row_ref))
             && ac.validity.reach().holds_at(active_level)
             && ac.validity.holds_along(lineage);
         if !keep {
@@ -777,7 +846,8 @@ pub(crate) fn sync_worker_cuts(
 
     let mut to_reactivate = Vec::new();
     for (rref, cut_entry) in shared_cuts {
-        if !cut_entry.validity().reach().holds_at(active_level)
+        if parked_globals.contains(rref)
+            || !cut_entry.validity().reach().holds_at(active_level)
             || !cut_entry.validity().holds_along(lineage)
         {
             continue;

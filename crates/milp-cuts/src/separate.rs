@@ -540,7 +540,7 @@ pub(crate) fn push_local_binary_premises(
     }
 }
 
-fn scale_vub_rows(
+pub(crate) fn scale_vub_rows(
     rows: &[(cut::RowPremise, i128)],
     scale: i128,
 ) -> Option<Vec<(cut::RowPremise, i128)>> {

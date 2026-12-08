@@ -51,8 +51,6 @@ pub(crate) const EARLY_DIVE_NODE_WINDOW: u64 = 256;
 pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
-/// Upper bound on failed-cost proportional heuristic cooldown (`16_000_000`).
-pub(crate) const MAX_FAILED_COST_COOLDOWN_RAW: u64 = 16_000_000;
 
 /// Minimum raw work cap allocated to pre-LP lock fixing (`32_768`).
 pub(crate) const PRE_LP_LOCK_FIXING_FLOOR: u64 = 32_768;
@@ -499,6 +497,9 @@ pub fn effective_cut_families(
         compact_row_limit,
         wide_col_min,
         wide_row_limit,
+        flow_row_limit,
+        flow_col_limit,
+        implied_col_limit,
         ..
     } = cfg.policy.family_boost
     else {
@@ -512,6 +513,13 @@ pub fn effective_cut_families(
         bits |= 1_u16 << cut::SeparatorSlot::Implied.index();
     } else if cols >= wide_col_min && rows <= wide_row_limit {
         bits |= 1_u16 << cut::SeparatorSlot::StrongCg.index();
+    }
+    if flow_row_limit > 0 && flow_col_limit > 0 && rows <= flow_row_limit && cols <= flow_col_limit
+    {
+        bits |= 1_u16 << cut::SeparatorSlot::Flow.index();
+    }
+    if implied_col_limit > 0 && cols <= implied_col_limit {
+        bits |= 1_u16 << cut::SeparatorSlot::Implied.index();
     }
 
     bits
@@ -610,8 +618,6 @@ pub fn plan_root_heuristics(
         }
         if has_dive {
             roles.push(RootHeurRole::Dive(dive::DiveStrategy::Fractional));
-            roles.push(RootHeurRole::Dive(dive::DiveStrategy::Coefficient));
-            roles.push(RootHeurRole::Dive(dive::DiveStrategy::VectorLength));
         }
         if !had_pre {
             if cfg.search.dive.pump.mode != types::PumpMode::Off {
@@ -620,6 +626,10 @@ pub fn plan_root_heuristics(
             if cfg.search.dive.sprint.enabled.is_on() {
                 roles.push(RootHeurRole::Sprint);
             }
+        }
+        if has_dive {
+            roles.push(RootHeurRole::Dive(dive::DiveStrategy::Coefficient));
+            roles.push(RootHeurRole::Dive(dive::DiveStrategy::VectorLength));
         }
         let deferred_stage = if had_pre || roles.is_empty() {
             DeferredRootTransition::KeepPending

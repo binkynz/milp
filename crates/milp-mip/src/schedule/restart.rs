@@ -238,6 +238,7 @@ pub fn execute_restart(
                 } else {
                     pool::ProofRetention::LiveOnly
                 });
+            shared.cuts.cut_scheduler.wake_all();
             shared.cuts.conflict_clauses = conflict::ConflictClauseStore::new(
                 usize::try_from(cfg.search.conflict.limits.max_clauses.get())
                     .unwrap_or(conflict::DEFAULT_MAX_CLAUSES),

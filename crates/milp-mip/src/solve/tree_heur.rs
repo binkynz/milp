@@ -12,6 +12,7 @@
 use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
+use milp_core::model::level;
 use milp_lp::{basis, solver as lp_solver};
 
 use crate::metrics;
@@ -73,9 +74,14 @@ pub(crate) fn evaluate_heuristic_with_view(
         .clock
         .push_frame(view.single_rem.unwrap_or(u64::MAX / 2));
     let mut frame = limit_frame.push_frame(eval_cap);
-    let eval_res = eval::evaluate_candidate_with_limit(
+    let cutoff_rule = match view.ctx.objective.cutoff_config.position {
+        level::Position::Earlier => candidate::CutoffRule::AtMost,
+        level::Position::Last => candidate::CutoffRule::StrictlyBetter,
+    };
+    let eval_res = eval::evaluate_candidate_with_rule(
         view.ctx,
         view.incumbent_bound,
+        cutoff_rule,
         cand,
         Some(piv_lim),
         frame.clock_mut(),
@@ -132,12 +138,16 @@ fn finish_lp_free_tree_heuristic(
         found = inc;
         eval_spent = ev;
     }
-    root_tasks::record_slot_heur_delta(
+    root_tasks::record_tree_slot_heur_delta(
         heur_delta,
         hid,
         spent.saturating_add(eval_spent),
         lp_raw,
-        root_tasks::heur_outcome(found.as_ref(), root_tasks::CandidateEmission::None),
+        root_tasks::strict_heur_outcome(
+            found.as_ref(),
+            view.snapshot.incumbent_bound,
+            root_tasks::CandidateEmission::None,
+        ),
     );
 
     found
@@ -224,7 +234,10 @@ pub(crate) fn run_tree_heuristic(
                 Some(view.snapshot.pseudocosts),
             )
             .with_cutoff_and_cancel(ctx.cutoff, cancel_atomic);
-            let dive_budget = budget.max(
+            let dive_ledger = view.policy.heur_mgr.ledger(hid);
+            let floor_raw = if dive_ledger.counts.successes > 0
+                || dive_ledger.counts.tree_consecutive_misses < 3
+            {
                 view.env
                     .cfg
                     .search
@@ -232,8 +245,13 @@ pub(crate) fn run_tree_heuristic(
                     .pass
                     .budget
                     .get()
-                    .saturating_mul(view.env.cfg.search.dive.pass.grains.get()),
-            );
+                    .saturating_mul(view.env.cfg.search.dive.pass.grains.get())
+            } else {
+                0
+            };
+            let dive_budget = budget
+                .max(floor_raw)
+                .min(view.env.cfg.search.heur.roi.tree_dive_cap.get());
             let clock_mark = metrics::HeurClockMark::start(&worker.runtime.clock);
             let mut frame = worker.runtime.clock.push_frame(dive_budget);
             let out = dive::DivingDriver::new().run(
@@ -277,12 +295,16 @@ pub(crate) fn run_tree_heuristic(
                 heuristics::DiveOutcomeStatus::NoIncumbent
             };
             let total_spent = spent.saturating_add(eval_spent);
-            root_tasks::record_slot_heur_delta(
+            root_tasks::record_tree_slot_heur_delta(
                 heur_delta,
                 hid,
                 total_spent,
                 lp_raw,
-                root_tasks::heur_outcome(found.as_ref(), root_tasks::CandidateEmission::None),
+                root_tasks::strict_heur_outcome(
+                    found.as_ref(),
+                    view.snapshot.incumbent_bound,
+                    root_tasks::CandidateEmission::None,
+                ),
             );
             dive_outcomes.push(barrier::DiveOutcomeRecord::new(
                 strategy,
@@ -363,16 +385,7 @@ pub(crate) fn run_tree_heuristic(
             )
             .with_cancel(cancel_atomic);
             let jump_cap = budget
-                .max(
-                    view.env
-                        .cfg
-                        .control
-                        .work
-                        .slice
-                        .grain
-                        .get()
-                        .saturating_mul(64),
-                )
+                .min(view.env.cfg.search.heur.roi.tree_jump_cap.get())
                 .min(schedule::JUMP_BUDGET_CAP);
             let mut frame = worker.runtime.clock.push_frame(jump_cap);
             let out = jump::FeasibilityJump::new().run(&jreq, &mut worker.runtime.rng, &mut frame);
@@ -513,13 +526,14 @@ pub(crate) fn run_submip_chunk_task(
                     cancel_atomic,
                 );
                 found_incumbent = inc;
-                root_tasks::record_slot_heur_delta(
+                root_tasks::record_tree_slot_heur_delta(
                     &mut slot.heur_delta,
                     hid,
                     session.total_spent_raw().saturating_add(ev),
                     lp_raw,
-                    root_tasks::heur_outcome(
+                    root_tasks::strict_heur_outcome(
                         found_incumbent.as_ref(),
+                        input.snapshot.state.incumbent_bound.as_ref(),
                         root_tasks::CandidateEmission::None,
                     ),
                 );
@@ -531,7 +545,7 @@ pub(crate) fn run_submip_chunk_task(
                     spent_raw.max(clock_total),
                     lp_spent,
                 );
-                root_tasks::record_slot_heur_delta(
+                root_tasks::record_tree_slot_heur_delta(
                     &mut slot.heur_delta,
                     hid,
                     session.total_spent_raw(),
@@ -568,7 +582,7 @@ pub(crate) fn run_submip_chunk_task(
             .pending
             .metrics
             .record_phase(metrics::Phase::SubMip, fail_cost);
-        root_tasks::record_slot_heur_delta(
+        root_tasks::record_tree_slot_heur_delta(
             &mut slot.heur_delta,
             hid,
             fail_cost,

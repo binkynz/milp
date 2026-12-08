@@ -33,7 +33,9 @@ const STALL_BOOST_STEP: u64 = 25;
 const STALL_MIN_COOLDOWN_DIVISOR: u64 = 4;
 const AGILE_COOLDOWN_NUM: u64 = 3;
 const AGILE_COOLDOWN_DEN: u64 = 4;
-const FAIL_BACKOFF_MAX_SHIFT: u32 = 4;
+const ROI_MIN_EXCESS_MISSES: u32 = 2;
+const ROI_STALL_SKIP_MISSES: u32 = 3;
+const ROI_MAX_EXCESS_MULT: u64 = 8;
 const PER_MILLE_SCALE: u128 = 1_000;
 const WALK_LP_MULT: u64 = 2;
 const WALK_GRAIN_MIN_MULT: u64 = 16;
@@ -195,6 +197,18 @@ pub enum HeuristicOutcome {
     NoProgress,
 }
 
+/// Search stage in which a heuristic invocation occurred, keeping heavy root exploration
+/// work separated from in-tree ROI throttling.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecutionStage {
+    /// Root portfolio heuristic pass.
+    Root,
+    /// Search-tree heuristic or sub-MIP invocation.
+    #[default]
+    Tree,
+}
+
 /// Signal resetting heuristic miss backoff across the manager.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -209,12 +223,16 @@ pub enum ProgressSignal {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LedgerCounts {
-    /// Total metered invocations.
+    /// Total metered invocations across root and tree stages.
     pub calls: u64,
-    /// Total invocations that improved the incumbent.
+    /// Total invocations that strictly improved the incumbent.
     pub successes: u64,
     /// Consecutive calls yielding [`HeuristicOutcome::NoProgress`].
     pub consecutive_misses: u32,
+    /// Total in-tree invocations tracked separately for tree ROI pacing.
+    pub tree_calls: u64,
+    /// Consecutive in-tree calls without strict incumbent improvement.
+    pub tree_consecutive_misses: u32,
 }
 
 /// Cumulative work and LP-checkpoint history inside [`HeuristicLedger`].
@@ -227,6 +245,10 @@ pub struct LedgerWork {
     pub failed_work_raw: u64,
     /// Node/LP work checkpoint at last execution.
     pub last_lp_raw: u64,
+    /// Cumulative deterministic work units spent during in-tree invocations.
+    pub tree_work_raw: u64,
+    /// Cumulative in-tree work spent on failed or non-improving calls.
+    pub tree_failed_work_raw: u64,
 }
 
 /// Smoothed Laplace success prior `(numerator / denominator)` inside [`HeuristicLedger`].
@@ -269,11 +291,15 @@ impl HeuristicLedger {
                 calls: 0,
                 successes: 0,
                 consecutive_misses: 0,
+                tree_calls: 0,
+                tree_consecutive_misses: 0,
             },
             work: LedgerWork {
                 total_work_raw: 0,
                 failed_work_raw: 0,
                 last_lp_raw: 0,
+                tree_work_raw: 0,
+                tree_failed_work_raw: 0,
             },
             prior: LedgerPrior {
                 numerator: prior_num,
@@ -325,22 +351,53 @@ impl HeuristicLedger {
         u64::try_from(scaled).unwrap_or(metrics::PPM_SCALE)
     }
 
-    /// Records the exact [`clock::ClockFrame`]-elapsed work and outcome for one invocation.
+    /// Records the exact [`clock::ClockFrame`]-elapsed work and outcome for one tree invocation.
     pub fn record(&mut self, elapsed_raw: u64, lp_raw_at_call: u64, outcome: HeuristicOutcome) {
+        self.record_in_stage(ExecutionStage::Tree, elapsed_raw, lp_raw_at_call, outcome);
+    }
+
+    /// Records the exact [`clock::ClockFrame`]-elapsed work and outcome for `stage`.
+    pub fn record_in_stage(
+        &mut self,
+        stage: ExecutionStage,
+        elapsed_raw: u64,
+        lp_raw_at_call: u64,
+        outcome: HeuristicOutcome,
+    ) {
         self.counts.calls = self.counts.calls.saturating_add(1);
         self.work.total_work_raw = self.work.total_work_raw.saturating_add(elapsed_raw);
         self.work.last_lp_raw = lp_raw_at_call;
+        let is_tree = stage == ExecutionStage::Tree;
+        if is_tree {
+            self.counts.tree_calls = self.counts.tree_calls.saturating_add(1);
+            self.work.tree_work_raw = self.work.tree_work_raw.saturating_add(elapsed_raw);
+        }
         match outcome {
             HeuristicOutcome::FoundIncumbent => {
                 self.counts.successes = self.counts.successes.saturating_add(1);
                 self.counts.consecutive_misses = 0;
+                if is_tree {
+                    self.counts.tree_consecutive_misses = 0;
+                }
             }
             HeuristicOutcome::ProducedCandidate => {
                 self.counts.consecutive_misses = 0;
+                if is_tree {
+                    self.work.tree_failed_work_raw =
+                        self.work.tree_failed_work_raw.saturating_add(elapsed_raw);
+                    self.counts.tree_consecutive_misses =
+                        self.counts.tree_consecutive_misses.saturating_add(1);
+                }
             }
             HeuristicOutcome::NoProgress => {
                 self.work.failed_work_raw = self.work.failed_work_raw.saturating_add(elapsed_raw);
                 self.counts.consecutive_misses = self.counts.consecutive_misses.saturating_add(1);
+                if is_tree {
+                    self.work.tree_failed_work_raw =
+                        self.work.tree_failed_work_raw.saturating_add(elapsed_raw);
+                    self.counts.tree_consecutive_misses =
+                        self.counts.tree_consecutive_misses.saturating_add(1);
+                }
             }
         }
     }
@@ -358,6 +415,18 @@ impl HeuristicLedger {
             .failed_work_raw
             .saturating_add(other.work.failed_work_raw);
         self.work.last_lp_raw = self.work.last_lp_raw.max(other.work.last_lp_raw);
+        self.counts.tree_calls = self
+            .counts
+            .tree_calls
+            .saturating_add(other.counts.tree_calls);
+        self.work.tree_work_raw = self
+            .work
+            .tree_work_raw
+            .saturating_add(other.work.tree_work_raw);
+        self.work.tree_failed_work_raw = self
+            .work
+            .tree_failed_work_raw
+            .saturating_add(other.work.tree_failed_work_raw);
         if other.counts.calls > 0 {
             if other.counts.consecutive_misses == 0 {
                 self.counts.consecutive_misses = 0;
@@ -366,6 +435,16 @@ impl HeuristicLedger {
                     .counts
                     .consecutive_misses
                     .saturating_add(other.counts.consecutive_misses);
+            }
+        }
+        if other.counts.tree_calls > 0 {
+            if other.counts.tree_consecutive_misses == 0 {
+                self.counts.tree_consecutive_misses = 0;
+            } else {
+                self.counts.tree_consecutive_misses = self
+                    .counts
+                    .tree_consecutive_misses
+                    .saturating_add(other.counts.tree_consecutive_misses);
             }
         }
     }
@@ -455,11 +534,15 @@ impl HeuristicManager {
             .min(cfg.pace.backoff_cap_shift.get());
         let mut cooldown = base.checked_shl(shift).unwrap_or(u64::MAX);
 
-        // Stall boost: shrink cooldowns smoothly up to 4x as stall_epochs grows.
+        // Stall boost: shrink cooldowns smoothly up to 4x as stall_epochs grows, but never
+        // accelerate zero-success heuristics already failing repeatedly in the tree.
         let stall = metrics_state
             .stall_epochs()
             .min(schedule::STALL_BOOST_MAX_EPOCHS);
-        if stall > 0 {
+        if stall > 0
+            && (ledger.counts.successes > 0
+                || ledger.counts.tree_consecutive_misses < ROI_STALL_SKIP_MISSES)
+        {
             let denom = STALL_BOOST_BASE.saturating_add(stall.saturating_mul(STALL_BOOST_STEP));
             cooldown = (cooldown.saturating_mul(STALL_BOOST_BASE) / denom)
                 .max(base / STALL_MIN_COOLDOWN_DIVISOR)
@@ -480,23 +563,35 @@ impl HeuristicManager {
             cooldown = (cooldown.saturating_mul(AGILE_COOLDOWN_NUM) / AGILE_COOLDOWN_DEN).max(1);
         }
 
-        // Failed-cost proportional cooldown: never let repeated failed calls consume
-        // multiple times the node LP budget since the last miss, while keeping early no-incumbent
-        // tree diving active instead of locking out after root misses.
-        if ledger.counts.calls > 0
+        // ROI failed-cost proportional cooldown: pace zero-success tree heuristics using
+        // in-tree failures and excess failed-work share against `node_lp_raw`, without letting
+        // heavy root exploration poison cheap tree invocations forever.
+        if ledger.counts.tree_calls >= 2
+            && ledger.counts.tree_consecutive_misses >= 2
             && ledger.counts.successes == 0
-            && ledger.work.failed_work_raw > 0
+            && ledger.work.tree_failed_work_raw > 0
             && (incumbent == IncumbentPresence::Present
                 || id != HeuristicId::Diving
                 || metrics_state.nodes_processed() >= schedule::EARLY_DIVE_NODE_WINDOW)
         {
-            let avg_fail = ledger.work.failed_work_raw / ledger.counts.calls;
-            let mult = 1_u64 << ledger.counts.consecutive_misses.min(FAIL_BACKOFF_MAX_SHIFT);
-            cooldown = cooldown.max(
-                avg_fail
-                    .saturating_mul(mult)
-                    .min(schedule::MAX_FAILED_COST_COOLDOWN_RAW),
-            );
+            let avg_fail = ledger.work.tree_failed_work_raw / ledger.counts.tree_calls;
+            let mult = 1_u64
+                << ledger
+                    .counts
+                    .tree_consecutive_misses
+                    .min(cfg.roi.miss_backoff_shift.get());
+            let mut roi_cd = avg_fail.saturating_mul(mult);
+            if ledger.counts.tree_consecutive_misses >= ROI_MIN_EXCESS_MISSES {
+                let fail_budget = roi_fail_budget(id, metrics_state, cfg);
+                if ledger.work.tree_failed_work_raw > fail_budget {
+                    let excess = (ledger.work.tree_failed_work_raw / fail_budget)
+                        .clamp(1, ROI_MAX_EXCESS_MULT);
+                    roi_cd = roi_cd
+                        .max(avg_fail.saturating_mul(excess))
+                        .max(cooldown.saturating_mul(excess.min(4)));
+                }
+            }
+            cooldown = cooldown.max(roi_cd.min(cfg.roi.fail_cooldown_cap.get()));
         }
 
         cooldown
@@ -586,10 +681,19 @@ impl HeuristicManager {
         let boosted = u128::from(base)
             .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(rate_ppm)))
             / u128::from(metrics::PPM_SCALE);
+        let extra_roi_shift = if ledger.counts.tree_calls >= u64::from(ROI_MIN_EXCESS_MISSES)
+            && ledger.counts.successes == 0
+            && ledger.work.tree_failed_work_raw > roi_fail_budget(id, metrics_state, cfg)
+        {
+            1_u32
+        } else {
+            0_u32
+        };
         let shift = ledger
             .counts
-            .consecutive_misses
+            .tree_consecutive_misses
             .saturating_sub(1)
+            .saturating_add(extra_roi_shift)
             .min(BUDGET_MISS_BACKOFF_CAP);
 
         (u64::try_from(boosted).unwrap_or(u64::MAX) >> shift)
@@ -616,20 +720,31 @@ impl HeuristicManager {
         (elapsed, outcome, result)
     }
 
-    /// Resets miss backoff across all heuristics when global primal or dual progress occurs.
+    /// Resets miss backoff across eligible heuristics when global primal or dual progress occurs.
+    ///
+    /// Dual-bound progress does not clear consecutive miss streaks for LNS sub-MIPs (`Rins`,
+    /// `Rens`, `LocalBranching`, `Proximity`), preventing empty or infeasible neighborhoods from
+    /// looping on small bound updates without a new incumbent or sufficient LP work elapsed.
     pub fn record_progress(&mut self, signal: ProgressSignal) {
         match signal {
             ProgressSignal::IncumbentFound => {
                 for ledger in &mut self.ledgers {
                     ledger.counts.consecutive_misses = 0;
+                    ledger.counts.tree_consecutive_misses = 0;
                 }
             }
             ProgressSignal::DualBoundImproved => {
-                for ledger in &mut self.ledgers {
+                for (idx, ledger) in self.ledgers.iter_mut().enumerate() {
+                    if HeuristicId::from_index(idx) == Some(HeuristicId::Rens) {
+                        continue;
+                    }
                     if ledger.counts.successes > 0
-                        || ledger.work.failed_work_raw <= schedule::DUAL_RESET_FAILED_WORK_FLOOR
+                        || (ledger.counts.tree_consecutive_misses < ROI_STALL_SKIP_MISSES
+                            && ledger.work.tree_failed_work_raw
+                                <= schedule::DUAL_RESET_FAILED_WORK_FLOOR)
                     {
                         ledger.counts.consecutive_misses = 0;
+                        ledger.counts.tree_consecutive_misses = 0;
                     }
                 }
             }
@@ -768,6 +883,23 @@ impl DiveBanditLedger {
     pub fn stats(&self, strategy: dive::DiveStrategy) -> DiveArmStats {
         self.arms.get(strategy.index()).copied().unwrap_or_default()
     }
+}
+
+fn roi_fail_budget(
+    id: HeuristicId,
+    metrics_state: &metrics::SearchMetrics,
+    cfg: &config::HeurConfig,
+) -> u64 {
+    let share_pm = if id.is_lp_free() {
+        cfg.roi.lp_free_fail_share_per_mille.get()
+    } else {
+        cfg.roi.lp_heavy_fail_share_per_mille.get()
+    };
+    let lp_ref = metrics_state.node_lp_raw().max(cfg.pace.lp_floor.get());
+
+    u64::try_from(u128::from(lp_ref) * u128::from(share_pm) / PER_MILLE_SCALE)
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 const fn base_cooldown(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
@@ -993,5 +1125,105 @@ mod tests {
             &cfg,
         );
         assert!(backed_off > base);
+    }
+
+    #[test]
+    fn root_misses_stay_isolated_from_tree_roi_and_dual_resets_respect_stage_gates() {
+        let cfg = config::HeurConfig::default();
+        let mut mgr = heuristics::HeuristicManager::new();
+        let tel =
+            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor.get());
+
+        // Heavy root-stage exploration miss should not pollute in-tree ROI counters.
+        let mut root_delta = heuristics::HeuristicDelta::new(clock::WorkerId::MAIN);
+        if let Some(l) = root_delta
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Diving.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Root,
+                2_000_000,
+                0,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+        mgr.merge_deltas([root_delta]);
+        let diving = mgr.ledger(heuristics::HeuristicId::Diving);
+        assert_eq!(diving.counts.calls, 1);
+        assert_eq!(diving.counts.tree_calls, 0);
+        assert_eq!(diving.counts.tree_consecutive_misses, 0);
+        assert_eq!(diving.work.tree_failed_work_raw, 0);
+
+        // With an incumbent present, the very first in-tree miss should not trigger heavy
+        // ROI failed-cost escalation yet; repeating in-tree misses above fail budget should.
+        let mut tree1 = heuristics::HeuristicDelta::new(clock::WorkerId::MAIN);
+        if let Some(l) = tree1
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Diving.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                200_000,
+                10_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+        mgr.merge_deltas([tree1]);
+        let after_one = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
+        assert!(after_one < 100_000);
+
+        let mut tree2 = heuristics::HeuristicDelta::new(clock::WorkerId::MAIN);
+        if let Some(l) = tree2
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Diving.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                200_000,
+                20_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+        mgr.merge_deltas([tree2]);
+        let after_two = mgr.effective_cooldown(
+            heuristics::HeuristicId::Diving,
+            &tel,
+            heuristics::IncumbentPresence::Present,
+            &cfg,
+        );
+        assert!(after_two > after_one);
+
+        // DualBoundImproved must not reset Rens or ledgers with tree failed work > floor.
+        let mut rens_delta = heuristics::HeuristicDelta::new(clock::WorkerId::MAIN);
+        if let Some(l) = rens_delta
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Rens.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                10_000,
+                10_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+        mgr.merge_deltas([rens_delta]);
+        mgr.record_progress(heuristics::ProgressSignal::DualBoundImproved);
+        assert_eq!(
+            mgr.ledger(heuristics::HeuristicId::Rens)
+                .counts
+                .tree_consecutive_misses,
+            1
+        );
+        assert_eq!(
+            mgr.ledger(heuristics::HeuristicId::Diving)
+                .counts
+                .tree_consecutive_misses,
+            2
+        );
     }
 }

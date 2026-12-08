@@ -51,7 +51,7 @@ use thiserror::Error;
 use milp_core::model::{column, row};
 use milp_core::space::{lazy, point, validity};
 use milp_core::{domain, row_origin};
-use milp_cuts::{cut, pool, round};
+use milp_cuts::{cut, pool, round, scheduler};
 use milp_exact::number;
 use milp_lp::node::{self as lp_node, cuts as lp_cuts};
 use milp_lp::{basis, propagation, solver, symmetry as lp_symmetry};
@@ -332,7 +332,7 @@ where
     let mut emitted_cuts = Vec::new();
     let mut applied_cut_refs = Vec::new();
     let cut_sched = &spec.cfg.relaxation.cuts.schedule;
-    let max_node_rounds = cut_sched.node_rounds.get().min(1);
+    let max_node_rounds = cut_sched.node_rounds.get();
     let shallow_cap = match spec.shared.topology {
         ExecutionTopology::SingleWorker => cut_sched.node_shallow_depth.get(),
         ExecutionTopology::Parallel => cut_sched.node_parallel_shallow_depth.get(),
@@ -391,81 +391,127 @@ where
             ..
         } = lp_outcome
     {
-        let prev_lb = init_sb
+        let init_lb = init_sb
             .as_ref()
             .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
             .max(node.bound.lower.clone());
         if !eval::is_bound_dominated(
             &spec.ctx.problems.problem,
             spec.ctx.objective.cutoff_config.position,
-            prev_lb.as_ref(),
+            init_lb.as_ref(),
             spec.shared.incumbent_bound,
         ) && let Some(pool) = tables.cut_pool.as_deref_mut()
         {
-            let initial_lp_stalled = prev_lb <= node.bound.lower;
+            worker
+                .policies
+                .cut_scheduler
+                .enter_node(scheduler::ContextMode::TreeNode);
             let prob_rows = spec.ctx.problems.problem.rows().len();
             let prob_cols = spec.ctx.problems.problem.columns().len();
-            let round_families = if spec
-                .cfg
-                .relaxation
-                .cuts
-                .policy
-                .family_boost
-                .allows_cglp_node(prob_rows, prob_cols, node.tree.depth, initial_lp_stalled)
-            {
-                spec.limits.effective_cut_families | (1_u16 << cut::SeparatorSlot::Cglp.index())
-            } else {
-                spec.limits.effective_cut_families
-            };
             let round_driver = round::CutRound::new();
-            let cut_before = worker.runtime.clock.spent_raw();
-            let cut_settings = spec
-                .cfg
-                .relaxation
-                .cuts
-                .to_cut_settings_with_families(round_families);
-            let round_req = round::RoundRequest::new(
-                spec.ctx.objective.active_level,
-                eval::node_validity(spec.ctx, node),
-                &spec.ctx.problems.structure,
-                cut_settings,
-            )
-            .with_base_cache(Some(&spec.ctx.problems.base_cache))
-            .with_cancel(tables.cancel);
-            let round_out = round_driver.run(
-                &mut worker.relaxation.node_lp,
-                pool,
-                &mut worker.policies.cut_scheduler,
-                &mut worker.runtime.clock,
-                round_req,
-            )?;
-            let cut_spent = worker.runtime.clock.spent_raw().saturating_sub(cut_before);
-            worker
-                .pending
-                .metrics
-                .record_phase(metrics::Phase::TreeCuts, cut_spent);
-            worker.pending.metrics.cuts.generated = worker
-                .pending
-                .metrics
-                .cuts
-                .generated
-                .saturating_add(round_out.stats.total_generated());
-            worker.pending.metrics.cuts.applied = worker
-                .pending
-                .metrics
-                .cuts
-                .applied
-                .saturating_add(round_out.stats.total_applied());
-            for rref in &round_out.applied_refs {
-                applied_cut_refs.push(*rref);
-                if let Some(pref) = rref.pool()
-                    && let Some(rec) = pool.get(pref)
-                    && rec.cut().validity().region() == validity::Region::Global
-                {
-                    emitted_cuts.push(rec.cut().clone());
+            let mut prev_round_lb = init_lb;
+
+            for round_idx in 0..max_node_rounds {
+                if round_idx > 0 {
+                    let lp_node::NodeOutcome::Optimal {
+                        safe_bound: ref cur_sb,
+                        ..
+                    } = lp_outcome
+                    else {
+                        break;
+                    };
+                    prev_round_lb = cur_sb
+                        .as_ref()
+                        .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
+                        .max(prev_round_lb);
+                    if tables
+                        .cancel
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                        || worker.policies.cut_scheduler.should_stop_node()
+                        || eval::is_bound_dominated(
+                            &spec.ctx.problems.problem,
+                            spec.ctx.objective.cutoff_config.position,
+                            prev_round_lb.as_ref(),
+                            spec.shared.incumbent_bound,
+                        )
+                    {
+                        break;
+                    }
                 }
-            }
-            if !round_out.applied_refs.is_empty() {
+
+                let initial_lp_stalled = prev_round_lb <= node.bound.lower;
+                let round_families = if spec
+                    .cfg
+                    .relaxation
+                    .cuts
+                    .policy
+                    .family_boost
+                    .allows_cglp_node(prob_rows, prob_cols, node.tree.depth, initial_lp_stalled)
+                {
+                    spec.limits.effective_cut_families | (1_u16 << cut::SeparatorSlot::Cglp.index())
+                } else {
+                    spec.limits.effective_cut_families
+                };
+                let cut_settings = spec
+                    .cfg
+                    .relaxation
+                    .cuts
+                    .to_cut_settings_with_families(round_families);
+                let cut_before = worker.runtime.clock.spent_raw();
+                let round_req = round::RoundRequest::new(
+                    spec.ctx.objective.active_level,
+                    eval::node_validity(spec.ctx, node),
+                    &spec.ctx.problems.structure,
+                    cut_settings,
+                )
+                .with_base_cache(Some(&spec.ctx.problems.base_cache))
+                .with_cancel(tables.cancel);
+                let round_out = round_driver.run(
+                    &mut worker.relaxation.node_lp,
+                    pool,
+                    &mut worker.policies.cut_scheduler,
+                    &mut worker.runtime.clock,
+                    round_req,
+                )?;
+                let cut_spent = worker.runtime.clock.spent_raw().saturating_sub(cut_before);
+                worker
+                    .pending
+                    .metrics
+                    .record_phase(metrics::Phase::TreeCuts, cut_spent);
+                worker.pending.metrics.cuts.generated = worker
+                    .pending
+                    .metrics
+                    .cuts
+                    .generated
+                    .saturating_add(round_out.stats.total_generated());
+                worker.pending.metrics.cuts.applied = worker
+                    .pending
+                    .metrics
+                    .cuts
+                    .applied
+                    .saturating_add(round_out.stats.total_applied());
+                for rref in &round_out.applied_refs {
+                    applied_cut_refs.push(*rref);
+                    if let Some(pref) = rref.pool()
+                        && !pool.is_inherited_slot(pref)
+                        && let Some(rec) = pool.get(pref)
+                        && rec.cut().validity().region() == validity::Region::Global
+                    {
+                        emitted_cuts.push(rec.cut().clone());
+                    }
+                }
+                if round_out.applied_refs.is_empty() {
+                    let summary = eval::build_round_outcome_summary(
+                        0,
+                        prev_round_lb.as_ref(),
+                        prev_round_lb.as_ref(),
+                        spec.shared.incumbent_bound,
+                        &spec.ctx.objective.cutoff_config,
+                    );
+                    worker.policies.cut_scheduler.finish_round(summary);
+                    break;
+                }
+
                 let mut re_req = lp_node::NodeSolveRequest::default();
                 re_req.pivot_limit = solver::PivotLimit::new(chunk_pivots);
                 re_req.cutoff = lp_cutoff;
@@ -483,6 +529,82 @@ where
                     .saturating_sub(lp_re_before);
                 worker.pending.metrics.record_node_lp(lp_re_spent);
                 basis_polished = false;
+
+                match lp_outcome {
+                    lp_node::NodeOutcome::Optimal {
+                        ref mut safe_bound, ..
+                    } => {
+                        let mut next_lb = safe_bound
+                            .as_ref()
+                            .map(|b| spec.ctx.objective.cutoff_config.bound_from_safe(b))
+                            .max(prev_round_lb.clone());
+                        polish_worker_dual_bound(
+                            spec,
+                            worker,
+                            spec.shared.incumbent_bound,
+                            Some(safe_bound),
+                            &mut next_lb,
+                            tables.cancel,
+                        );
+                        basis_polished = true;
+                        let summary = eval::build_round_outcome_summary(
+                            lp_re_spent,
+                            prev_round_lb.as_ref(),
+                            next_lb.as_ref(),
+                            spec.shared.incumbent_bound,
+                            &spec.ctx.objective.cutoff_config,
+                        );
+                        let deactivated = round_driver.settle_post_resolve(
+                            &mut worker.relaxation.node_lp,
+                            pool,
+                            &mut worker.policies.cut_scheduler,
+                            &round_out.applied_refs,
+                            cut_settings.purge,
+                            summary,
+                        )?;
+                        if deactivated > 0 {
+                            let mut settle_req = lp_node::NodeSolveRequest::default();
+                            settle_req.pivot_limit = solver::PivotLimit::new(chunk_pivots);
+                            settle_req.cutoff = lp_cutoff;
+                            settle_req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                            let settle_lp_before = worker.runtime.clock.spent_raw();
+                            lp_outcome = worker.relaxation.node_lp.solve_with_cancel(
+                                settle_req,
+                                &mut worker.runtime.clock,
+                                tables.cancel,
+                            )?;
+                            let settle_lp_spent = worker
+                                .runtime
+                                .clock
+                                .spent_raw()
+                                .saturating_sub(settle_lp_before);
+                            worker.pending.metrics.record_node_lp(settle_lp_spent);
+                            basis_polished = false;
+                        }
+                        prev_round_lb = next_lb;
+                    }
+                    lp_node::NodeOutcome::Infeasible { .. }
+                    | lp_node::NodeOutcome::Cutoff { .. } => {
+                        let summary = eval::fathom_round_outcome_summary(
+                            lp_re_spent,
+                            prev_round_lb.as_ref(),
+                            spec.shared.incumbent_bound,
+                        );
+                        worker.policies.cut_scheduler.finish_round(summary);
+                        break;
+                    }
+                    _ => {
+                        let summary = eval::build_round_outcome_summary(
+                            lp_re_spent,
+                            prev_round_lb.as_ref(),
+                            prev_round_lb.as_ref(),
+                            spec.shared.incumbent_bound,
+                            &spec.ctx.objective.cutoff_config,
+                        );
+                        worker.policies.cut_scheduler.finish_round(summary);
+                        break;
+                    }
+                }
             }
         }
     }

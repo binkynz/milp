@@ -29,12 +29,9 @@ use crate::metrics;
 use crate::node::{probe, pseudocost, trail};
 
 const FLOORING_MAGNITUDE_CAP: f64 = 9.0e15;
-const SHALLOW_PROBE_MULTIPLIER: u32 = 16;
 const MIN_NODE_PROBE_MULT: u32 = 2;
 const MAX_NODE_PROBE_MULT: u32 = 8;
 const FIXED_HIGH_SHARE_FACTOR: u64 = 4;
-const ADAPTIVE_SB_SHARE_ABORT_FACTOR: u64 = 3;
-const SHALLOW_LOOKAHEAD_CAP_DEPTH: u32 = 2;
 const MID_LOOKAHEAD_MIN_DEPTH: u32 = 3;
 const MID_LOOKAHEAD_MAX_DEPTH: u32 = 5;
 const MIN_SHALLOW_LOOKAHEAD: u32 = 2;
@@ -44,10 +41,9 @@ const TARGET_LP_DIVISOR: u64 = 4;
 const PPM_CUBE_SCALE: u128 = 1_000_000_000_000;
 const RELIABLE_DISCOUNT_NUM: u64 = 3;
 const RELIABLE_DISCOUNT_DEN: u64 = 4;
-const SHALLOW_LOOKAHEAD_BLEND_NUM: u64 = 3;
-const SHALLOW_LOOKAHEAD_BLEND_DEN: u64 = 4;
 const PROBE_CAP_MULTIPLIER: u32 = 2;
 const FALLBACK_PROBE_BATCH_CAP: usize = 8;
+const MAX_STREAK_WORK_SHIFT: u32 = 8;
 
 /// Candidate integer variable split `x <= below` vs `x >= below + 1`.
 #[non_exhaustive]
@@ -153,17 +149,92 @@ pub struct BranchBudget {
     pub max_probes: u32,
     /// Simplex pivot limit per child probe.
     pub probe_pivots: u32,
+    /// Deterministic per-node probe work ceiling (`0` defers to `cfg.probing.budget.work`).
+    pub work_cap: u64,
 }
 
 impl BranchBudget {
-    /// Creates a [`BranchBudget`].
+    /// Creates a [`BranchBudget`] with `work_cap = 0` (deferring work cap to configuration).
     #[must_use]
     pub const fn new(lookahead: u32, max_probes: u32, probe_pivots: u32) -> Self {
         Self {
             lookahead,
             max_probes,
             probe_pivots,
+            work_cap: 0,
         }
+    }
+
+    /// Sets the deterministic per-node strong-branching probe work cap.
+    #[must_use]
+    pub const fn with_work_cap(mut self, work_cap: u64) -> Self {
+        self.work_cap = work_cap;
+        self
+    }
+
+    /// Returns a zeroed [`BranchBudget`] that disables strong-branching lookahead probes.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            lookahead: 0,
+            max_probes: 0,
+            probe_pivots: 0,
+            work_cap: 0,
+        }
+    }
+}
+
+/// Inputs used by [`BranchScheduler::budget_for_node`] to compute strong-branching limits.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BranchBudgetContext {
+    /// Decision depth of the node (`0` at the root).
+    pub depth: u32,
+    /// Fraction (in PPM) of fractional integer variables with reliable pseudocosts.
+    pub reliable_ppm: u64,
+    /// Cumulative strong-branching deterministic work spent so far.
+    pub sb_ticks: u64,
+    /// Cumulative LP relaxation deterministic work spent so far.
+    pub effective_lp_ticks: u64,
+    /// Deterministic processed node count at this decision point.
+    pub nodes_processed: u64,
+    /// Consecutive strong-branching rounds with zero dual objective gain.
+    pub zero_gain_streak: u32,
+    /// Whether cross-node zero-gain cooldown is active at `nodes_processed`.
+    pub in_cooldown: bool,
+}
+
+impl BranchBudgetContext {
+    /// Creates a budget context without cross-node zero-gain backoff history.
+    #[must_use]
+    pub const fn new(
+        depth: u32,
+        reliable_ppm: u64,
+        sb_ticks: u64,
+        effective_lp_ticks: u64,
+    ) -> Self {
+        Self {
+            depth,
+            reliable_ppm,
+            sb_ticks,
+            effective_lp_ticks,
+            nodes_processed: 0,
+            zero_gain_streak: 0,
+            in_cooldown: false,
+        }
+    }
+
+    /// Attaches cross-node strong-branching backoff state at `nodes_processed`.
+    #[must_use]
+    pub const fn with_pseudocost_backoff(
+        mut self,
+        pseudocosts: &pseudocost::PseudocostTable,
+        nodes_processed: u64,
+    ) -> Self {
+        self.nodes_processed = nodes_processed;
+        self.zero_gain_streak = pseudocosts.sb_zero_gain_streak();
+        self.in_cooldown = pseudocosts.is_sb_in_cooldown(nodes_processed);
+        self
     }
 }
 
@@ -192,6 +263,8 @@ pub struct BranchRequest<'a> {
     pub node_depth: u32,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a AtomicBool>,
+    /// Deterministic processed node count passed to zero-gain backoff updates.
+    pub nodes_processed: u64,
 }
 
 impl<'a> BranchRequest<'a> {
@@ -216,6 +289,7 @@ impl<'a> BranchRequest<'a> {
             trail: None,
             node_depth: 0,
             cancel: None,
+            nodes_processed: 0,
         }
     }
 
@@ -245,6 +319,13 @@ impl<'a> BranchRequest<'a> {
         self
     }
 
+    /// Records the deterministic processed-node count for cross-node backoff bookkeeping.
+    #[must_use]
+    pub const fn with_nodes_processed(mut self, nodes_processed: u64) -> Self {
+        self.nodes_processed = nodes_processed;
+        self
+    }
+
     /// Attaches parent-node [`trail::DomainTrail`] and `node_depth` for accurate LBD computation.
     #[must_use]
     pub const fn with_trail(
@@ -270,7 +351,7 @@ impl BranchScheduler {
         Self
     }
 
-    /// Computes effective lookahead, probe limit, and per-probe pivot budget for `depth`.
+    /// Computes the strong-branching probe budget without cross-node backoff history.
     #[must_use]
     pub fn budget_for_depth(
         &self,
@@ -280,39 +361,49 @@ impl BranchScheduler {
         sb_ticks: u64,
         effective_lp_ticks: u64,
     ) -> BranchBudget {
+        self.budget_for_node(
+            cfg,
+            BranchBudgetContext::new(depth, reliable_ppm, sb_ticks, effective_lp_ticks),
+        )
+    }
+
+    /// Computes lookahead, candidate, pivot, and work-unit strong-branching limits for a node.
+    #[must_use]
+    pub fn budget_for_node(
+        &self,
+        cfg: &config::BranchConfig,
+        ctx: BranchBudgetContext,
+    ) -> BranchBudget {
         let base_lookahead = cfg.lookahead.cap.get();
         if base_lookahead == 0 || cfg.probing.pivots.base.get() == 0 {
-            return BranchBudget {
-                lookahead: 0,
-                max_probes: 0,
-                probe_pivots: 0,
-            };
+            return BranchBudget::disabled();
         }
 
-        let probe_pivots = cfg
-            .probing
-            .pivots
-            .base
-            .get()
-            .clamp(cfg.probing.pivots.min.get(), cfg.probing.pivots.max.get());
+        if cfg.probing.backoff.enabled.is_on() && ctx.depth > 0 && ctx.in_cooldown {
+            return BranchBudget::disabled();
+        }
+
+        let probe_mult = if ctx.depth <= 1 {
+            cfg.probing.budget.shallow_probe_mult.get()
+        } else {
+            cfg.probing
+                .budget
+                .base_node_probes
+                .get()
+                .clamp(MIN_NODE_PROBE_MULT, MAX_NODE_PROBE_MULT)
+        };
+        if probe_mult == 0 {
+            return BranchBudget::disabled();
+        }
 
         if cfg.lookahead.schedule == types::LookaheadSchedule::Fixed {
-            let probe_mult = if depth <= 1 {
-                SHALLOW_PROBE_MULTIPLIER
-            } else {
-                cfg.probing
-                    .budget
-                    .base_node_probes
-                    .get()
-                    .clamp(MIN_NODE_PROBE_MULT, MAX_NODE_PROBE_MULT)
-            };
             let mut max_probes = base_lookahead.saturating_mul(probe_mult);
             if cfg.probing.budget.node_probe_cap == types::NodeProbeCapMode::DepthScaled
-                && depth >= 1
+                && ctx.depth >= 1
             {
                 let grain = cfg.probing.budget.base_node_probes.get().max(1);
-                let high_share =
-                    sb_ticks.saturating_mul(FIXED_HIGH_SHARE_FACTOR) > effective_lp_ticks.max(1);
+                let high_share = ctx.sb_ticks.saturating_mul(FIXED_HIGH_SHARE_FACTOR)
+                    > ctx.effective_lp_ticks.max(1);
                 let cap = if high_share {
                     grain
                 } else {
@@ -320,25 +411,25 @@ impl BranchScheduler {
                 };
                 max_probes = max_probes.min(cap);
             }
+            let (probe_pivots, work_cap) = compute_probe_limits(cfg, metrics::PPM_SCALE, ctx);
 
             return BranchBudget {
                 lookahead: base_lookahead,
                 max_probes,
                 probe_pivots,
+                work_cap,
             };
         }
 
-        if depth >= SHALLOW_LOOKAHEAD_CAP_DEPTH
-            && sb_ticks.saturating_mul(ADAPTIVE_SB_SHARE_ABORT_FACTOR) > effective_lp_ticks
+        let share_factor = u64::from(cfg.probing.budget.share_abort_factor.get());
+        if ctx.depth >= cfg.lookahead.share_abort_min_depth.get()
+            && share_factor > 0
+            && ctx.sb_ticks.saturating_mul(share_factor) > ctx.effective_lp_ticks
         {
-            return BranchBudget {
-                lookahead: 0,
-                max_probes: 0,
-                probe_pivots: 0,
-            };
+            return BranchBudget::disabled();
         }
 
-        let scheduled_lookahead = match depth {
+        let scheduled_lookahead = match ctx.depth {
             0 => base_lookahead,
             1 | 2 => (base_lookahead / 2)
                 .max(MIN_SHALLOW_LOOKAHEAD)
@@ -351,9 +442,9 @@ impl BranchScheduler {
 
         let half = u64::from(cfg.lookahead.depth_half_life.get().max(1));
         let depth_ppm =
-            metrics::PPM_SCALE.saturating_mul(half) / half.saturating_add(u64::from(depth));
-        let target_lp = (effective_lp_ticks / TARGET_LP_DIVISOR).max(1);
-        let actual_sb_ppm = sb_ticks.saturating_mul(metrics::PPM_SCALE) / target_lp;
+            metrics::PPM_SCALE.saturating_mul(half) / half.saturating_add(u64::from(ctx.depth));
+        let target_lp = (ctx.effective_lp_ticks / TARGET_LP_DIVISOR).max(1);
+        let actual_sb_ppm = ctx.sb_ticks.saturating_mul(metrics::PPM_SCALE) / target_lp;
         let min_scale = u64::from(cfg.probing.min_sb_scale_ppm.get());
         let share_ppm = if actual_sb_ppm <= metrics::PPM_SCALE {
             metrics::PPM_SCALE
@@ -361,7 +452,7 @@ impl BranchScheduler {
             (metrics::PPM_SCALE.saturating_mul(metrics::PPM_SCALE) / actual_sb_ppm).max(min_scale)
         };
         let rel_factor_ppm = metrics::PPM_SCALE.saturating_sub(
-            reliable_ppm.saturating_mul(RELIABLE_DISCOUNT_NUM) / RELIABLE_DISCOUNT_DEN,
+            ctx.reliable_ppm.saturating_mul(RELIABLE_DISCOUNT_NUM) / RELIABLE_DISCOUNT_DEN,
         );
         let combined_ppm =
             ((u128::from(depth_ppm) * u128::from(share_ppm) * u128::from(rel_factor_ppm))
@@ -369,25 +460,12 @@ impl BranchScheduler {
                 .clamp(u128::from(min_scale), u128::from(metrics::PPM_SCALE));
         let combined_u64 = u64::try_from(combined_ppm).unwrap_or(metrics::PPM_SCALE);
 
-        let lookahead_ppm = if depth <= 1 {
-            (combined_u64.saturating_mul(SHALLOW_LOOKAHEAD_BLEND_NUM) + metrics::PPM_SCALE)
-                / SHALLOW_LOOKAHEAD_BLEND_DEN
-        } else {
-            combined_u64
-        };
-        let eff_lookahead = probe::scale_nonzero(scheduled_lookahead, lookahead_ppm);
-        let probe_mult = if depth <= 1 {
-            SHALLOW_PROBE_MULTIPLIER
-        } else {
-            cfg.probing
-                .budget
-                .base_node_probes
-                .get()
-                .clamp(MIN_NODE_PROBE_MULT, MAX_NODE_PROBE_MULT)
-        };
+        let eff_lookahead = probe::scale_nonzero(scheduled_lookahead, combined_u64);
         let base_max_probes = eff_lookahead.saturating_mul(probe_mult);
         let mut max_probes = probe::scale_nonzero(base_max_probes, combined_u64);
-        if cfg.probing.budget.node_probe_cap == types::NodeProbeCapMode::DepthScaled && depth >= 1 {
+        if cfg.probing.budget.node_probe_cap == types::NodeProbeCapMode::DepthScaled
+            && ctx.depth >= 1
+        {
             let grain = cfg.probing.budget.base_node_probes.get().max(1);
             let cap = if actual_sb_ppm > metrics::PPM_SCALE {
                 grain
@@ -396,11 +474,13 @@ impl BranchScheduler {
             };
             max_probes = max_probes.min(cap);
         }
+        let (probe_pivots, work_cap) = compute_probe_limits(cfg, share_ppm, ctx);
 
         BranchBudget {
             lookahead: eff_lookahead,
             max_probes,
             probe_pivots,
+            work_cap,
         }
     }
 
@@ -532,4 +612,32 @@ impl BranchScheduler {
 
         self.probe_candidate_warm(lp, &mut session, candidate, req, clock)
     }
+}
+
+fn compute_probe_limits(
+    cfg: &config::BranchConfig,
+    share_ppm: u64,
+    ctx: BranchBudgetContext,
+) -> (u32, u64) {
+    let min_pivots = cfg.probing.pivots.min.get();
+    let max_pivots = cfg.probing.pivots.max.get().max(min_pivots);
+    let base_pivots = cfg.probing.pivots.base.get().clamp(min_pivots, max_pivots);
+    let base_work = cfg.probing.budget.work.get();
+    let min_work = cfg.probing.budget.min_work.get().min(base_work);
+    let scaled_work = u64::try_from(
+        (u128::from(base_work) * u128::from(share_ppm)) / u128::from(metrics::PPM_SCALE),
+    )
+    .unwrap_or(base_work);
+    let mut work_cap = scaled_work.clamp(min_work, base_work);
+    let mut probe_pivots = base_pivots;
+
+    if cfg.probing.backoff.enabled.is_on() && ctx.zero_gain_streak > 0 {
+        let shift = ctx.zero_gain_streak.min(MAX_STREAK_WORK_SHIFT);
+        let backoff_work = (base_work >> shift).clamp(min_work, base_work);
+        work_cap = work_cap.min(backoff_work);
+        let backoff_pivots = (base_pivots >> shift).clamp(min_pivots, max_pivots);
+        probe_pivots = probe_pivots.min(backoff_pivots);
+    }
+
+    (probe_pivots, work_cap)
 }

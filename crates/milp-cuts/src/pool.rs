@@ -180,6 +180,57 @@ impl PoolCounts {
     }
 }
 
+/// Lifecycle state recorded for one inherited base slot inside a worker [`CutPool`] overlay.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BaseSlotOverride {
+    /// Inherited coordinator pool slot index.
+    pub slot: row_origin::PoolRef,
+    /// Updated lifecycle state observed in the worker overlay.
+    pub life: CutLife,
+    /// LP age counter recorded in the worker overlay.
+    pub lp_age: settings::Age,
+    /// Pool age counter recorded in the worker overlay.
+    pub pool_age: settings::Age,
+    /// Whether the worker evicted this slot from overlay live storage.
+    pub evicted: bool,
+}
+
+/// Canonical sorted delta of inherited base slot lifecycle transitions from a worker [`CutPool`]
+/// overlay.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PoolDelta {
+    /// Inherited slot overrides ordered strictly by canonical [`row_origin::PoolRef`].
+    pub overrides: Vec<BaseSlotOverride>,
+}
+
+impl PoolDelta {
+    /// Creates an empty [`PoolDelta`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when no inherited base slots were modified.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.overrides.is_empty()
+    }
+}
+
+/// Summary returned by [`CutPool::merge_overlay_deltas`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OverlayMergeOutcome {
+    /// `true` when at least one pool slot crossed between LP-active and inactive/evicted state.
+    pub active_set_changed: bool,
+    /// `true` when any pool slot metadata (ages, lifecycle, or eviction) changed on the coordinator.
+    pub metadata_changed: bool,
+}
+
 /// Immutable problem, LP point, and validity scope inputs for [`SelectionRequest`].
 #[non_exhaustive]
 pub struct SelectionTarget<'a> {
@@ -448,6 +499,88 @@ impl CutPool {
             .filter(|&(_, ov)| ov.evicted || !ov.life.is_active_in_lp())
             .map(|(&slot, _)| row_origin::RowRef::Pool(row_origin::PoolRef::new(slot)))
             .collect()
+    }
+
+    /// Returns `true` when `pref` belongs to the immutable coordinator base snapshot rather than
+    /// slots newly minted inside this pool overlay.
+    #[must_use]
+    pub const fn is_inherited_slot(&self, pref: row_origin::PoolRef) -> bool {
+        pref.get() < self.base_next_slot
+    }
+
+    /// Exports canonical per-slot lifecycle transitions performed on inherited base slots inside
+    /// this overlay.
+    #[must_use]
+    pub fn overlay_delta(&self) -> PoolDelta {
+        let overrides = self
+            .base_overrides
+            .iter()
+            .map(|(&slot, ov)| BaseSlotOverride {
+                slot: row_origin::PoolRef::new(slot),
+                life: ov.life,
+                lp_age: ov.lp_age,
+                pool_age: ov.pool_age,
+                evicted: ov.evicted,
+            })
+            .collect();
+
+        PoolDelta { overrides }
+    }
+
+    /// Deterministically reconciles worker [`PoolDelta`] batches into this coordinator [`CutPool`].
+    pub fn merge_overlay_deltas(&mut self, deltas: &[PoolDelta]) -> OverlayMergeOutcome {
+        let mut merged: BTreeMap<u32, (CutLife, settings::Age, settings::Age, BaseSlotOverride)> =
+            BTreeMap::new();
+
+        for delta in deltas {
+            for &cand in &delta.overrides {
+                let slot = cand.slot.get();
+                if let Some((pre_life, _, _, existing)) = merged.get_mut(&slot) {
+                    if prefer_overlay_override(*pre_life, existing, &cand) {
+                        *existing = cand;
+                    }
+                    continue;
+                }
+                let Some(meta) = self.slot_meta(cand.slot) else {
+                    continue;
+                };
+                if meta.life == CutLife::Sticky {
+                    continue;
+                }
+                merged.insert(slot, (meta.life, meta.lp_age, meta.pool_age, cand));
+            }
+        }
+
+        let mut outcome = OverlayMergeOutcome::default();
+        for (slot, (pre_life, pre_lp_age, pre_pool_age, ov)) in merged {
+            let pref = row_origin::PoolRef::new(slot);
+            if ov.evicted {
+                if self.evict_record(pref) {
+                    outcome.metadata_changed = true;
+                    if pre_life.is_active_in_lp() {
+                        outcome.active_set_changed = true;
+                    }
+                }
+                continue;
+            }
+            if ov.life == pre_life && ov.lp_age == pre_lp_age && ov.pool_age == pre_pool_age {
+                continue;
+            }
+            self.set_slot_state(pref, ov.life, ov.lp_age, ov.pool_age);
+            outcome.metadata_changed = true;
+            let was_active = pre_life.is_active_in_lp();
+            let now_active = ov.life.is_active_in_lp();
+            if was_active != now_active {
+                outcome.active_set_changed = true;
+                if was_active {
+                    self.counts.parked = self.counts.parked.saturating_add(1);
+                } else {
+                    self.counts.reoffered = self.counts.reoffered.saturating_add(1);
+                }
+            }
+        }
+
+        outcome
     }
 
     /// Selects efficacious, distinct, orthogonal cuts valid at `(req.level, req.lineage)`,
@@ -804,6 +937,58 @@ impl CutPool {
     }
 }
 
+fn overlay_transition_rank(pre_life: CutLife, ov: &BaseSlotOverride) -> u8 {
+    if pre_life.is_active_in_lp() {
+        if ov.evicted {
+            return 4;
+        }
+        return match ov.life {
+            CutLife::Retired | CutLife::Evicted => 3,
+            CutLife::Refused => 2,
+            CutLife::Pooled => 1,
+            CutLife::ActiveInLp | CutLife::Dominated | CutLife::Sticky => 0,
+        };
+    }
+
+    if pre_life.is_pooled_or_parked() {
+        if !ov.evicted && ov.life.is_active_in_lp() {
+            return 4;
+        }
+        if ov.evicted {
+            return 3;
+        }
+        return match ov.life {
+            CutLife::Retired | CutLife::Evicted => 2,
+            CutLife::Pooled => 1,
+            CutLife::Refused => 0,
+            CutLife::ActiveInLp | CutLife::Dominated | CutLife::Sticky => 4,
+        };
+    }
+
+    u8::from(ov.evicted)
+}
+
+fn prefer_overlay_override(
+    pre_life: CutLife,
+    existing: &BaseSlotOverride,
+    incoming: &BaseSlotOverride,
+) -> bool {
+    let rank_in = overlay_transition_rank(pre_life, incoming);
+    let rank_ex = overlay_transition_rank(pre_life, existing);
+    if rank_in != rank_ex {
+        return rank_in > rank_ex;
+    }
+
+    if pre_life.is_active_in_lp() && !incoming.evicted && incoming.life.is_active_in_lp() {
+        return incoming.lp_age.get() > existing.lp_age.get();
+    }
+    if pre_life.is_pooled_or_parked() && !incoming.evicted && incoming.life == CutLife::Pooled {
+        return incoming.pool_age.get() > existing.pool_age.get();
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::model::{builder, column, level};
@@ -892,5 +1077,92 @@ mod tests {
         let updated = cut_pool.get(pref).unwrap();
         assert_eq!(updated.life(), pool::CutLife::ActiveInLp);
         assert_eq!(updated.lp_age(), settings::Age::default());
+    }
+
+    #[test]
+    fn overlay_delta_merges_parking_and_reoffer_deterministically() {
+        use std::sync::Arc;
+
+        let mut pb = builder::Builder::new();
+        let x = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let obj0 = pb.objective(vec![(x, 1)]).unwrap();
+        let l0 = pb
+            .level(level::Level::new(
+                obj0,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = pb.build();
+
+        let cut = cut::Cut::new(
+            vec![(x, 1), (y, 1)],
+            1,
+            cut::SeparatorSlot::Knapsack,
+            cut::CutProof::combined(
+                problem.validity(),
+                cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+            ),
+        )
+        .unwrap();
+
+        let mut coordinator = pool::CutPool::new();
+        let rref = coordinator.commit_cut_dedup(cut, None, 0).unwrap();
+        let pref = rref.pool().unwrap();
+        assert!(!coordinator.is_inherited_slot(pref));
+
+        // Worker 0 ages the cut, Worker 1 parks it -> Pooled wins deterministically.
+        let base_arc = Arc::new(coordinator.clone());
+        let mut ov0 = pool::CutPool::fork_overlay(Arc::clone(&base_arc));
+        let mut ov1 = pool::CutPool::fork_overlay(base_arc);
+        assert!(ov0.is_inherited_slot(pref));
+        ov0.set_slot_state(
+            pref,
+            pool::CutLife::ActiveInLp,
+            settings::Age::new(2),
+            settings::Age::default(),
+        );
+        ov1.set_slot_state(
+            pref,
+            pool::CutLife::Pooled,
+            settings::Age::default(),
+            settings::Age::new(0),
+        );
+        assert_eq!(ov1.parked_base_refs(), vec![rref]);
+
+        let merge_park =
+            coordinator.merge_overlay_deltas(&[ov0.overlay_delta(), ov1.overlay_delta()]);
+        assert!(merge_park.active_set_changed);
+        assert!(merge_park.metadata_changed);
+        assert!(coordinator.active_cuts_valid_at(l0, None).is_empty());
+        assert_eq!(coordinator.get(pref).unwrap().life(), pool::CutLife::Pooled);
+        assert_eq!(coordinator.counts().parked, 1);
+
+        // Next epoch: Worker 0 only ages pool_age, Worker 1 re-offers Pooled -> ActiveInLp wins.
+        let parked_arc = Arc::new(coordinator.clone());
+        let mut ov2 = pool::CutPool::fork_overlay(Arc::clone(&parked_arc));
+        let mut ov3 = pool::CutPool::fork_overlay(parked_arc);
+        ov2.set_slot_state(
+            pref,
+            pool::CutLife::Pooled,
+            settings::Age::default(),
+            settings::Age::new(3),
+        );
+        assert!(ov3.reactivate_pooled(pref).is_some());
+
+        let merge_reoffer =
+            coordinator.merge_overlay_deltas(&[ov2.overlay_delta(), ov3.overlay_delta()]);
+        assert!(merge_reoffer.active_set_changed);
+        assert!(merge_reoffer.metadata_changed);
+        assert_eq!(coordinator.active_cuts_valid_at(l0, None).len(), 1);
+        assert_eq!(
+            coordinator.get(pref).unwrap().life(),
+            pool::CutLife::ActiveInLp
+        );
+        assert_eq!(coordinator.counts().reoffered, 1);
     }
 }

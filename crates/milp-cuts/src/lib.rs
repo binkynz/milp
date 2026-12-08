@@ -73,8 +73,11 @@ const _: fn() = || {
     assert_send_sync::<cut::CutProof>();
     assert_send_sync::<cut::CutError>();
     assert_send_sync::<cut::SeparatorSlot>();
+    assert_send_sync::<pool::BaseSlotOverride>();
     assert_send_sync::<pool::CutPool>();
     assert_send_sync::<pool::LocalCutStore>();
+    assert_send_sync::<pool::OverlayMergeOutcome>();
+    assert_send_sync::<pool::PoolDelta>();
     assert_send_sync::<pool::PoolSelection>();
     assert_send_sync::<scheduler::CutScheduler>();
     assert_send_sync::<scheduler::WorkerCutSnapshot>();

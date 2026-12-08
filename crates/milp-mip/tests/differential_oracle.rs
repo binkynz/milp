@@ -84,9 +84,12 @@ fn maximal_config(workers: u16, seed: u64) -> config::EngineConfig {
     cfg.relaxation.cuts.policy.enabled = types::FeatureSwitch::On;
     cfg.relaxation.cuts.policy.family_bits = all_cut_family_bits();
     cfg.relaxation.cuts.policy.family_boost = types::CutFamilyBoost::Adaptive {
-        compact_row_limit: 128,
+        compact_row_limit: 512,
         wide_col_min: 10_000,
         wide_row_limit: 2_000,
+        flow_row_limit: 2_500,
+        flow_col_limit: 10_000,
+        implied_col_limit: 20_000,
         cglp_row_limit: 1_024,
         cglp_col_limit: 4_096,
         cglp_root_stall_rounds: 1,

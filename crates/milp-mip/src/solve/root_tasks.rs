@@ -10,6 +10,7 @@
 //!   Programming 104(1):91-104.
 
 use milp_core::{clock, domain};
+use milp_exact::number;
 use milp_lp::basis;
 
 use crate::config::types;
@@ -101,6 +102,22 @@ pub(crate) const fn heur_outcome(
     }
 }
 
+pub(crate) fn strict_heur_outcome(
+    found_incumbent: Option<&state::IncumbentState>,
+    prev_bound: Option<&number::Rational>,
+    emission: CandidateEmission,
+) -> heuristics::HeuristicOutcome {
+    let strictly_better = found_incumbent
+        .is_some_and(|inc| prev_bound.is_none_or(|b| inc.candidate.active_value < *b));
+    if strictly_better {
+        heuristics::HeuristicOutcome::FoundIncumbent
+    } else if matches!(emission, CandidateEmission::Produced) {
+        heuristics::HeuristicOutcome::ProducedCandidate
+    } else {
+        heuristics::HeuristicOutcome::NoProgress
+    }
+}
+
 pub(crate) fn record_slot_heur_delta(
     delta: &mut heuristics::HeuristicDelta,
     hid: heuristics::HeuristicId,
@@ -109,7 +126,29 @@ pub(crate) fn record_slot_heur_delta(
     outcome: heuristics::HeuristicOutcome,
 ) {
     if let Some(dst) = delta.ledgers.get_mut(hid.index()) {
-        dst.record(elapsed_raw, lp_raw, outcome);
+        dst.record_in_stage(
+            heuristics::ExecutionStage::Root,
+            elapsed_raw,
+            lp_raw,
+            outcome,
+        );
+    }
+}
+
+pub(crate) fn record_tree_slot_heur_delta(
+    delta: &mut heuristics::HeuristicDelta,
+    hid: heuristics::HeuristicId,
+    elapsed_raw: u64,
+    lp_raw: u64,
+    outcome: heuristics::HeuristicOutcome,
+) {
+    if let Some(dst) = delta.ledgers.get_mut(hid.index()) {
+        dst.record_in_stage(
+            heuristics::ExecutionStage::Tree,
+            elapsed_raw,
+            lp_raw,
+            outcome,
+        );
     }
 }
 

@@ -76,13 +76,17 @@ pub(crate) fn run_pre_lp_first_point(
         let sp = frame.finish();
         (res, sp)
     };
-    let (jump_out, spent, sub_inc_opt, sub_spent) = if limit_frame.is_expired() {
-        (primal::LpFreeOutcome::NoPoint, 0_u64, None, 0_u64)
+    let (jump_out, spent, sub_inc_opt, sub_spent, sub_lp_spent) = if limit_frame.is_expired() {
+        (primal::LpFreeOutcome::NoPoint, 0_u64, None, 0_u64, 0_u64)
     } else {
         match lock_res {
-            lock_fixing::LockFixingOutcome::Candidate(cand) => {
-                (primal::LpFreeOutcome::Candidate(cand), 0_u64, None, 0_u64)
-            }
+            lock_fixing::LockFixingOutcome::Candidate(cand) => (
+                primal::LpFreeOutcome::Candidate(cand),
+                0_u64,
+                None,
+                0_u64,
+                0_u64,
+            ),
             lock_fixing::LockFixingOutcome::Partial {
                 seed: seed_vals,
                 fixed,
@@ -90,6 +94,7 @@ pub(crate) fn run_pre_lp_first_point(
             } => {
                 let mut sub_found = None;
                 let mut sub_used = 0_u64;
+                let mut sub_lp_used = 0_u64;
                 if free_integers > 0
                     && fixed.len().saturating_mul(2) >= free_integers
                     && !fixed.is_empty()
@@ -115,7 +120,7 @@ pub(crate) fn run_pre_lp_first_point(
                             cancel_atomic,
                         );
                         let (_, sub_lp) = sub_mark.finish(limit_frame.clock_mut());
-                        let _ = sub_lp;
+                        sub_lp_used = sub_lp;
                         sub_used = match sub_out {
                             submip::SubMipStepOutcome::Found {
                                 point: pt,
@@ -137,9 +142,16 @@ pub(crate) fn run_pre_lp_first_point(
                         0_u64,
                         None,
                         sub_used,
+                        sub_lp_used,
                     )
                 } else if limit_frame.is_expired() {
-                    (primal::LpFreeOutcome::NoPoint, 0_u64, None, sub_used)
+                    (
+                        primal::LpFreeOutcome::NoPoint,
+                        0_u64,
+                        None,
+                        sub_used,
+                        sub_lp_used,
+                    )
                 } else {
                     let jump_cfg = jump::JumpConfig {
                         idle_limit: nnz.saturating_mul(64).clamp(
@@ -169,7 +181,7 @@ pub(crate) fn run_pre_lp_first_point(
                     let mut frame = limit_frame.push_frame(budget);
                     let out = jump::FeasibilityJump::new().run(&freq, &mut rt.rng, &mut frame);
                     let sp = frame.finish();
-                    (out, sp, None, sub_used)
+                    (out, sp, None, sub_used, sub_lp_used)
                 }
             }
         }
@@ -204,10 +216,11 @@ pub(crate) fn run_pre_lp_first_point(
         .metrics
         .record_phase(metrics::Phase::RootHeuristics, lock_spent);
     if sub_spent > 0 {
-        slot.state
-            .pending
-            .metrics
-            .record_phase(metrics::Phase::SubMip, sub_spent);
+        slot.state.pending.metrics.record_heur_split(
+            metrics::Phase::SubMip,
+            sub_spent,
+            sub_lp_spent,
+        );
     }
     if spent > 0 {
         slot.state

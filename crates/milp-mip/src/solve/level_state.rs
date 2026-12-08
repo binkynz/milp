@@ -83,6 +83,10 @@ impl SharedArcCache {
         self.cuts.cuts_rev = self.cuts.cuts_rev.saturating_add(1);
     }
 
+    pub(crate) fn refresh_pool_metadata(&mut self, shared: &state::SharedState) {
+        self.cuts.cut_pool = Arc::new(shared.cuts.cut_pool.clone());
+    }
+
     pub(crate) fn refresh_clauses(&mut self, shared: &state::SharedState) {
         self.learning.conflict_clauses = Arc::new(shared.cuts.conflict_clauses.clone());
         self.learning.clauses_rev = self.learning.clauses_rev.saturating_add(1);

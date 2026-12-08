@@ -279,7 +279,12 @@ impl SubMipSession {
                     slice_mode: node::SliceMode::Whole,
                     tree_cuts: node::TreeCutsMode::Off,
                     effective_cut_families: 0,
-                    single_work_remaining: None,
+                    single_work_remaining: Some(
+                        self.budget
+                            .total_budget_raw
+                            .saturating_sub(self.budget.total_spent_raw)
+                            .max(1),
+                    ),
                 },
             };
             let mut tables = node::NodeSolveTables {
@@ -324,11 +329,7 @@ impl SubMipSession {
                 },
             );
             let epoch_out = self.state.worker.flush_epoch_output();
-            if !epoch_out.learning.pseudocosts.observations.is_empty()
-                || !epoch_out.learning.pseudocosts.conflict_bumps.is_empty()
-                || !epoch_out.learning.pseudocosts.closures.is_empty()
-                || !epoch_out.learning.pseudocosts.inferences.is_empty()
-            {
+            if !epoch_out.learning.pseudocosts.is_empty() {
                 self.state
                     .tables
                     .pseudocosts

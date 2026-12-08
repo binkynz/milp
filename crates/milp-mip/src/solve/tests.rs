@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use milp_core::clock;
 use milp_core::domain;
-#[cfg(feature = "vipr")]
 use milp_core::exec;
 use milp_core::model::{builder, column, level, problem, row};
 use milp_core::row_origin;
@@ -1188,6 +1187,94 @@ fn subtree_cut_cleanup_deactivates_sibling_cuts_and_sync_retains_existing_pool_r
     );
 }
 
+#[test]
+fn sync_worker_cuts_keeps_parked_and_evicted_globals_inactive() {
+    let (prob, lvl, [x, _, _]) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let cfg = Arc::new(config::EngineConfig::default());
+
+    let mut cut_pool = pool::CutPool::new();
+    let global_cut = cut::Cut::new(
+        vec![(x, 1)],
+        1,
+        cut::SeparatorSlot::Mir,
+        cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        ),
+    )
+    .unwrap();
+    let global_rref = cut_pool.commit_cut(global_cut.clone(), None, 0).unwrap();
+
+    let n_left = space_node::NodeId::new(0, 1);
+    let lin_left = space_node::Lineage::root(n_left);
+    let ws = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg).unwrap();
+    let mut slot = barrier::WorkerSlot::new(ws);
+    slot.state
+        .relaxation
+        .node_lp
+        .append_cut(
+            global_cut.terms(),
+            global_cut.upper(),
+            global_cut.validity(),
+            global_rref,
+        )
+        .unwrap();
+
+    // Simulate worker aging/parking the global cut in its LP and marking it locally deactivated.
+    slot.state
+        .relaxation
+        .node_lp
+        .deactivate_cuts(&[global_rref])
+        .unwrap();
+    slot.cuts.locally_deactivated_globals.push(global_rref);
+
+    // Even while still present in `shared_cuts` across a new `cuts_rev`, it stays inactive.
+    super::node_tasks::sync_worker_cuts(
+        &mut slot,
+        lvl,
+        &[(global_rref, global_cut.clone())],
+        1,
+        &lin_left,
+    )
+    .unwrap();
+    assert_eq!(
+        slot.state
+            .relaxation
+            .node_lp
+            .is_cut_deactivated(global_rref),
+        Some(true),
+        "locally parked global cut must remain deactivated even if still in shared_cuts"
+    );
+    assert_eq!(slot.cuts.locally_deactivated_globals, vec![global_rref]);
+
+    // Once coordinator drops the cut from `shared_cuts` and bumps `cuts_rev`, local tracking clears.
+    super::node_tasks::sync_worker_cuts(&mut slot, lvl, &[], 2, &lin_left).unwrap();
+    assert!(
+        slot.cuts.locally_deactivated_globals.is_empty(),
+        "stale local parking marker must clear once coordinator drops the cut from shared_cuts"
+    );
+
+    // Later coordinator re-offer in `shared_cuts` reactivates the global cut cleanly.
+    super::node_tasks::sync_worker_cuts(&mut slot, lvl, &[(global_rref, global_cut)], 3, &lin_left)
+        .unwrap();
+    assert_eq!(
+        slot.state
+            .relaxation
+            .node_lp
+            .is_cut_deactivated(global_rref),
+        Some(false),
+        "re-offered global cut must reactivate after coordinator re-adds it"
+    );
+}
+
 fn two_level_knapsack_with_incumbent(
     level0_rule: level::Rule,
 ) -> (
@@ -1611,4 +1698,102 @@ fn root_dual_polish_closes_non_dyadic_mixed_problem_at_root() {
         Some(&number::Rational::from(-299))
     );
     assert_eq!(outcome.metrics.tree.nodes.processed, 0);
+}
+
+#[test]
+fn barrier_inline_node_resets_stale_heur_delta_between_nodes() {
+    let (prob, lvl, [x, y, z]) = three_var_fractional_problem();
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&prob),
+        Arc::clone(&prob),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let cfg = Arc::new(config::EngineConfig::default());
+
+    let shared_state = state::SharedState::new(prob.columns().len(), &cfg);
+    let mut cache = level_state::SharedArcCache::new(&shared_state);
+    cache.refresh_cuts(&shared_state, lvl);
+
+    let mut runner = barrier::BarrierRunner::new(
+        exec::Execution::Inline,
+        exec::SolveId::new(1),
+        &ctx,
+        0,
+        &cfg,
+    )
+    .unwrap();
+    if let Some(slot_arc) = runner.slots.first() {
+        let mut slot = slot_arc.lock().unwrap();
+        if let Some(l) = slot
+            .heur_delta
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Diving.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                12_345,
+                100,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+    }
+
+    let root_node = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        f64::NEG_INFINITY,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let view = barrier::NodeEpochView {
+        env: barrier::EpochEnvView {
+            ctx: &ctx,
+            cfg: &cfg,
+            cancel: None,
+            single_work_remaining: None,
+            concurrency: barrier::EpochConcurrency::Inline,
+        },
+        snapshot: barrier::EpochSnapshotView {
+            committed_mem_bytes: 0,
+            metrics: &shared_state.metrics,
+            incumbent_bound: None,
+            incumbent_values: None,
+            pseudocosts: &shared_state.tree.pseudocosts,
+            conflict_clauses: &shared_state.cuts.conflict_clauses,
+            clauses_rev: cache.learning.clauses_rev,
+            global_fixings: &shared_state.tree.global_fixings,
+            root_primals: None,
+        },
+        cuts: barrier::EpochCutView {
+            pool: &cache.cuts.cut_pool,
+            cut_scheduler: &shared_state.cuts.cut_scheduler,
+            shared: &cache.cuts.shared_cuts,
+            rev: cache.cuts.cuts_rev,
+            effective_node_cuts: 0,
+        },
+        policy: barrier::EpochPolicyView {
+            allow_shallow_sb: schedule::ShallowSbDirective::Disabled,
+            heur_mgr: &heuristics::HeuristicManager::new(),
+            dive_strategy: dive::DiveStrategy::Fractional,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        },
+    };
+    let out = runner
+        .run_inline_node(&view, root_node, schedule::NodeTaskOptions::default())
+        .unwrap();
+    let diving = out
+        .heuristics
+        .heur_delta
+        .ledgers
+        .get(heuristics::HeuristicId::Diving.index())
+        .expect("diving ledger present");
+    assert_eq!(diving.counts.tree_calls, 0);
+    assert_eq!(diving.work.tree_work_raw, 0);
+    let _ = (x, y, z, &mut runner);
 }

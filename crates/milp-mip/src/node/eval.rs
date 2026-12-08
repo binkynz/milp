@@ -2,10 +2,12 @@
 
 use std::sync::atomic::AtomicBool;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::clock;
 use milp_core::model::{column, level, problem, row};
 use milp_core::space::{lazy, point, validity};
-use milp_cuts::cut;
+use milp_cuts::{cut, scheduler};
 use milp_exact::number;
 use milp_lp::{basis, completion, node as lp_node, solver};
 use milp_presolve::postsolve;
@@ -174,10 +176,33 @@ pub(crate) fn fallback_or_pause_node(
     }
 }
 
-/// Evaluates an integral/reduced candidate against `ctx` and optional `incumbent_bound`.
+/// Evaluates an integral/reduced candidate against `ctx` and optional `incumbent_bound` using
+/// [`candidate::CutoffRule::AtMost`].
 pub(crate) fn evaluate_candidate_with_limit(
     ctx: &state::LevelContext,
     incumbent_bound: Option<&number::Rational>,
+    cand: candidate::CandidatePoint,
+    pivot_limit: Option<solver::PivotLimit>,
+    work_clock: &mut clock::WorkClock,
+    cancel: Option<&AtomicBool>,
+) -> node::CandidateCheckResult {
+    evaluate_candidate_with_rule(
+        ctx,
+        incumbent_bound,
+        candidate::CutoffRule::AtMost,
+        cand,
+        pivot_limit,
+        work_clock,
+        cancel,
+    )
+}
+
+/// Evaluates an integral/reduced candidate against `ctx` and optional `incumbent_bound` with an
+/// explicit [`candidate::CutoffRule`].
+pub(crate) fn evaluate_candidate_with_rule(
+    ctx: &state::LevelContext,
+    incumbent_bound: Option<&number::Rational>,
+    cutoff_rule: candidate::CutoffRule,
     cand: candidate::CandidatePoint,
     pivot_limit: Option<solver::PivotLimit>,
     work_clock: &mut clock::WorkClock,
@@ -196,7 +221,7 @@ pub(crate) fn evaluate_candidate_with_limit(
         eval_ctx = eval_ctx.with_raw(rm, rs);
     }
     if let Some(inc) = incumbent_bound {
-        eval_ctx = eval_ctx.with_cutoff(inc.clone(), candidate::CutoffRule::AtMost);
+        eval_ctx = eval_ctx.with_cutoff(inc.clone(), cutoff_rule);
     }
     match candidate::CandidateEvaluator::new().evaluate(&eval_ctx, cand, work_clock) {
         candidate::EvaluationOutcome::Accepted {
@@ -427,4 +452,83 @@ pub(crate) fn is_bound_dominated(
         },
         _ => false,
     }
+}
+
+/// Computes positive float magnitude estimate of the active incumbent-dual gap for cut scheduler
+/// reward normalization (steering only).
+#[must_use]
+pub(crate) fn reference_gap_estimate(
+    lower_bound: Option<&number::Rational>,
+    incumbent: Option<&number::Rational>,
+) -> f64 {
+    let raw = match (incumbent, lower_bound) {
+        (Some(inc), Some(lb)) if inc > lb => (inc.clone() - lb.clone())
+            .to_big_rational()
+            .to_f64()
+            .unwrap_or(1.0)
+            .abs(),
+        (_, Some(lb)) => lb.to_big_rational().to_f64().unwrap_or(1.0).abs(),
+        (Some(inc), None) => inc.to_big_rational().to_f64().unwrap_or(1.0).abs(),
+        (None, None) => 1.0,
+    };
+    if raw.is_finite() && raw > 1.0 {
+        raw
+    } else {
+        1.0
+    }
+}
+
+/// Builds a [`scheduler::RoundOutcomeSummary`] from exact pre/post-round bounds (steering only).
+#[must_use]
+pub(crate) fn build_round_outcome_summary(
+    lp_work: u64,
+    prev_lb: Option<&number::Rational>,
+    new_lb: Option<&number::Rational>,
+    incumbent: Option<&number::Rational>,
+    cutoff_config: &state::LevelCutoffConfig,
+) -> scheduler::RoundOutcomeSummary {
+    let reference_gap = reference_gap_estimate(prev_lb.or(new_lb), incumbent);
+    let improved = match (prev_lb, new_lb) {
+        (Some(prev), Some(next)) => next > prev,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let dual_bound_delta = if improved {
+        match (prev_lb, new_lb) {
+            (Some(prev), Some(next)) => (next.clone() - prev.clone())
+                .to_big_rational()
+                .to_f64()
+                .unwrap_or(0.0)
+                .max(0.0),
+            (None, Some(_)) => 1.0,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let grid_step = if improved && cutoff_config.grid.is_some() {
+        scheduler::GridStep::Stepped
+    } else {
+        scheduler::GridStep::None
+    };
+
+    scheduler::RoundOutcomeSummary::new(lp_work, dual_bound_delta, reference_gap, grid_step)
+}
+
+/// Builds a [`scheduler::RoundOutcomeSummary`] crediting full node-fathom progress when cuts
+/// close an LP relaxation via infeasibility or cutoff dominance.
+#[must_use]
+pub(crate) fn fathom_round_outcome_summary(
+    lp_work: u64,
+    prev_lb: Option<&number::Rational>,
+    incumbent: Option<&number::Rational>,
+) -> scheduler::RoundOutcomeSummary {
+    let reference_gap = reference_gap_estimate(prev_lb, incumbent);
+
+    scheduler::RoundOutcomeSummary::new(
+        lp_work,
+        reference_gap,
+        reference_gap,
+        scheduler::GridStep::Stepped,
+    )
 }

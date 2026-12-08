@@ -17,14 +17,13 @@ use milp_core::model::{builder, column, level, problem, row};
 use milp_core::{clock, domain, raw};
 use milp_lp::{node as lp_node, solver};
 
+use crate::config;
 use crate::primal;
 
-const INITIAL_LP_PIVOT_CAP: u32 = 5_000;
-const COMPLETION_LP_PIVOT_CAP: u32 = 1_000;
-const PROJECTION_LP_PIVOT_CAP: u32 = 2_000;
-const BLENDED_DIST_WEIGHT: i64 = 1_000;
-const UNBLENDED_DIST_WEIGHT: i64 = 1;
+const COMPLETION_REL_FEAS_TOL: f64 = 1e-4;
+const BLEND_SCALE_DENOM: u64 = 1_000_000;
 const BLEND_PPM_PER_WEIGHT: u64 = 1_000;
+const UNBLENDED_DIST_WEIGHT: i64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PumpStageScope {
@@ -46,6 +45,33 @@ pub(super) struct ProjectionSpec<'a> {
     pub(super) costs: &'a [i64],
     pub(super) blend_share_ppm: u64,
     pub(super) scope: PumpStageScope,
+    pub(super) pivots: &'a config::PumpPivotConfig,
+}
+
+fn adaptive_projection_pivots(
+    problem: &problem::MipProblem,
+    pivots: &config::PumpPivotConfig,
+) -> u32 {
+    let min_p = pivots.projection_min.get();
+    let max_p = pivots.projection_max.get().max(min_p);
+    let row_based = problem.rows().len().saturating_mul(2);
+    let col_based = problem.columns().len() / 8;
+    u32::try_from(row_based.max(col_based))
+        .unwrap_or(max_p)
+        .clamp(min_p, max_p)
+}
+
+fn adaptive_completion_pivots(
+    problem: &problem::MipProblem,
+    pivots: &config::PumpPivotConfig,
+) -> u32 {
+    let min_p = pivots.completion_min.get();
+    let max_p = pivots.completion_max.get().max(min_p);
+    let row_based = problem.rows().len().saturating_mul(2);
+    let col_based = problem.columns().len() / 4;
+    u32::try_from(row_based.max(col_based))
+        .unwrap_or(max_p)
+        .clamp(min_p, max_p)
 }
 
 pub(super) struct InteriorPumpLp {
@@ -144,14 +170,15 @@ pub(super) fn solve_initial_relaxation(
     problem: &problem::MipProblem,
     active_level: level::Id,
     boxes: &[domain::Bounds],
+    initial_pivots: u32,
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Option<Vec<f64>> {
     let mut builder = solver::LpBuilder::new();
     let mut vars = Vec::with_capacity(problem.columns().len());
-    for (col_id, _) in problem.columns().iter() {
-        let b = boxes.get(col_id.slot()).copied()?;
-        vars.push(builder.add_bounded(b.lower(), b.upper()).ok()?);
+    for (col_id, col_def) in problem.columns().iter() {
+        let (lo, hi) = resolved_col_endpoints(col_def, boxes.get(col_id.slot()).copied());
+        vars.push(builder.add_var(lo, hi).ok()?);
     }
     for (_, r_def) in problem.rows().iter() {
         let terms: Vec<(solver::Var, i64)> = r_def
@@ -175,7 +202,7 @@ pub(super) fn solve_initial_relaxation(
         .ok()?;
     let mut lp = builder.build().ok()?;
     let out = lp
-        .solve_with_cancel(INITIAL_LP_PIVOT_CAP, frame.clock_mut(), cancel)
+        .solve_with_cancel(initial_pivots, frame.clock_mut(), cancel)
         .ok()?;
     let primals = out.primals_slice()?;
 
@@ -221,6 +248,52 @@ fn normalize_objective_terms(terms: Vec<(column::Id, i64)>) -> Vec<(column::Id, 
     combined
 }
 
+fn resolved_col_endpoints(
+    col_def: &column::Column,
+    active_box: Option<domain::Bounds>,
+) -> (domain::Endpoint, domain::Endpoint) {
+    if let Some(b) = active_box {
+        let lo = match col_def.lower() {
+            column::Side::Finite(l) => domain::Endpoint::Finite(l.max(b.lower())),
+            column::Side::Free => {
+                if b.lower() > -domain::BOUND_LIMIT {
+                    domain::Endpoint::Finite(b.lower())
+                } else {
+                    domain::Endpoint::Free
+                }
+            }
+        };
+        let hi = match col_def.upper() {
+            column::Side::Finite(u) => domain::Endpoint::Finite(u.min(b.upper())),
+            column::Side::Free => {
+                if b.upper() < domain::BOUND_LIMIT {
+                    domain::Endpoint::Finite(b.upper())
+                } else {
+                    domain::Endpoint::Free
+                }
+            }
+        };
+        (lo, hi)
+    } else {
+        let lo = match col_def.lower() {
+            column::Side::Finite(l) => domain::Endpoint::Finite(l),
+            column::Side::Free => domain::Endpoint::Free,
+        };
+        let hi = match col_def.upper() {
+            column::Side::Finite(u) => domain::Endpoint::Finite(u),
+            column::Side::Free => domain::Endpoint::Free,
+        };
+        (lo, hi)
+    }
+}
+
+fn endpoint_to_side(ep: domain::Endpoint) -> column::Side {
+    match ep {
+        domain::Endpoint::Finite(v) => column::Side::Finite(v),
+        domain::Endpoint::Free => column::Side::Free,
+    }
+}
+
 fn build_base_pump_builder(
     problem: &problem::MipProblem,
     boxes: &[domain::Bounds],
@@ -229,32 +302,13 @@ fn build_base_pump_builder(
     let num_orig_cols = problem.columns().len();
     let mut orig_cols = Vec::with_capacity(num_orig_cols);
     for (col_id, col_def) in problem.columns().iter() {
-        let (lo_side, hi_side) = if let Some(b) = boxes.get(col_id.slot()).copied() {
-            let lo = match col_def.lower() {
-                column::Side::Finite(l) => column::Side::Finite(l.max(b.lower())),
-                column::Side::Free => {
-                    if b.lower() > -domain::BOUND_LIMIT {
-                        column::Side::Finite(b.lower())
-                    } else {
-                        column::Side::Free
-                    }
-                }
-            };
-            let hi = match col_def.upper() {
-                column::Side::Finite(u) => column::Side::Finite(u.min(b.upper())),
-                column::Side::Free => {
-                    if b.upper() < domain::BOUND_LIMIT {
-                        column::Side::Finite(b.upper())
-                    } else {
-                        column::Side::Free
-                    }
-                }
-            };
-            (lo, hi)
-        } else {
-            (col_def.lower(), col_def.upper())
-        };
-        let col = column::Column::sided(lo_side, hi_side, column::Integrality::Continuous).ok()?;
+        let (lo_ep, hi_ep) = resolved_col_endpoints(col_def, boxes.get(col_id.slot()).copied());
+        let col = column::Column::sided(
+            endpoint_to_side(lo_ep),
+            endpoint_to_side(hi_ep),
+            column::Integrality::Continuous,
+        )
+        .ok()?;
         let added = built.add_column(col).ok()?;
         if added.slot() != col_id.slot() {
             return None;
@@ -317,9 +371,9 @@ pub(super) fn build_base_pump_lp(
 ) -> Option<BasePumpLp> {
     let mut builder = solver::LpBuilder::new();
     let mut vars = Vec::with_capacity(problem.columns().len());
-    for (col_id, _) in problem.columns().iter() {
-        let b = boxes.get(col_id.slot()).copied()?;
-        vars.push(builder.add_bounded(b.lower(), b.upper()).ok()?);
+    for (col_id, col_def) in problem.columns().iter() {
+        let (lo, hi) = resolved_col_endpoints(col_def, boxes.get(col_id.slot()).copied());
+        vars.push(builder.add_var(lo, hi).ok()?);
     }
     for (_, r_def) in problem.rows().iter() {
         let terms: Vec<(solver::Var, i64)> = r_def
@@ -432,12 +486,14 @@ pub(super) fn complete_continuous_feasible(
     problem: &problem::MipProblem,
     costs: &[i64],
     rounded: &[i64],
+    pivots: &config::PumpPivotConfig,
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&AtomicBool>,
 ) -> bool {
     let Some(base_lp) = base.as_mut() else {
         return true;
     };
+    let completion_cap = adaptive_completion_pivots(problem, pivots);
     let mark = base_lp.lp.mark();
     for (col_id, col_def) in problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {
@@ -474,67 +530,96 @@ pub(super) fn complete_continuous_feasible(
         .is_ok()
         && base_lp
             .lp
-            .solve_steered_primals(COMPLETION_LP_PIVOT_CAP, frame.clock_mut(), cancel)
+            .solve_steered_primals(completion_cap, frame.clock_mut(), cancel)
             .ok()
             .flatten()
-            .is_some();
+            .is_some_and(|primals| primals_satisfy_rows(problem, &primals));
     let _ = base_lp.lp.undo(mark);
 
     ok
 }
 
-fn append_blended_var_terms(
-    vars: &[solver::Var],
-    costs: &[i64],
-    blend_share_ppm: u64,
-    obj_terms: &mut Vec<(solver::Var, i64)>,
-) {
-    if blend_share_ppm == 0 {
-        return;
-    }
-    let obj_scale = i64::try_from(blend_share_ppm / BLEND_PPM_PER_WEIGHT).unwrap_or(0);
-    if obj_scale <= 0 {
-        return;
-    }
-    for (idx, &v) in vars.iter().enumerate() {
-        let c = costs.get(idx).copied().unwrap_or(0);
-        if c != 0
-            && let Some(sc) = c.checked_mul(obj_scale)
+fn primals_satisfy_rows(problem: &problem::MipProblem, primals: &[f64]) -> bool {
+    for (_, r) in problem.rows().iter() {
+        let mut act = 0.0_f64;
+        let mut abs_sum = 1.0_f64;
+        for &(col, coeff) in r.terms() {
+            let val = primals.get(col.slot()).copied().unwrap_or(0.0);
+            if !val.is_finite() {
+                return false;
+            }
+            let c = coeff.to_f64().unwrap_or(0.0);
+            let prod = c * val;
+            act += prod;
+            abs_sum += prod.abs();
+        }
+        let (lo, hi) = r.bounds();
+        if let Some(l) = lo
+            && let Some(lf) = l.to_f64()
         {
-            obj_terms.push((v, sc));
+            let tol = COMPLETION_REL_FEAS_TOL * (abs_sum + lf.abs());
+            if act < lf - tol {
+                return false;
+            }
+        }
+        if let Some(h) = hi
+            && let Some(hf) = h.to_f64()
+        {
+            let tol = COMPLETION_REL_FEAS_TOL * (abs_sum + hf.abs());
+            if act > hf + tol {
+                return false;
+            }
         }
     }
+
+    true
 }
 
-fn append_blended_objective_terms(
-    problem: &problem::MipProblem,
+fn blended_weights(costs: &[i64], blend_share_ppm: u64) -> (i64, i64, i64) {
+    let clamped_blend = blend_share_ppm.min(BLEND_SCALE_DENOM.saturating_sub(BLEND_PPM_PER_WEIGHT));
+    if clamped_blend == 0 {
+        return (UNBLENDED_DIST_WEIGHT, 0, 1);
+    }
+    let dist_w =
+        i64::try_from((BLEND_SCALE_DENOM.saturating_sub(clamped_blend)) / BLEND_PPM_PER_WEIGHT)
+            .unwrap_or(1)
+            .max(1);
+    let obj_peak = i64::try_from(clamped_blend / BLEND_PPM_PER_WEIGHT).unwrap_or(0);
+    let max_abs_cost = costs.iter().map(|c| c.saturating_abs()).max().unwrap_or(0);
+    if obj_peak <= 0 || max_abs_cost == 0 {
+        return (dist_w, 0, 1);
+    }
+
+    (dist_w, obj_peak, max_abs_cost)
+}
+
+fn normalized_blended_coeff(c: i64, obj_peak: i64, max_abs_cost: i64) -> Option<i64> {
+    if c == 0 || obj_peak <= 0 || max_abs_cost <= 0 {
+        return None;
+    }
+    let scaled = i128::from(c).saturating_mul(i128::from(obj_peak)) / i128::from(max_abs_cost);
+    let val = if scaled == 0 {
+        c.signum()
+    } else {
+        i64::try_from(scaled).unwrap_or_else(|_| c.signum().saturating_mul(obj_peak))
+    };
+
+    (val != 0).then_some(val)
+}
+
+fn append_blended_terms<K>(
     costs: &[i64],
     blend_share_ppm: u64,
-    dist_w: i64,
-    obj_terms: &mut Vec<(column::Id, i64)>,
+    items: impl Iterator<Item = (K, i64)>,
+    obj_terms: &mut Vec<(K, i64)>,
 ) {
-    if blend_share_ppm == 0 {
+    let (_, obj_peak, max_abs_cost) = blended_weights(costs, blend_share_ppm);
+    if obj_peak <= 0 {
         return;
     }
-    let raw_scale = i64::try_from(blend_share_ppm / BLEND_PPM_PER_WEIGHT).unwrap_or(0);
-    if raw_scale <= 0 {
-        return;
-    }
-    let max_abs_cost = costs.iter().map(|c| c.saturating_abs()).max().unwrap_or(0);
-    if max_abs_cost == 0 {
-        return;
-    }
-    let room = domain::Coefficient::LIMIT.saturating_sub(dist_w);
-    let obj_scale = raw_scale.min(room / max_abs_cost);
-    if obj_scale <= 0 {
-        return;
-    }
-    for (col_id, _) in problem.columns().iter() {
-        let c = costs.get(col_id.slot()).copied().unwrap_or(0);
-        if c != 0
-            && let Some(sc) = c.checked_mul(obj_scale)
-        {
-            obj_terms.push((col_id, sc));
+    for (key, c) in items {
+        if let Some(sc) = normalized_blended_coeff(c, obj_peak, max_abs_cost) {
+            obj_terms.push((key, sc));
         }
     }
 }
@@ -553,11 +638,8 @@ pub(super) fn solve_projection_lp(
     let costs = spec.costs;
     let blend_share_ppm = spec.blend_share_ppm;
     let scope = spec.scope;
-    let dist_w = if blend_share_ppm > 0 {
-        BLENDED_DIST_WEIGHT
-    } else {
-        UNBLENDED_DIST_WEIGHT
-    };
+    let proj_pivots = adaptive_projection_pivots(problem, spec.pivots);
+    let (dist_w, _, _) = blended_weights(costs, blend_share_ppm);
 
     let needs_interior = scope == PumpStageScope::AllIntegers
         && problem.columns().iter().any(|(col_id, col_def)| {
@@ -612,7 +694,12 @@ pub(super) fn solve_projection_lp(
                 obj_terms.push((var, -dist_w));
             }
         }
-        append_blended_var_terms(&base_lp.vars, costs, blend_share_ppm, &mut obj_terms);
+        append_blended_terms(
+            costs,
+            blend_share_ppm,
+            base_lp.vars.iter().copied().zip(costs.iter().copied()),
+            &mut obj_terms,
+        );
         base_lp
             .lp
             .set_objective(raw::RawSense::Minimize, obj_terms)
@@ -620,7 +707,7 @@ pub(super) fn solve_projection_lp(
 
         return base_lp
             .lp
-            .solve_steered_primals(PROJECTION_LP_PIVOT_CAP, frame.clock_mut(), cancel)
+            .solve_steered_primals(proj_pivots, frame.clock_mut(), cancel)
             .ok()?;
     }
 
@@ -671,7 +758,15 @@ pub(super) fn solve_projection_lp(
         }
     }
 
-    append_blended_objective_terms(problem, costs, blend_share_ppm, dist_w, &mut obj_terms);
+    append_blended_terms(
+        costs,
+        blend_share_ppm,
+        problem
+            .columns()
+            .iter()
+            .map(|(col_id, _)| (col_id, costs.get(col_id.slot()).copied().unwrap_or(0))),
+        &mut obj_terms,
+    );
     let obj_terms = normalize_objective_terms(obj_terms);
     if interior_lp
         .lp
@@ -685,7 +780,7 @@ pub(super) fn solve_projection_lp(
     let mut primals = interior_lp
         .lp
         .solve_steered_primals(
-            solver::PivotLimit::new(PROJECTION_LP_PIVOT_CAP),
+            solver::PivotLimit::new(proj_pivots),
             frame.clock_mut(),
             cancel,
         )
@@ -697,4 +792,64 @@ pub(super) fn solve_projection_lp(
     }
 
     primals
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, row};
+
+    #[test]
+    fn blended_weights_normalize_extreme_costs_and_free_endpoints() {
+        let extreme_costs = [0_i64, 1_000_000_000_000_i64, -500_000_000_000_i64];
+        let (dist_w, obj_peak, max_abs) = super::blended_weights(&extreme_costs, 500_000);
+        assert_eq!(dist_w, 500);
+        assert_eq!(obj_peak, 500);
+        assert_eq!(max_abs, 1_000_000_000_000);
+        assert_eq!(
+            super::normalized_blended_coeff(1_000_000_000_000_i64, obj_peak, max_abs),
+            Some(500)
+        );
+        assert_eq!(
+            super::normalized_blended_coeff(-500_000_000_000_i64, obj_peak, max_abs),
+            Some(-250)
+        );
+
+        let free_col = column::Column::sided(
+            column::Side::Free,
+            column::Side::Free,
+            column::Integrality::Continuous,
+        )
+        .unwrap();
+        assert_eq!(
+            super::resolved_col_endpoints(&free_col, Some(domain::Bounds::new(-100, 100).unwrap())),
+            (
+                domain::Endpoint::Finite(-100),
+                domain::Endpoint::Finite(100)
+            )
+        );
+        assert_eq!(
+            super::resolved_col_endpoints(&free_col, None),
+            (domain::Endpoint::Free, domain::Endpoint::Free)
+        );
+    }
+
+    #[test]
+    fn primals_satisfy_rows_rejects_violated_iterate() {
+        let mut b = builder::Builder::new();
+        let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = b
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        b.add_row(row::Row::at_least(
+            vec![(x, 1), (y, 1)],
+            5,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        assert!(super::primals_satisfy_rows(&problem, &[1.0, 4.0]));
+        assert!(!super::primals_satisfy_rows(&problem, &[1.0, 3.0]));
+    }
 }

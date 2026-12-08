@@ -135,14 +135,15 @@ impl Default for config::CutScheduleConfig {
         Self {
             root_rounds: const_round_cap(16),
             node_rounds: const_round_cap(1),
-            node_max_depth: const_depth_bound(8),
+            node_max_depth: const_depth_bound(4),
             node_min_processed: const_node_count(8),
             node_shallow_depth: const_depth_bound(0),
             node_parallel_shallow_depth: const_depth_bound(0),
             node_depth_stride: const_depth_bound(0),
             node_epoch_depth_factor: const_scale_multiple(2),
             node_epoch_depth_stride: const_depth_bound(0),
-            node_work_share_denom: const_pos_capacity(2),
+            node_work_share_denom: const_pos_capacity(8),
+            node_work_floor: const_work_units(16_384),
         }
     }
 }
@@ -175,6 +176,13 @@ impl Default for config::LookaheadConfig {
             schedule: types::LookaheadSchedule::DepthDecayed,
             parallel_sb_depth: const_depth_bound(4),
             depth_half_life: const_depth_half_life(8),
+            share_abort_min_depth: const_depth_bound(2),
+            score_improve_abs_picos: const_checked!(
+                types::ScoreImprovementFloor,
+                100,
+                types::ScoreImprovementFloor::ZERO
+            ),
+            score_improve_rel_ppm: const { types::RatioPpm::const_or_one(1) },
         }
     }
 }
@@ -193,8 +201,29 @@ impl Default for config::ProbeBudgetConfig {
     fn default() -> Self {
         Self {
             work: const_positive_work(4_096),
+            min_work: const_positive_work(2_048),
+            hard_work_mult: const_scale_multiple(3),
             node_probe_cap: types::NodeProbeCapMode::Off,
             base_node_probes: const_probe_count(16),
+            shallow_probe_mult: const_scale_multiple(4),
+            share_abort_factor: const_scale_multiple(3),
+        }
+    }
+}
+
+impl Default for config::StrongBranchBackoffConfig {
+    fn default() -> Self {
+        Self {
+            enabled: types::FeatureSwitch::On,
+            trigger_rounds: const_round_cap(4),
+            base_cooldown_nodes: const_node_count(4),
+            max_backoff_shift: const_shift_cap(5),
+            zero_gain_abs_picos: const_checked!(
+                types::ScoreImprovementFloor,
+                1_000,
+                types::ScoreImprovementFloor::ZERO
+            ),
+            zero_gain_rel_ppm: const { types::RatioPpm::const_or_one(1) },
         }
     }
 }
@@ -204,6 +233,7 @@ impl Default for config::ProbeConfig {
         Self {
             pivots: config::ProbePivotCaps::default(),
             budget: config::ProbeBudgetConfig::default(),
+            backoff: config::StrongBranchBackoffConfig::default(),
             observation_target_ppm: const { types::RatioPpm::const_or_one(750_000) },
             min_sb_scale_ppm: const { types::RatioPpm::const_or_one(250_000) },
         }
@@ -276,9 +306,34 @@ impl Default for config::PumpBoundsConfig {
     fn default() -> Self {
         Self {
             binary_rounds: const_round_cap(10_000),
+            binary_stall: const_round_cap(24),
             integer_rounds: const_round_cap(2_000),
+            integer_stall: const_round_cap(64),
             work_factor: const_work_factor(2),
             grains: const_work_factor(8),
+        }
+    }
+}
+
+impl Default for config::PumpBlendConfig {
+    fn default() -> Self {
+        Self {
+            initial_ppm: const { types::RatioPpm::const_or_one(500_000) },
+            decay_ppm: const { types::RatioPpm::const_or_one(650_000) },
+            min_ppm: const { types::RatioPpm::const_or_one(10_000) },
+            stall_zero_rounds: const_round_cap(8),
+        }
+    }
+}
+
+impl Default for config::PumpPivotConfig {
+    fn default() -> Self {
+        Self {
+            initial_lp: const_pivot_cap(5_000),
+            projection_min: const_pivot_cap(2_000),
+            projection_max: const_pivot_cap(8_192),
+            completion_min: const_pivot_cap(1_000),
+            completion_max: const_pivot_cap(16_384),
         }
     }
 }
@@ -297,6 +352,8 @@ impl Default for config::PumpConfig {
         Self {
             mode: types::PumpMode::Objective,
             bounds: config::PumpBoundsConfig::default(),
+            blend: config::PumpBlendConfig::default(),
+            pivots: config::PumpPivotConfig::default(),
             flips: config::PumpFlipsConfig::default(),
         }
     }
@@ -340,6 +397,20 @@ impl Default for config::HeurPaceConfig {
             deferred_root_max: const_work_units(8_388_608),
             deferred_root_lp_cap: const_work_units(types::WorkUnits::MAX),
             deferred_root_lp_factor: const_work_factor(6),
+        }
+    }
+}
+
+impl Default for config::HeurRoiConfig {
+    fn default() -> Self {
+        Self {
+            miss_backoff_shift: const_shift_cap(4),
+            fail_cooldown_cap: const_work_units(8_388_608),
+            lp_heavy_fail_share_per_mille: const { types::PerMille::const_or_zero(50) },
+            lp_free_fail_share_per_mille: const { types::PerMille::const_or_zero(25) },
+            tree_dive_cap: const_work_units(1_048_576),
+            tree_jump_cap: const_work_units(524_288),
+            exploratory_submip_cap: const_work_units(131_072),
         }
     }
 }

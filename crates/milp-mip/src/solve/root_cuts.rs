@@ -100,10 +100,14 @@ pub(crate) fn run_root_cuts(
         primals: Option<Vec<f64>>,
         basis: Option<basis::BasisSnapshot>,
         polished_lb: Option<number::Rational>,
+        all_int: bool,
     }
 
-    for _round_idx in 0..max_rounds {
-        if clock::CancelToken::flag_cancelled(cancel_atomic) || root_cuts_spent >= root_cut_cap {
+    for round_idx in 0..max_rounds {
+        if clock::CancelToken::flag_cancelled(cancel_atomic)
+            || root_cuts_spent >= root_cut_cap
+            || (round_idx > 0 && st.shared.state.cuts.cut_scheduler.should_stop_node())
+        {
             break;
         }
         let prev_lb = root_node.bound.lower.clone();
@@ -149,6 +153,7 @@ pub(crate) fn run_root_cuts(
                     primals: None,
                     basis: None,
                     polished_lb: None,
+                    all_int: false,
                 }
             } else {
                 let rem_cut = cfg
@@ -224,7 +229,16 @@ pub(crate) fn run_root_cuts(
                     .work
                     .work_limit
                     .is_some_and(|limit| live_after_cut >= limit);
+                let inc_bound = st.shared.state.incumbent_objective().cloned();
                 if r_out.applied_refs.is_empty() || hit_after {
+                    let summary = eval::build_round_outcome_summary(
+                        0,
+                        prev_lb.as_ref(),
+                        prev_lb.as_ref(),
+                        inc_bound.as_ref(),
+                        &st.shared.ctx.objective.cutoff_config,
+                    );
+                    st.shared.state.cuts.cut_scheduler.finish_round(summary);
                     RootCutRoundStep {
                         limit_hit: hit_after,
                         round_out: Some(r_out),
@@ -233,6 +247,7 @@ pub(crate) fn run_root_cuts(
                         primals: None,
                         basis: None,
                         polished_lb: None,
+                        all_int: false,
                     }
                 } else {
                     let lp_before = slot.state.runtime.clock.spent_raw();
@@ -243,37 +258,108 @@ pub(crate) fn run_root_cuts(
                         .clock
                         .spent_raw()
                         .saturating_sub(lp_before);
-                    let prims = slot
+                    let mut prims = slot
                         .state
                         .relaxation
                         .node_lp
                         .iterate()
                         .map(|it| it.col_values());
-                    let bas = Some(
+                    let mut bas = Some(
                         slot.state
                             .relaxation
                             .node_lp
                             .save_basis(basis::WeightRetention::Keep),
                     );
-                    let polished_lb = if let lp_node::NodeOutcome::Optimal {
-                        safe_bound: ref sb_opt,
-                        ..
-                    } = lo
-                    {
-                        let cand_lb = sb_opt
-                            .as_ref()
-                            .map(|b| st.shared.ctx.objective.cutoff_config.bound_from_safe(b))
-                            .max(root_node.bound.lower.clone());
-                        root::polish_root_slot_dual_bound(
-                            spec,
-                            st,
-                            &mut slot,
-                            cand_lb.as_ref(),
-                            cancel_atomic,
-                        )
-                    } else {
-                        None
-                    };
+                    let mut polished_lb = None;
+                    let mut all_int = false;
+                    match &lo {
+                        lp_node::NodeOutcome::Optimal {
+                            safe_bound: sb_opt, ..
+                        } => {
+                            let cand_lb = sb_opt
+                                .as_ref()
+                                .map(|b| st.shared.ctx.objective.cutoff_config.bound_from_safe(b))
+                                .max(prev_lb.clone());
+                            polished_lb = root::polish_root_slot_dual_bound(
+                                spec,
+                                st,
+                                &mut slot,
+                                cand_lb.as_ref(),
+                                cancel_atomic,
+                            );
+                            all_int = slot.state.relaxation.node_lp.iterate().is_some_and(|it| {
+                                slot.state
+                                    .policies
+                                    .branch_scheduler
+                                    .collect_candidates(
+                                        &st.shared.ctx.problems.problem,
+                                        &it,
+                                        &slot.state.relaxation.trail,
+                                    )
+                                    .is_empty()
+                            });
+                            let next_lb = sb_opt
+                                .as_ref()
+                                .map(|b| st.shared.ctx.objective.cutoff_config.bound_from_safe(b))
+                                .max(polished_lb.clone())
+                                .max(prev_lb.clone());
+                            let summary = eval::build_round_outcome_summary(
+                                lp_resolve_work,
+                                prev_lb.as_ref(),
+                                next_lb.as_ref(),
+                                inc_bound.as_ref(),
+                                &st.shared.ctx.objective.cutoff_config,
+                            );
+                            let deactivated = round_driver.settle_post_resolve(
+                                &mut slot.state.relaxation.node_lp,
+                                &mut st.shared.state.cuts.cut_pool,
+                                &mut st.shared.state.cuts.cut_scheduler,
+                                &r_out.applied_refs,
+                                cut_settings.purge,
+                                summary,
+                            )?;
+                            if deactivated > 0 {
+                                let _ = root::solve_root_lp_chunked(
+                                    spec,
+                                    st,
+                                    &mut slot,
+                                    None,
+                                    cancel_atomic,
+                                )?;
+                                prims = slot
+                                    .state
+                                    .relaxation
+                                    .node_lp
+                                    .iterate()
+                                    .map(|it| it.col_values());
+                                bas = Some(
+                                    slot.state
+                                        .relaxation
+                                        .node_lp
+                                        .save_basis(basis::WeightRetention::Keep),
+                                );
+                            }
+                        }
+                        lp_node::NodeOutcome::Infeasible { .. }
+                        | lp_node::NodeOutcome::Cutoff { .. } => {
+                            let summary = eval::fathom_round_outcome_summary(
+                                lp_resolve_work,
+                                prev_lb.as_ref(),
+                                inc_bound.as_ref(),
+                            );
+                            st.shared.state.cuts.cut_scheduler.finish_round(summary);
+                        }
+                        _ => {
+                            let summary = eval::build_round_outcome_summary(
+                                lp_resolve_work,
+                                prev_lb.as_ref(),
+                                prev_lb.as_ref(),
+                                inc_bound.as_ref(),
+                                &st.shared.ctx.objective.cutoff_config,
+                            );
+                            st.shared.state.cuts.cut_scheduler.finish_round(summary);
+                        }
+                    }
                     RootCutRoundStep {
                         limit_hit: false,
                         round_out: Some(r_out),
@@ -282,6 +368,7 @@ pub(crate) fn run_root_cuts(
                         primals: prims,
                         basis: bas,
                         polished_lb,
+                        all_int,
                     }
                 }
             }
@@ -354,30 +441,7 @@ pub(crate) fn run_root_cuts(
                     .state
                     .metrics
                     .update_bounds(Some(sb.clone()), None);
-                let all_int = {
-                    let slot = runner
-                        .slots
-                        .first()
-                        .ok_or_else(|| {
-                            solve::SolveError::Invariant(invariant::Error::new(
-                                &"milp_mip::solve::root_cuts::slot",
-                            ))
-                        })?
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    slot.state.relaxation.node_lp.iterate().is_some_and(|it| {
-                        slot.state
-                            .policies
-                            .branch_scheduler
-                            .collect_candidates(
-                                &st.shared.ctx.problems.problem,
-                                &it,
-                                &slot.state.relaxation.trail,
-                            )
-                            .is_empty()
-                    })
-                };
-                if all_int {
+                if step.all_int {
                     let int_vals = root_heuristics::extract_rounded_integers(
                         &st.shared.ctx.problems.problem,
                         &primals_approx,

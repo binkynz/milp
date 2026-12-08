@@ -110,6 +110,18 @@ pub(crate) fn run_pending_strong_branch(
                 &mut st.shared.state.tree.pseudocosts,
             )
     };
+    if !all_probes.is_empty() && cfg.search.branch.probing.backoff.enabled.is_on() {
+        let outcome = branch::BranchScheduler::classify_sb_round(
+            &all_probes,
+            pending.node_state.parent_obj,
+            &cfg.search.branch.probing.backoff,
+        );
+        st.shared.state.tree.pseudocosts.record_sb_round(
+            outcome,
+            st.shared.state.metrics.nodes_processed(),
+            &cfg.search.branch.probing.backoff,
+        );
+    }
     #[cfg(not(feature = "vipr"))]
     let _ = pruned_cand;
     let _ = st
@@ -226,12 +238,9 @@ pub(crate) fn commit_worker_results_scoped(
     let had_fixings = results
         .iter()
         .any(|r| !r.output.learning.global_fixings.is_empty());
-    let had_pseudocosts = results.iter().any(|r| {
-        !r.output.learning.pseudocosts.observations.is_empty()
-            || !r.output.learning.pseudocosts.conflict_bumps.is_empty()
-            || !r.output.learning.pseudocosts.closures.is_empty()
-            || !r.output.learning.pseudocosts.inferences.is_empty()
-    });
+    let had_pseudocosts = results
+        .iter()
+        .any(|r| !r.output.learning.pseudocosts.is_empty());
 
     for res in results {
         if let Some(primals) = res.side.last_node_primals {
@@ -257,19 +266,22 @@ pub(crate) fn commit_worker_results_scoped(
 
     st.scheduler.pending_sb = sb_candidate;
     st.scheduler.policy.heur_mgr.merge_deltas(heur_deltas);
-    let pruned_ids = st.shared.state.commit_epoch_barrier_collecting(
+    let summary = st.shared.state.commit_epoch_barrier_with_summary(
         outputs,
         &st.shared.ctx,
         &spec.execution.cfg,
     );
+    let pruned_ids = summary.pruned_ids;
     clear_pruned_pending_state(st, &pruned_ids);
 
     let new_inc = st.shared.state.incumbent_objective().cloned();
     let new_lb = st.shared.state.metrics.dual_bound().cloned();
-    if had_cuts {
+    if had_cuts || summary.pool_merge.active_set_changed {
         st.shared
             .cache
             .refresh_cuts(&st.shared.state, st.shared.ctx.objective.active_level);
+    } else if summary.pool_merge.metadata_changed {
+        st.shared.cache.refresh_pool_metadata(&st.shared.state);
     }
     if had_clauses {
         st.shared.cache.refresh_clauses(&st.shared.state);

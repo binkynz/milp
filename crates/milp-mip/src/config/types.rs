@@ -427,6 +427,22 @@ checked_bounded_int! {
 }
 
 checked_bounded_int! {
+    /// Checked non-negative score or objective floor in picounits of `1e-12` (`0..=1_000_000_000`).
+    pub struct ScoreImprovementFloor(u32), field = "score_improvement_floor", min = 0, max = 1_000_000_000;
+}
+
+impl ScoreImprovementFloor {
+    /// Zero score/objective improvement floor (`0.0`).
+    pub const ZERO: Self = Self(0);
+
+    /// Returns the floor converted to floating-point units (`value * 1e-12`).
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) * 1.0e-12
+    }
+}
+
+checked_bounded_int! {
     /// Checked presolve round cap (`1..=1_024`).
     pub struct PresolveRounds(u32), field = "presolve_rounds", min = 1, max = 1_024, default = 32;
 }
@@ -628,18 +644,26 @@ impl CertifiedMode {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CutFamilyBoost {
     /// Augment enabled cut families by matrix shape when cutting planes are active:
-    /// - enable `StrongCg` and `Implied` when working row count is `<= compact_row_limit`;
+    /// - enable `StrongCg` and `Implied` at the root when working row count is `<= compact_row_limit`;
     /// - enable `StrongCg` at the root when `cols >= wide_col_min && rows <= wide_row_limit`;
+    /// - enable `Flow` at the root when `rows <= flow_row_limit && cols <= flow_col_limit`;
+    /// - enable `Implied` at the root when `cols <= implied_col_limit`;
     /// - enable `Cglp` for stall recovery when `rows <= cglp_row_limit && cols <= cglp_col_limit`
     ///   after `cglp_root_stall_rounds` stalled root rounds or on stalled tree nodes up to depth
     ///   `cglp_node_max_depth`.
     Adaptive {
-        /// Maximum working-problem row count enabling `StrongCg` and `Implied` (default `128`).
+        /// Maximum working-problem row count enabling root `StrongCg` and `Implied` (default `512`).
         compact_row_limit: usize,
         /// Minimum working-problem column count enabling root `StrongCg` (default `10_000`).
         wide_col_min: usize,
         /// Maximum working-problem row count paired with `wide_col_min` (default `2_000`).
         wide_row_limit: usize,
+        /// Maximum working-problem row count enabling root `Flow` cuts (`0` disables, default `2_500`).
+        flow_row_limit: usize,
+        /// Maximum working-problem column count enabling root `Flow` cuts (`0` disables, default `10_000`).
+        flow_col_limit: usize,
+        /// Maximum working-problem column count enabling root `Implied` cuts (`0` disables, default `20_000`).
+        implied_col_limit: usize,
         /// Maximum working-problem row count enabling stall-recovery `Cglp` (`0` disables, default `0`).
         cglp_row_limit: usize,
         /// Maximum working-problem column count enabling stall-recovery `Cglp` (`0` disables, default `0`).
@@ -656,9 +680,12 @@ pub enum CutFamilyBoost {
 impl Default for CutFamilyBoost {
     fn default() -> Self {
         Self::Adaptive {
-            compact_row_limit: 128,
+            compact_row_limit: 512,
             wide_col_min: 10_000,
             wide_row_limit: 2_000,
+            flow_row_limit: 2_500,
+            flow_col_limit: 10_000,
+            implied_col_limit: 20_000,
             cglp_row_limit: 0,
             cglp_col_limit: 0,
             cglp_root_stall_rounds: 1,

@@ -260,8 +260,8 @@ impl MetricsDelta {
     /// Accumulates `total_raw` into `phase` while attributing only `lp_raw` (clamped to
     /// `total_raw`) into heuristic LP work (`heur_lp_raw`).
     pub fn record_heur_split(&mut self, phase: Phase, total_raw: u64, lp_raw: u64) {
-        let _ = lp_raw;
-        self.record_heur_lp(phase, total_raw);
+        self.work.heur_lp_raw = self.work.heur_lp_raw.saturating_add(lp_raw.min(total_raw));
+        self.record_phase(phase, total_raw);
     }
 
     /// Records one node's fractionality ratio (`0..=1_000_000` PPM).
@@ -850,5 +850,21 @@ mod tests {
 
         t_fwd.commit_barrier_epoch([], None, None);
         assert_eq!(t_fwd.stall_epochs(), 1);
+    }
+
+    #[test]
+    fn record_heur_split_credits_only_lp_portion_to_heur_lp_raw() {
+        let weights = clock::FamilyWeights::default();
+        let mut tel = metrics::SearchMetrics::new(weights, 1_000);
+        let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d.record_node_lp(20_000);
+        d.record_heur_split(metrics::Phase::TreeHeuristics, 10_000, 2_500);
+        // Defensive clamp when lp_raw exceeds total_raw.
+        d.record_heur_split(metrics::Phase::SubMip, 4_000, 9_000);
+        tel.commit_barrier_epoch([d], None, None);
+
+        assert_eq!(tel.phase_raw(metrics::Phase::TreeHeuristics), 10_000);
+        assert_eq!(tel.phase_raw(metrics::Phase::SubMip), 4_000);
+        assert_eq!(tel.heur_lp_raw(), 6_500);
     }
 }

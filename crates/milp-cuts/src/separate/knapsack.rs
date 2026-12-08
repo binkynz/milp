@@ -1,4 +1,4 @@
-//! Lifted 0-1 knapsack cover cuts with exact dynamic-programming up-lifting and down-lifting.
+//! Lifted 0-1 knapsack cover cuts with variable-bound substitution and DP-first lifting.
 //!
 //! # References
 //!
@@ -8,19 +8,15 @@
 //!   for 0-1 integer programs: computation. INFORMS Journal on Computing 10(4):427-437.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::domain;
 use milp_core::model::column as model_col;
-use milp_lp::structure::graph;
+use milp_core::space::validity;
+use milp_lp::node::view as lp_view;
+use milp_lp::structure::{self, graph};
 
 use crate::{cut, exact, separate};
-
-const FIX_TOL: f64 = 1e-6;
-const MIN_EFFICACY: f64 = 1e-6;
-const MAX_DP_COVER: usize = 256;
-const MAX_DP_RHS: usize = 512;
-const MAX_F1: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoverOrder {
@@ -34,10 +30,140 @@ enum FixOrder {
     DescendingRatio,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundSense {
+    Upper,
+    Lower,
+}
+
+#[derive(Clone)]
+struct VarBound {
+    binary: model_col::Id,
+    factor: i128,
+    offset: i128,
+    validity: validity::Validity,
+    rows: Vec<(cut::RowPremise, i128)>,
+}
+
+type VubKey = (model_col::Id, model_col::Id, i128, i128);
+type CachedVubPremise = Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)>;
+
+struct VarBoundIndex {
+    vubs: BTreeMap<model_col::Id, Vec<VarBound>>,
+    vlbs: BTreeMap<model_col::Id, Vec<VarBound>>,
+    premise_cache: BTreeMap<VubKey, CachedVubPremise>,
+}
+
+impl VarBoundIndex {
+    fn from_bases(env: &separate::SeparationEnv<'_>, bases: &[separate::BaseInequality]) -> Self {
+        let mut vubs: BTreeMap<model_col::Id, Vec<VarBound>> = BTreeMap::new();
+        let mut vlbs: BTreeMap<model_col::Id, Vec<VarBound>> = BTreeMap::new();
+
+        for base in bases {
+            if base.derivation.len() != 2 {
+                continue;
+            }
+            let mut terms = base.derivation.terms();
+            let (Some((c0, a0)), Some((c1, a1)), None) = (terms.next(), terms.next(), terms.next())
+            else {
+                continue;
+            };
+            let b0 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
+            let b1 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
+            if b0 == b1 {
+                continue;
+            }
+            let (var, a_var, bin, a_bin) = if b1 {
+                (c0, a0, c1, a1)
+            } else {
+                (c1, a1, c0, a0)
+            };
+            if a_var == 0 || a_bin == 0 || is_fixed_col(env, var) || is_fixed_col(env, bin) {
+                continue;
+            }
+            let Some(abs_var) = a_var.checked_abs() else {
+                continue;
+            };
+            let rhs = base.derivation.upper();
+            if a_bin % abs_var != 0 || rhs % abs_var != 0 {
+                continue;
+            }
+            let Some(rows) = separate::scale_vub_rows(&base.rows, abs_var) else {
+                continue;
+            };
+            let scope = if separate::is_global_binary_column(env.model.problem, bin) {
+                base.validity
+            } else if let Some(joined) =
+                separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)
+            {
+                joined
+            } else {
+                continue;
+            };
+
+            if a_var > 0 {
+                if let (Some(factor), Some(offset)) = (
+                    a_bin.checked_neg().and_then(|n| n.checked_div(abs_var)),
+                    rhs.checked_div(abs_var),
+                ) && factor != 0
+                {
+                    vubs.entry(var).or_default().push(VarBound {
+                        binary: bin,
+                        factor,
+                        offset,
+                        validity: scope,
+                        rows,
+                    });
+                }
+            } else if let (Some(factor), Some(offset)) = (
+                a_bin.checked_div(abs_var),
+                rhs.checked_div(abs_var).and_then(i128::checked_neg),
+            ) && factor != 0
+            {
+                vlbs.entry(var).or_default().push(VarBound {
+                    binary: bin,
+                    factor,
+                    offset,
+                    validity: scope,
+                    rows,
+                });
+            }
+        }
+
+        Self {
+            vubs,
+            vlbs,
+            premise_cache: BTreeMap::new(),
+        }
+    }
+
+    fn vub_premise(
+        &mut self,
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        vub: structure::tables::VubEntry,
+    ) -> Option<&(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+        let key = (vub.variable, vub.binary, vub.factor, vub.offset);
+
+        self.premise_cache
+            .entry(key)
+            .or_insert_with(|| separate::find_vub_row_premise(env, bases, vub))
+            .as_ref()
+    }
+}
+
 struct BinaryKnapsack {
     weights: Vec<(graph::BinaryLiteral, i128)>,
     capacity: i128,
+    row_premises: Vec<(cut::RowPremise, i128)>,
     bound_premises: Vec<(cut::ColumnPremise, i128)>,
+    validity: validity::Validity,
+}
+
+struct CoverPartition<'a> {
+    cand: &'a [(graph::BinaryLiteral, i128)],
+    f0: &'a [(graph::BinaryLiteral, i128)],
+    f1: &'a [(graph::BinaryLiteral, i128)],
 }
 
 /// Separates lifted 0-1 knapsack cover inequalities across `bases`.
@@ -48,6 +174,13 @@ pub fn separate(
 ) -> separate::SeparationResult {
     let mut work = 0_u64;
     let mut cuts = Vec::new();
+    let cfg = env.control.settings.knapsack;
+    let mut var_bounds = if cfg.bound_substitution.is_enabled() {
+        Some(VarBoundIndex::from_bases(env, bases))
+    } else {
+        None
+    };
+
     for base in bases {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -60,8 +193,8 @@ pub fn separate(
                 .unwrap_or(0)
                 .saturating_mul(4),
         );
-        if let Some(knapsack) = extract_knapsack(env, base)
-            && let Some(cut) = separate_knapsack(env, base, &knapsack)
+        if let Some(knapsack) = extract_knapsack(env, bases, base, var_bounds.as_mut())
+            && let Some(cut) = separate_knapsack(env, &knapsack)
         {
             cuts.push(cut);
         }
@@ -73,13 +206,26 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
+fn is_fixed_col(env: &separate::SeparationEnv<'_>, col: model_col::Id) -> bool {
+    env.relaxation
+        .col_sides
+        .get(col.slot())
+        .is_some_and(|sides| matches!((sides.exact_lower(), sides.exact_upper()), (Some(lo), Some(hi)) if lo == hi))
+}
+
 fn extract_knapsack(
     env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
     base: &separate::BaseInequality,
+    mut var_bounds: Option<&mut VarBoundIndex>,
 ) -> Option<BinaryKnapsack> {
     let mut capacity = base.derivation.upper();
-    let mut weights = Vec::new();
+    let mut validity =
+        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
+    let mut row_premises = base.rows.clone();
     let mut bound_premises = Vec::new();
+    let mut net_bin_coeff: BTreeMap<model_col::Id, i128> = BTreeMap::new();
+    let fix_tol = env.control.settings.knapsack.fix_tol.approximate();
 
     for (col, coeff) in base.derivation.terms() {
         let info = env.model.problem.columns().get(col)?;
@@ -93,44 +239,52 @@ fn extract_knapsack(
             } else {
                 domain::Side::Upper
             };
-            bound_premises.push((cut::ColumnPremise::new(col, side, lo), coeff.abs()));
+            bound_premises.push((cut::ColumnPremise::new(col, side, lo), coeff.checked_abs()?));
             continue;
         }
         if info.integrality() == model_col::Integrality::Integer
             && sides.exact_lower() == Some(0)
             && sides.exact_upper() == Some(1)
         {
-            if coeff > 0 {
-                weights.push((
-                    graph::BinaryLiteral::new(col, graph::LiteralPolarity::Positive),
-                    coeff,
-                ));
-                separate::push_local_binary_premises(
-                    env.model.problem,
-                    col,
-                    false,
-                    coeff,
-                    &mut bound_premises,
-                );
-            } else {
-                let abs_c = coeff.checked_neg()?;
-                capacity = capacity.checked_add(abs_c)?;
-                weights.push((
-                    graph::BinaryLiteral::new(col, graph::LiteralPolarity::Negative),
-                    abs_c,
-                ));
-                bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
-                separate::push_local_binary_premises(
-                    env.model.problem,
-                    col,
-                    true,
-                    abs_c,
-                    &mut bound_premises,
-                );
-            }
+            let entry = net_bin_coeff.entry(col).or_insert(0);
+            *entry = entry.checked_add(coeff)?;
             continue;
         }
-        // Continuous or general integer variable: relax using exact worst-case bound.
+
+        if let Some(bounds) = var_bounds.as_deref_mut()
+            && let Some(sub) = select_var_bound(env, bases, bounds, col, coeff, sides, fix_tol)
+            && let Some(next_val) =
+                separate::join_validity(validity, sub.validity, env.scope.lineage)
+            && let Some(delta_bin) = coeff.checked_mul(sub.factor)
+            && let Some(delta_rhs) = coeff.checked_mul(sub.offset)
+            && let Some(next_cap) = capacity.checked_sub(delta_rhs)
+            && let Some(abs_c) = coeff.checked_abs()
+            && let Some(next_net) = net_bin_coeff
+                .get(&sub.binary)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(delta_bin)
+        {
+            let mut scaled_rows = Vec::with_capacity(sub.rows.len());
+            let mut rows_ok = !sub.rows.is_empty();
+            for &(rp, w) in &sub.rows {
+                if let Some(mult) = abs_c.checked_mul(w) {
+                    scaled_rows.push((rp, mult));
+                } else {
+                    rows_ok = false;
+                    break;
+                }
+            }
+            if rows_ok {
+                validity = next_val;
+                capacity = next_cap;
+                net_bin_coeff.insert(sub.binary, next_net);
+                row_premises.extend(scaled_rows);
+                continue;
+            }
+        }
+
+        // Continuous or general integer variable without usable VUB/VLB: relax to constant bound.
         if coeff > 0 {
             let lo = sides.exact_lower()?;
             capacity = capacity.checked_sub(coeff.checked_mul(i128::from(lo))?)?;
@@ -143,18 +297,179 @@ fn extract_knapsack(
         }
     }
 
+    let mut weights = Vec::with_capacity(net_bin_coeff.len());
+    for (col, coeff) in net_bin_coeff {
+        if coeff == 0 {
+            continue;
+        }
+        if !separate::is_global_binary_column(env.model.problem, col) {
+            validity = separate::join_validity(validity, env.scope.validity, env.scope.lineage)?;
+        }
+        if coeff > 0 {
+            weights.push((
+                graph::BinaryLiteral::new(col, graph::LiteralPolarity::Positive),
+                coeff,
+            ));
+            separate::push_local_binary_premises(
+                env.model.problem,
+                col,
+                false,
+                coeff,
+                &mut bound_premises,
+            );
+        } else {
+            let abs_c = coeff.checked_neg()?;
+            capacity = capacity.checked_add(abs_c)?;
+            weights.push((
+                graph::BinaryLiteral::new(col, graph::LiteralPolarity::Negative),
+                abs_c,
+            ));
+            bound_premises.push((cut::ColumnPremise::new(col, domain::Side::Upper, 1), abs_c));
+            separate::push_local_binary_premises(
+                env.model.problem,
+                col,
+                true,
+                abs_c,
+                &mut bound_premises,
+            );
+        }
+    }
+
     (weights.len() >= 2 && capacity >= 0).then_some(BinaryKnapsack {
         weights,
         capacity,
+        row_premises,
         bound_premises,
+        validity,
     })
+}
+
+fn select_var_bound(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    bounds: &mut VarBoundIndex,
+    col: model_col::Id,
+    coeff: i128,
+    sides: &lp_view::BoundSides,
+    fix_tol: f64,
+) -> Option<VarBound> {
+    let sense = if coeff < 0 {
+        BoundSense::Upper
+    } else if coeff > 0 {
+        BoundSense::Lower
+    } else {
+        return None;
+    };
+    let const_bound = match sense {
+        BoundSense::Upper => sides.exact_upper(),
+        BoundSense::Lower => sides.exact_lower(),
+    };
+    let mut best: Option<(f64, i128, VarBound)> = None;
+
+    let mut consider_candidate = |cand: VarBound| {
+        if cand.binary == col || cand.factor == 0 || cand.rows.is_empty() {
+            return;
+        }
+        let lit = graph::BinaryLiteral::new(cand.binary, graph::LiteralPolarity::Positive);
+        let b_lp = separate::literal_value(lit, env.relaxation.point);
+        let bound_lp = (cand.factor as f64) * b_lp + (cand.offset as f64);
+        if !bound_lp.is_finite() {
+            return;
+        }
+        let extreme = match sense {
+            BoundSense::Upper => {
+                let low = cand.offset.min(cand.offset.saturating_add(cand.factor));
+                if let Some(hi) = const_bound
+                    && (bound_lp > (hi as f64) + fix_tol || low >= i128::from(hi))
+                {
+                    return;
+                }
+                low
+            }
+            BoundSense::Lower => {
+                let high = cand.offset.max(cand.offset.saturating_add(cand.factor));
+                if let Some(lo) = const_bound
+                    && (bound_lp < (lo as f64) - fix_tol || high <= i128::from(lo))
+                {
+                    return;
+                }
+                high
+            }
+        };
+        let is_better = best
+            .as_ref()
+            .is_none_or(|(best_lp, best_ext, best_vb)| match sense {
+                BoundSense::Upper => match bound_lp.total_cmp(best_lp) {
+                    Ordering::Less => true,
+                    Ordering::Equal => (extreme, cand.binary) < (*best_ext, best_vb.binary),
+                    Ordering::Greater => false,
+                },
+                BoundSense::Lower => match bound_lp.total_cmp(best_lp) {
+                    Ordering::Greater => true,
+                    Ordering::Equal => {
+                        extreme > *best_ext
+                            || (extreme == *best_ext && cand.binary < best_vb.binary)
+                    }
+                    Ordering::Less => false,
+                },
+            });
+        if is_better {
+            best = Some((bound_lp, extreme, cand));
+        }
+    };
+
+    let list = match sense {
+        BoundSense::Upper => bounds.vubs.get(&col),
+        BoundSense::Lower => bounds.vlbs.get(&col),
+    };
+    if let Some(entries) = list {
+        for vb in entries {
+            consider_candidate(vb.clone());
+        }
+    }
+
+    if sense == BoundSense::Upper
+        && let Some(vub) = env
+            .model
+            .structure
+            .vubs
+            .of(col, env.scope.level, env.scope.lineage)
+            .copied()
+        && vub.variable != col
+        && vub.factor != 0
+        && separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
+        && !is_fixed_col(env, vub.binary)
+        && let Some((rows, row_val)) = bounds.vub_premise(env, bases, vub).cloned()
+        && let Some(vub_scope) = separate::join_validity(vub.validity, row_val, env.scope.lineage)
+    {
+        let scope = if separate::is_global_binary_column(env.model.problem, vub.binary) {
+            Some(vub_scope)
+        } else {
+            separate::join_validity(vub_scope, env.scope.validity, env.scope.lineage)
+        };
+        if let Some(validity) = scope {
+            consider_candidate(VarBound {
+                binary: vub.binary,
+                factor: vub.factor,
+                offset: vub.offset,
+                validity,
+                rows,
+            });
+        }
+    }
+
+    best.map(|(_, _, vb)| vb)
 }
 
 fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
-    base: &separate::BaseInequality,
     knapsack: &BinaryKnapsack,
 ) -> Option<cut::Cut> {
+    let cfg = env.control.settings.knapsack;
+    let fix_tol = cfg.fix_tol.approximate();
+    let min_efficacy = cfg.min_efficacy.approximate();
+    let max_f1 = cfg.max_f1.as_usize();
+
     let mut capacity = knapsack.capacity;
     let mut gcd = 0_u128;
     for &(_, w) in &knapsack.weights {
@@ -171,9 +486,9 @@ fn separate_knapsack(
     for &(lit, raw_weight) in &knapsack.weights {
         let weight = raw_weight / scale;
         let val = separate::literal_value(lit, env.relaxation.point);
-        if val < FIX_TOL {
+        if val < fix_tol {
             f0.push((lit, weight));
-        } else if val > 1.0 - FIX_TOL {
+        } else if val > 1.0 - fix_tol {
             f1_cand.push((lit, weight));
         } else {
             frac.push((lit, weight));
@@ -187,7 +502,7 @@ fn separate_knapsack(
         };
         let violation = cut.activity(env.relaxation.point) - (cut.upper() as f64);
         let eff = cut.efficacy(env.relaxation.point);
-        if !violation.is_finite() || !eff.is_finite() || eff <= MIN_EFFICACY {
+        if !violation.is_finite() || !eff.is_finite() || eff <= min_efficacy {
             return;
         }
         let active_norm = cut
@@ -200,7 +515,7 @@ fn separate_knapsack(
                     .copied()
                     .unwrap_or(0.0)
                     .abs()
-                    >= FIX_TOL
+                    >= fix_tol
             })
             .map(|&(_, coeff)| (coeff as f64).powi(2))
             .sum::<f64>()
@@ -247,8 +562,8 @@ fn separate_knapsack(
             let mut f1 = Vec::new();
             let mut cand = frac.clone();
             for (lit, w) in f1_sorted {
-                if f1.len() < MAX_F1
-                    && w < res_cap
+                if f1.len() < max_f1
+                    && w <= res_cap
                     && let Some(next_cap) = res_cap.checked_sub(w)
                     && rem_sum.saturating_sub(w) > next_cap
                 {
@@ -263,7 +578,6 @@ fn separate_knapsack(
                 for order in [CoverOrder::Density, CoverOrder::Value] {
                     consider(lift_cover(
                         env,
-                        base,
                         knapsack,
                         CoverPartition {
                             cand: &cand,
@@ -283,7 +597,6 @@ fn separate_knapsack(
         for order in [CoverOrder::Density, CoverOrder::Value] {
             consider(lift_cover(
                 env,
-                base,
                 knapsack,
                 CoverPartition {
                     cand: &all_cand,
@@ -299,15 +612,8 @@ fn separate_knapsack(
     best.map(|(_, _, cut)| cut)
 }
 
-struct CoverPartition<'a> {
-    cand: &'a [(graph::BinaryLiteral, i128)],
-    f0: &'a [(graph::BinaryLiteral, i128)],
-    f1: &'a [(graph::BinaryLiteral, i128)],
-}
-
 fn lift_cover(
     env: &separate::SeparationEnv<'_>,
-    base: &separate::BaseInequality,
     knapsack: &BinaryKnapsack,
     part: CoverPartition<'_>,
     capacity: i128,
@@ -316,6 +622,7 @@ fn lift_cover(
     if capacity < 0 {
         return None;
     }
+    let cfg = env.control.settings.knapsack;
     let CoverPartition { cand, f0, f1 } = part;
     let mut ordered = cand.to_vec();
     match order {
@@ -353,29 +660,40 @@ fn lift_cover(
     let size = i128::try_from(minimal.len()).ok()?;
     let mut rhs = size.checked_sub(1)?;
     let cover_lits: BTreeSet<graph::BinaryLiteral> = minimal.iter().map(|&(lit, _)| lit).collect();
-    let mut up_items: Vec<(graph::BinaryLiteral, i128)> = cand
+    let sort_desc = |items: &mut [(graph::BinaryLiteral, i128)]| {
+        items.sort_by(|left, right| {
+            separate::literal_value(right.0, env.relaxation.point)
+                .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| left.0.cmp(&right.0))
+        });
+    };
+    let mut rem_cand: Vec<(graph::BinaryLiteral, i128)> = cand
         .iter()
         .copied()
         .filter(|(lit, _)| !cover_lits.contains(lit))
-        .chain(f0.iter().copied())
         .collect();
-    up_items.sort_by(|left, right| {
-        separate::literal_value(right.0, env.relaxation.point)
-            .total_cmp(&separate::literal_value(left.0, env.relaxation.point))
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| left.0.cmp(&right.0))
-    });
+    sort_desc(&mut rem_cand);
+    let mut f0_sorted = f0.to_vec();
+    sort_desc(&mut f0_sorted);
 
     let mut lifted: Vec<(graph::BinaryLiteral, i128)> =
         minimal.iter().map(|&(lit, _)| (lit, 1_i128)).collect();
     let mut cap_cur = capacity;
 
-    if minimal.len() <= MAX_DP_COVER && f1.len() <= MAX_F1 {
-        let dp_len = if f1.is_empty() {
-            minimal.len()
-        } else {
-            MAX_DP_RHS
-        };
+    let max_dp_cover = cfg.max_dp_cover.as_usize();
+    let max_dp_rhs = cfg.max_dp_rhs.as_usize();
+    let max_f1 = cfg.max_f1.as_usize();
+    let dp_len = if f1.is_empty() {
+        minimal.len()
+    } else {
+        max_dp_rhs
+    };
+
+    if minimal.len() <= max_dp_cover
+        && f1.len() <= max_f1
+        && (f1.is_empty() || minimal.len() < dp_len)
+    {
         let mut dp: Vec<Option<i128>> = vec![None; dp_len];
         if let Some(zero) = dp.first_mut() {
             *zero = Some(0);
@@ -383,16 +701,8 @@ fn lift_cover(
         for &(_, w) in &minimal {
             dp_insert(&mut dp, 1, w);
         }
-        for (lit, w) in up_items {
-            let alpha = if w > cap_cur {
-                rhs.checked_add(1)?
-            } else {
-                let rem = cap_cur.checked_sub(w)?;
-                let rhs_usize = usize::try_from(rhs).ok()?;
-                let k_max = (0..=rhs_usize)
-                    .rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= rem))?;
-                rhs.checked_sub(i128::try_from(k_max).ok()?)?
-            };
+        for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
+            let alpha = dp_up_lift(&dp, rhs, cap_cur, w)?;
             if alpha > 0 {
                 lifted.push((lit, alpha));
                 if let Ok(step) = usize::try_from(alpha) {
@@ -429,7 +739,7 @@ fn lift_cover(
                 Some(*sum)
             })
             .collect();
-        for (lit, w) in up_items {
+        for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
             let alpha = if w > capacity {
                 rhs.checked_add(1)?
             } else {
@@ -466,12 +776,12 @@ fn lift_cover(
     }
 
     let joined_validity =
-        separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)?;
+        separate::join_validity(knapsack.validity, env.scope.validity, env.scope.lineage)?;
     let deriv = exact::Derivation::new(restored_terms, final_upper)?;
     let proof = cut::CutProof::combined(
         joined_validity,
         cut::CombinedProof::new(
-            base.rows.clone(),
+            knapsack.row_premises.clone(),
             extra_premises,
             1,
             cut::RoundMode::IntegerRounded,
@@ -484,6 +794,19 @@ fn lift_cover(
         env.relaxation.col_sides,
         proof,
     )
+}
+
+fn dp_up_lift(dp: &[Option<i128>], rhs: i128, cap_cur: i128, weight: i128) -> Option<i128> {
+    if weight > cap_cur {
+        return rhs.checked_add(1);
+    }
+    let rem = cap_cur.checked_sub(weight)?;
+    let rhs_usize = usize::try_from(rhs).ok()?;
+    let k_max =
+        (0..=rhs_usize).rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= rem))?;
+    let k_i128 = i128::try_from(k_max).ok()?;
+
+    rhs.checked_sub(k_i128)
 }
 
 fn dp_insert(dp: &mut [Option<i128>], step: usize, weight: i128) {
@@ -526,4 +849,208 @@ fn minimal_cover(
     }
 
     Some(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+    use milp_lp::node::view as lp_view;
+    use milp_lp::structure::{self, tables};
+
+    use crate::separate;
+
+    #[test]
+    fn extracts_and_cuts_vub_linked_flow_knapsack() {
+        let mut pb = builder::Builder::new();
+        let y0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let y2 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x2 = pb
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Continuous).unwrap())
+            .unwrap();
+
+        let v0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 1), (y0, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let v1 = pb
+            .add_row(row::Row::at_most(
+                vec![(x1, 1), (y1, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let v2 = pb
+            .add_row(row::Row::at_most(
+                vec![(x2, 1), (y2, -3)],
+                0,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let demand = pb
+            .add_row(row::Row::at_least(
+                vec![(x0, 1), (x1, 1), (x2, 1)],
+                5,
+                row::Origin::Model(row::Tag::new(3)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+
+        let mut stores = structure::Structure::new();
+        for (x, y) in [(x0, y0), (x1, y1), (x2, y2)] {
+            stores
+                .vubs
+                .insert(tables::VubEntry::new(x, y, 3, 0, prob.validity()));
+        }
+
+        let col_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 3).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 3).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 3).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        let row_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-100, 0).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-100, 0).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-100, 0).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(5, 100).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Steering,
+            ),
+        ];
+        // Fractional LP point: x0 = 2.0, x1 = 1.5, x2 = 1.5 => y_j = [2/3, 0.5, 0.5], sum(y) = 5/3 < 2.
+        let point = vec![2.0 / 3.0, 0.5, 0.5, 2.0, 1.5, 1.5];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = super::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected VUB-linked knapsack cut for demand {v0:?}/{v1:?}/{v2:?}/{demand:?}"
+        );
+
+        // Verify cut validity on every binary vector y in {0, 1}^3 with 3*sum(y) >= 5.
+        for cut in &res.cuts {
+            assert!(cut.efficacy(&point) > 1e-6);
+            assert!(!cut.proof().as_combined().unwrap().rows.is_empty());
+            for mask in 0_u8..8 {
+                let ya = i128::from(mask & 1);
+                let yb = i128::from((mask >> 1) & 1);
+                let yc = i128::from((mask >> 2) & 1);
+                if 3 * (ya + yb + yc) >= 5 {
+                    let pt = [ya, yb, yc, 3 * ya, 3 * yb, 3 * yc];
+                    assert!(cut.satisfies_exact(&pt));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dp_lifting_with_f1_and_f0_remains_exact() {
+        let mut pb = builder::Builder::new();
+        let c0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let c1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let c2 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let c3 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let c4 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let weights = [5_i128, 5, 4, 3, 2];
+        let row = pb
+            .add_row(row::Row::at_most(
+                vec![(c0, 5), (c1, 5), (c2, 4), (c3, 3), (c4, 2)],
+                9,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let stores = structure::Structure::new();
+        let col_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            );
+            5
+        ];
+        let row_sides = vec![lp_view::BoundSides::new(
+            domain::Bounds::new(-100, 9).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Exact,
+        )];
+        // Point has y0=1 (f1), y1=0.6, y2=0.25, y3=0 (f0), y4=0 (f0).
+        let point = vec![1.0, 0.6, 0.25, 0.0, 0.0];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = super::separate(&env, &bases);
+        assert!(!res.cuts.is_empty(), "expected lifted cut for row {row:?}");
+        for cut in &res.cuts {
+            for mask in 0_u8..32 {
+                let pt: Vec<i128> = (0..5).map(|i| i128::from((mask >> i) & 1)).collect();
+                let lhs: i128 = weights.iter().zip(&pt).map(|(w, v)| w * v).sum();
+                if lhs <= 9 {
+                    assert!(
+                        cut.satisfies_exact(&pt),
+                        "cut {cut:?} violated feasible point {pt:?}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -90,9 +90,12 @@ fn cut_schedule_and_stall_cglp_default_disabled_with_explicit_opt_in() {
     assert!(!boost.allows_cglp_node(64, 128, 1, true));
 
     let opt_in = types::CutFamilyBoost::Adaptive {
-        compact_row_limit: 128,
+        compact_row_limit: 512,
         wide_col_min: 10_000,
         wide_row_limit: 2_000,
+        flow_row_limit: 2_500,
+        flow_col_limit: 10_000,
+        implied_col_limit: 20_000,
         cglp_row_limit: 1_024,
         cglp_col_limit: 4_096,
         cglp_root_stall_rounds: 1,
@@ -124,4 +127,29 @@ fn symmetry_config_defaults_and_certified_disable() {
     assert!(certified.search.symmetry.orbitopal.is_off());
     assert!(certified.search.symmetry.lex.is_off());
     assert!(certified.search.symmetry.orbital.is_off());
+}
+
+#[test]
+fn strong_branch_backoff_and_lookahead_defaults_and_bounds() {
+    assert_eq!(types::ScoreImprovementFloor::ZERO.get(), 0);
+    assert!(types::ScoreImprovementFloor::new(1_000_000_000).is_ok());
+    assert!(types::ScoreImprovementFloor::new(1_000_000_001).is_err());
+    let floor = types::ScoreImprovementFloor::new(100).unwrap();
+    assert!((floor.as_f64() - 1.0e-10).abs() < 1.0e-22);
+
+    let cfg = config::BranchConfig::default();
+    assert_eq!(cfg.lookahead.share_abort_min_depth.get(), 2);
+    assert_eq!(cfg.lookahead.score_improve_abs_picos.get(), 100);
+    assert_eq!(cfg.lookahead.score_improve_rel_ppm.get(), 1);
+    assert_eq!(cfg.probing.budget.work.get(), 4_096);
+    assert_eq!(cfg.probing.budget.min_work.get(), 2_048);
+    assert_eq!(cfg.probing.budget.hard_work_mult.get(), 3);
+    assert_eq!(cfg.probing.budget.shallow_probe_mult.get(), 4);
+    assert_eq!(cfg.probing.budget.share_abort_factor.get(), 3);
+    assert!(cfg.probing.backoff.enabled.is_on());
+    assert_eq!(cfg.probing.backoff.trigger_rounds.get(), 4);
+    assert_eq!(cfg.probing.backoff.base_cooldown_nodes.get(), 4);
+    assert_eq!(cfg.probing.backoff.max_backoff_shift.get(), 5);
+    assert_eq!(cfg.probing.backoff.zero_gain_abs_picos.get(), 1_000);
+    assert_eq!(cfg.probing.backoff.zero_gain_rel_ppm.get(), 1);
 }

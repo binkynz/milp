@@ -17,9 +17,11 @@ use milp_core::model::{column, priority, problem};
 use milp_lp::node::{self as lp_node, cuts as lp_cuts};
 use milp_lp::solver;
 
+use crate::config;
 use crate::node::{self, branch, learn, probe, pseudocost, state, trail};
 
 const FARKAS_BRANCH_SUPPORT_CAP: usize = 128;
+const PROBE_WORK_CHECK_PIVOTS: u32 = 32;
 
 pub(crate) struct BranchLearningSink<'a> {
     pub pseudocosts: &'a mut pseudocost::PseudocostDelta,
@@ -43,14 +45,19 @@ impl branch::BranchScheduler {
             req,
             clock,
         );
-        let up = self.probe_side_with_reload(
-            lp,
-            session,
-            candidate,
-            pseudocost::BranchDirection::Up,
-            req,
-            clock,
-        );
+        let up =
+            if clock.is_frame_expired() || req.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                probe::SideProbeOutcome::Unfinished { exact_bound: None }
+            } else {
+                self.probe_side_with_reload(
+                    lp,
+                    session,
+                    candidate,
+                    pseudocost::BranchDirection::Up,
+                    req,
+                    clock,
+                )
+            };
 
         probe::ProbeBatchResult {
             candidate,
@@ -112,6 +119,13 @@ impl branch::BranchScheduler {
             return (None, None, 0);
         }
         let (results, probes_done) = self.run_probe_loop(lp, ordered, req, pseudocosts, clock);
+        if !results.is_empty() && req.cfg.probing.backoff.enabled.is_on() {
+            sink.pseudocosts.sb_rounds.push(Self::classify_sb_round(
+                &results,
+                req.parent_obj,
+                &req.cfg.probing.backoff,
+            ));
+        }
         if let Some(clauses_out) = sink.learned_clauses {
             for res in &results {
                 if let probe::SideProbeOutcome::Closed {
@@ -221,6 +235,11 @@ impl branch::BranchScheduler {
             return (None, None, 0);
         }
         let (results, probes_done) = self.run_probe_loop(lp, &ordered, req, pseudocosts, clock);
+        if !results.is_empty() && req.cfg.probing.backoff.enabled.is_on() {
+            let outcome =
+                Self::classify_sb_round(&results, req.parent_obj, &req.cfg.probing.backoff);
+            pseudocosts.record_sb_round(outcome, req.nodes_processed, &req.cfg.probing.backoff);
+        }
         let (choice, witness) =
             self.reduce_probe_results_with_witness(&ordered, &results, req.parent_obj, pseudocosts);
 
@@ -243,14 +262,25 @@ impl branch::BranchScheduler {
             let _ = lp.load_basis_or_adapt(snap);
         }
         let mut session = probe::ProbeSession::capture(lp);
-        let mut frame = clock.push_frame(req.cfg.probing.budget.work.get());
+        let configured_work = req.cfg.probing.budget.work.get();
+        let soft_work_cap = if req.budget.work_cap > 0 {
+            req.budget.work_cap.min(configured_work)
+        } else {
+            configured_work
+        };
+        let hard_mult = u64::from(req.cfg.probing.budget.hard_work_mult.get().max(1));
+        let hard_work_cap = soft_work_cap.saturating_mul(hard_mult);
+        let mut frame = clock.push_frame(hard_work_cap);
         let mut results: Vec<probe::ProbeBatchResult> = Vec::new();
         let mut fails = 0_u32;
         let mut probes_done = 0_u32;
-        let mut best_score = -1.0_f64;
+        let mut best_score: Option<f64> = None;
+        let abs_eps = req.cfg.lookahead.score_improve_abs_picos.as_f64();
+        let rel_eps = f64::from(req.cfg.lookahead.score_improve_rel_ppm.get()) * 1.0e-6;
 
         for &(cand, _) in ordered {
-            if frame.is_expired()
+            if frame.elapsed_raw() >= soft_work_cap
+                || frame.is_expired()
                 || fails >= req.budget.lookahead
                 || probes_done >= req.budget.max_probes
                 || req.cancel.is_some_and(|c| c.load(Ordering::Acquire))
@@ -270,6 +300,13 @@ impl branch::BranchScheduler {
                 break;
             }
             if !one_closed {
+                let down_solved = matches!(res.down, probe::SideProbeOutcome::Solved { .. });
+                let up_solved = matches!(res.up, probe::SideProbeOutcome::Solved { .. });
+                if !down_solved && !up_solved {
+                    fails = fails.saturating_add(1);
+                    results.push(res);
+                    continue;
+                }
                 let gd = match &res.down {
                     probe::SideProbeOutcome::Solved { objective, .. } => {
                         (*objective - req.parent_obj).max(0.0)
@@ -291,8 +328,15 @@ impl branch::BranchScheduler {
                     ),
                 };
                 let sc = pseudocost::PseudocostTable::product_score(gd, gu);
-                if sc > best_score {
-                    best_score = sc;
+                let improved = match best_score {
+                    None => true,
+                    Some(prev) => {
+                        let margin = abs_eps.max(prev.abs() * rel_eps);
+                        sc > prev + margin
+                    }
+                };
+                if improved {
+                    best_score = Some(sc);
                     fails = 0;
                 } else {
                     fails = fails.saturating_add(1);
@@ -314,6 +358,9 @@ impl branch::BranchScheduler {
         req_ctx: &branch::BranchRequest<'_>,
         clock: &mut clock::WorkClock,
     ) -> probe::SideProbeOutcome {
+        if clock.is_frame_expired() || req_ctx.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return probe::SideProbeOutcome::Unfinished { exact_bound: None };
+        }
         let (side, bound) = match dir {
             pseudocost::BranchDirection::Down => (domain::Side::Upper, candidate.below),
             pseudocost::BranchDirection::Up => match candidate.below.checked_add(1) {
@@ -354,13 +401,30 @@ impl branch::BranchScheduler {
             Ok(_) => {}
         }
 
-        let mut req = lp_node::NodeSolveRequest::default();
-        req.pivot_limit = solver::PivotLimit::new(req_ctx.budget.probe_pivots);
-        req.cutoff = req_ctx.cutoff;
-        req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
-
         let problem_arc = Arc::clone(lp.problem());
-        let outcome = match lp.solve_with_cancel(req, clock, req_ctx.cancel) {
+        let mut pivots_rem = req_ctx.budget.probe_pivots;
+        let lp_result = loop {
+            let step_pivots = pivots_rem.min(PROBE_WORK_CHECK_PIVOTS);
+            let mut req = lp_node::NodeSolveRequest::default();
+            req.pivot_limit = solver::PivotLimit::new(step_pivots);
+            req.cutoff = req_ctx.cutoff;
+            req.bound_policy = lp_node::BoundEvaluationPolicy::OnDemand;
+            let step_res = lp.solve_with_cancel(req, clock, req_ctx.cancel);
+            pivots_rem = pivots_rem.saturating_sub(step_pivots);
+            let continue_chunking = matches!(
+                &step_res,
+                Ok(lp_node::NodeOutcome::Unsolved {
+                    cause: lp_node::NodeUnsolvedCause::Budget,
+                    ..
+                })
+            ) && pivots_rem > 0
+                && !clock.is_frame_expired()
+                && !req_ctx.cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            if !continue_chunking {
+                break step_res;
+            }
+        };
+        let outcome = match lp_result {
             Ok(out) => match out {
                 lp_node::NodeOutcome::Optimal {
                     objective_approx,
@@ -525,4 +589,34 @@ fn fractional_candidate_for(
     }
 
     branch::BranchCandidate::from_lp(col_id, bounds, val)
+}
+
+impl branch::BranchScheduler {
+    /// Classifies a non-empty strong-branching probe batch for cross-node zero-gain backoff.
+    pub(crate) fn classify_sb_round(
+        results: &[probe::ProbeBatchResult],
+        parent_obj: f64,
+        cfg: &config::StrongBranchBackoffConfig,
+    ) -> pseudocost::SbRoundOutcome {
+        let abs_floor = cfg.zero_gain_abs_picos.as_f64();
+        let rel_floor = f64::from(cfg.zero_gain_rel_ppm.get()) * 1.0e-6;
+        let gain_eps = abs_floor.max(parent_obj.abs() * rel_floor);
+        let productive = results.iter().any(|res| {
+            side_is_productive(&res.down, parent_obj, gain_eps)
+                || side_is_productive(&res.up, parent_obj, gain_eps)
+        });
+        if productive {
+            pseudocost::SbRoundOutcome::Productive
+        } else {
+            pseudocost::SbRoundOutcome::ZeroGain
+        }
+    }
+}
+
+fn side_is_productive(side: &probe::SideProbeOutcome, parent_obj: f64, gain_eps: f64) -> bool {
+    match side {
+        probe::SideProbeOutcome::Closed { .. } => true,
+        probe::SideProbeOutcome::Solved { objective, .. } => (*objective - parent_obj) > gain_eps,
+        probe::SideProbeOutcome::Unfinished { .. } => false,
+    }
 }

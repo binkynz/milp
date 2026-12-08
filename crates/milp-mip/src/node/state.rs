@@ -428,6 +428,8 @@ impl LearnedClauseRecord {
 pub struct WorkerCutUpdates {
     /// Incremental cut-scheduler delta.
     pub cut_snapshot: scheduler::WorkerCutSnapshot,
+    /// Inherited base pool lifecycle transitions observed in this worker's overlay.
+    pub pool_delta: pool::PoolDelta,
     /// Newly derived global/level cutting planes to commit into [`pool::CutPool`].
     pub cuts: Vec<cut::Cut>,
     /// Newly learned conflict clauses.
@@ -485,6 +487,7 @@ impl WorkerEpochOutput {
                 global_fixings: Vec::new(),
                 cuts: WorkerCutUpdates {
                     cut_snapshot: scheduler::WorkerCutSnapshot::empty(worker),
+                    pool_delta: pool::PoolDelta::new(),
                     cuts: Vec::new(),
                     learned_clauses: Vec::new(),
                 },
@@ -634,13 +637,24 @@ impl SharedState {
         ctx: &LevelContext,
         cfg: &config::EngineConfig,
     ) -> Vec<store::NodeId> {
+        self.commit_epoch_barrier_with_summary(outputs, ctx, cfg)
+            .pruned_ids
+    }
+
+    pub(crate) fn commit_epoch_barrier_with_summary(
+        &mut self,
+        outputs: Vec<WorkerEpochOutput>,
+        ctx: &LevelContext,
+        cfg: &config::EngineConfig,
+    ) -> BarrierCommitSummary {
         let mut sorted = outputs;
         sorted.sort_by_key(WorkerEpochOutput::worker);
-        let parallel_batch = sorted.len() > 1;
 
         let mut metric_deltas = Vec::with_capacity(sorted.len());
         let mut pc_deltas = Vec::with_capacity(sorted.len());
         let mut cut_snaps = Vec::with_capacity(sorted.len());
+        let mut pool_deltas = Vec::new();
+        let mut new_cuts = Vec::new();
         let mut all_completed = Vec::new();
 
         for mut out in sorted {
@@ -669,17 +683,10 @@ impl SharedState {
             for fixing in out.learning.global_fixings {
                 self.tree.global_fixings.push(fixing);
             }
-            for c in out.learning.cuts.cuts {
-                if parallel_batch {
-                    self.cuts
-                        .cut_pool
-                        .commit_cut_dedup(c, None, self.metrics.epochs());
-                } else {
-                    self.cuts
-                        .cut_pool
-                        .commit_cut(c, None, self.metrics.epochs());
-                }
+            if !out.learning.cuts.pool_delta.is_empty() {
+                pool_deltas.push(out.learning.cuts.pool_delta);
             }
+            new_cuts.extend(out.learning.cuts.cuts);
             let live_empty = BTreeSet::new();
             for rec in out.learning.cuts.learned_clauses {
                 self.cuts.conflict_clauses.insert_with_lbd(
@@ -693,6 +700,18 @@ impl SharedState {
             metric_deltas.push(out.metrics);
             pc_deltas.push(out.learning.pseudocosts);
             cut_snaps.push(out.learning.cuts.cut_snapshot);
+        }
+
+        let pool_merge = if pool_deltas.is_empty() {
+            pool::OverlayMergeOutcome::default()
+        } else {
+            self.cuts.cut_pool.merge_overlay_deltas(&pool_deltas)
+        };
+        for c in new_cuts {
+            let _ = self
+                .cuts
+                .cut_pool
+                .commit_cut_dedup(c, None, self.metrics.epochs());
         }
 
         for nid in all_completed {
@@ -715,14 +734,28 @@ impl SharedState {
             Vec::new()
         };
 
-        self.tree.pseudocosts.merge_deltas(&pc_deltas);
         self.cuts.cut_scheduler.merge_workers(&cut_snaps);
 
         let dual_lb = self.tree.node_store.global_lower_bound();
         let inc_ub = self.incumbent_objective().cloned();
         self.metrics
             .commit_barrier_epoch(metric_deltas, dual_lb, inc_ub);
+        let post_nodes = self.metrics.nodes_processed();
+        self.tree.pseudocosts.merge_deltas_with_backoff(
+            &pc_deltas,
+            post_nodes,
+            &cfg.search.branch.probing.backoff,
+        );
 
-        pruned_ids
+        BarrierCommitSummary {
+            pruned_ids,
+            pool_merge,
+        }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BarrierCommitSummary {
+    pub(crate) pruned_ids: Vec<store::NodeId>,
+    pub(crate) pool_merge: pool::OverlayMergeOutcome,
 }

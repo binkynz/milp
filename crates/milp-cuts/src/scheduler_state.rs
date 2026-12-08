@@ -19,24 +19,24 @@ const PRESSURE_MILLE_F64: f64 = 1_000.0;
 const EFFICACY_SEGMENT_SPAN_U32: u32 = 100;
 const EFFICACY_SEGMENT_SPAN_F64: f64 = 100.0;
 const EFFICACY_MAX_SEGMENT: usize = 10;
-const MAX_EFFICACY: f64 = 1e-2;
-const COSINE_SCALE_SLOPE: f64 = 0.5;
-const COSINE_SCALE_MIN: f64 = 0.5;
+const MAX_EFFICACY: f64 = 2e-4;
+const COSINE_SCALE_SLOPE: f64 = 0.25;
+const COSINE_SCALE_MIN: f64 = 0.75;
 const COSINE_SCALE_MAX: f64 = 1.0;
-const ROUND_CAP_MIN_MILLE: u32 = 350;
-const ROUND_CAP_SPAN_MILLE: u64 = 650;
+const ROUND_CAP_MIN_MILLE: u32 = 750;
+const ROUND_CAP_SPAN_MILLE: u64 = 250;
 const REL_GAIN_SCORE_SCALE: f64 = 100_000.0;
 const MAX_REL_GAIN_SCORE: f64 = 1_000_000.0;
 const GRID_STEP_BONUS: u64 = 500;
 const EXPLORATION_FLOOR_WORK: u64 = 16_384;
-const EXPLORATION_ROUNDS: u64 = 2;
+const EXPLORATION_ROUNDS: u64 = 4;
 const EXPLORATION_WEIGHT: u64 = 1_000;
 const ACCEPTED_WEIGHT: u64 = 100;
 const EFFICACY_BONUS_DIVISOR: u128 = 10;
 const PRIOR_WEIGHT: u64 = 1;
-const MIN_FAMILY_FLOOR_WORK: u64 = 4_096;
-const COOLDOWN_ZERO_ROUNDS: u16 = 2;
-const RETIRE_ZERO_ROUNDS: u16 = 10;
+const MIN_FAMILY_FLOOR_WORK: u64 = 16_384;
+const COOLDOWN_ZERO_ROUNDS: u16 = 4;
+const RETIRE_ZERO_ROUNDS: u16 = 64;
 const MAX_COOLDOWN_EXP: u16 = 3;
 const WAKE_REL_GAIN: f64 = 5e-3;
 const MIN_ROUND_CAP_SCALE: ratio::Ratio =
@@ -45,17 +45,7 @@ const MIN_ROUND_CAP_SCALE: ratio::Ratio =
         Err(_) => ratio::Ratio::ZERO,
     };
 const EFFICACY_KNOTS: [f64; 11] = [
-    1e-4,
-    1.584_893_192_461_113_4e-4,
-    2.511_886_431_509_58e-4,
-    3.981_071_705_534_973_5e-4,
-    6.309_573_444_801_934e-4,
-    1e-3,
-    1.584_893_192_461_113_4e-3,
-    2.511_886_431_509_58e-3,
-    3.981_071_705_534_973e-3,
-    6.309_573_444_801_934e-3,
-    1e-2,
+    1.0e-4, 1.1e-4, 1.2e-4, 1.3e-4, 1.4e-4, 1.5e-4, 1.6e-4, 1.7e-4, 1.8e-4, 1.9e-4, 2.0e-4,
 ];
 
 pub(crate) fn density_from_pressure(pressure: ratio::Ratio) -> (f64, f64, ratio::Ratio) {
@@ -155,9 +145,10 @@ impl LpWorkHistory {
     }
 
     pub(crate) fn record_lp(&mut self, lp_work: u64, order: RoundOrder) {
+        let _ = order;
         if lp_work > 0 {
             self.last = lp_work;
-            self.rolling = if order == RoundOrder::First || self.rolling == 0 {
+            self.rolling = if self.rolling == 0 {
                 lp_work
             } else {
                 self.rolling.saturating_mul(3).saturating_add(lp_work) / 4
@@ -328,7 +319,8 @@ impl SchedulerTotals {
 
         let min_share = (round_budget / active_count).min(MIN_FAMILY_FLOOR_WORK);
         let exploration = self.rounds_completed < EXPLORATION_ROUNDS;
-        let equal_share = (round_budget / active_count.max(1)).max(1);
+        let divisor = active_count.clamp(1, 5);
+        let equal_share = (round_budget / divisor).max(1);
         for (idx, &w) in weights.iter().enumerate() {
             if w == 0 {
                 continue;

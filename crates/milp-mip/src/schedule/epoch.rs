@@ -305,8 +305,6 @@ pub fn plan_epoch(
     }
 }
 
-pub(crate) const TREE_CUTS_WORK_FLOOR: u64 = 65_536;
-
 /// Evaluates whether a tree node at `depth` should run in-tree cutting-plane separation.
 #[must_use]
 pub fn should_run_tree_cuts(
@@ -341,13 +339,14 @@ pub(crate) fn should_run_tree_cuts_with_counts(
             && epoch_stride > 0
             && depth.is_multiple_of(epoch_stride));
     let work_denom = u64::from(cut_sched.node_work_share_denom.get());
+    let work_floor = cut_sched.node_work_floor.get();
 
     cfg.relaxation.cuts.policy.enabled.is_on()
         && !cfg.runtime.certified.is_on()
         && cut_sched.node_rounds.get() > 0
         && depth_ok
         && nodes_processed >= cut_sched.node_min_processed.get()
-        && tree_cuts_raw <= (lp_ref / work_denom).saturating_add(TREE_CUTS_WORK_FLOOR)
+        && tree_cuts_raw <= (lp_ref / work_denom).saturating_add(work_floor)
 }
 
 /// Selects the frontier node selection rule (`BestBound`, `Plunge`, or `PlungeUp`) cleanly
@@ -523,11 +522,11 @@ pub fn maybe_make_submip_task(
     cfg: &config::EngineConfig,
     primals: SubMipPrimals<'_>,
 ) -> Option<schedule::SubMipTaskSpec> {
+    let has_inc = shared.incumbent.is_some();
     let submip_raw = metrics_state.phase_raw(metrics::Phase::SubMip);
     let lp_ref = metrics_state
         .node_lp_raw()
         .max(cfg.search.heur.pace.lp_floor.get());
-    let has_inc = shared.incumbent.is_some();
     let inc_presence = if has_inc {
         heuristics::IncumbentPresence::Present
     } else {
@@ -543,7 +542,9 @@ pub fn maybe_make_submip_task(
     };
     let max_submip =
         lp_ref.saturating_mul(share_pm) / SUBMIP_SHARE_DENOM + schedule::SUBMIP_BUDGET_FLOOR;
-    if submip_raw >= max_submip {
+    let rem_submip = max_submip.saturating_sub(submip_raw);
+    let grain = cfg.control.work.slice.grain.get();
+    if rem_submip < grain {
         return None;
     }
 
@@ -555,6 +556,13 @@ pub fn maybe_make_submip_task(
             .calls()
             < max_rens_runs;
 
+    let rins_ready_for_explore = cfg.search.heur.submip.rins.enabled.is_off()
+        || policy
+            .heur_mgr
+            .ledger(heuristics::HeuristicId::Rins)
+            .counts
+            .tree_calls
+            >= 1;
     let kind = if has_inc
         && cfg.search.heur.submip.rins.enabled.is_on()
         && primals.local.or(primals.root).is_some()
@@ -577,6 +585,7 @@ pub fn maybe_make_submip_task(
     {
         submip::SubMipKind::Rens
     } else if has_inc
+        && rins_ready_for_explore
         && cfg
             .search
             .heur
@@ -593,6 +602,7 @@ pub fn maybe_make_submip_task(
     {
         submip::SubMipKind::LocalBranching
     } else if has_inc
+        && rins_ready_for_explore
         && cfg
             .search
             .heur
@@ -636,12 +646,24 @@ pub fn maybe_make_submip_task(
         submip::SubMipKind::LocalBranching => heuristics::HeuristicId::LocalBranching,
         submip::SubMipKind::Proximity => heuristics::HeuristicId::Proximity,
     };
-    let budget_raw = policy.heur_mgr.budget_cap(
-        hid,
-        metrics_state,
-        cfg.control.work.slice.grain.get(),
-        &cfg.search.heur,
-    );
+    let raw_cap = policy
+        .heur_mgr
+        .budget_cap(hid, metrics_state, grain, &cfg.search.heur);
+    let mut budget_raw = raw_cap.min(rem_submip).max(grain);
+    if matches!(
+        kind,
+        submip::SubMipKind::LocalBranching | submip::SubMipKind::Proximity
+    ) && policy.heur_mgr.ledger(hid).counts.successes == 0
+    {
+        let exp_cap = cfg
+            .search
+            .heur
+            .roi
+            .exploratory_submip_cap
+            .get()
+            .min((rem_submip / 2).max(grain));
+        budget_raw = budget_raw.min(exp_cap).max(grain);
+    }
     let relaxed = match kind {
         submip::SubMipKind::Rins => primals.local.or(primals.root).map(<[f64]>::to_vec),
         _ => primals.root.map(<[f64]>::to_vec),

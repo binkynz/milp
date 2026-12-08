@@ -595,6 +595,7 @@ impl BarrierRunner {
         let mut slot = slot_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.heur_delta = heuristics::HeuristicDelta::new(slot.state.runtime.worker_id);
 
         node_tasks::process_node_in_epoch(&mut slot, node, options, view)
     }
@@ -779,13 +780,31 @@ fn run_strong_branch_probe_task(
 
         let sb_before = slot.state.runtime.clock.spent_raw();
         let mut session = probe::ProbeSession::capture(&mut slot.state.relaxation.node_lp);
-        let mut frame = slot
-            .state
-            .runtime
-            .clock
-            .push_frame(input.env.cfg.search.branch.probing.budget.work.get());
+        let configured_work = input.env.cfg.search.branch.probing.budget.work.get();
+        let soft_work_cap = if budget.work_cap > 0 {
+            budget.work_cap.min(configured_work)
+        } else {
+            configured_work
+        };
+        let hard_mult = u64::from(
+            input
+                .env
+                .cfg
+                .search
+                .branch
+                .probing
+                .budget
+                .hard_work_mult
+                .get()
+                .max(1),
+        );
+        let hard_work_cap = soft_work_cap.saturating_mul(hard_mult);
+        let mut frame = slot.state.runtime.clock.push_frame(hard_work_cap);
         for cand in candidates {
-            if frame.is_expired() || cancel_atomic.is_some_and(|f| f.load(Ordering::Acquire)) {
+            if frame.elapsed_raw() >= soft_work_cap
+                || frame.is_expired()
+                || cancel_atomic.is_some_and(|f| f.load(Ordering::Acquire))
+            {
                 break;
             }
             let res = slot.state.policies.branch_scheduler.probe_candidate_warm(
