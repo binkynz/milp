@@ -110,7 +110,7 @@ pub struct FetchArgs {
     /// Override manifest TSV path (defaults to `bench/manifests/<suite>.tsv`).
     #[arg(long)]
     pub manifest: Option<PathBuf>,
-    /// Comma-separated list of instance names (or MIPLIB panel tag like `tight-gap` / `no-inc`) to fetch.
+    /// Comma-separated list of instance names (or MIPLIB panel tag like `tight-gap`, `no-inc`, `proven`, `near-opt`) to fetch.
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -128,7 +128,7 @@ pub struct RunTargetArgs {
     /// Directory containing benchmark files (defaults to `<cache>/<suite>`).
     #[arg(long)]
     pub data: Option<PathBuf>,
-    /// Comma-separated filter of instance names or MIPLIB panel tags (`tight-gap`, `no-inc`, `proven`).
+    /// Comma-separated filter of instance names or MIPLIB panel tags (`tight-gap`, `no-inc`, `proven`, `near-opt`).
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -184,11 +184,21 @@ pub struct DiffArgs {
     /// Candidate benchmark TSV ledger.
     pub cand: PathBuf,
     /// Enforce Netlib regression gate (zero new wrong/unsolved, no loss in exact count).
-    #[arg(long, conflicts_with = "gate_miplib")]
+    #[arg(long, conflicts_with_all = ["gate_miplib", "gate_panel", "max_inc_drop"])]
     pub gate_netlib: bool,
-    /// Enforce MIPLIB regression gate (zero wrong, no loss in proven/incumbent/bounded counts).
-    #[arg(long, conflicts_with = "gate_netlib")]
+    /// Enforce MIPLIB regression gate (zero wrong, no loss in proven/bounded counts, incumbent
+    /// drop bounded by `--max-inc-drop`, default 0).
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_panel"])]
     pub gate_miplib: bool,
+    /// Enforce panel regression gate (zero wrong, no loss in proven/bounded counts; allows up
+    /// to `--max-inc-drop` lost incumbents, default 1, when `proven` strictly increases or
+    /// `Dual W/L` wins > losses and `geomean_gap_ratio < 0.99`).
+    #[arg(long, conflicts_with_all = ["gate_netlib", "gate_miplib"])]
+    pub gate_panel: bool,
+    /// Maximum allowed incumbent count drop for `--gate-miplib` (default 0) or `--gate-panel`
+    /// (default 1).
+    #[arg(long, conflicts_with = "gate_netlib")]
+    pub max_inc_drop: Option<usize>,
 }
 
 /// Benchmark instance identity and dimensions recorded in [`BenchRow`].

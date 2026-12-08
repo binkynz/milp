@@ -18,6 +18,41 @@ use milp_testkit::manifest;
 
 use crate::runner;
 
+/// Curated 30-instance MIPLIB panel (`--only near-opt`) targeting tight-gap, symmetric, and
+/// brittle instances.
+pub const NEAR_OPT_PANEL: [&str; 30] = [
+    "neos-3083819-nubu",
+    "binkar10_1",
+    "nu25-pr12",
+    "neos17",
+    "air05",
+    "proteindesign122trx11p8",
+    "mik-250-20-75-4",
+    "icir97_tension",
+    "pg",
+    "neos-960392",
+    "pg5_34",
+    "supportcase18",
+    "seymour1",
+    "neos-1171448",
+    "neos5",
+    "ic97_potential",
+    "physiciansched6-2",
+    "neos-3627168-kasai",
+    "mcsched",
+    "assign1-5-8",
+    "sp150x300d",
+    "wachplan",
+    "neos-1582420",
+    "bppc4-08",
+    "traininstance2",
+    "roll3000",
+    "blp-ar98",
+    "piperout-08",
+    "fhnw-binpack4-4",
+    "neos-911970",
+];
+
 /// Request parameters for solving a single MIPLIB 2017 benchmark instance.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]

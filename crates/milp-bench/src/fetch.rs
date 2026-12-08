@@ -18,10 +18,10 @@ use crate::runner;
 pub(crate) fn run_fetch(args: crate::FetchArgs) -> Result<ExitCode, crate::BenchError> {
     let cache_root = crate::resolve_cache_dir(args.cache.as_deref())?;
     let manifest_path = crate::resolve_manifest_path(args.suite, args.manifest.as_deref())?;
-    let filter = runner::parse_filter(args.only.as_deref());
 
     match args.suite {
         crate::SuiteKind::Netlib => {
+            let filter = runner::parse_filter(args.only.as_deref());
             let entries = manifest::load_netlib(&manifest_path)?;
             let dest_dir = cache_root.join("netlib");
             fs::create_dir_all(&dest_dir).map_err(|source| crate::BenchError::Io {
@@ -53,6 +53,7 @@ pub(crate) fn run_fetch(args: crate::FetchArgs) -> Result<ExitCode, crate::Bench
             Ok(ExitCode::SUCCESS)
         }
         crate::SuiteKind::Miplib => {
+            let filter = runner::parse_miplib_filter(args.only.as_deref());
             let entries = manifest::load_miplib(&manifest_path)?;
             let dest_dir = cache_root.join("miplib");
             fs::create_dir_all(&dest_dir).map_err(|source| crate::BenchError::Io {
@@ -61,13 +62,7 @@ pub(crate) fn run_fetch(args: crate::FetchArgs) -> Result<ExitCode, crate::Bench
             })?;
             let selected: Vec<&manifest::MiplibEntry> = entries
                 .iter()
-                .filter(|e| {
-                    filter.as_ref().is_none_or(|f| {
-                        f.contains(&e.name)
-                            || f.contains(&e.class)
-                            || e.panel.as_ref().is_some_and(|p| f.contains(p))
-                    })
-                })
+                .filter(|e| runner::miplib_entry_matches(e, filter.as_ref()))
                 .collect();
             let (mut skipped, mut fetched) = (0_usize, 0_usize);
             for entry in selected {

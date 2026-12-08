@@ -124,5 +124,65 @@ fn bench_diff_gates_pass_and_detect_regressions_and_flips() {
     ]);
     assert!(!m_fail.status.success());
 
+    // --max-inc-drop 1 allows the 1 lost incumbent under --gate-miplib.
+    let m_allow = run_bench_cli(&[
+        "diff",
+        mb_p.to_str().unwrap(),
+        mr_p.to_str().unwrap(),
+        "--gate-miplib",
+        "--max-inc-drop",
+        "1",
+    ]);
+    assert!(m_allow.status.success());
+
+    // --gate-panel rejects the 1 lost incumbent when proven/dual/gap did not improve.
+    let p_fail = run_bench_cli(&[
+        "diff",
+        mb_p.to_str().unwrap(),
+        mr_p.to_str().unwrap(),
+        "--gate-panel",
+    ]);
+    assert!(!p_fail.status.success());
+
+    // --gate-panel passes when 1 incumbent is lost and proven increased (or dual+gap improved).
+    let m_panel_ok = format!(
+        "{header}\n\
+         miplib\tdecomp2\tcore/proven\t10765\t13726\toptimal\tpass\t-160\t-160\topt:-160\tmet\t1000\t1\t0\t50\t-\n\
+         miplib\tair05\tcore/tight-gap\t427\t7195\tunknown\topen\t-\t26100\topt:26374\tnone\t9000\t24\t0\t500\t-\n\
+         miplib\tbinkar10_1\tmixed\t1027\t2298\toptimal\tpass\t6741\t6741\topt:6741\tmet\t9000\t24\t0\t500\t-\n"
+    );
+    let mb_panel = format!(
+        "{header}\n\
+         miplib\tdecomp2\tcore/proven\t10765\t13726\toptimal\tpass\t-160\t-160\topt:-160\tmet\t1000\t1\t0\t50\t-\n\
+         miplib\tair05\tcore/tight-gap\t427\t7195\tfeasible\topen\t29834\t25967\topt:26374\tmet\t9000\t24\t0\t500\t-\n\
+         miplib\tbinkar10_1\tmixed\t1027\t2298\tfeasible\topen\t6800\t6700\topt:6741\tmet\t9000\t24\t0\t500\t-\n"
+    );
+    let mbp_p = dir.join("mb_panel.tsv");
+    let mrp_p = dir.join("mr_panel.tsv");
+    fs::write(&mbp_p, mb_panel).unwrap();
+    fs::write(&mrp_p, m_panel_ok).unwrap();
+
+    let p_pass = run_bench_cli(&[
+        "diff",
+        mbp_p.to_str().unwrap(),
+        mrp_p.to_str().unwrap(),
+        "--gate-panel",
+    ]);
+    assert!(p_pass.status.success());
+    let p_stdout = String::from_utf8(p_pass.stdout).unwrap();
+    assert!(p_stdout.contains("Dual W/L="));
+    assert!(p_stdout.contains("Primal W/L="));
+    assert!(p_stdout.contains("geomean_gap_ratio (shifted +0.01):"));
+
+    // --max-inc-drop without --gate-miplib or --gate-panel fails argument validation.
+    let bad_drop = run_bench_cli(&[
+        "diff",
+        mbp_p.to_str().unwrap(),
+        mrp_p.to_str().unwrap(),
+        "--max-inc-drop",
+        "1",
+    ]);
+    assert!(!bad_drop.status.success());
+
     let _ = fs::remove_dir_all(&dir);
 }

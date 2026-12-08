@@ -93,6 +93,37 @@ pub(crate) fn parse_filter(only: Option<&str>) -> Option<BTreeSet<String>> {
     })
 }
 
+pub(crate) fn parse_miplib_filter(only: Option<&str>) -> Option<BTreeSet<String>> {
+    parse_filter(only).map(|mut tokens| {
+        if tokens.remove("near-opt") {
+            tokens.extend(miplib::NEAR_OPT_PANEL.iter().map(|s| (*s).to_owned()));
+        }
+        tokens
+    })
+}
+
+pub(crate) fn miplib_entry_matches(
+    entry: &manifest::MiplibEntry,
+    filter: Option<&BTreeSet<String>>,
+) -> bool {
+    filter.as_ref().is_none_or(|f| {
+        f.contains(&entry.name)
+            || f.contains(&entry.class)
+            || entry.panel.as_ref().is_some_and(|p| f.contains(p))
+    })
+}
+
+pub(crate) fn select_miplib_entries(
+    entries: Vec<manifest::MiplibEntry>,
+    only: Option<&str>,
+) -> Vec<manifest::MiplibEntry> {
+    let filter = parse_miplib_filter(only);
+    entries
+        .into_iter()
+        .filter(|e| miplib_entry_matches(e, filter.as_ref()))
+        .collect()
+}
+
 pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchError> {
     let manifest_path =
         crate::resolve_manifest_path(args.target.suite, args.target.manifest.as_deref())?;
@@ -125,7 +156,6 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
         ));
     }
     let permutations = args.exec.permutations;
-    let filter = parse_filter(args.target.only.as_deref());
     let timeout = match args.exec.timeout {
         Some(secs) => {
             if !secs.is_finite() || secs <= 0.0 {
@@ -140,6 +170,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
 
     let rows: Vec<crate::BenchRow> = match args.target.suite {
         crate::SuiteKind::Netlib => {
+            let filter = parse_filter(args.target.only.as_deref());
             let entries = manifest::load_netlib(&manifest_path)?;
             let selected: Vec<manifest::NetlibEntry> = entries
                 .into_iter()
@@ -174,16 +205,7 @@ pub(crate) fn run_bench(args: crate::RunArgs) -> Result<ExitCode, crate::BenchEr
         }
         crate::SuiteKind::Miplib => {
             let entries = manifest::load_miplib(&manifest_path)?;
-            let selected: Vec<manifest::MiplibEntry> = entries
-                .into_iter()
-                .filter(|e| {
-                    filter.as_ref().is_none_or(|f| {
-                        f.contains(&e.name)
-                            || f.contains(&e.class)
-                            || e.panel.as_ref().is_some_and(|p| f.contains(p))
-                    })
-                })
-                .collect();
+            let selected = select_miplib_entries(entries, args.target.only.as_deref());
             if selected.is_empty() {
                 return Err(crate::BenchError::InvalidArg(
                     "no MIPLIB instances matched the filter".to_owned(),
@@ -395,4 +417,47 @@ where
         .into_iter()
         .filter_map(|m| m.into_inner().ok().flatten())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use milp_testkit::manifest;
+
+    use crate::{miplib, runner};
+
+    #[test]
+    fn near_opt_filter_expands_to_curated_30_instances() {
+        let path = crate::resolve_manifest_path(crate::SuiteKind::Miplib, None).unwrap();
+        let entries = manifest::load_miplib(&path).unwrap();
+        let selected = runner::select_miplib_entries(entries, Some("near-opt"));
+        assert_eq!(selected.len(), 30);
+
+        let got: BTreeSet<String> = selected.into_iter().map(|e| e.name).collect();
+        let expected: BTreeSet<String> = miplib::NEAR_OPT_PANEL
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn near_opt_filter_composes_and_preserves_existing_panel_tags() {
+        let path = crate::resolve_manifest_path(crate::SuiteKind::Miplib, None).unwrap();
+        let entries = manifest::load_miplib(&path).unwrap();
+
+        let tight_gap = runner::select_miplib_entries(entries.clone(), Some("tight-gap"));
+        assert!(!tight_gap.is_empty());
+        assert!(
+            tight_gap
+                .iter()
+                .all(|e| e.panel.as_deref() == Some("tight-gap"))
+        );
+
+        let combined = runner::select_miplib_entries(entries, Some("near-opt,decomp2"));
+        assert_eq!(combined.len(), 31);
+        assert!(combined.iter().any(|e| e.name == "decomp2"));
+        assert!(combined.iter().any(|e| e.name == "air05"));
+    }
 }
