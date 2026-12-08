@@ -45,6 +45,10 @@ const JUMP_GRAIN_MULT: u64 = 128;
 const SHIFT_GRAIN_MULT: u64 = 32;
 const DEFAULT_HEUR_GRAIN_MULT: u64 = 4;
 const BUDGET_MISS_BACKOFF_CAP: u32 = 3;
+const ALLOWANCE_MIN_RATE_PPM: u64 = 75_000;
+const ALLOWANCE_MAX_RATE_PPM: u64 = 275_000;
+const ALLOWANCE_GAP_BOOST_PPM: u64 = 100_000;
+const ALLOWANCE_NODE_DECAY: u64 = 1_000;
 
 /// Identifiers of all primal heuristics managed by [`HeuristicManager`].
 #[non_exhaustive]
@@ -597,7 +601,120 @@ impl HeuristicManager {
         cooldown
     }
 
-    /// Returns `true` when `id` is eligible to run given current `metrics_state` and config.
+    /// Computes cumulative earned deterministic work allowance for `id` strictly from
+    /// `node_lp_raw`, `nodes_processed`, current optimality gap, and smoothed success rate.
+    #[must_use]
+    pub fn earned_allowance(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        incumbent: IncumbentPresence,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        let lp_raw = metrics_state
+            .node_lp_raw()
+            .max(metrics_state.phase_raw(metrics::Phase::RootLp));
+        let nodes = metrics_state.nodes_processed();
+        let ledger = self.ledger(id);
+        let rate_span = ALLOWANCE_MAX_RATE_PPM.saturating_sub(ALLOWANCE_MIN_RATE_PPM);
+        let rate_ppm = ALLOWANCE_MIN_RATE_PPM.saturating_add(
+            rate_span.saturating_mul(ledger.smoothed_rate_ppm()) / metrics::PPM_SCALE,
+        );
+        let startup_base = allowance_startup_base(id, cfg);
+        let startup_num = u128::from(startup_base).saturating_mul(u128::from(ALLOWANCE_NODE_DECAY));
+        let startup_den = u128::from(ALLOWANCE_NODE_DECAY.saturating_add(nodes));
+        let startup_term = startup_num / startup_den;
+        let lp_term = u128::from(lp_raw).saturating_mul(u128::from(rate_ppm))
+            / u128::from(metrics::PPM_SCALE);
+        let gap_boost: u128 = match incumbent {
+            IncumbentPresence::Absent => 2,
+            IncumbentPresence::Present => {
+                if metrics_state
+                    .optimality_gap_ppm()
+                    .is_none_or(|gap| gap > ALLOWANCE_GAP_BOOST_PPM)
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let earned = startup_term
+            .saturating_add(lp_term)
+            .saturating_mul(gap_boost);
+
+        u64::try_from(earned).unwrap_or(u64::MAX)
+    }
+
+    /// Returns remaining cumulative allowance (`earned - spent`) in `stage` for `id`.
+    #[must_use]
+    pub fn available_allowance_in_stage(
+        &self,
+        id: HeuristicId,
+        stage: ExecutionStage,
+        metrics_state: &metrics::SearchMetrics,
+        incumbent: IncumbentPresence,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        let earned = self.earned_allowance(id, metrics_state, incumbent, cfg);
+        let (_, spent) = stage_usage(self.ledger(id), stage);
+
+        earned.saturating_sub(spent)
+    }
+
+    /// Returns remaining cumulative allowance (`earned - spent_h`) across all calls for `id`.
+    #[must_use]
+    pub fn available_allowance(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        incumbent: IncumbentPresence,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        self.available_allowance_in_stage(id, ExecutionStage::Root, metrics_state, incumbent, cfg)
+    }
+
+    /// Returns `true` when `id` in `stage` satisfies the `2x` failure amortization gate
+    /// (`avail >= 2 * avg_cost` when `calls > 0`, or positive earned allowance on first call).
+    #[must_use]
+    pub fn has_amortized_allowance_in_stage(
+        &self,
+        id: HeuristicId,
+        stage: ExecutionStage,
+        metrics_state: &metrics::SearchMetrics,
+        incumbent: IncumbentPresence,
+        cfg: &config::HeurConfig,
+    ) -> bool {
+        let (calls, spent) = stage_usage(self.ledger(id), stage);
+        let avail = self.available_allowance_in_stage(id, stage, metrics_state, incumbent, cfg);
+        if calls == 0 {
+            return avail > 0;
+        }
+        let avg_cost = spent / calls;
+
+        avail > 0 && avail >= avg_cost.saturating_mul(2)
+    }
+
+    /// Returns `true` when `id` satisfies the `2x` failure amortization gate (`avail >= 2 * avg_cost`
+    /// when `calls > 0`, or positive earned allowance on the first call).
+    #[must_use]
+    pub fn has_amortized_allowance(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        incumbent: IncumbentPresence,
+        cfg: &config::HeurConfig,
+    ) -> bool {
+        self.has_amortized_allowance_in_stage(
+            id,
+            ExecutionStage::Root,
+            metrics_state,
+            incumbent,
+            cfg,
+        )
+    }
+
+    /// Returns `true` when `id` is eligible to run in the tree given `metrics_state` and config.
     #[must_use]
     pub fn is_due(
         &self,
@@ -621,63 +738,70 @@ impl HeuristicManager {
             return false;
         }
         if ledger.counts.calls == 0 {
-            return id == HeuristicId::Rens
-                || lp_raw >= base / 4
-                || metrics_state.stall_epochs() > 0;
+            let avail = self.available_allowance_in_stage(
+                id,
+                ExecutionStage::Root,
+                metrics_state,
+                incumbent,
+                cfg,
+            );
+            return avail > 0
+                && (id == HeuristicId::Rens
+                    || lp_raw >= base / 4
+                    || metrics_state.stall_epochs() > 0);
+        }
+        if !self.has_amortized_allowance_in_stage(
+            id,
+            ExecutionStage::Root,
+            metrics_state,
+            incumbent,
+            cfg,
+        ) {
+            return false;
         }
 
         let cooldown = self.effective_cooldown(id, metrics_state, incumbent, cfg);
         lp_raw.saturating_sub(ledger.work.last_lp_raw) >= cooldown
     }
 
-    /// Computes a deterministic work-unit budget cap for `id` using its smoothed prior, base
-    /// allowance, and `grain_raw`.
+    /// Computes unamortized per-family base cap anchored to `anchor_work_raw` and `grain_raw`,
+    /// scaled by the ledger's smoothed success rate.
     #[must_use]
-    pub fn budget_cap(
+    pub fn anchored_role_cap(
         &self,
         id: HeuristicId,
+        anchor_work_raw: u64,
+        grain_raw: u64,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        let context = anchor_work_raw.saturating_add(cfg.pace.lp_floor.get());
+        let base = family_base_budget(id, context, grain_raw, cfg);
+        let rate_ppm = self.ledger(id).smoothed_rate_ppm();
+        let boosted = u128::from(base)
+            .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(rate_ppm)))
+            / u128::from(metrics::PPM_SCALE);
+
+        u64::try_from(boosted).unwrap_or(u64::MAX)
+    }
+
+    /// Computes a deterministic work-unit budget cap for `id` in `stage` using its smoothed prior,
+    /// cumulative LP-proportional family allowance, single-call cap, and `grain_raw`.
+    #[must_use]
+    pub fn budget_cap_in_stage(
+        &self,
+        id: HeuristicId,
+        stage: ExecutionStage,
         metrics_state: &metrics::SearchMetrics,
         grain_raw: u64,
         cfg: &config::HeurConfig,
     ) -> u64 {
         let ledger = self.ledger(id);
         let rate_ppm = ledger.smoothed_rate_ppm();
-        let lp_context = metrics_state
+        let lp_raw = metrics_state
             .node_lp_raw()
-            .saturating_add(cfg.pace.lp_floor.get());
-        let share_num = u64::from(cfg.submip.budget.share_per_mille.get());
-        let base = match id {
-            HeuristicId::Rins
-            | HeuristicId::Rens
-            | HeuristicId::LocalBranching
-            | HeuristicId::Proximity => {
-                let scaled = u128::from(lp_context) * u128::from(share_num) / PER_MILLE_SCALE;
-                u64::try_from(scaled)
-                    .unwrap_or(u64::MAX)
-                    .max(grain_raw)
-                    .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains.get()))
-            }
-            HeuristicId::RootSprint | HeuristicId::Diving => {
-                lp_context.saturating_mul(WALK_LP_MULT).clamp(
-                    grain_raw.saturating_mul(WALK_GRAIN_MIN_MULT),
-                    schedule::ROOT_WALK_WORK_CAP,
-                )
-            }
-            HeuristicId::FeasibilityPump => lp_context
-                .saturating_mul(WALK_LP_MULT)
-                .saturating_add(grain_raw.saturating_mul(PUMP_GRAIN_ADD_MULT))
-                .clamp(
-                    grain_raw.saturating_mul(PUMP_GRAIN_MIN_MULT),
-                    schedule::PUMP_WORK_CAP,
-                ),
-            HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => grain_raw
-                .saturating_mul(JUMP_GRAIN_MULT)
-                .min(schedule::JUMP_BUDGET_CAP),
-            HeuristicId::ShiftPropagate => grain_raw
-                .saturating_mul(SHIFT_GRAIN_MULT)
-                .min(schedule::SHIFT_PROP_BUDGET_CAP),
-            _ => grain_raw.saturating_mul(DEFAULT_HEUR_GRAIN_MULT),
-        };
+            .max(metrics_state.phase_raw(metrics::Phase::RootLp));
+        let lp_context = lp_raw.saturating_add(cfg.pace.lp_floor.get());
+        let base = family_base_budget(id, lp_context, grain_raw, cfg);
         let boosted = u128::from(base)
             .saturating_mul(u128::from(metrics::PPM_SCALE.saturating_add(rate_ppm)))
             / u128::from(metrics::PPM_SCALE);
@@ -695,9 +819,32 @@ impl HeuristicManager {
             .saturating_sub(1)
             .saturating_add(extra_roi_shift)
             .min(BUDGET_MISS_BACKOFF_CAP);
+        let incumbent = if metrics_state.incumbent_bound().is_some() {
+            IncumbentPresence::Present
+        } else {
+            IncumbentPresence::Absent
+        };
+        let avail = self.available_allowance_in_stage(id, stage, metrics_state, incumbent, cfg);
+        let single_call_cap = (lp_raw / 2).max(grain_raw.saturating_mul(DEFAULT_HEUR_GRAIN_MULT));
+        let floor = grain_raw.min(schedule::HEUR_BUDGET_FLOOR_CAP).min(avail);
 
         (u64::try_from(boosted).unwrap_or(u64::MAX) >> shift)
-            .max(grain_raw.min(schedule::HEUR_BUDGET_FLOOR_CAP))
+            .min(avail)
+            .min(single_call_cap)
+            .max(floor)
+    }
+
+    /// Computes a deterministic work-unit budget cap for `id` in tree search using its smoothed
+    /// prior, cumulative LP-proportional tree allowance, single-call cap, and `grain_raw`.
+    #[must_use]
+    pub fn budget_cap(
+        &self,
+        id: HeuristicId,
+        metrics_state: &metrics::SearchMetrics,
+        grain_raw: u64,
+        cfg: &config::HeurConfig,
+    ) -> u64 {
+        self.budget_cap_in_stage(id, ExecutionStage::Root, metrics_state, grain_raw, cfg)
     }
 
     /// Executes `run` inside an RAII [`clock::ClockFrame`] capped at `budget_cap`, recording the
@@ -900,6 +1047,66 @@ fn roi_fail_budget(
     u64::try_from(u128::from(lp_ref) * u128::from(share_pm) / PER_MILLE_SCALE)
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+const fn stage_usage(ledger: &HeuristicLedger, stage: ExecutionStage) -> (u64, u64) {
+    match stage {
+        ExecutionStage::Root => (ledger.counts.calls, ledger.work.total_work_raw),
+        ExecutionStage::Tree => (ledger.counts.tree_calls, ledger.work.tree_work_raw),
+    }
+}
+
+fn family_base_budget(
+    id: HeuristicId,
+    lp_context: u64,
+    grain_raw: u64,
+    cfg: &config::HeurConfig,
+) -> u64 {
+    let share_num = u64::from(cfg.submip.budget.share_per_mille.get());
+    match id {
+        HeuristicId::Rins
+        | HeuristicId::Rens
+        | HeuristicId::LocalBranching
+        | HeuristicId::Proximity => {
+            let scaled = u128::from(lp_context) * u128::from(share_num) / PER_MILLE_SCALE;
+            u64::try_from(scaled)
+                .unwrap_or(u64::MAX)
+                .max(grain_raw)
+                .min(grain_raw.saturating_mul(cfg.submip.budget.max_grains.get()))
+        }
+        HeuristicId::RootSprint | HeuristicId::Diving => {
+            lp_context.saturating_mul(WALK_LP_MULT).clamp(
+                grain_raw.saturating_mul(WALK_GRAIN_MIN_MULT),
+                schedule::ROOT_WALK_WORK_CAP,
+            )
+        }
+        HeuristicId::FeasibilityPump => lp_context
+            .saturating_mul(WALK_LP_MULT)
+            .saturating_add(grain_raw.saturating_mul(PUMP_GRAIN_ADD_MULT))
+            .clamp(
+                grain_raw.saturating_mul(PUMP_GRAIN_MIN_MULT),
+                schedule::PUMP_WORK_CAP,
+            ),
+        HeuristicId::FeasibilityJump | HeuristicId::CutoffJump => grain_raw
+            .saturating_mul(JUMP_GRAIN_MULT)
+            .min(schedule::JUMP_BUDGET_CAP),
+        HeuristicId::ShiftPropagate => grain_raw
+            .saturating_mul(SHIFT_GRAIN_MULT)
+            .min(schedule::SHIFT_PROP_BUDGET_CAP),
+        _ => grain_raw.saturating_mul(DEFAULT_HEUR_GRAIN_MULT),
+    }
+}
+
+const fn allowance_startup_base(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
+    let floor = cfg.pace.lp_floor.get();
+    match id {
+        HeuristicId::Rounding | HeuristicId::Breakout | HeuristicId::CutoffJump => floor / 4,
+        HeuristicId::Rins
+        | HeuristicId::Rens
+        | HeuristicId::LocalBranching
+        | HeuristicId::Proximity => floor,
+        _ => floor / 2,
+    }
 }
 
 const fn base_cooldown(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
@@ -1225,5 +1432,63 @@ mod tests {
                 .tree_consecutive_misses,
             2
         );
+    }
+
+    #[test]
+    fn proportional_allowance_enforces_2x_failure_amortization_and_single_call_cap() {
+        let cfg = config::HeurConfig::default();
+        let mut mgr = heuristics::HeuristicManager::new();
+        let mut tel =
+            metrics::SearchMetrics::new(clock::FamilyWeights::default(), cfg.pace.lp_floor.get());
+        let mut d0 = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d0.record_node_lp(30_000);
+        tel.commit_barrier_epoch([d0], Some(number::Rational::from(100)), None);
+
+        // Single-call cap on 30k LP with 8192 grain never exceeds max(4*8192, 30k/2) = 32_768.
+        let cap0 = mgr.budget_cap(heuristics::HeuristicId::FeasibilityJump, &tel, 8_192, &cfg);
+        assert!(cap0 <= 32_768);
+        assert!(cap0 > 0);
+        assert!(mgr.is_due(
+            heuristics::HeuristicId::FeasibilityJump,
+            &tel,
+            heuristics::IncumbentPresence::Absent,
+            &cfg,
+        ));
+
+        // After one expensive failed call (`spent = 25_000`), avail < 2 * avg_cost (50_000), so
+        // failure amortization blocks immediate retry even if LP advances slightly.
+        let mut d_fail = heuristics::HeuristicDelta::new(clock::WorkerId::MAIN);
+        if let Some(l) = d_fail
+            .ledgers
+            .get_mut(heuristics::HeuristicId::FeasibilityJump.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                25_000,
+                30_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+        mgr.merge_deltas([d_fail]);
+        let mut d_small_lp = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d_small_lp.record_node_lp(40_000);
+        tel.commit_barrier_epoch([d_small_lp], None, None);
+        assert!(!mgr.is_due(
+            heuristics::HeuristicId::FeasibilityJump,
+            &tel,
+            heuristics::IncumbentPresence::Absent,
+            &cfg,
+        ));
+
+        // Once substantial new LP work accrues (`+500_000` LP work), avail >= 2 * avg_cost restores eligibility.
+        let mut d_big_lp = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d_big_lp.record_node_lp(500_000);
+        tel.commit_barrier_epoch([d_big_lp], None, None);
+        assert!(mgr.is_due(
+            heuristics::HeuristicId::FeasibilityJump,
+            &tel,
+            heuristics::IncumbentPresence::Absent,
+            &cfg,
+        ));
     }
 }

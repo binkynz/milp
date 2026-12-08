@@ -106,6 +106,120 @@ impl BasisSnapshot {
     }
 }
 
+pub(crate) trait AdaptColumnDefaults {
+    fn col_is_fixed(&self, col_slot: usize) -> bool;
+    fn nonbasic_col(&self, col_slot: usize) -> simplex_basis::Status;
+    fn nonbasic_row(&self, row_slot: usize) -> simplex_basis::Status;
+}
+
+pub(crate) fn build_adapted_statuses(
+    snapshot: &BasisSnapshot,
+    ncols: usize,
+    nrows: usize,
+    defaults: &impl AdaptColumnDefaults,
+) -> Result<Vec<simplex_basis::Status>, BasisError> {
+    if usize::try_from(snapshot.as_simplex().columns()).ok() != Some(ncols) {
+        return Err(BasisError::Foreign);
+    }
+    let total = ncols.checked_add(nrows).ok_or_else(|| {
+        BasisError::Invariant(core_invariant::Error::new(&"milp_lp::basis::adapt_total"))
+    })?;
+    let mut statuses = Vec::with_capacity(total);
+    statuses.resize(ncols, simplex_basis::Status::Lower);
+    statuses.resize(total, simplex_basis::Status::Basic);
+
+    for slot in 0..ncols {
+        let Some(eng_col_u32) = u32::try_from(slot).ok() else {
+            break;
+        };
+        if let Some(entry) = statuses.get_mut(slot) {
+            *entry = snapshot
+                .as_simplex()
+                .column_status_at(eng_col_u32)
+                .unwrap_or_else(|| defaults.nonbasic_col(slot));
+        }
+    }
+
+    let copy_rows = nrows.min(usize::try_from(snapshot.as_simplex().base_rows()).unwrap_or(nrows));
+    for r_slot in 0..copy_rows {
+        let Some(eng_row_u32) = u32::try_from(r_slot).ok() else {
+            break;
+        };
+        if let Some(status) = snapshot.as_simplex().row_status_at(eng_row_u32)
+            && let Some(idx) = ncols.checked_add(r_slot)
+            && let Some(entry) = statuses.get_mut(idx)
+        {
+            *entry = status;
+        }
+    }
+
+    let basic_count = statuses
+        .iter()
+        .filter(|&&status| status == simplex_basis::Status::Basic)
+        .count();
+
+    if basic_count > nrows {
+        let mut excess = basic_count.saturating_sub(nrows);
+        for slot in 0..ncols {
+            if excess == 0 {
+                break;
+            }
+            if defaults.col_is_fixed(slot)
+                && let Some(entry) = statuses.get_mut(slot)
+                && *entry == simplex_basis::Status::Basic
+            {
+                *entry = defaults.nonbasic_col(slot);
+                excess = excess.saturating_sub(1);
+            }
+        }
+        for slot in 0..ncols {
+            if excess == 0 {
+                break;
+            }
+            if let Some(entry) = statuses.get_mut(slot)
+                && *entry == simplex_basis::Status::Basic
+            {
+                *entry = defaults.nonbasic_col(slot);
+                excess = excess.saturating_sub(1);
+            }
+        }
+        for r_slot in 0..nrows {
+            if excess == 0 {
+                break;
+            }
+            if let Some(idx) = ncols.checked_add(r_slot)
+                && let Some(entry) = statuses.get_mut(idx)
+                && *entry == simplex_basis::Status::Basic
+            {
+                *entry = defaults.nonbasic_row(r_slot);
+                excess = excess.saturating_sub(1);
+            }
+        }
+    } else if basic_count < nrows {
+        let mut deficit = nrows.saturating_sub(basic_count);
+        for entry in statuses.iter_mut().skip(ncols) {
+            if deficit == 0 {
+                break;
+            }
+            if *entry != simplex_basis::Status::Basic {
+                *entry = simplex_basis::Status::Basic;
+                deficit = deficit.saturating_sub(1);
+            }
+        }
+        for entry in statuses.iter_mut().take(ncols) {
+            if deficit == 0 {
+                break;
+            }
+            if *entry != simplex_basis::Status::Basic {
+                *entry = simplex_basis::Status::Basic;
+                deficit = deficit.saturating_sub(1);
+            }
+        }
+    }
+
+    Ok(statuses)
+}
+
 /// Opaque, copyable, thread-safe snapshot of adaptive simplex crossover selectors.
 ///
 /// Preserves learned factor traversal routes, pricing regime, and ratio-test selectors across

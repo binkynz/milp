@@ -49,6 +49,7 @@ pub(crate) fn run_root_stage(
 
     let cfg = &spec.execution.cfg;
     let pre_lp_inc = if !cfg.runtime.certified.is_on()
+        && st.shared.state.incumbent.is_none()
         && !clock::CancelToken::flag_cancelled(cancel_atomic)
         && !level_state::work_limit_reached(spec, st)
         && schedule::is_large_mip(&st.shared.ctx.problems.problem)
@@ -170,19 +171,29 @@ pub(crate) fn run_root_stage(
                     &inc.candidate.active_value,
                 )
             {
+                if let Some(slot_arc) = runner.slots.first() {
+                    let mut slot = slot_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.root.warm.basis = Some(
+                        slot.state
+                            .relaxation
+                            .node_lp
+                            .save_basis(basis::WeightRetention::Keep),
+                    );
+                    st.root.warm.crossover =
+                        Some(slot.state.relaxation.node_lp.crossover_snapshot());
+                }
                 let out = runner.flush_main_slot();
                 st.shared
                     .state
                     .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
                 level_state::emit_progress(spec, st, runtime);
-                let mut res = solve::LevelResult::new(
-                    solve::LevelVerdict::Optimal,
-                    solve::StopReason::Completed,
-                    st.shared.state.metrics.clone(),
-                );
-                res.witnesses.dual_bound =
-                    st.shared.state.incumbent_objective().cloned().or(Some(lb));
-                res.witnesses.incumbent = st.shared.state.incumbent.clone();
+                let mut res = build_optimal_root_result(st);
+                if res.witnesses.dual_bound.is_none() {
+                    res.witnesses.dual_bound =
+                        st.shared.state.incumbent_objective().cloned().or(Some(lb));
+                }
                 return Ok(Some(res));
             }
         }
@@ -373,7 +384,7 @@ fn solve_initial_root_lp(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(b) = &spec.warm_start.basis {
-        let _ = slot.state.relaxation.node_lp.load_basis(b);
+        let _ = slot.state.relaxation.node_lp.load_basis_or_adapt(b);
     }
     if let Some(c) = &spec.warm_start.crossover {
         slot.state.relaxation.node_lp.restore_crossover(c);
@@ -600,41 +611,19 @@ pub(crate) fn handle_optimal_root_lp(
                 res.witnesses.warm_start.crossover = st.root.warm.crossover;
                 return Ok(Some(res));
             }
-            if let Some(ref inc_obj) = st.shared.state.incumbent_objective().cloned()
-                && tightened_sb.as_ref().is_some_and(|sb| {
-                    !level_state::bound_closes_incumbent(&st.shared.ctx, sb, inc_obj)
-                })
-                && let Some(pol) = polish_root_runner_dual_bound(
-                    spec,
-                    st,
-                    runner,
-                    tightened_sb.as_ref(),
-                    cancel_atomic,
-                )
-                && tightened_sb.as_ref().is_none_or(|cur| &pol > cur)
+            if let Some(res) =
+                try_close_root_integral_gap(spec, st, runner, runtime, root_node, &mut tightened_sb)
             {
-                tightened_sb = Some(pol.clone());
-                root_node.bound.lower = root_node.bound.lower.clone().max(Some(pol.clone()));
-                st.shared.state.metrics.set_root_dual_bound(pol);
-            }
-            if let Some(ref sb) = tightened_sb
-                && let Some(ref inc_obj) = st.shared.state.incumbent_objective().cloned()
-                && level_state::bound_closes_incumbent(&st.shared.ctx, sb, inc_obj)
-            {
-                let out = runner.flush_main_slot();
-                st.shared
-                    .state
-                    .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
-                level_state::emit_progress(spec, st, runtime);
-                let mut res = build_optimal_root_result(st);
-                if res.witnesses.dual_bound.is_none() {
-                    res.witnesses.dual_bound = tightened_sb;
-                }
                 return Ok(Some(res));
             }
             break;
         }
         if eval_res.lazy_rows.is_empty() {
+            if let Some(res) =
+                try_close_root_integral_gap(spec, st, runner, runtime, root_node, &mut tightened_sb)
+            {
+                return Ok(Some(res));
+            }
             break;
         }
         let converted = eval::lazy_rows_to_cuts(
@@ -853,6 +842,63 @@ pub(crate) fn build_optimal_root_result(st: &level_state::LevelState) -> solve::
     res
 }
 
+fn try_close_root_integral_gap(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    runtime: &mut solve::LevelRuntime<'_, '_, '_>,
+    root_node: &mut store::NodeRecord,
+    tightened_sb: &mut Option<number::Rational>,
+) -> Option<solve::LevelResult> {
+    let inc_obj = st.shared.state.incumbent_objective().cloned()?;
+    let cancel_atomic = runtime.cancel.map(clock::CancelToken::as_atomic);
+    if tightened_sb
+        .as_ref()
+        .is_none_or(|sb| !level_state::bound_closes_incumbent(&st.shared.ctx, sb, &inc_obj))
+        && let Some(pol) =
+            polish_root_runner_exact_dual(spec, st, runner, tightened_sb.as_ref(), cancel_atomic)
+        && tightened_sb.as_ref().is_none_or(|cur| &pol > cur)
+    {
+        *tightened_sb = Some(pol.clone());
+        root_node.bound.lower = root_node.bound.lower.clone().max(Some(pol.clone()));
+        st.shared.state.metrics.set_root_dual_bound(pol);
+    }
+
+    let sb = tightened_sb.as_ref()?;
+    if !level_state::bound_closes_incumbent(&st.shared.ctx, sb, &inc_obj) {
+        return None;
+    }
+
+    let cfg = &spec.execution.cfg;
+    let out = runner.flush_main_slot();
+    st.shared
+        .state
+        .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
+    level_state::emit_progress(spec, st, runtime);
+    let mut res = build_optimal_root_result(st);
+    if res.witnesses.dual_bound.is_none() {
+        res.witnesses.dual_bound = tightened_sb.clone();
+    }
+
+    Some(res)
+}
+
+fn record_root_lp_polish_work(slot: &mut barrier::WorkerSlot, spent_raw: u64) {
+    if spent_raw > 0 {
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootLp, spent_raw);
+        slot.state.pending.metrics.work.node_lp_raw = slot
+            .state
+            .pending
+            .metrics
+            .work
+            .node_lp_raw
+            .saturating_add(spent_raw);
+    }
+}
+
 pub(crate) fn polish_root_slot_dual_bound(
     spec: &solve::LevelSpec,
     st: &level_state::LevelState,
@@ -869,19 +915,7 @@ pub(crate) fn polish_root_slot_dual_bound(
         &mut slot.state.runtime.clock,
         cancel_atomic,
     );
-    if pol.spent_raw > 0 {
-        slot.state
-            .pending
-            .metrics
-            .record_phase(metrics::Phase::RootLp, pol.spent_raw);
-        slot.state.pending.metrics.work.node_lp_raw = slot
-            .state
-            .pending
-            .metrics
-            .work
-            .node_lp_raw
-            .saturating_add(pol.spent_raw);
-    }
+    record_root_lp_polish_work(slot, pol.spent_raw);
 
     pol.polished_lb
 }
@@ -906,4 +940,63 @@ pub(crate) fn polish_root_runner_dual_bound(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     polish_root_slot_dual_bound(spec, st, &mut slot, current_lb, cancel_atomic)
+}
+
+fn polish_root_runner_exact_dual(
+    spec: &solve::LevelSpec,
+    st: &level_state::LevelState,
+    runner: &barrier::BarrierRunner,
+    current_lb: Option<&number::Rational>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Option<number::Rational> {
+    if spec.execution.cfg.runtime.certified.is_on() {
+        return None;
+    }
+    if let Some(pol) = polish_root_runner_dual_bound(spec, st, runner, current_lb, cancel_atomic) {
+        return Some(pol);
+    }
+    let slot_arc = runner.slots.first()?;
+    let mut slot = slot_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot_guard = &mut *slot;
+    let rem_work = level_state::remaining_single_work(
+        spec,
+        st,
+        slot_guard.state.runtime.clock.unflushed_raw(),
+    );
+    if rem_work == Some(0) {
+        return None;
+    }
+    let before = slot_guard.state.runtime.clock.spent_raw();
+    let mut polish_frame = slot_guard
+        .state
+        .runtime
+        .clock
+        .push_frame(rem_work.unwrap_or(u64::MAX / 2));
+    let raw_pol = slot_guard
+        .state
+        .relaxation
+        .node_lp
+        .exact_dual_polish(polish_frame.clock_mut(), cancel_atomic);
+    let _ = polish_frame.finish();
+    let raw_pol = raw_pol?;
+    let spent_raw = slot_guard
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(before);
+    record_root_lp_polish_work(slot_guard, spent_raw);
+    let lb = st
+        .shared
+        .ctx
+        .objective
+        .cutoff_config
+        .bound_from_safe(&raw_pol);
+    if current_lb.is_none_or(|cur| lb > *cur) {
+        Some(lb)
+    } else {
+        None
+    }
 }

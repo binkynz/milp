@@ -38,6 +38,61 @@ pub(crate) const fn cap_with_phase(budget: u64, phase_budget: Option<u64>) -> u6
     }
 }
 
+pub(crate) fn single_role_cap(w_ref: u64, grain_raw: u64) -> u64 {
+    (w_ref / 2).max(grain_raw.saturating_mul(4))
+}
+
+pub(crate) fn root_role_budget(input: &barrier::EpochInput, id: heuristics::HeuristicId) -> u64 {
+    root_role_budget_with_first_arm(input, id, false)
+}
+
+pub(crate) fn root_role_budget_with_first_arm(
+    input: &barrier::EpochInput,
+    id: heuristics::HeuristicId,
+    force_first_call: bool,
+) -> u64 {
+    let lp_raw = input.snapshot.state.metrics.node_lp_raw().max(
+        input
+            .snapshot
+            .state
+            .metrics
+            .phase_raw(metrics::Phase::RootLp),
+    );
+    let grain = input.env.cfg.control.work.slice.grain.get();
+    let nnz = schedule::problem_nnz(&input.env.ctx.problems.problem);
+    let w_ref = schedule::reference_work_anchor(lp_raw, nnz);
+    let role_cap = single_role_cap(w_ref, grain);
+    let mgr = &input.snapshot.policy.heur_mgr;
+    if force_first_call || mgr.ledger(id).counts.calls == 0 {
+        return mgr
+            .anchored_role_cap(id, w_ref, grain, &input.env.cfg.search.heur)
+            .min(role_cap);
+    }
+    let inc_presence = if input.snapshot.state.incumbent_bound.is_some() {
+        heuristics::IncumbentPresence::Present
+    } else {
+        heuristics::IncumbentPresence::Absent
+    };
+    if !mgr.has_amortized_allowance_in_stage(
+        id,
+        heuristics::ExecutionStage::Root,
+        &input.snapshot.state.metrics,
+        inc_presence,
+        &input.env.cfg.search.heur,
+    ) {
+        return 0;
+    }
+
+    mgr.budget_cap_in_stage(
+        id,
+        heuristics::ExecutionStage::Root,
+        &input.snapshot.state.metrics,
+        grain,
+        &input.env.cfg.search.heur,
+    )
+    .min(role_cap)
+}
+
 pub(crate) fn run_root_heuristic_task(
     slot: &mut barrier::WorkerSlot,
     input: &barrier::EpochInput,
@@ -173,6 +228,14 @@ fn run_root_sprint_role(
     )
     .with_cancel(cancel_atomic);
 
+    let sprint_budget = cap_with_phase(
+        root_role_budget(input, heuristics::HeuristicId::RootSprint),
+        ctx.phase_budget,
+    );
+    if sprint_budget == 0 {
+        return None;
+    }
+
     struct SprintPassEvent {
         hid: heuristics::HeuristicId,
         spent: u64,
@@ -181,8 +244,12 @@ fn run_root_sprint_role(
     let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut pass_events: Vec<SprintPassEvent> = Vec::new();
     let sprint_out = {
-        let cap = cap_with_phase(ctx.single_rem.unwrap_or(u64::MAX / 2), ctx.phase_budget);
-        let mut wl_frame = slot.state.runtime.clock.push_frame(cap);
+        let mut limit_frame = slot
+            .state
+            .runtime
+            .clock
+            .push_frame(ctx.single_rem.unwrap_or(u64::MAX / 2));
+        let mut wl_frame = limit_frame.push_frame(sprint_budget);
         let out = sprint::RootSprint::new().run_with_recorder(
             &sreq,
             &mut slot.state.relaxation.node_lp,
@@ -211,7 +278,8 @@ fn run_root_sprint_role(
                 });
             },
         );
-        wl_frame.finish();
+        let _ = wl_frame.finish();
+        let _ = limit_frame.finish();
         out
     };
     let (spent, lp_spent) = clock_mark.finish(&slot.state.runtime.clock);
@@ -278,14 +346,12 @@ fn run_root_pump_role(
     .with_cancel(cancel_atomic);
 
     let budget = cap_with_phase(
-        input.snapshot.policy.heur_mgr.budget_cap(
-            heuristics::HeuristicId::FeasibilityPump,
-            &input.snapshot.state.metrics,
-            input.env.cfg.control.work.slice.grain.get(),
-            &input.env.cfg.search.heur,
-        ),
+        root_role_budget(input, heuristics::HeuristicId::FeasibilityPump),
         ctx.phase_budget,
     );
+    if budget == 0 {
+        return None;
+    }
     let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut limit_frame = slot
         .state
@@ -377,21 +443,17 @@ fn run_root_dive_role(
     if pass_cap == 0 {
         return None;
     }
-    let mgr_budget = input.snapshot.policy.heur_mgr.budget_cap(
-        heuristics::HeuristicId::Diving,
-        &input.snapshot.state.metrics,
-        input.env.cfg.control.work.slice.grain.get(),
-        &input.env.cfg.search.heur,
-    );
+    let explore_no_inc = input.snapshot.state.metrics.nodes_processed() == 0
+        && input.snapshot.state.incumbent_bound.is_none();
+    let mgr_budget =
+        root_role_budget_with_first_arm(input, heuristics::HeuristicId::Diving, explore_no_inc);
     let budget = cap_with_phase(
-        mgr_budget.max(pass_cap).min(
-            lp_raw
-                .saturating_mul(2)
-                .max(pass_cap)
-                .min(schedule::ROOT_WALK_WORK_CAP),
-        ),
+        mgr_budget.min(schedule::ROOT_WALK_WORK_CAP),
         ctx.phase_budget,
     );
+    if budget == 0 {
+        return None;
+    }
     let clock_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
     let mut limit_frame = slot
         .state
@@ -466,20 +528,12 @@ fn run_root_rens_role(
         .map(clock::CancelToken::as_atomic);
     let lp_raw = input.snapshot.state.metrics.node_lp_raw();
     let rens_budget = cap_with_phase(
-        lp_raw.saturating_mul(3).clamp(
-            input
-                .env
-                .cfg
-                .control
-                .work
-                .slice
-                .grain
-                .get()
-                .saturating_mul(64),
-            schedule::ROOT_WALK_WORK_CAP,
-        ),
+        root_role_budget(input, heuristics::HeuristicId::Rens).min(schedule::ROOT_WALK_WORK_CAP),
         ctx.phase_budget,
     );
+    if rens_budget == 0 {
+        return None;
+    }
     let nspec = neighborhood::NeighborhoodSpec::new(
         &input.env.ctx.problems.problem,
         input.env.ctx.objective.active_level,
@@ -576,14 +630,39 @@ pub(crate) fn run_root_rounding_with_eval(
         relaxed,
     )
     .with_cancel(cancel_atomic);
-    let budget = heur_mgr
-        .budget_cap(
-            heuristics::HeuristicId::Rounding,
-            metrics_snap,
-            eval_view.cfg.control.work.slice.grain.get(),
-            &eval_view.cfg.search.heur,
-        )
-        .min(schedule::TREE_ROUND_BUDGET_CAP);
+    let grain = eval_view.cfg.control.work.slice.grain.get();
+    let budget = if heur_mgr
+        .ledger(heuristics::HeuristicId::Rounding)
+        .counts
+        .calls
+        == 0
+    {
+        let lp_floor_ref = lp_raw.max(metrics_snap.phase_raw(metrics::Phase::RootLp));
+        let nnz = schedule::problem_nnz(&eval_view.ctx.problems.problem);
+        let w_ref = schedule::reference_work_anchor(lp_floor_ref, nnz);
+        heur_mgr
+            .anchored_role_cap(
+                heuristics::HeuristicId::Rounding,
+                w_ref,
+                grain,
+                &eval_view.cfg.search.heur,
+            )
+            .min(single_role_cap(w_ref, grain))
+            .min(schedule::TREE_ROUND_BUDGET_CAP)
+    } else {
+        heur_mgr
+            .budget_cap_in_stage(
+                heuristics::HeuristicId::Rounding,
+                heuristics::ExecutionStage::Root,
+                metrics_snap,
+                grain,
+                &eval_view.cfg.search.heur,
+            )
+            .min(schedule::TREE_ROUND_BUDGET_CAP)
+    };
+    if budget == 0 {
+        return None;
+    }
     let mut frame = slot.state.runtime.clock.push_frame(budget);
     let out = rounding::Rounding::new().run(&rreq, &mut frame);
     let spent = frame.finish();

@@ -52,8 +52,6 @@ pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
 
-/// Minimum raw work cap allocated to pre-LP lock fixing (`32_768`).
-pub(crate) const PRE_LP_LOCK_FIXING_FLOOR: u64 = 32_768;
 /// Maximum raw work cap allocated to pre-LP lock fixing (`1_048_576`).
 pub(crate) const PRE_LP_LOCK_FIXING_CAP: u64 = 1_048_576;
 /// Minimum raw work cap allocated to partial lock-fixing child sub-MIP (`65_536`).
@@ -69,6 +67,12 @@ pub(crate) const PRE_LP_EVAL_CAP: u64 = 1_048_576;
 /// Simplex pivot limit when completing pre-LP candidates (`8_192`).
 pub(crate) const PRE_LP_EVAL_PIVOTS: u32 = 8_192;
 
+/// Minimum matrix-proportional reference work anchor (`8_192`).
+pub(crate) const ROOT_REF_WORK_FLOOR: u64 = 8_192;
+/// Maximum matrix-proportional reference work anchor (`262_144`).
+pub(crate) const ROOT_REF_WORK_CAP: u64 = 262_144;
+/// Maximum nonzero bonus added to no-incumbent root heuristic phase cap (`524_288`).
+pub(crate) const ROOT_NO_INC_NNZ_CAP: u64 = 524_288;
 /// Maximum opening root LP work value used to seed root cut selection (`524_288`).
 pub(crate) const ROOT_CUT_SEED_LP_CAP: u64 = 524_288;
 /// Maximum work cap granted to LP-free walk and root sprint/diving heuristics (`2_097_152`).
@@ -77,8 +81,6 @@ pub(crate) const ROOT_WALK_WORK_CAP: u64 = 2_097_152;
 pub(crate) const ROOT_WALK_PHASE_MAX: u64 = 4_194_304;
 /// Maximum work cap granted to pre-LP feasibility walk before root LP (`2_097_152`).
 pub(crate) const PRE_LP_WALK_WORK_CAP: u64 = 2_097_152;
-/// Minimum lock-fixing work slice inside `LpFreeWalk` (`16_384`).
-pub(crate) const ROOT_WALK_FIXING_FLOOR: u64 = 16_384;
 /// Maximum lock-fixing work slice inside `LpFreeWalk` (`131_072`).
 pub(crate) const ROOT_WALK_FIXING_CAP: u64 = 131_072;
 /// Minimum idle limit for multi-pass root feasibility jump (`256_000`).
@@ -566,11 +568,34 @@ pub fn is_large_mip(problem: &problem::MipProblem) -> bool {
     nnz >= LARGE_MIP_NNZ_MIN
 }
 
-/// Computes root primal portfolio roles and phase budget caps from static config and metrics.
+/// Computes total linear row nonzeros across `problem`.
+#[must_use]
+pub fn problem_nnz(problem: &problem::MipProblem) -> u64 {
+    problem
+        .rows()
+        .iter()
+        .map(|(_, row)| u64::try_from(row.terms().len()).unwrap_or(0))
+        .sum()
+}
+
+/// Computes the matrix- and LP-proportional reference work anchor
+/// `max(node_lp_raw, clamp(8 * nnz, 8_192, 262_144))`.
+#[must_use]
+pub fn reference_work_anchor(node_lp_raw: u64, nnz: u64) -> u64 {
+    let nnz_ref = nnz
+        .saturating_mul(8)
+        .clamp(ROOT_REF_WORK_FLOOR, ROOT_REF_WORK_CAP);
+
+    node_lp_raw.max(nnz_ref)
+}
+
+/// Computes root primal portfolio roles and phase budget caps from static config, matrix scale,
+/// and deterministic search metrics.
 #[must_use]
 pub fn plan_root_heuristics(
     cfg: &config::EngineConfig,
     metrics_state: &metrics::SearchMetrics,
+    nnz: u64,
     num_workers: usize,
     pre_lp_incumbent: PreLpIncumbentStatus,
 ) -> Option<RootHeurPlan> {
@@ -587,18 +612,32 @@ pub fn plan_root_heuristics(
 
     let pace = &cfg.search.heur.pace;
     let had_pre = pre_lp_incumbent == PreLpIncumbentStatus::Present;
-    let root_lp_raw = metrics_state
-        .phase_raw(metrics::Phase::RootLp)
-        .max(pace.lp_floor.get());
-    let no_inc_factor = pace.root_no_inc_lp_factor.get();
-    let floor = if had_pre {
-        pace.root_inc_floor.get()
+    let lp_raw = metrics_state
+        .node_lp_raw()
+        .max(metrics_state.phase_raw(metrics::Phase::RootLp));
+    let w_ref = reference_work_anchor(lp_raw, nnz);
+    let large_lp = lp_raw > pace.root_inc_floor.get();
+    let phase_cap = if had_pre {
+        let base = if large_lp {
+            lp_raw
+                .saturating_mul(4)
+                .max(w_ref.saturating_mul(2))
+                .saturating_add(nnz.saturating_mul(8).min(ROOT_REF_WORK_CAP))
+        } else {
+            w_ref.saturating_mul(2)
+        };
+        base.clamp(pace.root_inc_floor.get(), pace.root_phase_max.get())
     } else {
-        pace.root_no_inc_floor.get()
+        let nnz_bonus = if large_lp {
+            nnz.saturating_mul(16).min(ROOT_NO_INC_NNZ_CAP)
+        } else {
+            0
+        };
+        w_ref
+            .saturating_mul(pace.root_no_inc_lp_factor.get())
+            .saturating_add(nnz_bonus)
+            .clamp(pace.root_no_inc_floor.get(), pace.root_phase_max.get())
     };
-    let phase_cap = root_lp_raw
-        .saturating_mul(no_inc_factor)
-        .clamp(floor, pace.root_phase_max.get());
     let has_dive =
         cfg.search.dive.pass.cadence.period.get() > 0 && cfg.search.dive.pass.budget.get() > 0;
     let has_lp_free =
@@ -686,6 +725,7 @@ pub fn plan_root_heuristics(
 pub fn plan_deferred_root_heuristics(
     cfg: &config::EngineConfig,
     metrics_state: &metrics::SearchMetrics,
+    nnz: u64,
     deferred_root: DeferredRootStage,
     incumbent: heuristics::IncumbentPresence,
     root_point: heuristics::RootPointStatus,
@@ -711,10 +751,11 @@ pub fn plan_deferred_root_heuristics(
         return None;
     }
 
-    let root_lp_raw = metrics_state
-        .phase_raw(metrics::Phase::RootLp)
-        .max(pace.lp_floor.get());
-    let phase_cap = root_lp_raw
+    let lp_raw = metrics_state
+        .node_lp_raw()
+        .max(metrics_state.phase_raw(metrics::Phase::RootLp));
+    let w_ref = reference_work_anchor(lp_raw, nnz);
+    let phase_cap = w_ref
         .saturating_mul(pace.deferred_root_lp_factor.get())
         .clamp(pace.deferred_root_floor.get(), pace.deferred_root_max.get());
 

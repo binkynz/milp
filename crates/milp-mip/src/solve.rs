@@ -364,6 +364,14 @@ impl<'a> SolveRequest<'a> {
     }
 }
 
+/// Whether earlier-level held limits have already been lowered into `LevelInput::problem`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum HoldLowering {
+    #[default]
+    Unlowered,
+    Lowered,
+}
+
 /// Problem, objective level, holds, and hold table inside [`LevelSpec`].
 #[non_exhaustive]
 #[derive(Clone)]
@@ -376,6 +384,8 @@ pub struct LevelInput {
     pub held_limits: Vec<hold::Hold>,
     /// Exact arbitrary-precision held limits paired with [`Self::held_limits`].
     pub(crate) exact_held_limits: Vec<(level::Id, number::Rational)>,
+    /// Whether active holds have already been lowered into `problem`.
+    pub(crate) hold_lowering: HoldLowering,
     /// Optional outer lexicographic [`holds::HoldTable`] for cross-level validity filtering.
     pub hold_table: Option<holds::HoldTable>,
 }
@@ -433,6 +443,7 @@ impl LevelSpec {
                 active_level: req.input.active_level,
                 held_limits: req.input.held_limits.clone(),
                 exact_held_limits: req.input.exact_held_limits.clone(),
+                hold_lowering: HoldLowering::Unlowered,
                 hold_table: None,
             },
             raw: req.raw.clone(),
@@ -460,6 +471,13 @@ impl LevelSpec {
     #[must_use]
     pub fn with_hold_table(mut self, hold_table: holds::HoldTable) -> Self {
         self.input.hold_table = Some(hold_table);
+        self
+    }
+
+    /// Marks whether earlier-level holds have already been lowered into `input.problem`.
+    #[must_use]
+    pub(crate) const fn with_holds_lowered(mut self, lowering: HoldLowering) -> Self {
+        self.input.hold_lowering = lowering;
         self
     }
 }

@@ -209,17 +209,28 @@ impl Snapshot {
 
     /// Returns the stored [`Status`] of structural `column`, or `None` if out of range.
     pub fn status(&self, column: column::Id) -> Option<Status> {
-        if column.get() >= self.columns {
+        self.column_status_at(column.get())
+    }
+
+    /// Returns the stored [`Status`] at structural column slot `slot`, or `None` if out of range.
+    pub fn column_status_at(&self, slot: u32) -> Option<Status> {
+        if slot >= self.columns {
             return None;
         }
 
-        self.statuses.get(column.get())
+        self.statuses.get(slot)
     }
 
     /// Returns the stored [`Status`] of `row`'s logical variable, or `None` if `row`
     /// lies past the rows present when the snapshot was captured.
     pub fn row_status(&self, row: row::Id) -> Option<Status> {
-        self.statuses.get(self.columns.checked_add(row.get())?)
+        self.row_status_at(row.get())
+    }
+
+    /// Returns the stored [`Status`] at constraint row slot `slot`, or `None` if `slot`
+    /// lies past the rows present when the snapshot was captured.
+    pub fn row_status_at(&self, slot: u32) -> Option<Status> {
+        self.statuses.get(self.columns.checked_add(slot)?)
     }
 
     // The basis this snapshot describes on `model`, which must be the model it was taken from
@@ -255,6 +266,25 @@ impl Snapshot {
         });
 
         (self.statuses.count(), weights)
+    }
+
+    /// Returns the number of structural columns in the captured model.
+    pub fn columns(&self) -> u32 {
+        self.columns
+    }
+
+    /// Returns the total number of constraint rows (base rows plus appended cuts) in this
+    /// snapshot.
+    pub fn rows(&self) -> u32 {
+        self.statuses.count().saturating_sub(self.columns)
+    }
+
+    /// Returns the number of initial base rows present when the snapshot's model was built,
+    /// excluding rows appended afterward along its lineage.
+    pub fn base_rows(&self) -> u32 {
+        let cuts = u32::try_from(self.lineage.cuts.len()).unwrap_or(u32::MAX);
+
+        self.rows().saturating_sub(cuts)
     }
 
     pub(crate) fn weights(&self) -> Option<&Carried> {

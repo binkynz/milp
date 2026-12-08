@@ -4,8 +4,8 @@
 use milp_core::{domain, invariant as core_invariant, raw};
 use milp_exact::number;
 use milp_simplex::bound as simplex_bound;
-use milp_simplex::engine::cut as simplex_cut;
-use milp_simplex::model::{column as simplex_column, term as simplex_term};
+use milp_simplex::engine::{basis as simplex_basis, cut as simplex_cut};
+use milp_simplex::model::{column as simplex_column, row as simplex_row, term as simplex_term};
 
 use crate::solver::{builder, direct, rebuild, row_scale};
 use crate::{basis, solver};
@@ -81,6 +81,69 @@ impl solver::LpSolver {
         self.engine
             .simplex
             .load(snapshot.as_simplex())
+            .map_err(basis::BasisError::from_simplex)?;
+
+        Ok(())
+    }
+
+    /// Loads `snapshot` via [`solver::LpSolver::load_basis`] when lineage matches, or adapts its
+    /// column and base row statuses onto extended formulations with newly appended rows (`Basic`
+    /// slacks).
+    pub fn load_basis_or_adapt(
+        &mut self,
+        snapshot: &basis::BasisSnapshot,
+    ) -> Result<(), solver::LpError> {
+        match self.load_basis(snapshot) {
+            Err(solver::LpError::Basis(
+                basis::BasisError::Foreign | basis::BasisError::TooManyRows { .. },
+            )) => {}
+            other => return other,
+        }
+
+        let model = self.engine.simplex.model();
+        let ncols = usize::try_from(model.columns()).map_err(|_| {
+            solver::LpError::Invariant(core_invariant::Error::new(&"milp_lp::solver::adapt_ncols"))
+        })?;
+        let nrows = usize::try_from(model.rows()).map_err(|_| {
+            solver::LpError::Invariant(core_invariant::Error::new(&"milp_lp::solver::adapt_nrows"))
+        })?;
+
+        struct SolverAdaptDefaults<'a>(&'a solver::LpSolver);
+
+        impl basis::AdaptColumnDefaults for SolverAdaptDefaults<'_> {
+            fn col_is_fixed(&self, col_slot: usize) -> bool {
+                self.0.trail.bounds.get(col_slot).is_some_and(|&(lo, hi)| {
+                    match (lo.finite(), hi.finite()) {
+                        (Some(l), Some(u)) => l == u,
+                        _ => false,
+                    }
+                })
+            }
+
+            fn nonbasic_col(&self, col_slot: usize) -> simplex_basis::Status {
+                match self.0.trail.bounds.get(col_slot) {
+                    Some(&(lo, hi)) if lo.is_free() && hi.finite().is_some() => {
+                        simplex_basis::Status::Upper
+                    }
+                    _ => simplex_basis::Status::Lower,
+                }
+            }
+
+            fn nonbasic_row(&self, row_slot: usize) -> simplex_basis::Status {
+                match self.0.engine.rows.get(row_slot).map(|meta| meta.range) {
+                    Some(simplex_row::Range::AtMost(_)) => simplex_basis::Status::Upper,
+                    _ => simplex_basis::Status::Lower,
+                }
+            }
+        }
+
+        let statuses =
+            basis::build_adapted_statuses(snapshot, ncols, nrows, &SolverAdaptDefaults(self))?;
+        let adapted = simplex_basis::Snapshot::from_statuses(model, &statuses)
+            .map_err(basis::BasisError::from_simplex)?;
+        self.engine
+            .simplex
+            .load(&adapted)
             .map_err(basis::BasisError::from_simplex)?;
 
         Ok(())

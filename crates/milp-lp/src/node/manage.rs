@@ -535,7 +535,9 @@ impl node::NodeLp {
     }
 
     /// Loads `snapshot` via [`node::NodeLp::load_basis`] when lineage matches, or adapts its
-    /// structural column and base problem row statuses to warm-start across divergent cut sets.
+    /// structural column and base problem row statuses onto extended formulations (inserting
+    /// `Basic` slacks for newly added rows) to warm-start across divergent cut sets or objective
+    /// levels.
     pub fn load_basis_or_adapt(
         &mut self,
         snapshot: &basis::BasisSnapshot,
@@ -554,102 +556,67 @@ impl node::NodeLp {
         let nrows = usize::try_from(model.rows()).map_err(|_| {
             node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::adapt_nrows"))
         })?;
-        let total = ncols.checked_add(nrows).ok_or_else(|| {
-            node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::adapt_total"))
-        })?;
 
-        let mut statuses = Vec::with_capacity(total);
-        statuses.resize(ncols, simplex_basis::Status::Lower);
-        statuses.resize(total, simplex_basis::Status::Basic);
-
+        let mut col_by_slot = vec![None; ncols];
         for (&eng_col, &prob_col) in &self.model.engine_to_problem_col {
             if let Ok(slot) = usize::try_from(eng_col.get())
-                && let Some(entry) = statuses.get_mut(slot)
+                && let Some(entry) = col_by_slot.get_mut(slot)
             {
-                *entry = snapshot
-                    .as_simplex()
-                    .status(eng_col)
-                    .unwrap_or_else(|| self.default_nonbasic_col_status(prob_col));
+                *entry = Some(prob_col);
             }
         }
-
-        for &eng_row in self.model.engine_to_problem_row.keys() {
-            if let Some(status) = snapshot.as_simplex().row_status(eng_row)
-                && let Some(row_slot) = usize::try_from(eng_row.get())
-                    .ok()
-                    .and_then(|r| ncols.checked_add(r))
-                && let Some(entry) = statuses.get_mut(row_slot)
+        let mut row_by_slot = vec![None; nrows];
+        for (&eng_row, &prob_row) in &self.model.engine_to_problem_row {
+            if let Ok(slot) = usize::try_from(eng_row.get())
+                && let Some(entry) = row_by_slot.get_mut(slot)
             {
-                *entry = status;
+                *entry = Some(prob_row);
             }
         }
 
-        let basic_count = statuses
-            .iter()
-            .filter(|&&status| status == simplex_basis::Status::Basic)
-            .count();
+        struct NodeAdaptDefaults<'a> {
+            node: &'a node::NodeLp,
+            col_by_slot: Vec<Option<model_col::Id>>,
+            row_by_slot: Vec<Option<model_row::Id>>,
+        }
 
-        if basic_count > nrows {
-            let mut excess = basic_count.saturating_sub(nrows);
-            for (&eng_col, &prob_col) in &self.model.engine_to_problem_col {
-                if excess == 0 {
-                    break;
-                }
-                if let Ok(slot) = usize::try_from(eng_col.get())
-                    && let Some(entry) = statuses.get_mut(slot)
-                    && *entry == simplex_basis::Status::Basic
-                {
-                    *entry = self.default_nonbasic_col_status(prob_col);
-                    excess = excess.saturating_sub(1);
-                }
+        impl basis::AdaptColumnDefaults for NodeAdaptDefaults<'_> {
+            fn col_is_fixed(&self, col_slot: usize) -> bool {
+                self.col_by_slot
+                    .get(col_slot)
+                    .copied()
+                    .flatten()
+                    .and_then(|prob_col| self.node.col_bound_sides(prob_col))
+                    .is_some_and(|s| s.bounds.lower() == s.bounds.upper())
             }
-            for (&eng_row, &prob_row) in &self.model.engine_to_problem_row {
-                if excess == 0 {
-                    break;
-                }
-                if let Some(row_slot) = usize::try_from(eng_row.get())
-                    .ok()
-                    .and_then(|r| ncols.checked_add(r))
-                    && let Some(entry) = statuses.get_mut(row_slot)
-                    && *entry == simplex_basis::Status::Basic
-                {
-                    *entry = self.default_nonbasic_row_status(prob_row);
-                    excess = excess.saturating_sub(1);
-                }
+
+            fn nonbasic_col(&self, col_slot: usize) -> simplex_basis::Status {
+                self.col_by_slot
+                    .get(col_slot)
+                    .copied()
+                    .flatten()
+                    .map_or(simplex_basis::Status::Lower, |prob_col| {
+                        self.node.default_nonbasic_col_status(prob_col)
+                    })
             }
-            if excess > 0 {
-                for entry in statuses.iter_mut().skip(ncols) {
-                    if excess == 0 {
-                        break;
-                    }
-                    if *entry == simplex_basis::Status::Basic {
-                        *entry = simplex_basis::Status::Lower;
-                        excess = excess.saturating_sub(1);
-                    }
-                }
-            }
-        } else if basic_count < nrows {
-            let mut deficit = nrows.saturating_sub(basic_count);
-            for entry in statuses.iter_mut().skip(ncols) {
-                if deficit == 0 {
-                    break;
-                }
-                if *entry != simplex_basis::Status::Basic {
-                    *entry = simplex_basis::Status::Basic;
-                    deficit = deficit.saturating_sub(1);
-                }
-            }
-            for entry in statuses.iter_mut().take(ncols) {
-                if deficit == 0 {
-                    break;
-                }
-                if *entry != simplex_basis::Status::Basic {
-                    *entry = simplex_basis::Status::Basic;
-                    deficit = deficit.saturating_sub(1);
-                }
+
+            fn nonbasic_row(&self, row_slot: usize) -> simplex_basis::Status {
+                self.row_by_slot
+                    .get(row_slot)
+                    .copied()
+                    .flatten()
+                    .map_or(simplex_basis::Status::Lower, |prob_row| {
+                        self.node.default_nonbasic_row_status(prob_row)
+                    })
             }
         }
 
+        let defaults = NodeAdaptDefaults {
+            node: self,
+            col_by_slot,
+            row_by_slot,
+        };
+        let statuses = basis::build_adapted_statuses(snapshot, ncols, nrows, &defaults)?;
         let adapted = basis::BasisSnapshot::from_simplex(
             simplex_basis::Snapshot::from_statuses(model, &statuses)
                 .map_err(basis::BasisError::from_simplex)?,

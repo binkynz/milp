@@ -61,7 +61,7 @@ pub(crate) fn run_epoch_coordinator(
         return Ok(res);
     }
 
-    if pure_lp::is_pure_lp(problem, cfg) {
+    if pure_lp::can_dispatch(&spec) {
         let mut req = solve::SolveRequest::new(Arc::clone(problem), active_level)
             .with_held(spec.input.held_limits.clone())
             .with_exact_held(spec.input.exact_held_limits.clone())
@@ -293,9 +293,11 @@ fn run_epoch_loop(
         } else {
             heuristics::RootPointStatus::Absent
         };
+        let nnz = schedule::problem_nnz(&st.shared.ctx.problems.problem);
         if let Some(deferred_plan) = schedule::plan_deferred_root_heuristics(
             cfg,
             &st.shared.state.metrics,
+            nnz,
             st.scheduler.policy.heuristics.deferred_root,
             inc_presence,
             root_point,

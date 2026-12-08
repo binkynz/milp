@@ -59,10 +59,10 @@ pub(crate) fn run_pre_lp_first_point(
     let rt = &mut slot.state.runtime;
     let mut limit_frame = rt.clock.push_frame(rem_budget.unwrap_or(u64::MAX / 2));
 
-    let lock_budget = nnz.saturating_mul(6).clamp(
-        schedule::PRE_LP_LOCK_FIXING_FLOOR,
-        schedule::PRE_LP_LOCK_FIXING_CAP,
-    );
+    let grain = cfg.control.work.slice.grain.get();
+    let lock_budget = nnz
+        .saturating_mul(6)
+        .clamp(grain.saturating_mul(2), schedule::PRE_LP_LOCK_FIXING_CAP);
     let (lock_res, lock_spent) = {
         let mut frame = limit_frame.push_frame(lock_budget);
         let res = lock_fixing::lock_fixing_detailed(
@@ -169,15 +169,9 @@ pub(crate) fn run_pre_lp_first_point(
                         jump_cfg,
                     )
                     .with_cancel(cancel_atomic);
-                    let budget = cfg
-                        .control
-                        .work
-                        .slice
-                        .grain
-                        .get()
-                        .saturating_mul(64)
-                        .max(nnz.saturating_mul(16))
-                        .min(schedule::PRE_LP_WALK_WORK_CAP);
+                    let budget = nnz
+                        .saturating_mul(16)
+                        .clamp(grain.saturating_mul(2), schedule::PRE_LP_WALK_WORK_CAP);
                     let mut frame = limit_frame.push_frame(budget);
                     let out = jump::FeasibilityJump::new().run(&freq, &mut rt.rng, &mut frame);
                     let sp = frame.finish();
@@ -271,9 +265,11 @@ pub(crate) fn run_root_heuristics(
     } else {
         schedule::PreLpIncumbentStatus::None
     };
+    let nnz = schedule::problem_nnz(&st.shared.ctx.problems.problem);
     let Some(plan) = schedule::plan_root_heuristics(
         &spec.execution.cfg,
         &st.shared.state.metrics,
+        nnz,
         runner.num_workers(),
         pre_lp_inc,
     ) else {
@@ -383,15 +379,20 @@ fn dispatch_root_plan_with_slot0(
     let num_workers = runner.num_workers();
     let lock_scan = schedule::LockScanPolicy::ScanStatic;
     if num_workers == 1 {
+        let had_inc_at_start = st.shared.state.incumbent.is_some();
         if let Some(res) = deferred_slot0 {
             let _ = commit::commit_worker_results(spec, st, vec![res])?;
         }
         let mut post_lp_improved = false;
-        let root_heur_start = st
-            .shared
-            .state
-            .metrics
-            .phase_raw(metrics::Phase::RootHeuristics);
+        let root_heur_baseline = if had_inc_at_start {
+            st.shared
+                .state
+                .metrics
+                .phase_raw(metrics::Phase::RootHeuristics)
+        } else {
+            0
+        };
+        let submip_start = st.shared.state.metrics.phase_raw(metrics::Phase::SubMip);
         for &role in &plan.roles {
             if level_state::is_gap_closed(st)
                 || post_lp_improved
@@ -400,12 +401,19 @@ fn dispatch_root_plan_with_slot0(
             {
                 break;
             }
-            let spent_root_heur = st
+            let spent_heur = st
                 .shared
                 .state
                 .metrics
                 .phase_raw(metrics::Phase::RootHeuristics)
-                .saturating_sub(root_heur_start);
+                .saturating_sub(root_heur_baseline);
+            let spent_sub = st
+                .shared
+                .state
+                .metrics
+                .phase_raw(metrics::Phase::SubMip)
+                .saturating_sub(submip_start);
+            let spent_root_heur = spent_heur.saturating_add(spent_sub);
             if spent_root_heur >= plan.phase_cap {
                 break;
             }
@@ -457,7 +465,7 @@ fn dispatch_root_plan_with_slot0(
         .max(1);
     let pace = &spec.execution.cfg.search.heur.pace;
     let per_worker_cap = if st.shared.state.incumbent.is_none() {
-        plan.phase_cap
+        (plan.phase_cap / active_roles).max(pace.root_parallel_worker_floor.get())
     } else {
         (plan.phase_cap.min(pace.root_parallel_inc_max.get()) / active_roles)
             .max(pace.root_parallel_worker_floor.get())

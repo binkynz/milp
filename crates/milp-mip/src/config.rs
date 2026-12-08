@@ -451,9 +451,9 @@ pub struct HeurPaceConfig {
     pub lp_floor: types::PositiveWork,
     /// Whether Breakout violation repair is enabled.
     pub breakout_enabled: types::FeatureSwitch,
-    /// Minimum root heuristic phase budget (and sequential role floor) with an incumbent (default `1_048_576`).
+    /// Minimum root heuristic phase budget (and sequential role floor) with an incumbent (default `65_536`).
     pub root_inc_floor: types::WorkUnits,
-    /// Minimum root heuristic phase budget without an incumbent (default `2_097_152`).
+    /// Minimum root heuristic phase budget without an incumbent (default `131_072`).
     pub root_no_inc_floor: types::WorkUnits,
     /// Maximum single-worker root heuristic phase budget (default `8_388_608`).
     pub root_phase_max: types::WorkUnits,
@@ -461,15 +461,15 @@ pub struct HeurPaceConfig {
     pub root_no_inc_lp_factor: types::WorkFactor,
     /// Maximum aggregate parallel root heuristic phase budget with an incumbent (default `4_194_304`).
     pub root_parallel_inc_max: types::WorkUnits,
-    /// Minimum per-worker budget floor for parallel root heuristics with an incumbent (default `262_144`).
+    /// Minimum per-worker budget floor for parallel root heuristics with an incumbent (default `32_768`).
     pub root_parallel_worker_floor: types::WorkUnits,
-    /// Minimum budget for deferred post-LP root pump and sprint heuristics (default `524_288`).
+    /// Minimum budget for deferred post-LP root pump and sprint heuristics (default `32_768`).
     pub deferred_root_floor: types::WorkUnits,
-    /// Maximum budget for deferred post-LP root pump and sprint heuristics (default `2_097_152`).
+    /// Maximum budget for deferred post-LP root pump and sprint heuristics (default `8_388_608`).
     pub deferred_root_max: types::WorkUnits,
-    /// Root LP work threshold at or above which deferred post-LP root heuristics skip (default `131_072`).
+    /// Root LP work threshold at or above which deferred post-LP root heuristics skip (default `WorkUnits::MAX`).
     pub deferred_root_lp_cap: types::WorkUnits,
-    /// Root LP work multiplier scaling deferred post-LP root heuristic budget (default `2`).
+    /// Root LP work multiplier scaling deferred post-LP root heuristic budget (default `6`).
     pub deferred_root_lp_factor: types::WorkFactor,
 }
 

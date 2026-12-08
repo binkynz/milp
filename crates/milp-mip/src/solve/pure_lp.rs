@@ -1,5 +1,5 @@
-//! Fast direct dispatch to [`milp_lp::solver::LpSolver`] for pure-continuous single-level
-//! problems without indicator or lazy constraints.
+//! Fast direct dispatch to [`milp_lp::solver::LpSolver`] for active levels with zero unfixed
+//! integer variables, no indicators or lazy constraints, and lowered holds.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +7,7 @@ use num_bigint::BigInt;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_core::certificate;
-use milp_core::model::{column, level, problem};
+use milp_core::model::{column, level, problem, value};
 use milp_core::{clock, domain, invariant, raw};
 use milp_exact::{integer, number};
 use milp_lp::basis;
@@ -21,28 +21,43 @@ use crate::node::{candidate, state};
 use crate::solve;
 
 /// Returns `true` when `problem` and `cfg` qualify for direct pure-LP dispatch:
-/// enabled in `cfg`, zero integer variables, single objective level, no indicators, no lazy
-/// families, and non-certified mode.
+/// enabled in `cfg`, non-certified mode, at least one objective level, no indicators, no lazy
+/// families, no tie-break entries, and zero unfixed integer columns (all columns are continuous
+/// or fixed integers).
 #[must_use]
 pub fn is_pure_lp(problem: &problem::MipProblem, cfg: &config::EngineConfig) -> bool {
     if cfg.relaxation.pure_lp == types::FeatureSwitch::Off || cfg.runtime.certified.is_on() {
         return false;
     }
-    if problem.objectives().levels().count() != 1 {
+    if problem.objectives().levels().count() == 0 {
         return false;
     }
-    if !problem.indicators().records().is_empty() || !problem.families().is_empty() {
+    if !problem.indicators().records().is_empty()
+        || !problem.families().is_empty()
+        || !problem.tie().entries().is_empty()
+    {
         return false;
     }
 
-    problem
-        .columns()
-        .iter()
-        .all(|(_, col)| col.integrality() == column::Integrality::Continuous)
+    problem.columns().iter().all(|(_, col)| {
+        col.integrality() != column::Integrality::Integer
+            || col.finite().is_some_and(domain::Bounds::is_fixed)
+    })
 }
 
-/// Solves a pure-continuous single-level problem directly through [`lp_solver::LpSolver`] under
-/// `cfg`'s deterministic [`clock::WorkClock`] and optional [`clock::CancelToken`].
+/// Returns `true` when `spec` qualifies for direct pure-LP dispatch without unlowered holds.
+#[must_use]
+pub(crate) fn can_dispatch(spec: &solve::LevelSpec) -> bool {
+    if !is_pure_lp(&spec.input.problem, &spec.execution.cfg) {
+        return false;
+    }
+
+    (spec.input.exact_held_limits.is_empty() && spec.input.held_limits.is_empty())
+        || spec.input.hold_lowering == solve::HoldLowering::Lowered
+}
+
+/// Solves a pure-continuous (or fixed-integer) level directly through [`lp_solver::LpSolver`]
+/// under `cfg`'s deterministic [`clock::WorkClock`] and optional [`clock::CancelToken`].
 pub fn solve_pure_lp(
     req: &solve::SolveRequest<'_>,
     cfg: &config::EngineConfig,
@@ -60,6 +75,14 @@ pub fn solve_pure_lp(
 
     let mut work_clock =
         clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
+    if empty_objective_hold_violated(
+        problem,
+        &req.input.held_limits,
+        &req.input.exact_held_limits,
+    ) {
+        return Ok(infeasible_result(cfg, work_clock));
+    }
+
     let mut builder = lp_solver::LpBuilder::new();
     let mut lp_vars = Vec::with_capacity(problem.columns().len());
 
@@ -105,7 +128,7 @@ pub fn solve_pure_lp(
     let mut lp = builder.build_with_options(lp_opts)?;
 
     if let Some(basis_snap) = &req.warm_start.initial_basis {
-        let _ = lp.load_basis(basis_snap);
+        let _ = lp.load_basis_or_adapt(basis_snap);
     }
     if let Some(cross_snap) = &req.warm_start.initial_crossover {
         lp.restore_crossover(cross_snap);
@@ -442,4 +465,41 @@ fn integral_ray_from_lp(
     } else {
         None
     }
+}
+
+fn empty_objective_hold_violated(
+    problem: &problem::MipProblem,
+    held_limits: &[milp_core::space::hold::Hold],
+    exact_held_limits: &[(level::Id, number::Rational)],
+) -> bool {
+    let check_limit = |hold_level: level::Id, limit: &number::Rational| -> bool {
+        let Some(listed) = problem.objectives().level(hold_level) else {
+            return true;
+        };
+        let Some(obj) = problem.objectives().objective(listed.objective()) else {
+            return true;
+        };
+        obj.terms().is_empty() && number::Rational::from(listed.offset()) > *limit
+    };
+
+    if !exact_held_limits.is_empty() {
+        return exact_held_limits
+            .iter()
+            .any(|(lvl, lim)| check_limit(*lvl, lim));
+    }
+
+    held_limits.iter().any(|h| {
+        let lim = core_value_to_rational(h.limit());
+        check_limit(h.level(), &lim)
+    })
+}
+
+fn core_value_to_rational(v: value::Value) -> number::Rational {
+    if let Some(whole) = v.integral() {
+        return number::Rational::from(whole);
+    }
+    let big =
+        num_rational::BigRational::new(BigInt::from(v.numerator()), BigInt::from(v.denominator()));
+
+    number::Rational::from_big(big)
 }

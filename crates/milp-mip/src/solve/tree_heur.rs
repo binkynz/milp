@@ -234,24 +234,10 @@ pub(crate) fn run_tree_heuristic(
                 Some(view.snapshot.pseudocosts),
             )
             .with_cutoff_and_cancel(ctx.cutoff, cancel_atomic);
-            let dive_ledger = view.policy.heur_mgr.ledger(hid);
-            let floor_raw = if dive_ledger.counts.successes > 0
-                || dive_ledger.counts.tree_consecutive_misses < 3
-            {
-                view.env
-                    .cfg
-                    .search
-                    .dive
-                    .pass
-                    .budget
-                    .get()
-                    .saturating_mul(view.env.cfg.search.dive.pass.grains.get())
-            } else {
-                0
-            };
-            let dive_budget = budget
-                .max(floor_raw)
-                .min(view.env.cfg.search.heur.roi.tree_dive_cap.get());
+            if budget == 0 {
+                return None;
+            }
+            let dive_budget = budget.min(view.env.cfg.search.heur.roi.tree_dive_cap.get());
             let clock_mark = metrics::HeurClockMark::start(&worker.runtime.clock);
             let mut frame = worker.runtime.clock.push_frame(dive_budget);
             let out = dive::DivingDriver::new().run(

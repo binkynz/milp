@@ -326,10 +326,12 @@ fn plan_epoch_caps_tree_heuristics_and_submip_concurrency() {
 fn plan_root_heuristics_parallel_skips_rounding_and_respects_pre_lp_incumbent() {
     let cfg = config::EngineConfig::default();
     let metrics_state = metrics::SearchMetrics::default();
+    let nnz = 1_000_u64;
 
     let no_inc = schedule::plan_root_heuristics(
         &cfg,
         &metrics_state,
+        nnz,
         4,
         schedule::PreLpIncumbentStatus::None,
     )
@@ -340,6 +342,7 @@ fn plan_root_heuristics_parallel_skips_rounding_and_respects_pre_lp_incumbent() 
     let with_inc = schedule::plan_root_heuristics(
         &cfg,
         &metrics_state,
+        nnz,
         4,
         schedule::PreLpIncumbentStatus::Present,
     )
@@ -467,30 +470,60 @@ fn select_pop_strategy_for_workers_prefers_policy_with_incumbent_and_scales_no_i
 #[test]
 fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
     let cfg = config::EngineConfig::default();
-    let mut metrics_state = metrics::SearchMetrics::default();
-    let mut delta = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
-    delta.record_phase(metrics::Phase::RootLp, 40_000);
-    metrics_state.commit_barrier_epoch([delta], None, None);
+    let mut small_metrics = metrics::SearchMetrics::default();
+    let mut d_small = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d_small.record_phase(metrics::Phase::RootLp, 15_000);
+    d_small.record_node_lp(15_000);
+    small_metrics.commit_barrier_epoch([d_small], None, None);
 
-    let root_plan = schedule::plan_root_heuristics(
+    // Small model (`nnz = 100`, `node_lp = 15_000`) lands on the proportional no-inc floor.
+    let small_root = schedule::plan_root_heuristics(
         &cfg,
-        &metrics_state,
+        &small_metrics,
+        100,
         1,
         schedule::PreLpIncumbentStatus::None,
     )
-    .expect("root heuristic plan");
+    .expect("small root heuristic plan");
     assert_eq!(
-        root_plan.phase_cap,
+        small_root.phase_cap,
         cfg.search.heur.pace.root_no_inc_floor.get()
     );
     assert_eq!(
-        root_plan.deferred_stage,
+        small_root.deferred_stage,
         schedule::DeferredRootTransition::MarkDone
     );
 
+    // Medium LP (`node_lp = 40_000`, `nnz = 2_000`) scales directly from `W_ref = 40_000`.
+    let mut med_metrics = metrics::SearchMetrics::default();
+    let mut d_med = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d_med.record_phase(metrics::Phase::RootLp, 40_000);
+    d_med.record_node_lp(40_000);
+    med_metrics.commit_barrier_epoch([d_med], None, None);
+    let med_root = schedule::plan_root_heuristics(
+        &cfg,
+        &med_metrics,
+        2_000,
+        1,
+        schedule::PreLpIncumbentStatus::None,
+    )
+    .expect("medium root heuristic plan");
+    assert_eq!(med_root.phase_cap, 160_000);
+
+    let med_inc_root = schedule::plan_root_heuristics(
+        &cfg,
+        &med_metrics,
+        2_000,
+        1,
+        schedule::PreLpIncumbentStatus::Present,
+    )
+    .expect("medium incumbent root heuristic plan");
+    assert_eq!(med_inc_root.phase_cap, 80_000);
+
     let parallel_plan = schedule::plan_root_heuristics(
         &cfg,
-        &metrics_state,
+        &med_metrics,
+        2_000,
         4,
         schedule::PreLpIncumbentStatus::None,
     )
@@ -502,7 +535,8 @@ fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
 
     let mut skipped_metrics = metrics::SearchMetrics::default();
     let mut d2 = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
-    d2.record_phase(metrics::Phase::RootLp, 40_000);
+    d2.record_phase(metrics::Phase::RootLp, 4_000);
+    d2.record_node_lp(4_000);
     d2.record_phase(metrics::Phase::RootHeuristics, 100_000);
     d2.tree.processed = 16;
     skipped_metrics.commit_barrier_epoch([d2], None, None);
@@ -512,6 +546,7 @@ fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
         schedule::plan_deferred_root_heuristics(
             &cfg,
             &skipped_metrics,
+            100,
             schedule::DeferredRootStage::Done,
             heuristics::IncumbentPresence::Absent,
             heuristics::RootPointStatus::Available,
@@ -524,6 +559,7 @@ fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
         schedule::plan_deferred_root_heuristics(
             &cfg,
             &skipped_metrics,
+            100,
             schedule::DeferredRootStage::Pending,
             heuristics::IncumbentPresence::Present,
             heuristics::RootPointStatus::Available,
@@ -531,10 +567,11 @@ fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
         .is_none()
     );
 
-    // When pending and no incumbent exists yet (even if root heuristics ran), deferred plan runs tightly capped.
+    // Deferred plan scales cleanly from W_ref = max(4_000, clamp(8 * 100, 8_192, 262_144)) = 8_192.
     let deferred = schedule::plan_deferred_root_heuristics(
         &cfg,
         &skipped_metrics,
+        100,
         schedule::DeferredRootStage::Pending,
         heuristics::IncumbentPresence::Absent,
         heuristics::RootPointStatus::Available,
@@ -542,7 +579,22 @@ fn root_and_deferred_heuristic_plans_scale_to_lp_and_skip_double_spend() {
     .expect("deferred plan when pending and incumbent absent");
     assert_eq!(
         deferred.phase_cap,
-        cfg.search.heur.pace.deferred_root_floor.get()
+        8_192 * cfg.search.heur.pace.deferred_root_lp_factor.get()
+    );
+    let mut tight_def_cfg = cfg;
+    tight_def_cfg.search.heur.pace.deferred_root_lp_factor = types::WorkFactor::new(2).unwrap();
+    let floored_def = schedule::plan_deferred_root_heuristics(
+        &tight_def_cfg,
+        &skipped_metrics,
+        100,
+        schedule::DeferredRootStage::Pending,
+        heuristics::IncumbentPresence::Absent,
+        heuristics::RootPointStatus::Available,
+    )
+    .expect("floored deferred plan");
+    assert_eq!(
+        floored_def.phase_cap,
+        tight_def_cfg.search.heur.pace.deferred_root_floor.get()
     );
 }
 

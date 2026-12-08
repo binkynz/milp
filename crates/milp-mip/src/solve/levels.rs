@@ -1,15 +1,18 @@
 //! Multi-level lexicographic scheduling, hold tightening, and component outcome aggregation.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use milp_core::model::{column, level, problem};
+use milp_core::space::hold;
 use milp_core::{check, clock, domain, exec, raw};
 use milp_exact::number;
 use milp_lp::solver as lp_solver;
+use milp_presolve::postsolve;
 
 use crate::config;
 use crate::metrics;
-use crate::node::state;
+use crate::node::{candidate, state};
 use crate::solve::{self, holds, tie_passes};
 #[cfg(feature = "vipr")]
 use crate::vipr;
@@ -127,6 +130,23 @@ pub(crate) fn solve_components_with_observer(
         let mut level_vipr_status = vipr::ViprStatus::NotRequested;
 
         for (c_idx, comp) in components.iter().enumerate() {
+            let mut comp_cfg = level_cfg;
+            if let Some(global_limit) = cfg.control.work.work_limit {
+                let comp_rem = global_limit.saturating_sub(agg_metrics.total_raw());
+                if comp_rem == 0 {
+                    level_stop = solve::StopReason::WorkLimit;
+                    all_optimal = false;
+                    break;
+                }
+                comp_cfg.control.work.work_limit =
+                    Some(level_work_limit.map_or(comp_rem, |l| l.min(comp_rem)));
+            }
+            let comp_cfg_arc = if components.len() == 1 {
+                Arc::clone(&level_cfg_arc)
+            } else {
+                Arc::new(comp_cfg)
+            };
+
             let held_limits = hold_table.active_holds_for_component(c_idx, lvl_idx);
             let exact_held_limits = hold_table.active_exact_holds_for_component(c_idx, lvl_idx);
             let held_problem_with_tie =
@@ -148,19 +168,53 @@ pub(crate) fn solve_components_with_observer(
                 .get(c_idx)
                 .map_or((None, None), |h| h.for_level(&hold_table, lvl_id));
 
+            let (carried_inc, eval_delta) = if lvl_idx == 0 {
+                let init = if components.len() == 1 {
+                    opts.runtime.initial_incumbent.clone()
+                } else {
+                    None
+                };
+                (init, None)
+            } else if let Some(prev_inc) = comp_incumbents.get(c_idx).and_then(Option::as_ref) {
+                reevaluate_incumbent_for_level(
+                    ReevalEnv {
+                        comp,
+                        held_problem: &held_problem,
+                        lvl_id,
+                        held_limits: &held_limits,
+                        exact_held_limits: &exact_held_limits,
+                        cfg: &comp_cfg,
+                        cancel: opts.runtime.cancel.as_ref(),
+                    },
+                    prev_inc,
+                )
+            } else {
+                (None, None)
+            };
+            let carried_ok = carried_inc.is_some();
+            let eval_raw = eval_delta.as_ref().map_or(0, clock::ClockDelta::raw_units);
+            let spec_cfg_arc = if eval_raw > 0
+                && let Some(limit) = comp_cfg.control.work.work_limit
+            {
+                let mut adjusted = comp_cfg;
+                adjusted.control.work.work_limit = Some(limit.saturating_sub(eval_raw));
+                Arc::new(adjusted)
+            } else {
+                Arc::clone(&comp_cfg_arc)
+            };
+
             let mut spec = solve::LevelSpec::from_request(
                 &solve::SolveRequest::new(Arc::clone(&held_problem), lvl_id)
                     .with_held(held_limits)
-                    .with_exact_held(exact_held_limits)
+                    .with_exact_held(exact_held_limits.clone())
                     .with_warm_start(warm_basis, warm_cross),
-                Arc::clone(&level_cfg_arc),
+                spec_cfg_arc,
                 base_execution.clone(),
                 solve_id,
             )
-            .with_hold_table(hold_table.clone());
-            if lvl_idx == 0 && components.len() == 1 {
-                spec = spec.with_initial_incumbent(opts.runtime.initial_incumbent.clone());
-            }
+            .with_hold_table(hold_table.clone())
+            .with_holds_lowered(solve::HoldLowering::Lowered)
+            .with_initial_incumbent(carried_inc);
             if let Some(rm) = &comp.raw_model {
                 spec.raw.raw_model = Some(Arc::clone(rm));
             }
@@ -168,7 +222,7 @@ pub(crate) fn solve_components_with_observer(
                 spec.raw.rescale = Some(Arc::clone(rs));
             }
 
-            let prior_work = agg_metrics.total_raw();
+            let prior_work = agg_metrics.total_raw().saturating_add(eval_raw);
             let runtime_obs = if components.len() == 1 {
                 observer.as_deref_mut()
             } else {
@@ -180,6 +234,13 @@ pub(crate) fn solve_components_with_observer(
                     .with_prior_work(prior_work)
                     .with_observer(runtime_obs),
             )?;
+            if let Some(delta) = eval_delta
+                && delta.raw_units() > 0
+            {
+                let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+                d.work.clock_delta = Some(delta);
+                res.metrics.merge_delta(d);
+            }
 
             if res.verdict == solve::LevelVerdict::Infeasible
                 && let Some(inc) = &res.witnesses.incumbent
@@ -202,14 +263,14 @@ pub(crate) fn solve_components_with_observer(
                     res.witnesses.ray = None;
                 }
                 if res.verdict == solve::LevelVerdict::InfeasibleOrUnbounded {
-                    let rem_budget = level_cfg
+                    let rem_budget = comp_cfg
                         .control
                         .work
                         .work_limit
                         .map(|lim| lim.saturating_sub(res.metrics.total_raw()));
                     let (is_feas_opt, twin_delta) = twin_check_lp_feasible(
                         &held_problem,
-                        &level_cfg,
+                        &comp_cfg,
                         rem_budget,
                         opts.runtime.cancel.as_ref(),
                     )?;
@@ -251,28 +312,32 @@ pub(crate) fn solve_components_with_observer(
                     let keep_prev = dst.as_ref().is_some_and(|prev| {
                         prev.candidate.level_values.get(lvl_id.slot())
                             == Some(&wrapped.candidate.active_value)
-                            && prev.exact_tie > wrapped.exact_tie
-                            && check::check_problem(
+                            && is_prev_better_at_tied_active(prev, &wrapped, lvl_id)
+                            && incumbent_satisfies_holds(
                                 &held_problem,
                                 &prev.candidate.values,
-                                check::CheckMode::Integral,
+                                &exact_held_limits,
                             )
-                            .is_ok()
                     });
-                    if !keep_prev {
+                    if keep_prev {
+                        if let Some(prev) = dst.as_ref() {
+                            *inc = prev.clone();
+                        }
+                    } else {
                         *dst = Some(wrapped);
                     }
                 }
-            } else if let Some(prev_inc) = comp_incumbents.get(c_idx).and_then(|o| o.as_ref())
-                && check::check_problem(
+            } else if carried_ok
+                && let Some(prev_inc) = comp_incumbents.get(c_idx).and_then(|o| o.as_ref())
+                && incumbent_satisfies_holds(
                     &held_problem,
                     &prev_inc.candidate.values,
-                    check::CheckMode::Integral,
+                    &exact_held_limits,
                 )
-                .is_ok()
                 && res.verdict != solve::LevelVerdict::Infeasible
                 && res.verdict == solve::LevelVerdict::Unknown
             {
+                res.witnesses.incumbent = Some(prev_inc.clone());
                 res.verdict = solve::LevelVerdict::Feasible;
             }
             if is_last
@@ -740,4 +805,92 @@ fn twin_check_lp_feasible(
     };
 
     Ok((verdict, clk.take_delta()))
+}
+
+struct ReevalEnv<'a> {
+    comp: &'a holds::ComponentInput,
+    held_problem: &'a problem::MipProblem,
+    lvl_id: level::Id,
+    held_limits: &'a [hold::Hold],
+    exact_held_limits: &'a [(level::Id, number::Rational)],
+    cfg: &'a config::EngineConfig,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+fn reevaluate_incumbent_for_level(
+    env: ReevalEnv<'_>,
+    prev_inc: &state::IncumbentState,
+) -> (Option<state::IncumbentState>, Option<clock::ClockDelta>) {
+    let mut clk =
+        clock::WorkClock::new(clock::WorkerId::MAIN, env.cfg.control.work.family_weights());
+    let cancel_atomic = env.cancel.map(clock::CancelToken::as_atomic);
+    let id_postsolve = postsolve::Postsolve::identity();
+    let mut eval_ctx =
+        candidate::EvaluationContext::new(env.held_problem, &id_postsolve, env.lvl_id)
+            .with_held(env.held_limits)
+            .with_exact_held(env.exact_held_limits)
+            .with_cancel(cancel_atomic);
+    if let (Some(rm), Some(rs)) = (&env.comp.raw_model, &env.comp.rescale) {
+        eval_ctx = eval_ctx.with_raw(rm, rs);
+    }
+
+    let evaluator = candidate::CandidateEvaluator::new();
+    let inc = match evaluator.evaluate(
+        &eval_ctx,
+        candidate::CandidatePoint::OriginalRational(prev_inc.candidate.values.clone()),
+        &mut clk,
+    ) {
+        candidate::EvaluationOutcome::Accepted { candidate: acc, .. } => {
+            Some(state::IncumbentState::from_accepted(env.held_problem, acc))
+        }
+        candidate::EvaluationOutcome::Rejected { .. } => None,
+    };
+
+    (inc, Some(clk.take_delta()))
+}
+
+fn is_prev_better_at_tied_active(
+    prev: &state::IncumbentState,
+    wrapped: &state::IncumbentState,
+    active_level: level::Id,
+) -> bool {
+    let slot = active_level.slot();
+    let tail_start = slot.saturating_add(1);
+    let tail_prev = prev.candidate.level_values.get(tail_start..).unwrap_or(&[]);
+    let tail_wrap = wrapped
+        .candidate
+        .level_values
+        .get(tail_start..)
+        .unwrap_or(&[]);
+    let head_prev = prev
+        .candidate
+        .level_values
+        .get(..slot.min(prev.candidate.level_values.len()))
+        .unwrap_or(&[]);
+    let head_wrap = wrapped
+        .candidate
+        .level_values
+        .get(..slot.min(wrapped.candidate.level_values.len()))
+        .unwrap_or(&[]);
+
+    tail_prev
+        .cmp(tail_wrap)
+        .then_with(|| wrapped.exact_tie.cmp(&prev.exact_tie))
+        .then_with(|| head_prev.cmp(head_wrap))
+        == Ordering::Less
+}
+
+fn incumbent_satisfies_holds(
+    held_problem: &problem::MipProblem,
+    values: &[number::Rational],
+    exact_held_limits: &[(level::Id, number::Rational)],
+) -> bool {
+    let Ok(level_values) = check::check_problem(held_problem, values, check::CheckMode::Integral)
+    else {
+        return false;
+    };
+
+    exact_held_limits
+        .iter()
+        .all(|(lvl, limit)| level_values.get(lvl.slot()).is_some_and(|val| val <= limit))
 }
