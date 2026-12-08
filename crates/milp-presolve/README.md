@@ -5,8 +5,13 @@ infeasibility replay verification, and structural knowledge extraction for `milp
 and `milp-lp`.
 
 All reductions rest strictly on exact integer (`i128`) and rational arithmetic with zero
-floating-point tolerances or wall-clock inspection. Scheduling reads only deterministic
-`WorkClock` ticks and optional cooperative `AtomicBool` cancellation tokens.
+floating-point tolerances or wall-clock inspection, covering activity tightening, clique/implication
+extraction, probing and 2-SAT SCCs, parallel-row/column merging, dominance, dual fixing, and
+bounded non-unit continuous equality substitutions up to `MAX_PIVOT_DENOM = 64`
+(`Record::ScaledSubstituted`) with exact GCD-reduced `Postsolve` rational/scaled-row lifting and
+independent infeasibility `Replay` verification. Incremental bitset-backed dirty-queue/span tracking
+and per-pass `YieldController` gating schedule work strictly via deterministic `WorkClock` ticks
+and optional cooperative `AtomicBool` cancellation tokens.
 
 ## Example
 

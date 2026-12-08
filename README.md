@@ -41,6 +41,40 @@ tolerances, and `LazyCut` callbacks, with fluent `Options` and `LevelOptions`
 caller-owned bounded `ThreadPool` parallel execution available through `milp::lp`, `milp::model`,
 `milp::lazy`, `milp::check`, and `milp::exec`.
 
+## Capabilities
+
+- **Exact symmetry detection & breaking (`milp-lp::symmetry`):** colored bipartite automorphism
+  search without floating-point tolerances, decomposing moved columns into disjoint components
+  handled exclusively via walk-consistent block `S_k` orbitopal fixing (via bounded subgroup
+  involution closure), static canonical `Omega`-lex propagation, or canonical-side
+  (`Upper`/`Lower`) dynamic orbital fixing with CSR stabilizer indexing and work-capped
+  propagation (`propagate_symmetry_with_work`).
+- **Optimal-face collapse & exact tie-breaking (`add_tie_coordinate`, `add_tie_break`):**
+  post-optimality face collapse with reduced-cost fixings, exact integer bound propagation, and
+  GCD-reduced superincreasing trailing passes (`milp-mip::solve::tie_passes`).
+- **9 exact cutting-plane families (`milp-cuts`):** lifted 0-1 knapsack covers (with variable
+  upper/lower bound substitution and DP-first lifting), `c-MIR`, conflict cliques and odd cycles,
+  `{0, 1/2}` zero-half, lifted flow covers, strong Chvátal–Gomory, Gomory mixed-integer,
+  implied-bound, and lift-and-project disjunctive CGLP cuts, coordinated via `CutPool` overlay
+  delta merging (`PoolDelta` / `merge_overlay_deltas`), basis-aware aging
+  (`age_and_deactivate` / `settle_post_resolve`), and cross-node `CutScheduler` synchronization.
+- **Exact `i128` presolve, postsolve & replay (`milp-presolve`):** lossless domain, clique,
+  probing, parallel-row/column, dominance, and equality reductions—including bounded non-unit
+  continuous substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`)—with
+  exact rational/scaled `Postsolve` uncrushing and independent infeasibility `Replay` verification.
+- **Multi-prime Dixon & exact linear solving (`milp-exact`):** p-adic lifting and Wang rational
+  reconstruction over `PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback, bidirectional
+  Markowitz modular LU pivoting, Hadamard-derived adaptive step ceilings, and sparse rational
+  Markowitz fallback.
+- **On-demand exact dual basis polishing (`NodeLp::exact_dual_polish`):** certifies exact rational
+  dual lower bounds near zero gap (`<= 1e-7 * max(1, |inc|)`) when uncertified bounds trail the
+  incumbent, complementing calibrated dual-simplex LU refactorization and equilibration.
+- **Formal & differential-oracle verification:** 5 TLC-checked TLA+ specifications under `specs/`,
+  structure-aware `libFuzzer` targets, and bare-vs-maximal `differential_oracle` suites
+  (`crates/milp-mip/tests/differential_oracle.rs`, `crates/milp/tests/differential_oracle.rs`)
+  cross-checking single-worker, 4-worker, lazy-constraint, tie-breaking, and VIPR 1.0 certified
+  solves.
+
 ## CLI Quick Start
 
 Build or run the `milp` binary from the workspace (`milp-cli` or `nix run`):
@@ -67,15 +101,24 @@ The workspace ships SHA-256-verified benchmark manifests and an exact harness in
 ```sh
 cargo run --release -p milp-bench -- fetch --suite netlib
 cargo run --release -p milp-bench -- run --suite netlib --workers 4 --out netlib.tsv
-cargo run --release -p milp-bench -- diff base.tsv cand.tsv --gate-netlib
+cargo run --release -p milp-bench -- diff netlib-base.tsv netlib-cand.tsv --gate-netlib
+
+cargo run --release -p milp-bench -- fetch --suite miplib
+cargo run --release -p milp-bench -- run --suite miplib --data path/to/miplib \
+  --only near-opt --budget 64 --workers 2 --threads 4 --permutations 3 --out miplib.tsv
+cargo run --release -p milp-bench -- diff miplib-base.tsv miplib-cand.tsv --gate-panel
 ```
 
-- **Netlib + Kennington LP (`bench/manifests/netlib.tsv`, 109 instances):** exact dual simplex
-  checked against 32-digit published optima (Koch 2003), with paired regression gating via
-  `milp-bench diff --gate-netlib`.
+- **Netlib + Kennington LP (`bench/manifests/netlib.tsv`, 109 instances):** `109/109` exact dual
+  simplex coverage verified against 32-digit published optima (Koch 2003), with paired regression
+  gating via `milp-bench diff --gate-netlib`.
 - **MIPLIB 2017 (`bench/manifests/miplib.tsv`, 185 instances):** deterministic calibrated work
-  budget (`--budget 16`) with `tight-gap`, `no-inc`, and `proven` panels, independent exact MPS
-  solution checking, and paired gating via `milp-bench diff --gate-miplib`.
+  budgets (default `--budget 16`, or extended sweeps such as `--budget 64`), multi-worker and
+  multi-threaded execution (`--workers`, `--threads`), deterministic row/column permutations
+  (`--permutations`), custom benchmark cache directories (`--data`), diagnostic panels (`tight-gap`,
+  `no-inc`, `proven`, and the 30-instance `--only near-opt` panel), Dual/Primal W/L tallies and
+  shifted geometric mean optimality-gap reporting (`geomean_gap_ratio`), independent exact MPS
+  solution checking, and paired gating via `--gate-miplib` or `--gate-panel`.
 
 Every benchmark verdict is independently checked in exact rational arithmetic; soundness regressions
 (`wrong` or `error` verdicts) fail the harness unconditionally.

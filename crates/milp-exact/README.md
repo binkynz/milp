@@ -9,9 +9,11 @@ By default (`default = []`), `milp-exact` has **zero external dependencies** and
 
 Enabling the optional `bigint` feature adds canonical inline-or-boxed rationals
 (`number::Rational`), arbitrary-precision decimal parsing (`decimal::Decimal`), exact
-rational/dyadic helpers (`rational`), p-adic Dixon linear system solving with Wang rational
-reconstruction (`dixon`), and the unified Dixon-plus-Markowitz sparse exact linear solver
-(`linear`).
+rational/dyadic helpers (`rational`), multi-prime p-adic Dixon linear system solving (`dixon` over
+`PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback, bidirectional Markowitz modular LU
+pivoting, relaxed hint-seeded Wang rational reconstruction, and Hadamard-derived adaptive step
+ceilings up to `HARD_MAX_STEPS = 8192`), and the unified Dixon-plus-Markowitz sparse exact linear
+solver (`linear`).
 
 ## Example
 

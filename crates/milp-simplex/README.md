@@ -4,10 +4,14 @@ Internal workspace crate of `milp`; depend on `milp` directly.
 
 Exact-certified, deterministic bounded-variable dual simplex LP engine over integer data, built
 over `milp-exact` and `milp-core` default `index` and `domain` types with zero `num-bigint` or
-`milp-format` dependencies. Floating point steers pricing, pivoting, and sparse LU factorization
+`milp-format` dependencies. Floating point steers pricing, pivoting, bounded power-of-two Ruiz
+equilibration (`scale`, preserving wide-box margins on doubly-steered columns while relaxing
+zero-finite half-steered floors), and sparse/4-row-blocked dense trailing-block LU factorization with
+amortised refactorization (`Trigger::Amortised`) and strictness-escalation stale-basis refresh,
 while every dual lower bound (`bound::Safe`), reduced cost (`bound::Reduced`), cutoff check,
-recession ray (`solve::ray::Ray`), and Farkas infeasibility certificate (`bound::certificate::Farkas`) is proved
-in exact 384-bit / 3,584-bit arithmetic via `milp-exact`. Supports trailed bound tightening
+recession ray (`solve::ray::Ray`), and Farkas infeasibility certificate
+(`bound::certificate::Farkas`) is proved in exact 384-bit / 3,584-bit arithmetic via `milp-exact`.
+Includes exact `i128` LP presolve/postsolve (`presolve`), trailed bound tightening
 (`mark`/`tighten`/`undo`), in-place lexicographic objective switching (`activate`), cooperative
 cancellation (`solve_with_cancel`, `presolve_with_cancel`), and opaque crossover snapshots
 (`engine::crossover::EngineSnapshot`).

@@ -13,20 +13,28 @@ metrics steer selection and orthogonality filtering only; deterministic work acc
 ## Separator Families
 
 1. **Knapsack covers** (Gu, Nemhauser, and Savelsbergh 1998) — minimal and sequence-independent
-   lifted cover cuts for bounded integer knapsack rows.
+   lifted cover cuts with variable upper/lower bound substitution (`BoundSubstitution`) and DP-first
+   lifting (`KnapsackConfig`).
 2. **Complemented Mixed-Integer Rounding** (Marchand and Wolsey 2001) — exact `c-MIR` aggregation
    and rounding over multi-row combinations.
 3. **Cliques and odd cycles** (Padberg 1973; Atamtürk, Nemhauser, and Savelsbergh 2000) — conflict
    graph separation over `milp_lp::structure::Structure`.
 4. **Zero-half** (Caprara and Fischetti 1996) — modulo-2 row aggregation via Gaussian elimination.
 5. **Flow covers** (Padberg, Van Roy, and Wolsey 1985; Gu, Nemhauser, and Savelsbergh 1999) —
-   single-node fixed-charge flow cover inequalities.
+   lifted single-node fixed-charge flow cover inequalities supporting non-zero lower-bound shifts
+   and VLB residual decomposition.
 6. **Strong Chvátal–Gomory** (Letchford and Lodi 2002) — strengthened pure-integer rounding cuts.
 7. **Gomory Mixed-Integer** (Gomory 1960; Balas, Ceria, Cornuéjols, and Natraj 1996) — exact
    scaled B-inverse tableau row separation.
 8. **Implied bounds** (Hoffman and Padberg 1991) — binary variable-upper-bound and implication cuts.
 9. **Lift-and-project disjunctive CGLP** (Balas, Ceria, and Cornuéjols 1993) — linear-programming
    split cut generation with cooperative cancellation.
+
+Worker tasks fork copy-on-write `CutPool` overlays (`CutPool::fork_overlay`), emit canonical
+`PoolDelta` (`BaseSlotOverride`) lifecycle transitions reconciled via
+`CutPool::merge_overlay_deltas`, retire slack/dominated cuts via `CutRound::settle_post_resolve` and
+`CutPool::age_and_deactivate`, retain eviction-safe derivation archives (`ProofRetention`), and sync
+bandit/cooling statistics with `CutScheduler::sync_from_coordinator`.
 
 ## Example
 
