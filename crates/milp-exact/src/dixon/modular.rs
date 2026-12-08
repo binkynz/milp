@@ -1,18 +1,45 @@
-//! Sparse modular LU factorization modulo `P = 2^61 - 1` with Markowitz pivot selection.
+//! Sparse modular LU factorization modulo 61-bit primes with bidirectional Markowitz pivoting.
 //!
 //! Combines Harry M. Markowitz (1957), "The elimination form of the inverse and its application
 //! to linear programming", Management Science 3(3):255-269, with John D. Dixon (1982), "Exact
 //! solution of linear equations using p-adic expansions", Numerische Mathematik 40(1):137-141.
-//! Uses intrusive degree-bucket lists, dense-scatter elimination, CSC `L` and CSR `U` storage,
-//! and 64-entry deferred Mersenne folding supporting both `B` and `B^T` solves from one factor.
+//! Factorizes over `P_1 = 2^61 - 1` or secondary prime `P_2 = 2^61 - 31` using intrusive row and
+//! column degree-bucket lists, dense-scatter elimination, CSC `L` and CSR `U` storage, and
+//! 64-entry deferred folding supporting both `B` and `B^T` solves from one factor.
 
-pub(super) const PRIME: u64 = (1_u64 << 61) - 1;
-pub(super) const P_U128: u128 = (1_u128 << 61) - 1;
-pub(super) const P_I128: i128 = (1_i128 << 61) - 1;
+pub(super) const PRIME_BITS: u32 = 61;
+pub(super) const MASK61: u128 = (1_u128 << PRIME_BITS) - 1;
+pub(super) const PRIME: u64 = (1_u64 << PRIME_BITS) - 1;
+pub(super) const SECONDARY_PRIME: u64 = (1_u64 << PRIME_BITS) - 31;
 
 const MARKOWITZ_SEARCH: usize = 8;
 const NONE: u32 = u32::MAX;
 const DOT_CHUNK: usize = 64;
+
+pub(super) trait PrimeSpec {
+    const PRIME: u64;
+    const P_U128: u128;
+    const P_I128: i128;
+    const COMPLEMENT: u128;
+}
+
+pub(super) struct PrimaryPrime;
+
+impl PrimeSpec for PrimaryPrime {
+    const PRIME: u64 = PRIME;
+    const P_U128: u128 = (1_u128 << PRIME_BITS) - 1;
+    const P_I128: i128 = (1_i128 << PRIME_BITS) - 1;
+    const COMPLEMENT: u128 = 1;
+}
+
+pub(super) struct SecondaryPrime;
+
+impl PrimeSpec for SecondaryPrime {
+    const PRIME: u64 = SECONDARY_PRIME;
+    const P_U128: u128 = (1_u128 << PRIME_BITS) - 31;
+    const P_I128: i128 = (1_i128 << PRIME_BITS) - 31;
+    const COMPLEMENT: u128 = 31;
+}
 
 #[derive(Clone, Copy, Debug)]
 struct LowerEntry {
@@ -51,6 +78,13 @@ struct UpperTriangular {
 pub(super) struct Factor {
     lower: LowerTriangular,
     upper: UpperTriangular,
+}
+
+#[cfg(test)]
+impl Factor {
+    pub(super) fn fill_entries(&self) -> usize {
+        self.lower.entries.len() + self.upper.entries.len()
+    }
 }
 
 struct Buckets {
@@ -147,8 +181,34 @@ impl Buckets {
     }
 }
 
+struct MarkowitzView<'a> {
+    rows: &'a [Vec<(u32, u64)>],
+    row_active: &'a [bool],
+    cols: &'a [Vec<u32>],
+    col_deg: &'a [u32],
+}
+
+#[derive(Clone, Copy)]
+struct MarkowitzCandidate {
+    score: usize,
+    tie_deg: usize,
+    c_minus: usize,
+    row: u32,
+    col: u32,
+}
+
+impl MarkowitzCandidate {
+    #[inline]
+    fn key(self) -> (usize, usize, usize, u32, u32) {
+        (self.score, self.tie_deg, self.c_minus, self.row, self.col)
+    }
+}
+
 impl Factor {
-    pub(super) fn build(unknowns: usize, mut rows: Vec<Vec<(u32, u64)>>) -> Option<Factor> {
+    pub(super) fn build<P: PrimeSpec>(
+        unknowns: usize,
+        mut rows: Vec<Vec<(u32, u64)>>,
+    ) -> Option<Factor> {
         if unknowns == 0 || rows.len() != unknowns {
             return None;
         }
@@ -205,15 +265,14 @@ impl Factor {
         let mut candidates: Vec<(usize, u32)> = Vec::with_capacity(MARKOWITZ_SEARCH);
 
         for _ in 0..unknowns {
-            let (pivot_row, pivot_col) = Factor::select_pivot(
-                &rows,
-                &row_active,
-                &cols,
-                &col_deg,
-                &mut row_buckets,
-                &mut col_buckets,
-                &mut candidates,
-            )?;
+            let view = MarkowitzView {
+                rows: &rows,
+                row_active: &row_active,
+                cols: &cols,
+                col_deg: &col_deg,
+            };
+            let (pivot_row, pivot_col) =
+                Factor::select_pivot(&view, &mut row_buckets, &mut col_buckets, &mut candidates)?;
 
             row_buckets.remove(pivot_row)?;
             *row_active.get_mut(pivot_row as usize)? = false;
@@ -233,7 +292,7 @@ impl Factor {
                 }
             }
             let u_end = u_entries.len();
-            let inv_pivot = inv_mod(pivot_val)?;
+            let inv_pivot = inv_mod::<P>(pivot_val)?;
             u_pivots.push(UpperPivot {
                 row: pivot_row,
                 col: pivot_col,
@@ -287,20 +346,20 @@ impl Factor {
                     continue;
                 }
 
-                let factor = mul_mod(other_val, inv_pivot);
+                let factor = mul_mod::<P>(other_val, inv_pivot);
                 l_entries.push(LowerEntry {
                     row: other_r,
                     factor,
                 });
 
                 for entry in u_entries.get(u_start..u_end)? {
-                    let delta = mul_mod(factor, entry.val);
+                    let delta = mul_mod::<P>(factor, entry.val);
                     let c = entry.col;
                     let c_idx = c as usize;
                     let mark = work_mark.get_mut(c_idx)?;
                     if *mark == stamp {
                         let val_slot = work_val.get_mut(c_idx)?;
-                        let updated = sub_mod(*val_slot, delta);
+                        let updated = sub_mod::<P>(*val_slot, delta);
                         *val_slot = updated;
                         if updated == 0 {
                             let deg = col_deg.get_mut(c_idx)?;
@@ -309,7 +368,7 @@ impl Factor {
                         }
                     } else if delta != 0 {
                         *mark = stamp;
-                        *work_val.get_mut(c_idx)? = sub_mod(0, delta);
+                        *work_val.get_mut(c_idx)? = sub_mod::<P>(0, delta);
                         work_cols.push(c);
                         let deg = col_deg.get_mut(c_idx)?;
                         *deg += 1;
@@ -360,10 +419,7 @@ impl Factor {
     }
 
     fn select_pivot(
-        rows: &[Vec<(u32, u64)>],
-        row_active: &[bool],
-        cols: &[Vec<u32>],
-        col_deg: &[u32],
+        view: &MarkowitzView<'_>,
         row_buckets: &mut Buckets,
         col_buckets: &mut Buckets,
         candidates: &mut Vec<(usize, u32)>,
@@ -374,50 +430,47 @@ impl Factor {
             return None;
         }
         if r_len == 1 {
-            let &(pivot_col, _) = rows.get(r_idx as usize)?.first()?;
+            let &(pivot_col, _) = view.rows.get(r_idx as usize)?.first()?;
             return Some((r_idx, pivot_col));
         }
         if c_len == 1 {
-            for &r in cols.get(c_idx as usize)? {
+            for &r in view.cols.get(c_idx as usize)? {
                 let r_u = r as usize;
-                if *row_active.get(r_u)? && rows.get(r_u)?.iter().any(|&(c, _)| c == c_idx) {
+                if *view.row_active.get(r_u)?
+                    && view.rows.get(r_u)?.iter().any(|&(c, _)| c == c_idx)
+                {
                     return Some((r, c_idx));
                 }
             }
             return None;
         }
 
-        #[derive(Clone, Copy)]
-        struct MarkowitzCandidate {
-            score: usize,
-            row: u32,
-            col: u32,
-        }
-
-        row_buckets.take_smallest(MARKOWITZ_SEARCH, candidates);
+        let min_r_minus = r_len - 1;
+        let min_c_minus = c_len - 1;
+        let theoretical_min = min_r_minus.saturating_mul(min_c_minus);
         let mut best: Option<MarkowitzCandidate> = None;
-        for &(len, r) in candidates.iter() {
-            let row = rows.get(r as usize)?;
-            let r_minus = len.saturating_sub(1);
-            for &(c, _) in row {
-                let c_minus = (*col_deg.get(c as usize)? as usize).saturating_sub(1);
-                let cand = MarkowitzCandidate {
-                    score: r_minus.saturating_mul(c_minus),
-                    row: r,
-                    col: c,
-                };
-                if best.is_none_or(|prev| {
-                    (cand.score, cand.row, cand.col) < (prev.score, prev.row, prev.col)
-                }) {
-                    best = Some(cand);
-                }
+
+        if r_len <= c_len {
+            scan_row_candidates(view, row_buckets, candidates, min_c_minus, false, &mut best)?;
+            if best.is_none_or(|prev| prev.score > theoretical_min) {
+                scan_col_candidates(view, col_buckets, candidates, min_r_minus, true, &mut best)?;
+            }
+        } else {
+            scan_col_candidates(view, col_buckets, candidates, min_r_minus, false, &mut best)?;
+            if best.is_none_or(|prev| prev.score > theoretical_min) {
+                scan_row_candidates(view, row_buckets, candidates, min_c_minus, true, &mut best)?;
             }
         }
 
         best.map(|cand| (cand.row, cand.col))
     }
 
-    pub(super) fn solve_into(&self, rhs: &[u64], z: &mut [u64], x: &mut [u64]) -> Option<()> {
+    pub(super) fn solve_into<P: PrimeSpec>(
+        &self,
+        rhs: &[u64],
+        z: &mut [u64],
+        x: &mut [u64],
+    ) -> Option<()> {
         z.copy_from_slice(rhs);
         for (idx, &pivot_row) in self.lower.pivots.iter().enumerate() {
             let z_p = *z.get(pivot_row as usize)?;
@@ -427,9 +480,9 @@ impl Factor {
             let start = *self.lower.offsets.get(idx)?;
             let end = *self.lower.offsets.get(idx + 1)?;
             for entry in self.lower.entries.get(start..end)? {
-                let prod = mul_mod(entry.factor, z_p);
+                let prod = mul_mod::<P>(entry.factor, z_p);
                 let slot = z.get_mut(entry.row as usize)?;
-                *slot = sub_mod(*slot, prod);
+                *slot = sub_mod::<P>(*slot, prod);
             }
         }
 
@@ -445,16 +498,16 @@ impl Factor {
                     block += u128::from(entry.val) * u128::from(x_c);
                 }
                 if block != 0 {
-                    acc = sub_mod(acc, fold_u128(block));
+                    acc = sub_mod::<P>(acc, fold_u128::<P>(block));
                 }
             }
-            *x.get_mut(pivot.col as usize)? = mul_mod(acc, pivot.inv_pivot);
+            *x.get_mut(pivot.col as usize)? = mul_mod::<P>(acc, pivot.inv_pivot);
         }
 
         Some(())
     }
 
-    pub(super) fn solve_transpose_into(
+    pub(super) fn solve_transpose_into<P: PrimeSpec>(
         &self,
         rhs: &[u64],
         acc: &mut [u64],
@@ -463,14 +516,14 @@ impl Factor {
         acc.copy_from_slice(rhs);
         y.fill(0);
         for (idx, pivot) in self.upper.pivots.iter().enumerate() {
-            let val = mul_mod(*acc.get(pivot.col as usize)?, pivot.inv_pivot);
+            let val = mul_mod::<P>(*acc.get(pivot.col as usize)?, pivot.inv_pivot);
             *y.get_mut(pivot.row as usize)? = val;
             if val != 0 {
                 let start = *self.upper.offsets.get(idx)?;
                 let end = *self.upper.offsets.get(idx + 1)?;
                 for entry in self.upper.entries.get(start..end)? {
                     let slot = acc.get_mut(entry.col as usize)?;
-                    *slot = sub_mod(*slot, mul_mod(entry.val, val));
+                    *slot = sub_mod::<P>(*slot, mul_mod::<P>(entry.val, val));
                 }
             }
         }
@@ -486,7 +539,7 @@ impl Factor {
                     block += u128::from(entry.factor) * u128::from(y_t);
                 }
                 if block != 0 {
-                    cur = sub_mod(cur, fold_u128(block));
+                    cur = sub_mod::<P>(cur, fold_u128::<P>(block));
                 }
             }
             *y.get_mut(pivot_row as usize)? = cur;
@@ -496,51 +549,132 @@ impl Factor {
     }
 }
 
+fn scan_row_candidates(
+    view: &MarkowitzView<'_>,
+    row_buckets: &mut Buckets,
+    candidates: &mut Vec<(usize, u32)>,
+    min_c_minus: usize,
+    strict_improve: bool,
+    best: &mut Option<MarkowitzCandidate>,
+) -> Option<()> {
+    row_buckets.take_smallest(MARKOWITZ_SEARCH, candidates);
+    for &(len, r) in candidates.iter() {
+        let r_minus = len.saturating_sub(1);
+        let lb = r_minus.saturating_mul(min_c_minus);
+        if best.is_some_and(|prev| {
+            if strict_improve {
+                lb >= prev.score
+            } else {
+                lb > prev.score
+            }
+        }) {
+            break;
+        }
+        let row = view.rows.get(r as usize)?;
+        for &(c, _) in row {
+            let c_minus = (*view.col_deg.get(c as usize)? as usize).saturating_sub(1);
+            let cand = MarkowitzCandidate {
+                score: r_minus.saturating_mul(c_minus),
+                tie_deg: r_minus.saturating_add(c_minus),
+                c_minus,
+                row: r,
+                col: c,
+            };
+            if best.is_none_or(|prev| cand.key() < prev.key()) {
+                *best = Some(cand);
+            }
+        }
+    }
+
+    Some(())
+}
+
+fn scan_col_candidates(
+    view: &MarkowitzView<'_>,
+    col_buckets: &mut Buckets,
+    candidates: &mut Vec<(usize, u32)>,
+    min_r_minus: usize,
+    strict_improve: bool,
+    best: &mut Option<MarkowitzCandidate>,
+) -> Option<()> {
+    col_buckets.take_smallest(MARKOWITZ_SEARCH, candidates);
+    for &(len, c) in candidates.iter() {
+        let c_minus = len.saturating_sub(1);
+        let lb = min_r_minus.saturating_mul(c_minus);
+        if best.is_some_and(|prev| {
+            if strict_improve {
+                lb >= prev.score
+            } else {
+                lb > prev.score
+            }
+        }) {
+            break;
+        }
+        for &r in view.cols.get(c as usize)? {
+            let r_idx = r as usize;
+            if !*view.row_active.get(r_idx)? {
+                continue;
+            }
+            let row = view.rows.get(r_idx)?;
+            let r_minus = row.len().saturating_sub(1);
+            let cand = MarkowitzCandidate {
+                score: r_minus.saturating_mul(c_minus),
+                tie_deg: r_minus.saturating_add(c_minus),
+                c_minus,
+                row: r,
+                col: c,
+            };
+            if best.is_some_and(|prev| cand.key() >= prev.key()) {
+                continue;
+            }
+            if !row.iter().any(|&(col, _)| col == c) {
+                continue;
+            }
+            *best = Some(cand);
+        }
+    }
+
+    Some(())
+}
+
 #[inline]
-pub(super) fn fold_u128(x: u128) -> u64 {
-    let f1 = (x & P_U128) + (x >> 61);
-    let f2 = (f1 & P_U128) + (f1 >> 61);
-    if f2 >= P_U128 {
-        (f2 - P_U128) as u64
+pub(super) fn fold_u128<P: PrimeSpec>(x: u128) -> u64 {
+    let f1 = (x & MASK61) + P::COMPLEMENT * (x >> PRIME_BITS);
+    let f2 = (f1 & MASK61) + P::COMPLEMENT * (f1 >> PRIME_BITS);
+    if f2 >= P::P_U128 {
+        (f2 - P::P_U128) as u64
     } else {
         f2 as u64
     }
 }
 
 #[inline]
-pub(super) fn sub_mod(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { PRIME - (b - a) }
+pub(super) fn sub_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { P::PRIME - (b - a) }
 }
 
 #[inline]
-pub(super) fn mul_mod(a: u64, b: u64) -> u64 {
-    let prod = u128::from(a) * u128::from(b);
-    let folded = (prod & P_U128) + (prod >> 61);
-    let reduced = (folded & P_U128) + (folded >> 61);
-    if reduced >= P_U128 {
-        (reduced - P_U128) as u64
-    } else {
-        reduced as u64
-    }
+pub(super) fn mul_mod<P: PrimeSpec>(a: u64, b: u64) -> u64 {
+    fold_u128::<P>(u128::from(a) * u128::from(b))
 }
 
-fn pow_mod(mut base: u64, mut exp: u64) -> u64 {
+fn pow_mod<P: PrimeSpec>(mut base: u64, mut exp: u64) -> u64 {
     let mut acc = 1_u64;
     while exp != 0 {
         if (exp & 1) == 1 {
-            acc = mul_mod(acc, base);
+            acc = mul_mod::<P>(acc, base);
         }
-        base = mul_mod(base, base);
+        base = mul_mod::<P>(base, base);
         exp >>= 1;
     }
 
     acc
 }
 
-fn inv_mod(a: u64) -> Option<u64> {
+fn inv_mod<P: PrimeSpec>(a: u64) -> Option<u64> {
     if a == 0 {
         None
     } else {
-        Some(pow_mod(a, PRIME - 2))
+        Some(pow_mod::<P>(a, P::PRIME - 2))
     }
 }

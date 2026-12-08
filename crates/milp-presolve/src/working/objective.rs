@@ -107,8 +107,16 @@ impl Objective {
         level_indices: &[usize],
         existing_offsets: &[i128],
     ) -> Option<ObjectivePatch> {
+        if formula.denom <= 0 {
+            return None;
+        }
+        let denom = i128::from(formula.denom);
         let target_coeff = *self.terms.get(&formula.column)?;
-        let c_target = i128::from(target_coeff);
+        let target_i128 = i128::from(target_coeff);
+        if target_i128 % denom != 0 {
+            return None;
+        }
+        let c_target = target_i128 / denom;
         let shift = c_target.checked_mul(formula.rhs)?;
         let mut accum: BTreeMap<u32, i128> = self
             .terms
@@ -299,6 +307,7 @@ mod tests {
 
         let formula = substitute::Formula {
             column: x2.get(),
+            denom: 1,
             rhs: 1,
             terms: vec![(x0.get(), -1)],
         };
@@ -339,5 +348,93 @@ mod tests {
             work.columns.boxes.get(x0.slot()).copied(),
             Some(domain::Bounds::new(0, 1).unwrap())
         );
+    }
+
+    #[test]
+    fn scaled_substitution_updates_cost_on_zero_cancel_and_rejects_indivisible_cost() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .column_domain(
+                domain::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let c = pb
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let tag = row::Tag::new(1);
+        let eq_row = pb
+            .row_domain(
+                vec![(c, 2), (x0, 1)],
+                domain::Range::Equal(4),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        pb.objective(vec![(c, 2), (x0, 1)]).unwrap();
+        let mip = pb.build();
+
+        let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
+        let formula = substitute::Formula {
+            column: c.get(),
+            denom: 2,
+            rhs: 4,
+            terms: vec![(x0.get(), -1)],
+        };
+        assert!(work.commit_substitution(
+            c,
+            Some(eq_row),
+            formula.clone(),
+            record::Record::ScaledSubstituted {
+                column: c,
+                row: eq_row,
+                denom: 2,
+            },
+            8,
+            8,
+        ));
+        assert_eq!(
+            work.matrix.objectives.first().map(|o| o.coeff(x0.get())),
+            Some(0)
+        );
+        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Unset));
+
+        let mut pb_indiv = builder::Builder::new();
+        let xi = pb_indiv
+            .column_domain(
+                domain::Bounds::new(0, 4).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let ci = pb_indiv
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let eq_indiv = pb_indiv
+            .row_domain(
+                vec![(ci, 2), (xi, 1)],
+                domain::Range::Equal(4),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        pb_indiv.objective(vec![(ci, 3), (xi, 1)]).unwrap();
+        let mip_indiv = pb_indiv.build();
+        let mut work_indiv = working::Working::from_problem(&mip_indiv, &primal::NoHold::new());
+        assert!(!work_indiv.commit_substitution(
+            ci,
+            Some(eq_indiv),
+            formula,
+            record::Record::ScaledSubstituted {
+                column: ci,
+                row: eq_indiv,
+                denom: 2,
+            },
+            8,
+            8,
+        ));
     }
 }

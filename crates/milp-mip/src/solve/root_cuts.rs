@@ -10,7 +10,7 @@ use milp_core::certificate;
 use milp_core::model::{column, level, problem};
 use milp_core::space::{lazy, point};
 use milp_core::{clock, domain, invariant, raw, row_origin};
-use milp_cuts::{cut, round, scheduler};
+use milp_cuts::{round, scheduler};
 use milp_exact::{integer, number};
 use milp_lp::{basis, node as lp_node, solver as lp_solver};
 
@@ -89,8 +89,6 @@ pub(crate) fn run_root_cuts(
     let resolve_stall_cap = root_lp_raw.saturating_mul(2).max(ROOT_CUT_RESOLVE_FLOOR);
     let mut lp_resolve_total: u64 = 0;
     let mut stall_rounds: u32 = 0;
-    let prob_rows = st.shared.ctx.problems.problem.rows().len();
-    let prob_cols = st.shared.ctx.problems.problem.columns().len();
 
     struct RootCutRoundStep {
         limit_hit: bool,
@@ -111,19 +109,10 @@ pub(crate) fn run_root_cuts(
             break;
         }
         let prev_lb = root_node.bound.lower.clone();
-        let round_families = if cfg.relaxation.cuts.policy.family_boost.allows_cglp_root(
-            prob_rows,
-            prob_cols,
-            stall_rounds,
-        ) {
-            eff_families | (1_u16 << cut::SeparatorSlot::Cglp.index())
-        } else {
-            eff_families
-        };
         let cut_settings = cfg
             .relaxation
             .cuts
-            .to_cut_settings_with_families(round_families);
+            .to_cut_settings_with_families(eff_families);
         let step = {
             let slot_arc = runner.slots.first().ok_or_else(|| {
                 solve::SolveError::Invariant(invariant::Error::new(

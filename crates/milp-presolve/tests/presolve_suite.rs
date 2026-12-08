@@ -1293,3 +1293,139 @@ fn parallel_tightened_merged_head_never_remerges_unsoundly()
 
     Ok(())
 }
+
+#[test]
+fn scaled_non_unit_continuous_substitution_rational_uncrush_and_replay_infeasibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Part 1: 3*c + 2*x0 + 4*x1 = 7, c in [-2, 10] Continuous, x0 in [0, 2] Integer, x1 in [0, 1] Integer.
+    // Numerator bounds [-1, 7] lie strictly inside [-3, 9] even after row tightening to [-1, 3].
+    let mut pb = builder::Builder::new();
+    let x0 = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let x1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let c = pb.column_domain(
+        domain::Bounds::new(-2, 10)?,
+        column::Integrality::Continuous,
+    )?;
+    let tag = row::Tag::new(21);
+    pb.row_domain(
+        vec![(c, 3), (x0, 2), (x1, 4)],
+        domain::Range::Equal(7),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(c, 2), (x1, -1)],
+        domain::Range::AtLeast(-2),
+        row::Origin::Model(tag),
+    )?;
+    let obj = pb.objective(vec![(c, 3), (x0, 4), (x1, 5)])?;
+    pb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip = pb.build();
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced, got {out:?}").into());
+    };
+    assert!(
+        reduced
+            .postsolve()
+            .records()
+            .iter()
+            .any(|r| matches!(r, record::Record::ScaledSubstituted { denom: 3, .. })),
+        "expected ScaledSubstituted(denom=3) in {:?}",
+        reduced.postsolve().records()
+    );
+    let post = reduced.postsolve();
+    if let (
+        Some(milp_presolve::postsolve::Fate::Kept(rx0)),
+        Some(milp_presolve::postsolve::Fate::Kept(rx1)),
+    ) = (post.status(x0), post.status(x1))
+    {
+        let mut rvals = vec![number::Rational::zero(); reduced.problem().columns().len()];
+        if let Some(slot) = rvals.get_mut(rx0.slot()) {
+            *slot = number::Rational::from(1_i64);
+        }
+        if let Some(slot) = rvals.get_mut(rx1.slot()) {
+            *slot = number::Rational::from(1_i64);
+        }
+        let orig = post.uncrush_rational(&rvals).ok_or("uncrush_rational")?;
+        // 3*c = 7 - 2 - 4 = 1 => c = 1/3.
+        assert_eq!(orig.get(c.slot()), Some(&number::Rational::new(1, 3)?));
+        let crushed_row = post
+            .crush_row(&[(c, 2), (x1, -1)], domain::Range::AtLeast(0))
+            .ok_or("crush_row must scale by denom=3")?;
+        // 3*(2*c - x1) = 2*(7 - 2*x0 - 4*x1) - 3*x1 = 14 - 4*x0 - 11*x1 >= 0 => -4*x0 - 11*x1 >= -14.
+        assert_eq!(crushed_row.1, domain::Range::AtLeast(-14));
+    }
+    let pt_fractional_cont = point::Point::new(vec![0, 0, 1]);
+    assert!(post.crush(pt_fractional_cont).is_none());
+
+    // Part 2: Infeasibility proved via ScaledSubstituted + replay check.
+    let mut pb_inf = builder::Builder::new();
+    let xi = pb_inf.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let ci = pb_inf.column_domain(domain::Bounds::new(0, 10)?, column::Integrality::Continuous)?;
+    // 3*ci + 2*xi = 5 => ci = (5 - 2*xi)/3 in [1, 5/3], implied-free within [0, 10].
+    // Second row: 2*ci + 2*xi <= 2 => 10 - 4*xi + 6*xi <= 6 => 2*xi <= -4 => infeasible!
+    pb_inf.row_domain(
+        vec![(ci, 3), (xi, 2)],
+        domain::Range::Equal(5),
+        row::Origin::Model(tag),
+    )?;
+    pb_inf.row_domain(
+        vec![(ci, 2), (xi, 2)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb_inf.objective(vec![(xi, 1)])?;
+    let mip_inf = pb_inf.build();
+
+    let out_inf = primal::Presolve::run(
+        &mip_inf,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Infeasible(inf) = out_inf else {
+        return Err(format!("expected Infeasible, got {out_inf:?}").into());
+    };
+    assert!(replay::check(&mip_inf, inf.records(), &inf.contradiction()));
+    let forged_bad_denom = vec![
+        record::Record::ScaledSubstituted {
+            column: ci,
+            row: row::Id::new(0),
+            denom: 2,
+        },
+        inf.records()
+            .last()
+            .copied()
+            .ok_or("expected contradiction record")?,
+    ];
+    assert!(!replay::check(
+        &mip_inf,
+        &forged_bad_denom,
+        &inf.contradiction()
+    ));
+    let forged_int_col = vec![record::Record::ScaledSubstituted {
+        column: xi,
+        row: row::Id::new(0),
+        denom: 2,
+    }];
+    assert!(!replay::check(
+        &mip_inf,
+        &forged_int_col,
+        &inf.contradiction()
+    ));
+
+    Ok(())
+}

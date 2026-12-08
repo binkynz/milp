@@ -1,7 +1,7 @@
 //! Replay verification of implied-integrality, variable substitution, and column fixing steps.
 
 use milp_core::domain;
-use milp_core::model::column;
+use milp_core::model::{column, row};
 
 use crate::record;
 use crate::replay::{contradiction, probe};
@@ -91,46 +91,37 @@ pub(super) fn step(
             }
             false
         }
-        record::Record::Substituted { column, row } => {
-            let Some(def) = rows.get(row.slot()) else {
-                return false;
-            };
-            if def.liveness() != working_row::Liveness::Live
-                || def.guard() != working_row::Guard::Open
+        record::Record::Substituted { column, row } => replay_equality_substitution(
+            rows,
+            by_column,
+            boxes,
+            opens,
+            kinds,
+            EqualitySpec {
+                column,
+                row,
+                expected_denom: 1,
+            },
+        ),
+        record::Record::ScaledSubstituted { column, row, denom } => {
+            if denom <= 1
+                || kinds.get(column.slot()).copied() != Some(column::Integrality::Continuous)
             {
                 return false;
             }
-            let Some(formula) = substitute::SubMath::extract_equality_formula(
-                def.terms(),
-                def.lower(),
-                def.upper(),
-                column.get(),
+
+            replay_equality_substitution(
+                rows,
+                by_column,
+                boxes,
+                opens,
                 kinds,
-                substitute::Limits::Enforced,
-            ) else {
-                return false;
-            };
-            for r in rows.iter_mut() {
-                if r.liveness() != working_row::Liveness::Live {
-                    continue;
-                }
-                if let Some(rw) = substitute::SubMath::substitute_into_row(
-                    r.terms(),
-                    r.lower(),
-                    r.upper(),
-                    boxes,
-                    opens,
-                    &formula,
-                    substitute::Limits::Enforced,
-                ) {
-                    r.rewrite_sides(rw.terms, rw.lower, rw.upper);
-                }
-            }
-            if let Some(def_mut) = rows.get_mut(row.slot()) {
-                def_mut.remove();
-            }
-            *by_column = contradiction::build_incidence(rows, boxes.len());
-            true
+                EqualitySpec {
+                    column,
+                    row,
+                    expected_denom: denom,
+                },
+            )
         }
         record::Record::BoundSubstituted { column, row } => {
             let Some(def) = rows.get(row.slot()) else {
@@ -264,6 +255,7 @@ pub(super) fn step(
             };
             let formula = substitute::Formula {
                 column: column.get(),
+                denom: 1,
                 rhs,
                 terms: vec![(target.get(), coeff)],
             };
@@ -358,4 +350,86 @@ pub(super) fn step(
         record::Record::Merged { .. } | record::Record::Joined { .. } => true,
         _ => false,
     }
+}
+
+struct EqualitySpec {
+    column: column::Id,
+    row: row::Id,
+    expected_denom: i64,
+}
+
+fn replay_equality_substitution(
+    rows: &mut [working_row::Row],
+    by_column: &mut Vec<Vec<(u32, i64)>>,
+    boxes: &[domain::Bounds],
+    opens: &[working_row::Open],
+    kinds: &[column::Integrality],
+    spec: EqualitySpec,
+) -> bool {
+    let Some(def) = rows.get(spec.row.slot()) else {
+        return false;
+    };
+    if def.liveness() != working_row::Liveness::Live || def.guard() != working_row::Guard::Open {
+        return false;
+    }
+    let Some(formula) = substitute::SubMath::extract_equality_formula(
+        def.terms(),
+        def.lower(),
+        def.upper(),
+        spec.column.get(),
+        kinds,
+        substitute::Limits::Enforced,
+    ) else {
+        return false;
+    };
+    if formula.denom != spec.expected_denom {
+        return false;
+    }
+    let (Some(&bounds), Some(&open)) =
+        (boxes.get(spec.column.slot()), opens.get(spec.column.slot()))
+    else {
+        return false;
+    };
+    if !substitute::SubMath::is_implied_free(&formula, bounds, open, boxes, opens) {
+        return false;
+    }
+    let mut row_updates = Vec::new();
+    for (r_idx, r) in rows.iter().enumerate() {
+        if r.liveness() != working_row::Liveness::Live || r_idx == spec.row.slot() {
+            continue;
+        }
+        if !r
+            .terms()
+            .iter()
+            .any(|&(c, a)| c == spec.column.get() && a != 0)
+        {
+            continue;
+        }
+        if r.guard() != working_row::Guard::Open {
+            return false;
+        }
+        let Some(rw) = substitute::SubMath::substitute_into_row(
+            r.terms(),
+            r.lower(),
+            r.upper(),
+            boxes,
+            opens,
+            &formula,
+            substitute::Limits::Enforced,
+        ) else {
+            return false;
+        };
+        row_updates.push((r_idx, rw));
+    }
+    for (r_idx, rw) in row_updates {
+        if let Some(r_mut) = rows.get_mut(r_idx) {
+            r_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
+        }
+    }
+    if let Some(def_mut) = rows.get_mut(spec.row.slot()) {
+        def_mut.remove();
+    }
+    *by_column = contradiction::build_incidence(rows, boxes.len());
+
+    true
 }

@@ -644,6 +644,7 @@ fn step(
         }
         other @ (record::Record::ImpliedInteger { .. }
         | record::Record::Substituted { .. }
+        | record::Record::ScaledSubstituted { .. }
         | record::Record::BoundSubstituted { .. }
         | record::Record::ProbedSubstituted { .. }
         | record::Record::Fixed { .. }) => {

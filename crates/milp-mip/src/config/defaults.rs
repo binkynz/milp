@@ -137,11 +137,8 @@ impl Default for config::CutScheduleConfig {
             node_rounds: const_round_cap(1),
             node_max_depth: const_depth_bound(4),
             node_min_processed: const_node_count(8),
-            node_shallow_depth: const_depth_bound(0),
-            node_parallel_shallow_depth: const_depth_bound(0),
-            node_depth_stride: const_depth_bound(0),
-            node_epoch_depth_factor: const_scale_multiple(2),
-            node_epoch_depth_stride: const_depth_bound(0),
+            node_shallow_depth: const_depth_bound(4),
+            node_parallel_shallow_depth: const_depth_bound(4),
             node_work_share_denom: const_pos_capacity(8),
             node_work_floor: const_work_units(16_384),
         }

@@ -642,6 +642,7 @@ mod tests {
         let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
         let formula = substitute::Formula {
             column: c.get(),
+            denom: 1,
             rhs: 4,
             terms: vec![(x0.get(), -2)],
         };

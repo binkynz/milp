@@ -14,7 +14,7 @@ use num_traits::ToPrimitive as _;
 use milp_core::domain;
 use milp_core::model::column;
 use milp_core::space::point;
-use milp_exact::number;
+use milp_exact::{integer, number};
 
 use crate::postsolve;
 
@@ -92,6 +92,7 @@ impl Map {
             let entry = coeffs.entry(col.get()).or_insert(0);
             *entry = entry.checked_add(i128::from(a))?;
         }
+        let mut row_scale = 1_i128;
         let mut constant = 0_i128;
         for sub in self.substitutions() {
             let Some(coeff) = coeffs.remove(&sub.column().get()) else {
@@ -100,10 +101,25 @@ impl Map {
             if coeff == 0 {
                 continue;
             }
-            constant = constant.checked_add(coeff.checked_mul(sub.rhs())?)?;
+            let denom = i128::from(sub.denom());
+            if denom <= 0 {
+                return None;
+            }
+            let g = integer::gcd_u128(coeff.unsigned_abs(), denom.unsigned_abs());
+            let g_i128 = i128::try_from(g).ok()?;
+            let row_mult = denom / g_i128;
+            let sub_mult = coeff / g_i128;
+            if row_mult != 1 {
+                row_scale = row_scale.checked_mul(row_mult)?;
+                constant = constant.checked_mul(row_mult)?;
+                for value in coeffs.values_mut() {
+                    *value = value.checked_mul(row_mult)?;
+                }
+            }
+            constant = constant.checked_add(sub_mult.checked_mul(sub.rhs())?)?;
             for &(col, c) in sub.terms() {
                 let entry = coeffs.entry(col.get()).or_insert(0);
-                *entry = entry.checked_add(coeff.checked_mul(i128::from(c))?)?;
+                *entry = entry.checked_add(sub_mult.checked_mul(i128::from(c))?)?;
             }
         }
         let mut kept = Vec::with_capacity(coeffs.len());
@@ -136,7 +152,10 @@ impl Map {
             }
         }
 
-        Some((kept, postsolve::Postsolve::shifted(range, constant)?))
+        Some((
+            kept,
+            postsolve::Postsolve::scaled_shifted(range, row_scale, constant)?,
+        ))
     }
 }
 
@@ -288,22 +307,37 @@ impl Run {
     }
 }
 
-/// One unit-pivot equality substitution `column = rhs + sum (j, c_j) * x_j` in original column
-/// coordinates, evaluated in reverse (LIFO) order during postsolve.
+/// One affine equality substitution `denom * column = rhs + sum (j, c_j) * x_j` (`denom >= 1`)
+/// in original column coordinates, evaluated in reverse (LIFO) order during postsolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Substitution {
     column: column::Id,
+    denom: i64,
     rhs: i128,
     terms: Vec<(column::Id, i64)>,
 }
 
 impl Substitution {
-    pub(crate) fn new(column: column::Id, rhs: i128, terms: Vec<(column::Id, i64)>) -> Self {
-        Self { column, rhs, terms }
+    pub(crate) fn new(
+        column: column::Id,
+        denom: i64,
+        rhs: i128,
+        terms: Vec<(column::Id, i64)>,
+    ) -> Self {
+        Self {
+            column,
+            denom: denom.max(1),
+            rhs,
+            terms,
+        }
     }
 
     pub(crate) fn column(&self) -> column::Id {
         self.column
+    }
+
+    pub(crate) fn denom(&self) -> i64 {
+        self.denom
     }
 
     pub(crate) fn rhs(&self) -> i128 {
@@ -314,39 +348,42 @@ impl Substitution {
         &self.terms
     }
 
+    fn accumulate_checked(&self, value_at: impl Fn(column::Id) -> Option<i128>) -> Option<i128> {
+        let mut acc = self.rhs;
+        for &(col, coeff) in &self.terms {
+            let val = value_at(col)?;
+            let term = i128::from(coeff).checked_mul(val)?;
+            acc = acc.checked_add(term)?;
+        }
+
+        Some(acc)
+    }
+
     pub(crate) fn evaluate_i64(&self, values: &[i64]) -> i64 {
         let mut acc = self.rhs;
         for &(col, coeff) in &self.terms {
             let val = values.get(col.slot()).copied().unwrap_or(0);
             acc = acc.saturating_add(i128::from(coeff).saturating_mul(i128::from(val)));
         }
-        match i64::try_from(acc) {
+        let divided = acc / i128::from(self.denom);
+        match i64::try_from(divided) {
             Ok(val) => val,
-            Err(_) if acc < 0 => i64::MIN,
+            Err(_) if divided < 0 => i64::MIN,
             Err(_) => i64::MAX,
         }
     }
 
     pub(crate) fn try_evaluate_i64(&self, values: &[i64]) -> Option<i64> {
-        let mut acc = self.rhs;
-        for &(col, coeff) in &self.terms {
-            let val = *values.get(col.slot())?;
-            let term = i128::from(coeff).checked_mul(i128::from(val))?;
-            acc = acc.checked_add(term)?;
-        }
+        let acc = self.accumulate_checked(|col| values.get(col.slot()).copied().map(i128::from))?;
 
-        i64::try_from(acc).ok()
+        i64::try_from(acc / i128::from(self.denom)).ok()
     }
 
     pub(crate) fn evaluate_checked(&self, pt: &point::Point) -> Option<i128> {
-        let mut acc = self.rhs;
-        for &(col, coeff) in &self.terms {
-            let val = pt.value(col)?;
-            let term = i128::from(coeff).checked_mul(i128::from(val))?;
-            acc = acc.checked_add(term)?;
-        }
+        let acc = self.accumulate_checked(|col| pt.value(col).map(i128::from))?;
+        let denom = i128::from(self.denom);
 
-        Some(acc)
+        (acc % denom == 0).then_some(acc / denom)
     }
 
     pub(crate) fn evaluate_scaled(&self, values: &[i128], scale: i128) -> Option<i128> {
@@ -356,8 +393,9 @@ impl Substitution {
             let term = i128::from(coeff).checked_mul(val)?;
             acc = acc.checked_add(term)?;
         }
+        let denom = i128::from(self.denom);
 
-        Some(acc)
+        (acc % denom == 0).then_some(acc / denom)
     }
 
     pub(crate) fn evaluate_rational(
@@ -371,8 +409,11 @@ impl Substitution {
                 acc = acc + number::Rational::from(coeff) * val;
             }
         }
+        if self.denom == 1 {
+            return Some(acc);
+        }
 
-        Some(acc)
+        acc.checked_div(&number::Rational::from(self.denom))
     }
 
     pub(crate) fn evaluate_f64(&self, values: &[f64]) -> f64 {
@@ -381,7 +422,10 @@ impl Substitution {
             let val = values.get(col.slot()).copied().unwrap_or(0.0);
             acc += coeff.to_f64().unwrap_or(0.0) * val;
         }
+        if self.denom == 1 {
+            return acc;
+        }
 
-        acc
+        acc / self.denom.to_f64().unwrap_or(1.0)
     }
 }

@@ -30,6 +30,31 @@ pub struct WorkerRuntime {
     pub node_allocator: store::WorkerNodeAllocator,
 }
 
+/// Reusable worker-local buffers for node symmetry propagation.
+pub(crate) struct SymmetryScratch {
+    pub(crate) bounds: Vec<domain::Bounds>,
+    pub(crate) bounds_initialized: bool,
+    pub(crate) branch_deltas: Vec<(column::Id, domain::Side, i64)>,
+    pub(crate) active_fixings: Vec<(column::Id, domain::Side, i64)>,
+    pub(crate) extra_stabilized: Vec<column::Id>,
+    pub(crate) extra_activity_bounds: Vec<(column::Id, domain::Side, i64)>,
+    pub(crate) dirty_components: Vec<bool>,
+}
+
+impl SymmetryScratch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bounds: Vec::new(),
+            bounds_initialized: false,
+            branch_deltas: Vec::new(),
+            active_fixings: Vec::new(),
+            extra_stabilized: Vec::new(),
+            extra_activity_bounds: Vec::new(),
+            dirty_components: Vec::new(),
+        }
+    }
+}
+
 /// Worker-owned node LP solver, exact activity propagator, bound trail, and local cut store.
 #[non_exhaustive]
 pub struct WorkerRelaxation {
@@ -41,6 +66,8 @@ pub struct WorkerRelaxation {
     pub trail: trail::DomainTrail,
     /// Worker-local cutting-plane cache.
     pub local_cuts: pool::LocalCutStore,
+    /// Reusable worker-local scratch buffers for node symmetry propagation.
+    pub(crate) symmetry_scratch: SymmetryScratch,
 }
 
 /// Worker-local copies of cut and branching schedulers.
@@ -118,6 +145,7 @@ impl WorkerState {
                 activity_prop,
                 trail,
                 local_cuts: pool::LocalCutStore::new(),
+                symmetry_scratch: SymmetryScratch::new(),
             },
             policies: WorkerPolicies {
                 cut_scheduler: scheduler::CutScheduler::new(cfg.search.heur.pace.lp_floor.get()),

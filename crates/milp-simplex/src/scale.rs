@@ -110,29 +110,36 @@ impl Scaling {
         for slot in 0..col_count {
             let var = slot::Var::from_slot(slot);
             let box_k = box_cols.exponent(var);
-            let finite_max = match (model.boxes().get(var), model.column_steering().get(var)) {
-                (Some(bounds), Some(steering)) => {
-                    let lo = if steering.lower.is_steering() {
-                        0
-                    } else {
-                        bounds.lower().unsigned_abs()
-                    };
-                    let hi = if steering.upper.is_steering() {
-                        0
-                    } else {
-                        bounds.upper().unsigned_abs()
-                    };
-                    lo.max(hi)
-                }
-                _ => 0,
-            };
+            let (finite_max, both_steered) =
+                match (model.boxes().get(var), model.column_steering().get(var)) {
+                    (Some(bounds), Some(steering)) => {
+                        let lo = if steering.lower.is_steering() {
+                            0
+                        } else {
+                            bounds.lower().unsigned_abs()
+                        };
+                        let hi = if steering.upper.is_steering() {
+                            0
+                        } else {
+                            bounds.upper().unsigned_abs()
+                        };
+                        (
+                            lo.max(hi),
+                            steering.lower.is_steering() && steering.upper.is_steering(),
+                        )
+                    }
+                    _ => (0, false),
+                };
+            // Unbounded half-steered columns (`x >= 0`, `finite_max == 0`) do not carry an actual
+            // wide upper box; keeping their equilibration floor at `0` avoids forcing unnecessary
+            // upward column shifts, while doubly-steered free columns keep wide-box protection.
             let min_raw = if finite_max > 0 {
                 Scaling::floor_log2(finite_max) - config.box_slack_bits
             } else {
-                -limit
+                0
             };
             let mut floor = min_raw.max(-limit);
-            if box_k > 0 {
+            if (finite_max > 0 || both_steered) && box_k > 0 {
                 floor = floor.max(box_k.saturating_sub(config.wide_box_margin));
             }
             let floor = floor.min(limit);
@@ -1219,5 +1226,57 @@ mod tests {
             factor.log2().round() as i32
         });
         assert!(spread <= 4, "expected spread <= 4, got {spread}");
+    }
+
+    #[test]
+    fn half_steered_zero_finite_relaxes_floor_while_free_steered_keeps_margin() {
+        let mut builder = builder::Builder::new();
+        let half = builder
+            .steered(
+                fixture::bounds(0, 1 << 46),
+                crate::model::column::Steering::of(
+                    crate::model::column::SideRole::Owned,
+                    crate::model::column::SideRole::Steering,
+                ),
+            )
+            .unwrap();
+        let free = builder
+            .steered(
+                fixture::bounds(-(1 << 46), 1 << 46),
+                crate::model::column::Steering::BOTH,
+            )
+            .unwrap();
+        let unit = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(
+                fixture::terms([(half, 1 << 20), (unit, 1)]),
+                row::Range::AtMost(1 << 20),
+            )
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(free, 1 << 20), (unit, 1)]),
+                row::Range::Equal(1 << 20),
+            )
+            .unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms([(half, 1), (unit, 2)]))
+            .unwrap();
+        let built = builder.build();
+
+        let eq = scale::Scaling::equilibrated(&built);
+        let free_factor = eq.column_factor(slot::Var::from(free));
+        let half_factor = eq.column_factor(slot::Var::from(half));
+        let protected_floor = scale::Scaling::power(
+            tolerance::WIDE_COLUMN_SCALE_LIMIT - tolerance::EQUILIBRATION_WIDE_BOX_MARGIN,
+        );
+        assert!(
+            free_factor >= protected_floor,
+            "doubly-steered free column must keep margin >= {protected_floor}, got {free_factor}"
+        );
+        assert!(
+            half_factor < protected_floor,
+            "half-steered zero-finite column should relax below {protected_floor}, got {half_factor}"
+        );
     }
 }

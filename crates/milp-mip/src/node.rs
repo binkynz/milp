@@ -50,7 +50,7 @@ use thiserror::Error;
 
 use milp_core::model::{column, row};
 use milp_core::space::{lazy, point, validity};
-use milp_core::{domain, row_origin};
+use milp_core::{clock, row_origin};
 use milp_cuts::{cut, pool, round, scheduler};
 use milp_exact::number;
 use milp_lp::node::{self as lp_node, cuts as lp_cuts};
@@ -337,9 +337,7 @@ where
         ExecutionTopology::SingleWorker => cut_sched.node_shallow_depth.get(),
         ExecutionTopology::Parallel => cut_sched.node_parallel_shallow_depth.get(),
     };
-    let stride = cut_sched.node_depth_stride.get();
-    let depth_ok = (shallow_cap > 0 && node.tree.depth <= shallow_cap)
-        || (stride > 0 && node.tree.depth > 0 && node.tree.depth.is_multiple_of(stride));
+    let shallow_ok = shallow_cap > 0 && node.tree.depth <= shallow_cap;
     let mut basis_polished = false;
     let slice_elapsed = worker
         .runtime
@@ -351,7 +349,7 @@ where
         ExecutionTopology::Parallel => effective_lp_slice_cap(spec),
     };
     let within_slice =
-        spec.limits.slice_mode == SliceMode::Whole || slice_elapsed < slice_cap || depth_ok;
+        spec.limits.slice_mode == SliceMode::Whole || slice_elapsed < slice_cap || shallow_ok;
     let tree_cuts_eligible = spec.limits.tree_cuts == TreeCutsMode::On
         && budget_outcome == WorkBudgetOutcome::WithinLimit
         && max_node_rounds > 0
@@ -406,8 +404,6 @@ where
                 .policies
                 .cut_scheduler
                 .enter_node(scheduler::ContextMode::TreeNode);
-            let prob_rows = spec.ctx.problems.problem.rows().len();
-            let prob_cols = spec.ctx.problems.problem.columns().len();
             let round_driver = round::CutRound::new();
             let mut prev_round_lb = init_lb;
 
@@ -439,24 +435,11 @@ where
                     }
                 }
 
-                let initial_lp_stalled = prev_round_lb <= node.bound.lower;
-                let round_families = if spec
-                    .cfg
-                    .relaxation
-                    .cuts
-                    .policy
-                    .family_boost
-                    .allows_cglp_node(prob_rows, prob_cols, node.tree.depth, initial_lp_stalled)
-                {
-                    spec.limits.effective_cut_families | (1_u16 << cut::SeparatorSlot::Cglp.index())
-                } else {
-                    spec.limits.effective_cut_families
-                };
                 let cut_settings = spec
                     .cfg
                     .relaxation
                     .cuts
-                    .to_cut_settings_with_families(round_families);
+                    .to_cut_settings_with_families(spec.limits.effective_cut_families);
                 let cut_before = worker.runtime.clock.spent_raw();
                 let round_req = round::RoundRequest::new(
                     spec.ctx.objective.active_level,
@@ -975,55 +958,50 @@ fn run_node_symmetry_propagation(
         return None;
     }
     let sym_model = spec.ctx.symmetry.as_deref()?;
-    if sym_model.is_empty() {
+    if sym_model.is_empty()
+        || !eval::prepare_symmetry_inputs(
+            sym_model,
+            spec.ctx,
+            spec.shared.global_fixings,
+            node,
+            worker,
+        )
+    {
         return None;
     }
 
-    let branch_deltas: Vec<(column::Id, domain::Side, i64)> = node
-        .payload
-        .deltas
-        .iter()
-        .map(|d| (d.column, d.side, d.value))
-        .collect();
-    let active_fixings: Vec<(column::Id, domain::Side, i64)> = spec
-        .shared
-        .global_fixings
-        .iter()
-        .filter(|fixing| {
-            fixing
-                .validity
-                .reach()
-                .holds_at(spec.ctx.objective.active_level)
-                && fixing.validity.region() == validity::Region::Global
-        })
-        .map(|fixing| (fixing.column, fixing.side, fixing.value))
-        .collect();
-    let extra_stabilized_cols: Vec<column::Id> = worker
-        .relaxation
-        .trail
-        .entries()
-        .iter()
-        .filter(|entry| {
-            entry.depth >= 1
-                && matches!(
-                    entry.reason,
-                    trail::TrailReason::ReducedCost
-                        | trail::TrailReason::Clause { .. }
-                        | trail::TrailReason::StrongProbe
-                        | trail::TrailReason::ObjectiveCutoff
-                )
-        })
-        .map(|entry| entry.column)
-        .collect();
+    let sym_work_cap = if node.tree.depth == 0 {
+        NODE_PROP_ROOT_OPS
+    } else {
+        prop_ops
+    };
+    let (outcome, sym_ops) = {
+        let scratch = &mut worker.relaxation.symmetry_scratch;
+        let sym_ctx = lp_symmetry::PropagationContext::new(
+            node.tree.depth,
+            &scratch.branch_deltas,
+            &scratch.active_fixings,
+            &scratch.extra_stabilized,
+        )
+        .with_dirty_components(Some(&scratch.dirty_components))
+        .with_work_cap(sym_work_cap);
 
-    let mut work_bounds = worker.relaxation.trail.all_bounds().to_vec();
-    let sym_ctx = lp_symmetry::PropagationContext::new(
-        node.tree.depth,
-        &branch_deltas,
-        &active_fixings,
-        &extra_stabilized_cols,
-    );
-    match lp_symmetry::propagate_symmetry(sym_model, &mut work_bounds, &sym_ctx) {
+        lp_symmetry::propagate_symmetry_with_work(sym_model, &mut scratch.bounds, &sym_ctx)
+    };
+    if sym_ops > 0 {
+        let sym_before = worker.runtime.clock.spent_raw();
+        worker
+            .runtime
+            .clock
+            .record(clock::CounterFamily::Propagation, sym_ops);
+        let sym_spent = worker.runtime.clock.spent_raw().saturating_sub(sym_before);
+        worker
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::PropagationConflict, sym_spent);
+    }
+
+    match outcome {
         lp_symmetry::SymmetryOutcome::Unchanged => None,
         lp_symmetry::SymmetryOutcome::Pruned => Some(TightenDomainOutcome::Narrowed),
         lp_symmetry::SymmetryOutcome::Narrowed(tightenings) => {
@@ -1058,30 +1036,35 @@ fn run_node_symmetry_propagation(
 
             if any_applied {
                 // Re-sweep affected row activity after symmetry narrows any column bounds.
-                let extra_bounds: Vec<(column::Id, domain::Side, i64)> = worker
-                    .relaxation
-                    .trail
-                    .entries()
-                    .iter()
-                    .filter(|e| {
-                        !matches!(
-                            e.reason,
-                            trail::TrailReason::Root
-                                | trail::TrailReason::GlobalFixing
-                                | trail::TrailReason::Branch
-                        )
-                    })
-                    .map(|e| (e.column, e.side, e.new_value))
-                    .collect();
-                if worker.propagate_activity_with_extra(
+                let mut extra_bounds =
+                    std::mem::take(&mut worker.relaxation.symmetry_scratch.extra_activity_bounds);
+                extra_bounds.clear();
+                extra_bounds.extend(
+                    worker
+                        .relaxation
+                        .trail
+                        .entries()
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                e.reason,
+                                trail::TrailReason::Root
+                                    | trail::TrailReason::GlobalFixing
+                                    | trail::TrailReason::Branch
+                            )
+                        })
+                        .map(|e| (e.column, e.side, e.new_value)),
+                );
+                let verdict = worker.propagate_activity_with_extra(
                     spec.ctx,
                     spec.shared.global_fixings,
                     &node.payload.deltas,
                     &extra_bounds,
                     prop_ops,
                     node.tree.depth,
-                ) == propagation::activity::PropagationVerdict::Empty
-                {
+                );
+                worker.relaxation.symmetry_scratch.extra_activity_bounds = extra_bounds;
+                if verdict == propagation::activity::PropagationVerdict::Empty {
                     return Some(if node.tree.depth >= 1 {
                         TightenDomainOutcome::Narrowed
                     } else {

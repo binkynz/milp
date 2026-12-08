@@ -10,6 +10,13 @@ use num_traits::{One as _, Signed as _, Zero as _};
 
 use super::{digits, modular};
 
+const MIN_HINT_MARGIN: usize = 8;
+const MIN_SUB_DIGITS: usize = 2;
+const PREFIX_MARGIN_DIGITS: usize = 2;
+const PROBE_COORDS: usize = 8;
+const TRANSPOSE_CELL_THRESHOLD: usize = 16_384;
+const TRANSPOSE_MIN_STEPS: usize = 16;
+
 struct Bounds {
     modulus: BigInt,
     num_bound: BigInt,
@@ -18,7 +25,7 @@ struct Bounds {
     prefix_len: usize,
 }
 
-pub(super) fn try_small_centered(
+pub(super) fn try_small_centered<P: modular::PrimeSpec>(
     u_digits: &[u64],
     bound: &BigInt,
     bound_digits_len: usize,
@@ -29,24 +36,24 @@ pub(super) fn try_small_centered(
     let (head, tail) = u_digits.split_at(head_len);
 
     if tail.iter().all(|&d| d == 0) {
-        let val = digits::eval_slice(head, p_powers);
+        let val = digits::eval_slice::<P>(head, p_powers);
         if val <= *bound {
             return Some(val);
         }
     }
 
-    if tail.iter().all(|&d| d == modular::PRIME - 1)
+    if tail.iter().all(|&d| d == P::PRIME - 1)
         && let Some(first_nz) = head.iter().position(|&d| d != 0)
     {
         scratch.clear();
         scratch.resize(first_nz, 0);
         if let Some(&first_val) = head.get(first_nz) {
-            scratch.push(modular::PRIME - first_val);
+            scratch.push(P::PRIME - first_val);
         }
         for &d in head.get(first_nz + 1..).unwrap_or(&[]) {
-            scratch.push((modular::PRIME - 1) - d);
+            scratch.push((P::PRIME - 1) - d);
         }
-        let val = digits::eval_slice(scratch, p_powers);
+        let val = digits::eval_slice::<P>(scratch, p_powers);
         if val <= *bound {
             return Some(-val);
         }
@@ -55,7 +62,7 @@ pub(super) fn try_small_centered(
     None
 }
 
-pub(super) fn reconstruct_scaled(
+pub(super) fn reconstruct_scaled<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
     p_powers: &mut Vec<BigInt>,
@@ -65,8 +72,8 @@ pub(super) fn reconstruct_scaled(
     let k = p_digits.len();
     let modulus = digits::modulus_pow(k, p_powers);
     let bound = (&modulus >> 1_u32).sqrt();
-    let bound_digits_len = digits::to_base_p(&bound, p_big).len().max(1);
-    let prefix_len = bound_digits_len.saturating_add(2).min(k);
+    let bound_digits_len = digits::to_base_p::<P>(&bound, p_big).len().max(1);
+    let prefix_len = bound_digits_len.saturating_add(PREFIX_MARGIN_DIGITS).min(k);
     let bounds = Bounds {
         modulus,
         num_bound: bound.clone(),
@@ -75,7 +82,7 @@ pub(super) fn reconstruct_scaled(
         prefix_len,
     };
 
-    reconstruct_loop(
+    reconstruct_loop::<P>(
         unknowns,
         p_digits,
         p_powers,
@@ -88,9 +95,10 @@ pub(super) fn reconstruct_scaled(
 
 // Asymmetric hint-seeded reconstruction: given a known denominator factor `hint` (typically the
 // primal system's common denominator when lifting the dual system), multiplies the p-adic digits
-// by `hint` first and recovers any remaining small denominator factor via asymmetric Wang
-// reconstruction, allowing reconstruction in ~half the lifting steps of unseeded lifting.
-pub(super) fn reconstruct_with_hint(
+// by `hint` first and recovers any remaining denominator factor via asymmetric Wang
+// reconstruction without capping `sub_digits` at `16`, allowing reconstruction in ~half the
+// lifting steps of unseeded lifting even for large unshared denominator factors.
+pub(super) fn reconstruct_with_hint<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
     p_powers: &mut Vec<BigInt>,
@@ -100,19 +108,19 @@ pub(super) fn reconstruct_with_hint(
 ) -> Option<(Vec<BigInt>, BigInt)> {
     let k = p_digits.len();
     let margin = k.checked_sub(hint_digits_len)?;
-    if margin < 8 {
+    if margin < MIN_HINT_MARGIN {
         return None;
     }
-    let sub_digits = (margin / 2).clamp(2, 16);
-    let num_digits = k.saturating_sub(sub_digits + 2);
+    let sub_digits = (margin / 2).max(MIN_SUB_DIGITS);
+    let num_digits = k.saturating_sub(sub_digits + PREFIX_MARGIN_DIGITS);
     if num_digits <= hint_digits_len {
         return None;
     }
     let modulus = digits::modulus_pow(k, p_powers);
     let sub_bound = digits::modulus_pow(sub_digits, p_powers);
     let num_bound = (&modulus >> 1_u32) / &sub_bound;
-    let bound_digits_len = digits::to_base_p(&num_bound, p_big).len().max(1);
-    let prefix_len = bound_digits_len.saturating_add(2).min(k);
+    let bound_digits_len = digits::to_base_p::<P>(&num_bound, p_big).len().max(1);
+    let prefix_len = bound_digits_len.saturating_add(PREFIX_MARGIN_DIGITS).min(k);
     let bounds = Bounds {
         modulus,
         num_bound,
@@ -121,7 +129,7 @@ pub(super) fn reconstruct_with_hint(
         prefix_len,
     };
 
-    reconstruct_loop(
+    reconstruct_loop::<P>(
         unknowns,
         p_digits,
         p_powers,
@@ -132,7 +140,7 @@ pub(super) fn reconstruct_with_hint(
     )
 }
 
-fn reconstruct_loop(
+fn reconstruct_loop<P: modular::PrimeSpec>(
     unknowns: usize,
     p_digits: &[Vec<u64>],
     p_powers: &[BigInt],
@@ -145,7 +153,7 @@ fn reconstruct_loop(
     let prefix_len = bounds.prefix_len;
     let mut common_den = initial_den;
     let mut extra_den = BigInt::one();
-    let mut den_digits = digits::to_base_p(&common_den, p_big);
+    let mut den_digits = digits::to_base_p::<P>(&common_den, p_big);
     let mut col_rev = vec![0_u64; k];
     let mut col_prefix_rev = vec![0_u64; prefix_len];
     let mut u_digits = vec![0_u64; k];
@@ -153,15 +161,15 @@ fn reconstruct_loop(
     let mut scratch = Vec::with_capacity(bounds.bound_digits_len);
     let mut hint_tried = false;
 
-    // Fast probe on up to 8 spread-out coordinates before assembling all columns.
-    let stride = (unknowns / 8).max(1);
-    for col in (0..unknowns).step_by(stride).take(8) {
+    // Fast probe on up to `PROBE_COORDS` spread-out coordinates before assembling all columns.
+    let stride = (unknowns / PROBE_COORDS).max(1);
+    for col in (0..unknowns).step_by(stride).take(PROBE_COORDS) {
         if !digits::gather_col_digits_rev(p_digits.get(..prefix_len)?, col, &mut col_prefix_rev) {
             continue;
         }
         let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::mul_mod_pk(&col_prefix_rev, &den_digits, u_prefix);
-        if try_small_centered(
+        digits::mul_mod_pk::<P>(&col_prefix_rev, &den_digits, u_prefix);
+        if try_small_centered::<P>(
             u_prefix,
             &bounds.num_bound,
             bounds.bound_digits_len,
@@ -178,10 +186,10 @@ fn reconstruct_loop(
             && *hint <= bounds.sub_bound
         {
             hint_tried = true;
-            let hint_digits = digits::to_base_p(hint, p_big);
+            let hint_digits = digits::to_base_p::<P>(hint, p_big);
             let u_prefix = u_digits.get_mut(..prefix_len)?;
-            digits::mul_mod_pk(&col_prefix_rev, &hint_digits, u_prefix);
-            if try_small_centered(
+            digits::mul_mod_pk::<P>(&col_prefix_rev, &hint_digits, u_prefix);
+            if try_small_centered::<P>(
                 u_prefix,
                 &bounds.num_bound,
                 bounds.bound_digits_len,
@@ -197,8 +205,8 @@ fn reconstruct_loop(
             }
         }
         digits::gather_col_digits_rev(p_digits, col, &mut col_rev);
-        digits::mul_mod_pk(&col_rev, &den_digits, &mut u_digits);
-        let u = digits::eval_slice(&u_digits, p_powers);
+        digits::mul_mod_pk::<P>(&col_rev, &den_digits, &mut u_digits);
+        let u = digits::eval_slice::<P>(&u_digits, p_powers);
         let (_, sub_den) =
             reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?;
         extra_den *= &sub_den;
@@ -206,10 +214,11 @@ fn reconstruct_loop(
             return None;
         }
         common_den *= sub_den;
-        den_digits = digits::to_base_p(&common_den, p_big);
+        den_digits = digits::to_base_p::<P>(&common_den, p_big);
     }
 
-    let transposed = (unknowns.saturating_mul(k) >= 16_384 && k >= 16)
+    let transposed = (unknowns.saturating_mul(k) >= TRANSPOSE_CELL_THRESHOLD
+        && k >= TRANSPOSE_MIN_STEPS)
         .then(|| digits::transpose_digits_le(p_digits, unknowns));
     let mut nums = Vec::with_capacity(unknowns);
     let mut step_dens = Vec::with_capacity(unknowns);
@@ -228,8 +237,8 @@ fn reconstruct_loop(
             continue;
         }
         let u_prefix = u_digits.get_mut(..prefix_len)?;
-        digits::mul_mod_pk_le_into(col_prefix, &den_digits, u_prefix, &mut mul_scratch);
-        if let Some(centered) = try_small_centered(
+        digits::mul_mod_pk_le_into::<P>(col_prefix, &den_digits, u_prefix, &mut mul_scratch);
+        if let Some(centered) = try_small_centered::<P>(
             u_prefix,
             &bounds.num_bound,
             bounds.bound_digits_len,
@@ -241,8 +250,8 @@ fn reconstruct_loop(
             continue;
         }
 
-        digits::mul_mod_pk_le_into(col_digits, &den_digits, &mut u_digits, &mut mul_scratch);
-        if let Some(centered) = try_small_centered(
+        digits::mul_mod_pk_le_into::<P>(col_digits, &den_digits, &mut u_digits, &mut mul_scratch);
+        if let Some(centered) = try_small_centered::<P>(
             &u_digits,
             &bounds.num_bound,
             bounds.bound_digits_len,
@@ -253,7 +262,7 @@ fn reconstruct_loop(
             step_dens.push(None);
             continue;
         }
-        let u = digits::eval_slice(&u_digits, p_powers);
+        let u = digits::eval_slice::<P>(&u_digits, p_powers);
         let (sub_num, sub_den) =
             reconstruct_bounded(&u, &bounds.modulus, &bounds.num_bound, &bounds.sub_bound)?;
         let next_extra = &extra_den * &sub_den;
@@ -262,7 +271,7 @@ fn reconstruct_loop(
         }
         extra_den = next_extra;
         common_den *= &sub_den;
-        den_digits = digits::to_base_p(&common_den, p_big);
+        den_digits = digits::to_base_p::<P>(&common_den, p_big);
         nums.push(sub_num);
         step_dens.push(Some(sub_den));
     }
@@ -349,7 +358,7 @@ pub(super) fn reconstruct_bounded(
     Some((num, den))
 }
 
-fn shift_right_u64(val: &BigInt, shift: u64) -> u64 {
+pub(super) fn shift_right_u64(val: &BigInt, shift: u64) -> u64 {
     let word = (shift / 64) as usize;
     let bit = (shift % 64) as u32;
     let mut digits = val.iter_u64_digits();

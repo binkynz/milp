@@ -3,9 +3,10 @@
 //! Combines p-adic lifting and Wang rational reconstruction ([`crate::dixon`]) with a
 //! deterministic, work-bounded sparse Markowitz Gaussian elimination fallback over [`BigRational`].
 //! Unlimited calls attempt p-adic lifting first (clearing per-row denominators when given
-//! rational coefficients) and fall back cleanly when the matrix is singular modulo `2^61 - 1` or
-//! lifting exceeds its step budget, while step-limited calls enforce exact deterministic 64-bit
-//! word-operation bounds and cooperative atomic cancellation.
+//! rational coefficients) and fall back cleanly when the matrix is singular modulo both
+//! `2^61 - 1` and `2^61 - 31` or lifting exceeds its Hadamard step budget, while step-limited
+//! calls enforce exact deterministic 64-bit word-operation bounds and cooperative atomic
+//! cancellation.
 //!
 //! # References
 //!
@@ -782,20 +783,39 @@ mod tests {
     }
 
     #[test]
-    fn det_divisible_by_dixon_prime_forces_markowitz_fallback() {
-        let p = i64::try_from(dixon::PRIME).unwrap();
-        let rows = vec![vec![(0_u32, p), (1, 0)], vec![(0, 1), (1, 1)]];
-        let rhs = vec![BigInt::from(3), BigInt::from(2)];
+    fn det_divisible_by_dixon_primes_falls_back_cleanly_while_single_prime_uses_secondary() {
+        let p1 = i64::try_from(dixon::PRIME).unwrap();
+        let p2 = i64::try_from(dixon::SECONDARY_PRIME).unwrap();
 
-        assert_eq!(dixon::solve_i64_scaled(2, &rows, &rhs), None);
-        let res = linear::solve_i64_scaled(2, &rows, &rhs, linear::Limit::Unlimited, None).unwrap();
+        // Single-prime singular (det == 0 mod PRIME, nonzero mod SECONDARY_PRIME) solves in Dixon.
+        let single_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, 1)]];
+        let rhs = vec![BigInt::from(3), BigInt::from(2)];
+        let dixon_res =
+            linear::solve_i64_scaled(2, &single_rows, &rhs, linear::Limit::Unlimited, None)
+                .unwrap();
+        assert_eq!(dixon_res.markowitz_ops, 0);
+        assert_eq!(
+            rational::Rational::to_rationals(&dixon_res.solution.0, &dixon_res.solution.1),
+            vec![rat(3, p1), rat(2 * p1 - 3, p1)]
+        );
+
+        // Dual-prime singular (det divisible by both PRIME and SECONDARY_PRIME) forces Markowitz.
+        let both_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, p2)]];
+        assert_eq!(dixon::solve_i64_scaled(2, &both_rows, &rhs), None);
+        let res =
+            linear::solve_i64_scaled(2, &both_rows, &rhs, linear::Limit::Unlimited, None).unwrap();
         assert!(res.markowitz_ops > 0);
         let (nums, den) = res.solution;
         let rats = rational::Rational::to_rationals(&nums, &den);
-        assert_eq!(rats, vec![rat(3, p), rat(2 * p - 3, p)]);
+        let p1_p2 = BigInt::from(p1) * BigInt::from(p2);
+        let expected_both = vec![
+            rat(3, p1),
+            BigRational::new(BigInt::from(2 * p1 - 3), p1_p2.clone()),
+        ];
+        assert_eq!(rats, expected_both);
 
         let big_rows = vec![
-            vec![(0_usize, BigInt::from(dixon::PRIME)), (1, BigInt::zero())],
+            vec![(0_usize, p1_p2.clone()), (1, BigInt::zero())],
             vec![(0, BigInt::from(1)), (1, BigInt::from(1))],
         ];
         let big_res =
@@ -804,13 +824,16 @@ mod tests {
         assert!(big_res.markowitz_ops > 0);
         assert_eq!(
             rational::Rational::to_rationals(&big_res.solution.0, &big_res.solution.1),
-            rats
+            vec![
+                BigRational::new(BigInt::from(3), p1_p2.clone()),
+                BigRational::new(&p1_p2 * 2_i64 - 3_i64, p1_p2.clone()),
+            ]
         );
 
         let dual_rhs = vec![BigInt::from(5), BigInt::from(7)];
         let pair_res = linear::solve_pair_i64_scaled(
             2,
-            &rows,
+            &both_rows,
             &rhs,
             &dual_rhs,
             linear::Limit::Unlimited,
@@ -819,10 +842,16 @@ mod tests {
         .unwrap();
         assert!(pair_res.markowitz_ops > 0);
         let ((p_nums, p_den), (d_nums, d_den)) = pair_res.solution;
-        assert_eq!(rational::Rational::to_rationals(&p_nums, &p_den), rats);
+        assert_eq!(
+            rational::Rational::to_rationals(&p_nums, &p_den),
+            expected_both
+        );
         assert_eq!(
             rational::Rational::to_rationals(&d_nums, &d_den),
-            vec![rat(-2, p), rat(7, 1)]
+            vec![
+                BigRational::new(BigInt::from(p2) * 5_i64 - 7_i64, p1_p2),
+                rat(7, p2),
+            ]
         );
     }
 
@@ -852,13 +881,14 @@ mod tests {
     #[test]
     fn sparse_permuted_duplicate_and_singular_systems_match_exact_solutions() {
         // Duplicate and unsorted column indices (including cancellation to zero) in Markowitz path.
-        let p = i64::try_from(dixon::PRIME).unwrap();
+        let p1 = i64::try_from(dixon::PRIME).unwrap();
+        let p2 = i64::try_from(dixon::SECONDARY_PRIME).unwrap();
         let rows = vec![
-            vec![(2_u32, 1_i64), (0, p), (2, -1), (1, 3), (1, -3)],
-            vec![(1, 2), (0, 1), (2, 1)],
+            vec![(2_u32, 1_i64), (0, p1), (2, -1), (1, 3), (1, -3)],
+            vec![(1, p2), (0, 1), (2, 1), (2, -1)],
             vec![(2, 4), (0, 0), (1, -1)],
         ];
-        let rhs = vec![BigInt::from(2 * p), BigInt::from(7), BigInt::from(11)];
+        let rhs = vec![BigInt::from(2 * p1), BigInt::from(2 + p2), BigInt::from(11)];
         let res = linear::solve_i64_scaled(3, &rows, &rhs, linear::Limit::Unlimited, None).unwrap();
         assert!(res.markowitz_ops > 0);
         let sol = rational::Rational::to_rationals(&res.solution.0, &res.solution.1);

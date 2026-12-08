@@ -15,6 +15,8 @@ use crate::working::{objective, row as working_row, strengthen, substitute};
 
 const MAX_SUBSTITUTE_DEGREE: usize = 16;
 const MAX_SUBSTITUTE_FILL: i64 = 12;
+const MAX_SCALED_SUBSTITUTE_DEGREE: usize = 8;
+const MAX_SCALED_SUBSTITUTE_FILL: i64 = 8;
 
 /// Substitutes implied-free equality pivots and zero-cost column singletons out of the working
 /// matrix and objectives.
@@ -57,17 +59,33 @@ pub(crate) fn run(
             if is_singleton_bound {
                 commit_singleton_bound(working, col_id, row_id, &terms, lo, formula, scheduler);
             } else {
-                let rec = record::Record::Substituted {
-                    column: col_id,
-                    row: row_id,
+                let (rec, max_deg, max_fill) = if formula.denom == 1 {
+                    (
+                        record::Record::Substituted {
+                            column: col_id,
+                            row: row_id,
+                        },
+                        MAX_SUBSTITUTE_DEGREE,
+                        MAX_SUBSTITUTE_FILL,
+                    )
+                } else {
+                    (
+                        record::Record::ScaledSubstituted {
+                            column: col_id,
+                            row: row_id,
+                            denom: formula.denom,
+                        },
+                        MAX_SCALED_SUBSTITUTE_DEGREE,
+                        MAX_SCALED_SUBSTITUTE_FILL,
+                    )
                 };
                 if working.commit_substitution(
                     col_id,
                     Some(row_id),
                     formula,
                     rec,
-                    MAX_SUBSTITUTE_DEGREE,
-                    MAX_SUBSTITUTE_FILL,
+                    max_deg,
+                    max_fill,
                 ) {
                     scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
                 }
@@ -84,7 +102,8 @@ fn select_pivot(
     terms: &[(u32, i64)],
     rhs: i128,
 ) -> Option<(u32, substitute::Formula, bool)> {
-    let mut fallback_bound_singleton: Option<(u32, substitute::Formula)> = None;
+    let mut best_implied: Option<((bool, i64, usize, u32), substitute::Formula)> = None;
+    let mut best_singleton: Option<((bool, i64, u32), substitute::Formula)> = None;
     for &(col_slot, a_k) in terms {
         if a_k == 0 {
             continue;
@@ -115,39 +134,47 @@ fn select_pivot(
         ) else {
             continue;
         };
-        let is_free = open.is_lower_open() && open.is_upper_open();
-        let span_ok = is_free
-            || substitute::SubMath::formula_span(
-                &formula,
-                &working.columns.boxes,
-                &working.columns.opens,
-            )
-            .is_some_and(|(f_min, f_max)| {
-                (open.is_lower_open() || f_min >= i128::from(bounds.lower()))
-                    && (open.is_upper_open() || f_max <= i128::from(bounds.upper()))
-            });
-        if span_ok {
-            return Some((col_slot, formula, false));
+        let span_ok = substitute::SubMath::is_implied_free(
+            &formula,
+            bounds,
+            open,
+            &working.columns.boxes,
+            &working.columns.opens,
+        );
+        let degree = working.live_column_degree(col_slot);
+        if formula.denom > 1 && degree > MAX_SCALED_SUBSTITUTE_DEGREE {
+            // Non-unit pivots exceeding degree limit can still qualify as singleton bound pivots.
+        } else if span_ok {
+            let key = (formula.denom > 1, formula.denom, degree, col_slot);
+            if best_implied.as_ref().is_none_or(|(k, _)| key < *k) {
+                best_implied = Some((key, formula));
+            }
+            continue;
         }
-        if fallback_bound_singleton.is_none() {
-            let zero_cost = !working
+        let zero_cost = !working
+            .matrix
+            .objectives
+            .iter()
+            .any(|obj| obj.contains(col_slot));
+        let singleton = degree == 1
+            && working
                 .matrix
-                .objectives
-                .iter()
-                .any(|obj| obj.contains(col_slot));
-            let singleton = working.live_column_degree(col_slot) == 1
-                && working
-                    .matrix
-                    .by_column
-                    .get(col_idx)
-                    .is_some_and(|inc| inc.iter().any(|&(r, c)| r == row_id.get() && c != 0));
-            if zero_cost && singleton {
-                fallback_bound_singleton = Some((col_slot, formula));
+                .by_column
+                .get(col_idx)
+                .is_some_and(|inc| inc.iter().any(|&(r, c)| r == row_id.get() && c != 0));
+        if zero_cost && singleton {
+            let key = (formula.denom > 1, formula.denom, col_slot);
+            if best_singleton.as_ref().is_none_or(|(k, _)| key < *k) {
+                best_singleton = Some((key, formula));
             }
         }
     }
 
-    fallback_bound_singleton.map(|(col_slot, formula)| (col_slot, formula, true))
+    if let Some(((_, _, _, col_slot), formula)) = best_implied {
+        return Some((col_slot, formula, false));
+    }
+
+    best_singleton.map(|((_, _, col_slot), formula)| (col_slot, formula, true))
 }
 
 fn commit_singleton_bound(
@@ -221,15 +248,13 @@ fn commit_singleton_bound(
         .collect();
     let _check_domain = domain::BOUND_LIMIT;
     working.rewrite_row(row_id, remaining, new_lo, new_hi);
-    let sub_terms: Vec<(column::Id, i64)> = formula
-        .terms
-        .iter()
-        .map(|&(slot, c)| (column::Id::new(slot), c))
-        .collect();
-    working
-        .matrix
-        .substitutions
-        .push(map::Substitution::new(col_id, formula.rhs, sub_terms));
+    let sub_terms = working.expand_formula_terms(&formula.terms);
+    working.matrix.substitutions.push(map::Substitution::new(
+        col_id,
+        formula.denom,
+        formula.rhs,
+        sub_terms,
+    ));
     if let Some(meta) = working.columns.meta.get_mut(col_id.slot()) {
         meta.substituted = Some(sub_idx);
     }

@@ -562,8 +562,24 @@ impl working::Working {
         } else {
             self.journal.log.records.push(journal_record);
         }
-        let mut sub_terms: Vec<(column::Id, i64)> = Vec::with_capacity(formula.terms.len());
-        for &(slot, coeff) in &formula.terms {
+        let sub_terms = self.expand_formula_terms(&formula.terms);
+        self.matrix.substitutions.push(map::Substitution::new(
+            column,
+            formula.denom,
+            formula.rhs,
+            sub_terms,
+        ));
+        if let Some(meta) = self.columns.meta.get_mut(column.slot()) {
+            meta.substituted = Some(sub_idx);
+        }
+        self.mark_column_dirty(column.get());
+
+        true
+    }
+
+    pub(crate) fn expand_formula_terms(&self, terms: &[(u32, i64)]) -> Vec<(column::Id, i64)> {
+        let mut sub_terms: Vec<(column::Id, i64)> = Vec::with_capacity(terms.len());
+        for &(slot, coeff) in terms {
             if let Some(run) = self.journal.merges.runs.iter().find(|r| r.head == slot) {
                 for member in &run.members {
                     sub_terms.push((member.column, coeff));
@@ -572,15 +588,7 @@ impl working::Working {
                 sub_terms.push((column::Id::new(slot), coeff));
             }
         }
-        self.matrix
-            .substitutions
-            .push(map::Substitution::new(column, formula.rhs, sub_terms));
-        if let Some(meta) = self.columns.meta.get_mut(column.slot()) {
-            meta.substituted = Some(sub_idx);
-        }
-        self.mark_column_dirty(column.get());
-
-        true
+        sub_terms
     }
 
     /// Consumes pending `rewritten` row slots from substitutions, ensuring each row and its

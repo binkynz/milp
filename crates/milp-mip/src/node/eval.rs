@@ -9,12 +9,12 @@ use milp_core::model::{column, level, problem, row};
 use milp_core::space::{lazy, point, validity};
 use milp_cuts::{cut, scheduler};
 use milp_exact::number;
-use milp_lp::{basis, completion, node as lp_node, solver};
+use milp_lp::{basis, completion, node as lp_node, solver, symmetry as lp_symmetry};
 use milp_presolve::postsolve;
 
 use crate::config::types;
 use crate::metrics;
-use crate::node::{self, candidate, spawn, state, store, worker};
+use crate::node::{self, candidate, reduced_costs, spawn, state, store, trail, worker};
 
 pub(crate) fn is_exact_integral_rejection(
     certified: types::CertifiedMode,
@@ -531,4 +531,108 @@ pub(crate) fn fathom_round_outcome_summary(
         reference_gap,
         scheduler::GridStep::Stepped,
     )
+}
+
+/// Populates worker symmetry scratch buffers and dirty component flags for the active node.
+///
+/// Returns `false` when no symmetry component can possibly fire at this node.
+pub(crate) fn prepare_symmetry_inputs(
+    sym_model: &lp_symmetry::SymmetryModel,
+    spec_ctx: &state::LevelContext,
+    global_fixings: &[reduced_costs::GlobalFixing],
+    node: &store::NodeRecord,
+    worker: &mut worker::WorkerState,
+) -> bool {
+    let worker::WorkerRelaxation {
+        ref trail,
+        ref mut symmetry_scratch,
+        ..
+    } = worker.relaxation;
+
+    let num_comps = sym_model.component_count();
+    symmetry_scratch.dirty_components.resize(num_comps, false);
+    if node.tree.depth == 0 {
+        symmetry_scratch.dirty_components.fill(true);
+    } else {
+        for (idx, flag) in symmetry_scratch.dirty_components.iter_mut().enumerate() {
+            *flag = sym_model.is_packing_orbitopal_component(idx);
+        }
+    }
+
+    symmetry_scratch.branch_deltas.clear();
+    for d in &node.payload.deltas {
+        symmetry_scratch
+            .branch_deltas
+            .push((d.column, d.side, d.value));
+        if let Some(comp_idx) = sym_model.component_index_of(d.column)
+            && let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx)
+        {
+            *slot = true;
+        }
+    }
+
+    symmetry_scratch.active_fixings.clear();
+    for fixing in global_fixings {
+        if fixing
+            .validity
+            .reach()
+            .holds_at(spec_ctx.objective.active_level)
+            && fixing.validity.region() == validity::Region::Global
+            && let Some(comp_idx) = sym_model.component_index_of(fixing.column)
+        {
+            symmetry_scratch
+                .active_fixings
+                .push((fixing.column, fixing.side, fixing.value));
+            if let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx) {
+                *slot = true;
+            }
+        }
+    }
+
+    symmetry_scratch.extra_stabilized.clear();
+    for entry in trail.entries() {
+        if let Some(comp_idx) = sym_model.component_index_of(entry.column)
+            && let Some(slot) = symmetry_scratch.dirty_components.get_mut(comp_idx)
+        {
+            *slot = true;
+        }
+        if entry.depth >= 1
+            && matches!(
+                entry.reason,
+                trail::TrailReason::ReducedCost
+                    | trail::TrailReason::Clause { .. }
+                    | trail::TrailReason::StrongProbe
+                    | trail::TrailReason::ObjectiveCutoff
+            )
+        {
+            symmetry_scratch.extra_stabilized.push(entry.column);
+        }
+    }
+
+    if !symmetry_scratch.dirty_components.iter().any(|&dirty| dirty) {
+        return false;
+    }
+
+    let trail_bounds = trail.all_bounds();
+    if !symmetry_scratch.bounds_initialized || symmetry_scratch.bounds.len() != trail_bounds.len() {
+        symmetry_scratch.bounds.clear();
+        symmetry_scratch.bounds.extend_from_slice(trail_bounds);
+        symmetry_scratch.bounds_initialized = true;
+    } else {
+        let support = sym_model.support_columns();
+        if support.len().saturating_mul(4) < trail_bounds.len() {
+            for &col in support {
+                if let (Some(dst), Some(&src)) = (
+                    symmetry_scratch.bounds.get_mut(col.slot()),
+                    trail_bounds.get(col.slot()),
+                ) {
+                    *dst = src;
+                }
+            }
+        } else {
+            symmetry_scratch.bounds.copy_from_slice(trail_bounds);
+        }
+    }
+
+    true
 }

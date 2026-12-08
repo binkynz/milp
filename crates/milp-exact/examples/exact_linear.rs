@@ -44,9 +44,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         solved.solution.get(&1),
     );
 
-    // Trigger deterministic Markowitz fallback when det(A) is divisible by `dixon::PRIME`.
-    let prime = i64::try_from(dixon::PRIME)?;
-    let fallback_rows = vec![vec![(0_u32, prime), (1, 0)], vec![(0, 1), (1, 1)]];
+    // Trigger deterministic Markowitz fallback when det(A) is divisible by both `dixon::PRIME`
+    // and `dixon::SECONDARY_PRIME`.
+    let p1 = i64::try_from(dixon::PRIME)?;
+    let p2 = i64::try_from(dixon::SECONDARY_PRIME)?;
+    let fallback_rows = vec![vec![(0_u32, p1), (1, 0)], vec![(0, 1), (1, p2)]];
     let fallback_rhs = vec![BigInt::from(3), BigInt::from(2)];
     let fallback = linear::solve_i64_scaled(
         2,

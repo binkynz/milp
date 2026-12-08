@@ -45,7 +45,8 @@ use milp_core::space::hold;
 pub use factors::{FactorOptions, SymmetryModel};
 pub use graph::ColumnBox;
 pub use propagate::{
-    PropagateReason, PropagationContext, SymmetryOutcome, Tightening, propagate_symmetry,
+    DEFAULT_PROPAGATION_WORK_CAP, PropagateReason, PropagationContext, SymmetryOutcome, Tightening,
+    propagate_symmetry, propagate_symmetry_with_work,
 };
 pub use verify::TieAction;
 
@@ -636,5 +637,154 @@ mod tests {
             symmetry::propagate_symmetry(&out2.model, &mut prune_y, &prune_y_ctx),
             symmetry::SymmetryOutcome::Pruned
         );
+    }
+
+    #[test]
+    fn orbital_direction_chooses_lower_on_covering_and_preserves_canonical_side_only() {
+        let mut b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x1 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x2 = b.column(unit, column::Integrality::Integer).unwrap();
+        // Covering constraint `x0 + x1 + x2 >= 2` is strongly 1-heavy => Lower canonical side.
+        b.row(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(2),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        add_linear_objective(&mut b, vec![(x0, 1), (x1, 1), (x2, 1)]);
+        let p = b.build();
+
+        let opts = symmetry::SymmetryOptions {
+            factors: symmetry::FactorOptions {
+                orbitopal: false,
+                lex: false,
+                orbital: true,
+            },
+            ..symmetry::SymmetryOptions::default()
+        };
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = symmetry::detect_symmetries(
+            &p,
+            &default_boxes(&p),
+            &TestHolds {
+                equivariant: true,
+                frozen_cols: Vec::new(),
+            },
+            opts,
+            &mut clk,
+        );
+        assert_eq!(out.model.orbital_count(), 1);
+        assert_eq!(
+            out.model.orbital_directions(),
+            vec![symmetry::factors::OrbitalDirection::Lower]
+        );
+
+        let one = domain::Bounds::new(1, 1).unwrap();
+        // On canonical Lower branch `x0 >= 1`, symmetric orbit members {x1, x2} tighten to >= 1.
+        let mut lower_bounds = default_bounds(&p);
+        if let Some(slot) = lower_bounds.get_mut(x0.slot()) {
+            *slot = one;
+        }
+        let lower_deltas = [(x0, domain::Side::Lower, 1)];
+        let lower_ctx = symmetry::PropagationContext::new(1, &lower_deltas, &[], &[]);
+        match symmetry::propagate_symmetry(&out.model, &mut lower_bounds, &lower_ctx) {
+            symmetry::SymmetryOutcome::Narrowed(tightenings) => {
+                assert!(tightenings.iter().all(|t| {
+                    t.side == domain::Side::Lower
+                        && t.value == 1
+                        && t.reason == symmetry::PropagateReason::Symmetry
+                }));
+                assert_eq!(lower_bounds.get(x1.slot()).copied(), Some(one));
+                assert_eq!(lower_bounds.get(x2.slot()).copied(), Some(one));
+            }
+            other => panic!("expected Lower orbital tightenings, got {other:?}"),
+        }
+
+        // On non-canonical sibling branch `x0 <= 0`, orbital fixing MUST NOT tighten Upper bounds,
+        // preserving symmetric optima such as (0, 1, 1) and (1, 0, 1).
+        let mut upper_sibling = default_bounds(&p);
+        if let Some(slot) = upper_sibling.get_mut(x0.slot()) {
+            *slot = domain::Bounds::ZERO;
+        }
+        let upper_deltas = [(x0, domain::Side::Upper, 0)];
+        let upper_ctx = symmetry::PropagationContext::new(1, &upper_deltas, &[], &[]);
+        assert_eq!(
+            symmetry::propagate_symmetry(&out.model, &mut upper_sibling, &upper_ctx),
+            symmetry::SymmetryOutcome::Unchanged
+        );
+
+        // Descending from `x0 <= 0` into `x1 >= 1` stabilizes `x0` and tightens remaining orbit `{x2}` >= 1.
+        if let Some(slot) = upper_sibling.get_mut(x1.slot()) {
+            *slot = one;
+        }
+        let child_deltas = [(x0, domain::Side::Upper, 0), (x1, domain::Side::Lower, 1)];
+        let child_ctx = symmetry::PropagationContext::new(2, &child_deltas, &[], &[]);
+        match symmetry::propagate_symmetry(&out.model, &mut upper_sibling, &child_ctx) {
+            symmetry::SymmetryOutcome::Narrowed(tightenings) => {
+                assert_eq!(tightenings.len(), 1);
+                assert_eq!(tightenings.first().map(|t| t.column), Some(x2));
+                assert_eq!(
+                    tightenings.first().map(|t| t.side),
+                    Some(domain::Side::Lower)
+                );
+                assert_eq!(upper_sibling.get(x2.slot()).copied(), Some(one));
+            }
+            other => panic!("expected child x2 >= 1 tightening, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dirty_components_and_work_cap_bound_propagation() {
+        let mut b = builder::Builder::new();
+        let unit = domain::Bounds::new(0, 1).unwrap();
+        let x0 = b.column(unit, column::Integrality::Integer).unwrap();
+        let x1 = b.column(unit, column::Integrality::Integer).unwrap();
+        b.row(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(row::Tag::new(0)),
+        )
+        .unwrap();
+        add_linear_objective(&mut b, vec![(x0, 1), (x1, 1)]);
+        let p = b.build();
+
+        let opts = symmetry::SymmetryOptions {
+            factors: symmetry::FactorOptions {
+                orbitopal: false,
+                lex: true,
+                orbital: false,
+            },
+            ..symmetry::SymmetryOptions::default()
+        };
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = symmetry::detect_symmetries(
+            &p,
+            &default_boxes(&p),
+            &TestHolds {
+                equivariant: true,
+                frozen_cols: Vec::new(),
+            },
+            opts,
+            &mut clk,
+        );
+        assert_eq!(out.model.lex_count(), 1);
+
+        let mut clean_bounds = vec![domain::Bounds::ZERO, domain::Bounds::new(1, 1).unwrap()];
+        let deltas = [(x0, domain::Side::Upper, 0)];
+        let clean_flags = vec![false];
+        let skipped_ctx = symmetry::PropagationContext::new(1, &deltas, &[], &[])
+            .with_dirty_components(Some(&clean_flags));
+        let (skip_outcome, skip_ops) =
+            symmetry::propagate_symmetry_with_work(&out.model, &mut clean_bounds, &skipped_ctx);
+        assert_eq!(skip_outcome, symmetry::SymmetryOutcome::Unchanged);
+        assert!(skip_ops <= 1);
+
+        let zero_cap_ctx = symmetry::PropagationContext::new(1, &deltas, &[], &[]).with_work_cap(0);
+        let (capped_outcome, capped_ops) =
+            symmetry::propagate_symmetry_with_work(&out.model, &mut clean_bounds, &zero_cap_ctx);
+        assert_eq!(capped_outcome, symmetry::SymmetryOutcome::Unchanged);
+        assert_eq!(capped_ops, 0);
     }
 }

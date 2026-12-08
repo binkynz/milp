@@ -61,6 +61,26 @@ impl Generator {
             self.image(col) == col
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_mapping(
+        mut mapping: Vec<(column::Id, column::Id)>,
+        tie_action: TieAction,
+    ) -> Self {
+        mapping.retain(|&(from, to)| from != to);
+        mapping.sort_unstable_by_key(|&(from, _)| from);
+        Self {
+            mapping,
+            tie_action,
+        }
+    }
+}
+
+/// Bounds and terms for a single model row cached inside [`VerificationContext`].
+pub(crate) struct ModelRowView<'a> {
+    pub(crate) lower: Option<i64>,
+    pub(crate) upper: Option<i64>,
+    pub(crate) terms: &'a [(column::Id, i64)],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -367,6 +387,33 @@ impl VerificationContext {
         mapped.sort_unstable();
 
         mapped == self.indicator_sorted
+    }
+
+    pub(crate) fn col_box(&self, col: column::Id) -> Option<graph::ColumnBox> {
+        self.boxes.get(col.slot()).copied()
+    }
+
+    pub(crate) fn col_objectives(&self, col: column::Id) -> &[(u32, i64)] {
+        self.col_objectives
+            .get(col.slot())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn col_rows(&self, col: column::Id) -> &[row::Id] {
+        self.col_to_rows.get(col.slot()).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn model_row_bounds_and_terms(&self, row_id: row::Id) -> Option<ModelRowView<'_>> {
+        let key = self.row_keys.get(row_id.slot())?;
+        if key.origin_level.is_some() {
+            return None;
+        }
+
+        Some(ModelRowView {
+            lower: key.lower,
+            upper: key.upper,
+            terms: &key.terms,
+        })
     }
 
     pub(crate) fn nonfixed_tie_entries(

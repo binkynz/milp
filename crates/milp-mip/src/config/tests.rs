@@ -74,39 +74,37 @@ fn engine_config_round_trips_through_serde_json() {
     let encoded = serde_json::to_string(&cfg).unwrap();
     let decoded: config::EngineConfig = serde_json::from_str(&encoded).unwrap();
     assert_eq!(cfg, decoded);
+
+    let defaulted: config::EngineConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(defaulted, config::EngineConfig::default());
 }
 
 #[test]
-fn cut_schedule_and_stall_cglp_default_disabled_with_explicit_opt_in() {
+fn cut_schedule_shallow_defaults_and_adaptive_family_boost_fields() {
     let sched = config::CutScheduleConfig::default();
-    assert_eq!(sched.node_shallow_depth.get(), 0);
-    assert_eq!(sched.node_parallel_shallow_depth.get(), 0);
-    assert_eq!(sched.node_depth_stride.get(), 0);
+    assert_eq!(sched.node_rounds.get(), 1);
+    assert_eq!(sched.node_max_depth.get(), 4);
+    assert_eq!(sched.node_min_processed.get(), 8);
+    assert_eq!(sched.node_shallow_depth.get(), 4);
+    assert_eq!(sched.node_parallel_shallow_depth.get(), 4);
+    assert_eq!(sched.node_work_share_denom.get(), 8);
+    assert_eq!(sched.node_work_floor.get(), 16_384);
 
-    let boost = types::CutFamilyBoost::default();
-    assert!(!boost.allows_cglp_root(0, 0, 10));
-    assert!(!boost.allows_cglp_root(64, 128, 1));
-    assert!(!boost.allows_cglp_node(0, 0, 0, true));
-    assert!(!boost.allows_cglp_node(64, 128, 1, true));
-
-    let opt_in = types::CutFamilyBoost::Adaptive {
-        compact_row_limit: 512,
-        wide_col_min: 10_000,
-        wide_row_limit: 2_000,
-        flow_row_limit: 2_500,
-        flow_col_limit: 10_000,
-        implied_col_limit: 20_000,
-        cglp_row_limit: 1_024,
-        cglp_col_limit: 4_096,
-        cglp_root_stall_rounds: 1,
-        cglp_node_max_depth: 4,
-    };
-    assert!(!opt_in.allows_cglp_root(64, 128, 0));
-    assert!(opt_in.allows_cglp_root(64, 128, 1));
-    assert!(!opt_in.allows_cglp_root(2_048, 128, 1));
-    assert!(!opt_in.allows_cglp_node(64, 128, 1, false));
-    assert!(opt_in.allows_cglp_node(64, 128, 4, true));
-    assert!(!opt_in.allows_cglp_node(64, 128, 5, true));
+    assert_eq!(
+        types::CutFamilyBoost::default(),
+        types::CutFamilyBoost::Adaptive {
+            compact_row_limit: 512,
+            wide_col_min: 10_000,
+            wide_row_limit: 2_000,
+            flow_row_limit: 2_500,
+            flow_col_limit: 10_000,
+            implied_col_limit: 20_000,
+        }
+    );
+    assert_eq!(
+        config::CutConfig::with_families(0).policy.family_boost,
+        types::CutFamilyBoost::Fixed
+    );
 }
 
 #[test]

@@ -44,7 +44,7 @@ pub struct CutPolicyConfig {
     pub enabled: types::FeatureSwitch,
     /// Bitmask over the nine separator families in [`milp_cuts::cut::SeparatorSlot::ALL`] order.
     pub family_bits: u16,
-    /// Policy governing optional matrix-shape family augmentation (`StrongCg`/`Implied`).
+    /// Policy governing optional matrix-shape root family augmentation (`StrongCg`/`Implied`/`Flow`).
     pub family_boost: types::CutFamilyBoost,
     /// Whether root reduced-cost / dual bound fixing runs during root cuts.
     pub root_fixing: types::FeatureSwitch,
@@ -64,16 +64,10 @@ pub struct CutScheduleConfig {
     pub node_max_depth: types::DepthBound,
     /// Minimum processed nodes before tree-node cuts engage.
     pub node_min_processed: types::NodeCount,
-    /// Maximum shallow depth receiving unconditional single-worker tree cuts (`0` disables, default `0`).
+    /// Maximum shallow depth receiving unconditional single-worker tree cuts (`0` disables, default `4`).
     pub node_shallow_depth: types::DepthBound,
-    /// Maximum shallow depth receiving unconditional parallel tree cuts (`0` disables, default `0`).
+    /// Maximum shallow depth receiving unconditional parallel tree cuts (`0` disables, default `4`).
     pub node_parallel_shallow_depth: types::DepthBound,
-    /// Periodic depth stride for tree-node cut separation beyond the LP slice cap (`0` disables deep strides, default `0`).
-    pub node_depth_stride: types::DepthBound,
-    /// Depth multiplier extending epoch tree-cut eligibility beyond `node_max_depth` (default `2`).
-    pub node_epoch_depth_factor: types::ScaleMultiple,
-    /// Periodic depth stride in the extended `[node_max_depth + 1, node_max_depth * factor]` band (default `4`).
-    pub node_epoch_depth_stride: types::DepthBound,
     /// Denominator bounding cumulative tree-cut work as `lp_ref / denom + floor` (default `8`).
     pub node_work_share_denom: types::PositiveCapacity,
     /// Minimum cumulative deterministic work floor (in raw units) granted to tree-node cutting

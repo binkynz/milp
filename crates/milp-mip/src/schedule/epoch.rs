@@ -330,21 +330,13 @@ pub(crate) fn should_run_tree_cuts_with_counts(
 ) -> bool {
     let cut_sched = &cfg.relaxation.cuts.schedule;
     let lp_ref = node_lp_raw.max(cfg.search.heur.pace.lp_floor.get());
-    let max_depth = cut_sched.node_max_depth.get();
-    let epoch_depth_cap = max_depth.saturating_mul(cut_sched.node_epoch_depth_factor.get());
-    let epoch_stride = cut_sched.node_epoch_depth_stride.get();
-    let depth_ok = depth <= max_depth
-        || (max_depth > 0
-            && depth <= epoch_depth_cap
-            && epoch_stride > 0
-            && depth.is_multiple_of(epoch_stride));
     let work_denom = u64::from(cut_sched.node_work_share_denom.get());
     let work_floor = cut_sched.node_work_floor.get();
 
     cfg.relaxation.cuts.policy.enabled.is_on()
         && !cfg.runtime.certified.is_on()
         && cut_sched.node_rounds.get() > 0
-        && depth_ok
+        && depth <= cut_sched.node_max_depth.get()
         && nodes_processed >= cut_sched.node_min_processed.get()
         && tree_cuts_raw <= (lp_ref / work_denom).saturating_add(work_floor)
 }

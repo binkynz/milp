@@ -755,6 +755,7 @@ impl CliquePass {
             let _ = clique::unit_literal_value;
             let formula = substitute::Formula {
                 column: col_u32,
+                denom: 1,
                 rhs,
                 terms: vec![(rep_u32, coeff)],
             };

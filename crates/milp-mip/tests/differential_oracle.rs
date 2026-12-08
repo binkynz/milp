@@ -90,10 +90,6 @@ fn maximal_config(workers: u16, seed: u64) -> config::EngineConfig {
         flow_row_limit: 2_500,
         flow_col_limit: 10_000,
         implied_col_limit: 20_000,
-        cglp_row_limit: 1_024,
-        cglp_col_limit: 4_096,
-        cglp_root_stall_rounds: 1,
-        cglp_node_max_depth: 8,
     };
     cfg.relaxation.cuts.policy.root_fixing = types::FeatureSwitch::On;
     cfg.relaxation.cuts.schedule.node_min_processed = types::NodeCount::new(0).unwrap();

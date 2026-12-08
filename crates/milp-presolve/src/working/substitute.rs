@@ -5,10 +5,14 @@ use milp_core::model::column;
 
 use crate::working::{row, strengthen};
 
-/// Exact affine substitution formula `x = rhs + sum c_j x_j`.
+/// Maximum denominator permitted for non-unit continuous equality pivots.
+pub(crate) const MAX_PIVOT_DENOM: i64 = 64;
+
+/// Exact affine substitution formula `denom * x = rhs + sum c_j x_j` with `denom >= 1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Formula {
     pub(crate) column: u32,
+    pub(crate) denom: i64,
     pub(crate) rhs: i128,
     pub(crate) terms: Vec<(u32, i64)>,
 }
@@ -32,10 +36,12 @@ pub(crate) enum Limits {
 pub(crate) struct SubMath;
 
 impl SubMath {
-    /// Extracts `x_col = rhs + sum c_j x_j` from an equality row `a_col x_col + sum a_j x_j = rhs`.
+    /// Extracts `denom * x_col = rhs + sum c_j x_j` (`denom >= 1`) from an equality row
+    /// `a_col x_col + sum a_j x_j = rhs`.
     ///
-    /// Divisibility is checked strictly so `a_col` divides `rhs` and every other coefficient, and
-    /// integral `x_col` is never substituted with a formula containing continuous variables.
+    /// Exact GCD reduction puts `(denom, rhs, c_j)` into lowest terms. Integral columns require
+    /// `denom == 1` and all formula variables integral; continuous columns allow bounded `denom > 1`
+    /// up to `MAX_PIVOT_DENOM` when limits are enforced.
     pub(crate) fn extract_equality_formula(
         terms: &[(u32, i64)],
         lower: Option<i128>,
@@ -59,10 +65,30 @@ impl SubMath {
             }
         }
         let a_k = i128::from(target_coeff?);
-        if rhs_eq % a_k != 0 {
+        let (denom_raw, rhs_num, negate_others) = if a_k > 0 {
+            (a_k.unsigned_abs(), rhs_eq, true)
+        } else {
+            (a_k.unsigned_abs(), rhs_eq.checked_neg()?, false)
+        };
+        let mut g = strengthen::RowMath::gcd_u128(denom_raw, rhs_num.unsigned_abs());
+        for &(slot, a) in terms {
+            if slot == column || a == 0 {
+                continue;
+            }
+            g = strengthen::RowMath::gcd_u128(g, u128::from(a.unsigned_abs()));
+        }
+        if g == 0 {
             return None;
         }
-        let rhs = rhs_eq / a_k;
+        let g_i128 = i128::try_from(g).ok()?;
+        let denom = i64::try_from(denom_raw / g).ok().filter(|&d| d >= 1)?;
+        if denom > 1
+            && (target_kind != column::Integrality::Continuous
+                || (limits == Limits::Enforced && denom > MAX_PIVOT_DENOM))
+        {
+            return None;
+        }
+        let rhs = rhs_num / g_i128;
         if limits == Limits::Enforced && !strengthen::side_fits(rhs) {
             return None;
         }
@@ -72,12 +98,12 @@ impl SubMath {
             if slot == column || a == 0 {
                 continue;
             }
-            let a_i128 = i128::from(a);
-            if a_i128 % a_k != 0 {
-                return None;
-            }
-            let neg_ratio = (a_i128 / a_k).checked_neg()?;
-            let c_j = i64::try_from(neg_ratio).ok()?;
+            let a_num = if negate_others {
+                i128::from(a).checked_neg()?
+            } else {
+                i128::from(a)
+            };
+            let c_j = i64::try_from(a_num / g_i128).ok()?;
             if limits == Limits::Enforced && c_j.unsigned_abs() > coeff_limit {
                 return None;
             }
@@ -93,12 +119,14 @@ impl SubMath {
 
         Some(Formula {
             column,
+            denom,
             rhs,
             terms: sub_terms,
         })
     }
 
-    /// Rewrites `row` by replacing `formula.column` with `formula.rhs + sum c_j x_j`.
+    /// Rewrites `row` by replacing `formula.column` with `(formula.rhs + sum c_j x_j) / formula.denom`,
+    /// scaling existing terms and sides by `formula.denom / gcd(|a_target|, formula.denom)`.
     pub(crate) fn substitute_into_row(
         terms: &[(u32, i64)],
         lower: Option<i128>,
@@ -115,7 +143,7 @@ impl SubMath {
                 break;
             }
         }
-        let Some(a_target) = target_a else {
+        let Some(a_target) = target_a.filter(|&a| a != 0) else {
             return Some(Rewritten {
                 terms: terms.to_vec(),
                 lower,
@@ -123,25 +151,34 @@ impl SubMath {
                 net_fill: 0,
             });
         };
-        let a_i128 = i128::from(a_target);
-        let shift = a_i128.checked_mul(formula.rhs)?;
+        if formula.denom <= 0 {
+            return None;
+        }
+        let g = strengthen::RowMath::gcd_u128(
+            u128::from(a_target.unsigned_abs()),
+            u128::from(formula.denom.unsigned_abs()),
+        );
+        let g_i128 = i128::try_from(g).ok()?;
+        let row_mult = i128::from(formula.denom) / g_i128;
+        let sub_mult = i128::from(a_target) / g_i128;
+        let shift = sub_mult.checked_mul(formula.rhs)?;
         let new_lower = match lower {
-            Some(lo) => Some(lo.checked_sub(shift)?),
+            Some(lo) => Some(lo.checked_mul(row_mult)?.checked_sub(shift)?),
             None => None,
         };
         let new_upper = match upper {
-            Some(hi) => Some(hi.checked_sub(shift)?),
+            Some(hi) => Some(hi.checked_mul(row_mult)?.checked_sub(shift)?),
             None => None,
         };
         let mut merged: Vec<(u32, i128)> = Vec::with_capacity(terms.len() + formula.terms.len());
         for &(slot, a) in terms {
             if slot != formula.column && a != 0 {
-                merged.push((slot, i128::from(a)));
+                merged.push((slot, i128::from(a).checked_mul(row_mult)?));
             }
         }
         for &(slot, c) in &formula.terms {
             if c != 0 {
-                merged.push((slot, a_i128.checked_mul(i128::from(c))?));
+                merged.push((slot, sub_mult.checked_mul(i128::from(c))?));
             }
         }
         merged.sort_unstable_by_key(|&(slot, _)| slot);
@@ -203,7 +240,8 @@ impl SubMath {
         })
     }
 
-    /// Computes exact formula bounds `(min_val, max_val)` over live column boxes when finite.
+    /// Computes exact numerator bounds `(num_min, num_max)` for `denom * x_k` over live column
+    /// boxes when finite.
     pub(crate) fn formula_span(
         formula: &Formula,
         boxes: &[domain::Bounds],
@@ -218,5 +256,142 @@ impl SubMath {
             formula.rhs.checked_add(span.least())?,
             formula.rhs.checked_add(span.most())?,
         ))
+    }
+
+    /// Returns `true` when `formula` implies `bounds` for `formula.column` under active bounds.
+    pub(crate) fn is_implied_free(
+        formula: &Formula,
+        bounds: domain::Bounds,
+        open: row::Open,
+        boxes: &[domain::Bounds],
+        opens: &[row::Open],
+    ) -> bool {
+        if open.is_lower_open() && open.is_upper_open() {
+            return true;
+        }
+        let denom = i128::from(formula.denom);
+
+        Self::formula_span(formula, boxes, opens).is_some_and(|(num_min, num_max)| {
+            let lo_ok = open.is_lower_open()
+                || i128::from(bounds.lower())
+                    .checked_mul(denom)
+                    .is_some_and(|scaled_lo| num_min >= scaled_lo);
+            let hi_ok = open.is_upper_open()
+                || i128::from(bounds.upper())
+                    .checked_mul(denom)
+                    .is_some_and(|scaled_hi| num_max <= scaled_hi);
+
+            lo_ok && hi_ok
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::column;
+
+    use crate::working::{row, substitute};
+
+    #[test]
+    fn non_unit_extraction_and_row_substitution_enforces_integrality_denom_and_limits() {
+        let terms = vec![(0_u32, 4_i64), (1_u32, 6_i64)];
+        let eq = Some(10_i128);
+
+        let cont_kinds = [
+            column::Integrality::Continuous,
+            column::Integrality::Integer,
+        ];
+        let formula = substitute::SubMath::extract_equality_formula(
+            &terms,
+            eq,
+            eq,
+            0,
+            &cont_kinds,
+            substitute::Limits::Enforced,
+        )
+        .expect("GCD-reduced continuous denominator 2 should extract");
+        assert_eq!(formula.denom, 2);
+        assert_eq!(formula.rhs, 5);
+        assert_eq!(formula.terms, vec![(1_u32, -3)]);
+
+        let int_kinds = [column::Integrality::Integer, column::Integrality::Integer];
+        assert!(
+            substitute::SubMath::extract_equality_formula(
+                &terms,
+                eq,
+                eq,
+                0,
+                &int_kinds,
+                substitute::Limits::Enforced,
+            )
+            .is_none(),
+            "integer pivot must require denom == 1"
+        );
+
+        let unit_eq_terms = vec![(0_u32, 2_i64), (1_u32, 4_i64)];
+        let unit_int = substitute::SubMath::extract_equality_formula(
+            &unit_eq_terms,
+            Some(6),
+            Some(6),
+            0,
+            &int_kinds,
+            substitute::Limits::Enforced,
+        )
+        .expect("divisible integer pivot reduces to denom == 1");
+        assert_eq!(unit_int.denom, 1);
+        assert_eq!(unit_int.rhs, 3);
+        assert_eq!(unit_int.terms, vec![(1_u32, -2)]);
+
+        let too_large = vec![(0_u32, substitute::MAX_PIVOT_DENOM + 1), (1_u32, 1)];
+        assert!(
+            substitute::SubMath::extract_equality_formula(
+                &too_large,
+                Some(1),
+                Some(1),
+                0,
+                &cont_kinds,
+                substitute::Limits::Enforced,
+            )
+            .is_none(),
+            "denominator above MAX_PIVOT_DENOM must be rejected"
+        );
+
+        let target_row = vec![(0_u32, 3_i64), (2_u32, 4_i64)];
+        let boxes = vec![
+            domain::Bounds::new(-10, 10).unwrap(),
+            domain::Bounds::new(0, 5).unwrap(),
+            domain::Bounds::new(0, 5).unwrap(),
+        ];
+        let opens = vec![row::Open::new(row::SideFreedom::Bounded, row::SideFreedom::Bounded,); 3];
+        let rewritten = substitute::SubMath::substitute_into_row(
+            &target_row,
+            Some(1),
+            Some(10),
+            &boxes,
+            &opens,
+            &formula,
+            substitute::Limits::Enforced,
+        )
+        .expect("rewriting 3*c + 4*y in [1, 10] with 2*c = 5 - 3*x");
+        // 2*(3*c + 4*y) = 3*(5 - 3*x) + 8*y = 15 - 9*x + 8*y in [2, 20] => [-13, 5].
+        assert_eq!(rewritten.terms, vec![(1_u32, -9), (2_u32, 8)]);
+        assert_eq!(rewritten.lower, Some(-13));
+        assert_eq!(rewritten.upper, Some(5));
+
+        let huge_terms = vec![(0_u32, 1_i64), (2_u32, domain::Coefficient::LIMIT)];
+        assert!(
+            substitute::SubMath::substitute_into_row(
+                &huge_terms,
+                Some(0),
+                Some(0),
+                &boxes,
+                &opens,
+                &formula,
+                substitute::Limits::Enforced,
+            )
+            .is_none(),
+            "coefficient growth past Coefficient::LIMIT must be rejected"
+        );
     }
 }

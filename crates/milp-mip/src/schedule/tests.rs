@@ -686,3 +686,42 @@ fn effective_cut_families_activates_flow_and_implied_from_structure() {
     assert_eq!(node_bits, cfg.policy.family_bits);
     let _ = domain::Side::Upper;
 }
+
+#[test]
+fn tree_cut_eligibility_respects_max_depth_min_processed_and_work_cap() {
+    let cfg = config::EngineConfig::default();
+
+    // Below node_min_processed (8): skipped even at root depth.
+    assert!(!epoch::should_run_tree_cuts_with_counts(
+        &cfg, 0, 100_000, 7, 0
+    ));
+
+    // At depth <= node_max_depth (4) and processed >= 8 within work cap: eligible.
+    assert!(epoch::should_run_tree_cuts_with_counts(
+        &cfg, 0, 100_000, 8, 0
+    ));
+    assert!(epoch::should_run_tree_cuts_with_counts(
+        &cfg, 0, 100_000, 8, 4
+    ));
+
+    // Beyond node_max_depth (4): skipped cleanly with no stride exceptions.
+    assert!(!epoch::should_run_tree_cuts_with_counts(
+        &cfg, 0, 100_000, 8, 5
+    ));
+    assert!(!epoch::should_run_tree_cuts_with_counts(
+        &cfg, 0, 100_000, 8, 8
+    ));
+
+    // Exceeding (lp_ref / 8) + 16_384 work cap: skipped.
+    let work_cap = (100_000 / 8) + 16_384;
+    assert!(epoch::should_run_tree_cuts_with_counts(
+        &cfg, work_cap, 100_000, 8, 2
+    ));
+    assert!(!epoch::should_run_tree_cuts_with_counts(
+        &cfg,
+        work_cap + 1,
+        100_000,
+        8,
+        2
+    ));
+}

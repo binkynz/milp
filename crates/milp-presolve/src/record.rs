@@ -144,6 +144,15 @@ pub enum Record {
         /// Defining equality row used for substitution.
         row: row::Id,
     },
+    /// Implied-free scaled-pivot continuous column eliminated using its defining equality row.
+    ScaledSubstituted {
+        /// Eliminated continuous column identifier.
+        column: column::Id,
+        /// Defining equality row used for substitution.
+        row: row::Id,
+        /// Positive GCD-reduced pivot denominator (`denom > 1`) of the formula.
+        denom: i64,
+    },
     /// Zero-cost degree-one column eliminated by shifting its bounds into its equality row range.
     BoundSubstituted {
         /// Eliminated column identifier.

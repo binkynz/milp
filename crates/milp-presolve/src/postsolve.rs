@@ -54,8 +54,8 @@ pub enum Fate {
         /// This original column's own upper bound (its lower bound is `0`).
         upper: i64,
     },
-    /// Column was eliminated via an exact implied-free unit-pivot defining equality stored at
-    /// this index in the postsolve substitution list.
+    /// Column was eliminated via an exact defining equality (`denom * column = rhs + sum c_j x_j`)
+    /// stored at this index in the postsolve substitution list.
     Substituted(u32),
 }
 
@@ -534,7 +534,17 @@ impl Postsolve {
     }
 
     pub(crate) fn shifted(range: domain::Range, constant: i128) -> Option<domain::Range> {
-        let less = |side: i64| i64::try_from(i128::from(side).checked_sub(constant)?).ok();
+        Self::scaled_shifted(range, 1, constant)
+    }
+
+    pub(crate) fn scaled_shifted(
+        range: domain::Range,
+        scale: i128,
+        constant: i128,
+    ) -> Option<domain::Range> {
+        let less = |side: i64| {
+            i64::try_from(i128::from(side).checked_mul(scale)?.checked_sub(constant)?).ok()
+        };
 
         match range {
             domain::Range::Equal(value) => Some(domain::Range::Equal(less(value)?)),

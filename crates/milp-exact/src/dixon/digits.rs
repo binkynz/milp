@@ -1,8 +1,9 @@
-//! Base-`P` binary-splitting digit evaluation and 4-way blocked Mersenne polynomial arithmetic.
+//! Base-`P` binary-splitting digit evaluation and 4-way blocked modular polynomial arithmetic.
 //!
 //! Supports p-adic lifting following John D. Dixon (1982), "Exact solution of linear equations
 //! using p-adic expansions", Numerische Mathematik 40(1):137-141, with stack-buffered 32-digit
-//! leaves and 4-way output-blocked multiplication modulo `P = 2^61 - 1`.
+//! leaves and 4-way output-blocked multiplication modulo 61-bit primes `P_1 = 2^61 - 1` and
+//! `P_2 = 2^61 - 31`.
 
 use num_bigint::{BigInt, Sign};
 use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
@@ -34,11 +35,15 @@ pub(super) fn modulus_pow(len: usize, p_powers: &mut Vec<BigInt>) -> BigInt {
     acc
 }
 
-pub(super) fn eval_coord(digits: &[Vec<u64>], col: usize, p_powers: &[BigInt]) -> BigInt {
-    eval_range(digits, 0, digits.len(), col, p_powers)
+pub(super) fn eval_coord<P: modular::PrimeSpec>(
+    digits: &[Vec<u64>],
+    col: usize,
+    p_powers: &[BigInt],
+) -> BigInt {
+    eval_range::<P>(digits, 0, digits.len(), col, p_powers)
 }
 
-fn eval_range(
+fn eval_range<P: modular::PrimeSpec>(
     digits: &[Vec<u64>],
     start: usize,
     end: usize,
@@ -71,13 +76,13 @@ fn eval_range(
         if d1 == 0 {
             return BigInt::from(d0);
         }
-        return BigInt::from(i128::from(d1) * modular::P_I128 + i128::from(d0));
+        return BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
     }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
     let mid = start + (1_usize << bit);
-    let low = eval_range(digits, start, mid, col, p_powers);
-    let high = eval_range(digits, mid, end, col, p_powers);
+    let low = eval_range::<P>(digits, start, mid, col, p_powers);
+    let high = eval_range::<P>(digits, mid, end, col, p_powers);
     if high.is_zero() {
         return low;
     }
@@ -92,28 +97,28 @@ fn eval_range(
     }
 }
 
-// Computes `(x / PRIME, (x % PRIME) as u64)` without division.
+// Computes `(x / P, (x % P) as u64)` via two pseudo-Mersenne folds without hardware division.
 #[inline]
-pub(super) fn div_rem_mersenne(x: u128) -> (u128, u64) {
-    let q0 = x >> 61;
-    let r0 = x & modular::P_U128;
-    let s0 = q0 + r0;
-    let q1 = s0 >> 61;
-    let r1 = s0 & modular::P_U128;
-    let s1 = q1 + r1;
-    let extra = u128::from(s1 >= modular::P_U128);
-    let rem = (s1 - extra * modular::P_U128) as u64;
+pub(super) fn div_rem_p<P: modular::PrimeSpec>(x: u128) -> (u128, u64) {
+    let q0 = x >> modular::PRIME_BITS;
+    let r0 = x & modular::MASK61;
+    let s0 = P::COMPLEMENT * q0 + r0;
+    let q1 = s0 >> modular::PRIME_BITS;
+    let r1 = s0 & modular::MASK61;
+    let s1 = P::COMPLEMENT * q1 + r1;
+    let extra = u128::from(s1 >= P::P_U128);
+    let rem = (s1 - extra * P::P_U128) as u64;
     (q0 + q1 + extra, rem)
 }
 
-pub(super) fn to_base_p(value: &BigInt, p_big: &BigInt) -> Vec<u64> {
+pub(super) fn to_base_p<P: modular::PrimeSpec>(value: &BigInt, p_big: &BigInt) -> Vec<u64> {
     if value.is_zero() || value.is_negative() {
         return Vec::new();
     }
     if let Some(mut v) = value.to_u128() {
         let mut out = Vec::new();
         while v > 0 {
-            let (q, r) = div_rem_mersenne(v);
+            let (q, r) = div_rem_p::<P>(v);
             out.push(r);
             v = q;
         }
@@ -142,7 +147,11 @@ pub(super) fn gather_col_digits_rev(digits: &[Vec<u64>], col: usize, col_rev: &m
     nonzero
 }
 
-pub(super) fn mul_mod_pk(col_rev: &[u64], den_digits: &[u64], out: &mut [u64]) {
+pub(super) fn mul_mod_pk<P: modular::PrimeSpec>(
+    col_rev: &[u64],
+    den_digits: &[u64],
+    out: &mut [u64],
+) {
     let k = col_rev.len();
     if let [1] = den_digits {
         for (slot, &digit) in out.iter_mut().zip(col_rev.iter().rev()) {
@@ -182,10 +191,10 @@ pub(super) fn mul_mod_pk(col_rev: &[u64], den_digits: &[u64], out: &mut [u64]) {
                     b3 += d * u128::from(c3);
                 }
             }
-            let (q0, r0) = div_rem_mersenne(b0);
-            let (q1, r1) = div_rem_mersenne(b1);
-            let (q2, r2) = div_rem_mersenne(b2);
-            let (q3, r3) = div_rem_mersenne(b3);
+            let (q0, r0) = div_rem_p::<P>(b0);
+            let (q1, r1) = div_rem_p::<P>(b1);
+            let (q2, r2) = div_rem_p::<P>(b2);
+            let (q3, r3) = div_rem_p::<P>(b3);
             nc0 += q0;
             nc1 += q1;
             nc2 += q2;
@@ -214,7 +223,7 @@ pub(super) fn mul_mod_pk(col_rev: &[u64], den_digits: &[u64], out: &mut [u64]) {
         for lane in 0..4_usize {
             let acc_l = accs.get(lane).copied().unwrap_or(0);
             let nc_l = ncs.get(lane).copied().unwrap_or(0);
-            let (q, rem) = div_rem_mersenne(acc_l + carry);
+            let (q, rem) = div_rem_p::<P>(acc_l + carry);
             if let Some(slot) = out.get_mut(t + lane) {
                 *slot = rem;
             }
@@ -238,27 +247,27 @@ pub(super) fn mul_mod_pk(col_rev: &[u64], den_digits: &[u64], out: &mut [u64]) {
             for (&den_d, &a_d) in den_chunk.iter().zip(col_chunk) {
                 block += u128::from(a_d) * u128::from(den_d);
             }
-            let (q, r) = div_rem_mersenne(block);
+            let (q, r) = div_rem_p::<P>(block);
             next_carry += q;
             digit_acc += u128::from(r);
         }
 
-        let (q, rem) = div_rem_mersenne(digit_acc);
+        let (q, rem) = div_rem_p::<P>(digit_acc);
         *slot = rem;
         carry = next_carry + q;
     }
 }
 
-pub(super) fn eval_slice(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
+pub(super) fn eval_slice<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
     let Some(last) = digits.iter().rposition(|&d| d != 0) else {
         return BigInt::zero();
     };
     digits
         .get(..=last)
-        .map_or_else(BigInt::zero, |slice| eval_slice_range(slice, p_powers))
+        .map_or_else(BigInt::zero, |slice| eval_slice_range::<P>(slice, p_powers))
 }
 
-fn eval_slice_range(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
+fn eval_slice_range<P: modular::PrimeSpec>(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
     let len = digits.len();
     if len == 0 {
         return BigInt::zero();
@@ -272,17 +281,17 @@ fn eval_slice_range(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
         if d1 == 0 {
             return BigInt::from(d0);
         }
-        return BigInt::from(i128::from(d1) * modular::P_I128 + i128::from(d0));
+        return BigInt::from(i128::from(d1) * P::P_I128 + i128::from(d0));
     }
     if len <= EVAL_LEAF {
-        return eval_slice_leaf(digits);
+        return eval_slice_leaf::<P>(digits);
     }
 
     let bit = (usize::BITS - 1 - (len - 1).leading_zeros()) as usize;
     let mid = 1_usize << bit;
     let (low_slice, high_slice) = digits.split_at(mid);
-    let low = eval_slice_range(low_slice, p_powers);
-    let high = eval_slice_range(high_slice, p_powers);
+    let low = eval_slice_range::<P>(low_slice, p_powers);
+    let high = eval_slice_range::<P>(high_slice, p_powers);
     if high.is_zero() {
         return low;
     }
@@ -297,13 +306,13 @@ fn eval_slice_range(digits: &[u64], p_powers: &[BigInt]) -> BigInt {
     }
 }
 
-fn eval_slice_leaf(digits: &[u64]) -> BigInt {
+fn eval_slice_leaf<P: modular::PrimeSpec>(digits: &[u64]) -> BigInt {
     let mut limbs = [0_u64; EVAL_LEAF];
     let mut used = 0_usize;
     for &digit in digits.iter().rev() {
         let mut carry = u128::from(digit);
         for slot in limbs.iter_mut().take(used) {
-            let val = u128::from(*slot) * modular::P_U128 + carry;
+            let val = u128::from(*slot) * P::P_U128 + carry;
             *slot = val as u64;
             carry = val >> 64;
         }
@@ -366,12 +375,17 @@ pub(super) fn transpose_digits_le(digits: &[Vec<u64>], unknowns: usize) -> Vec<u
 }
 
 #[cfg(test)]
-pub(super) fn mul_mod_pk_le(a: &[u64], b: &[u64], out: &mut [u64]) {
+pub(super) fn mul_mod_pk_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
     let mut scratch = Vec::new();
-    mul_mod_pk_le_into(a, b, out, &mut scratch);
+    mul_mod_pk_le_into::<P>(a, b, out, &mut scratch);
 }
 
-pub(super) fn mul_mod_pk_le_into(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut Vec<u64>) {
+pub(super) fn mul_mod_pk_le_into<P: modular::PrimeSpec>(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+    scratch: &mut Vec<u64>,
+) {
     let k = out.len();
     if k == 0 {
         return;
@@ -398,17 +412,22 @@ pub(super) fn mul_mod_pk_le_into(a: &[u64], b: &[u64], out: &mut [u64], scratch:
         return;
     }
     if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
-        schoolbook_base_p_le(lhs, rhs, out);
+        schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     }
     let needed = k.saturating_mul(6).max(256);
     if scratch.len() < needed {
         scratch.resize(needed, 0);
     }
-    mul_mod_pk_le_scratch(lhs, rhs, out, scratch);
+    mul_mod_pk_le_scratch::<P>(lhs, rhs, out, scratch);
 }
 
-fn mul_mod_pk_le_scratch(lhs: &[u64], rhs: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+fn mul_mod_pk_le_scratch<P: modular::PrimeSpec>(
+    lhs: &[u64],
+    rhs: &[u64],
+    out: &mut [u64],
+    scratch: &mut [u64],
+) {
     let k = out.len();
     if k == 0 {
         return;
@@ -425,13 +444,13 @@ fn mul_mod_pk_le_scratch(lhs: &[u64], rhs: &[u64], out: &mut [u64], scratch: &mu
         return;
     }
     if rhs.len() <= KARA_LEAF || k < 2 * KARA_LEAF {
-        schoolbook_base_p_le(lhs, rhs, out);
+        schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     }
     let h = k / 2;
     let hi_len = k - h;
     let Some((hi, rest)) = scratch.split_at_mut_checked(hi_len) else {
-        schoolbook_base_p_le(lhs, rhs, out);
+        schoolbook_base_p_le::<P>(lhs, rhs, out);
         return;
     };
     let a_mid = h.min(lhs.len());
@@ -440,35 +459,35 @@ fn mul_mod_pk_le_scratch(lhs: &[u64], rhs: &[u64], out: &mut [u64], scratch: &mu
     let (b0, b1) = rhs.split_at(b_mid);
     let p0_len = a0.len() + b0.len();
     if let Some(p0_out) = out.get_mut(..p0_len) {
-        mul_base_p_full_scratch(a0, b0, p0_out, rest);
+        mul_base_p_full_scratch::<P>(a0, b0, p0_out, rest);
     }
     if let Some(tail) = out.get_mut(p0_len..) {
         tail.fill(0);
     }
     if !b1.is_empty() {
         hi.fill(0);
-        mul_mod_pk_le_scratch(a0, b1, hi, rest);
-        add_base_p_at(out, h, hi);
+        mul_mod_pk_le_scratch::<P>(a0, b1, hi, rest);
+        add_base_p_at::<P>(out, h, hi);
     }
     if !a1.is_empty() {
         hi.fill(0);
-        mul_mod_pk_le_scratch(a1, b0, hi, rest);
-        add_base_p_at(out, h, hi);
+        mul_mod_pk_le_scratch::<P>(a1, b0, hi, rest);
+        add_base_p_at::<P>(out, h, hi);
     }
     if k & 1 == 1
         && let (Some(&a_top), Some(&b_top), Some(last)) = (a1.first(), b1.first(), out.last_mut())
     {
         let prod = u128::from(a_top) * u128::from(b_top);
-        let (_, term) = div_rem_mersenne(prod);
+        let (_, term) = div_rem_p::<P>(prod);
         let mut sum = *last + term;
-        if sum >= modular::PRIME {
-            sum -= modular::PRIME;
+        if sum >= P::PRIME {
+            sum -= P::PRIME;
         }
         *last = sum;
     }
 }
 
-fn schoolbook_base_p_le(a: &[u64], b: &[u64], out: &mut [u64]) {
+fn schoolbook_base_p_le<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
     if out.len() <= 128 && b.len() <= KARA_LEAF {
         let mut acc = [0_u128; 128];
         let out_len = out.len();
@@ -486,7 +505,7 @@ fn schoolbook_base_p_le(a: &[u64], b: &[u64], out: &mut [u64]) {
         }
         let mut carry = 0_u128;
         for (slot, &sum) in out.iter_mut().zip(&acc) {
-            let (q, rem) = div_rem_mersenne(sum + carry);
+            let (q, rem) = div_rem_p::<P>(sum + carry);
             *slot = rem;
             carry = q;
         }
@@ -497,7 +516,7 @@ fn schoolbook_base_p_le(a: &[u64], b: &[u64], out: &mut [u64]) {
         let j_lo = (t + 1).saturating_sub(a.len());
         let j_hi = (t + 1).min(b.len());
         if j_lo >= j_hi {
-            let (q, rem) = div_rem_mersenne(carry);
+            let (q, rem) = div_rem_p::<P>(carry);
             *slot = rem;
             carry = q;
             continue;
@@ -510,7 +529,7 @@ fn schoolbook_base_p_le(a: &[u64], b: &[u64], out: &mut [u64]) {
                 acc += u128::from(av) * u128::from(bv);
             }
         }
-        let (q, rem) = div_rem_mersenne(acc);
+        let (q, rem) = div_rem_p::<P>(acc);
         *slot = rem;
         carry = q;
     }
@@ -521,12 +540,17 @@ fn trim_len(xs: &[u64]) -> usize {
 }
 
 #[cfg(test)]
-fn mul_base_p_full(a: &[u64], b: &[u64], out: &mut [u64]) {
+fn mul_base_p_full<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) {
     let mut scratch = vec![0_u64; (a.len() + b.len()).saturating_mul(6).max(256)];
-    mul_base_p_full_scratch(a, b, out, &mut scratch);
+    mul_base_p_full_scratch::<P>(a, b, out, &mut scratch);
 }
 
-fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+fn mul_base_p_full_scratch<P: modular::PrimeSpec>(
+    a: &[u64],
+    b: &[u64],
+    out: &mut [u64],
+    scratch: &mut [u64],
+) {
     let a_len = trim_len(a);
     let b_len = trim_len(b);
     let a = a.get(..a_len).unwrap_or(&[]);
@@ -539,7 +563,7 @@ fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut 
     let prod_len = a.len() + b.len();
     if b.len() <= KARA_LEAF {
         if let Some(dst) = out.get_mut(..prod_len) {
-            schoolbook_base_p_le(a, b, dst);
+            schoolbook_base_p_le::<P>(a, b, dst);
         }
         if let Some(tail) = out.get_mut(prod_len..) {
             tail.fill(0);
@@ -551,7 +575,7 @@ fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut 
     if b.len() <= h {
         let p0_len = a0.len() + b.len();
         if let Some(dst) = out.get_mut(..p0_len) {
-            mul_base_p_full_scratch(a0, b, dst, scratch);
+            mul_base_p_full_scratch::<P>(a0, b, dst, scratch);
         }
         if let Some(tail) = out.get_mut(p0_len..) {
             tail.fill(0);
@@ -559,22 +583,22 @@ fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut 
         let p1_len = a1.len() + b.len();
         let Some((p1, rest)) = scratch.split_at_mut_checked(p1_len) else {
             if let Some(dst) = out.get_mut(..prod_len) {
-                schoolbook_base_p_le(a, b, dst);
+                schoolbook_base_p_le::<P>(a, b, dst);
             }
             return;
         };
-        mul_base_p_full_scratch(a1, b, p1, rest);
-        add_base_p_at(out, h, p1);
+        mul_base_p_full_scratch::<P>(a1, b, p1, rest);
+        add_base_p_at::<P>(out, h, p1);
         return;
     }
     let (b0, b1) = b.split_at(h);
     let z0_len = 2 * h;
     if let Some(dst0) = out.get_mut(..z0_len) {
-        mul_base_p_full_scratch(a0, b0, dst0, scratch);
+        mul_base_p_full_scratch::<P>(a0, b0, dst0, scratch);
     }
     let z2_len = a1.len() + b1.len();
     if let Some(dst2) = out.get_mut(z0_len..z0_len + z2_len) {
-        mul_base_p_full_scratch(a1, b1, dst2, scratch);
+        mul_base_p_full_scratch::<P>(a1, b1, dst2, scratch);
     }
     if let Some(tail) = out.get_mut(z0_len + z2_len..) {
         tail.fill(0);
@@ -584,40 +608,40 @@ fn mul_base_p_full_scratch(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut 
     let sb_cap = b0.len().max(b1.len()) + 1;
     let Some((sum_a_buf, rest1)) = scratch.split_at_mut_checked(sa_cap) else {
         if let Some(dst) = out.get_mut(..prod_len) {
-            schoolbook_base_p_le(a, b, dst);
+            schoolbook_base_p_le::<P>(a, b, dst);
         }
         return;
     };
-    let sa_len = add_base_p_buf(a0, a1, sum_a_buf);
+    let sa_len = add_base_p_buf::<P>(a0, a1, sum_a_buf);
     let Some((sum_b_buf, rest2)) = rest1.split_at_mut_checked(sb_cap) else {
         if let Some(dst) = out.get_mut(..prod_len) {
-            schoolbook_base_p_le(a, b, dst);
+            schoolbook_base_p_le::<P>(a, b, dst);
         }
         return;
     };
-    let sb_len = add_base_p_buf(b0, b1, sum_b_buf);
+    let sb_len = add_base_p_buf::<P>(b0, b1, sum_b_buf);
     let Some((z1_buf, rest3)) = rest2.split_at_mut_checked(sa_len + sb_len) else {
         if let Some(dst) = out.get_mut(..prod_len) {
-            schoolbook_base_p_le(a, b, dst);
+            schoolbook_base_p_le::<P>(a, b, dst);
         }
         return;
     };
-    mul_base_p_full_scratch(
+    mul_base_p_full_scratch::<P>(
         sum_a_buf.get(..sa_len).unwrap_or(&[]),
         sum_b_buf.get(..sb_len).unwrap_or(&[]),
         z1_buf,
         rest3,
     );
     if let Some(z0) = out.get(..z0_len) {
-        sub_base_p_in_place(z1_buf, z0);
+        sub_base_p_in_place::<P>(z1_buf, z0);
     }
     if let Some(z2) = out.get(z0_len..z0_len + z2_len) {
-        sub_base_p_in_place(z1_buf, z2);
+        sub_base_p_in_place::<P>(z1_buf, z2);
     }
-    add_base_p_at(out, h, z1_buf);
+    add_base_p_at::<P>(out, h, z1_buf);
 }
 
-fn add_base_p_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+fn add_base_p_buf<P: modular::PrimeSpec>(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let max_len = a.len().max(b.len());
     let mut carry = 0_u64;
     let mut written = 0_usize;
@@ -625,8 +649,8 @@ fn add_base_p_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
         let av = a.get(i).copied().unwrap_or(0);
         let bv = b.get(i).copied().unwrap_or(0);
         let mut sum = av + bv + carry;
-        if sum >= modular::PRIME {
-            sum -= modular::PRIME;
+        if sum >= P::PRIME {
+            sum -= P::PRIME;
             carry = 1;
         } else {
             carry = 0;
@@ -645,7 +669,7 @@ fn add_base_p_buf(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     trim_len(out.get(..written).unwrap_or(&[]))
 }
 
-fn add_base_p_at(acc: &mut [u64], offset: usize, term: &[u64]) {
+fn add_base_p_at<P: modular::PrimeSpec>(acc: &mut [u64], offset: usize, term: &[u64]) {
     let term_len = trim_len(term);
     let mut carry = 0_u64;
     let Some(dst) = acc.get_mut(offset..) else {
@@ -661,8 +685,8 @@ fn add_base_p_at(acc: &mut [u64], offset: usize, term: &[u64]) {
             0
         };
         let mut sum = *slot + tv + carry;
-        if sum >= modular::PRIME {
-            sum -= modular::PRIME;
+        if sum >= P::PRIME {
+            sum -= P::PRIME;
             carry = 1;
         } else {
             carry = 0;
@@ -671,7 +695,7 @@ fn add_base_p_at(acc: &mut [u64], offset: usize, term: &[u64]) {
     }
 }
 
-fn sub_base_p_in_place(acc: &mut [u64], rhs: &[u64]) {
+fn sub_base_p_in_place<P: modular::PrimeSpec>(acc: &mut [u64], rhs: &[u64]) {
     let rhs_len = trim_len(rhs);
     let mut borrow = 0_u64;
     for (idx, slot) in acc.iter_mut().enumerate() {
@@ -688,7 +712,7 @@ fn sub_base_p_in_place(acc: &mut [u64], rhs: &[u64]) {
             *slot -= sub;
             borrow = 0;
         } else {
-            *slot = *slot + modular::PRIME - sub;
+            *slot = *slot + P::PRIME - sub;
             borrow = 1;
         }
     }
@@ -700,9 +724,8 @@ mod tests {
 
     use crate::dixon::{digits, modular};
 
-    #[test]
-    fn karatsuba_mul_mod_pk_matches_bigint() {
-        let p_big = BigInt::from(modular::PRIME);
+    fn check_karatsuba_for_prime<P: modular::PrimeSpec>() {
+        let p_big = BigInt::from(P::PRIME);
         let mut p_powers = vec![p_big];
         for (n, m) in [(65_usize, 40_usize), (101, 85), (201, 185), (396, 386)] {
             let mut a = Vec::with_capacity(n);
@@ -714,20 +737,20 @@ mod tests {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
-                a.push(state % modular::PRIME);
+                a.push(state % P::PRIME);
             }
             for _ in 0..m {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
-                b.push(state % modular::PRIME);
+                b.push(state % P::PRIME);
             }
             let mut out = vec![0_u64; n + m];
-            digits::mul_base_p_full(&a, &b, &mut out);
+            digits::mul_base_p_full::<P>(&a, &b, &mut out);
             digits::modulus_pow(n + m + 2, &mut p_powers);
             assert_eq!(
-                digits::eval_slice(&out, &p_powers),
-                digits::eval_slice(&a, &p_powers) * digits::eval_slice(&b, &p_powers),
+                digits::eval_slice::<P>(&out, &p_powers),
+                digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers),
                 "mul_base_p_full failed at ({n}, {m})"
             );
         }
@@ -741,21 +764,21 @@ mod tests {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
-                a.push(state % modular::PRIME);
+                a.push(state % P::PRIME);
             }
             for _ in 0..len_b {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1);
-                b.push(state % modular::PRIME);
+                b.push(state % P::PRIME);
             }
             let mut out = vec![0_u64; k];
-            digits::mul_mod_pk_le(&a, &b, &mut out);
+            digits::mul_mod_pk_le::<P>(&a, &b, &mut out);
 
             let modulus = digits::modulus_pow(k, &mut p_powers);
-            let a_big = digits::eval_slice(&a, &p_powers);
-            let b_big = digits::eval_slice(&b, &p_powers);
-            let out_big = digits::eval_slice(&out, &p_powers);
+            let a_big = digits::eval_slice::<P>(&a, &p_powers);
+            let b_big = digits::eval_slice::<P>(&b, &p_powers);
+            let out_big = digits::eval_slice::<P>(&out, &p_powers);
             assert_eq!(
                 out_big,
                 (a_big * b_big) % &modulus,
@@ -763,14 +786,21 @@ mod tests {
             );
         }
         // Carry cascade of all PRIME - 1 digits.
-        let a = vec![modular::PRIME - 1; 100];
-        let b = vec![modular::PRIME - 1; 90];
+        let a = vec![P::PRIME - 1; 100];
+        let b = vec![P::PRIME - 1; 90];
         let mut out = vec![0_u64; 105];
-        digits::mul_mod_pk_le(&a, &b, &mut out);
+        digits::mul_mod_pk_le::<P>(&a, &b, &mut out);
         let modulus = digits::modulus_pow(105, &mut p_powers);
         assert_eq!(
-            digits::eval_slice(&out, &p_powers),
-            (digits::eval_slice(&a, &p_powers) * digits::eval_slice(&b, &p_powers)) % modulus
+            digits::eval_slice::<P>(&out, &p_powers),
+            (digits::eval_slice::<P>(&a, &p_powers) * digits::eval_slice::<P>(&b, &p_powers))
+                % modulus
         );
+    }
+
+    #[test]
+    fn karatsuba_mul_mod_pk_matches_bigint() {
+        check_karatsuba_for_prime::<modular::PrimaryPrime>();
+        check_karatsuba_for_prime::<modular::SecondaryPrime>();
     }
 }

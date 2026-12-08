@@ -300,3 +300,49 @@ fn certified_mode_automatically_skips_symmetry_and_emits_valid_vipr() {
         format_vipr::checker::Verdict::Accepted
     );
 }
+
+#[test]
+fn orbital_lower_direction_preserves_covering_optimum() {
+    // Covering MILP `x0 + x1 + x2 + x3 >= 3`, min x0 + x1 + x2 + x3.
+    // All optimal solutions have weight 3 (e.g. (0, 1, 1, 1) and (1, 1, 1, 0)).
+    // Lower-directed orbital fixing must prune symmetric inferior branches without losing optimum 3.
+    let mut mb = builder::Builder::new();
+    let unit = domain::Bounds::new(0, 1).unwrap();
+    let cols: Vec<column::Id> = (0..4)
+        .map(|_| mb.column(unit, column::Integrality::Integer).unwrap())
+        .collect();
+    mb.row(
+        cols.iter().map(|&c| (c, 1)).collect(),
+        domain::Range::AtLeast(3),
+        row::Origin::Model(row::Tag::new(0)),
+    )
+    .unwrap();
+    let obj = mb
+        .objective(cols.iter().map(|&c| (c, 1)).collect())
+        .unwrap();
+    mb.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let prob = Arc::new(mb.build());
+
+    let mut cfg = config::EngineConfig::without_heuristics();
+    cfg.relaxation.cuts = config::CutConfig::off();
+    cfg.relaxation.presolve = config::PresolveConfig::off();
+    cfg.search.symmetry.detection_point = types::SymmetryDetectionPoint::Root;
+    cfg.search.symmetry.orbitopal = types::FeatureSwitch::Off;
+    cfg.search.symmetry.lex = types::FeatureSwitch::Off;
+    cfg.search.symmetry.orbital = types::FeatureSwitch::On;
+
+    let res = solve::solve(Arc::clone(&prob), &cfg).unwrap();
+    assert_eq!(res.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(
+        res.levels.level_values.first(),
+        Some(&number::Rational::from(3_i64))
+    );
+}

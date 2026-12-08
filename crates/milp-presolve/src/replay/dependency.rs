@@ -112,6 +112,7 @@ fn record_touches(rec: record::Record, cols: &BTreeSet<u32>, rows: &BTreeSet<u32
         | record::Record::ProbedCoefficientTightened { row, .. } => rows.contains(&row.get()),
         record::Record::RowMerged { into, .. } => rows.contains(&into.get()),
         record::Record::Substituted { column, row }
+        | record::Record::ScaledSubstituted { column, row, .. }
         | record::Record::BoundSubstituted { column, row } => {
             cols.contains(&column.get()) || rows.contains(&row.get())
         }
@@ -164,6 +165,7 @@ fn record_deps(
             rows.insert(into.get());
         }
         record::Record::Substituted { column, row }
+        | record::Record::ScaledSubstituted { column, row, .. }
         | record::Record::BoundSubstituted { column, row } => {
             cols.insert(column.get());
             rows.insert(row.get());

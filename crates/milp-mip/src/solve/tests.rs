@@ -1578,7 +1578,6 @@ fn single_worker_tree_cuts_ignore_epoch_slice_and_advance_cut_scheduler() {
     ));
     let mut cfg = config::EngineConfig::default();
     cfg.relaxation.cuts.schedule.node_min_processed = types::NodeCount::new(0).unwrap();
-    cfg.relaxation.cuts.schedule.node_shallow_depth = types::DepthBound::new(2).unwrap();
     cfg.control.work.slice.epoch_slice = types::PositiveWork::new(1).unwrap();
     let cfg = Arc::new(cfg);
 

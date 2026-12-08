@@ -857,7 +857,9 @@ pub(crate) fn tally_counts(
             record::Record::ImpliedInteger { .. } => {
                 counts.columns.implied_integers = counts.columns.implied_integers.saturating_add(1);
             }
-            record::Record::Substituted { .. } | record::Record::BoundSubstituted { .. } => {
+            record::Record::Substituted { .. }
+            | record::Record::ScaledSubstituted { .. }
+            | record::Record::BoundSubstituted { .. } => {
                 counts.columns.substituted = counts.columns.substituted.saturating_add(1);
             }
             record::Record::ProbedSubstituted { .. } => {
