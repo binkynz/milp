@@ -178,7 +178,8 @@ pub(crate) fn run_epoch_coordinator(
     }
     let ctx_arc = Arc::new(ctx);
 
-    let mut shared_state = state::SharedState::new(ctx_arc.problems.problem.columns().len(), cfg);
+    let mut shared_state = state::SharedState::new(ctx_arc.problems.problem.columns().len(), cfg)
+        .with_active_level(ctx_arc.objective.active_level);
     if presolve_raw > 0 {
         let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
         d.record_phase(metrics::Phase::Presolve, presolve_raw);

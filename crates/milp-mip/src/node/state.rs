@@ -349,6 +349,53 @@ impl IncumbentState {
     pub fn is_better_than(&self, other: &Self) -> bool {
         self.cmp_exact(other) == Ordering::Less
     }
+
+    /// Compares two verified incumbents while optimizing `active_level` (`Ordering::Less` means
+    /// `self` is strictly better than `other`).
+    ///
+    /// Compares `active_value` first, then subsequent unheld levels `(active_level + 1)..`, then
+    /// `exact_tie`, and finally settled earlier levels `0..active_level`. Earlier held levels have
+    /// already passed feasibility checks and must not veto strict improvements at `active_level`.
+    #[must_use]
+    pub fn cmp_for_level(&self, other: &Self, active_level: level::Id) -> Ordering {
+        let slot = active_level.slot();
+        if slot == 0
+            && self.candidate.level_values.first() == Some(&self.candidate.active_value)
+            && other.candidate.level_values.first() == Some(&other.candidate.active_value)
+        {
+            return self.cmp_exact(other);
+        }
+        let tail_start = slot.saturating_add(1);
+        let tail_a = self.candidate.level_values.get(tail_start..).unwrap_or(&[]);
+        let tail_b = other
+            .candidate
+            .level_values
+            .get(tail_start..)
+            .unwrap_or(&[]);
+        let head_a = self
+            .candidate
+            .level_values
+            .get(..slot.min(self.candidate.level_values.len()))
+            .unwrap_or(&[]);
+        let head_b = other
+            .candidate
+            .level_values
+            .get(..slot.min(other.candidate.level_values.len()))
+            .unwrap_or(&[]);
+
+        self.candidate
+            .active_value
+            .cmp(&other.candidate.active_value)
+            .then_with(|| tail_a.cmp(tail_b))
+            .then_with(|| other.exact_tie.cmp(&self.exact_tie))
+            .then_with(|| head_a.cmp(head_b))
+    }
+
+    /// Returns `true` iff `self` strictly improves on `other` while optimizing `active_level`.
+    #[must_use]
+    pub fn is_better_for_level(&self, other: &Self, active_level: level::Id) -> bool {
+        self.cmp_for_level(other, active_level) == Ordering::Less
+    }
 }
 
 /// Learned conflict clause record emitted by a worker during an epoch.
@@ -490,6 +537,7 @@ pub struct SharedState {
     pub incumbent: Option<IncumbentState>,
     /// Aggregated deterministic search metrics and global clock.
     pub metrics: metrics::SearchMetrics,
+    active_level: level::Id,
 }
 
 impl SharedState {
@@ -523,7 +571,15 @@ impl SharedState {
                 cfg.control.work.family_weights(),
                 cfg.search.heur.pace.lp_floor.get(),
             ),
+            active_level: level::Id::new(0),
         }
+    }
+
+    /// Configures the active lexicographic level used when ordering candidate incumbents.
+    #[must_use]
+    pub const fn with_active_level(mut self, active_level: level::Id) -> Self {
+        self.active_level = active_level;
+        self
     }
 
     /// Returns the objective value of [`Self::incumbent`] at the active level, if any.
@@ -534,12 +590,23 @@ impl SharedState {
             .map(|inc| &inc.candidate.active_value)
     }
 
-    /// Offers a candidate incumbent, keeping the strictly better exact incumbent.
+    /// Offers a candidate incumbent, keeping the strictly better exact incumbent for [`Self`]'s
+    /// configured active level.
     pub fn offer_incumbent(&mut self, cand: IncumbentState) -> bool {
+        self.offer_incumbent_for_level(self.active_level, cand)
+    }
+
+    /// Offers a candidate incumbent under `active_level`, keeping the strictly better exact
+    /// incumbent for `active_level`.
+    pub fn offer_incumbent_for_level(
+        &mut self,
+        active_level: level::Id,
+        cand: IncumbentState,
+    ) -> bool {
         let better = self
             .incumbent
             .as_ref()
-            .is_none_or(|cur| cand.is_better_than(cur));
+            .is_none_or(|cur| cand.is_better_for_level(cur, active_level));
         if better {
             self.incumbent = Some(cand);
             true
@@ -578,7 +645,7 @@ impl SharedState {
 
         for mut out in sorted {
             if let Some(inc) = out.incumbent.take()
-                && self.offer_incumbent(inc)
+                && self.offer_incumbent_for_level(ctx.objective.active_level, inc)
             {
                 out.metrics.tree.events.incumbents_found =
                     out.metrics.tree.events.incumbents_found.saturating_add(1);

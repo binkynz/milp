@@ -305,3 +305,66 @@ fn incumbent_exact_comparison_beats_truncated_i128_and_handles_negative_overflow
     assert!(very_neg.is_better_than(&mod_neg));
     assert!(!mod_neg.is_better_than(&very_neg));
 }
+
+#[test]
+fn shared_state_offer_incumbent_prefers_active_level_improvement_over_held_earlier_level() {
+    let mut b = builder::Builder::new();
+    let x = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let obj0 = b.objective(vec![(x, -3)]).unwrap();
+    let _l0 = b
+        .level(level::Level::new(
+            obj0,
+            0,
+            None,
+            level::Rule::Tolerance {
+                numerator: 1,
+                denominator: 1,
+            },
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let obj1 = b.objective(vec![(x, 3)]).unwrap();
+    let l1 = b
+        .level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let prob = b.build();
+
+    let cfg = config::EngineConfig::default();
+    let mut shared = state::SharedState::new(1, &cfg).with_active_level(l1);
+
+    // At level 1 (with level 0 held within tolerance), candidate with active_value=6 beats
+    // incumbent with active_value=9 even though level 0 worsened from -11 to -8.
+    let weaker_active = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(1)],
+            vec![number::Rational::from(-11), number::Rational::from(9)],
+            number::Rational::from(9),
+            certificate::Optimality::Proved,
+        ),
+    );
+    let better_active = state::IncumbentState::from_accepted(
+        &prob,
+        candidate::AcceptedCandidate::new(
+            vec![number::Rational::from(0)],
+            vec![number::Rational::from(-8), number::Rational::from(6)],
+            number::Rational::from(6),
+            certificate::Optimality::Proved,
+        ),
+    );
+
+    assert!(shared.offer_incumbent(weaker_active));
+    assert!(shared.offer_incumbent(better_active));
+    assert_eq!(
+        shared.incumbent_objective(),
+        Some(&number::Rational::from(6))
+    );
+}

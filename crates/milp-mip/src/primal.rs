@@ -127,7 +127,7 @@ pub fn submit_candidate(
     match evaluator.evaluate(&eval_ctx, cand, worker_clock) {
         candidate::EvaluationOutcome::Accepted { candidate: acc, .. } => {
             let inc = state::IncumbentState::from_accepted(&ctx.problems.original_problem, acc);
-            if shared.offer_incumbent(inc.clone()) {
+            if shared.offer_incumbent_for_level(ctx.objective.active_level, inc.clone()) {
                 Some(inc)
             } else {
                 None
