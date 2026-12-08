@@ -1,4 +1,9 @@
 //! Mutable presolve workspace, state records, and reduced model emission.
+//!
+//! # References
+//!
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -96,6 +101,9 @@ pub(super) struct Working {
     pub(super) steps: Vec<presolve::Reduction>,
     pub(super) obj_offset: i128,
     pub(super) obj_gcd: i128,
+    pub(super) extra_costs: Vec<Vec<i128>>,
+    pub(super) extra_offsets: Vec<i128>,
+    pub(super) extra_gcds: Vec<i128>,
     pub(super) stats: presolve::Stats,
 }
 
@@ -103,6 +111,7 @@ impl Working {
     pub(super) fn from_model(model: &model::Model) -> Working {
         let num_cols = model.columns() as usize;
         let num_rows = model.rows() as usize;
+        let num_objs = usize::try_from(model.objectives()).unwrap_or(1).max(1);
         let mut cols = Vec::with_capacity(num_cols);
         for slot in 0..model.columns() {
             let var = slot::Var::from_slot(slot);
@@ -130,6 +139,18 @@ impl Working {
                 }
             }
         }
+        let mut extra_costs = vec![vec![0_i128; num_cols]; num_objs.saturating_sub(1)];
+        for (extra_idx, row_costs) in extra_costs.iter_mut().enumerate() {
+            let obj_slot = u32::try_from(extra_idx + 1).unwrap_or(u32::MAX);
+            if let Some(obj) = model.objective(objective::Id::new(obj_slot)) {
+                for &(var, cost) in obj {
+                    if let Some(dst) = row_costs.get_mut(var.slot()) {
+                        *dst = i128::from(cost);
+                    }
+                }
+            }
+        }
+        let extra_len = num_objs.saturating_sub(1);
 
         let mut rows = Vec::with_capacity(num_rows);
         let mut col_rows = vec![Vec::new(); num_cols];
@@ -179,17 +200,89 @@ impl Working {
             steps: Vec::new(),
             obj_offset: 0,
             obj_gcd: 1,
+            extra_costs,
+            extra_offsets: vec![0_i128; extra_len],
+            extra_gcds: vec![1_i128; extra_len],
             stats: presolve::Stats::default(),
         }
     }
 
-    pub(super) fn run(&mut self, cancel: Option<&AtomicBool>) -> WorkingStatus {
+    #[inline]
+    pub(super) fn num_objectives(&self) -> usize {
+        self.extra_costs.len().saturating_add(1)
+    }
+
+    #[inline]
+    pub(super) fn is_single_objective(&self) -> bool {
+        self.extra_costs.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn col_cost(&self, obj_idx: usize, col_idx: usize) -> i128 {
+        if obj_idx == 0 {
+            self.cols.get(col_idx).map_or(0, |c| c.cost)
+        } else {
+            self.extra_costs
+                .get(obj_idx - 1)
+                .and_then(|row| row.get(col_idx))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_col_cost(&mut self, obj_idx: usize, col_idx: usize, value: i128) {
+        if obj_idx == 0 {
+            if let Some(col) = self.cols.get_mut(col_idx) {
+                col.cost = value;
+            }
+        } else if let Some(dst) = self
+            .extra_costs
+            .get_mut(obj_idx - 1)
+            .and_then(|row| row.get_mut(col_idx))
+        {
+            *dst = value;
+        }
+    }
+
+    #[inline]
+    pub(super) fn zero_col_all_costs(&mut self, col_idx: usize) {
+        if let Some(col) = self.cols.get_mut(col_idx) {
+            col.cost = 0;
+        }
+        for row in &mut self.extra_costs {
+            if let Some(dst) = row.get_mut(col_idx) {
+                *dst = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn first_nonzero_cost(&self, col_idx: usize) -> i128 {
+        let primary = self.col_cost(0, col_idx);
+        if primary != 0 {
+            return primary;
+        }
+        for row in &self.extra_costs {
+            let val = row.get(col_idx).copied().unwrap_or(0);
+            if val != 0 {
+                return val;
+            }
+        }
+        0
+    }
+
+    pub(super) fn run(
+        &mut self,
+        config: presolve::PresolveConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> WorkingStatus {
         self.reduce_row_gcds();
         if cancel_state(cancel) == CancelState::Cancelled {
             return WorkingStatus::Cancelled;
         }
 
-        for _round in 0..4 {
+        for _round in 0..config.max_rounds {
             let before = self.stats;
             if self.fix_initially_fixed_vars() == WorkingStatus::Infeasible {
                 return WorkingStatus::Infeasible;
@@ -207,15 +300,33 @@ impl Working {
             if cancel_state(cancel) == CancelState::Cancelled {
                 return WorkingStatus::Cancelled;
             }
-            if self.eliminate_equality_doubletons() == WorkingStatus::Infeasible {
+            if self.is_single_objective() {
+                self.eliminate_inequality_col_singletons();
+                if cancel_state(cancel) == CancelState::Cancelled {
+                    return WorkingStatus::Cancelled;
+                }
+                if self.eliminate_equality_doubletons(config.doubleton_hypersparse_density)
+                    == WorkingStatus::Infeasible
+                {
+                    return WorkingStatus::Infeasible;
+                }
+                if cancel_state(cancel) == CancelState::Cancelled {
+                    return WorkingStatus::Cancelled;
+                }
+            }
+            if self.propagate_activity_bounds(config.activity_passes) == WorkingStatus::Infeasible {
                 return WorkingStatus::Infeasible;
             }
             if cancel_state(cancel) == CancelState::Cancelled {
                 return WorkingStatus::Cancelled;
             }
-            self.eliminate_empty_cols();
-            self.dual_fix_cols();
-            self.reduce_parallel_cols();
+            if self.is_single_objective() {
+                self.eliminate_empty_cols();
+                self.dual_fix_cols();
+                self.reduce_parallel_cols();
+            } else {
+                self.eliminate_empty_cols();
+            }
             if cancel_state(cancel) == CancelState::Cancelled {
                 return WorkingStatus::Cancelled;
             }
@@ -354,23 +465,47 @@ impl Working {
             });
         }
 
-        let mut obj_pairs = Vec::new();
-        for (c_idx, col) in self.cols.iter().enumerate() {
-            if !col.status.is_alive() || col.cost == 0 {
-                continue;
+        let num_objs = self.num_objectives();
+        let build_obj_terms = |obj_idx: usize| -> Option<term::Terms> {
+            let mut pairs = Vec::new();
+            for (c_idx, col) in self.cols.iter().enumerate() {
+                if !col.status.is_alive() {
+                    continue;
+                }
+                let raw = self.col_cost(obj_idx, c_idx);
+                if raw == 0 {
+                    continue;
+                }
+                let id = col_ids.get(c_idx).copied().flatten()?;
+                let cost = i64::try_from(raw).ok()?;
+                pairs.push((id, cost));
             }
-            let id = col_ids.get(c_idx).copied().flatten()?;
-            let cost = i64::try_from(col.cost).ok()?;
-            obj_pairs.push((id, cost));
-        }
-        let obj_terms = term::Terms::from_values(obj_pairs).ok()?;
-        let built = match orig_model.objective_mode() {
-            model::ObjectiveMode::SingleLevel => built.lp_objective(obj_terms).ok()?.0,
-            model::ObjectiveMode::MultiLevel => match built.objective(obj_terms.clone()) {
-                Ok((ready, _)) => ready,
-                Err(rejected) => rejected.into_builder().lp_objective(obj_terms).ok()?.0,
-            },
+            term::Terms::from_values(pairs).ok()
         };
+
+        let built = if num_objs == 1 {
+            let obj_terms = build_obj_terms(0)?;
+            match orig_model.objective_mode() {
+                model::ObjectiveMode::SingleLevel => built.lp_objective(obj_terms).ok()?.0,
+                model::ObjectiveMode::MultiLevel => match built.objective(obj_terms.clone()) {
+                    Ok((ready, _)) => ready,
+                    Err(rejected) => rejected.into_builder().lp_objective(obj_terms).ok()?.0,
+                },
+            }
+        } else {
+            let mut all_terms = Vec::with_capacity(num_objs);
+            for obj_idx in 0..num_objs {
+                all_terms.push(build_obj_terms(obj_idx)?);
+            }
+            built.objectives(all_terms).ok()?.0
+        };
+
+        let mut objective_gcds = Vec::with_capacity(num_objs);
+        objective_gcds.push(self.obj_gcd);
+        objective_gcds.extend(self.extra_gcds);
+        let mut objective_offsets = Vec::with_capacity(num_objs);
+        objective_offsets.push(self.obj_offset);
+        objective_offsets.extend(self.extra_offsets);
 
         Some(presolve::Presolved {
             model: built.build(),
@@ -380,6 +515,8 @@ impl Working {
                 col_map,
                 objective_gcd: self.obj_gcd,
                 objective_offset: self.obj_offset,
+                objective_gcds,
+                objective_offsets,
                 steps: self.steps,
             },
             stats: self.stats,

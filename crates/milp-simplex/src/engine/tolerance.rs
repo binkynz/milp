@@ -26,6 +26,8 @@ pub struct Tolerances {
     pub pricing: Pricing,
     /// Cost-perturbation spread, seed, and stall thresholds.
     pub perturbation: Perturbation,
+    /// Power-of-two Ruiz equilibration bounds and pass limits.
+    pub equilibration: Equilibration,
 }
 
 impl Default for Tolerances {
@@ -55,6 +57,8 @@ impl Default for Tolerances {
                 weight_low: WEIGHT_LOW,
                 weight_high: WEIGHT_HIGH,
                 devex_reset: DEVEX_RESET,
+                wide_aspect_ratio: WIDE_ASPECT_RATIO,
+                cs_bound_scale: CS_BOUND_SCALE,
             },
             perturbation: Perturbation {
                 base: PERTURBATION_BASE,
@@ -62,6 +66,7 @@ impl Default for Tolerances {
                 stall_pivots: STALL_PIVOTS,
                 deferred_stall_pivots: DEFERRED_STALL_PIVOTS,
             },
+            equilibration: Equilibration::default(),
         }
     }
 }
@@ -279,6 +284,13 @@ pub struct Pricing {
     /// Factor discrepancy between a Devex weight and its framework value that triggers a
     /// framework reset.
     pub devex_reset: f64,
+    /// Structural-to-row aspect ratio above which adaptive Devex crossover locks exact DSE instead
+    /// of switching to Devex on wide matrices.
+    pub wide_aspect_ratio: u32,
+    /// Damping factor applied to the Cauchy-Schwarz column-norm lower bound (`cs_bound_scale /
+    /// ||a_v||_2^2`, capped at `1.0`) so floating-point rounding near exact norms does not perturb
+    /// carried DSE updates.
+    pub cs_bound_scale: f64,
 }
 
 // How the pivot row's α_rq and the column solve's α_q[r] agree.
@@ -288,6 +300,42 @@ pub(crate) enum Agreement {
     // Accepted, but the factor has started to drift: refactorise right after.
     Drifting,
     Reject,
+}
+
+/// Parameters governing bounded power-of-two Ruiz equilibration passes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Equilibration {
+    /// Minimum alternating row/column equilibration passes when initial spread exceeds
+    /// [`Equilibration::spread_threshold`].
+    pub min_passes: usize,
+    /// Maximum alternating row/column equilibration passes.
+    pub max_passes: usize,
+    /// Initial `BoxRow` row exponent spread at or below which equilibration is skipped.
+    pub spread_threshold: i32,
+    /// Target row exponent spread at or below which equilibration stops early after
+    /// [`Equilibration::min_passes`].
+    pub target_spread: i32,
+    /// Maximum permitted difference `max(row_exp) - least` for exact `i128` shift safety.
+    pub max_row_least_span: i32,
+    /// Bit margin subtracted from finite column bound magnitude when setting column exponent floor.
+    pub box_slack_bits: i32,
+    /// Maximum downward shift from positive `BoxRow` column exponents.
+    pub wide_box_margin: i32,
+}
+
+impl Default for Equilibration {
+    fn default() -> Equilibration {
+        Equilibration {
+            min_passes: EQUILIBRATION_MIN_PASSES,
+            max_passes: EQUILIBRATION_MAX_PASSES,
+            spread_threshold: EQUILIBRATION_SPREAD_THRESHOLD,
+            target_spread: EQUILIBRATION_TARGET_SPREAD,
+            max_row_least_span: EQUILIBRATION_MAX_ROW_LEAST_SPAN,
+            box_slack_bits: EQUILIBRATION_BOX_SLACK_BITS,
+            wide_box_margin: EQUILIBRATION_WIDE_BOX_MARGIN,
+        }
+    }
 }
 
 pub(crate) const PRIMAL_FEASIBILITY: f64 = 1e-7;
@@ -371,6 +419,14 @@ pub(crate) const DSE_MAX_REPICKS: u32 = 2;
 
 // Factor discrepancy between a Devex weight and its framework value that starts a new framework.
 pub(crate) const DEVEX_RESET: f64 = 16.0;
+
+// Structural-to-row aspect ratio above which wide matrices stay in exact DSE instead of
+// switching to Devex.
+pub(crate) const WIDE_ASPECT_RATIO: u32 = 4;
+
+// Damping factor on the algebraic Cauchy-Schwarz lower bound (`0.5 / ||a_v||_2^2`, capped at 1.0)
+// so exact weights near the boundary are not perturbed by floating-point rounding.
+pub(crate) const CS_BOUND_SCALE: f64 = 0.5;
 
 // Work budget (in total L + U factor nonzeros) below which a fresh or unweighed basis load computes
 // exact initial steepest-edge weights immediately instead of deferring to drift-driven recompute.
@@ -494,6 +550,21 @@ pub(crate) const RETRY_SHARE: u64 = 8;
 pub(crate) const SAFE_SHIFT: i32 = 52;
 
 pub(crate) const SAFE_MULTIPLIER_LIMIT: f64 = 1024.0;
+
+// Bounded Ruiz equilibration pass bounds and exact-shift safety margins.
+pub(crate) const EQUILIBRATION_MIN_PASSES: usize = 4;
+
+pub(crate) const EQUILIBRATION_MAX_PASSES: usize = 8;
+
+pub(crate) const EQUILIBRATION_SPREAD_THRESHOLD: i32 = 4;
+
+pub(crate) const EQUILIBRATION_TARGET_SPREAD: i32 = 4;
+
+pub(crate) const EQUILIBRATION_MAX_ROW_LEAST_SPAN: i32 = 72;
+
+pub(crate) const EQUILIBRATION_BOX_SLACK_BITS: i32 = 20;
+
+pub(crate) const EQUILIBRATION_WIDE_BOX_MARGIN: i32 = 12;
 
 // A refactorisation is charged ⌈m / REFACTOR_PIVOT_CHARGE⌉ pivots.
 pub(crate) const REFACTOR_PIVOT_CHARGE: u32 = 64;

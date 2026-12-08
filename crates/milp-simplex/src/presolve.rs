@@ -1,9 +1,11 @@
 //! Exact `i128` LP presolve reductions and primal postsolve reconstruction.
 //!
 //! Applies lossless integer-arithmetic LP reductions (row and objective GCD normalization, fixed
-//! and empty variables, empty/forcing/redundant rows, exact integer row singletons, unit free
-//! column singletons, and dominated/mergeable parallel columns) while preserving steering-side
-//! semantics and exact `i128` representability limits (`Coefficient::LIMIT`, `Bounds::LIMIT`).
+//! and empty variables, empty/forcing/redundant rows, exact integer row singletons, continuous
+//! activity bound propagation, free and inequality/dual implied-free column singletons, and
+//! dominated/mergeable parallel columns) while preserving steering-side semantics, multi-objective
+//! lexicographic validity on constraint reductions, and exact `i128` representability limits
+//! (`Coefficient::LIMIT`, `Bounds::LIMIT`).
 //!
 //! # References
 //!
@@ -23,6 +25,28 @@ use crate::model::{self, column, row, term};
 mod doubletons;
 mod passes;
 mod working;
+
+/// Configuration thresholds controlling exact `i128` LP presolve reductions.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresolveConfig {
+    /// Maximum fixed-point outer rounds across all presolve passes.
+    pub max_rounds: u32,
+    /// Maximum inner passes of continuous activity bound propagation per round.
+    pub activity_passes: u32,
+    /// Maximum average row density (`nnz / live_rows`) permitting degree-2 doubleton chains.
+    pub doubleton_hypersparse_density: usize,
+}
+
+impl Default for PresolveConfig {
+    fn default() -> PresolveConfig {
+        PresolveConfig {
+            max_rounds: 8,
+            activity_passes: 4,
+            doubleton_hypersparse_density: 4,
+        }
+    }
+}
 
 /// Result of running exact LP presolve on a [`model::Model`].
 #[non_exhaustive]
@@ -127,6 +151,8 @@ pub struct RowStats {
     pub redundant_rows: u32,
     /// Number of forcing rows whose implied bound fixings eliminated the row.
     pub forcing_rows: u32,
+    /// Number of continuous variable bound tightenings deduced from row activity.
+    pub activity_tightenings: u32,
 }
 
 /// Column elimination and merge counts gathered during [`presolve`].
@@ -137,6 +163,8 @@ pub struct ColumnStats {
     pub fixed_vars: u32,
     /// Number of unit doubly-free column singletons substituted out of equalities.
     pub free_col_singletons: u32,
+    /// Number of dual or inequality implied-free column singletons substituted out.
+    pub dual_col_singletons: u32,
     /// Number of equality doubleton rows substituted out with exact bound transfer.
     pub doubletons: u32,
     /// Number of parallel or dominated duplicate columns eliminated.
@@ -165,7 +193,9 @@ impl Stats {
             || self.rows.singleton_rows > 0
             || self.rows.redundant_rows > 0
             || self.rows.forcing_rows > 0
+            || self.rows.activity_tightenings > 0
             || self.columns.free_col_singletons > 0
+            || self.columns.dual_col_singletons > 0
             || self.columns.doubletons > 0
             || self.columns.parallel_cols > 0
     }
@@ -180,6 +210,8 @@ pub struct PostsolveStack {
     col_map: Vec<Option<column::Id>>,
     objective_gcd: i128,
     objective_offset: i128,
+    objective_gcds: Vec<i128>,
+    objective_offsets: Vec<i128>,
     steps: Vec<Reduction>,
 }
 
@@ -207,6 +239,16 @@ impl PostsolveStack {
     /// Returns the constant objective offset accumulated from eliminated variables.
     pub fn objective_offset(&self) -> i128 {
         self.objective_offset
+    }
+
+    /// Returns per-objective positive integer divisors factored out during presolve.
+    pub fn objective_gcds(&self) -> &[i128] {
+        &self.objective_gcds
+    }
+
+    /// Returns per-objective constant offsets accumulated from eliminated variables.
+    pub fn objective_offsets(&self) -> &[i128] {
+        &self.objective_offsets
     }
 
     /// Returns the chronological sequence of presolve reductions (reverse to postsolve).
@@ -277,6 +319,42 @@ impl PostsolveStack {
                     let recovered = acc
                         .checked_mul_i128(i128::from(coeff.as_i64()))
                         .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let dst = primals
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)?;
+                    *dst = recovered;
+                }
+                Reduction::SubstitutedScaledCol {
+                    col,
+                    coeff,
+                    rhs,
+                    terms,
+                } => {
+                    let mut acc = value::Value::from_i128(i128::from(*rhs));
+                    for &(other, a) in terms {
+                        let other_slot = usize::try_from(other.get())
+                            .map_err(|_| PostsolveError::InvalidIndex)?;
+                        let x_other = *primals
+                            .get(other_slot)
+                            .ok_or(PostsolveError::InvalidIndex)?;
+                        let term = x_other
+                            .checked_mul_i128(i128::from(a.get()))
+                            .ok_or(PostsolveError::ArithmeticOverflow)?;
+                        acc = acc
+                            .checked_sub(term)
+                            .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    }
+                    let divided = working::div_exact_u64(acc, coeff.unsigned_abs())
+                        .ok_or(PostsolveError::ArithmeticOverflow)?;
+                    let recovered = if *coeff < 0 {
+                        divided
+                            .checked_mul_i128(-1)
+                            .ok_or(PostsolveError::ArithmeticOverflow)?
+                    } else {
+                        divided
+                    };
                     let col_slot =
                         usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
                     let dst = primals
@@ -423,15 +501,26 @@ pub enum Reduction {
         /// Fixed integer value.
         value: i64,
     },
-    /// Unit doubly-free column singleton substituted out of an exact equality row.
+    /// Unit column singleton substituted out of an exact equation or tight inequality.
     SubstitutedCol {
         /// Original eliminated column handle.
         col: column::Id,
         /// Sign of the coefficient on `col` (`+1` or `-1`).
         coeff: UnitSign,
-        /// Right-hand side of the equality row when eliminated.
+        /// Right-hand side of the equation when eliminated.
         rhs: i64,
-        /// Remaining `(col, coeff)` terms of the equality row when eliminated.
+        /// Remaining `(col, coeff)` terms of the equation when eliminated.
+        terms: Vec<(column::Id, term::Coefficient)>,
+    },
+    /// Column singleton substituted out with non-unit nonzero integer coefficient `coeff`.
+    SubstitutedScaledCol {
+        /// Original eliminated column handle.
+        col: column::Id,
+        /// Nonzero integer coefficient on `col`.
+        coeff: i64,
+        /// Right-hand side of the equation when eliminated.
+        rhs: i64,
+        /// Remaining `(col, coeff)` terms of the equation when eliminated.
         terms: Vec<(column::Id, term::Coefficient)>,
     },
     /// Column fixed at a finite bound because a parallel partner dominates it.
@@ -472,28 +561,37 @@ pub enum Reduction {
 
 /// Runs exact `i128` LP presolve over `model`.
 ///
-/// Multi-objective models (`model.objectives() != 1`) are returned unchanged so lexicographic
-/// objective structure is preserved. If any builder limit prevents constructing the reduced model,
-/// presolve fails closed by returning `model` unchanged.
+/// Multi-objective models preserve constraint reductions valid across all lexicographic
+/// objectives while guarding single-objective dual reductions. If any builder limit prevents
+/// constructing the reduced model, presolve fails closed by returning `model` unchanged.
 pub fn presolve(model: &model::Model) -> Outcome {
-    presolve_with_cancel(model, None)
+    presolve_with_config(model, PresolveConfig::default(), None)
 }
 
 /// Runs exact `i128` LP presolve over `model` while cooperatively polling `cancel`.
 ///
-/// Multi-objective models (`model.objectives() != 1`) are returned unchanged so lexicographic
-/// objective structure is preserved. When `cancel` is observed as `true` (relaxed ordering),
-/// stops promptly with [`Outcome::Cancelled`].
+/// Multi-objective models preserve constraint reductions valid across all lexicographic
+/// objectives while guarding single-objective dual reductions. When `cancel` is observed as
+/// `true` (relaxed ordering), stops promptly with [`Outcome::Cancelled`].
 pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&AtomicBool>) -> Outcome {
+    presolve_with_config(model, PresolveConfig::default(), cancel)
+}
+
+/// Runs exact `i128` LP presolve over `model` with explicit [`PresolveConfig`] thresholds.
+pub fn presolve_with_config(
+    model: &model::Model,
+    config: PresolveConfig,
+    cancel: Option<&AtomicBool>,
+) -> Outcome {
     if working::cancel_state(cancel) == working::CancelState::Cancelled {
         return Outcome::Cancelled;
     }
-    if model.objectives() != 1 || model.columns() == 0 || model.rows() == 0 {
+    if model.objectives() == 0 || model.columns() == 0 || model.rows() == 0 {
         return Outcome::Presolved(Box::new(unchanged(model)));
     }
 
     let mut working = working::Working::from_model(model);
-    match working.run(cancel) {
+    match working.run(config, cancel) {
         working::WorkingStatus::Infeasible => return Outcome::Infeasible,
         working::WorkingStatus::Cancelled => return Outcome::Cancelled,
         working::WorkingStatus::Ready => {}
@@ -510,6 +608,7 @@ pub fn presolve_with_cancel(model: &model::Model, cancel: Option<&AtomicBool>) -
 
 fn unchanged(model: &model::Model) -> Presolved {
     let cols = model.columns();
+    let num_objs = usize::try_from(model.objectives()).unwrap_or(1).max(1);
     Presolved {
         model: model.clone(),
         stack: PostsolveStack {
@@ -518,6 +617,8 @@ fn unchanged(model: &model::Model) -> Presolved {
             col_map: (0..cols).map(|slot| Some(column::Id::new(slot))).collect(),
             objective_gcd: 1,
             objective_offset: 0,
+            objective_gcds: vec![1; num_objs],
+            objective_offsets: vec![0; num_objs],
             steps: Vec::new(),
         },
         stats: Stats::default(),
@@ -1037,5 +1138,116 @@ mod tests {
         let mut working = super::working::Working::from_model(&orig);
         let outcome = working.try_substitute_doubleton(0, 1, (0, 1), (1, -1), 2);
         assert_eq!(outcome, super::working::SingletonOutcome::Kept);
+    }
+
+    #[test]
+    fn continuous_activity_propagation_tightens_floor_ceil_and_detects_infeasible() {
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        let y = b.column(fixture::bounds(0, 2)).unwrap();
+        // 3*x + 2*y >= 9 with y <= 2  =>  3*x >= 5 => floor(5/3) = 1 -> tightens x >= 1 while
+        // preserving fractional x = 5/3 if y = 2.
+        b.row(fixture::terms([(x, 3), (y, 2)]), row::Range::AtLeast(9))
+            .unwrap();
+        let (b, _) = b.lp_objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
+        let model = b.build();
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&model) else {
+            panic!("expected presolved");
+        };
+        assert!(presolved.stats().rows.activity_tightenings >= 1);
+        assert_eq!(
+            presolved
+                .reduced_columns()
+                .first()
+                .map(|c| c.bounds.lower()),
+            Some(1)
+        );
+
+        let mut inf_b = builder::Builder::new();
+        let ix = inf_b.column(fixture::bounds(0, 1)).unwrap();
+        let iy = inf_b.column(fixture::bounds(0, 1)).unwrap();
+        // Continuous x <= 1, y <= 1 cannot reach 2*x + 3*y >= 6? Test partial forcing:
+        // 2*x + 3*y >= 4, 2*x + 3*y <= 3 -> directly contradicts or 2*x + 3*y >= 5 and x <= 0?
+        // Actually: x + y <= 1, and 3*x + y >= 4 (max is 3 < 4), wait test 2-row propagation:
+        // R0: x + y <= 1 (actually forces x <= 1), R1: 2*x + 2*y >= 3 -> no, 2-step:
+        // R0: x + 2*y <= 2 (so y <= 1 -> x <= 2), x >= 0, y >= 0, z >= 0;
+        // R1: x + z <= 0 => x <= 0 (via activity on z >= 0 -> x = 0)
+        // R2: x + 2*y >= 3 => since x = 0, y >= 3/2 > 1 -> Infeasible!
+        let iz = inf_b.column(fixture::bounds(0, 5)).unwrap();
+        inf_b
+            .row(fixture::terms([(ix, 1), (iz, 1)]), row::Range::AtMost(0))
+            .unwrap();
+        inf_b
+            .row(fixture::terms([(ix, 2), (iy, 2)]), row::Range::AtLeast(3))
+            .unwrap();
+        let (inf_b, _) = inf_b.lp_objective(fixture::terms([(ix, 1)])).unwrap();
+        assert_eq!(
+            presolve::presolve(&inf_b.build()),
+            presolve::Outcome::Infeasible
+        );
+    }
+
+    #[test]
+    fn inequality_col_singleton_substitutes_and_postsolves_exactly() {
+        let mut b = builder::Builder::new();
+        let x1 = b.column(fixture::bounds(0, 8)).unwrap();
+        let xs = b
+            .steered(
+                fixture::bounds(0, 1_000),
+                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+            )
+            .unwrap();
+        // xs appears only in R0: x1 + xs >= 10, cost 3 on xs (push xs down to 10 - x1).
+        // With x1 <= 8, xs >= 2 >= 0 is implied, and xs has steering upper bound, so R0 and xs
+        // both eliminate and x1 picks x1 = 0, restoring xs = 10, obj = 30.
+        b.row(fixture::terms([(x1, 1), (xs, 1)]), row::Range::AtLeast(10))
+            .unwrap();
+        let (b, _) = b.lp_objective(fixture::terms([(x1, 10), (xs, 3)])).unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        assert_eq!(presolved.stats().columns.dual_col_singletons, 1);
+        assert_eq!(presolved.model().columns(), 0);
+
+        let restored = presolved.stack().restore_dyadic(&[]).unwrap();
+        assert_eq!(restored.first().copied(), Some(value::Value::from_i128(0)));
+        assert_eq!(restored.get(1).copied(), Some(value::Value::from_i128(10)));
+        assert_eq!(presolved.stack().objective_offset(), 30);
+    }
+
+    #[test]
+    fn multi_objective_lexicographic_presolve_preserves_constraint_reductions() {
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 5)).unwrap();
+        let y = b.column(fixture::bounds(0, 5)).unwrap();
+        let free = b
+            .steered(fixture::bounds(-100, 100), column::Steering::BOTH)
+            .unwrap();
+        // free + x + y == 6
+        b.row(
+            fixture::terms([(free, 1), (x, 1), (y, 1)]),
+            row::Range::Equal(6),
+        )
+        .unwrap();
+        // x + y >= 4
+        b.row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(4))
+            .unwrap();
+        let (b, _) = b
+            .objectives([
+                fixture::terms([(free, 2), (x, 3), (y, 5)]),
+                fixture::terms([(free, 1), (x, -1), (y, 2)]),
+            ])
+            .unwrap();
+        let orig = b.build();
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        assert_eq!(presolved.model().objectives(), 2);
+        assert_eq!(presolved.stats().columns.free_col_singletons, 1);
+        assert_eq!(presolved.stack().objective_offsets(), &[12, 6]);
     }
 }

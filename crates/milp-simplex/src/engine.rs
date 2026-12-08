@@ -94,7 +94,14 @@ impl Engine {
     /// Creates a new dual simplex engine over `model` with `settings`, starting from the slack
     /// basis or a lower-triangular crash basis according to `settings.dual.crash`.
     pub fn new(model: Arc<model::Model>, settings: settings::Settings) -> Engine {
-        Engine::over(Problem::new(model, settings.dual.scaling), settings)
+        Engine::over(
+            Problem::new(
+                model,
+                settings.dual.scaling,
+                settings.tolerances.equilibration,
+            ),
+            settings,
+        )
     }
 
     /// Returns the model currently solved by this engine (the built model plus any appended cuts).
@@ -322,10 +329,16 @@ struct Problem {
 }
 
 impl Problem {
-    fn new(model: Arc<model::Model>, mode: settings::Scaling) -> Problem {
+    fn new(
+        model: Arc<model::Model>,
+        mode: settings::Scaling,
+        equilibration: tolerance::Equilibration,
+    ) -> Problem {
         let scaling = match mode {
             settings::Scaling::BoxRow => scale::Scaling::new(&model),
-            settings::Scaling::Equilibrated => scale::Scaling::equilibrated(&model),
+            settings::Scaling::Equilibrated => {
+                scale::Scaling::equilibrated_with(&model, equilibration)
+            }
         };
         Problem {
             model,

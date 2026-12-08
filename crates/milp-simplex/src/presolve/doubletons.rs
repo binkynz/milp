@@ -1,4 +1,9 @@
-//! Free column singleton and equality doubleton presolve substitutions.
+//! Free, dual, and inequality column singleton and equality doubleton presolve substitutions.
+//!
+//! # References
+//!
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use crate::model::{column, term};
 use crate::presolve::{self, working};
@@ -66,92 +71,49 @@ impl working::Working {
             let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
                 continue;
             };
-            let coeff_sign = match a_col {
-                1 => presolve::UnitSign::Plus,
-                -1 => presolve::UnitSign::Minus,
-                _ => continue,
-            };
+            if a_col.abs() != 1 {
+                continue;
+            }
 
             if !col.steering.lower.is_steering() || !col.steering.upper.is_steering() {
-                let mut rest_min = 0_i128;
-                let mut rest_max = 0_i128;
-                let mut rest_lo_freedom = working::SideFreedom::Bounded;
-                let mut rest_hi_freedom = working::SideFreedom::Bounded;
-                let mut rest_ok = true;
-                for &(k, a_k) in &row.entries {
-                    if k == c_u32 {
-                        continue;
-                    }
-                    let Some(k_col) = self.cols.get(k as usize) else {
-                        rest_ok = false;
-                        break;
-                    };
-                    if !k_col.status.is_alive() {
-                        continue;
-                    }
-                    if a_k > 0 {
-                        rest_lo_freedom = rest_lo_freedom.join(k_col.steering.lower);
-                        rest_hi_freedom = rest_hi_freedom.join(k_col.steering.upper);
-                        let (Some(lo_t), Some(hi_t)) = (
-                            i128::from(a_k).checked_mul(i128::from(k_col.lower)),
-                            i128::from(a_k).checked_mul(i128::from(k_col.upper)),
-                        ) else {
-                            rest_ok = false;
-                            break;
-                        };
-                        let (Some(n_min), Some(n_max)) =
-                            (rest_min.checked_add(lo_t), rest_max.checked_add(hi_t))
-                        else {
-                            rest_ok = false;
-                            break;
-                        };
-                        rest_min = n_min;
-                        rest_max = n_max;
-                    } else if a_k < 0 {
-                        rest_lo_freedom = rest_lo_freedom.join(k_col.steering.upper);
-                        rest_hi_freedom = rest_hi_freedom.join(k_col.steering.lower);
-                        let (Some(lo_t), Some(hi_t)) = (
-                            i128::from(a_k).checked_mul(i128::from(k_col.upper)),
-                            i128::from(a_k).checked_mul(i128::from(k_col.lower)),
-                        ) else {
-                            rest_ok = false;
-                            break;
-                        };
-                        let (Some(n_min), Some(n_max)) =
-                            (rest_min.checked_add(lo_t), rest_max.checked_add(hi_t))
-                        else {
-                            rest_ok = false;
-                            break;
-                        };
-                        rest_min = n_min;
-                        rest_max = n_max;
-                    }
-                }
-                if !rest_ok {
+                let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
+                    self.singleton_rest_activity(&row.entries, c_u32)
+                else {
                     continue;
-                }
+                };
                 let rhs_i128 = i128::from(rhs);
-                let (implied_lo, implied_hi) = match a_col {
-                    1 => (
+                let a_i128 = i128::from(a_col);
+                let (implied_lo, implied_hi) = if a_col > 0 {
+                    (
                         rest_hi_freedom.is_bounded()
-                            && rhs_i128
-                                .checked_sub(rest_max)
-                                .is_some_and(|lb| lb >= i128::from(col.lower)),
+                            && rhs_i128.checked_sub(rest_max).is_some_and(|lb| {
+                                a_i128
+                                    .checked_mul(i128::from(col.lower))
+                                    .is_some_and(|bound| lb >= bound)
+                            }),
                         rest_lo_freedom.is_bounded()
-                            && rhs_i128
-                                .checked_sub(rest_min)
-                                .is_some_and(|ub| ub <= i128::from(col.upper)),
-                    ),
-                    _ => (
+                            && rhs_i128.checked_sub(rest_min).is_some_and(|ub| {
+                                a_i128
+                                    .checked_mul(i128::from(col.upper))
+                                    .is_some_and(|bound| ub <= bound)
+                            }),
+                    )
+                } else {
+                    // For a < 0: a * x <= rhs - R_min => (-a)*x >= R_min - rhs.
+                    (
                         rest_lo_freedom.is_bounded()
-                            && rest_min
-                                .checked_sub(rhs_i128)
-                                .is_some_and(|lb| lb >= i128::from(col.lower)),
+                            && rhs_i128.checked_sub(rest_min).is_some_and(|rem| {
+                                a_i128
+                                    .checked_mul(i128::from(col.lower))
+                                    .is_some_and(|bound| rem <= bound)
+                            }),
                         rest_hi_freedom.is_bounded()
-                            && rest_max
-                                .checked_sub(rhs_i128)
-                                .is_some_and(|ub| ub <= i128::from(col.upper)),
-                    ),
+                            && rhs_i128.checked_sub(rest_max).is_some_and(|rem| {
+                                a_i128
+                                    .checked_mul(i128::from(col.upper))
+                                    .is_some_and(|bound| rem >= bound)
+                            }),
+                    )
                 };
                 if (!col.steering.lower.is_steering() && !implied_lo)
                     || (!col.steering.upper.is_steering() && !implied_hi)
@@ -160,77 +122,330 @@ impl working::Working {
                 }
             }
 
-            let Some(scale) = col.cost.checked_mul(i128::from(a_col)) else {
-                continue;
-            };
-            let Some(new_offset) = scale
-                .checked_mul(i128::from(rhs))
-                .and_then(|term| self.obj_offset.checked_add(term))
-            else {
-                continue;
-            };
-
-            let mut cost_updates = Vec::with_capacity(row.entries.len());
-            let mut terms = Vec::with_capacity(row.entries.len().saturating_sub(1));
-            let mut ok = true;
-            for &(k, a_k) in &row.entries {
-                if k == c_u32 {
-                    continue;
-                }
-                let Some(k_col) = self.cols.get(k as usize) else {
-                    ok = false;
-                    break;
-                };
-                if !k_col.status.is_alive() {
-                    continue;
-                }
-                let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
-                    ok = false;
-                    break;
-                };
-                let Some(new_c) = scale
-                    .checked_mul(i128::from(a_k))
-                    .and_then(|sub| k_col.cost.checked_sub(sub))
-                else {
-                    ok = false;
-                    break;
-                };
-                if new_c.abs() > coeff_limit {
-                    ok = false;
-                    break;
-                }
-                cost_updates.push((k as usize, new_c));
-                terms.push((column::Id::new(k), coeff_k));
-            }
-            if !ok {
-                continue;
-            }
-
-            for (k_idx, new_c) in cost_updates {
-                if let Some(slot) = self.cols.get_mut(k_idx) {
-                    slot.cost = new_c;
-                }
-            }
-            if let Some(slot) = self.cols.get_mut(c_idx) {
-                slot.status = working::EntityStatus::Eliminated;
-                slot.cost = 0;
-            }
-            if let Some(row_mut) = self.rows.get_mut(r_u32 as usize) {
-                row_mut.status = working::EntityStatus::Eliminated;
-            }
-            self.obj_offset = new_offset;
-            self.steps.push(presolve::Reduction::SubstitutedCol {
-                col: column::Id::new(c_u32),
-                coeff: coeff_sign,
+            if !self.substitute_col_singleton_across_objectives(
+                c_u32,
+                r_u32,
+                a_col,
                 rhs,
-                terms,
-            });
+                coeff_limit,
+            ) {
+                continue;
+            }
             self.stats.columns.free_col_singletons =
                 self.stats.columns.free_col_singletons.saturating_add(1);
         }
     }
 
-    pub(super) fn eliminate_equality_doubletons(&mut self) -> working::WorkingStatus {
+    pub(super) fn eliminate_inequality_col_singletons(&mut self) {
+        if !self.is_single_objective() {
+            return;
+        }
+        let coeff_limit = i128::from(term::Coefficient::LIMIT);
+        for c_idx in 0..self.cols.len() {
+            let Some(col) = self.cols.get(c_idx).copied() else {
+                continue;
+            };
+            if !col.status.is_alive() {
+                continue;
+            }
+            let Some(row_list) = self.col_rows.get(c_idx) else {
+                continue;
+            };
+            let mut only_row: Option<u32> = None;
+            let mut multiple = false;
+            for &r_u32 in row_list {
+                if self
+                    .rows
+                    .get(r_u32 as usize)
+                    .is_some_and(|r| r.status.is_alive())
+                {
+                    if only_row.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    only_row = Some(r_u32);
+                }
+            }
+            if multiple {
+                continue;
+            }
+            let Some(r_u32) = only_row else {
+                continue;
+            };
+            let Ok(c_u32) = u32::try_from(c_idx) else {
+                continue;
+            };
+            let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
+                continue;
+            };
+            if !row.status.is_alive() || row.lower == row.upper {
+                continue;
+            }
+            let Some(&(_, a_col)) = row.entries.iter().find(|&&(c, _)| c == c_u32) else {
+                continue;
+            };
+            if a_col.abs() != 1 {
+                continue;
+            }
+            let Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom)) =
+                self.singleton_rest_activity(&row.entries, c_u32)
+            else {
+                continue;
+            };
+            let a_i128 = i128::from(a_col);
+
+            let mut applied = false;
+            if col.cost >= 0 {
+                // Push x_col DOWN (tight against row.lower if a > 0, row.upper if a < 0).
+                let target_rhs = if a_col > 0 {
+                    row.lower.filter(|&rhs| {
+                        let lo_implied = col.steering.lower.is_steering()
+                            || (rest_hi_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_max)
+                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                    .is_some_and(|(lb, b)| lb >= b));
+                        let hi_implied = col.steering.upper.is_steering()
+                            || (rest_lo_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_min)
+                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                    .is_some_and(|(ub, b)| ub <= b));
+                        lo_implied && hi_implied
+                    })
+                } else {
+                    row.upper.filter(|&rhs| {
+                        let lo_implied = col.steering.lower.is_steering()
+                            || (rest_lo_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_min)
+                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                    .is_some_and(|(rem, b)| rem <= b));
+                        let hi_implied = col.steering.upper.is_steering()
+                            || (rest_hi_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_max)
+                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                    .is_some_and(|(rem, b)| rem >= b));
+                        lo_implied && hi_implied
+                    })
+                };
+                if let Some(rhs) = target_rhs
+                    && self.substitute_col_singleton_across_objectives(
+                        c_u32,
+                        r_u32,
+                        a_col,
+                        rhs,
+                        coeff_limit,
+                    )
+                {
+                    self.stats.columns.dual_col_singletons =
+                        self.stats.columns.dual_col_singletons.saturating_add(1);
+                    applied = true;
+                }
+            }
+            if !applied && col.cost <= 0 {
+                // Push x_col UP (tight against row.upper if a > 0, row.lower if a < 0).
+                let target_rhs = if a_col > 0 {
+                    row.upper.filter(|&rhs| {
+                        let hi_implied = col.steering.upper.is_steering()
+                            || (rest_lo_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_min)
+                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                    .is_some_and(|(ub, b)| ub <= b));
+                        let lo_implied = col.steering.lower.is_steering()
+                            || (rest_hi_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_max)
+                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                    .is_some_and(|(lb, b)| lb >= b));
+                        hi_implied && lo_implied
+                    })
+                } else {
+                    row.lower.filter(|&rhs| {
+                        let hi_implied = col.steering.upper.is_steering()
+                            || (rest_hi_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_max)
+                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                    .is_some_and(|(rem, b)| rem >= b));
+                        let lo_implied = col.steering.lower.is_steering()
+                            || (rest_lo_freedom.is_bounded()
+                                && i128::from(rhs)
+                                    .checked_sub(rest_min)
+                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                    .is_some_and(|(rem, b)| rem <= b));
+                        hi_implied && lo_implied
+                    })
+                };
+                if let Some(rhs) = target_rhs
+                    && self.substitute_col_singleton_across_objectives(
+                        c_u32,
+                        r_u32,
+                        a_col,
+                        rhs,
+                        coeff_limit,
+                    )
+                {
+                    self.stats.columns.dual_col_singletons =
+                        self.stats.columns.dual_col_singletons.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn singleton_rest_activity(
+        &self,
+        entries: &[(u32, i64)],
+        skip_col: u32,
+    ) -> Option<(i128, i128, working::SideFreedom, working::SideFreedom)> {
+        let mut rest_min = 0_i128;
+        let mut rest_max = 0_i128;
+        let mut rest_lo_freedom = working::SideFreedom::Bounded;
+        let mut rest_hi_freedom = working::SideFreedom::Bounded;
+        for &(k, a_k) in entries {
+            if k == skip_col {
+                continue;
+            }
+            let k_col = self.cols.get(k as usize)?;
+            if !k_col.status.is_alive() {
+                continue;
+            }
+            if a_k > 0 {
+                rest_lo_freedom = rest_lo_freedom.join(k_col.steering.lower);
+                rest_hi_freedom = rest_hi_freedom.join(k_col.steering.upper);
+                let lo_t = i128::from(a_k).checked_mul(i128::from(k_col.lower))?;
+                let hi_t = i128::from(a_k).checked_mul(i128::from(k_col.upper))?;
+                rest_min = rest_min.checked_add(lo_t)?;
+                rest_max = rest_max.checked_add(hi_t)?;
+            } else if a_k < 0 {
+                rest_lo_freedom = rest_lo_freedom.join(k_col.steering.upper);
+                rest_hi_freedom = rest_hi_freedom.join(k_col.steering.lower);
+                let lo_t = i128::from(a_k).checked_mul(i128::from(k_col.upper))?;
+                let hi_t = i128::from(a_k).checked_mul(i128::from(k_col.lower))?;
+                rest_min = rest_min.checked_add(lo_t)?;
+                rest_max = rest_max.checked_add(hi_t)?;
+            }
+        }
+        Some((rest_min, rest_max, rest_lo_freedom, rest_hi_freedom))
+    }
+
+    fn substitute_col_singleton_across_objectives(
+        &mut self,
+        c_u32: u32,
+        r_u32: u32,
+        a_col: i64,
+        rhs: i64,
+        coeff_limit: i128,
+    ) -> bool {
+        let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
+            return false;
+        };
+        let a_i128 = i128::from(a_col);
+        let num_objs = self.num_objectives();
+        let mut obj_scales = Vec::with_capacity(num_objs);
+        let mut obj_new_offsets = Vec::with_capacity(num_objs);
+        for obj_idx in 0..num_objs {
+            let col_cost = self.col_cost(obj_idx, c_u32 as usize);
+            if col_cost % a_i128 != 0 {
+                return false;
+            }
+            let scale = col_cost / a_i128;
+            let cur_offset = if obj_idx == 0 {
+                self.obj_offset
+            } else {
+                self.extra_offsets.get(obj_idx - 1).copied().unwrap_or(0)
+            };
+            let Some(new_offset) = scale
+                .checked_mul(i128::from(rhs))
+                .and_then(|term| cur_offset.checked_add(term))
+            else {
+                return false;
+            };
+            obj_scales.push(scale);
+            obj_new_offsets.push(new_offset);
+        }
+
+        let mut cost_updates: Vec<(usize, usize, i128)> = Vec::new();
+        let mut terms = Vec::with_capacity(row.entries.len().saturating_sub(1));
+        for &(k, a_k) in &row.entries {
+            if k == c_u32 {
+                continue;
+            }
+            let Some(k_col) = self.cols.get(k as usize) else {
+                return false;
+            };
+            if !k_col.status.is_alive() {
+                continue;
+            }
+            let Ok(coeff_k) = term::Coefficient::try_from(a_k) else {
+                return false;
+            };
+            for (obj_idx, &scale) in obj_scales.iter().enumerate() {
+                let k_cost = self.col_cost(obj_idx, k as usize);
+                let Some(new_c) = scale
+                    .checked_mul(i128::from(a_k))
+                    .and_then(|sub| k_cost.checked_sub(sub))
+                else {
+                    return false;
+                };
+                if new_c.abs() > coeff_limit {
+                    return false;
+                }
+                if new_c != k_cost {
+                    cost_updates.push((obj_idx, k as usize, new_c));
+                }
+            }
+            terms.push((column::Id::new(k), coeff_k));
+        }
+
+        for (obj_idx, k_idx, new_c) in cost_updates {
+            self.set_col_cost(obj_idx, k_idx, new_c);
+        }
+        self.zero_col_all_costs(c_u32 as usize);
+        if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
+            slot.status = working::EntityStatus::Eliminated;
+        }
+        if let Some(row_mut) = self.rows.get_mut(r_u32 as usize) {
+            row_mut.status = working::EntityStatus::Eliminated;
+        }
+        if let Some(&first_off) = obj_new_offsets.first() {
+            self.obj_offset = first_off;
+        }
+        for (extra_idx, dst) in self.extra_offsets.iter_mut().enumerate() {
+            if let Some(&off) = obj_new_offsets.get(extra_idx + 1) {
+                *dst = off;
+            }
+        }
+        let reduction = match a_col {
+            1 => presolve::Reduction::SubstitutedCol {
+                col: column::Id::new(c_u32),
+                coeff: presolve::UnitSign::Plus,
+                rhs,
+                terms,
+            },
+            -1 => presolve::Reduction::SubstitutedCol {
+                col: column::Id::new(c_u32),
+                coeff: presolve::UnitSign::Minus,
+                rhs,
+                terms,
+            },
+            other => presolve::Reduction::SubstitutedScaledCol {
+                col: column::Id::new(c_u32),
+                coeff: other,
+                rhs,
+                terms,
+            },
+        };
+        self.steps.push(reduction);
+        true
+    }
+
+    pub(super) fn eliminate_equality_doubletons(
+        &mut self,
+        hypersparse_density: usize,
+    ) -> working::WorkingStatus {
         let total_nnz: usize = self
             .rows
             .iter()
@@ -243,8 +458,9 @@ impl working::Working {
             .filter(|row| row.status.is_alive())
             .count()
             .max(1);
-        // Allow degree-3 doubleton chains only when average row density is hypersparse (<= 4 nnz/row).
-        let max_other_degree: usize = if total_nnz <= live_rows.saturating_mul(4) {
+        // Allow degree-3 doubleton chains only when average row density is hypersparse.
+        let max_other_degree: usize = if total_nnz <= live_rows.saturating_mul(hypersparse_density)
+        {
             2
         } else {
             1

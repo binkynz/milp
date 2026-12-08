@@ -63,13 +63,6 @@ impl Scaling {
         f64::from_bits(biased << 52)
     }
 
-    const EQUILIBRATION_PASSES: usize = 4;
-
-    // If every row's BoxRow-scaled entries span at most 4 binary exponents (placing midpoint
-    // scaled values in [2^-2, 2^3)), the matrix is already well-balanced and needs no
-    // column-shift equilibration.
-    const EQUILIBRATION_SPREAD_THRESHOLD: i32 = 4;
-
     pub(crate) fn new(model: &model::Model) -> Scaling {
         let width = Width::of(model);
         let columns = Columns::new(model, width);
@@ -77,33 +70,26 @@ impl Scaling {
         Scaling::assemble(model, width, columns)
     }
 
-    // Runs four deterministic power-of-two alternating row/column equilibration passes within
-    // box-safe and evaluation-safe column clamps before assembling the scaled matrix.
+    // Runs bounded alternating power-of-two row/column equilibration passes within box-safe and
+    // evaluation-safe column clamps before assembling the scaled matrix.
+    #[cfg(test)]
     pub(crate) fn equilibrated(model: &model::Model) -> Scaling {
+        Scaling::equilibrated_with(model, tolerance::Equilibration::default())
+    }
+
+    pub(crate) fn equilibrated_with(
+        model: &model::Model,
+        config: tolerance::Equilibration,
+    ) -> Scaling {
         let initial_width = Width::of(model);
         let box_cols = Columns::new(model, initial_width);
         let col_count = model.columns();
         let row_count = model.rows();
         let by_row = model.by_row();
 
-        let mut max_spread = 0_i32;
-        for r in 0..row_count {
-            let mut row_bounds: Option<(i32, i32)> = None;
-            if let Some(entries) = by_row.line(r) {
-                for (var, coeff) in entries {
-                    if coeff == 0 {
-                        continue;
-                    }
-                    let mag = Scaling::floor_log2(coeff.unsigned_abs()) + box_cols.exponent(var);
-                    row_bounds =
-                        Some(row_bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
-                }
-            }
-            if let Some((lo, hi)) = row_bounds {
-                max_spread = max_spread.max(hi - lo);
-            }
-        }
-        if max_spread <= Scaling::EQUILIBRATION_SPREAD_THRESHOLD {
+        let max_spread =
+            Scaling::row_exponent_spread(row_count, by_row, |var| box_cols.exponent(var));
+        if max_spread <= config.spread_threshold {
             return Scaling::assemble(model, initial_width, box_cols);
         }
 
@@ -141,13 +127,13 @@ impl Scaling {
                 _ => 0,
             };
             let min_raw = if finite_max > 0 {
-                Scaling::floor_log2(finite_max) - 20
+                Scaling::floor_log2(finite_max) - config.box_slack_bits
             } else {
                 -limit
             };
             let mut floor = min_raw.max(-limit);
             if box_k > 0 {
-                floor = floor.max(box_k.saturating_sub(12));
+                floor = floor.max(box_k.saturating_sub(config.wide_box_margin));
             }
             let floor = floor.min(limit);
             min_k.push(floor);
@@ -155,7 +141,9 @@ impl Scaling {
         }
 
         let mut row_exp = vec![0_i32; rows];
-        for _ in 0..Scaling::EQUILIBRATION_PASSES {
+        let max_passes = config.max_passes.max(config.min_passes);
+        let mut prev_spread = max_spread;
+        for pass in 0..max_passes {
             for r in 0..row_count {
                 let mut bounds: Option<(i32, i32)> = None;
                 if let Some(entries) = by_row.line(r) {
@@ -192,18 +180,33 @@ impl Scaling {
                 }
             }
 
+            let mut changed = false;
             for c in 0..cols {
                 if let (Some((lo, hi)), Some(floor), Some(slot)) = (
                     col_bounds.get(c).copied().flatten(),
                     min_k.get(c).copied(),
                     col_exp.get_mut(c),
                 ) {
-                    *slot = (-(lo + hi + 1).div_euclid(2)).clamp(floor, limit);
+                    let next = (-(lo + hi + 1).div_euclid(2)).clamp(floor, limit);
+                    if next != *slot {
+                        *slot = next;
+                        changed = true;
+                    }
                 }
             }
+
+            let spread = Scaling::row_exponent_spread(row_count, by_row, |var| {
+                col_exp.get(var.slot()).copied().unwrap_or(0)
+            });
+            if pass + 1 >= config.min_passes
+                && (!changed || spread <= config.target_spread || spread >= prev_spread)
+            {
+                break;
+            }
+            prev_spread = spread;
         }
 
-        // Keep `max(row_exp) - least <= 72` so exact bound shifts fit `i128` and
+        // Keep `max(row_exp) - least <= max_row_least_span` so exact bound shifts fit `i128` and
         // `Evaluation::LARGEST_SHIFT` even across lowered-exponent retries.
         let tentative = Columns {
             exponents: col_exp
@@ -218,7 +221,7 @@ impl Scaling {
             .map(|row| Scaling::row_exponents(&tentative, by_row.line(row).into_iter().flatten()).0)
             .max()
             .unwrap_or(0);
-        let safe_floor = (max_row_exp - 72).min(0);
+        let safe_floor = (max_row_exp - config.max_row_least_span).min(0);
         for slot in &mut col_exp {
             *slot = (*slot).max(safe_floor);
         }
@@ -244,6 +247,31 @@ impl Scaling {
             });
 
         Scaling::assemble(model, width, Columns { exponents })
+    }
+
+    fn row_exponent_spread(
+        row_count: u32,
+        by_row: &sparse::Lines<slot::Var, i64>,
+        col_exponent: impl Fn(slot::Var) -> i32,
+    ) -> i32 {
+        let mut max_spread = 0_i32;
+        for r in 0..row_count {
+            let mut row_bounds: Option<(i32, i32)> = None;
+            if let Some(entries) = by_row.line(r) {
+                for (var, coeff) in entries {
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let mag = Scaling::floor_log2(coeff.unsigned_abs()) + col_exponent(var);
+                    row_bounds =
+                        Some(row_bounds.map_or((mag, mag), |(lo, hi)| (lo.min(mag), hi.max(mag))));
+                }
+            }
+            if let Some((lo, hi)) = row_bounds {
+                max_spread = max_spread.max(hi - lo);
+            }
+        }
+        max_spread
     }
 
     fn assemble(model: &model::Model, width: Width, columns: Columns) -> Scaling {
@@ -678,7 +706,7 @@ impl Columns {
 mod tests {
     use std::sync::Arc;
 
-    use crate::engine::{self, basis, settings};
+    use crate::engine::{self, basis, settings, tolerance};
     use crate::index::Key as _;
     use crate::model::{
         row, {builder, fixture},
@@ -1154,5 +1182,42 @@ mod tests {
                 "coeff={coeff}"
             );
         }
+    }
+
+    #[test]
+    fn equilibrated_with_respects_pass_bounds_and_target_spread() {
+        let mut builder = builder::Builder::new();
+        let c0 = builder.column(fixture::bounds(0, 1)).unwrap();
+        let c1 = builder.column(fixture::bounds(0, 1)).unwrap();
+        let c2 = builder.column(fixture::bounds(0, 1)).unwrap();
+        builder
+            .row(
+                fixture::terms([(c0, 1 << 20), (c1, 1 << 10), (c2, 1)]),
+                row::Range::AtMost(1 << 20),
+            )
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(c0, 1 << 10), (c1, 1)]),
+                row::Range::AtMost(1 << 10),
+            )
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(c1, 1 << 10), (c2, 1)]),
+                row::Range::AtMost(1 << 10),
+            )
+            .unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms([(c0, 1), (c1, 1), (c2, 1)]))
+            .unwrap();
+        let built = builder.build();
+        let eq = scale::Scaling::equilibrated_with(&built, tolerance::Equilibration::default());
+        assert!(eq.rows() == 3);
+        let spread = scale::Scaling::row_exponent_spread(built.rows(), built.by_row(), |v| {
+            let factor = eq.column_factor(v);
+            factor.log2().round() as i32
+        });
+        assert!(spread <= 4, "expected spread <= 4, got {spread}");
     }
 }

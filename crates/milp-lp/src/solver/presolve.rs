@@ -316,6 +316,38 @@ fn postsolve_and_verify(
                 let slot = usize::try_from(col.get()).ok()?;
                 *primals.get_mut(slot)? = acc * coeff.as_i64();
             }
+            simplex_presolve::Reduction::SubstitutedScaledCol {
+                col,
+                coeff,
+                rhs,
+                terms,
+            } => {
+                let mut acc = scaled_i64(*rhs, &common_den);
+                for &(other, a) in terms {
+                    let other_slot = usize::try_from(other.get()).ok()?;
+                    let x_other = primals.get(other_slot)?;
+                    if !x_other.is_zero() {
+                        acc -= x_other * a.get();
+                    }
+                }
+                if *coeff < 0 {
+                    acc = -acc;
+                }
+                let k_big = BigInt::from(coeff.unsigned_abs());
+                let slot = usize::try_from(col.get()).ok()?;
+                if (&acc % &k_big).is_zero() {
+                    *primals.get_mut(slot)? = acc / &k_big;
+                } else {
+                    for p in &mut primals {
+                        if !p.is_zero() {
+                            *p *= &k_big;
+                        }
+                    }
+                    common_den *= &k_big;
+                    obj_scale *= &k_big;
+                    *primals.get_mut(slot)? = acc;
+                }
+            }
             simplex_presolve::Reduction::ParallelMerged {
                 col,
                 partner,

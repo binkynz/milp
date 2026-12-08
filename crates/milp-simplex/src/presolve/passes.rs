@@ -1,4 +1,9 @@
-//! Exact integer GCD, fixing, singleton, activity, and parallel column presolve passes.
+//! Exact integer GCD, fixing, singleton, continuous activity propagation, and parallel column presolve passes.
+//!
+//! # References
+//!
+//! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
 use std::num::NonZeroU64;
 
@@ -94,38 +99,51 @@ impl working::Working {
     }
 
     pub(super) fn reduce_objective_gcd(&mut self) {
-        let mut g = 0_u128;
-        for col in &self.cols {
-            if col.status.is_alive() && col.cost != 0 {
-                g = working::gcd_u128(g, col.cost.unsigned_abs());
-                if g == 1 {
-                    return;
+        let num_objs = self.num_objectives();
+        for obj_idx in 0..num_objs {
+            let mut g = 0_u128;
+            for (c_idx, col) in self.cols.iter().enumerate() {
+                if !col.status.is_alive() {
+                    continue;
+                }
+                let cost = self.col_cost(obj_idx, c_idx);
+                if cost != 0 {
+                    g = working::gcd_u128(g, cost.unsigned_abs());
+                    if g == 1 {
+                        break;
+                    }
                 }
             }
-        }
-        if g <= 1 {
-            return;
-        }
-        let Ok(g_i128) = i128::try_from(g) else {
-            return;
-        };
-        let coeff_limit = i128::from(term::Coefficient::LIMIT);
-        let all_fit = self.cols.iter().all(|c| {
-            !c.status.is_alive() || {
-                let q = c.cost / g_i128;
-                q.abs() <= coeff_limit
+            if g <= 1 {
+                continue;
             }
-        });
-        if !all_fit {
-            return;
-        }
-        for col in &mut self.cols {
-            if col.status.is_alive() && col.cost != 0 {
-                col.cost /= g_i128;
+            let Ok(g_i128) = i128::try_from(g) else {
+                continue;
+            };
+            let coeff_limit = i128::from(term::Coefficient::LIMIT);
+            let all_fit = self.cols.iter().enumerate().all(|(c_idx, c)| {
+                !c.status.is_alive() || {
+                    let q = self.col_cost(obj_idx, c_idx) / g_i128;
+                    q.abs() <= coeff_limit
+                }
+            });
+            if !all_fit {
+                continue;
+            }
+            for c_idx in 0..self.cols.len() {
+                let alive = self.cols.get(c_idx).is_some_and(|c| c.status.is_alive());
+                let cost = self.col_cost(obj_idx, c_idx);
+                if alive && cost != 0 {
+                    self.set_col_cost(obj_idx, c_idx, cost / g_i128);
+                }
+            }
+            if obj_idx == 0 {
+                self.obj_gcd = g_i128;
+                self.stats.scaling.objective_gcd = g_i128;
+            } else if let Some(slot) = self.extra_gcds.get_mut(obj_idx - 1) {
+                *slot = g_i128;
             }
         }
-        self.obj_gcd = g_i128;
-        self.stats.scaling.objective_gcd = g_i128;
     }
 
     pub(super) fn fix_initially_fixed_vars(&mut self) -> working::WorkingStatus {
@@ -167,6 +185,17 @@ impl working::Working {
         else {
             return FixOutcome::Skipped;
         };
+        let mut new_extra_offsets = Vec::with_capacity(self.extra_offsets.len());
+        for (extra_idx, &offset) in self.extra_offsets.iter().enumerate() {
+            let cost = self.col_cost(extra_idx + 1, c_slot as usize);
+            let Some(next) = cost
+                .checked_mul(i128::from(val))
+                .and_then(|term| offset.checked_add(term))
+            else {
+                return FixOutcome::Skipped;
+            };
+            new_extra_offsets.push(next);
+        }
 
         let Some(row_list) = self.col_rows.get(c_slot as usize).cloned() else {
             return FixOutcome::Skipped;
@@ -229,11 +258,12 @@ impl working::Working {
                 row.entries.retain(|&(c, _)| c != c_slot);
             }
         }
+        self.zero_col_all_costs(c_slot as usize);
         if let Some(slot) = self.cols.get_mut(c_slot as usize) {
             slot.status = working::EntityStatus::Eliminated;
-            slot.cost = 0;
         }
         self.obj_offset = new_offset;
+        self.extra_offsets = new_extra_offsets;
         match partner {
             Some(p) => {
                 self.steps.push(presolve::Reduction::ParallelFixed {
@@ -483,11 +513,12 @@ impl working::Working {
             let Ok(c_u32) = u32::try_from(c_idx) else {
                 continue;
             };
-            let target = if col.cost > 0 && !col.steering.lower.is_steering() {
+            let eff_cost = self.first_nonzero_cost(c_idx);
+            let target = if eff_cost > 0 && !col.steering.lower.is_steering() {
                 Some(col.lower)
-            } else if col.cost < 0 && !col.steering.upper.is_steering() {
+            } else if eff_cost < 0 && !col.steering.upper.is_steering() {
                 Some(col.upper)
-            } else if col.cost == 0 {
+            } else if eff_cost == 0 {
                 if !col.steering.lower.is_steering() && !col.steering.upper.is_steering() {
                     Some(0_i64.clamp(col.lower, col.upper))
                 } else if !col.steering.lower.is_steering() {
@@ -764,5 +795,302 @@ impl working::Working {
             }
             self.stats.columns.parallel_cols = self.stats.columns.parallel_cols.saturating_add(1);
         }
+    }
+
+    pub(super) fn propagate_activity_bounds(&mut self, max_passes: u32) -> working::WorkingStatus {
+        let div_floor_i128 = |num: i128, den: i128| -> Option<i128> {
+            let q = num.checked_div(den)?;
+            let r = num.checked_rem(den)?;
+            Some(if r < 0 { q.checked_sub(1)? } else { q })
+        };
+        let div_ceil_i128 = |num: i128, den: i128| -> Option<i128> {
+            let q = num.checked_div(den)?;
+            let r = num.checked_rem(den)?;
+            Some(if r > 0 { q.checked_add(1)? } else { q })
+        };
+
+        for _pass in 0..max_passes {
+            let mut changed = false;
+            for r_idx in 0..self.rows.len() {
+                let (row_lo, row_hi, entries) = {
+                    let Some(row) = self.rows.get(r_idx) else {
+                        continue;
+                    };
+                    if !row.status.is_alive()
+                        || row.entries.is_empty()
+                        || (row.lower.is_none() && row.upper.is_none())
+                    {
+                        continue;
+                    }
+                    (row.lower, row.upper, row.entries.clone())
+                };
+
+                let mut free_lo_count = 0_u32;
+                let mut free_hi_count = 0_u32;
+                let mut sum_lo = 0_i128;
+                let mut sum_hi = 0_i128;
+                let mut overflow_lo = false;
+                let mut overflow_hi = false;
+
+                for &(c_u32, a) in &entries {
+                    let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                        overflow_lo = true;
+                        overflow_hi = true;
+                        break;
+                    };
+                    if !col.status.is_alive() || a == 0 {
+                        continue;
+                    }
+                    let a_i128 = i128::from(a);
+                    let (lo_side, lo_val, hi_side, hi_val) = if a > 0 {
+                        (
+                            col.steering.lower.is_steering(),
+                            col.lower,
+                            col.steering.upper.is_steering(),
+                            col.upper,
+                        )
+                    } else {
+                        (
+                            col.steering.upper.is_steering(),
+                            col.upper,
+                            col.steering.lower.is_steering(),
+                            col.lower,
+                        )
+                    };
+                    if lo_side {
+                        free_lo_count = free_lo_count.saturating_add(1);
+                    } else if !overflow_lo {
+                        match a_i128
+                            .checked_mul(i128::from(lo_val))
+                            .and_then(|term| sum_lo.checked_add(term))
+                        {
+                            Some(next) => sum_lo = next,
+                            None => overflow_lo = true,
+                        }
+                    }
+                    if hi_side {
+                        free_hi_count = free_hi_count.saturating_add(1);
+                    } else if !overflow_hi {
+                        match a_i128
+                            .checked_mul(i128::from(hi_val))
+                            .and_then(|term| sum_hi.checked_add(term))
+                        {
+                            Some(next) => sum_hi = next,
+                            None => overflow_hi = true,
+                        }
+                    }
+                }
+
+                if row_lo.is_some() && !overflow_hi && free_hi_count <= 1 {
+                    let lo_rhs = i128::from(row_lo.unwrap_or(0));
+                    for &(c_u32, a) in &entries {
+                        if a == 0 {
+                            continue;
+                        }
+                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                            continue;
+                        };
+                        if !col.status.is_alive() {
+                            continue;
+                        }
+                        let is_free_hi = (a > 0 && col.steering.upper.is_steering())
+                            || (a < 0 && col.steering.lower.is_steering());
+                        if free_hi_count == 1 && !is_free_hi {
+                            continue;
+                        }
+                        let rest_max = if is_free_hi {
+                            sum_hi
+                        } else {
+                            let hi_val = if a > 0 { col.upper } else { col.lower };
+                            let Some(contrib) = i128::from(a).checked_mul(i128::from(hi_val))
+                            else {
+                                continue;
+                            };
+                            let Some(rest) = sum_hi.checked_sub(contrib) else {
+                                continue;
+                            };
+                            rest
+                        };
+                        let Some(rem) = lo_rhs.checked_sub(rest_max) else {
+                            continue;
+                        };
+                        let mut updated = col;
+                        let mut col_changed = false;
+                        if a > 0 {
+                            let a_i128 = i128::from(a);
+                            if !col.steering.upper.is_steering()
+                                && a_i128
+                                    .checked_mul(i128::from(col.upper))
+                                    .is_some_and(|max_term| rem > max_term)
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if !col.steering.lower.is_steering()
+                                && let Some(cand) = div_floor_i128(rem, a_i128)
+                                && column::Bounds::admits(cand)
+                                && let Ok(cand_i64) = i64::try_from(cand)
+                                && cand_i64 > col.lower
+                            {
+                                updated.lower = cand_i64;
+                                col_changed = true;
+                            }
+                        } else {
+                            let Some(a_abs) = i128::from(a).checked_neg() else {
+                                continue;
+                            };
+                            if !col.steering.lower.is_steering()
+                                && i128::from(a)
+                                    .checked_mul(i128::from(col.lower))
+                                    .is_some_and(|max_term| rem > max_term)
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if !col.steering.upper.is_steering()
+                                && let Some(neg_rem) = rem.checked_neg()
+                                && let Some(cand) = div_ceil_i128(neg_rem, a_abs)
+                                && column::Bounds::admits(cand)
+                                && let Ok(cand_i64) = i64::try_from(cand)
+                                && cand_i64 < col.upper
+                            {
+                                updated.upper = cand_i64;
+                                col_changed = true;
+                            }
+                        }
+                        if col_changed {
+                            if !updated.steering.lower.is_steering()
+                                && !updated.steering.upper.is_steering()
+                                && updated.lower > updated.upper
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if doubletons::keep_steered_strict(&mut updated)
+                                == working::StrictBounds::Infeasible
+                            {
+                                continue;
+                            }
+                            if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
+                                *slot = updated;
+                            }
+                            self.stats.rows.activity_tightenings =
+                                self.stats.rows.activity_tightenings.saturating_add(1);
+                            changed = true;
+                            if !updated.steering.lower.is_steering()
+                                && !updated.steering.upper.is_steering()
+                                && updated.lower == updated.upper
+                            {
+                                let _ = self.try_fix_var(c_u32, updated.lower, None);
+                            }
+                        }
+                    }
+                }
+
+                if row_hi.is_some() && !overflow_lo && free_lo_count <= 1 {
+                    let hi_rhs = i128::from(row_hi.unwrap_or(0));
+                    for &(c_u32, a) in &entries {
+                        if a == 0 {
+                            continue;
+                        }
+                        let Some(col) = self.cols.get(c_u32 as usize).copied() else {
+                            continue;
+                        };
+                        if !col.status.is_alive() {
+                            continue;
+                        }
+                        let is_free_lo = (a > 0 && col.steering.lower.is_steering())
+                            || (a < 0 && col.steering.upper.is_steering());
+                        if free_lo_count == 1 && !is_free_lo {
+                            continue;
+                        }
+                        let rest_min = if is_free_lo {
+                            sum_lo
+                        } else {
+                            let lo_val = if a > 0 { col.lower } else { col.upper };
+                            let Some(contrib) = i128::from(a).checked_mul(i128::from(lo_val))
+                            else {
+                                continue;
+                            };
+                            let Some(rest) = sum_lo.checked_sub(contrib) else {
+                                continue;
+                            };
+                            rest
+                        };
+                        let Some(rem) = hi_rhs.checked_sub(rest_min) else {
+                            continue;
+                        };
+                        let mut updated = col;
+                        let mut col_changed = false;
+                        if a > 0 {
+                            let a_i128 = i128::from(a);
+                            if !col.steering.lower.is_steering()
+                                && a_i128
+                                    .checked_mul(i128::from(col.lower))
+                                    .is_some_and(|min_term| rem < min_term)
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if !col.steering.upper.is_steering()
+                                && let Some(cand) = div_ceil_i128(rem, a_i128)
+                                && column::Bounds::admits(cand)
+                                && let Ok(cand_i64) = i64::try_from(cand)
+                                && cand_i64 < col.upper
+                            {
+                                updated.upper = cand_i64;
+                                col_changed = true;
+                            }
+                        } else {
+                            let Some(a_abs) = i128::from(a).checked_neg() else {
+                                continue;
+                            };
+                            if !col.steering.upper.is_steering()
+                                && i128::from(a)
+                                    .checked_mul(i128::from(col.upper))
+                                    .is_some_and(|min_term| rem < min_term)
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if !col.steering.lower.is_steering()
+                                && let Some(neg_rem) = rem.checked_neg()
+                                && let Some(cand) = div_floor_i128(neg_rem, a_abs)
+                                && column::Bounds::admits(cand)
+                                && let Ok(cand_i64) = i64::try_from(cand)
+                                && cand_i64 > col.lower
+                            {
+                                updated.lower = cand_i64;
+                                col_changed = true;
+                            }
+                        }
+                        if col_changed {
+                            if !updated.steering.lower.is_steering()
+                                && !updated.steering.upper.is_steering()
+                                && updated.lower > updated.upper
+                            {
+                                return working::WorkingStatus::Infeasible;
+                            }
+                            if doubletons::keep_steered_strict(&mut updated)
+                                == working::StrictBounds::Infeasible
+                            {
+                                continue;
+                            }
+                            if let Some(slot) = self.cols.get_mut(c_u32 as usize) {
+                                *slot = updated;
+                            }
+                            self.stats.rows.activity_tightenings =
+                                self.stats.rows.activity_tightenings.saturating_add(1);
+                            changed = true;
+                            if !updated.steering.lower.is_steering()
+                                && !updated.steering.upper.is_steering()
+                                && updated.lower == updated.upper
+                            {
+                                let _ = self.try_fix_var(c_u32, updated.lower, None);
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        working::WorkingStatus::Ready
     }
 }

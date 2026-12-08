@@ -86,6 +86,7 @@ impl Rebuilt {
             engine::Problem::new(
                 Arc::new(model.compacted(&kept)),
                 old.spec.settings.dual.scaling,
+                old.spec.settings.tolerances.equilibration,
             )
         };
         let renumbering = row::Renumbering::new(&kept);
