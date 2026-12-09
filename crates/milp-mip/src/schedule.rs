@@ -52,6 +52,14 @@ pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
 
+/// Minimum unfixed integer column count triggering the fast pre-LP constructive tier (`64`).
+pub(crate) const PRE_LP_MIN_FREE_INTEGERS: usize = 64;
+/// Minimum deterministic work cap for the fast pre-LP constructive tier (`8_192`).
+pub(crate) const PRE_LP_FAST_WORK_FLOOR: u64 = 8_192;
+/// Maximum deterministic work cap for the fast pre-LP constructive tier (`65_536`).
+pub(crate) const PRE_LP_FAST_WORK_CAP: u64 = 65_536;
+/// Default `HeuristicManager` budget ceiling for `SetCover` (`262_144`).
+pub(crate) const SET_COVER_BUDGET_CAP: u64 = 262_144;
 /// Maximum raw work cap allocated to pre-LP lock fixing (`1_048_576`).
 pub(crate) const PRE_LP_LOCK_FIXING_CAP: u64 = 1_048_576;
 /// Minimum raw work cap allocated to partial lock-fixing child sub-MIP (`65_536`).
@@ -550,6 +558,36 @@ pub fn select_effective_execution(
         exec::Execution::Inline
     } else {
         execution.clone()
+    }
+}
+
+/// Counts unfixed integer columns in `problem`.
+#[must_use]
+pub fn free_integer_count(problem: &problem::MipProblem) -> usize {
+    problem
+        .columns()
+        .iter()
+        .filter(|(_, col)| {
+            col.integrality() == milp_core::model::column::Integrality::Integer
+                && !matches!(
+                    (col.lower(), col.upper()),
+                    (milp_core::model::column::Side::Finite(l), milp_core::model::column::Side::Finite(u)) if l >= u
+                )
+        })
+        .count()
+}
+
+/// Computes the deterministic fast pre-LP constructive cap `(nnz * 8).clamp(8_192, 65_536)`,
+/// strictly independent of work limits and wall clock.
+#[must_use]
+pub const fn fast_pre_lp_cap(nnz: u64) -> u64 {
+    let scaled = nnz.saturating_mul(8);
+    if scaled < PRE_LP_FAST_WORK_FLOOR {
+        PRE_LP_FAST_WORK_FLOOR
+    } else if scaled > PRE_LP_FAST_WORK_CAP {
+        PRE_LP_FAST_WORK_CAP
+    } else {
+        scaled
     }
 }
 

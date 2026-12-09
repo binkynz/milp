@@ -2322,3 +2322,99 @@ fn repeated_exact_hold_lowering_with_level_placeholder_and_tie_is_idempotent() {
         out_bare.witnesses.incumbent.as_ref().unwrap().exact_tie
     );
 }
+
+#[test]
+fn scale_fractional_hold_row_factors_gcd_before_denom_multiplication() {
+    // 1. Continuous level with coeff = 3 * 2^44, offset = 1, limit = 7/4 (rem = 3/4):
+    // factoring common_d = gcd(3 * 2^44, 3) = 3 BEFORE multiplying by q = 4 yields (2^46)*x <= 1,
+    // staying within COEFFICIENT_LIMIT instead of overflowing 3 * 2^46.
+    let mut b_cont = builder::Builder::new();
+    let x = b_cont
+        .add_column(column::Column::new(
+            domain::Bounds::new(0, 10).unwrap(),
+            column::Integrality::Continuous,
+        ))
+        .unwrap();
+    let hold_row = b_cont
+        .add_row(row::Row::at_most(
+            vec![(x, 3 * (1_i64 << 44))],
+            30 * (1_i64 << 44),
+            row::Origin::Level(level::Id::new(0)),
+        ))
+        .unwrap();
+    let obj0 = b_cont.objective(vec![(x, 3 * (1_i64 << 44))]).unwrap();
+    let l0 = b_cont
+        .level(level::Level::new(
+            obj0,
+            1,
+            None,
+            level::Rule::Exact,
+            Some(hold_row),
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let obj1 = b_cont.objective(vec![(x, 1)]).unwrap();
+    b_cont
+        .level(level::Level::new(
+            obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let prob_cont = b_cont.build();
+
+    let lowered_cont = holds::apply_exact_holds_to_problem(
+        &prob_cont,
+        &[(l0, number::Rational::new(7, 4).unwrap())],
+    )
+    .expect("GCD reduction before denom multiplication must prevent COEFFICIENT_LIMIT overflow");
+    assert_eq!(lowered_cont.rows().len(), prob_cont.rows().len());
+    let updated = lowered_cont.rows().get(hold_row).unwrap();
+    assert_eq!(updated.terms(), &[(x, 1_i64 << 46)]);
+    assert_eq!(updated.bounds(), (None, Some(1)));
+
+    // 2. Integer-only unfixed terms with grid=None and fractional limit 15/2:
+    // 4*a + 8*b <= 15/2 factors gcd(4, 8)=4 and floors to a + 2*b <= 1 without q=2 scaling.
+    let mut b_int = builder::Builder::new();
+    let a = b_int
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let b_var = b_int
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let int_obj0 = b_int.objective(vec![(a, 4), (b_var, 8)]).unwrap();
+    let int_l0 = b_int
+        .level(level::Level::new(
+            int_obj0,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let int_obj1 = b_int.objective(vec![(a, -1)]).unwrap();
+    b_int
+        .level(level::Level::new(
+            int_obj1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let prob_int = b_int.build();
+
+    let lowered_int = holds::apply_exact_holds_to_problem(
+        &prob_int,
+        &[(int_l0, number::Rational::new(15, 2).unwrap())],
+    )
+    .unwrap();
+    let added = lowered_int.rows().iter().last().unwrap().1;
+    assert_eq!(added.terms(), &[(a, 1), (b_var, 2)]);
+    assert_eq!(added.bounds(), (None, Some(1)));
+}

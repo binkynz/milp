@@ -424,6 +424,26 @@ struct PropStackFrame {
     val: i64,
     tightened_side: domain::Side,
     mark: propagation::activity::ActivityMark,
+    undo_len: usize,
+}
+
+fn record_val(vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, slot: usize, next: i64) {
+    if let Some(cell) = vals.get_mut(slot)
+        && *cell != next
+    {
+        undo_log.push((slot, *cell));
+        *cell = next;
+    }
+}
+
+fn rollback_vals(vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, target_len: usize) {
+    while undo_log.len() > target_len {
+        if let Some((slot, old)) = undo_log.pop()
+            && let Some(cell) = vals.get_mut(slot)
+        {
+            *cell = old;
+        }
+    }
 }
 
 fn tighten_col_complement(
@@ -466,6 +486,7 @@ fn run_prop_fixing_order(
         .collect();
     let mut backtracks = 0_u32;
     let mut stack: Vec<PropStackFrame> = Vec::new();
+    let mut undo_log: Vec<(usize, i64)> = Vec::new();
     let mut pos = 0_usize;
 
     while pos < ordered.len() {
@@ -482,9 +503,7 @@ fn run_prop_fixing_order(
         let lo = lo_ep.finite().unwrap_or(-domain::BOUND_LIMIT);
         let hi = hi_ep.finite().unwrap_or(domain::BOUND_LIMIT);
         if lo == hi {
-            if let Some(cell) = vals.get_mut(col_id.slot()) {
-                *cell = lo;
-            }
+            record_val(vals, &mut undo_log, col_id.slot(), lo);
             pos = pos.saturating_add(1);
             continue;
         }
@@ -518,21 +537,21 @@ fn run_prop_fixing_order(
             }
         };
         let mark = prop.mark();
+        let undo_len = undo_log.len();
         let tightened_side = if pref == lo {
             domain::Side::Lower
         } else {
             domain::Side::Upper
         };
         if tighten_col_value(&mut prop, col_id, pref, frame.clock_mut()) {
-            if let Some(cell) = vals.get_mut(col_id.slot()) {
-                *cell = pref;
-            }
+            record_val(vals, &mut undo_log, col_id.slot(), pref);
             stack.push(PropStackFrame {
                 pos,
                 col: col_id,
                 val: pref,
                 tightened_side,
                 mark,
+                undo_len,
             });
             pos = pos.saturating_add(1);
             continue;
@@ -547,6 +566,7 @@ fn run_prop_fixing_order(
             let mut unwound = false;
             while let Some(prev) = stack.pop() {
                 prop.undo(prev.mark);
+                rollback_vals(vals, &mut undo_log, prev.undo_len);
                 if frame.is_expired() || clock::CancelToken::flag_cancelled(cancel) {
                     break;
                 }
@@ -568,9 +588,7 @@ fn run_prop_fixing_order(
             }
             break;
         }
-        if let Some(cell) = vals.get_mut(col_id.slot()) {
-            *cell = pref;
-        }
+        record_val(vals, &mut undo_log, col_id.slot(), pref);
         pos = pos.saturating_add(1);
     }
 
@@ -601,4 +619,89 @@ fn run_prop_fixing_order(
         .collect();
 
     (None, fixed)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::model::{builder, column, level, row};
+    use milp_lp::structure;
+
+    use crate::node::candidate;
+    use crate::primal::{self, lock_fixing};
+
+    #[test]
+    fn lock_fixing_backtrack_restores_vals_and_finds_forced_assignment() {
+        // Construct a binary chain where fixing `a = 0` fails down the chain (`a = 0 => b = 1`,
+        // `c = 0 => b = 0`), forcing `run_prop_fixing_order` to pop stack frames, restore `vals`,
+        // flip `a = 1`, and verify zero violated rows.
+        let mut mb = builder::Builder::new();
+        let a = mb.add_column(column::Column::binary().unwrap()).unwrap();
+        let b = mb.add_column(column::Column::binary().unwrap()).unwrap();
+        let c = mb.add_column(column::Column::binary().unwrap()).unwrap();
+        let d = mb.add_column(column::Column::binary().unwrap()).unwrap();
+        let e = mb.add_column(column::Column::binary().unwrap()).unwrap();
+        // Only valid solution has a = 1, b = 1, c = 1, d = 0, e = 1:
+        // b + a >= 1 (if a = 0 then b = 1)
+        mb.add_row(row::Row::at_least(
+            vec![(a, 1), (b, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        // b - a <= 0 (if a = 0 then b = 0 -> contradicts above unless a = 1)
+        mb.add_row(row::Row::at_most(
+            vec![(b, 1), (a, -1)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        // Enforce c >= 1 and d <= 0 and a + c + e >= 3, b + d == 1.
+        mb.add_row(row::Row::at_least(
+            vec![(a, 1), (c, 1), (e, 1)],
+            3,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+        mb.add_row(row::Row::equal(
+            vec![(b, 1), (d, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(3)),
+        ))
+        .unwrap();
+        // Positive objective costs prefer 0 initially, triggering backtrack when `a = 0` fails.
+        let obj = mb
+            .objective(vec![(a, 5), (b, 4), (c, 3), (d, 2), (e, 1)])
+            .unwrap();
+        mb.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = mb.build();
+        let store = structure::Structure::new();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(100_000);
+
+        let out = lock_fixing::lock_fixing_detailed(
+            &problem,
+            &store,
+            level::Id::new(0),
+            &[],
+            &mut frame,
+            None,
+        );
+        let lock_fixing::LockFixingOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
+            pt,
+        )) = out
+        else {
+            panic!("expected feasible candidate after backtrack, got {out:?}");
+        };
+        assert_eq!(primal::count_violated_rows(&problem, pt.values()), 0);
+        assert_eq!(pt.values(), &[1, 1, 1, 0, 1]);
+    }
 }

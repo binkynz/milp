@@ -19,7 +19,7 @@ use milp_lp::solver as lp_solver;
 
 use crate::metrics;
 use crate::node::{candidate, eval, state};
-use crate::primal::{self, jump, lock_fixing, neighborhood, submip};
+use crate::primal::{self, jump, lock_fixing, neighborhood, set_cover, submip};
 use crate::schedule::{self, heuristics};
 use crate::solve::{self, barrier, commit, epoch_exec, level_state, root_tasks};
 
@@ -59,16 +59,24 @@ pub(crate) fn run_pre_lp_first_point(
     let rt = &mut slot.state.runtime;
     let mut limit_frame = rt.clock.push_frame(rem_budget.unwrap_or(u64::MAX / 2));
 
+    let problem = &st.shared.ctx.problems.problem;
+    let structure_store = &st.shared.ctx.problems.structure;
+    let active_level = st.shared.ctx.objective.active_level;
+    let is_large = schedule::is_large_mip(problem);
+    let fast_cap = schedule::fast_pre_lp_cap(nnz);
     let grain = cfg.control.work.slice.grain.get();
-    let lock_budget = nnz
-        .saturating_mul(6)
-        .clamp(grain.saturating_mul(2), schedule::PRE_LP_LOCK_FIXING_CAP);
+    let lock_budget = if is_large {
+        nnz.saturating_mul(6)
+            .clamp(grain.saturating_mul(2), schedule::PRE_LP_LOCK_FIXING_CAP)
+    } else {
+        fast_cap
+    };
     let (lock_res, lock_spent) = {
         let mut frame = limit_frame.push_frame(lock_budget);
         let res = lock_fixing::lock_fixing_detailed(
-            &st.shared.ctx.problems.problem,
-            &st.shared.ctx.problems.structure,
-            st.shared.ctx.objective.active_level,
+            problem,
+            structure_store,
+            active_level,
             &bounds,
             &mut frame,
             cancel_atomic,
@@ -92,91 +100,123 @@ pub(crate) fn run_pre_lp_first_point(
                 fixed,
                 free_integers,
             } => {
-                let mut sub_found = None;
-                let mut sub_used = 0_u64;
-                let mut sub_lp_used = 0_u64;
-                if free_integers > 0
-                    && fixed.len().saturating_mul(2) >= free_integers
-                    && !fixed.is_empty()
-                {
-                    let keep = fixed.len().min(free_integers.div_ceil(2));
-                    if let Some(prefix) = fixed.get(..keep) {
-                        let fspec = neighborhood::NeighborhoodSpec::new(
-                            &st.shared.ctx.problems.problem,
-                            st.shared.ctx.objective.active_level,
+                if !is_large {
+                    let rem_fast = fast_cap.saturating_sub(lock_spent);
+                    if rem_fast > 0
+                        && !limit_frame.is_expired()
+                        && !clock::CancelToken::flag_cancelled(cancel_atomic)
+                    {
+                        let sc_req = set_cover::SetCoverRequest::new(
+                            problem,
+                            structure_store,
+                            active_level,
                             &bounds,
-                            submip::SubMipKind::Fixing,
                         )
-                        .with_fixed_assignments(Some(prefix));
-                        let child_budget = nnz
-                            .saturating_mul(8)
-                            .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::PRE_LP_SUBMIP_CAP);
-                        let sub_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
-                        let sub_out = submip::SubMipRunner::new().run_inline(
-                            &fspec,
-                            cfg,
-                            child_budget,
-                            limit_frame.clock_mut(),
-                            cancel_atomic,
-                        );
-                        let (_, sub_lp) = sub_mark.finish(limit_frame.clock_mut());
-                        sub_lp_used = sub_lp;
-                        sub_used = match sub_out {
-                            submip::SubMipStepOutcome::Found { values, spent_raw } => {
-                                sub_found =
-                                    Some(candidate::CandidatePoint::ReducedRational(values));
-                                spent_raw
-                            }
-                            submip::SubMipStepOutcome::Yielded { spent_raw }
-                            | submip::SubMipStepOutcome::Infeasible { spent_raw }
-                            | submip::SubMipStepOutcome::Exhausted { spent_raw }
-                            | submip::SubMipStepOutcome::Cancelled { spent_raw } => spent_raw,
-                        };
+                        .with_cancel(cancel_atomic);
+                        let mut sc_rng =
+                            clock::DeterministicRng::new(0x5E7C_07E2, 0, 0, clock::WorkerId::MAIN);
+                        let mut frame = limit_frame.push_frame(rem_fast);
+                        let sc_out =
+                            set_cover::SetCover::new().run(&sc_req, &mut sc_rng, &mut frame);
+                        let sp = frame.finish();
+                        (sc_out, sp, None, 0_u64, 0_u64)
+                    } else {
+                        (primal::LpFreeOutcome::NoPoint, 0_u64, None, 0_u64, 0_u64)
                     }
-                }
-                if let Some(cand) = sub_found {
-                    (
-                        primal::LpFreeOutcome::Candidate(cand),
-                        0_u64,
-                        None,
-                        sub_used,
-                        sub_lp_used,
-                    )
-                } else if limit_frame.is_expired() {
-                    (
-                        primal::LpFreeOutcome::NoPoint,
-                        0_u64,
-                        None,
-                        sub_used,
-                        sub_lp_used,
-                    )
                 } else {
-                    let jump_cfg = jump::JumpConfig {
-                        idle_limit: nnz.saturating_mul(64).clamp(
-                            schedule::PRE_LP_JUMP_IDLE_MIN,
-                            schedule::PRE_LP_JUMP_IDLE_MAX,
-                        ),
-                        sample: 25,
-                        ..jump::JumpConfig::default()
-                    };
-                    let freq = jump::JumpRequest::new(
-                        &st.shared.ctx.problems.problem,
-                        st.shared.ctx.objective.active_level,
-                        &bounds,
-                        &seed_vals,
-                        jump_cfg,
-                    )
-                    .with_cancel(cancel_atomic);
-                    let budget = nnz
-                        .saturating_mul(16)
-                        .clamp(grain.saturating_mul(2), schedule::PRE_LP_WALK_WORK_CAP);
-                    let mut frame = limit_frame.push_frame(budget);
-                    let out = jump::FeasibilityJump::new().run(&freq, &mut rt.rng, &mut frame);
-                    let sp = frame.finish();
-                    (out, sp, None, sub_used, sub_lp_used)
+                    let mut sub_found = None;
+                    let mut sub_used = 0_u64;
+                    let mut sub_lp_used = 0_u64;
+                    if free_integers > 0
+                        && fixed.len().saturating_mul(2) >= free_integers
+                        && !fixed.is_empty()
+                    {
+                        let keep = fixed.len().min(free_integers.div_ceil(2));
+                        if let Some(prefix) = fixed.get(..keep) {
+                            let fspec = neighborhood::NeighborhoodSpec::new(
+                                problem,
+                                active_level,
+                                &bounds,
+                                submip::SubMipKind::Fixing,
+                            )
+                            .with_fixed_assignments(Some(prefix));
+                            let child_budget = nnz
+                                .saturating_mul(8)
+                                .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::PRE_LP_SUBMIP_CAP);
+                            let sub_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
+                            let sub_out = submip::SubMipRunner::new().run_inline(
+                                &fspec,
+                                cfg,
+                                child_budget,
+                                limit_frame.clock_mut(),
+                                cancel_atomic,
+                            );
+                            let (_, sub_lp) = sub_mark.finish(limit_frame.clock_mut());
+                            sub_lp_used = sub_lp;
+                            sub_used = match sub_out {
+                                submip::SubMipStepOutcome::Found { values, spent_raw } => {
+                                    sub_found =
+                                        Some(candidate::CandidatePoint::ReducedRational(values));
+                                    spent_raw
+                                }
+                                submip::SubMipStepOutcome::Yielded { spent_raw }
+                                | submip::SubMipStepOutcome::Infeasible { spent_raw }
+                                | submip::SubMipStepOutcome::Exhausted { spent_raw }
+                                | submip::SubMipStepOutcome::Cancelled { spent_raw } => spent_raw,
+                            };
+                        }
+                    }
+                    if let Some(cand) = sub_found {
+                        (
+                            primal::LpFreeOutcome::Candidate(cand),
+                            0_u64,
+                            None,
+                            sub_used,
+                            sub_lp_used,
+                        )
+                    } else if limit_frame.is_expired() {
+                        (
+                            primal::LpFreeOutcome::NoPoint,
+                            0_u64,
+                            None,
+                            sub_used,
+                            sub_lp_used,
+                        )
+                    } else {
+                        let jump_cfg = jump::JumpConfig {
+                            idle_limit: nnz.saturating_mul(64).clamp(
+                                schedule::PRE_LP_JUMP_IDLE_MIN,
+                                schedule::PRE_LP_JUMP_IDLE_MAX,
+                            ),
+                            sample: 25,
+                            ..jump::JumpConfig::default()
+                        };
+                        let freq = jump::JumpRequest::new(
+                            problem,
+                            active_level,
+                            &bounds,
+                            &seed_vals,
+                            jump_cfg,
+                        )
+                        .with_cancel(cancel_atomic);
+                        let budget = nnz
+                            .saturating_mul(16)
+                            .clamp(grain.saturating_mul(2), schedule::PRE_LP_WALK_WORK_CAP);
+                        let mut frame = limit_frame.push_frame(budget);
+                        let out = jump::FeasibilityJump::new().run(&freq, &mut rt.rng, &mut frame);
+                        let sp = frame.finish();
+                        (out, sp, None, sub_used, sub_lp_used)
+                    }
                 }
             }
         }
+    };
+    let eval_cap = if is_large {
+        schedule::PRE_LP_EVAL_CAP
+    } else {
+        fast_cap
+            .saturating_mul(2)
+            .max(schedule::PRE_LP_FAST_WORK_FLOOR)
     };
     let mut found = sub_inc_opt;
     let mut eval_spent = 0_u64;
@@ -185,7 +225,7 @@ pub(crate) fn run_pre_lp_first_point(
         && !limit_frame.is_expired()
     {
         let eval_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
-        let mut frame = limit_frame.push_frame(schedule::PRE_LP_EVAL_CAP);
+        let mut frame = limit_frame.push_frame(eval_cap);
         let piv_lim = lp_solver::PivotLimit::new(schedule::PRE_LP_EVAL_PIVOTS);
         let eval_res = eval::evaluate_candidate_with_limit(
             &st.shared.ctx,

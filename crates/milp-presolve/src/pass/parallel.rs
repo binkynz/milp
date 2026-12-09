@@ -149,7 +149,7 @@ fn eligible_column(
     col_slot: u32,
     col_idx: usize,
 ) -> bool {
-    if working.is_eliminated(col_slot) {
+    if working.is_eliminated(col_slot) || working.has_live_indicator_column(col_slot) {
         return false;
     }
     let guard = working.guards.protected.column(col_idx);
@@ -520,6 +520,8 @@ fn commit_pair(
         into: head_id,
         upper: col_upper,
     });
+    working.retire_indicators_for_column(col_slot);
+    working.retire_indicators_for_column(head_slot);
     working.mark_column_dirty(head_slot);
 
     true

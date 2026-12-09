@@ -22,7 +22,8 @@ use crate::emit;
 use crate::outcome;
 use crate::pass;
 use crate::pass::{
-    coefficient, dominated, dual_fix, parallel, parallel_row, probe as pass_probe, substitute,
+    coefficient, dominated, dual_fix, indicator, parallel, parallel_row, probe as pass_probe,
+    substitute,
 };
 use crate::record;
 use crate::replay;
@@ -142,6 +143,7 @@ impl Presolve {
                     ys.spec_for(scheduler::PassKind::EmptyColumns),
                     ys.spec_for(scheduler::PassKind::RowGcd),
                     ys.spec_for(scheduler::PassKind::ImpliedIntegers),
+                    ys.spec_for(scheduler::PassKind::Indicators),
                     ys.spec_for(scheduler::PassKind::CoefficientStrengthen),
                     ys.spec_for(scheduler::PassKind::ParallelRows),
                     ys.spec_for(scheduler::PassKind::CliqueExtract),
@@ -260,7 +262,33 @@ impl Presolve {
 
             let trigger_state = pass::ScanTrigger::scan(&working::Primal::new(&working));
 
-            // 3. Coefficient tightening & parallel rows.
+            // 3. Indicator resolution, complementary binary-pair tightening, coefficient tightening, and parallel rows.
+            if (!working.matrix.indicators.is_empty()
+                || (settings.strengthen == settings::StrengthenMode::On
+                    && trigger_state.binaries == pass::BinaryPresence::Present))
+                && scheduler.begin_pass(scheduler::PassKind::Indicators, round_enforce)
+            {
+                let res = indicator::run(&mut working, settings.strengthen, scheduler, cancel);
+                let throttled = scheduler.is_pass_throttled();
+                scheduler.end_pass();
+                match res {
+                    Err(c) => return infeasible_outcome(problem, &working, c, rounds_done),
+                    Ok(false) => {
+                        if !throttled || !scheduler.poll().is_continue() {
+                            if scheduler.poll().cause() == Some(scheduler::StopCause::WorkLimit)
+                                && has_journaled_reductions(&working)
+                            {
+                                hit_work_limit = true;
+                                break;
+                            }
+                            return stopped_outcome(problem, &working, rounds_done, scheduler);
+                        }
+                    }
+                    Ok(true) => {}
+                }
+            }
+
+            let trigger_state = pass::ScanTrigger::scan(&working::Primal::new(&working));
             if settings.strengthen == settings::StrengthenMode::On
                 && trigger_state.binaries == pass::BinaryPresence::Present
                 && scheduler.begin_pass(scheduler::PassKind::CoefficientStrengthen, round_enforce)
@@ -721,6 +749,7 @@ impl Presolve {
             && populated.cliques.records().is_empty()
             && populated.implications.records().is_empty()
             && populated.vubs.iter().next().is_none()
+            && populated.gub_links.records().is_empty()
         {
             return outcome::Outcome::Unchanged(counts);
         }
@@ -835,7 +864,9 @@ pub(crate) fn tally_counts(
     counts.work.entries = working.journal.log.work;
     for rec in &working.journal.log.records {
         match rec {
-            record::Record::Tightened { .. } | record::Record::CliqueTightened { .. } => {
+            record::Record::Tightened { .. }
+            | record::Record::CliqueTightened { .. }
+            | record::Record::ComplementaryTightened { .. } => {
                 counts.columns.tightened = counts.columns.tightened.saturating_add(1);
             }
             record::Record::ProbedTightened { .. } => {
@@ -895,6 +926,9 @@ pub(crate) fn tally_counts(
             record::Record::RowRemoved { .. }
             | record::Record::CliqueRowRemoved { .. }
             | record::Record::Joined { .. } => {}
+            record::Record::ComplementaryBranchEliminated { .. } => {
+                counts.columns.fixed = counts.columns.fixed.saturating_add(1);
+            }
         }
     }
 

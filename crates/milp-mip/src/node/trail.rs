@@ -38,6 +38,15 @@ pub enum TrailReason {
         /// Propagating problem row.
         row: row::Id,
     },
+    /// Generalized upper bound single-choice propagation pairing `row` and `clique_row`.
+    GubPropagation {
+        /// Linear GUB constraint row.
+        row: row::Id,
+        /// Optional backing clique row.
+        clique_row: Option<row::Id>,
+        /// Index into level [`milp_lp::structure::tables::GubLinks`].
+        link_index: u32,
+    },
     /// Unit or 2-watched-literal propagation from learned clause `id`.
     Clause {
         /// Propagating conflict clause.
@@ -172,21 +181,59 @@ pub enum TightenOutcome {
     Empty,
 }
 
-/// Reversible worker-local domain trail with exact [`TrailReason`] justifications.
+const NO_TRAIL_ENTRY: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SideTrailMeta {
+    head: u32,
+    depth: u32,
+    reason: TrailReason,
+    sym_taint: bool,
+}
+
+impl Default for SideTrailMeta {
+    fn default() -> Self {
+        Self {
+            head: NO_TRAIL_ENTRY,
+            depth: 0,
+            reason: TrailReason::Root,
+            sym_taint: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ColumnTrailMeta {
+    lower: SideTrailMeta,
+    upper: SideTrailMeta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SymMinRecord {
+    entry_idx: usize,
+    min_depth: u32,
+}
+
+/// Reversible worker-local domain trail with exact [`TrailReason`] justifications and `O(1)`
+/// column-indexed bound-origin metadata.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomainTrail {
     boxes: Vec<domain::Bounds>,
     origins: Vec<BoxOrigin>,
     entries: Vec<TrailEntry>,
+    prev_side_meta: Vec<SideTrailMeta>,
+    col_meta: Vec<ColumnTrailMeta>,
+    sym_min_depths: Vec<SymMinRecord>,
 }
 
 impl DomainTrail {
     /// Initializes a domain trail from `problem`'s column domains (steered if free).
     #[must_use]
     pub fn from_problem(problem: &problem::MipProblem) -> Self {
-        let mut boxes = Vec::with_capacity(problem.columns().len());
-        let mut origins = Vec::with_capacity(problem.columns().len());
+        let num_cols = problem.columns().len();
+        let mut boxes = Vec::with_capacity(num_cols);
+        let mut origins = Vec::with_capacity(num_cols);
         for (_, col) in problem.columns().iter() {
             let (lo, lo_orig) = match col.lower() {
                 column::Side::Finite(v) => (domain::Endpoint::Finite(v), BoundOrigin::Exact),
@@ -204,17 +251,24 @@ impl DomainTrail {
             boxes,
             origins,
             entries: Vec::new(),
+            prev_side_meta: Vec::new(),
+            col_meta: vec![ColumnTrailMeta::default(); num_cols],
+            sym_min_depths: Vec::new(),
         }
     }
 
     /// Initializes a domain trail directly from explicit column `boxes` (all marked exact).
     #[must_use]
     pub fn from_bounds(boxes: Vec<domain::Bounds>) -> Self {
-        let origins = vec![BoxOrigin::EXACT; boxes.len()];
+        let num_cols = boxes.len();
+        let origins = vec![BoxOrigin::EXACT; num_cols];
         Self {
             boxes,
             origins,
             entries: Vec::new(),
+            prev_side_meta: Vec::new(),
+            col_meta: vec![ColumnTrailMeta::default(); num_cols],
+            sym_min_depths: Vec::new(),
         }
     }
 
@@ -258,6 +312,80 @@ impl DomainTrail {
         &self.boxes
     }
 
+    /// Returns all exact-vs-steered origin pairs as a slice indexed by column slot.
+    #[must_use]
+    pub fn all_origins(&self) -> &[BoxOrigin] {
+        &self.origins
+    }
+
+    /// Returns the decision depth of the latest lower-bound tightening on `col` (`0` if root).
+    #[must_use]
+    pub fn lower_depth(&self, col: column::Id) -> u32 {
+        self.col_meta.get(col.slot()).map_or(0, |m| m.lower.depth)
+    }
+
+    /// Returns the [`TrailReason`] of the latest lower-bound tightening on `col` (`Root` if none).
+    #[must_use]
+    pub fn lower_reason(&self, col: column::Id) -> TrailReason {
+        self.col_meta
+            .get(col.slot())
+            .map_or(TrailReason::Root, |m| m.lower.reason)
+    }
+
+    /// Returns the decision depth of the latest upper-bound tightening on `col` (`0` if root).
+    #[must_use]
+    pub fn upper_depth(&self, col: column::Id) -> u32 {
+        self.col_meta.get(col.slot()).map_or(0, |m| m.upper.depth)
+    }
+
+    /// Returns the [`TrailReason`] of the latest upper-bound tightening on `col` (`Root` if none).
+    #[must_use]
+    pub fn upper_reason(&self, col: column::Id) -> TrailReason {
+        self.col_meta
+            .get(col.slot())
+            .map_or(TrailReason::Root, |m| m.upper.reason)
+    }
+
+    /// Returns the earliest decision depth on the trail at which a symmetry or order deduction
+    /// occurred, or `None` if no symmetry deduction is active.
+    #[must_use]
+    pub fn earliest_symmetry_depth(&self) -> Option<u32> {
+        self.sym_min_depths.last().map(|rec| rec.min_depth)
+    }
+
+    /// Returns `true` when `col`'s active bound on `side` was deduced by symmetry or depends on
+    /// propagations at or below the earliest symmetry decision depth.
+    #[must_use]
+    pub fn is_side_tainted(&self, col: column::Id, side: domain::Side) -> bool {
+        let Some(meta) = self.col_meta.get(col.slot()) else {
+            return false;
+        };
+        let side_meta = match side {
+            domain::Side::Lower => meta.lower,
+            domain::Side::Upper => meta.upper,
+        };
+        if side_meta.head == NO_TRAIL_ENTRY {
+            return false;
+        }
+        if side_meta.sym_taint {
+            return true;
+        }
+        self.earliest_symmetry_depth().is_some_and(|sym_d| {
+            side_meta.depth >= sym_d
+                && !matches!(
+                    side_meta.reason,
+                    TrailReason::Root | TrailReason::Branch | TrailReason::GlobalFixing
+                )
+        })
+    }
+
+    /// Returns `true` when either bound side of `col` is tainted by symmetry.
+    #[must_use]
+    pub fn is_sym_tainted(&self, col: column::Id) -> bool {
+        self.is_side_tainted(col, domain::Side::Lower)
+            || self.is_side_tainted(col, domain::Side::Upper)
+    }
+
     /// Returns all recorded trail entries in chronological order.
     #[must_use]
     pub fn entries(&self) -> &[TrailEntry] {
@@ -275,15 +403,40 @@ impl DomainTrail {
     /// Undoes all tightenings back to `mark`.
     pub fn undo(&mut self, mark: TrailMark) {
         while self.entries.len() > mark.len {
-            if let Some(entry) = self.entries.pop() {
-                if let Some(slot) = self.boxes.get_mut(entry.column.slot()) {
-                    *slot = entry.previous;
-                }
-                if let Some(slot) = self.origins.get_mut(entry.column.slot()) {
-                    *slot = entry.previous_origin;
+            let Some(entry) = self.entries.pop() else {
+                break;
+            };
+            let prev_meta = self.prev_side_meta.pop().unwrap_or_default();
+            if let Some(slot) = self.boxes.get_mut(entry.column.slot()) {
+                *slot = entry.previous;
+            }
+            if let Some(slot) = self.origins.get_mut(entry.column.slot()) {
+                *slot = entry.previous_origin;
+            }
+            if let Some(meta) = self.col_meta.get_mut(entry.column.slot()) {
+                let side_meta = match entry.side {
+                    domain::Side::Lower => &mut meta.lower,
+                    domain::Side::Upper => &mut meta.upper,
+                };
+                *side_meta = prev_meta;
+                if prev_meta.head == NO_TRAIL_ENTRY {
+                    debug_assert_eq!(side_meta.depth, 0);
+                    debug_assert_eq!(side_meta.reason, TrailReason::Root);
+                    debug_assert!(!side_meta.sym_taint);
+                } else if let Some(prev_entry) = self.entries.get(prev_meta.head as usize) {
+                    debug_assert_eq!(side_meta.depth, prev_entry.depth);
+                    debug_assert_eq!(side_meta.reason, prev_entry.reason);
                 }
             }
         }
+        while self
+            .sym_min_depths
+            .last()
+            .is_some_and(|rec| rec.entry_idx >= self.entries.len())
+        {
+            self.sym_min_depths.pop();
+        }
+        debug_assert_eq!(self.entries.len(), self.prev_side_meta.len());
     }
 
     /// Tightens `col`'s `side` to `value`, recording `reason`, `depth`, and `validity`.
@@ -332,11 +485,44 @@ impl DomainTrail {
         let Ok(next) = domain::Bounds::new(new_lo, new_hi) else {
             return TightenOutcome::Empty;
         };
+        let entry_idx = self.entries.len();
+        let Ok(head_u32) = u32::try_from(entry_idx) else {
+            return TightenOutcome::Unchanged;
+        };
+        if head_u32 == NO_TRAIL_ENTRY {
+            return TightenOutcome::Unchanged;
+        }
         if let Some(slot) = self.boxes.get_mut(col.slot()) {
             *slot = next;
         }
         if let Some(slot) = self.origins.get_mut(col.slot()) {
             *slot = next_origin;
+        }
+        if matches!(reason, TrailReason::Symmetry | TrailReason::Order) {
+            let next_min = self
+                .sym_min_depths
+                .last()
+                .map_or(depth, |rec| rec.min_depth.min(depth));
+            self.sym_min_depths.push(SymMinRecord {
+                entry_idx,
+                min_depth: next_min,
+            });
+        }
+        let sym_taint = is_sym_reason_or_depth(reason, depth, self.earliest_symmetry_depth());
+        if let Some(meta) = self.col_meta.get_mut(col.slot()) {
+            let side_meta = match side {
+                domain::Side::Lower => &mut meta.lower,
+                domain::Side::Upper => &mut meta.upper,
+            };
+            self.prev_side_meta.push(*side_meta);
+            *side_meta = SideTrailMeta {
+                head: head_u32,
+                depth,
+                reason,
+                sym_taint,
+            };
+        } else {
+            self.prev_side_meta.push(SideTrailMeta::default());
         }
         self.entries.push(
             TrailEntry::new(
@@ -353,8 +539,91 @@ impl DomainTrail {
             )
             .with_previous_origin(cur_origin),
         );
+        debug_assert_eq!(self.entries.len(), self.prev_side_meta.len());
 
         TightenOutcome::Tightened
+    }
+
+    /// Returns the unique trail entry that first established `(col, side) >=/<= val` in `O(1)`
+    /// expected time via the column-indexed per-side chain.
+    pub(crate) fn establishing_entry(
+        &self,
+        col: column::Id,
+        side: domain::Side,
+        val: i64,
+    ) -> Option<&TrailEntry> {
+        let meta = self.col_meta.get(col.slot())?;
+        let side_meta = match side {
+            domain::Side::Lower => meta.lower,
+            domain::Side::Upper => meta.upper,
+        };
+        let mut cur_head = side_meta.head;
+        while cur_head != NO_TRAIL_ENTRY {
+            let idx = cur_head as usize;
+            let entry = self.entries.get(idx)?;
+            if entry_establishes(entry, val) {
+                return Some(entry);
+            }
+            let met_after = match entry.side {
+                domain::Side::Lower => entry.new_value >= val,
+                domain::Side::Upper => entry.new_value <= val,
+            };
+            if !met_after {
+                return None;
+            }
+            cur_head = self
+                .prev_side_meta
+                .get(idx)
+                .map_or(NO_TRAIL_ENTRY, |m| m.head);
+        }
+
+        None
+    }
+
+    /// Returns the decision depth at which `(col, side)` first achieved `val` (`0` if root).
+    #[must_use]
+    pub(crate) fn premise_depth(&self, col: column::Id, side: domain::Side, val: i64) -> u32 {
+        self.establishing_entry(col, side, val)
+            .map_or(0, |entry| entry.depth)
+    }
+}
+
+pub(crate) const fn entry_establishes(entry: &TrailEntry, val: i64) -> bool {
+    let met_before = match entry.side {
+        domain::Side::Lower => {
+            matches!(entry.previous_origin.lower, BoundOrigin::Exact)
+                && entry.previous.lower() >= val
+        }
+        domain::Side::Upper => {
+            matches!(entry.previous_origin.upper, BoundOrigin::Exact)
+                && entry.previous.upper() <= val
+        }
+    };
+    let met_after = match entry.side {
+        domain::Side::Lower => entry.new_value >= val,
+        domain::Side::Upper => entry.new_value <= val,
+    };
+
+    !met_before && met_after
+}
+
+pub(crate) const fn is_sym_reason_or_depth(
+    reason: TrailReason,
+    depth: u32,
+    earliest_sym_depth: Option<u32>,
+) -> bool {
+    if matches!(reason, TrailReason::Symmetry | TrailReason::Order) {
+        return true;
+    }
+    match earliest_sym_depth {
+        Some(sym_d) => {
+            depth >= sym_d
+                && !matches!(
+                    reason,
+                    TrailReason::Root | TrailReason::Branch | TrailReason::GlobalFixing
+                )
+        }
+        None => false,
     }
 }
 
@@ -497,4 +766,233 @@ pub fn normalize_disjunction(lits: Vec<Literal>) -> Option<Vec<Literal>> {
     out.sort();
 
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use milp_core::domain;
+    use milp_core::model::{column, row};
+    use milp_core::space::{node as space_node, validity};
+
+    use crate::node::trail;
+
+    fn ref_earliest_sym_depth(entries: &[trail::TrailEntry]) -> Option<u32> {
+        entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.reason,
+                    trail::TrailReason::Symmetry | trail::TrailReason::Order
+                )
+            })
+            .map(|e| e.depth)
+            .min()
+    }
+
+    fn ref_latest_side(
+        entries: &[trail::TrailEntry],
+        col: column::Id,
+        side: domain::Side,
+        earliest_sym: Option<u32>,
+    ) -> (u32, trail::TrailReason, bool) {
+        match entries.iter().rfind(|e| e.column == col && e.side == side) {
+            Some(e) => (
+                e.depth,
+                e.reason,
+                trail::is_sym_reason_or_depth(e.reason, e.depth, earliest_sym),
+            ),
+            None => (0, trail::TrailReason::Root, false),
+        }
+    }
+
+    fn ref_premise_depth(
+        entries: &[trail::TrailEntry],
+        col: column::Id,
+        side: domain::Side,
+        val: i64,
+    ) -> u32 {
+        entries
+            .iter()
+            .find(|e| e.column == col && e.side == side && trail::entry_establishes(e, val))
+            .map_or(0, |e| e.depth)
+    }
+
+    fn assert_trail_meta_matches_reference(tr: &trail::DomainTrail) {
+        let entries = tr.entries();
+        let ref_sym = ref_earliest_sym_depth(entries);
+        assert_eq!(tr.earliest_symmetry_depth(), ref_sym);
+
+        for slot in 0..tr.num_columns() {
+            let col = column::Id::new(u32::try_from(slot).unwrap());
+            let (ld, lr, lt) = ref_latest_side(entries, col, domain::Side::Lower, ref_sym);
+            let (ud, ur, ut) = ref_latest_side(entries, col, domain::Side::Upper, ref_sym);
+            assert_eq!(tr.lower_depth(col), ld);
+            assert_eq!(tr.lower_reason(col), lr);
+            assert_eq!(tr.upper_depth(col), ud);
+            assert_eq!(tr.upper_reason(col), ur);
+            assert_eq!(tr.is_side_tainted(col, domain::Side::Lower), lt);
+            assert_eq!(tr.is_side_tainted(col, domain::Side::Upper), ut);
+            assert_eq!(tr.is_sym_tainted(col), lt || ut);
+
+            if let Some(b) = tr.bounds(col) {
+                for probe in [
+                    b.lower().saturating_sub(1),
+                    b.lower(),
+                    (b.lower() + b.upper()) / 2,
+                    b.upper(),
+                    b.upper().saturating_add(1),
+                ] {
+                    assert_eq!(
+                        tr.premise_depth(col, domain::Side::Lower, probe),
+                        ref_premise_depth(entries, col, domain::Side::Lower, probe)
+                    );
+                    assert_eq!(
+                        tr.premise_depth(col, domain::Side::Upper, probe),
+                        ref_premise_depth(entries, col, domain::Side::Upper, probe)
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StepOp {
+        Tighten {
+            col: u32,
+            upper: bool,
+            val: i64,
+            depth: u32,
+            reason_kind: u8,
+        },
+        Mark,
+        PopMark,
+    }
+
+    fn step_strategy() -> impl Strategy<Value = StepOp> {
+        prop_oneof![
+            4 => (0_u32..5, any::<bool>(), -10_i64..=10, 0_u32..=6, 0_u8..7).prop_map(
+                |(col, upper, val, depth, reason_kind)| StepOp::Tighten {
+                    col,
+                    upper,
+                    val,
+                    depth,
+                    reason_kind,
+                },
+            ),
+            1 => Just(StepOp::Mark),
+            1 => Just(StepOp::PopMark),
+        ]
+    }
+
+    fn reason_from_tag(tag: u8) -> trail::TrailReason {
+        match tag % 7 {
+            0 => trail::TrailReason::Branch,
+            1 => trail::TrailReason::Propagation {
+                row: row::Id::new(1),
+            },
+            2 => trail::TrailReason::Clause {
+                id: trail::ClauseId::new(2),
+            },
+            3 => trail::TrailReason::Symmetry,
+            4 => trail::TrailReason::Order,
+            5 => trail::TrailReason::GlobalFixing,
+            _ => trail::TrailReason::StrongProbe,
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ColRefMeta {
+        lo_depth: u32,
+        lo_reason: trail::TrailReason,
+        hi_depth: u32,
+        hi_reason: trail::TrailReason,
+        sym: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RefStepSnapshot {
+        bounds: Vec<domain::Bounds>,
+        meta: Vec<ColRefMeta>,
+    }
+
+    proptest! {
+        #[test]
+        fn trail_metadata_matches_reference_across_pushes_and_backtracks(
+            ops in prop::collection::vec(step_strategy(), 1..80)
+        ) {
+            let boxes = vec![domain::Bounds::new(-10, 10).unwrap(); 5];
+            let mut tr = trail::DomainTrail::from_bounds(boxes);
+            let mut marks: Vec<trail::TrailMark> = vec![tr.mark()];
+            let mut snapshots: Vec<RefStepSnapshot> = Vec::new();
+
+            let capture = |t: &trail::DomainTrail| {
+                let meta = (0..t.num_columns())
+                    .map(|s| {
+                        let col = column::Id::new(u32::try_from(s).unwrap());
+                        ColRefMeta {
+                            lo_depth: t.lower_depth(col),
+                            lo_reason: t.lower_reason(col),
+                            hi_depth: t.upper_depth(col),
+                            hi_reason: t.upper_reason(col),
+                            sym: t.is_sym_tainted(col),
+                        }
+                    })
+                    .collect();
+                RefStepSnapshot {
+                    bounds: t.all_bounds().to_vec(),
+                    meta,
+                }
+            };
+            snapshots.push(capture(&tr));
+
+            for op in ops {
+                match op {
+                    StepOp::Tighten { col, upper, val, depth, reason_kind } => {
+                        let side = if upper { domain::Side::Upper } else { domain::Side::Lower };
+                        let _ = tr.tighten(
+                            column::Id::new(col),
+                            side,
+                            val,
+                            depth,
+                            reason_from_tag(reason_kind),
+                            validity::Validity::below(space_node::NodeId::new(0, 0)),
+                        );
+                    }
+                    StepOp::Mark => {
+                        marks.push(tr.mark());
+                        snapshots.push(capture(&tr));
+                    }
+                    StepOp::PopMark => {
+                        if marks.len() > 1 {
+                            let mark = marks.pop().unwrap();
+                            let expected = snapshots.pop().unwrap();
+                            tr.undo(mark);
+                            prop_assert_eq!(capture(&tr), expected);
+                        }
+                    }
+                }
+                assert_trail_meta_matches_reference(&tr);
+            }
+
+            // Backtrack all the way to root mark.
+            let root_mark = marks.first().copied().unwrap();
+            let root_snap = snapshots.first().cloned().unwrap();
+            tr.undo(root_mark);
+            prop_assert_eq!(capture(&tr), root_snap);
+            assert_trail_meta_matches_reference(&tr);
+            prop_assert_eq!(
+                trail::TightenOutcome::Unchanged,
+                tr.tighten(
+                    column::Id::new(0),
+                    domain::Side::Lower,
+                    -10,
+                    0,
+                    trail::TrailReason::Root,
+                    validity::Validity::below(space_node::NodeId::new(0, 0)),
+                )
+            );
+        }
+    }
 }

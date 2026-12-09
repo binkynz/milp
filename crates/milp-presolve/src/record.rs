@@ -203,6 +203,36 @@ pub enum Record {
         /// Partner gate row carrying the combined constraint.
         into: row::Id,
     },
+    /// Column bound narrowed across both binary branches of two complementary constraints on
+    /// `(binary, column)`.
+    ComplementaryTightened {
+        /// Column whose bound was narrowed.
+        column: column::Id,
+        /// Which side of the column's bounds was tightened.
+        side: domain::Side,
+        /// New bound value adopted.
+        value: i64,
+        /// Binary column evaluated across `0` and `1`.
+        binary: column::Id,
+        /// First constraint row relating `binary` and `column`.
+        first: row::Id,
+        /// Second constraint row relating `binary` and `column`.
+        second: row::Id,
+    },
+    /// Binary column fixed to `surviving` because `1 - surviving` yields contradictory implied
+    /// bounds on `partner` under `(first, second)`.
+    ComplementaryBranchEliminated {
+        /// Binary column fixed to its unique feasible value.
+        binary: column::Id,
+        /// Surviving feasible binary value (`0` or `1`).
+        surviving: i64,
+        /// Partner column whose implied bounds contradicted on the eliminated branch.
+        partner: column::Id,
+        /// First constraint row relating `binary` and `partner`.
+        first: row::Id,
+        /// Second constraint row relating `binary` and `partner`.
+        second: row::Id,
+    },
 }
 
 /// Justification for fixing a column to a single value during presolve.

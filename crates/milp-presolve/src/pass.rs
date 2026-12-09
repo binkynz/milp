@@ -12,6 +12,7 @@
 pub(crate) mod coefficient;
 pub(crate) mod dominated;
 pub(crate) mod dual_fix;
+pub(crate) mod indicator;
 pub(crate) mod parallel;
 pub(crate) mod parallel_row;
 pub(crate) mod probe;

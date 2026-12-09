@@ -930,3 +930,443 @@ fn conflict_clause_propagation_uses_true_asserting_decision_level() {
     assert_eq!(y_entry.depth, 1);
     assert_eq!(y_entry.reason, trail::TrailReason::Clause { id: bin_id });
 }
+
+#[test]
+fn gub_propagation_resolves_continuous_epigraph_to_binary_conflict_clause() {
+    use milp_lp::structure::{self, graph, tables};
+
+    let mut b = builder::Builder::new();
+    let z = b
+        .add_column(column::Column::bounded(0, 100, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let c0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let c1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let eo_row = b
+        .add_row(row::Row::equal(
+            vec![(x0, 1), (x1, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+    let gub_row = b
+        .add_row(row::Row::at_least(
+            vec![(z, 1), (x0, -10), (x1, -25)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+    let clash_row = b
+        .add_row(row::Row::at_most(
+            vec![(z, 1), (c0, 10), (c1, 10)],
+            30,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+    let obj = b.objective(vec![(z, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let mut st = structure::Structure::new();
+    st.gub_links.insert(tables::GubLink::new(
+        (gub_row, Some(eo_row)),
+        (z, 1),
+        (Some(0), None),
+        graph::CliqueSense::ExactlyOne,
+        vec![
+            tables::GubTerm::new(
+                graph::BinaryLiteral::new(x0, graph::LiteralPolarity::Positive),
+                10,
+            ),
+            tables::GubTerm::new(
+                graph::BinaryLiteral::new(x1, graph::LiteralPolarity::Positive),
+                25,
+            ),
+        ],
+        problem.validity(),
+    ));
+
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    // Depth 1: c0 >= 1; Depth 2: x0 <= 0 -> GUB propagation sets z >= 25 (continuous), c1 >= 1 causes clash_row conflict (25 + 10 + 10 > 30).
+    tr.tighten(
+        c0,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        c1,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        x0,
+        domain::Side::Upper,
+        0,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        z,
+        domain::Side::Lower,
+        25,
+        2,
+        trail::TrailReason::GubPropagation {
+            row: gub_row,
+            clique_row: Some(eo_row),
+            link_index: 0,
+        },
+        problem.validity(),
+    );
+
+    let mut store = conflict::ConflictClauseStore::default();
+    let res = learn::ConflictAnalyzer::resolve_1uip_in(
+        learn::ResolutionContext::new(&problem, &tr, Some(&st)),
+        learn::ConflictSeed::Row(clash_row),
+        2,
+        level::Id::new(0),
+        &mut store,
+        &BTreeSet::new(),
+    );
+    assert!(
+        res.learned_clause.is_some(),
+        "continuous z tightened via GUB propagation must resolve cleanly to binary premises"
+    );
+    let cid = res.learned_clause.unwrap();
+    let learned = store.get(cid).unwrap();
+    assert!(learned.literals.iter().all(|lit| lit.column != z));
+    assert!(learned.literals.iter().any(|lit| lit.column == x0));
+}
+
+#[test]
+fn csr_tombstone_compaction_and_separate_lower_upper_watches() {
+    let mut b = builder::Builder::new();
+    let c0 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let c1 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let c2 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let c3 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let c4 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let c5 = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let obj = b.objective(vec![(c0, 1)]).unwrap();
+    let l0 = b
+        .level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    let l1 = b
+        .level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let problem = b.build();
+
+    let mut store = conflict::ConflictClauseStore::default();
+    let at_l0 = level::View::new(l0, level::Position::Earlier).at_cutoff();
+
+    // Insert 10 level-0 clauses that will be evicted, plus 10 global clauses.
+    for k in 0..10_i64 {
+        let _ = store
+            .insert_with_lbd(
+                vec![
+                    trail::Literal::new(c2, domain::Side::Upper, k),
+                    trail::Literal::new(c3, domain::Side::Lower, 9 - k),
+                ],
+                2,
+                at_l0,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+    }
+    for k in 0..9_i64 {
+        let _ = store
+            .insert_with_lbd(
+                vec![
+                    trail::Literal::new(c4, domain::Side::Upper, k),
+                    trail::Literal::new(c5, domain::Side::Lower, 10 - k),
+                ],
+                2,
+                problem.validity(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+    }
+    // 4-literal global clause containing BOTH sides of c0:
+    // (c0 <= 1) OR (c0 >= 5) OR (c1 <= 0) OR (c2 >= 8).
+    let multi_id = store
+        .insert_with_lbd(
+            vec![
+                trail::Literal::new(c0, domain::Side::Upper, 1),
+                trail::Literal::new(c0, domain::Side::Lower, 5),
+                trail::Literal::new(c1, domain::Side::Upper, 0),
+                trail::Literal::new(c2, domain::Side::Lower, 8),
+            ],
+            2,
+            problem.validity(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    assert_eq!(store.clause_count(), 20);
+
+    // Dropping level 0 removes 10/20 = 50% clauses, triggering deterministic tombstone compaction.
+    store.drop_level(l1);
+    assert_eq!(store.clause_count(), 10);
+    let (headers_len, tombstones, _lits_len) = store.arena_stats();
+    assert_eq!(tombstones, 0);
+    assert_eq!(headers_len, 10);
+    assert!(store.get(multi_id).is_some());
+
+    // Tighten c0 >= 2 (falsifies c0 <= 1, shifts watch onto c1 <= 0 or c2 >= 8).
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        c0,
+        domain::Side::Lower,
+        2,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        c2,
+        domain::Side::Upper,
+        7,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let out1 = store.propagate(&mut tr, l1, None, 2, 100);
+    assert!(matches!(
+        out1,
+        conflict::ClausePropagationOutcome::Holds { tightened: 0, .. }
+    ));
+
+    // Now falsify c0 >= 5 by tightening c0 <= 4 (Upper side tightening triggers lower_watches).
+    // Remaining open literal c1 <= 0 must propagate at asserting depth 2.
+    tr.tighten(
+        c0,
+        domain::Side::Upper,
+        4,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let out2 = store.propagate(&mut tr, l1, None, 2, 100);
+    assert!(matches!(
+        out2,
+        conflict::ClausePropagationOutcome::Holds { tightened: 1, .. }
+    ));
+    assert_eq!(tr.bounds(c1).map(|b| b.upper()), Some(0));
+    assert_eq!(
+        tr.upper_reason(c1),
+        trail::TrailReason::Clause { id: multi_id }
+    );
+}
+
+#[test]
+fn row_contradiction_slack_relaxation_yields_stronger_shorter_clauses() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let w = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+        .unwrap();
+    // x0 - x1 <= 0 (x0 >= 1 => x1 >= 1), and 2*x0 + 3*x1 + x2 <= 4 (slack drops x2 >= 1).
+    let r_imp = b
+        .add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, -1)],
+            0,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+    let r_conf = b
+        .add_row(row::Row::at_most(
+            vec![(x0, 2), (x1, 3), (x2, 1)],
+            4,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+    let r_drop = b
+        .add_row(row::Row::at_most(
+            vec![(x0, 5), (x1, 2), (x2, 1)],
+            4,
+            row::Origin::Model(row::Tag::new(2)),
+        ))
+        .unwrap();
+    let r_partial = b
+        .add_row(row::Row::at_most(
+            vec![(w, 2)],
+            5,
+            row::Origin::Model(row::Tag::new(3)),
+        ))
+        .unwrap();
+    let obj = b
+        .objective(vec![(x0, 1), (x1, 1), (x2, 1), (w, 1)])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = b.build();
+
+    let mut tr = trail::DomainTrail::from_problem(&problem);
+    tr.tighten(
+        x0,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        x1,
+        domain::Side::Lower,
+        1,
+        1,
+        trail::TrailReason::Propagation { row: r_imp },
+        problem.validity(),
+    );
+    tr.tighten(
+        x2,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr.tighten(
+        w,
+        domain::Side::Lower,
+        5,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+
+    // 1. Row 5*x0 + 2*x1 + 1*x2 <= 4 has min_act=8, slack=3: drops x2 (depth 2, cost 1)
+    // and x1 (depth 1, cost 2), collapsing directly to unit clause (x0 <= 0).
+    let mut store_drop = conflict::ConflictClauseStore::default();
+    let res_drop = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &tr,
+        learn::ConflictSeed::Row(r_drop),
+        2,
+        level::Id::new(0),
+        &mut store_drop,
+        &BTreeSet::new(),
+    );
+    let drop_id = res_drop
+        .learned_clause
+        .expect("slack-relaxed row contradiction must emit unit clause");
+    assert_eq!(
+        store_drop.units().first().map(|u| (u.id, u.lit)),
+        Some((drop_id, trail::Literal::new(x0, domain::Side::Upper, 0)))
+    );
+
+    // 2. Partial integer relaxation: 2*w <= 5 with w >= 5 has min_act=10, slack=4 -> relaxes w >= 5
+    // down to w >= 3, strengthening unit clause from (w <= 4) to (w <= 2).
+    let mut store_partial = conflict::ConflictClauseStore::default();
+    let res_partial = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &tr,
+        learn::ConflictSeed::Row(r_partial),
+        2,
+        level::Id::new(0),
+        &mut store_partial,
+        &BTreeSet::new(),
+    );
+    let partial_id = res_partial
+        .learned_clause
+        .expect("partial relaxation must emit tighter unit clause");
+    assert_eq!(
+        store_partial.units().first().map(|u| (u.id, u.lit)),
+        Some((partial_id, trail::Literal::new(w, domain::Side::Upper, 2)))
+    );
+
+    // 3. 1-UIP resolution on r_conf at depth 2 drops redundant x2 >= 1 (cost 1 == slack 1), leaving
+    // two depth-2 premises (x0 >= 1, x1 >= 1), then resolves x1 via r_imp into unit clause (x0 <= 0).
+    let mut tr2 = trail::DomainTrail::from_problem(&problem);
+    tr2.tighten(
+        x0,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    tr2.tighten(
+        x1,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Propagation { row: r_imp },
+        problem.validity(),
+    );
+    tr2.tighten(
+        x2,
+        domain::Side::Lower,
+        1,
+        2,
+        trail::TrailReason::Branch,
+        problem.validity(),
+    );
+    let mut store = conflict::ConflictClauseStore::default();
+    let res = learn::ConflictAnalyzer::resolve_1uip(
+        &problem,
+        &tr2,
+        learn::ConflictSeed::Row(r_conf),
+        2,
+        level::Id::new(0),
+        &mut store,
+        &BTreeSet::new(),
+    );
+    let cid = res
+        .learned_clause
+        .expect("should learn unit clause x0 <= 0");
+    assert_eq!(store.unit_count(), 1);
+    assert_eq!(
+        store.units().first().map(|u| (u.id, u.lit)),
+        Some((cid, trail::Literal::new(x0, domain::Side::Upper, 0)))
+    );
+}

@@ -194,7 +194,7 @@ pub fn separate(
                 .saturating_mul(4),
         );
         if let Some(knapsack) = extract_knapsack(env, bases, base, var_bounds.as_mut())
-            && let Some(cut) = separate_knapsack(env, &knapsack)
+            && let Some(cut) = separate_knapsack(env, bases, &knapsack)
         {
             cuts.push(cut);
         }
@@ -463,6 +463,7 @@ fn select_var_bound(
 
 fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
     knapsack: &BinaryKnapsack,
 ) -> Option<cut::Cut> {
     let cfg = env.control.settings.knapsack;
@@ -592,6 +593,11 @@ fn separate_knapsack(
         }
     }
 
+    let mut scaled_weights = Vec::with_capacity(knapsack.weights.len());
+    for &(lit, raw_weight) in &knapsack.weights {
+        scaled_weights.push((lit, raw_weight / scale));
+    }
+
     let all_cand: Vec<(graph::BinaryLiteral, i128)> = frac.into_iter().chain(f1_cand).collect();
     if !all_cand.is_empty() {
         for order in [CoverOrder::Density, CoverOrder::Value] {
@@ -608,6 +614,15 @@ fn separate_knapsack(
             ));
         }
     }
+
+    separate_gub_knapsack(
+        env,
+        bases,
+        knapsack,
+        &scaled_weights,
+        capacity,
+        &mut consider,
+    );
 
     best.map(|(_, _, cut)| cut)
 }
@@ -752,10 +767,37 @@ fn lift_cover(
         }
     }
 
+    build_knapsack_cut(
+        env,
+        &knapsack.row_premises,
+        &knapsack.bound_premises,
+        knapsack.validity,
+        lifted,
+        rhs,
+    )
+}
+
+fn build_knapsack_cut(
+    env: &separate::SeparationEnv<'_>,
+    row_premises: &[(cut::RowPremise, i128)],
+    bound_premises: &[(cut::ColumnPremise, i128)],
+    base_validity: validity::Validity,
+    lifted: Vec<(graph::BinaryLiteral, i128)>,
+    rhs: i128,
+) -> Option<cut::Cut> {
     let mut restored_terms = Vec::with_capacity(lifted.len());
     let mut final_upper = rhs;
-    let mut extra_premises = knapsack.bound_premises.clone();
+    let mut extra_premises = bound_premises.to_vec();
+    let mut joined_validity =
+        separate::join_validity(base_validity, env.scope.validity, env.scope.lineage)?;
     for (lit, coeff) in lifted {
+        if coeff == 0 {
+            continue;
+        }
+        if !separate::is_global_binary_column(env.model.problem, lit.column) {
+            joined_validity =
+                separate::join_validity(joined_validity, env.scope.validity, env.scope.lineage)?;
+        }
         let (term, constant) = separate::literal_restore(lit, coeff)?;
         final_upper = final_upper.checked_sub(constant)?;
         let is_neg = lit.polarity == graph::LiteralPolarity::Negative;
@@ -774,14 +816,15 @@ fn lift_cover(
         );
         restored_terms.push(term);
     }
+    if restored_terms.is_empty() {
+        return None;
+    }
 
-    let joined_validity =
-        separate::join_validity(knapsack.validity, env.scope.validity, env.scope.lineage)?;
     let deriv = exact::Derivation::new(restored_terms, final_upper)?;
     let proof = cut::CutProof::combined(
         joined_validity,
         cut::CombinedProof::new(
-            knapsack.row_premises.clone(),
+            row_premises.to_vec(),
             extra_premises,
             1,
             cut::RoundMode::IntegerRounded,
@@ -794,6 +837,567 @@ fn lift_cover(
         env.relaxation.col_sides,
         proof,
     )
+}
+
+#[derive(Clone, Debug)]
+struct GubGroup {
+    items: Vec<(graph::BinaryLiteral, i128)>,
+    clique_idx: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GubRepMode {
+    MaxLp,
+    MaxActiveWeight,
+}
+
+fn build_gub_groups(
+    env: &separate::SeparationEnv<'_>,
+    knapsack_validity: validity::Validity,
+    weights: &[(graph::BinaryLiteral, i128)],
+) -> Option<Vec<GubGroup>> {
+    if weights.len() < 2 || env.model.structure.cliques.records().is_empty() {
+        return None;
+    }
+    let lit_to_idx: BTreeMap<graph::BinaryLiteral, usize> = weights
+        .iter()
+        .enumerate()
+        .map(|(idx, &(lit, _))| (lit, idx))
+        .collect();
+    let mut cand_cliques: BTreeSet<usize> = BTreeSet::new();
+    for &(lit, _) in weights {
+        for &cid in env.model.structure.cliques.indices_for_column(lit.column) {
+            cand_cliques.insert(cid);
+        }
+    }
+    if cand_cliques.is_empty() {
+        return None;
+    }
+
+    let mut ranked: Vec<(usize, f64, usize, Vec<usize>)> = Vec::new();
+    for cid in cand_cliques {
+        let Some(rec) = env.model.structure.cliques.records().get(cid) else {
+            continue;
+        };
+        if !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage) {
+            continue;
+        }
+        if separate::join_validity(knapsack_validity, rec.validity, env.scope.lineage).is_none() {
+            continue;
+        }
+        let mut overlap = Vec::new();
+        let mut lp_sum = 0.0_f64;
+        for &member in &rec.members {
+            if let Some(&idx) = lit_to_idx.get(&member) {
+                overlap.push(idx);
+                lp_sum += separate::literal_value(member, env.relaxation.point);
+            }
+        }
+        overlap.sort_unstable();
+        overlap.dedup();
+        if overlap.len() >= 2 {
+            ranked.push((overlap.len(), lp_sum, cid, overlap));
+        }
+    }
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|l, r| {
+        r.0.cmp(&l.0)
+            .then_with(|| r.1.total_cmp(&l.1))
+            .then_with(|| l.2.cmp(&r.2))
+    });
+
+    let mut assigned = vec![false; weights.len()];
+    let mut groups: Vec<GubGroup> = Vec::new();
+    for (_, _, cid, overlap) in ranked {
+        let mut free_items = Vec::new();
+        for idx in overlap {
+            if !assigned.get(idx).copied().unwrap_or(true)
+                && let Some(&pair) = weights.get(idx)
+            {
+                free_items.push((idx, pair));
+            }
+        }
+        if free_items.len() >= 2 {
+            for (idx, _) in &free_items {
+                if let Some(slot) = assigned.get_mut(*idx) {
+                    *slot = true;
+                }
+            }
+            groups.push(GubGroup {
+                items: free_items.into_iter().map(|(_, p)| p).collect(),
+                clique_idx: Some(cid),
+            });
+        }
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    for (idx, &pair) in weights.iter().enumerate() {
+        if !assigned.get(idx).copied().unwrap_or(true) {
+            groups.push(GubGroup {
+                items: vec![pair],
+                clique_idx: None,
+            });
+        }
+    }
+
+    Some(groups)
+}
+
+fn separate_gub_knapsack(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    knapsack: &BinaryKnapsack,
+    weights: &[(graph::BinaryLiteral, i128)],
+    capacity: i128,
+    consider: &mut impl FnMut(Option<cut::Cut>),
+) {
+    if capacity < 0 {
+        return;
+    }
+    let Some(groups) = build_gub_groups(env, knapsack.validity, weights) else {
+        return;
+    };
+
+    let cfg = env.control.settings.knapsack;
+    let fix_tol = cfg.fix_tol.approximate();
+    let max_f1 = cfg.max_f1.as_usize();
+
+    let mut multi_groups: Vec<usize> = Vec::new();
+    let mut single_f1_cand: Vec<(usize, (graph::BinaryLiteral, i128))> = Vec::new();
+    let mut single_frac: Vec<(usize, (graph::BinaryLiteral, i128))> = Vec::new();
+    for (g_idx, group) in groups.iter().enumerate() {
+        if group.items.len() >= 2 {
+            multi_groups.push(g_idx);
+        } else if let Some(&(lit, w)) = group.items.first() {
+            if separate::literal_value(lit, env.relaxation.point) > 1.0 - fix_tol {
+                single_f1_cand.push((g_idx, (lit, w)));
+            } else {
+                single_frac.push((g_idx, (lit, w)));
+            }
+        }
+    }
+
+    if !single_f1_cand.is_empty() {
+        for fix_order in [FixOrder::AscendingWeight, FixOrder::DescendingRatio] {
+            let mut f1_sorted = single_f1_cand.clone();
+            match fix_order {
+                FixOrder::AscendingWeight => {
+                    f1_sorted.sort_by(|l, r| l.1.1.cmp(&r.1.1).then_with(|| l.1.0.cmp(&r.1.0)))
+                }
+                FixOrder::DescendingRatio => f1_sorted.sort_by(|l, r| {
+                    let lr = (1.0 - separate::literal_value(l.1.0, env.relaxation.point)).max(0.0)
+                        / (l.1.1 as f64);
+                    let rr = (1.0 - separate::literal_value(r.1.0, env.relaxation.point)).max(0.0)
+                        / (r.1.1 as f64);
+                    rr.total_cmp(&lr)
+                        .then_with(|| l.1.1.cmp(&r.1.1))
+                        .then_with(|| l.1.0.cmp(&r.1.0))
+                }),
+            }
+            let multi_max_sum: i128 = multi_groups
+                .iter()
+                .filter_map(|&gi| groups.get(gi))
+                .map(|g| g.items.iter().map(|&(_, w)| w).max().unwrap_or(0))
+                .fold(0_i128, i128::saturating_add);
+            let single_sum: i128 = single_frac
+                .iter()
+                .chain(f1_sorted.iter())
+                .fold(0_i128, |acc, &(_, (_, w))| acc.saturating_add(w));
+            let mut rem_max_sum = multi_max_sum.saturating_add(single_sum);
+            let mut res_cap = capacity;
+            let mut f1_items = Vec::new();
+            let mut cand_group_indices: Vec<usize> = multi_groups.clone();
+            for &(gi, _) in &single_frac {
+                cand_group_indices.push(gi);
+            }
+            for (gi, (lit, w)) in f1_sorted {
+                if f1_items.len() < max_f1
+                    && w <= res_cap
+                    && let Some(next_cap) = res_cap.checked_sub(w)
+                    && rem_max_sum.saturating_sub(w) > next_cap
+                {
+                    f1_items.push((lit, w));
+                    res_cap = next_cap;
+                    rem_max_sum = rem_max_sum.saturating_sub(w);
+                } else {
+                    cand_group_indices.push(gi);
+                }
+            }
+            cand_group_indices.sort_unstable();
+            if !f1_items.is_empty() {
+                for rep_mode in [GubRepMode::MaxLp, GubRepMode::MaxActiveWeight] {
+                    for cover_order in [CoverOrder::Density, CoverOrder::Value] {
+                        consider(lift_gub_cover(
+                            env,
+                            bases,
+                            knapsack,
+                            &groups,
+                            GubCoverInput {
+                                cand_indices: &cand_group_indices,
+                                f1: &f1_items,
+                                capacity: res_cap,
+                                rep_mode,
+                                cover_order,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let all_group_indices: Vec<usize> = (0..groups.len()).collect();
+    for rep_mode in [GubRepMode::MaxLp, GubRepMode::MaxActiveWeight] {
+        for cover_order in [CoverOrder::Density, CoverOrder::Value] {
+            consider(lift_gub_cover(
+                env,
+                bases,
+                knapsack,
+                &groups,
+                GubCoverInput {
+                    cand_indices: &all_group_indices,
+                    f1: &[],
+                    capacity,
+                    rep_mode,
+                    cover_order,
+                },
+            ));
+        }
+    }
+}
+
+struct GubCoverInput<'a> {
+    cand_indices: &'a [usize],
+    f1: &'a [(graph::BinaryLiteral, i128)],
+    capacity: i128,
+    rep_mode: GubRepMode,
+    cover_order: CoverOrder,
+}
+
+#[derive(Clone, Copy)]
+struct GubCandidate {
+    g_idx: usize,
+    rep_pos: usize,
+    rep_lit: graph::BinaryLiteral,
+    rep_w: i128,
+    group_lp: f64,
+}
+
+fn lift_gub_cover(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    knapsack: &BinaryKnapsack,
+    groups: &[GubGroup],
+    input: GubCoverInput<'_>,
+) -> Option<cut::Cut> {
+    if input.capacity < 0 || input.cand_indices.len() < 2 {
+        return None;
+    }
+    let cfg = env.control.settings.knapsack;
+    let fix_tol = cfg.fix_tol.approximate();
+    let max_dp_cover = cfg.max_dp_cover.as_usize();
+    let max_dp_rhs = cfg.max_dp_rhs.as_usize();
+    let max_f1 = cfg.max_f1.as_usize();
+    if input.f1.len() > max_f1 {
+        return None;
+    }
+
+    let mut cands: Vec<GubCandidate> = Vec::with_capacity(input.cand_indices.len());
+    for &g_idx in input.cand_indices {
+        let group = groups.get(g_idx)?;
+        if group.items.is_empty() {
+            continue;
+        }
+        let mut group_lp = 0.0_f64;
+        let mut best_rep: Option<(bool, f64, i128, usize, graph::BinaryLiteral)> = None;
+        for (pos, &(lit, w)) in group.items.iter().enumerate() {
+            let lp = separate::literal_value(lit, env.relaxation.point);
+            group_lp += lp;
+            let active = lp > fix_tol;
+            let better = best_rep
+                .as_ref()
+                .is_none_or(|&(b_act, b_lp, b_w, _, b_lit)| match input.rep_mode {
+                    GubRepMode::MaxLp => {
+                        lp.total_cmp(&b_lp) == Ordering::Greater
+                            || (lp.total_cmp(&b_lp) == Ordering::Equal
+                                && (w > b_w || (w == b_w && lit < b_lit)))
+                    }
+                    GubRepMode::MaxActiveWeight => {
+                        (active, w).cmp(&(b_act, b_w)) == Ordering::Greater
+                            || (active == b_act
+                                && w == b_w
+                                && (lp.total_cmp(&b_lp) == Ordering::Greater
+                                    || (lp.total_cmp(&b_lp) == Ordering::Equal && lit < b_lit)))
+                    }
+                });
+            if better {
+                best_rep = Some((active, lp, w, pos, lit));
+            }
+        }
+        let (_, _, rep_w, rep_pos, rep_lit) = best_rep?;
+        cands.push(GubCandidate {
+            g_idx,
+            rep_pos,
+            rep_lit,
+            rep_w,
+            group_lp,
+        });
+    }
+
+    match input.cover_order {
+        CoverOrder::Density => cands.sort_by(|l, r| {
+            let lr = (1.0 - l.group_lp).max(0.0) / (l.rep_w as f64);
+            let rr = (1.0 - r.group_lp).max(0.0) / (r.rep_w as f64);
+            lr.total_cmp(&rr).then_with(|| l.rep_lit.cmp(&r.rep_lit))
+        }),
+        CoverOrder::Value => cands.sort_by(|l, r| {
+            r.group_lp
+                .total_cmp(&l.group_lp)
+                .then_with(|| r.rep_w.cmp(&l.rep_w))
+                .then_with(|| l.rep_lit.cmp(&r.rep_lit))
+        }),
+    }
+
+    let mut taken: Vec<GubCandidate> = Vec::new();
+    let mut taken_sum = 0_i128;
+    for cand in cands {
+        if taken_sum > input.capacity {
+            break;
+        }
+        taken_sum = taken_sum.checked_add(cand.rep_w)?;
+        taken.push(cand);
+    }
+    if taken_sum <= input.capacity {
+        return None;
+    }
+
+    taken.sort_by(|l, r| {
+        l.group_lp
+            .total_cmp(&r.group_lp)
+            .then_with(|| r.rep_w.cmp(&l.rep_w))
+            .then_with(|| l.rep_lit.cmp(&r.rep_lit))
+    });
+    let mut total = taken_sum;
+    let mut minimal: Vec<GubCandidate> = Vec::with_capacity(taken.len());
+    for item in taken {
+        let next = total.checked_sub(item.rep_w)?;
+        if next > input.capacity {
+            total = next;
+        } else {
+            minimal.push(item);
+        }
+    }
+
+    if minimal.len() < 2 || minimal.len() > max_dp_cover {
+        return None;
+    }
+    let size = i128::try_from(minimal.len()).ok()?;
+    let mut rhs = size.checked_sub(1)?;
+    let dp_len = if input.f1.is_empty() {
+        minimal.len()
+    } else {
+        max_dp_rhs
+    };
+    if !input.f1.is_empty() && minimal.len() >= dp_len {
+        return None;
+    }
+    let dp_len_i128 = i128::try_from(dp_len).ok()?;
+
+    let mut dp: Vec<Option<i128>> = vec![None; dp_len];
+    if let Some(zero) = dp.first_mut() {
+        *zero = Some(0);
+    }
+    let mut lifted_map: BTreeMap<usize, Vec<(graph::BinaryLiteral, i128, i128)>> = BTreeMap::new();
+    let mut cover_groups: BTreeSet<usize> = BTreeSet::new();
+    for &c in &minimal {
+        cover_groups.insert(c.g_idx);
+        lifted_map.insert(c.g_idx, vec![(c.rep_lit, 1_i128, c.rep_w)]);
+        dp_insert(&mut dp, 1, c.rep_w);
+    }
+
+    let mut cap_cur = input.capacity;
+    let sort_items_desc = |items: &mut [(graph::BinaryLiteral, i128)]| {
+        items.sort_by(|l, r| {
+            separate::literal_value(r.0, env.relaxation.point)
+                .total_cmp(&separate::literal_value(l.0, env.relaxation.point))
+                .then_with(|| r.1.cmp(&l.1))
+                .then_with(|| l.0.cmp(&r.0))
+        });
+    };
+
+    // Phase 1: Lift remaining members of each cover GUB group simultaneously excluding its own group.
+    let mut cover_with_rem: Vec<(f64, GubCandidate)> = minimal
+        .iter()
+        .filter_map(|&c| {
+            let group = groups.get(c.g_idx)?;
+            if group.items.len() <= 1 {
+                return None;
+            }
+            let max_rem_lp = group
+                .items
+                .iter()
+                .enumerate()
+                .filter(|&(pos, _)| pos != c.rep_pos)
+                .map(|(_, &(lit, _))| separate::literal_value(lit, env.relaxation.point))
+                .fold(0.0_f64, f64::max);
+            Some((max_rem_lp, c))
+        })
+        .collect();
+    cover_with_rem.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.g_idx.cmp(&r.1.g_idx)));
+
+    for (_, c) in cover_with_rem {
+        let group = groups.get(c.g_idx)?;
+        let mut rem_items: Vec<(graph::BinaryLiteral, i128)> = group
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &pair)| (pos != c.rep_pos).then_some(pair))
+            .collect();
+        sort_items_desc(&mut rem_items);
+
+        let mut dp_without_g: Vec<Option<i128>> = vec![None; dp_len];
+        if let Some(zero) = dp_without_g.first_mut() {
+            *zero = Some(0);
+        }
+        for (&h_idx, entries) in &lifted_map {
+            if h_idx != c.g_idx {
+                gub_dp_insert(&mut dp_without_g, entries);
+            }
+        }
+
+        let mut new_entries = lifted_map.get(&c.g_idx)?.clone();
+        for (lit, w) in rem_items {
+            let alpha = dp_up_lift(&dp_without_g, rhs, cap_cur, w)?;
+            if !input.f1.is_empty() && alpha >= dp_len_i128 {
+                return None;
+            }
+            if alpha > 0 {
+                new_entries.push((lit, alpha, w));
+            }
+        }
+        gub_dp_insert(&mut dp_without_g, &new_entries);
+        dp = dp_without_g;
+        lifted_map.insert(c.g_idx, new_entries);
+    }
+
+    // Phase 2: Lift external GUB groups (not in minimal cover) enforcing at-most-one per group.
+    let mut external_groups: Vec<(f64, usize)> = input
+        .cand_indices
+        .iter()
+        .copied()
+        .filter(|g_idx| !cover_groups.contains(g_idx))
+        .filter_map(|g_idx| {
+            let group = groups.get(g_idx)?;
+            let max_lp = group
+                .items
+                .iter()
+                .map(|&(lit, _)| separate::literal_value(lit, env.relaxation.point))
+                .fold(0.0_f64, f64::max);
+            Some((max_lp, g_idx))
+        })
+        .collect();
+    external_groups.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
+
+    for (_, g_idx) in external_groups {
+        let group = groups.get(g_idx)?;
+        let mut items = group.items.clone();
+        sort_items_desc(&mut items);
+        let mut new_entries: Vec<(graph::BinaryLiteral, i128, i128)> = Vec::new();
+        for (lit, w) in items {
+            let alpha = dp_up_lift(&dp, rhs, cap_cur, w)?;
+            if !input.f1.is_empty() && alpha >= dp_len_i128 {
+                return None;
+            }
+            if alpha > 0 {
+                new_entries.push((lit, alpha, w));
+            }
+        }
+        if !new_entries.is_empty() {
+            gub_dp_insert(&mut dp, &new_entries);
+            lifted_map.insert(g_idx, new_entries);
+        }
+    }
+
+    // Phase 3: Down-lift singleton fixed-at-one variables against exact GUB DP state.
+    let mut f1_lifted: Vec<(graph::BinaryLiteral, i128)> = Vec::new();
+    for &(lit, w) in input.f1 {
+        cap_cur = cap_cur.checked_add(w)?;
+        if dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
+            return None;
+        }
+        let m_max =
+            (0..dp_len).rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= cap_cur))?;
+        let beta = i128::try_from(m_max).ok()?.saturating_sub(rhs).max(0);
+        rhs = rhs.checked_add(beta)?;
+        if beta > 0 {
+            f1_lifted.push((lit, beta));
+            if let Ok(step) = usize::try_from(beta) {
+                dp_insert(&mut dp, step, w);
+            }
+        }
+    }
+
+    let mut row_premises = knapsack.row_premises.clone();
+    let mut validity = knapsack.validity;
+    let mut final_lifted: Vec<(graph::BinaryLiteral, i128)> = Vec::new();
+    for (g_idx, entries) in lifted_map {
+        let group = groups.get(g_idx)?;
+        if entries.len() >= 2
+            && let Some(cid) = group.clique_idx
+            && let Some(rec) = env.model.structure.cliques.records().get(cid)
+        {
+            validity = separate::join_validity(validity, rec.validity, env.scope.lineage)?;
+            if let Some(sr) = rec.support_row
+                && let Some((sr_rows, sr_val)) =
+                    separate::row_premises_from_support(env, bases, sr, &rec.members)
+            {
+                validity = separate::join_validity(validity, sr_val, env.scope.lineage)?;
+                row_premises.extend(sr_rows);
+            }
+        }
+        for (lit, alpha, _) in entries {
+            final_lifted.push((lit, alpha));
+        }
+    }
+    final_lifted.extend(f1_lifted);
+
+    build_knapsack_cut(
+        env,
+        &row_premises,
+        &knapsack.bound_premises,
+        validity,
+        final_lifted,
+        rhs,
+    )
+}
+
+fn gub_dp_insert(dp: &mut [Option<i128>], group_entries: &[(graph::BinaryLiteral, i128, i128)]) {
+    let mut next = dp.to_vec();
+    let mut changed = false;
+    for &(_, alpha, weight) in group_entries {
+        let Ok(step) = usize::try_from(alpha) else {
+            continue;
+        };
+        if step == 0 || step >= dp.len() {
+            continue;
+        }
+        for k in step..dp.len() {
+            if let Some(prev) = dp.get(k - step).copied().flatten()
+                && let Some(cand_w) = prev.checked_add(weight)
+                && let Some(slot) = next.get_mut(k)
+                && slot.is_none_or(|old| cand_w < old)
+            {
+                *slot = Some(cand_w);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        dp.copy_from_slice(&next);
+    }
 }
 
 fn dp_up_lift(dp: &[Option<i128>], rhs: i128, cap_cur: i128, weight: i128) -> Option<i128> {
@@ -1048,6 +1652,105 @@ mod tests {
                     assert!(
                         cut.satisfies_exact(&pt),
                         "cut {cut:?} violated feasible point {pt:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gub_partitioned_clique_lifted_cover_cuts_and_stays_exact() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x2 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x3 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let weights = [6_i128, 6, 4, 4];
+
+        let clique_row = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 1), (x1, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let knap_row = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 6), (x1, 6), (x2, 4), (x3, 4)],
+                7,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let mut stores = structure::Structure::new();
+        stores.cliques.insert(structure::graph::CliqueRecord::new(
+            vec![
+                structure::graph::BinaryLiteral::new(
+                    x0,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+                structure::graph::BinaryLiteral::new(
+                    x1,
+                    structure::graph::LiteralPolarity::Positive,
+                ),
+            ],
+            structure::graph::CliqueSense::AtMostOne,
+            Some(clique_row),
+            prob.validity(),
+        ));
+
+        let col_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            );
+            4
+        ];
+        let row_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-100, 1).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+            lp_view::BoundSides::new(
+                domain::Bounds::new(-100, 7).unwrap(),
+                lp_view::SideAuthority::Steering,
+                lp_view::SideAuthority::Exact,
+            ),
+        ];
+        // x0 + x1 <= 1 holds, 6*0.5 + 6*0.5 + 4*0.25 = 7 holds, yet x0 + x1 + x2 + x3 = 1.75 > 1!
+        let point = vec![0.5, 0.5, 0.5, 0.25];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let knap_only: Vec<_> = bases
+            .into_iter()
+            .filter(|b| {
+                b.rows
+                    .iter()
+                    .any(|(p, _)| matches!(p, crate::cut::RowPremise::Problem { row: rid, .. } if *rid == knap_row))
+            })
+            .collect();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), level::Id::new(0)),
+        );
+        let res = super::separate(&env, &knap_only);
+        assert!(
+            !res.cuts.is_empty(),
+            "expected GUB-partitioned clique-lifted cover cut"
+        );
+        for cut in &res.cuts {
+            assert!(cut.efficacy(&point) > 1e-4);
+            for mask in 0_u8..16 {
+                let pt: Vec<i128> = (0..4).map(|i| i128::from((mask >> i) & 1)).collect();
+                let lhs: i128 = weights.iter().zip(&pt).map(|(w, v)| w * v).sum();
+                let gub_ok =
+                    pt.first().copied().unwrap_or(0) + pt.get(1).copied().unwrap_or(0) <= 1;
+                if lhs <= 7 && gub_ok {
+                    assert!(
+                        cut.satisfies_exact(&pt),
+                        "GUB knapsack cut {cut:?} violated feasible {pt:?}"
                     );
                 }
             }

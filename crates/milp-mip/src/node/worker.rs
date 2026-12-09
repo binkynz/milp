@@ -11,7 +11,7 @@ use milp_core::space::validity;
 use milp_core::{clock, domain};
 use milp_cuts::{pool, scheduler};
 use milp_exact::number;
-use milp_lp::{node as lp_node, propagation, solver, symmetry as lp_symmetry};
+use milp_lp::{node as lp_node, propagation, solver, structure, symmetry as lp_symmetry};
 
 use crate::config;
 use crate::metrics;
@@ -135,9 +135,11 @@ impl WorkerState {
             node_lp.activate_objective(lvl.objective())?;
         }
         let trail = trail::DomainTrail::from_problem(&ctx.problems.problem);
-        let activity_prop = propagation::activity::OwnedActivityPropagator::from_problem(
-            Arc::clone(&ctx.problems.problem),
-        );
+        let activity_prop =
+            propagation::activity::OwnedActivityPropagator::from_problem_with_gub_links(
+                Arc::clone(&ctx.problems.problem),
+                ctx.problems.structure.gub_links.records(),
+            );
         let clock = clock::WorkClock::new(worker_id, cfg.control.work.family_weights());
         let rng = clock::DeterministicRng::new(
             cfg.runtime.seed,
@@ -263,12 +265,26 @@ impl WorkerState {
                 let mut res = propagation::activity::PropagationVerdict::Holds;
                 for event in self.relaxation.activity_prop.propagated_bounds() {
                     let event_depth = self.propagated_event_depth(ctx, event, depth);
+                    let reason = match event.origin {
+                        propagation::activity::PropagationOrigin::Row => {
+                            trail::TrailReason::Propagation { row: event.row }
+                        }
+                        propagation::activity::PropagationOrigin::GubLink {
+                            link_index,
+                            clique_row,
+                        } => trail::TrailReason::GubPropagation {
+                            row: event.row,
+                            clique_row,
+                            link_index: u32::try_from(link_index).unwrap_or(u32::MAX),
+                        },
+                        _ => trail::TrailReason::Propagation { row: event.row },
+                    };
                     let out = self.relaxation.trail.tighten(
                         event.column,
                         event.side,
                         event.value,
                         event_depth,
-                        trail::TrailReason::Propagation { row: event.row },
+                        reason,
                         ctx.objective.base_validity,
                     );
                     if out == trail::TightenOutcome::Empty {
@@ -304,6 +320,9 @@ impl WorkerState {
         if max_depth == 0 {
             return 0;
         }
+        if let propagation::activity::PropagationOrigin::GubLink { link_index, .. } = event.origin {
+            return self.propagated_gub_event_depth(ctx, link_index, event, max_depth);
+        }
         let Some(row_def) = ctx.problems.problem.rows().get(event.row) else {
             return max_depth;
         };
@@ -319,7 +338,6 @@ impl WorkerState {
             (event.side, a_t > 0),
             (domain::Side::Upper, true) | (domain::Side::Lower, false)
         );
-        let entries = self.relaxation.trail.entries();
         let mut event_depth = 0_u32;
         for &(col, coeff) in row_def.terms() {
             if col == event.column || coeff == 0 {
@@ -352,7 +370,7 @@ impl WorkerState {
             if explain::is_root_bound(&ctx.problems.problem, col, ant_side, val) {
                 continue;
             }
-            let d = explain::premise_depth(col, ant_side, val, entries);
+            let d = self.relaxation.trail.premise_depth(col, ant_side, val);
             event_depth = event_depth.max(d);
             if event_depth >= max_depth {
                 return max_depth;
@@ -360,6 +378,157 @@ impl WorkerState {
         }
 
         event_depth.min(max_depth)
+    }
+
+    fn propagated_gub_event_depth(
+        &self,
+        ctx: &state::LevelContext,
+        link_index: usize,
+        event: propagation::activity::PropagatedBound,
+        max_depth: u32,
+    ) -> u32 {
+        let Some(link) = ctx.problems.structure.gub_links.records().get(link_index) else {
+            return max_depth;
+        };
+        if event.column == link.target {
+            let mut fixed_one_depth: Option<u32> = None;
+            let mut fixed_zero_depth = 0_u32;
+            for term in &link.terms {
+                let (Some(bounds), Some(origin)) = (
+                    self.relaxation.trail.bounds(term.literal.column),
+                    self.relaxation.trail.origin(term.literal.column),
+                ) else {
+                    return max_depth;
+                };
+                let (one_side, one_val, zero_side, zero_val) = match term.literal.polarity {
+                    structure::graph::LiteralPolarity::Positive => {
+                        (domain::Side::Lower, 1_i64, domain::Side::Upper, 0_i64)
+                    }
+                    structure::graph::LiteralPolarity::Negative => {
+                        (domain::Side::Upper, 0_i64, domain::Side::Lower, 1_i64)
+                    }
+                    _ => return max_depth,
+                };
+                let one_exact = match one_side {
+                    domain::Side::Lower => {
+                        origin.lower == trail::BoundOrigin::Exact && bounds.lower() >= one_val
+                    }
+                    domain::Side::Upper => {
+                        origin.upper == trail::BoundOrigin::Exact && bounds.upper() <= one_val
+                    }
+                };
+                if one_exact {
+                    let d = if explain::is_root_bound(
+                        &ctx.problems.problem,
+                        term.literal.column,
+                        one_side,
+                        one_val,
+                    ) {
+                        0
+                    } else {
+                        self.relaxation
+                            .trail
+                            .premise_depth(term.literal.column, one_side, one_val)
+                    };
+                    fixed_one_depth = Some(fixed_one_depth.map_or(d, |prev| prev.min(d)));
+                    continue;
+                }
+                let zero_exact = match zero_side {
+                    domain::Side::Lower => {
+                        origin.lower == trail::BoundOrigin::Exact && bounds.lower() >= zero_val
+                    }
+                    domain::Side::Upper => {
+                        origin.upper == trail::BoundOrigin::Exact && bounds.upper() <= zero_val
+                    }
+                };
+                if zero_exact
+                    && !explain::is_root_bound(
+                        &ctx.problems.problem,
+                        term.literal.column,
+                        zero_side,
+                        zero_val,
+                    )
+                {
+                    let d = self.relaxation.trail.premise_depth(
+                        term.literal.column,
+                        zero_side,
+                        zero_val,
+                    );
+                    fixed_zero_depth = fixed_zero_depth.max(d);
+                }
+            }
+
+            return fixed_one_depth.unwrap_or(fixed_zero_depth).min(max_depth);
+        }
+
+        let Some(term) = link.terms.iter().find(|t| t.literal.column == event.column) else {
+            return max_depth;
+        };
+        let (Some(bounds), Some(origin)) = (
+            self.relaxation.trail.bounds(link.target),
+            self.relaxation.trail.origin(link.target),
+        ) else {
+            return max_depth;
+        };
+        let a_x = link.target_coeff;
+        let lo_val = (origin.lower == trail::BoundOrigin::Exact).then_some(bounds.lower());
+        let hi_val = (origin.upper == trail::BoundOrigin::Exact).then_some(bounds.upper());
+        let (min_ax, min_side, min_bound) = if a_x > 0 {
+            (
+                lo_val.and_then(|v| a_x.checked_mul(i128::from(v))),
+                domain::Side::Lower,
+                bounds.lower(),
+            )
+        } else {
+            (
+                hi_val.and_then(|v| a_x.checked_mul(i128::from(v))),
+                domain::Side::Upper,
+                bounds.upper(),
+            )
+        };
+        let (max_ax, max_side, max_bound) = if a_x > 0 {
+            (
+                hi_val.and_then(|v| a_x.checked_mul(i128::from(v))),
+                domain::Side::Upper,
+                bounds.upper(),
+            )
+        } else {
+            (
+                lo_val.and_then(|v| a_x.checked_mul(i128::from(v))),
+                domain::Side::Lower,
+                bounds.lower(),
+            )
+        };
+        let side_depth = |side: domain::Side, val: i64| -> u32 {
+            if explain::is_root_bound(&ctx.problems.problem, link.target, side, val) {
+                0
+            } else {
+                self.relaxation.trail.premise_depth(link.target, side, val)
+            }
+        };
+        let mut best: Option<u32> = None;
+        if let (Some(hi), Some(m), Some(rhs)) = (
+            link.upper,
+            min_ax,
+            link.upper.and_then(|u| u.checked_add(term.weight)),
+        ) && m > rhs
+        {
+            let _ = hi;
+            let d = side_depth(min_side, min_bound);
+            best = Some(best.map_or(d, |prev| prev.min(d)));
+        }
+        if let (Some(lo), Some(m), Some(rhs)) = (
+            link.lower,
+            max_ax,
+            link.lower.and_then(|l| l.checked_add(term.weight)),
+        ) && m < rhs
+        {
+            let _ = lo;
+            let d = side_depth(max_side, max_bound);
+            best = Some(best.map_or(d, |prev| prev.min(d)));
+        }
+
+        best.unwrap_or(max_depth).min(max_depth)
     }
 
     /// Flushes buffered clock, metrics, pseudocost, and cut-scheduler deltas into a

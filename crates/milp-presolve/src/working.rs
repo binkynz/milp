@@ -24,12 +24,23 @@ use crate::postsolve::map;
 use crate::protected;
 use crate::record;
 
-/// Sparse row matrix, column adjacency lists, objectives, and substitution history.
+/// Live/removed working entry for an indicator constraint `literal == 1 => forced <= 0` backed
+/// by linear constraint `row`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkingIndicator {
+    pub(crate) literal: u32,
+    pub(crate) forced: u32,
+    pub(crate) row: u32,
+    pub(crate) liveness: row::Liveness,
+}
+
+/// Sparse row matrix, column adjacency lists, objectives, indicators, and substitution history.
 #[derive(Clone, Debug)]
 pub(crate) struct Matrix {
     pub(crate) rows: Vec<row::Row>,
     pub(crate) by_column: Vec<Vec<(u32, i64)>>,
     pub(crate) objectives: Vec<objective::Objective>,
+    pub(crate) indicators: Vec<WorkingIndicator>,
     pub(crate) substitutions: Vec<map::Substitution>,
 }
 
@@ -306,9 +317,7 @@ impl Working {
         for (row_id, listed) in problem.rows().iter() {
             let guard = match protected_map.row(row_id.slot()) {
                 protected::Guard::Open => row::Guard::Open,
-                protected::Guard::Kept | protected::Guard::Aside | protected::Guard::Ranked => {
-                    row::Guard::Protected
-                }
+                protected::Guard::Kept | protected::Guard::Ranked => row::Guard::Protected,
             };
             let w_row = row::Row::from_model(listed, guard);
             for &(col_slot, coeff) in w_row.terms() {
@@ -320,6 +329,17 @@ impl Working {
             }
             rows.push(w_row);
         }
+        let indicators: Vec<WorkingIndicator> = problem
+            .indicators()
+            .records()
+            .iter()
+            .map(|ind| WorkingIndicator {
+                literal: ind.literal().get(),
+                forced: ind.forced().get(),
+                row: ind.row().get(),
+                liveness: row::Liveness::Live,
+            })
+            .collect();
 
         let meta = objective::objective_metadata(problem);
         let objectives: Vec<objective::Objective> = problem
@@ -345,6 +365,7 @@ impl Working {
                 rows,
                 by_column,
                 objectives,
+                indicators,
                 substitutions: Vec::new(),
             },
             columns: Columns {
@@ -451,7 +472,91 @@ impl Working {
                 }
             }
         }
+        // Maintain conservative locks for every live indicator: the trigger binary gets both up and
+        // down locks while it can bind, and the payload column keeps an upward fallback lock if
+        // its linear term is absent.
+        for ind in &self.matrix.indicators {
+            if ind.liveness != row::Liveness::Live {
+                continue;
+            }
+            if let Ok(idx) = usize::try_from(ind.literal)
+                && let Some(meta) = self.columns.meta.get_mut(idx)
+            {
+                meta.locks
+                    .add_term(1, row::SideBound::Present, row::SideBound::Present);
+            }
+            let r_row = usize::try_from(ind.row)
+                .ok()
+                .and_then(|idx| self.matrix.rows.get(idx))
+                .filter(|listed| listed.liveness() == row::Liveness::Live);
+            let row_has_forced = r_row.is_some_and(|listed| {
+                listed
+                    .terms()
+                    .iter()
+                    .any(|&(c, a)| c == ind.forced && a != 0)
+            });
+            if !row_has_forced
+                && let Ok(idx) = usize::try_from(ind.forced)
+                && let Some(meta) = self.columns.meta.get_mut(idx)
+            {
+                meta.locks
+                    .add_term(1, row::SideBound::Absent, row::SideBound::Present);
+            }
+        }
         self.charge(u64::try_from(self.columns.meta.len()).unwrap_or(u64::MAX));
+    }
+
+    pub(crate) fn has_live_indicator_column(&self, col_slot: u32) -> bool {
+        self.matrix.indicators.iter().any(|ind| {
+            ind.liveness == row::Liveness::Live
+                && (ind.literal == col_slot || ind.forced == col_slot)
+        })
+    }
+
+    pub(crate) fn retire_indicators_for_row(&mut self, row_slot: u32) {
+        for ind in &mut self.matrix.indicators {
+            if ind.row == row_slot {
+                ind.liveness = row::Liveness::Removed;
+            }
+        }
+    }
+
+    pub(crate) fn retire_indicators_for_column(&mut self, col_slot: u32) {
+        for ind in &mut self.matrix.indicators {
+            if ind.literal == col_slot || ind.forced == col_slot {
+                ind.liveness = row::Liveness::Removed;
+            }
+        }
+    }
+
+    pub(crate) fn sync_indicators_for_row(&mut self, row_slot: u32) {
+        if self.matrix.indicators.is_empty() {
+            return;
+        }
+        let Ok(r_idx) = usize::try_from(row_slot) else {
+            return;
+        };
+        let Some(listed) = self.matrix.rows.get(r_idx) else {
+            return;
+        };
+        let is_live_row = listed.liveness() == row::Liveness::Live;
+        let is_at_most = listed.lower().is_none() && listed.upper().is_some();
+        for ind in &mut self.matrix.indicators {
+            if ind.row != row_slot || ind.liveness != row::Liveness::Live {
+                continue;
+            }
+            let has_both = listed
+                .terms()
+                .iter()
+                .any(|&(c, a)| c == ind.literal && a != 0)
+                && listed
+                    .terms()
+                    .iter()
+                    .any(|&(c, a)| c == ind.forced && a != 0);
+            if !is_live_row || !is_at_most || !has_both {
+                ind.liveness = row::Liveness::Removed;
+            }
+        }
     }
 
     pub(crate) fn record_contradiction(&mut self, contradiction: outcome::Contradiction) {

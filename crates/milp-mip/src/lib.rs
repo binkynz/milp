@@ -82,6 +82,7 @@ const _: fn() = || {
     assert_send_sync::<node::pseudocost::PseudocostTable>();
 
     assert_send_sync::<primal::rounding::Rounding>();
+    assert_send_sync::<primal::set_cover::SetCover>();
     assert_send_sync::<primal::shift::ShiftPropagate>();
     assert_send_sync::<primal::jump::FeasibilityJump>();
     assert_send_sync::<primal::jump::CutoffJump>();

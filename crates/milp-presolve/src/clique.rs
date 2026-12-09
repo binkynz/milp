@@ -132,7 +132,7 @@ pub(crate) enum CliqueCoverage {
     FullRow,
 }
 
-/// Whether a row participates directly in clique/VUB extraction or is aside (protected/indicator).
+/// Whether a row participates directly in clique/VUB extraction or is held aside (protected).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowPlacement {
     Active,
@@ -494,15 +494,19 @@ fn extract_row_cliques(slice: RowSlice<'_>, columns: working_row::ColumnView<'_>
         return Vec::new();
     }
     let mut out = Vec::new();
-    if let Some(lits) = pure_at_most_one_literals(slice, columns) {
-        let kind = if is_exact_partition_row(slice, columns, lits.len()) {
-            CliqueKind::ExactlyOne
-        } else {
-            CliqueKind::AtMostOne
-        };
+    if let Some(lits) = exact_partition_literals(slice, columns) {
         out.push(Clique {
             row: slice.id,
-            kind,
+            kind: CliqueKind::ExactlyOne,
+            literals: lits,
+            coverage: CliqueCoverage::FullRow,
+        });
+        return out;
+    }
+    if let Some(lits) = pure_at_most_one_literals(slice, columns) {
+        out.push(Clique {
+            row: slice.id,
+            kind: CliqueKind::AtMostOne,
             literals: lits,
             coverage: CliqueCoverage::FullRow,
         });
@@ -520,39 +524,30 @@ fn extract_row_cliques(slice: RowSlice<'_>, columns: working_row::ColumnView<'_>
     out
 }
 
-fn is_exact_partition_row(
+fn exact_partition_literals(
     slice: RowSlice<'_>,
     columns: working_row::ColumnView<'_>,
-    lit_count: usize,
-) -> bool {
+) -> Option<Vec<Literal>> {
     let (Some(lo), Some(hi)) = (slice.lower, slice.upper) else {
-        return false;
+        return None;
     };
     if lo != hi {
-        return false;
+        return None;
     }
-    let mut live_count = 0_usize;
     let mut first_abs = None;
     let mut fixed_sum = 0_i128;
-    let mut inactive_sum = 0_i128;
+    let mut live: Vec<(u32, i128, i64, i64)> = Vec::new();
     for &(slot, a) in slice.terms {
         if a == 0 {
             continue;
         }
-        let Ok(idx) = usize::try_from(slot) else {
-            return false;
-        };
+        let idx = usize::try_from(slot).ok()?;
         let (Some(&b), Some(&open)) = (columns.boxes.get(idx), columns.opens.get(idx)) else {
-            return false;
+            return None;
         };
         if open.both_bounded() && b.is_fixed() {
-            let Some(term) = i128::from(a).checked_mul(i128::from(b.lower())) else {
-                return false;
-            };
-            let Some(next) = fixed_sum.checked_add(term) else {
-                return false;
-            };
-            fixed_sum = next;
+            let term = i128::from(a).checked_mul(i128::from(b.lower()))?;
+            fixed_sum = fixed_sum.checked_add(term)?;
             continue;
         }
         if !strengthen::RowMath::is_unit_span_integer(
@@ -561,33 +556,61 @@ fn is_exact_partition_row(
             columns.opens,
             columns.kinds,
         ) {
-            return false;
+            return None;
         }
-        live_count = live_count.saturating_add(1);
         let w = a.unsigned_abs();
         match first_abs {
             None => first_abs = Some(w),
-            Some(prev) if prev != w => return false,
+            Some(prev) if prev != w => return None,
             _ => {}
         }
-        let inactive_val = if a > 0 { b.lower() } else { b.upper() };
-        let Some(term) = i128::from(a).checked_mul(i128::from(inactive_val)) else {
-            return false;
-        };
-        let Some(next) = inactive_sum.checked_add(term) else {
-            return false;
-        };
-        inactive_sum = next;
+        live.push((slot, i128::from(a), b.lower(), b.upper()));
     }
-    let Some(w) = first_abs else {
-        return false;
-    };
+    if live.len() < 2 {
+        return None;
+    }
+    let w_i128 = i128::from(first_abs?);
+    let rem_rhs = lo.checked_sub(fixed_sum)?;
 
-    live_count == lit_count
-        && lo
-            .checked_sub(fixed_sum)
+    for sign in [1_i128, -1_i128] {
+        let mut inactive_sum = 0_i128;
+        let mut lits = Vec::with_capacity(live.len());
+        let mut ok = true;
+        for &(slot, a, b_lo, b_hi) in &live {
+            let Some(sa) = a.checked_mul(sign) else {
+                ok = false;
+                break;
+            };
+            let inactive_val = if sa > 0 { b_lo } else { b_hi };
+            let Some(term) = sa.checked_mul(i128::from(inactive_val)) else {
+                ok = false;
+                break;
+            };
+            let Some(next) = inactive_sum.checked_add(term) else {
+                ok = false;
+                break;
+            };
+            inactive_sum = next;
+            let Some(lit) = Literal::new(slot, Polarity::from_coeff(sa)) else {
+                ok = false;
+                break;
+            };
+            lits.push(lit);
+        }
+        if !ok {
+            continue;
+        }
+        if rem_rhs
+            .checked_mul(sign)
             .and_then(|v| v.checked_sub(inactive_sum))
-            == Some(i128::from(w))
+            == Some(w_i128)
+        {
+            lits.sort_unstable();
+            return Some(lits);
+        }
+    }
+
+    None
 }
 
 fn extract_side_knapsack(

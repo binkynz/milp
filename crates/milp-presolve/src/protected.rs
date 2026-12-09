@@ -1,4 +1,4 @@
-//! Protection guards for columns and rows referenced by level holds, tie orders, indicators,
+//! Protection guards for columns and rows referenced by level holds, tie orders,
 //! or lazy constraint families.
 //!
 //! # References
@@ -23,8 +23,6 @@ pub(crate) enum Guard {
     Open,
     /// Presolve must keep the item (may narrow bounds and fold fixed terms, never eliminate).
     Kept,
-    /// Indicator row: kept intact and excluded from primal inference passes.
-    Aside,
     /// Column named only by tie-breaking entries; primal passes treat it as `Kept`, while the
     /// column stage may fix or merge it according to the tie order.
     Ranked,
@@ -56,15 +54,6 @@ impl Protected {
                 *guard = Guard::Kept;
             }
         };
-        for indicator in problem.indicators().records() {
-            keep_column(indicator.literal().slot());
-            keep_column(indicator.forced().slot());
-            if let Some(guard) = rows.get_mut(indicator.row().slot())
-                && *guard == Guard::Open
-            {
-                *guard = Guard::Aside;
-            }
-        }
         // Keep every column named in any lazy family's support or owned set so lazy callbacks
         // retain stable identity and column-stage dual passes never eliminate them.
         for family in problem.families().iter() {

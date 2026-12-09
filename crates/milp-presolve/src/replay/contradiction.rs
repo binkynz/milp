@@ -6,7 +6,7 @@ use milp_core::model::column;
 use milp_core::{clock, domain};
 
 use crate::clique::bounds;
-use crate::pass::dominated;
+use crate::pass::{dominated, indicator as pass_indicator};
 use crate::replay::probe;
 use crate::working::{canonical, probe as working_probe, row as working_row, strengthen};
 use crate::{implied, outcome, scheduler};
@@ -167,6 +167,24 @@ pub(super) fn verify_contradiction(
                 &state.boxes,
                 &state.opens,
                 &state.kinds,
+            )
+        }
+        outcome::Contradiction::ComplementaryPair {
+            binary,
+            column,
+            first,
+            second,
+        } => {
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            pass_indicator::verify_complementary_contradiction(
+                &state.rows,
+                pass_indicator::ComplementarySpec {
+                    first: *first,
+                    second: *second,
+                    binary: *binary,
+                    partner: *column,
+                },
+                col_view,
             )
         }
     }

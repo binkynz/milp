@@ -14,7 +14,7 @@ use milp_core::domain;
 use milp_core::model::{column as model_col, level as model_level, problem, row as model_row};
 use milp_core::space::{node as space_node, validity};
 
-use crate::structure;
+use crate::structure::{self, graph};
 
 /// Variable upper bound `variable <= factor * binary + offset` tagged with [`validity::Validity`].
 #[non_exhaustive]
@@ -69,6 +69,12 @@ impl VubMap {
     /// Inserts a variable upper bound entry.
     pub fn insert(&mut self, entry: VubEntry) {
         self.entries.entry(entry.variable).or_default().push(entry);
+    }
+
+    /// Returns all VUB entries registered for `variable`.
+    #[must_use]
+    pub fn entries_of(&self, variable: model_col::Id) -> &[VubEntry] {
+        self.entries.get(&variable).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the first VUB entry for `variable` valid at `level` and optional `lineage`.
@@ -415,5 +421,159 @@ impl Locks {
             list.retain(|e| pred(e.validity));
         }
         self.entries.retain(|_, list| !list.is_empty());
+    }
+}
+
+/// One binary literal term in a generalized upper bound link: `weight * literal`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GubTerm {
+    /// Binary variable literal belonging to the governing clique.
+    pub literal: graph::BinaryLiteral,
+    /// Single-choice contribution added when `literal == 1`.
+    pub weight: i128,
+}
+
+impl GubTerm {
+    /// Creates a [`GubTerm`] pairing `literal` with single-choice `weight`.
+    #[must_use]
+    pub const fn new(literal: graph::BinaryLiteral, weight: i128) -> Self {
+        Self { literal, weight }
+    }
+}
+
+/// Linear constraint pairing a single target column with a single-choice binary clique:
+/// `target_coeff * target - sum(weight_j * literal_j) in [lower, upper]`.
+///
+/// Any clique member omitted from the originating linear row appears in [`GubLink::terms`] with
+/// `weight = 0` so `ExactlyOne` vs `AtMostOne` zero-choice semantics remain exact under fixings.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GubLink {
+    /// Originating linear constraint row identifier.
+    pub row: model_row::Id,
+    /// Optional supporting clique row identifier enforcing the GUB constraint.
+    pub clique_row: Option<model_row::Id>,
+    /// Target column paired with the clique.
+    pub target: model_col::Id,
+    /// Non-zero exact coefficient on `target`.
+    pub target_coeff: i128,
+    /// Optional exact adjusted lower bound after complementing negative literals.
+    pub lower: Option<i128>,
+    /// Optional exact adjusted upper bound after complementing negative literals.
+    pub upper: Option<i128>,
+    /// Governing clique cardinality (`AtMostOne` or `ExactlyOne`).
+    pub clique_sense: graph::CliqueSense,
+    /// All governing clique literals paired with single-choice weights in canonical order.
+    pub terms: Vec<GubTerm>,
+    /// Level and subtree validity scope.
+    pub validity: validity::Validity,
+}
+
+impl GubLink {
+    /// Creates a [`GubLink`] record from `(row, clique_row)`, `(target, target_coeff)`,
+    /// `(lower, upper)`, `clique_sense`, `terms`, and `validity`.
+    #[must_use]
+    pub fn new(
+        rows: (model_row::Id, Option<model_row::Id>),
+        target: (model_col::Id, i128),
+        bounds: (Option<i128>, Option<i128>),
+        clique_sense: graph::CliqueSense,
+        terms: Vec<GubTerm>,
+        validity: validity::Validity,
+    ) -> Self {
+        Self {
+            row: rows.0,
+            clique_row: rows.1,
+            target: target.0,
+            target_coeff: target.1,
+            lower: bounds.0,
+            upper: bounds.1,
+            clique_sense,
+            terms,
+            validity,
+        }
+    }
+}
+
+/// Store of generalized upper bound links indexed by target and member columns and scoped by
+/// [`validity::Validity`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GubLinks {
+    records: Vec<GubLink>,
+    by_column: BTreeMap<model_col::Id, Vec<usize>>,
+}
+
+impl GubLinks {
+    /// Creates an empty [`GubLinks`] store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts `link` and indexes its target and member columns deterministically.
+    pub fn insert(&mut self, link: GubLink) -> usize {
+        let idx = self.records.len();
+        let mut cols = Vec::with_capacity(link.terms.len().saturating_add(1));
+        cols.push(link.target);
+        for term in &link.terms {
+            cols.push(term.literal.column);
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        for col in cols {
+            self.by_column.entry(col).or_default().push(idx);
+        }
+        self.records.push(link);
+
+        idx
+    }
+
+    /// Returns all stored [`GubLink`] records in insertion order.
+    #[must_use]
+    pub fn records(&self) -> &[GubLink] {
+        &self.records
+    }
+
+    /// Returns indices into [`Self::records`] referencing `column` (as target or clique member).
+    #[must_use]
+    pub fn indices_for_column(&self, column: model_col::Id) -> &[usize] {
+        self.by_column.get(&column).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns a filtered [`GubLinks`] store retaining only links valid globally at `level`.
+    #[must_use]
+    pub fn filter_for_level(&self, level: model_level::Id) -> Self {
+        let mut out = Self::new();
+        for rec in &self.records {
+            if structure::is_valid_at(rec.validity, level, None) {
+                out.insert(rec.clone());
+            }
+        }
+
+        out
+    }
+
+    /// Retains in place only links valid at `level` and optional `lineage`.
+    pub fn retain_valid(&mut self, level: model_level::Id, lineage: Option<&space_node::Lineage>) {
+        self.retain_with(|v| structure::is_valid_at(v, level, lineage));
+    }
+
+    /// Retains in place only links whose [`validity::Validity`] satisfies `pred`.
+    pub fn retain_with<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(validity::Validity) -> bool,
+    {
+        let kept: Vec<GubLink> = self
+            .records
+            .iter()
+            .filter(|rec| pred(rec.validity))
+            .cloned()
+            .collect();
+        *self = Self::new();
+        for rec in kept {
+            self.insert(rec);
+        }
     }
 }

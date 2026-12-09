@@ -2,7 +2,7 @@
 //! multi-armed diving strategy selection (`DiveBanditLedger`).
 //!
 //! Tracks smoothed Laplace success priors, consecutive miss backoffs, stall accelerations, and LP
-//! pressure shifting across the twelve managed heuristic families, metering every execution via
+//! pressure shifting across the thirteen managed heuristic families, metering every execution via
 //! [`milp_core::clock::ClockFrame`] and selecting diving strategies via UCB1 (Auer et al., 2002).
 //!
 //! # References
@@ -43,6 +43,7 @@ const PUMP_GRAIN_ADD_MULT: u64 = 8;
 const PUMP_GRAIN_MIN_MULT: u64 = 16;
 const JUMP_GRAIN_MULT: u64 = 128;
 const SHIFT_GRAIN_MULT: u64 = 32;
+const SET_COVER_GRAIN_MULT: u64 = 32;
 const DEFAULT_HEUR_GRAIN_MULT: u64 = 4;
 const BUDGET_MISS_BACKOFF_CAP: u32 = 3;
 const ALLOWANCE_MIN_RATE_PPM: u64 = 75_000;
@@ -78,13 +79,15 @@ pub enum HeuristicId {
     LocalBranching,
     /// Proximity Search Hamming-distance minimization under objective cutoff.
     Proximity,
+    /// Balas-Carrera Lagrangian set-covering and set-partitioning constructive heuristic.
+    SetCover,
 }
 
 impl HeuristicId {
     /// Total number of managed heuristic families.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
-    /// All twelve managed heuristic families in canonical dense-array order.
+    /// All thirteen managed heuristic families in canonical dense-array order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Rounding,
         Self::ShiftPropagate,
@@ -98,6 +101,7 @@ impl HeuristicId {
         Self::Rens,
         Self::LocalBranching,
         Self::Proximity,
+        Self::SetCover,
     ];
 
     /// Dense zero-based array index (`0..HeuristicId::COUNT`).
@@ -116,6 +120,7 @@ impl HeuristicId {
             Self::Rens => 9,
             Self::LocalBranching => 10,
             Self::Proximity => 11,
+            Self::SetCover => 12,
         }
     }
 
@@ -136,6 +141,7 @@ impl HeuristicId {
                 | Self::FeasibilityJump
                 | Self::CutoffJump
                 | Self::Breakout
+                | Self::SetCover
         )
     }
 
@@ -155,6 +161,7 @@ impl HeuristicId {
             Self::Rens => "rens",
             Self::LocalBranching => "local_branching",
             Self::Proximity => "proximity",
+            Self::SetCover => "set_cover",
         }
     }
 }
@@ -432,28 +439,21 @@ impl HeuristicLedger {
             .saturating_add(other.work.tree_failed_work_raw);
     }
 
-    /// Merges another worker's ledger delta deterministically.
+    /// Merges another worker's ledger delta deterministically using an associative,
+    /// worker-order-independent reduction over miss streaks.
     pub fn merge_from(&mut self, other: &Self) {
         self.merge_counts_and_work(other);
         if other.counts.calls > 0 {
-            if other.counts.consecutive_misses == 0 {
-                self.counts.consecutive_misses = 0;
-            } else {
-                self.counts.consecutive_misses = self
-                    .counts
-                    .consecutive_misses
-                    .saturating_add(other.counts.consecutive_misses);
-            }
+            self.counts.consecutive_misses = self
+                .counts
+                .consecutive_misses
+                .max(other.counts.consecutive_misses);
         }
         if other.counts.tree_calls > 0 {
-            if other.counts.tree_consecutive_misses == 0 {
-                self.counts.tree_consecutive_misses = 0;
-            } else {
-                self.counts.tree_consecutive_misses = self
-                    .counts
-                    .tree_consecutive_misses
-                    .saturating_add(other.counts.tree_consecutive_misses);
-            }
+            self.counts.tree_consecutive_misses = self
+                .counts
+                .tree_consecutive_misses
+                .max(other.counts.tree_consecutive_misses);
         }
     }
 }
@@ -499,6 +499,9 @@ impl HeuristicManager {
         let mut ledgers = [HeuristicLedger::with_prior(1, 2); HeuristicId::COUNT];
         // Slightly higher prior for fast constructive passes, lower for expensive sub-MIPs.
         if let Some(slot) = ledgers.get_mut(HeuristicId::ShiftPropagate.index()) {
+            *slot = HeuristicLedger::with_prior(2, 3);
+        }
+        if let Some(slot) = ledgers.get_mut(HeuristicId::SetCover.index()) {
             *slot = HeuristicLedger::with_prior(2, 3);
         }
         if let Some(slot) = ledgers.get_mut(HeuristicId::Diving.index()) {
@@ -1135,6 +1138,9 @@ fn family_base_budget(
         HeuristicId::ShiftPropagate => grain_raw
             .saturating_mul(SHIFT_GRAIN_MULT)
             .min(schedule::SHIFT_PROP_BUDGET_CAP),
+        HeuristicId::SetCover => grain_raw
+            .saturating_mul(SET_COVER_GRAIN_MULT)
+            .min(schedule::SET_COVER_BUDGET_CAP),
         _ => grain_raw.saturating_mul(DEFAULT_HEUR_GRAIN_MULT),
     }
 }
@@ -1154,7 +1160,7 @@ const fn allowance_startup_base(id: HeuristicId, cfg: &config::HeurConfig) -> u6
 const fn base_cooldown(id: HeuristicId, cfg: &config::HeurConfig) -> u64 {
     match id {
         HeuristicId::Rounding | HeuristicId::Breakout => cfg.cooldowns.neighborhood.tail.get(),
-        HeuristicId::ShiftPropagate | HeuristicId::RootSprint => {
+        HeuristicId::ShiftPropagate | HeuristicId::RootSprint | HeuristicId::SetCover => {
             cfg.cooldowns.root_tree.rapid.get()
         }
         HeuristicId::FeasibilityJump => cfg.cooldowns.root_tree.first_point.get(),
@@ -1587,5 +1593,38 @@ mod tests {
         assert_eq!(lb.counts.consecutive_misses, 0);
         assert_eq!(la.counts.tree_consecutive_misses, 0);
         assert_eq!(lb.counts.tree_consecutive_misses, 0);
+    }
+
+    #[test]
+    fn ledger_merge_from_is_order_independent_for_consecutive_misses() {
+        let mut l1 = heuristics::HeuristicLedger::default();
+        l1.counts.calls = 2;
+        l1.counts.consecutive_misses = 3;
+        l1.counts.tree_calls = 1;
+        l1.counts.tree_consecutive_misses = 2;
+
+        let mut l2 = heuristics::HeuristicLedger::default();
+        l2.counts.calls = 1;
+        l2.counts.consecutive_misses = 1;
+        l2.counts.tree_calls = 3;
+        l2.counts.tree_consecutive_misses = 5;
+
+        let mut ab = heuristics::HeuristicLedger::default();
+        ab.merge_from(&l1);
+        ab.merge_from(&l2);
+
+        let mut ba = heuristics::HeuristicLedger::default();
+        ba.merge_from(&l2);
+        ba.merge_from(&l1);
+
+        assert_eq!(ab.counts.consecutive_misses, 3);
+        assert_eq!(ba.counts.consecutive_misses, 3);
+        assert_eq!(ab.counts.tree_consecutive_misses, 5);
+        assert_eq!(ba.counts.tree_consecutive_misses, 5);
+        assert_eq!(ab.counts.consecutive_misses, ba.counts.consecutive_misses);
+        assert_eq!(
+            ab.counts.tree_consecutive_misses,
+            ba.counts.tree_consecutive_misses
+        );
     }
 }

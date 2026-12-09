@@ -64,6 +64,7 @@ struct PassGateSet {
     empty_columns: YieldController,
     row_gcd: YieldController,
     implied_integers: YieldController,
+    indicators: YieldController,
     coefficient_strengthen: YieldController,
     parallel_rows: YieldController,
     clique_extract: YieldController,
@@ -76,28 +77,29 @@ struct PassGateSet {
 
 impl PassGateSet {
     fn new(nonzeros: u64, specs: [EffortSpec; PassKind::COUNT]) -> Self {
-        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = specs;
+        let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12] = specs;
         Self {
             primal_fixpoint: YieldController::with_spec(PassKind::PrimalFixpoint, nonzeros, s0),
             empty_columns: YieldController::with_spec(PassKind::EmptyColumns, nonzeros, s1),
             row_gcd: YieldController::with_spec(PassKind::RowGcd, nonzeros, s2),
             implied_integers: YieldController::with_spec(PassKind::ImpliedIntegers, nonzeros, s3),
+            indicators: YieldController::with_spec(PassKind::Indicators, nonzeros, s4),
             coefficient_strengthen: YieldController::with_spec(
                 PassKind::CoefficientStrengthen,
                 nonzeros,
-                s4,
+                s5,
             ),
-            parallel_rows: YieldController::with_spec(PassKind::ParallelRows, nonzeros, s5),
-            clique_extract: YieldController::with_spec(PassKind::CliqueExtract, nonzeros, s6),
-            implication_graph: YieldController::with_spec(PassKind::ImplicationGraph, nonzeros, s7),
-            probe: YieldController::with_spec(PassKind::Probe, nonzeros, s8),
-            scc: YieldController::with_spec(PassKind::Scc, nonzeros, s9),
+            parallel_rows: YieldController::with_spec(PassKind::ParallelRows, nonzeros, s6),
+            clique_extract: YieldController::with_spec(PassKind::CliqueExtract, nonzeros, s7),
+            implication_graph: YieldController::with_spec(PassKind::ImplicationGraph, nonzeros, s8),
+            probe: YieldController::with_spec(PassKind::Probe, nonzeros, s9),
+            scc: YieldController::with_spec(PassKind::Scc, nonzeros, s10),
             doubleton_substitute: YieldController::with_spec(
                 PassKind::DoubletonSubstitute,
                 nonzeros,
-                s10,
+                s11,
             ),
-            column_stage: YieldController::with_spec(PassKind::ColumnStage, nonzeros, s11),
+            column_stage: YieldController::with_spec(PassKind::ColumnStage, nonzeros, s12),
         }
     }
 
@@ -107,6 +109,7 @@ impl PassGateSet {
             PassKind::EmptyColumns => &self.empty_columns,
             PassKind::RowGcd => &self.row_gcd,
             PassKind::ImpliedIntegers => &self.implied_integers,
+            PassKind::Indicators => &self.indicators,
             PassKind::CoefficientStrengthen => &self.coefficient_strengthen,
             PassKind::ParallelRows => &self.parallel_rows,
             PassKind::CliqueExtract => &self.clique_extract,
@@ -124,6 +127,7 @@ impl PassGateSet {
             PassKind::EmptyColumns => &mut self.empty_columns,
             PassKind::RowGcd => &mut self.row_gcd,
             PassKind::ImpliedIntegers => &mut self.implied_integers,
+            PassKind::Indicators => &mut self.indicators,
             PassKind::CoefficientStrengthen => &mut self.coefficient_strengthen,
             PassKind::ParallelRows => &mut self.parallel_rows,
             PassKind::CliqueExtract => &mut self.clique_extract,
@@ -373,6 +377,8 @@ pub enum PassKind {
     RowGcd,
     /// Implied-integer column upgrading from equality rows.
     ImpliedIntegers,
+    /// Indicator resolution, big-M coefficient tightening, and complementary binary-pair propagation.
+    Indicators,
     /// Binary literal clique extraction and subsumption.
     CliqueExtract,
     /// Two-literal and VUB implication graph construction.
@@ -392,7 +398,7 @@ pub enum PassKind {
 }
 
 impl PassKind {
-    pub(crate) const COUNT: usize = 12;
+    pub(crate) const COUNT: usize = 13;
 
     /// Returns the default deterministic effort specification for this pass family.
     #[must_use]
@@ -425,6 +431,13 @@ impl PassKind {
                 hard_multiplier: 2,
                 min_samples: 32,
                 min_yield_milli: 1,
+            },
+            Self::Indicators => EffortSpec {
+                min_floor: 4_096,
+                nnz_multiplier: 1,
+                hard_multiplier: 2,
+                min_samples: 32,
+                min_yield_milli: 2,
             },
             Self::CliqueExtract => EffortSpec {
                 min_floor: 4_096,

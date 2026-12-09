@@ -28,6 +28,8 @@ pub struct Structure {
     pub implications: graph::ImplicationGraph,
     /// Variable upper bound (`x <= factor * y + offset`) map.
     pub vubs: tables::VubMap,
+    /// Generalized upper bound links pairing a target variable with a binary clique.
+    pub gub_links: tables::GubLinks,
     /// Per-row-side structural classifications.
     pub row_classes: tables::RowClasses,
     /// Variable down/up lock counts.
@@ -51,6 +53,7 @@ impl Structure {
             cliques: self.cliques.filter_for_level(level),
             implications: self.implications.filter_for_level(level),
             vubs: self.vubs.filter_for_level(level),
+            gub_links: self.gub_links.filter_for_level(level),
             row_classes: self.row_classes.filter_for_level(level),
             locks: self.locks.filter_for_level(level),
             probing: self.probing.filter_for_level(level),
@@ -86,6 +89,7 @@ impl Structure {
         self.cliques.retain_with(&mut pred);
         self.implications.retain_with(&mut pred);
         self.vubs.retain_with(&mut pred);
+        self.gub_links.retain_with(&mut pred);
         self.row_classes.retain_with(&mut pred);
         self.locks.retain_with(&mut pred);
         self.probing.retain_with(&mut pred);

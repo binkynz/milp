@@ -17,6 +17,7 @@ mod tests {
     use milp_core::{clock, domain};
 
     use crate::propagation::{activity, lists, row_activity};
+    use crate::structure::{self, graph, tables};
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
@@ -175,5 +176,164 @@ mod tests {
             prop.tighten(x, domain::Side::Lower, 4),
             activity::PropagationVerdict::Empty
         );
+    }
+
+    #[test]
+    fn gub_link_propagation_distinguishes_exactly_one_from_at_most_one_and_propagates_two_way() {
+        let mut b = builder::Builder::new();
+        let x_eq = b
+            .add_column(column::Column::bounded(0, 100, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x_amo = b
+            .add_column(column::Column::bounded(0, 100, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let z1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let z2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let z3 = b.add_column(column::Column::binary().unwrap()).unwrap();
+
+        let clique_row = b
+            .add_row(row::Row::equal(
+                vec![(z1, 1), (z2, 1), (z3, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let eq_row = b
+            .add_row(row::Row::at_least(
+                vec![(x_eq, 1), (z1, -10), (z2, -25)],
+                0,
+                row::Origin::Model(row::Tag::new(1)),
+            ))
+            .unwrap();
+        let amo_row = b
+            .add_row(row::Row::equal(
+                vec![(x_amo, 2), (z1, -5), (z2, -7)],
+                0,
+                row::Origin::Model(row::Tag::new(2)),
+            ))
+            .unwrap();
+        let obj = b.objective(vec![(x_eq, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let gub_links = vec![
+            // z3 omitted in eq_row => weight 0, so [s_min, s_max] = [0, 25] initially, then [10, 25] once z3 = 0.
+            tables::GubLink::new(
+                (eq_row, Some(clique_row)),
+                (x_eq, 1),
+                (Some(0), None),
+                graph::CliqueSense::ExactlyOne,
+                vec![
+                    tables::GubTerm::new(
+                        graph::BinaryLiteral::new(z1, graph::LiteralPolarity::Positive),
+                        10,
+                    ),
+                    tables::GubTerm::new(
+                        graph::BinaryLiteral::new(z2, graph::LiteralPolarity::Positive),
+                        25,
+                    ),
+                    tables::GubTerm::new(
+                        graph::BinaryLiteral::new(z3, graph::LiteralPolarity::Positive),
+                        0,
+                    ),
+                ],
+                problem.validity(),
+            ),
+            // AtMostOne: 0 must stay included in [s_min, s_max] = [0, 7] until a member is fixed to 1.
+            tables::GubLink::new(
+                (amo_row, None),
+                (x_amo, 2),
+                (Some(0), Some(0)),
+                graph::CliqueSense::AtMostOne,
+                vec![
+                    tables::GubTerm::new(
+                        graph::BinaryLiteral::new(z1, graph::LiteralPolarity::Positive),
+                        5,
+                    ),
+                    tables::GubTerm::new(
+                        graph::BinaryLiteral::new(z2, graph::LiteralPolarity::Positive),
+                        7,
+                    ),
+                ],
+                problem.validity(),
+            ),
+        ];
+
+        let mut prop = activity::ActivityPropagator::new(&problem).with_gub_links(&gub_links);
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(x_amo),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(4)))
+        );
+        assert_eq!(
+            prop.bounds(x_eq),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(100)))
+        );
+
+        let mark = prop.mark();
+        assert_eq!(
+            prop.tighten(z3, domain::Side::Upper, 0),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(x_eq),
+            Some((domain::Endpoint::Finite(10), domain::Endpoint::Finite(100)))
+        );
+        assert_eq!(
+            prop.bounds(x_amo),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(4)))
+        );
+
+        assert_eq!(
+            prop.tighten(x_eq, domain::Side::Upper, 15),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(z2),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(0)))
+        );
+        assert_eq!(
+            prop.bounds(z1),
+            Some((domain::Endpoint::Finite(1), domain::Endpoint::Finite(1)))
+        );
+        assert_eq!(
+            prop.bounds(x_amo),
+            Some((domain::Endpoint::Finite(2), domain::Endpoint::Finite(3)))
+        );
+
+        prop.undo(mark);
+        assert_eq!(
+            prop.bounds(x_eq),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(100)))
+        );
+        assert_eq!(
+            prop.tighten(x_amo, domain::Side::Lower, 4),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Empty
+        );
+        assert_eq!(structure::Structure::new().gub_links.records().len(), 0);
     }
 }

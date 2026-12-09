@@ -581,6 +581,7 @@ impl CliquePass {
             };
             if working.is_eliminated(col_slot)
                 || working.is_merged_head(col_slot)
+                || working.has_live_indicator_column(col_slot)
                 || working.guards.protected.column(idx) != protected::Guard::Open
                 || !strengthen::RowMath::is_unit_span_integer(
                     idx,

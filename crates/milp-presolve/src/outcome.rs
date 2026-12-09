@@ -269,6 +269,17 @@ pub enum Contradiction {
         /// Second parallel row in the conflicting pair.
         second: row::Id,
     },
+    /// Both `0` and `1` branches of a binary column make `(first, second)` infeasible on `column`.
+    ComplementaryPair {
+        /// Binary column whose `0` and `1` branches both contradict.
+        binary: column::Id,
+        /// Partner column whose implied bounds cross on both binary branches.
+        column: column::Id,
+        /// First constraint row relating `binary` and `column`.
+        first: row::Id,
+        /// Second constraint row relating `binary` and `column`.
+        second: row::Id,
+    },
 }
 
 /// Problem-size totals recorded on [`Counts`].

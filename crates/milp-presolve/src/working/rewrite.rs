@@ -262,6 +262,7 @@ impl working::Working {
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.remove();
         }
+        self.retire_indicators_for_row(row_id.get());
         self.journal.log.records.push(record_entry);
         self.charge(1);
 
@@ -297,6 +298,7 @@ impl working::Working {
             }
         };
         listed.set_sides(next.0, next.1);
+        self.sync_indicators_for_row(row_id.get());
         self.journal.log.records.push(record_entry);
         self.journal.dirty.push_row(row_id.get());
         if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
@@ -366,6 +368,7 @@ impl working::Working {
         if let Some(listed) = self.matrix.rows.get_mut(row_id.slot()) {
             listed.rewrite_sides(terms, lower, upper);
         }
+        self.sync_indicators_for_row(row_id.get());
         self.journal.dirty.push_row(row_id.get());
         if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
             && self.row_has_binary_term(row_id.get())
@@ -552,6 +555,7 @@ impl working::Working {
         if let Some(meta) = self.columns.meta.get_mut(column.slot()) {
             meta.substituted = Some(sub_idx);
         }
+        self.retire_indicators_for_column(column.get());
         self.mark_column_dirty(column.get());
 
         true

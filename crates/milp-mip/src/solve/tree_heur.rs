@@ -17,7 +17,7 @@ use milp_lp::{basis, solver as lp_solver};
 
 use crate::metrics;
 use crate::node::{candidate, eval, spawn, state, worker};
-use crate::primal::{self, dive, jump, neighborhood, rounding, shift, submip};
+use crate::primal::{self, dive, jump, neighborhood, rounding, set_cover, shift, submip};
 use crate::schedule::{self, epoch, heuristics};
 use crate::solve::{self, barrier, root_tasks};
 
@@ -403,6 +403,37 @@ pub(crate) fn run_tree_heuristic(
             .with_cancel(cancel_atomic);
             let mut frame = worker.runtime.clock.push_frame(budget);
             let out = jump::Breakout::new().run(&breq, &mut worker.runtime.rng, &mut frame);
+            let spent = frame.finish();
+            finish_lp_free_tree_heuristic(
+                worker,
+                heur_delta,
+                view,
+                hid,
+                (out, spent, lp_raw),
+                cancel_atomic,
+            )
+        }
+        heuristics::HeuristicId::SetCover => {
+            let duals: Option<Vec<f64>> = worker.relaxation.node_lp.tableau().map(|tab| {
+                view.env
+                    .ctx
+                    .problems
+                    .problem
+                    .rows()
+                    .iter()
+                    .map(|(rid, _)| tab.row_dual(rid).unwrap_or(0.0))
+                    .collect()
+            });
+            let sc_req = set_cover::SetCoverRequest::new(
+                &view.env.ctx.problems.problem,
+                &view.env.ctx.problems.structure,
+                view.env.ctx.objective.active_level,
+                &bounds,
+            )
+            .with_guidance(Some(ctx.relaxed), duals.as_deref())
+            .with_cancel(cancel_atomic);
+            let mut frame = worker.runtime.clock.push_frame(budget);
+            let out = set_cover::SetCover::new().run(&sc_req, &mut worker.runtime.rng, &mut frame);
             let spent = frame.finish();
             finish_lp_free_tree_heuristic(
                 worker,

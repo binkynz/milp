@@ -124,6 +124,8 @@ pub(crate) fn run(
 
     let mut kept_row_map: Vec<Option<row::Id>> = vec![None; num_rows];
     let mut row_constants: Vec<i128> = vec![0; num_rows];
+    let mut emitted_rows: Vec<(Vec<(column::Id, i64)>, domain::Range)> =
+        Vec::with_capacity(num_rows);
     for (row_idx, listed) in working.matrix.rows.iter().enumerate() {
         if listed.liveness() != working_row::Liveness::Live {
             continue;
@@ -167,9 +169,10 @@ pub(crate) fn run(
         let Some(range) = to_domain_range(lo, hi) else {
             return (original.clone(), postsolve::Postsolve::identity());
         };
-        let Ok(red_row_id) = builder.row_domain(terms, range, listed.origin()) else {
+        let Ok(red_row_id) = builder.row_domain(terms.clone(), range, listed.origin()) else {
             return (original.clone(), postsolve::Postsolve::identity());
         };
+        emitted_rows.push((terms, range));
         if let Some(slot) = kept_row_map.get_mut(row_idx) {
             *slot = Some(red_row_id);
         }
@@ -267,25 +270,54 @@ pub(crate) fn run(
         }
     }
 
-    for ind in original.indicators().records() {
-        let (Some(lit), Some(forced), Some(r)) = (
-            kept_col_map.get(ind.literal().slot()).copied().flatten(),
-            kept_col_map.get(ind.forced().slot()).copied().flatten(),
-            kept_row_map.get(ind.row().slot()).copied().flatten(),
+    for ind in &working.matrix.indicators {
+        if ind.liveness != working_row::Liveness::Live {
+            continue;
+        }
+        let (Ok(lit_slot), Ok(forced_slot), Ok(row_slot)) = (
+            usize::try_from(ind.literal),
+            usize::try_from(ind.forced),
+            usize::try_from(ind.row),
         ) else {
             continue;
         };
+        let (Some(lit), Some(forced), Some(r)) = (
+            kept_col_map.get(lit_slot).copied().flatten(),
+            kept_col_map.get(forced_slot).copied().flatten(),
+            kept_row_map.get(row_slot).copied().flatten(),
+        ) else {
+            continue;
+        };
+        if lit == forced {
+            continue;
+        }
         let lit_binary = out_columns.get(lit.slot()).is_some_and(|col| {
             col.integrality() == column::Integrality::Integer
                 && col
                     .finite()
                     .is_some_and(|b| b.lower() == 0 && b.upper() == 1)
         });
-        let forced_positive = out_columns
+        let forced_upper = out_columns
             .get(forced.slot())
             .and_then(column::Column::finite)
-            .is_some_and(|b| b.upper() > 0);
-        if !lit_binary || !forced_positive {
+            .map(domain::Bounds::upper);
+        let Some(upper) = forced_upper.filter(|&u| u > 0) else {
+            continue;
+        };
+        let row_matches = emitted_rows.get(r.slot()).is_some_and(|(terms, range)| {
+            let domain::Range::AtMost(scale) = *range else {
+                return false;
+            };
+            scale >= upper
+                && match terms.as_slice() {
+                    [first, second] => {
+                        [*first, *second] == [(forced, 1), (lit, scale)]
+                            || [*first, *second] == [(lit, scale), (forced, 1)]
+                    }
+                    _ => false,
+                }
+        });
+        if !lit_binary || !row_matches {
             continue;
         }
         if builder.indicator(lit, forced, r).is_err() {
@@ -714,5 +746,88 @@ mod tests {
         assert!(!postsolve.is_identity());
         assert!(reduced.indicators().records().is_empty());
         assert_eq!(reduced.rows().len(), 1);
+    }
+
+    #[test]
+    fn emit_keeps_strengthened_indicator_and_does_not_fail_closed_when_merged() {
+        let mut pb = builder::Builder::new();
+        let lit = pb
+            .column_domain(
+                domain::Bounds::new(0, 1).unwrap(),
+                column::Integrality::Integer,
+            )
+            .unwrap();
+        let forced = pb
+            .column_domain(
+                domain::Bounds::new(-2, 10).unwrap(),
+                column::Integrality::Continuous,
+            )
+            .unwrap();
+        let tag = row::Tag::new(1);
+        let ind_row = pb
+            .row_domain(
+                vec![(forced, 1), (lit, 10)],
+                domain::Range::AtMost(10),
+                row::Origin::Model(tag),
+            )
+            .unwrap();
+        pb.indicator(lit, forced, ind_row).unwrap();
+        pb.objective(vec![(lit, 1), (forced, -1)]).unwrap();
+        let mip = pb.build();
+
+        // Case 1: Shrinking `forced <= 4` and coefficient `10 -> 4` preserves valid native indicator.
+        let mut work_tight = working::Working::from_problem(&mip, &primal::NoHold::new());
+        assert_eq!(
+            work_tight.apply_bound(
+                forced.get(),
+                domain::Side::Upper,
+                4,
+                Some(record::Record::Tightened {
+                    column: forced,
+                    side: domain::Side::Upper,
+                    value: 4,
+                    row: ind_row,
+                }),
+                Some(ind_row),
+            ),
+            working::rewrite::BoundUpdate::Updated
+        );
+        work_tight.rewrite_row(
+            ind_row,
+            vec![(forced.get(), 1), (lit.get(), 4)],
+            None,
+            Some(4),
+        );
+        work_tight
+            .journal
+            .log
+            .records
+            .push(record::Record::CoefficientTightened {
+                row: ind_row,
+                column: lit,
+                delta: 6,
+            });
+        let (reduced_tight, post_tight) = emit::run(&work_tight, &mip);
+        assert!(!post_tight.is_identity());
+        assert_eq!(reduced_tight.indicators().records().len(), 1);
+
+        // Case 2: Rewriting `ind_row` RHS to `AtMost(7)` while keeping `lit` coeff `10` (e.g. via
+        // parallel-row intersection) must keep the stronger linear row instead of returning identity.
+        let mut work_merged = working::Working::from_problem(&mip, &primal::NoHold::new());
+        work_merged.rewrite_row(
+            ind_row,
+            vec![(forced.get(), 1), (lit.get(), 10)],
+            None,
+            Some(7),
+        );
+        work_merged
+            .journal
+            .log
+            .records
+            .push(record::Record::RowRemoved { row: ind_row });
+        let (reduced_merged, post_merged) = emit::run(&work_merged, &mip);
+        assert!(!post_merged.is_identity());
+        assert!(reduced_merged.indicators().records().is_empty());
+        assert_eq!(reduced_merged.rows().len(), 1);
     }
 }

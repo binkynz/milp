@@ -136,6 +136,7 @@ fn select_pivot(
         };
         if working.is_eliminated(col_slot)
             || working.is_merged_head(col_slot)
+            || working.has_live_indicator_column(col_slot)
             || working.guards.protected.column(col_idx) != protected::Guard::Open
             || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))
         {
@@ -236,6 +237,7 @@ fn fold_continuous_inequalities(
         if kind != column::Integrality::Continuous
             || working.is_eliminated(col_slot)
             || working.is_merged_head(col_slot)
+            || working.has_live_indicator_column(col_slot)
             || working.guards.protected.column(col_idx) != protected::Guard::Open
             || (open.both_bounded() && bounds.is_fixed())
             || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))

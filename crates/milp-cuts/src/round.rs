@@ -12,16 +12,21 @@
 //! - F. Wesselmann, U. H. Suhl (2012). Implementing cutting plane management and selection
 //!   techniques. Technical report, University of Paderborn. Optimization Online 2012/12/3714.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
-use milp_core::model::level as model_level;
+use milp_core::model::{column as model_col, level as model_level, problem};
 use milp_core::row_origin;
-use milp_core::space::validity;
-use milp_lp::node as lp_node;
+use milp_core::space::{node as space_node, validity};
+use milp_lp::node::{self as lp_node, view as lp_view};
 use milp_lp::structure;
 
 use crate::{cut, exact, pool, scheduler, separate, settings};
+
+const MAX_FACILITY_BASES: usize = 512;
+const MAX_FACILITY_INPUT_LEN: usize = 128;
+const MAX_VUB_SCAN_BASES: usize = 8_192;
 
 /// Cumulative cutting-plane counters across a separation round or node loop.
 #[non_exhaustive]
@@ -236,10 +241,15 @@ impl CutRound {
         let lineage = lp.lineage().clone();
         let lineage_opt = lineage.node().map(|_| &lineage);
 
-        let bases = match request.base_cache {
+        let mut bases = match request.base_cache {
             Some(cache) => cache.collect(&row_sides, request.validity),
             None => separate::collect_base_inequalities(problem, &row_sides, request.validity),
         };
+        if let Some(projected) =
+            project_facility_bases(problem, &col_sides, &bases, request.validity, lineage_opt)
+        {
+            bases.extend(projected);
+        }
         let allocation = scheduler.allocate(request.settings.families);
         let density = scheduler.density_control();
 
@@ -469,6 +479,310 @@ impl CutRound {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FacilityVarSub {
+    bin: model_col::Id,
+    var_is_binary: bool,
+    a_var: i128,
+    a_bin: i128,
+    rhs: i128,
+    row: cut::RowPremise,
+    mult: i128,
+    validity: validity::Validity,
+}
+
+fn is_unfixed_binary(
+    problem: &problem::MipProblem,
+    col_sides: &[lp_view::BoundSides],
+    col: model_col::Id,
+) -> bool {
+    if !separate::is_binary_column(problem, col_sides, col) {
+        return false;
+    }
+    col_sides.get(col.slot()).is_some_and(|sides| {
+        !matches!((sides.exact_lower(), sides.exact_upper()), (Some(lo), Some(hi)) if lo == hi)
+    })
+}
+
+fn project_facility_bases(
+    problem: &problem::MipProblem,
+    col_sides: &[lp_view::BoundSides],
+    bases: &[separate::BaseInequality],
+    scope_validity: validity::Validity,
+    lineage: Option<&space_node::Lineage>,
+) -> Option<Vec<separate::BaseInequality>> {
+    let mut subs_by_var: BTreeMap<model_col::Id, Vec<FacilityVarSub>> = BTreeMap::new();
+    let mut hub_degree: BTreeMap<model_col::Id, usize> = BTreeMap::new();
+    let mut scanned_vub = 0_usize;
+
+    for base in bases {
+        if base.derivation.len() != 2 {
+            continue;
+        }
+        scanned_vub = scanned_vub.saturating_add(1);
+        if scanned_vub > MAX_VUB_SCAN_BASES {
+            break;
+        }
+        let [(premise, mult)] = base.rows.as_slice() else {
+            continue;
+        };
+        if *mult <= 0 {
+            continue;
+        }
+        let Some(sub_validity) = join_validity_opt(base.validity, scope_validity, lineage) else {
+            continue;
+        };
+        let mut terms = base.derivation.terms();
+        let (Some((c0, a0)), Some((c1, a1)), None) = (terms.next(), terms.next(), terms.next())
+        else {
+            continue;
+        };
+        if a0 == 0 || a1 == 0 {
+            continue;
+        }
+        let b0 = is_unfixed_binary(problem, col_sides, c0);
+        let b1 = is_unfixed_binary(problem, col_sides, c1);
+        let rhs = base.derivation.upper();
+
+        if b0 != b1 {
+            let (var, a_var, bin, a_bin) = if b1 {
+                (c0, a0, c1, a1)
+            } else {
+                (c1, a1, c0, a0)
+            };
+            subs_by_var.entry(var).or_default().push(FacilityVarSub {
+                bin,
+                var_is_binary: false,
+                a_var,
+                a_bin,
+                rhs,
+                row: *premise,
+                mult: *mult,
+                validity: sub_validity,
+            });
+        } else if b0 && b1 && rhs == 0 {
+            if a0 > 0 && a1 < 0 {
+                *hub_degree.entry(c1).or_insert(0) += 1;
+                subs_by_var.entry(c0).or_default().push(FacilityVarSub {
+                    bin: c1,
+                    var_is_binary: true,
+                    a_var: a0,
+                    a_bin: a1,
+                    rhs,
+                    row: *premise,
+                    mult: *mult,
+                    validity: sub_validity,
+                });
+            } else if a1 > 0 && a0 < 0 {
+                *hub_degree.entry(c0).or_insert(0) += 1;
+                subs_by_var.entry(c1).or_default().push(FacilityVarSub {
+                    bin: c0,
+                    var_is_binary: true,
+                    a_var: a1,
+                    a_bin: a0,
+                    rhs,
+                    row: *premise,
+                    mult: *mult,
+                    validity: sub_validity,
+                });
+            }
+        }
+    }
+
+    if subs_by_var.is_empty() {
+        return None;
+    }
+
+    subs_by_var.retain(|var, list| {
+        let var_deg = hub_degree.get(var).copied().unwrap_or(0);
+        list.retain(|sub| {
+            !sub.var_is_binary
+                || (var_deg == 0 && hub_degree.get(&sub.bin).copied().unwrap_or(0) >= 2)
+        });
+        !list.is_empty()
+    });
+    if subs_by_var.is_empty() {
+        return None;
+    }
+
+    let mut seen_keys: BTreeSet<(Vec<(model_col::Id, i128)>, i128)> = BTreeSet::new();
+    for base in bases {
+        if base.derivation.len() >= 2
+            && base.derivation.len() <= MAX_FACILITY_INPUT_LEN
+            && base
+                .derivation
+                .terms()
+                .all(|(c, _)| is_unfixed_binary(problem, col_sides, c))
+        {
+            let terms: Vec<(model_col::Id, i128)> = base.derivation.terms().collect();
+            seen_keys.insert((terms, base.derivation.upper()));
+        }
+    }
+
+    let mut projected = Vec::new();
+    for base in bases {
+        if projected.len() >= MAX_FACILITY_BASES {
+            break;
+        }
+        let len = base.derivation.len();
+        if !(2..=MAX_FACILITY_INPUT_LEN).contains(&len) {
+            continue;
+        }
+        let Some(mut cur_validity) = join_validity_opt(base.validity, scope_validity, lineage)
+        else {
+            continue;
+        };
+
+        let mut net_terms: BTreeMap<model_col::Id, i128> = BTreeMap::new();
+        let mut upper = base.derivation.upper();
+        let mut rows = base.rows.clone();
+        let mut substituted = 0_usize;
+        let mut eliminated_non_binary = 0_usize;
+        let mut failed = false;
+
+        for (col, coeff) in base.derivation.terms() {
+            let col_is_bin = is_unfixed_binary(problem, col_sides, col);
+            let mut best_sub: Option<(bool, u128, i128, FacilityVarSub)> = None;
+            if let Some(cands) = subs_by_var.get(&col) {
+                for &sub in cands {
+                    let sign_matches = (coeff < 0 && sub.a_var > 0) || (coeff > 0 && sub.a_var < 0);
+                    if !sign_matches {
+                        continue;
+                    }
+                    if col_is_bin && coeff > 0 {
+                        continue;
+                    }
+                    let Some(abs_coeff) = coeff.checked_abs() else {
+                        continue;
+                    };
+                    let Some(abs_var) = sub.a_var.checked_abs() else {
+                        continue;
+                    };
+                    if abs_var == 0 || abs_coeff % abs_var != 0 {
+                        continue;
+                    }
+                    let Some(scale) = abs_coeff.checked_div(abs_var) else {
+                        continue;
+                    };
+                    let Some(scaled_bin) = scale.checked_mul(sub.a_bin) else {
+                        continue;
+                    };
+                    let prefer_unit_scale = scale == 1;
+                    let mag = scaled_bin.unsigned_abs();
+                    let better = best_sub.as_ref().is_none_or(|(b_unit, b_mag, _, b_sub)| {
+                        (prefer_unit_scale, *b_mag) > (*b_unit, mag)
+                            || (prefer_unit_scale == *b_unit
+                                && *b_mag == mag
+                                && sub.bin < b_sub.bin)
+                    });
+                    if better {
+                        best_sub = Some((prefer_unit_scale, mag, scale, sub));
+                    }
+                }
+            }
+
+            if let Some((_, _, scale, sub)) = best_sub {
+                let Some(next_val) = join_validity_opt(cur_validity, sub.validity, lineage) else {
+                    failed = true;
+                    break;
+                };
+                let Some(delta_bin) = scale.checked_mul(sub.a_bin) else {
+                    failed = true;
+                    break;
+                };
+                let Some(delta_rhs) = scale.checked_mul(sub.rhs) else {
+                    failed = true;
+                    break;
+                };
+                let Some(next_upper) = upper.checked_add(delta_rhs) else {
+                    failed = true;
+                    break;
+                };
+                let Some(row_mult) = scale.checked_mul(sub.mult) else {
+                    failed = true;
+                    break;
+                };
+                let Some(next_bin_coeff) = net_terms
+                    .get(&sub.bin)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(delta_bin)
+                else {
+                    failed = true;
+                    break;
+                };
+                cur_validity = next_val;
+                upper = next_upper;
+                rows.push((sub.row, row_mult));
+                net_terms.insert(sub.bin, next_bin_coeff);
+                substituted = substituted.saturating_add(1);
+                if !col_is_bin {
+                    eliminated_non_binary = eliminated_non_binary.saturating_add(1);
+                }
+                continue;
+            }
+
+            if col_is_bin
+                || problem
+                    .columns()
+                    .get(col)
+                    .is_some_and(|c| c.integrality() == model_col::Integrality::Integer)
+                    && col_sides
+                        .get(col.slot())
+                        .and_then(|s| s.exact_lower().zip(s.exact_upper()))
+                        .is_some_and(|(lo, hi)| lo == hi)
+            {
+                let Some(next_coeff) = net_terms.get(&col).copied().unwrap_or(0).checked_add(coeff)
+                else {
+                    failed = true;
+                    break;
+                };
+                net_terms.insert(col, next_coeff);
+            } else {
+                failed = true;
+                break;
+            }
+        }
+
+        if failed || (substituted < 2 && eliminated_non_binary == 0) || substituted == 0 {
+            continue;
+        }
+        let terms: Vec<(model_col::Id, i128)> =
+            net_terms.into_iter().filter(|&(_, v)| v != 0).collect();
+        let active_bin_terms = terms
+            .iter()
+            .filter(|&&(c, _)| is_unfixed_binary(problem, col_sides, c))
+            .count();
+        if !(2..=MAX_FACILITY_INPUT_LEN).contains(&terms.len())
+            || active_bin_terms < 2
+            || upper >= 0
+            || !terms.iter().all(|&(_, v)| v < 0)
+        {
+            continue;
+        }
+        if !seen_keys.insert((terms.clone(), upper)) {
+            continue;
+        }
+        let Some(deriv) = exact::Derivation::new(terms, upper) else {
+            continue;
+        };
+        projected.push(separate::BaseInequality::new(deriv, rows, cur_validity));
+    }
+
+    (!projected.is_empty()).then_some(projected)
+}
+
+fn join_validity_opt(
+    left: validity::Validity,
+    right: validity::Validity,
+    lineage: Option<&space_node::Lineage>,
+) -> Option<validity::Validity> {
+    match lineage {
+        Some(lin) => left.join_along(right, lin),
+        None => left.join(right),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -657,6 +971,104 @@ mod tests {
                 } if *val == value::Value::ratio(-3, 1).unwrap()
             ),
             "expected integer LP bound -3 after in-place RHS tightening, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn projected_facility_bases_close_triangle_cover_gap_in_round() {
+        let mut pb = builder::Builder::new();
+        let u0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let u1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let u2 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+
+        let pairs = [(0usize, u0, u1), (1, u1, u2), (2, u0, u2)];
+        let mut tag = 0_u32;
+        for (_, ua, ub) in pairs {
+            let xa = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            let xb = pb
+                .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+                .unwrap();
+            pb.add_row(row::Row::at_most(
+                vec![(xa, 1), (ua, -1)],
+                0,
+                row::Origin::Model(row::Tag::new(tag)),
+            ))
+            .unwrap();
+            tag += 1;
+            pb.add_row(row::Row::at_most(
+                vec![(xb, 1), (ub, -1)],
+                0,
+                row::Origin::Model(row::Tag::new(tag)),
+            ))
+            .unwrap();
+            tag += 1;
+            pb.add_row(row::Row::equal(
+                vec![(xa, 1), (xb, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(tag)),
+            ))
+            .unwrap();
+            tag += 1;
+        }
+        let obj = pb.objective(vec![(u0, 1), (u1, 1), (u2, 1)]).unwrap();
+        let lvl = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = Arc::new(pb.build());
+
+        let mut lp = node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let initial = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            initial,
+            node::NodeOutcome::Optimal { safe_value: Some(ref val), .. }
+                if *val == value::Value::ratio(3, 2).unwrap()
+        ));
+
+        let mut cut_pool = pool::CutPool::new();
+        let mut cut_scheduler =
+            scheduler::CutScheduler::new(16).with_node_entered(scheduler::ContextMode::Root);
+        let stores = structure::Structure::new();
+        let driver = round::CutRound::new();
+        let outcome = driver
+            .run(
+                &mut lp,
+                &mut cut_pool,
+                &mut cut_scheduler,
+                &mut clk,
+                round::RoundRequest::new(
+                    lvl,
+                    problem.validity(),
+                    &stores,
+                    settings::CutSettings::standard(),
+                ),
+            )
+            .unwrap();
+        assert!(!outcome.applied_refs.is_empty());
+
+        let after = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(
+            matches!(
+                after,
+                node::NodeOutcome::Optimal {
+                    safe_value: Some(ref val),
+                    ..
+                } if *val == value::Value::ratio(2, 1).unwrap()
+            ),
+            "expected triangle facility cover LP bound 2 after projected bases, got {after:?}"
         );
     }
 }

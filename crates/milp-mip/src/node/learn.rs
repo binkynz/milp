@@ -118,6 +118,34 @@ impl ProbeLiteral {
     }
 }
 
+/// Model and structural context passed to [`ConflictAnalyzer::resolve_1uip_in`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct ResolutionContext<'a> {
+    /// Working problem model.
+    pub problem: &'a problem::MipProblem,
+    /// Active worker domain trail.
+    pub trail: &'a trail::DomainTrail,
+    /// Optional level-filtered structural store enabling GUB explanations.
+    pub structure: Option<&'a structure::Structure>,
+}
+
+impl<'a> ResolutionContext<'a> {
+    /// Creates a [`ResolutionContext`].
+    #[must_use]
+    pub const fn new(
+        problem: &'a problem::MipProblem,
+        trail: &'a trail::DomainTrail,
+        structure: Option<&'a structure::Structure>,
+    ) -> Self {
+        Self {
+            problem,
+            trail,
+            structure,
+        }
+    }
+}
+
 /// Stateless exact conflict analysis helpers (Farkas extraction, 1-UIP resolution, and
 /// objective-cutoff propagation).
 #[non_exhaustive]
@@ -408,6 +436,29 @@ impl ConflictAnalyzer {
         clauses: &mut conflict::ConflictClauseStore,
         live_clauses: &BTreeSet<trail::ClauseId>,
     ) -> ResolutionOutcome {
+        Self::resolve_1uip_in(
+            ResolutionContext::new(problem, trail, None),
+            seed,
+            depth,
+            level,
+            clauses,
+            live_clauses,
+        )
+    }
+
+    /// Performs bounded 1-UIP resolution using [`ResolutionContext`] (including optional
+    /// [`structure::Structure`] GUB link explanations).
+    pub fn resolve_1uip_in(
+        ctx: ResolutionContext<'_>,
+        seed: ConflictSeed,
+        depth: u32,
+        level: level::Id,
+        clauses: &mut conflict::ConflictClauseStore,
+        live_clauses: &BTreeSet<trail::ClauseId>,
+    ) -> ResolutionOutcome {
+        let problem = ctx.problem;
+        let trail = ctx.trail;
+        let structure_store = ctx.structure;
         if depth == 0 {
             return explain::empty_resolution();
         }
@@ -430,7 +481,7 @@ impl ConflictAnalyzer {
                     Some(v) => v,
                     None => return explain::empty_resolution(),
                 };
-                for &lit in &clause.literals {
+                for &lit in clause.literals {
                     let Some(neg) = lit.negated_if_integer(problem) else {
                         return explain::empty_resolution();
                     };
@@ -459,13 +510,8 @@ impl ConflictAnalyzer {
         let mut steps = 0_usize;
         let mut cursor = entries.len();
         let mut sim_boxes = trail.all_bounds().to_vec();
-        let mut sim_origins: Vec<trail::BoxOrigin> = (0..trail.num_columns())
-            .map(|slot| {
-                let col = column::Id::new(u32::try_from(slot).unwrap_or(u32::MAX));
-                trail.origin(col).unwrap_or(trail::BoxOrigin::EXACT)
-            })
-            .collect();
-        let mut count_at_current = explain::count_at_current_depth(&premises, entries, depth);
+        let mut sim_origins = trail.all_origins().to_vec();
+        let mut count_at_current = explain::count_at_current_depth(&premises, trail, depth);
         let mut has_continuous = explain::has_continuous_premise(&premises, problem);
 
         while cursor > 0
@@ -525,13 +571,48 @@ impl ConflictAnalyzer {
                         false
                     }
                 }
+                trail::TrailReason::GubPropagation { link_index, .. } => {
+                    if let Some(st) = structure_store
+                        && let Some(link) = st
+                            .gub_links
+                            .records()
+                            .get(usize::try_from(link_index).unwrap_or(usize::MAX))
+                        && let Some(joined) = scope.join(link.validity)
+                    {
+                        let integrality = if item_is_integer {
+                            explain::TargetIntegrality::Integer
+                        } else {
+                            explain::TargetIntegrality::Continuous
+                        };
+                        if explain::explain_gub_implication(
+                            problem,
+                            link,
+                            &sim_boxes,
+                            &sim_origins,
+                            explain::RowTarget {
+                                column: item.column,
+                                side: item.side,
+                                value: req_val,
+                                integrality,
+                            },
+                            &mut antecedent_premises,
+                        ) {
+                            scope = joined;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
                 trail::TrailReason::Clause { id: cid } => {
                     if item_is_integer
                         && let Some(clause) = clauses.get(cid)
                         && let Some(joined) = scope.join(clause.validity)
                     {
                         let mut all_negated = true;
-                        for &lit in &clause.literals {
+                        for &lit in clause.literals {
                             if lit.column == item.column && lit.side == item.side {
                                 continue;
                             }
@@ -578,7 +659,7 @@ impl ConflictAnalyzer {
             if premises.len() > conflict::DEFAULT_MAX_WIDTH.saturating_mul(4) {
                 return explain::empty_resolution();
             }
-            count_at_current = explain::count_at_current_depth(&premises, entries, depth);
+            count_at_current = explain::count_at_current_depth(&premises, trail, depth);
             has_continuous = explain::has_continuous_premise(&premises, problem);
         }
 
@@ -591,7 +672,7 @@ impl ConflictAnalyzer {
             let earlier_keys: Vec<(column::Id, domain::Side)> = premises
                 .iter()
                 .filter_map(|(&(c, s), &val)| {
-                    (!explain::is_premise_at_current(c, s, val, entries, depth)).then_some((c, s))
+                    (!explain::is_premise_at_current(c, s, val, trail, depth)).then_some((c, s))
                 })
                 .collect();
             let mut min_checks = 0_usize;
@@ -605,7 +686,7 @@ impl ConflictAnalyzer {
                 };
                 let ctx = explain::RedundancyCheck {
                     problem,
-                    entries,
+                    trail,
                     depth,
                     clauses,
                     premises: &premises,
@@ -621,12 +702,12 @@ impl ConflictAnalyzer {
             }
         }
 
-        let earliest_sym = explain::earliest_symmetry_depth(entries);
+        let earliest_sym = trail.earliest_symmetry_depth();
         let mut clause_lits = Vec::with_capacity(premises.len());
         let mut distinct_depths: BTreeSet<u32> = BTreeSet::new();
         let mut learned_columns = Vec::with_capacity(premises.len());
         for ((col, side), val) in premises {
-            if explain::premise_tainted_by_symmetry(col, side, val, entries, earliest_sym) {
+            if explain::premise_tainted_by_symmetry(col, side, val, trail, earliest_sym) {
                 return explain::empty_resolution();
             }
             let Some(neg) = trail::Literal::new(col, side, val).negated_if_integer(problem) else {
@@ -634,7 +715,7 @@ impl ConflictAnalyzer {
             };
             clause_lits.push(neg);
             learned_columns.push(col);
-            let p_depth = explain::premise_depth(col, side, val, entries);
+            let p_depth = trail.premise_depth(col, side, val);
             if p_depth > 0 {
                 distinct_depths.insert(p_depth);
             }

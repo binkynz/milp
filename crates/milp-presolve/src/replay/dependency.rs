@@ -94,6 +94,24 @@ fn seed_contradiction(
             rows.insert(first.get());
             rows.insert(second.get());
         }
+        outcome::Contradiction::ComplementaryPair {
+            binary,
+            column,
+            first,
+            second,
+        } => {
+            cols.insert(binary.get());
+            cols.insert(column.get());
+            rows.insert(first.get());
+            rows.insert(second.get());
+            for row_id in [*first, *second] {
+                if let Some(listed) = problem.rows().get(row_id) {
+                    for &(c, _) in listed.terms() {
+                        cols.insert(c.get());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -102,8 +120,12 @@ fn record_touches(rec: record::Record, cols: &BTreeSet<u32>, rows: &BTreeSet<u32
         record::Record::Tightened { column, .. }
         | record::Record::CliqueTightened { column, .. }
         | record::Record::ProbedTightened { column, .. }
+        | record::Record::ComplementaryTightened { column, .. }
         | record::Record::ImpliedInteger { column, .. }
         | record::Record::Fixed { column, .. } => cols.contains(&column.get()),
+        record::Record::ComplementaryBranchEliminated { binary, .. } => {
+            cols.contains(&binary.get())
+        }
         record::Record::RowScaled { row, .. }
         | record::Record::SideDropped { row, .. }
         | record::Record::CliqueSideDropped { row, .. }
@@ -182,6 +204,44 @@ fn record_deps(
         | record::Record::CliqueCoefficientTightened { row, column, .. } => {
             rows.insert(row.get());
             cols.insert(column.get());
+        }
+        record::Record::ComplementaryTightened {
+            column,
+            binary,
+            first,
+            second,
+            ..
+        } => {
+            cols.insert(column.get());
+            cols.insert(binary.get());
+            rows.insert(first.get());
+            rows.insert(second.get());
+            for row_id in [first, second] {
+                if let Some(listed) = problem.rows().get(row_id) {
+                    for &(c, _) in listed.terms() {
+                        cols.insert(c.get());
+                    }
+                }
+            }
+        }
+        record::Record::ComplementaryBranchEliminated {
+            binary,
+            partner,
+            first,
+            second,
+            ..
+        } => {
+            cols.insert(binary.get());
+            cols.insert(partner.get());
+            rows.insert(first.get());
+            rows.insert(second.get());
+            for row_id in [first, second] {
+                if let Some(listed) = problem.rows().get(row_id) {
+                    for &(c, _) in listed.terms() {
+                        cols.insert(c.get());
+                    }
+                }
+            }
         }
         _ => {}
     }

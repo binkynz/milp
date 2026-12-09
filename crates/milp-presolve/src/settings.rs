@@ -418,6 +418,8 @@ pub struct YieldSettings {
     pub row_gcd: scheduler::EffortSpec,
     /// Effort specification for implied-integer detection.
     pub implied_integers: scheduler::EffortSpec,
+    /// Effort specification for indicator constraint propagation and complementary pairing.
+    pub indicators: scheduler::EffortSpec,
     /// Effort specification for binary coefficient strengthening.
     pub coefficient_strengthen: scheduler::EffortSpec,
     /// Effort specification for parallel-row merging.
@@ -457,6 +459,7 @@ impl Default for YieldSettings {
             empty_columns: scheduler::PassKind::EmptyColumns.default_spec(),
             row_gcd: scheduler::PassKind::RowGcd.default_spec(),
             implied_integers: scheduler::PassKind::ImpliedIntegers.default_spec(),
+            indicators: scheduler::PassKind::Indicators.default_spec(),
             coefficient_strengthen: scheduler::PassKind::CoefficientStrengthen.default_spec(),
             parallel_rows: scheduler::PassKind::ParallelRows.default_spec(),
             clique_extract: scheduler::PassKind::CliqueExtract.default_spec(),
@@ -480,6 +483,7 @@ impl YieldSettings {
             scheduler::PassKind::EmptyColumns => self.empty_columns,
             scheduler::PassKind::RowGcd => self.row_gcd,
             scheduler::PassKind::ImpliedIntegers => self.implied_integers,
+            scheduler::PassKind::Indicators => self.indicators,
             scheduler::PassKind::CoefficientStrengthen => self.coefficient_strengthen,
             scheduler::PassKind::ParallelRows => self.parallel_rows,
             scheduler::PassKind::CliqueExtract => self.clique_extract,
@@ -614,6 +618,7 @@ impl Settings {
                 empty_columns: scheduler::PassKind::EmptyColumns.default_spec(),
                 row_gcd: scheduler::PassKind::RowGcd.default_spec(),
                 implied_integers: scheduler::PassKind::ImpliedIntegers.default_spec(),
+                indicators: scheduler::PassKind::Indicators.default_spec(),
                 coefficient_strengthen: scheduler::PassKind::CoefficientStrengthen.default_spec(),
                 parallel_rows: scheduler::PassKind::ParallelRows.default_spec(),
                 clique_extract: scheduler::PassKind::CliqueExtract.default_spec(),

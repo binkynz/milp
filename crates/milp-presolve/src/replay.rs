@@ -17,6 +17,7 @@ use milp_core::{clock, domain};
 use crate::clique::{self, bounds};
 use crate::implied;
 use crate::outcome;
+use crate::pass::indicator as pass_indicator;
 use crate::record;
 use crate::scheduler;
 use crate::working::{canonical, probe as working_probe, row as working_row, strengthen};
@@ -44,7 +45,7 @@ pub fn check(
         .iter()
         .map(|(_, col)| col.integrality())
         .collect();
-    let mut rows: Vec<working_row::Row> = problem
+    let rows: Vec<working_row::Row> = problem
         .rows()
         .iter()
         .map(|(_, r)| {
@@ -55,13 +56,6 @@ pub fn check(
             working_row::Row::from_model(r, guard)
         })
         .collect();
-    for indicator in problem.indicators().records() {
-        if let Some(model_row) = problem.rows().get(indicator.row())
-            && let Some(listed) = rows.get_mut(indicator.row().slot())
-        {
-            *listed = working_row::Row::from_model(model_row, working_row::Guard::Protected);
-        }
-    }
     let by_column = contradiction::build_incidence(&rows, boxes.len());
     let cliques = probe::ReplayCliqueIndex::new(rows.len());
     let mut state = contradiction::ReplayState {
@@ -732,6 +726,81 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     true
                 }
                 canonical::MergeResult::Infeasible | canonical::MergeResult::Invalid => false,
+            }
+        }
+        record::Record::ComplementaryTightened {
+            column,
+            side,
+            value,
+            binary,
+            first,
+            second,
+        } => {
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            if !pass_indicator::verify_complementary_tightened(
+                &state.rows,
+                pass_indicator::ComplementarySpec {
+                    first,
+                    second,
+                    binary,
+                    partner: column,
+                },
+                side,
+                value,
+                col_view,
+            ) {
+                return false;
+            }
+            if contradiction::apply_box_update(
+                &mut state.boxes,
+                &mut state.opens,
+                column.slot(),
+                side,
+                value,
+            ) {
+                state.cliques.mark_column(column.slot(), &state.by_column);
+                true
+            } else {
+                false
+            }
+        }
+        record::Record::ComplementaryBranchEliminated {
+            binary,
+            surviving,
+            partner,
+            first,
+            second,
+        } => {
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            if !pass_indicator::verify_complementary_branch_eliminated(
+                &state.rows,
+                pass_indicator::ComplementarySpec {
+                    first,
+                    second,
+                    binary,
+                    partner,
+                },
+                surviving,
+                col_view,
+            ) {
+                return false;
+            }
+            let side = match surviving {
+                0 => domain::Side::Upper,
+                1 => domain::Side::Lower,
+                _ => return false,
+            };
+            if contradiction::apply_box_update(
+                &mut state.boxes,
+                &mut state.opens,
+                binary.slot(),
+                side,
+                surviving,
+            ) {
+                state.cliques.mark_column(binary.slot(), &state.by_column);
+                true
+            } else {
+                false
             }
         }
         other @ (record::Record::ImpliedInteger { .. }

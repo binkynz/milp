@@ -1,7 +1,8 @@
-//! Deterministic primal heuristics subsystem for `milp-mip`: LP-free rounding and
-//! constructives ([`rounding`]), weighted-violation walk repair ([`jump`]), LP-guided diving and
-//! root sprints ([`dive`]), two-stage projection feasibility pump ([`pump`]), and chunked inline
-//! large-neighborhood search sub-MIPs ([`submip`]).
+//! Deterministic primal heuristics subsystem for `milp-mip`: LP-free rounding,
+//! Balas-Carrera Lagrangian set-covering ([`set_cover`]), and constructives ([`rounding`]),
+//! weighted-violation walk repair ([`jump`]), LP-guided diving and root sprints ([`dive`]),
+//! two-stage projection feasibility pump ([`pump`]), and chunked inline large-neighborhood search
+//! sub-MIPs ([`submip`]).
 //!
 //! All heuristic loops meter deterministic effort strictly via [`clock::ClockFrame`], respect
 //! cooperative [`std::sync::atomic::AtomicBool`] cancellation, and verify every produced point
@@ -30,6 +31,7 @@ pub mod rounding;
 #[cfg(test)]
 mod rounding_tests;
 pub mod row_eval;
+pub mod set_cover;
 pub mod shift;
 pub mod sprint;
 pub mod submip;
@@ -222,19 +224,33 @@ pub(crate) fn ceil_f64_clamped(val: f64, lo: i64, hi: i64) -> i64 {
 }
 
 pub(crate) fn exact_interval_floor(numerator: i128, denominator: i128) -> i128 {
-    let quotient = numerator.div_euclid(denominator);
-    if denominator < 0 && numerator.rem_euclid(denominator) != 0 {
-        quotient.saturating_add(1)
+    if denominator == 0 {
+        return 0;
+    }
+    let Some(quotient) = numerator.checked_div_euclid(denominator) else {
+        return i128::MAX;
+    };
+    let remainder = numerator.checked_rem_euclid(denominator).unwrap_or(0);
+    if denominator < 0 && remainder != 0 {
+        quotient.saturating_sub(1)
     } else {
         quotient
     }
 }
 
 pub(crate) fn exact_interval_ceil(numerator: i128, denominator: i128) -> i128 {
-    let neg_num = numerator.checked_neg().unwrap_or(i128::MAX);
-    exact_interval_floor(neg_num, denominator)
-        .checked_neg()
-        .unwrap_or(i128::MIN)
+    if denominator == 0 {
+        return 0;
+    }
+    let Some(quotient) = numerator.checked_div_euclid(denominator) else {
+        return i128::MAX;
+    };
+    let remainder = numerator.checked_rem_euclid(denominator).unwrap_or(0);
+    if denominator > 0 && remainder != 0 {
+        quotient.saturating_add(1)
+    } else {
+        quotient
+    }
 }
 
 pub(crate) fn continuous_term_range(

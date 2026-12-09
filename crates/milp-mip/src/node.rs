@@ -975,9 +975,12 @@ fn tighten_node_domain(
                     &worker.relaxation.trail,
                     node.tree.depth,
                 );
-                let res = learn::ConflictAnalyzer::resolve_1uip(
-                    &spec.ctx.problems.problem,
-                    &worker.relaxation.trail,
+                let res = learn::ConflictAnalyzer::resolve_1uip_in(
+                    learn::ResolutionContext::new(
+                        &spec.ctx.problems.problem,
+                        &worker.relaxation.trail,
+                        Some(&spec.ctx.problems.structure),
+                    ),
                     learn::ConflictSeed::Clause(clause),
                     conflict_depth,
                     spec.ctx.objective.active_level,

@@ -9,7 +9,7 @@ use milp_core::model::column;
 
 use crate::metrics;
 use crate::node::{spawn, state};
-use crate::primal::{self, jump, lock_fixing, shift};
+use crate::primal::{self, jump, lock_fixing, set_cover, shift};
 use crate::schedule::{self, heuristics};
 use crate::solve::{barrier, root_tasks, tree_heur};
 
@@ -383,6 +383,85 @@ fn run_root_walk_repair_sequence(
             lp_raw,
             root_tasks::heur_outcome(found.as_ref(), jump_produced),
         );
+    }
+
+    let walk_spent_after_jump = slot
+        .state
+        .runtime
+        .clock
+        .spent_raw()
+        .saturating_sub(walk_start);
+    let rem_walk_sc = walk_cap.saturating_sub(walk_spent_after_jump);
+    let sc_budget =
+        root_tasks::root_role_budget(input, heuristics::HeuristicId::SetCover).min(rem_walk_sc / 4);
+    if found.is_none()
+        && sc_budget > 0
+        && remaining_single_limit(slot, ctx.single_rem) > 0
+        && !cancel_atomic.is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        let duals: Option<Vec<f64>> = slot.state.relaxation.node_lp.tableau().map(|tab| {
+            input
+                .env
+                .ctx
+                .problems
+                .problem
+                .rows()
+                .iter()
+                .map(|(rid, _)| tab.row_dual(rid).unwrap_or(0.0))
+                .collect()
+        });
+        let sc_req = set_cover::SetCoverRequest::new(
+            &input.env.ctx.problems.problem,
+            &input.env.ctx.problems.structure,
+            input.env.ctx.objective.active_level,
+            ctx.bounds,
+        )
+        .with_guidance(Some(ctx.relaxed), duals.as_deref())
+        .with_cancel(cancel_atomic);
+        let mut sc_rng = clock::DeterministicRng::new(0x5E7C_07E2, 0, 0, slot.heur_delta.worker);
+        let mut limit_frame = slot
+            .state
+            .runtime
+            .clock
+            .push_frame(remaining_single_limit(slot, ctx.single_rem));
+        let mut frame_sc = limit_frame.push_frame(sc_budget);
+        let sc_out = set_cover::SetCover::new().run_candidates(&sc_req, &mut sc_rng, &mut frame_sc);
+        let spent_sc = frame_sc.finish();
+        let _ = limit_frame.finish();
+        slot.state
+            .pending
+            .metrics
+            .record_phase(metrics::Phase::RootHeuristics, spent_sc);
+        let sc_applicable = !matches!(sc_out, set_cover::SetCoverOutcome::NotApplicable);
+        let sc_produced = if matches!(sc_out, set_cover::SetCoverOutcome::Candidates(_)) {
+            root_tasks::CandidateEmission::Produced
+        } else {
+            root_tasks::CandidateEmission::None
+        };
+        let mut eval_sc = 0_u64;
+        if let set_cover::SetCoverOutcome::Candidates(cands) = sc_out
+            && let Some(cand) = cands.into_iter().next()
+            && remaining_single_limit(slot, ctx.single_rem) > 0
+        {
+            let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
+                &mut slot.state,
+                input,
+                metrics::Phase::RootHeuristics,
+                cand,
+                cancel_atomic,
+            );
+            found = inc;
+            eval_sc = ev;
+        }
+        if sc_applicable {
+            root_tasks::record_slot_heur_delta(
+                &mut slot.heur_delta,
+                heuristics::HeuristicId::SetCover,
+                spent_sc.saturating_add(eval_sc),
+                lp_raw,
+                root_tasks::heur_outcome(found.as_ref(), sc_produced),
+            );
+        }
     }
 
     let walk_spent = slot

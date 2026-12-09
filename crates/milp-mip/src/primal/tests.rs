@@ -72,3 +72,38 @@ fn submit_candidate_verifies_and_updates_shared_incumbent() {
         Some(&number::Rational::from(2))
     );
 }
+
+#[test]
+fn exact_interval_floor_and_ceil_handle_all_sign_combinations_without_overflow() {
+    let cases = [
+        (5_i128, 2_i128, 2_i128, 3_i128),
+        (-5, 2, -3, -2),
+        (4, 2, 2, 2),
+        (-4, 2, -2, -2),
+        (5, -2, -3, -2),
+        (-5, -2, 2, 3),
+        (7, -3, -3, -2),
+        (-7, -3, 2, 3),
+        (6, -3, -2, -2),
+        (-6, -3, 2, 2),
+        (0, -3, 0, 0),
+        (0, 3, 0, 0),
+    ];
+    for (num, den, expected_floor, expected_ceil) in cases {
+        assert_eq!(
+            primal::exact_interval_floor(num, den),
+            expected_floor,
+            "floor({num}/{den})"
+        );
+        assert_eq!(
+            primal::exact_interval_ceil(num, den),
+            expected_ceil,
+            "ceil({num}/{den})"
+        );
+    }
+    assert_eq!(primal::exact_interval_floor(5, 0), 0);
+    assert_eq!(primal::exact_interval_ceil(5, 0), 0);
+    assert_eq!(primal::exact_interval_floor(i128::MIN, -1), i128::MAX);
+    assert_eq!(primal::exact_interval_ceil(i128::MIN, -1), i128::MAX);
+    assert_eq!(primal::exact_interval_ceil(i128::MIN, 2), -(1_i128 << 126));
+}

@@ -8,7 +8,7 @@ use num_traits::{Signed as _, ToPrimitive as _};
 
 use milp_core::model::{column, key, level, problem, row, value};
 use milp_core::{clock, domain, scale};
-use milp_exact::number;
+use milp_exact::{integer, number};
 use milp_lp::propagation::activity;
 
 use crate::solve::holds;
@@ -156,13 +156,18 @@ fn lower_holds_internal(
         else {
             return Err(holds::HoldError::Overflow);
         };
+        let rem_rat = big - num_rational::BigRational::from_integer(BigInt::from(eff_offset));
         if !simplify_pre_scaled_hold(
             &mut cols,
             &mut rows,
             listed,
-            scaled_terms,
-            scaled_rhs,
-            *hold_level,
+            PreScaledHoldSpec {
+                unfixed_terms: &unfixed_terms,
+                rem_rat: &rem_rat,
+                scaled_terms,
+                scaled_rhs,
+                hold_level: *hold_level,
+            },
             &mut cols_tightened,
         )? {
             continue;
@@ -426,15 +431,29 @@ fn simplify_and_lower_integer_hold(
     simplify_upper_hold_terms(cols, rows, spec, cols_tightened)
 }
 
+struct PreScaledHoldSpec<'a> {
+    unfixed_terms: &'a [(column::Id, i64)],
+    rem_rat: &'a num_rational::BigRational,
+    scaled_terms: Vec<(column::Id, i64)>,
+    scaled_rhs: i64,
+    hold_level: level::Id,
+}
+
 fn simplify_pre_scaled_hold(
     cols: &mut [column::Column],
     rows: &mut Vec<row::Row>,
     listed: &level::Level,
-    scaled_terms: Vec<(column::Id, i64)>,
-    scaled_rhs: i64,
-    hold_level: level::Id,
+    spec: PreScaledHoldSpec<'_>,
     cols_tightened: &mut bool,
 ) -> Result<bool, holds::HoldError> {
+    let PreScaledHoldSpec {
+        unfixed_terms,
+        rem_rat,
+        scaled_terms,
+        mut scaled_rhs,
+        hold_level,
+    } = spec;
+
     if let [single] = scaled_terms.as_slice() {
         let (col_id, coeff) = *single;
         let Some(col) = cols.get(col_id.slot()) else {
@@ -472,11 +491,44 @@ fn simplify_pre_scaled_hold(
         return Ok(false);
     }
 
-    rows.push(row::Row::at_most(
-        scaled_terms,
-        scaled_rhs,
-        row::Origin::Level(hold_level),
-    ));
+    let mut replace_slot = None;
+    if let Some(row_id) = listed.row()
+        && let Some(existing) = rows.get(row_id.slot())
+        && existing.origin() == row::Origin::Level(hold_level)
+    {
+        if existing.terms().is_empty() {
+            if !existing.range().contains(0) {
+                return Err(holds::HoldError::Infeasible);
+            }
+            replace_slot = Some(row_id.slot());
+        } else if let Some((ex_fixed, ex_unfixed)) = split_fixed_terms(cols, existing.terms()) {
+            let (ex_lo, ex_hi) = existing.bounds();
+            if ex_lo.is_none()
+                && let Some(hi) = ex_hi
+                && let Some(ex_rem_hi) = i128::from(hi).checked_sub(ex_fixed)
+            {
+                if ex_unfixed == scaled_terms {
+                    if let Ok(ex_hi_i64) = i64::try_from(ex_rem_hi) {
+                        scaled_rhs = scaled_rhs.min(ex_hi_i64);
+                        replace_slot = Some(row_id.slot());
+                    }
+                } else if ex_unfixed == unfixed_terms
+                    && num_rational::BigRational::from_integer(BigInt::from(ex_rem_hi)) >= *rem_rat
+                {
+                    replace_slot = Some(row_id.slot());
+                }
+            }
+        }
+    }
+
+    let new_row = row::Row::at_most(scaled_terms, scaled_rhs, row::Origin::Level(hold_level));
+    if let Some(slot) = replace_slot
+        && let Some(existing) = rows.get_mut(slot)
+    {
+        *existing = new_row;
+    } else {
+        rows.push(new_row);
+    }
 
     Ok(true)
 }
@@ -764,9 +816,57 @@ fn scale_fractional_hold_row(
     offset: i128,
     limit: &num_rational::BigRational,
 ) -> Option<(Vec<(column::Id, i64)>, i64)> {
-    let q = limit.denom().to_i128()?;
-    let p = limit.numer().to_i128()?;
-    let rhs_128 = q.checked_mul(offset).and_then(|qo| p.checked_sub(qo))?;
+    let mut coeff_gcd = 0_u128;
+    for &(_, coeff) in terms {
+        if coeff != 0 {
+            coeff_gcd = integer::gcd_u128(coeff_gcd, u128::from(coeff.unsigned_abs()));
+        }
+    }
+    if coeff_gcd == 0 {
+        return None;
+    }
+
+    let g_i128 = i128::try_from(coeff_gcd).ok()?;
+    let rem_rat = limit - num_rational::BigRational::from_integer(BigInt::from(offset));
+    let all_int = terms.iter().all(|&(col, coeff)| {
+        coeff == 0
+            || columns
+                .get(col)
+                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+    });
+
+    if all_int {
+        let div_rat = rem_rat / num_rational::BigRational::from_integer(BigInt::from(coeff_gcd));
+        let rhs_128 = div_rat.floor().to_integer().to_i128()?;
+        if !domain::Bounds::admits(rhs_128) {
+            return None;
+        }
+        let scaled_rhs = i64::try_from(rhs_128).ok()?;
+        let mut scaled_terms = Vec::with_capacity(terms.len());
+        for &(col, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let reduced = i128::from(coeff) / g_i128;
+            if !domain::Coefficient::admits(reduced) {
+                return None;
+            }
+            let c64 = i64::try_from(reduced).ok()?;
+            scaled_terms.push((col, c64));
+        }
+        if !clipped_activity_within_bound_limit(columns, &scaled_terms, scaled_rhs) {
+            return None;
+        }
+
+        return Some((scaled_terms, scaled_rhs));
+    }
+
+    let q = rem_rat.denom().to_i128()?;
+    let p_rem = rem_rat.numer();
+    let rem_mod_g = (p_rem.abs() % BigInt::from(coeff_gcd)).to_u128()?;
+    let common_d = integer::gcd_u128(coeff_gcd, rem_mod_g).max(1);
+    let d_i128 = i128::try_from(common_d).ok()?;
+    let rhs_128 = (p_rem / BigInt::from(common_d)).to_i128()?;
     if !domain::Bounds::admits(rhs_128) {
         return None;
     }
@@ -777,7 +877,8 @@ fn scale_fractional_hold_row(
         if coeff == 0 {
             continue;
         }
-        let scaled = i128::from(coeff).checked_mul(q)?;
+        let reduced = i128::from(coeff) / d_i128;
+        let scaled = reduced.checked_mul(q)?;
         if !domain::Coefficient::admits(scaled) {
             return None;
         }
