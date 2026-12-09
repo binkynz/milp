@@ -760,18 +760,21 @@ pub(crate) fn solve_components_with_observer(
         }
     }
 
-    let comp_incumbents = reassemble_all_parent_incumbents(
-        components,
-        &ws,
-        cfg,
-        opts.runtime.cancel.as_ref(),
-        &mut agg_metrics,
-    );
+    let comp_incumbents = reassemble_all_parent_incumbents(components, &ws, cfg, &mut agg_metrics);
     let single_incumbent = if num_parents == 1 {
         comp_incumbents.first().cloned().flatten()
     } else {
         None
     };
+    if num_parents == 1
+        && single_incumbent.is_none()
+        && matches!(
+            final_verdict,
+            solve::LevelVerdict::Optimal | solve::LevelVerdict::Feasible
+        )
+    {
+        final_verdict = solve::LevelVerdict::Unknown;
+    }
     let level_values = if let Some(ref inc) = single_incumbent {
         inc.candidate.level_values.clone()
     } else {
@@ -2044,13 +2047,12 @@ fn reassemble_all_parent_incumbents(
     components: &[holds::ComponentInput],
     ws: &SolverWorkspace,
     cfg: &config::EngineConfig,
-    cancel: Option<&clock::CancelToken>,
     agg_metrics: &mut metrics::SearchMetrics,
 ) -> Vec<Option<state::IncumbentState>> {
     let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, cfg.control.work.family_weights());
     let mut out = Vec::with_capacity(components.len());
     for (p_idx, comp) in components.iter().enumerate() {
-        let inc = reassemble_parent_incumbent(p_idx, comp, ws, cancel, &mut clk);
+        let inc = reassemble_parent_incumbent(p_idx, comp, ws, &mut clk);
         out.push(inc);
     }
     let delta = clk.take_delta();
@@ -2067,7 +2069,6 @@ fn reassemble_parent_incumbent(
     p_idx: usize,
     comp: &holds::ComponentInput,
     ws: &SolverWorkspace,
-    cancel: Option<&clock::CancelToken>,
     clk: &mut clock::WorkClock,
 ) -> Option<state::IncumbentState> {
     let parent_blocks: Vec<&ActiveBlock> =
@@ -2130,9 +2131,7 @@ fn reassemble_parent_incumbent(
 
     let last_lvl_id = comp.problem.objectives().levels().last()?.0;
     let id_post = postsolve::Postsolve::identity();
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
-    let mut eval_ctx = candidate::EvaluationContext::new(&comp.problem, &id_post, last_lvl_id)
-        .with_cancel(cancel_atomic);
+    let mut eval_ctx = candidate::EvaluationContext::new(&comp.problem, &id_post, last_lvl_id);
     if let (Some(rm), Some(rs)) = (&comp.raw_model, &comp.rescale) {
         eval_ctx = eval_ctx.with_raw(rm, rs);
     }

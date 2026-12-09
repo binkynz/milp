@@ -1852,3 +1852,156 @@ fn certified_preserves_vipr_validity_with_root_prop_and_tie() {
         certificate::verify_vipr(&lvl0_text).unwrap();
     }
 }
+
+#[test]
+fn cancelled_component_reassembly_preserves_feasible_solution() {
+    // Two disjoint component blocks: Level 0 has unique optimum `x0 = 1, y0 = 1` forcing face
+    // fixings (`parent_fixed`) and component splitting before Level 1 runs; cancelling during
+    // Level 1 must still reassemble and return `Some(solution)` for any `Status::Feasible` result.
+    let mut b = model::Builder::new();
+    let x0 = b.add_binary().unwrap();
+    let x1 = b.add_binary().unwrap();
+    let y0 = b.add_binary().unwrap();
+    let y1 = b.add_binary().unwrap();
+    let z = b.add_integer(0, 10).unwrap();
+
+    b.add_eq([(x0, 1), (x1, 1)], 1).unwrap();
+    b.add_eq([(y0, 1), (y1, 1)], 1).unwrap();
+    b.add_le([(z, 1), (x1, -5)], 5).unwrap();
+
+    b.add_level(
+        model::Sense::Minimize,
+        [(x0, 1), (y0, 1)],
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+    b.add_level(
+        model::Sense::Minimize,
+        [(z, 1), (x1, 2), (y1, 3)],
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+
+    struct CancelAfterLevel0(exec::CancelToken);
+    impl solve::Observer for CancelAfterLevel0 {
+        fn on_event(&mut self, event: &solve::ProgressEvent) {
+            if matches!(
+                event,
+                solve::ProgressEvent::LevelFinished { level, .. } if level.index() == 0
+            ) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let mdl = b.build().unwrap();
+    let cancel = exec::CancelToken::new();
+    let mut opts = options::Options::default();
+    opts.runtime.cancel = Some(cancel.clone());
+    let mut obs = CancelAfterLevel0(cancel);
+    let out = mdl.solve_with_observer(&opts, &mut obs).unwrap();
+
+    assert_eq!(out.stop_reason(), solve::StopReason::Cancelled);
+    assert!(
+        matches!(
+            out.status(),
+            solve::Status::Feasible | solve::Status::Optimal
+        ),
+        "expected Feasible or Optimal after completing Level 0, got {:?}",
+        out.status()
+    );
+    let sol = out
+        .solution()
+        .expect("Status::Feasible/Optimal must always carry Some(solution)");
+    assert_eq!(
+        check::check_model(&mdl, sol, check::CheckMode::Integral)
+            .unwrap()
+            .first()
+            .cloned(),
+        Some(exact::Rational::from(0))
+    );
+}
+
+#[test]
+fn public_indicator_active_on_zero_disjunctive_covering_solves_level0_fast() {
+    // Public API path (`add_indicator(v, ActiveOn::Zero, ...)`) lowers to big-M linear form.
+    // Level 0 (`Minimize v`) must refute `v = 0` in presolve and optimize Levels 1..2 directly.
+    let mut b = model::Builder::new();
+    let v = b.add_binary().unwrap();
+    let u: Vec<model::Var> = (0..6).map(|_| b.add_binary().unwrap()).collect();
+    let rows_groups: [&[usize]; 6] = [
+        &[0, 2, 4],
+        &[0, 3, 5],
+        &[1, 2, 4, 5],
+        &[0, 3, 5],
+        &[0, 1, 4],
+        &[1, 2, 3],
+    ];
+
+    b.add_indicator(
+        v,
+        model::ActiveOn::Zero,
+        u.iter().map(|&ug| (ug, 1_i64)),
+        model::LinearRange::le(1),
+    )
+    .unwrap();
+    b.add_le(u.iter().map(|&ug| (ug, 1_i64)), 2).unwrap();
+
+    let t_max = b.add_integer(0, 100).unwrap();
+    let mut cost_terms: Vec<(model::Var, i64)> = Vec::new();
+    let mut dur_by_group: Vec<Vec<(model::Var, i64)>> = vec![Vec::new(); 6];
+    for (p, &groups) in rows_groups.iter().enumerate() {
+        let mut cover_terms = Vec::with_capacity(groups.len());
+        for &g in groups {
+            let x = b.add_binary().unwrap();
+            let ug = *u.get(g).unwrap();
+            b.add_le([(x, 1), (ug, -1)], 0).unwrap();
+            cover_terms.push((x, 1));
+            cost_terms.push((x, i64::try_from((p + 1) * (g + 1) + 5).unwrap()));
+            dur_by_group
+                .get_mut(g)
+                .unwrap()
+                .push((x, i64::try_from(p + g + 2).unwrap()));
+        }
+        b.add_eq(cover_terms, 1).unwrap();
+    }
+    for g_terms in dur_by_group {
+        let mut epi = g_terms;
+        epi.push((t_max, -1));
+        b.add_le(epi, 0).unwrap();
+    }
+
+    b.add_level(model::Sense::Minimize, [(v, 1)], 0, model::HoldRule::Exact)
+        .unwrap();
+    b.add_level(
+        model::Sense::Minimize,
+        cost_terms,
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+    b.add_level(
+        model::Sense::Minimize,
+        [(t_max, 1)],
+        0,
+        model::HoldRule::Exact,
+    )
+    .unwrap();
+
+    let mdl = b.build().unwrap();
+    let opts = options::Options::default()
+        .with_budget(options::Budget::Units(options::work_units!(250_000)));
+    let out = mdl.solve(&opts).unwrap();
+
+    assert_eq!(out.status(), solve::Status::Optimal);
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(v), Some(1));
+    assert_eq!(out.levels().len(), 3);
+    assert!(
+        out.levels()
+            .iter()
+            .all(|lvl| lvl.status == solve::Status::Optimal)
+    );
+}

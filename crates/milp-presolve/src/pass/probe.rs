@@ -36,6 +36,7 @@ const MAX_PROBE_ROW_LEN: usize = 1_024;
 const MAX_DISJ_CARD_LEN: usize = 1_024;
 const MAX_DISJ_CHAIN_STEPS: usize = 64;
 const MAX_INDICATOR_PRIORITY_COUNT: usize = 64;
+const MAX_BIG_M_SWITCH_COUNT: usize = 16;
 
 /// Outcome of probing a single binary branch value in [`ProbeObservation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,14 +84,19 @@ struct IndicatorIndex {
     by_literal: Vec<Vec<(u32, u32)>>,
     already_active: Vec<(u32, u32)>,
     is_forced_col: Vec<bool>,
+    big_m_switches: Vec<bool>,
     live_count: usize,
+    has_big_m_switches: bool,
 }
 
 impl IndicatorIndex {
     fn build(
         rows: &[working_row::Row],
-        boxes: &[domain::Bounds],
-        opens: &[working_row::Open],
+        (boxes, opens, kinds): (
+            &[domain::Bounds],
+            &[working_row::Open],
+            &[column::Integrality],
+        ),
         indicators: &[working::WorkingIndicator],
         is_eliminated: impl Fn(u32) -> bool,
     ) -> Self {
@@ -98,7 +104,9 @@ impl IndicatorIndex {
         let mut by_literal = vec![Vec::new(); num_cols];
         let mut already_active = Vec::new();
         let mut is_forced_col = vec![false; num_cols];
+        let mut big_m_switches = vec![false; num_cols];
         let mut live_count = 0_usize;
+        let mut has_big_m_switches = false;
 
         for &ind in indicators {
             if ind.liveness != working_row::Liveness::Live
@@ -142,11 +150,49 @@ impl IndicatorIndex {
         already_active.sort_unstable();
         already_active.dedup();
 
+        let mut trial_boxes: Vec<domain::Bounds> = Vec::new();
+        let mut trial_opens: Vec<working_row::Open> = Vec::new();
+        let mut big_m_switch_count = 0_usize;
+        for (row_idx, listed) in rows.iter().enumerate() {
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() != working_row::Guard::Open
+                || listed.terms().len() < 3
+                || listed.terms().len() > MAX_PROBE_ROW_LEN
+            {
+                continue;
+            }
+            let Some(row_slot) = u32::try_from(row_idx).ok() else {
+                break;
+            };
+            if let Some(switch_slot) = detect_row_big_m_switch(
+                row_slot,
+                listed,
+                (boxes, opens, kinds),
+                &is_eliminated,
+                &mut trial_boxes,
+                &mut trial_opens,
+            ) && let Ok(sw_idx) = usize::try_from(switch_slot)
+                && let Some(flag) = big_m_switches.get_mut(sw_idx)
+                && !*flag
+            {
+                *flag = true;
+                has_big_m_switches = true;
+                big_m_switch_count = big_m_switch_count.saturating_add(1);
+                if big_m_switch_count > MAX_BIG_M_SWITCH_COUNT {
+                    big_m_switches.fill(false);
+                    has_big_m_switches = false;
+                    break;
+                }
+            }
+        }
+
         Self {
             by_literal,
             already_active,
             is_forced_col,
+            big_m_switches,
             live_count,
+            has_big_m_switches,
         }
     }
 
@@ -163,6 +209,148 @@ impl IndicatorIndex {
             .and_then(|idx| self.is_forced_col.get(idx).copied())
             .unwrap_or(false)
     }
+
+    fn is_big_m_switch(&self, col_slot: u32) -> bool {
+        usize::try_from(col_slot)
+            .ok()
+            .and_then(|idx| self.big_m_switches.get(idx).copied())
+            .unwrap_or(false)
+    }
+}
+
+fn detect_row_big_m_switch(
+    row_slot: u32,
+    listed: &working_row::Row,
+    (boxes, opens, kinds): (
+        &[domain::Bounds],
+        &[working_row::Open],
+        &[column::Integrality],
+    ),
+    is_eliminated: &impl Fn(u32) -> bool,
+    trial_boxes: &mut Vec<domain::Bounds>,
+    trial_opens: &mut Vec<working_row::Open>,
+) -> Option<u32> {
+    if listed.lower().is_some() == listed.upper().is_some() {
+        return None;
+    }
+    let mut unfixed_unit_count = 0_usize;
+    let mut top1_slot = 0_u32;
+    let mut top1_abs = 0_u128;
+    let mut second_abs = 0_u128;
+    let mut pos_count = 0_usize;
+    let mut pos_slot = 0_u32;
+    let mut neg_count = 0_usize;
+    let mut neg_slot = 0_u32;
+
+    for &(slot, coeff) in listed.terms() {
+        if coeff == 0 {
+            continue;
+        }
+        let idx = usize::try_from(slot).ok()?;
+        let (&b, &o) = (boxes.get(idx)?, opens.get(idx)?);
+        if o.both_bounded() && b.is_fixed() {
+            continue;
+        }
+        if is_eliminated(slot)
+            || !strengthen::RowMath::is_unit_span_integer(idx, boxes, opens, kinds)
+        {
+            return None;
+        }
+        unfixed_unit_count = unfixed_unit_count.saturating_add(1);
+        let mag = i128::from(coeff).unsigned_abs();
+        if mag > top1_abs {
+            second_abs = top1_abs;
+            top1_abs = mag;
+            top1_slot = slot;
+        } else if mag > second_abs {
+            second_abs = mag;
+        }
+        if coeff > 0 {
+            pos_count = pos_count.saturating_add(1);
+            pos_slot = slot;
+        } else {
+            neg_count = neg_count.saturating_add(1);
+            neg_slot = slot;
+        }
+    }
+
+    if unfixed_unit_count < 3 {
+        return None;
+    }
+    let cand_slot = if top1_abs > second_abs {
+        top1_slot
+    } else if neg_count == 1 && pos_count >= 2 {
+        neg_slot
+    } else if pos_count == 1 && neg_count >= 2 {
+        pos_slot
+    } else {
+        return None;
+    };
+
+    if has_duplicate_slots(listed.terms())
+        || extract_probe_at_most_one(row_slot, listed, boxes, opens, kinds).is_some()
+    {
+        return None;
+    }
+
+    let cand_idx = usize::try_from(cand_slot).ok()?;
+    let (&cand_bounds, &cand_open) = (boxes.get(cand_idx)?, opens.get(cand_idx)?);
+    if trial_boxes.is_empty() {
+        trial_boxes.extend_from_slice(boxes);
+        trial_opens.extend_from_slice(opens);
+    }
+
+    let lo_val = cand_bounds.lower();
+    let hi_val = cand_bounds.upper();
+    let set_trial =
+        |tb: &mut Vec<domain::Bounds>, to: &mut Vec<working_row::Open>, v: i64| -> bool {
+            let Ok(fixed_b) = domain::Bounds::fixed(v) else {
+                return false;
+            };
+            if let Some(dst) = tb.get_mut(cand_idx) {
+                *dst = fixed_b;
+            }
+            if let Some(dst) = to.get_mut(cand_idx) {
+                *dst = working_row::Open::new(
+                    working_row::SideFreedom::Bounded,
+                    working_row::SideFreedom::Bounded,
+                );
+            }
+            true
+        };
+    let is_redundant = |tb: &[domain::Bounds], to: &[working_row::Open]| -> bool {
+        let Some(span) = working_row::Span::over(listed.terms(), tb, to) else {
+            return false;
+        };
+        let (open_lo, open_hi) = span.open();
+        let lo_ok = listed
+            .lower()
+            .is_none_or(|lo| open_lo == 0 && span.least() >= lo);
+        let hi_ok = listed
+            .upper()
+            .is_none_or(|hi| open_hi == 0 && span.most() <= hi);
+        lo_ok && hi_ok
+    };
+
+    let lo_amo = set_trial(trial_boxes, trial_opens, lo_val)
+        && extract_probe_at_most_one(row_slot, listed, trial_boxes, trial_opens, kinds).is_some();
+    let hi_amo = set_trial(trial_boxes, trial_opens, hi_val)
+        && extract_probe_at_most_one(row_slot, listed, trial_boxes, trial_opens, kinds).is_some();
+    let matched = if lo_amo && !hi_amo {
+        set_trial(trial_boxes, trial_opens, hi_val) && is_redundant(trial_boxes, trial_opens)
+    } else if hi_amo && !lo_amo {
+        set_trial(trial_boxes, trial_opens, lo_val) && is_redundant(trial_boxes, trial_opens)
+    } else {
+        false
+    };
+    if let Some(dst) = trial_boxes.get_mut(cand_idx) {
+        *dst = cand_bounds;
+    }
+    if let Some(dst) = trial_opens.get_mut(cand_idx) {
+        *dst = cand_open;
+    }
+
+    matched.then_some(cand_slot)
 }
 
 #[derive(Clone, Copy)]
@@ -571,12 +759,25 @@ impl Probe {
     ) -> Result<bool, outcome::Contradiction> {
         let mut ind_index = IndicatorIndex::build(
             &working.matrix.rows,
-            &working.columns.boxes,
-            &working.columns.opens,
+            (
+                &working.columns.boxes,
+                &working.columns.opens,
+                &working.columns.kinds,
+            ),
             &working.matrix.indicators,
             |slot| working.is_eliminated(slot),
         );
         if ind_index.live_count == 0 {
+            if ind_index.has_big_m_switches
+                && !probe_big_m_disjunctive_switches(
+                    working,
+                    (implications, report),
+                    &ind_index,
+                    (scheduler, cancel),
+                )?
+            {
+                return Ok(false);
+            }
             let Some(candidates) = collect_baseline_candidates(working, cancel) else {
                 return Ok(false);
             };
@@ -640,14 +841,13 @@ impl Probe {
             (implications, report),
             &cand_slots,
             &mut scratch,
-            true,
+            ind_index.live_count > 0,
             (scheduler, cancel),
             |w, impls, s, (col_slot, lo_val, hi_val), sched, stop| {
                 if ind_dirty {
                     ind_index = IndicatorIndex::build(
                         &w.matrix.rows,
-                        &w.columns.boxes,
-                        &w.columns.opens,
+                        (&w.columns.boxes, &w.columns.opens, &w.columns.kinds),
                         &w.matrix.indicators,
                         |slot| w.is_eliminated(slot),
                     );
@@ -791,6 +991,135 @@ impl ScratchSync for ProbeScratch {
     fn sync(&mut self, col_slot: u32, boxes: &[domain::Bounds], opens: &[working_row::Open]) {
         self.sync_column(col_slot, boxes, opens);
     }
+}
+
+fn probe_big_m_disjunctive_switches(
+    working: &mut working::Working,
+    (implications, report): (&graph::ImplicationGraph, &mut ProbeReport),
+    ind_index: &IndicatorIndex,
+    (scheduler, cancel): (&mut scheduler::PresolveScheduler<'_>, Option<&AtomicBool>),
+) -> Result<bool, outcome::Contradiction> {
+    let probe_start_raw = scheduler.elapsed_raw();
+    let mut switches = Vec::new();
+    for (col_idx, &is_sw) in ind_index.big_m_switches.iter().enumerate() {
+        if !is_sw {
+            continue;
+        }
+        let Ok(col_slot) = u32::try_from(col_idx) else {
+            break;
+        };
+        if working.is_eliminated(col_slot)
+            || !strengthen::RowMath::is_unit_span_integer(
+                col_idx,
+                &working.columns.boxes,
+                &working.columns.opens,
+                &working.columns.kinds,
+            )
+        {
+            continue;
+        }
+        switches.push(col_slot);
+    }
+    if switches.is_empty() {
+        return Ok(true);
+    }
+
+    let mut scratch = ProbeScratch::from_base(
+        &working.columns.boxes,
+        &working.columns.opens,
+        working.matrix.rows.len(),
+    );
+    for col_slot in switches {
+        if scheduler::PresolveScheduler::flag_cancelled(cancel) || !scheduler.poll().is_continue() {
+            return Ok(false);
+        }
+        if scheduler.elapsed_raw().saturating_sub(probe_start_raw) >= MAX_PROBE_WORK {
+            break;
+        }
+        let Ok(col_idx) = usize::try_from(col_slot) else {
+            continue;
+        };
+        if working.is_eliminated(col_slot)
+            || !strengthen::RowMath::is_unit_span_integer(
+                col_idx,
+                &working.columns.boxes,
+                &working.columns.opens,
+                &working.columns.kinds,
+            )
+        {
+            continue;
+        }
+        let Some(&bounds) = working.columns.boxes.get(col_idx) else {
+            continue;
+        };
+        let lo_val = bounds.lower();
+        let hi_val = bounds.upper();
+        if lo_val.checked_add(1) != Some(hi_val) {
+            continue;
+        }
+
+        let model = ProbeModel {
+            rows: &working.matrix.rows,
+            by_column: &working.matrix.by_column,
+            base_boxes: &working.columns.boxes,
+            base_opens: &working.columns.opens,
+            kinds: &working.columns.kinds,
+            indicators: ind_index,
+            implications: Some(implications),
+        };
+        let o_lo = probe_branch_with_scratch(
+            &model,
+            &mut scratch,
+            (col_slot, lo_val, PROBE_BRANCH_STEP_CAP),
+            scheduler,
+            cancel,
+        );
+        let o_hi = probe_branch_with_scratch(
+            &model,
+            &mut scratch,
+            (col_slot, hi_val, PROBE_BRANCH_STEP_CAP),
+            scheduler,
+            cancel,
+        );
+        match (o_lo, o_hi) {
+            (working_probe::BranchOutcome::Interrupted, _)
+            | (_, working_probe::BranchOutcome::Interrupted) => return Ok(false),
+            (
+                working_probe::BranchOutcome::Infeasible { witness_row },
+                working_probe::BranchOutcome::Infeasible { .. },
+            ) => {
+                let c = outcome::Contradiction::Column {
+                    column: column::Id::new(col_slot),
+                    row: witness_row.unwrap_or_else(|| row::Id::new(0)),
+                };
+                working.record_contradiction(c);
+                return Err(c);
+            }
+            (working_probe::BranchOutcome::Infeasible { witness_row }, _) => {
+                apply_refuted_branch_fix(
+                    working,
+                    &mut scratch,
+                    report,
+                    false,
+                    (col_slot, lo_val, hi_val, witness_row),
+                    scheduler,
+                )?;
+            }
+            (_, working_probe::BranchOutcome::Infeasible { witness_row }) => {
+                apply_refuted_branch_fix(
+                    working,
+                    &mut scratch,
+                    report,
+                    false,
+                    (col_slot, hi_val, lo_val, witness_row),
+                    scheduler,
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(true)
 }
 
 fn collect_baseline_candidates(
@@ -1137,6 +1466,13 @@ fn collect_candidates(
             *slot = (*slot).max(1);
         }
     }
+    if ind_index.has_big_m_switches {
+        for (idx, &is_sw) in ind_index.big_m_switches.iter().enumerate() {
+            if is_sw && let Some(slot) = priority.get_mut(idx) {
+                *slot = (*slot).max(2);
+            }
+        }
+    }
 
     // Propagate priority-2 across two-unfixed-variable rows (such as `v + v_off == 1`).
     for listed in &working.matrix.rows {
@@ -1479,6 +1815,15 @@ fn probe_branch_with_scratch(
     }
 
     if early_outcome.is_none() {
+        if !scratch.indicator_activated
+            && model.indicators.has_big_m_switches
+            && scratch
+                .changed_list
+                .iter()
+                .any(|&c| model.indicators.is_big_m_switch(c))
+        {
+            scratch.indicator_activated = true;
+        }
         match check_disjunctive_covering(model, scratch, scheduler, cancel) {
             Ok(Some(wit_row)) => {
                 early_outcome = Some(working_probe::BranchOutcome::Infeasible {
@@ -3310,7 +3655,10 @@ fn add_indicator_probing_edges(
                         .is_some_and(|listed| listed.liveness() == working_row::Liveness::Live)
             })
             .count();
-        if deg >= 2 || (!ind_index.by_literal(col_slot).is_empty() && deg >= 1) {
+        if deg >= 2
+            || ((!ind_index.by_literal(col_slot).is_empty() || ind_index.is_big_m_switch(col_slot))
+                && deg >= 1)
+        {
             candidates.push((Reverse(deg), col_slot));
         }
     }
@@ -3400,10 +3748,12 @@ pub(crate) fn replay_verify_probed_fix(
         return false;
     };
 
-    let ind_index =
-        IndicatorIndex::build(view.rows, view.boxes, view.opens, view.indicators, |_| {
-            false
-        });
+    let ind_index = IndicatorIndex::build(
+        view.rows,
+        (view.boxes, view.opens, view.kinds),
+        view.indicators,
+        |_| false,
+    );
     if matches!(
         run_replay_branch(view, &ind_index, None, col_id.get(), other_val),
         working_probe::BranchOutcome::Infeasible { .. }
@@ -3486,7 +3836,7 @@ pub(crate) fn replay_verify_probed_tightened(
             kinds,
             indicators,
         };
-        let ind_index = IndicatorIndex::build(rows, boxes, opens, indicators, |_| false);
+        let ind_index = IndicatorIndex::build(rows, (boxes, opens, kinds), indicators, |_| false);
         for branch_val in [probe_bounds.lower(), probe_bounds.upper()] {
             let out = run_replay_branch(view, &ind_index, impls, probe_id.get(), branch_val);
             let implied_ok = match out {
@@ -3571,10 +3921,12 @@ pub(crate) fn replay_verify_probed_substituted(
         return false;
     }
 
-    let ind_index =
-        IndicatorIndex::build(view.rows, view.boxes, view.opens, view.indicators, |_| {
-            false
-        });
+    let ind_index = IndicatorIndex::build(
+        view.rows,
+        (view.boxes, view.opens, view.kinds),
+        view.indicators,
+        |_| false,
+    );
     let Some(mut impls) = build_replay_impls(view, cliques_idx) else {
         return false;
     };
@@ -3629,10 +3981,12 @@ pub(crate) fn replay_verify_contradiction_column(
     let Some(&bounds) = view.boxes.get(col_id.slot()) else {
         return false;
     };
-    let ind_index =
-        IndicatorIndex::build(view.rows, view.boxes, view.opens, view.indicators, |_| {
-            false
-        });
+    let ind_index = IndicatorIndex::build(
+        view.rows,
+        (view.boxes, view.opens, view.kinds),
+        view.indicators,
+        |_| false,
+    );
     let check_both = |impls: Option<&graph::ImplicationGraph>| -> bool {
         let o_lo = run_replay_branch(view, &ind_index, impls, col_id.get(), bounds.lower());
         let o_hi = run_replay_branch(view, &ind_index, impls, col_id.get(), bounds.upper());

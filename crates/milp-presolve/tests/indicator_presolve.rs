@@ -1014,3 +1014,95 @@ fn cond_card_cover_closes_level0_in_presolve_and_replays_infeasible_variant()
 
     Ok(())
 }
+
+#[test]
+fn big_m_linearized_switch_row_refutes_disjunctive_covering_and_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    let build = |allow_case0_with_slack: bool| -> Result<
+        (problem::MipProblem, column::Id),
+        Box<dyn std::error::Error>,
+    > {
+        let mut pb = builder::Builder::new();
+        let v = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x00 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x10 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x01 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x21 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x12 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x22 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+        let tag = row::Tag::new(205);
+        // Linearized form of `v == 0 => u0 + u1 + u2 <= 1` (`indicator: None`).
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1), (v, -2)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1)],
+            domain::Range::AtMost(2),
+            row::Origin::Model(tag),
+        )?;
+        for (x, u) in [
+            (x00, u0),
+            (x10, u1),
+            (x01, u0),
+            (x21, u2),
+            (x12, u1),
+            (x22, u2),
+        ] {
+            pb.row_domain(
+                vec![(x, 1), (u, -1)],
+                domain::Range::AtMost(0),
+                row::Origin::Model(tag),
+            )?;
+        }
+        let slack_hi = i64::from(allow_case0_with_slack);
+        let slack =
+            pb.column_domain(domain::Bounds::new(0, slack_hi)?, column::Integrality::Integer)?;
+        pb.row_domain(
+            vec![(x00, 1), (x10, 1), (slack, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x01, 1), (x21, 1), (slack, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x12, 1), (x22, 1), (slack, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.objective(vec![(v, 10), (slack, 5), (u0, 1), (u1, 1), (u2, 1)])?;
+        Ok((pb.build(), v))
+    };
+
+    // Unconditional covering (`slack == 0`): probing `v = 0` refutes the big-M AtMostOne row
+    // and fixes `v = 1` in presolve (`replay::check` verified by `verify_bare_vs_presolved`).
+    let (mip_refute, v_refute) = build(false)?;
+    let out_refute = verify_bare_vs_presolved(&mip_refute, acceptor::Acceptance::Every)?;
+    let outcome::Outcome::Reduced(red) = out_refute else {
+        return Err("expected big-M switch refutation to reduce in presolve".into());
+    };
+    let red_opt = brute_force_lex_optimum(red.problem()).ok_or("expected reduced optimum")?;
+    let red_pt = point::Point::new(red_opt.0);
+    let uncrushed = red
+        .postsolve()
+        .try_uncrush(&red_pt)
+        .ok_or("expected uncrush success")?;
+    assert_eq!(uncrushed.values().get(v_refute.slot()).copied(), Some(1));
+
+    // Negative guard (`slack in {0, 1}`): setting all `u_g = 0` and `slack = 1` satisfies
+    // covering rows, so `v = 0` must NOT be falsely refuted.
+    let (mip_feas, v_feas) = build(true)?;
+    let _ = verify_bare_vs_presolved(&mip_feas, acceptor::Acceptance::Every)?;
+    let (opt_pt, _) = brute_force_lex_optimum(&mip_feas).ok_or("expected feasible optimum")?;
+    assert_eq!(opt_pt.get(v_feas.slot()).copied(), Some(0));
+
+    Ok(())
+}
