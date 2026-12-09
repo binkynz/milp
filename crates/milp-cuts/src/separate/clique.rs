@@ -46,6 +46,8 @@ impl ConflictAdj {
         bases: &[separate::BaseInequality],
     ) -> Self {
         let mut out = Self::default();
+        let mut base_lookup =
+            separate::SupportBaseLookup::new(env.model.problem.rows().len(), bases);
 
         // 1. Ingest cliques from `Structure::cliques` valid at `(env.scope.level, env.scope.lineage)`.
         for rec in env.model.structure.cliques.records() {
@@ -85,7 +87,7 @@ impl ConflictAdj {
             let mut rows = Vec::new();
             if let Some(sr) = rec.support_row
                 && let Some((sr_rows, sr_val)) =
-                    separate::row_premises_from_support(env, bases, sr, &valid_members)
+                    base_lookup.row_premises_from_support(env, sr, &valid_members)
                 && let Some(joined) = separate::join_validity(scope, sr_val, env.scope.lineage)
             {
                 rows = sr_rows;
@@ -144,7 +146,7 @@ impl ConflictAdj {
                         let mut rows = Vec::new();
                         if let Some(sr) = rec.support_row
                             && let Some((sr_rows, sr_val)) =
-                                separate::row_premises_from_support(env, bases, sr, &pair)
+                                base_lookup.row_premises_from_support(env, sr, &pair)
                             && let Some(joined) =
                                 separate::join_validity(scope, sr_val, env.scope.lineage)
                         {

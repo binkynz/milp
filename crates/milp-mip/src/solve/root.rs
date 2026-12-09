@@ -42,6 +42,9 @@ const ROOT_HEAVY_HEUR_ROLE_CAP_RAW: u64 = 32_768;
 const ROOT_HEAVY_EVAL_CAP_RAW: u64 = 131_072;
 const ROOT_HEAVY_EVAL_PIVOTS: u32 = 256;
 const ROOT_HEUR_REFRESH_EPOCHS: u64 = 32;
+const MAX_AUX_LP_COLS: usize = 32_768;
+const MAX_AUX_LP_TOTAL_DIM: usize = 250_000;
+const MAX_AUX_LP_NNZ: u64 = 1_500_000;
 
 /// Executes initial pre-LP first-point search, root LP relaxation, lazy separation, root cutting
 /// planes, and root primal heuristic fanout for `spec` and `st`.
@@ -109,17 +112,22 @@ pub(crate) fn run_root_stage(
     };
 
     match root_lp_result {
-        lp_node::NodeOutcome::Infeasible { .. } => {
+        lp_node::NodeOutcome::Infeasible { farkas } => {
             #[cfg(feature = "vipr")]
             if let Some(rec) = &mut st.proof.recorder {
-                let _ = leaf::derive_exact_leaf_into_dag(
+                let _ = leaf::derive_exact_leaf_with_hint_into_dag(
                     rec,
                     &st.shared.ctx.problems.problem,
                     st.shared.ctx.objective.active_level,
                     store::NodeId::ROOT,
                     vipr::CutoffUsage::Disabled,
+                    leaf::extract_node_farkas_hint(&farkas)
+                        .as_deref()
+                        .map(vipr::basis::LeafHint::Farkas),
                 )?;
             }
+            #[cfg(not(feature = "vipr"))]
+            let _ = farkas;
             let out = runner.flush_main_slot();
             st.shared
                 .state
@@ -859,13 +867,17 @@ fn solve_initial_root_lp_concurrent(
 
     let aux_runner_arc: Arc<Mutex<Option<AuxLpRunner>>> = Arc::new(Mutex::new(None));
     let mut aux_initialized = false;
+    let problem_shape = root_tasks::ProblemShape::from_problem(&st.shared.ctx.problems.problem);
     let primary_arc = Arc::new(Mutex::new(primary));
     let num_workers = runner.num_workers();
     let mut heur_done_masks = vec![0_u16; num_workers];
     let mut epoch_idx = 0_u64;
 
     loop {
-        if !aux_initialized && st.shared.state.metrics.node_lp_raw() >= ROOT_AUX_LP_THRESHOLD_RAW {
+        if !aux_initialized
+            && aux_root_lp_eligible(problem_shape)
+            && st.shared.state.metrics.node_lp_raw() >= ROOT_AUX_LP_THRESHOLD_RAW
+        {
             let aux_lp = build_aux_root_lp(spec, st, tight_bounds)?;
             *aux_runner_arc
                 .lock()
@@ -885,14 +897,15 @@ fn solve_initial_root_lp_concurrent(
                     None
                 } else {
                     let mask = heur_done_masks.get(widx).copied().unwrap_or(0);
-                    select_root_heuristic_task(
-                        widx,
+                    select_root_heuristic_task(RootTaskSelectCtx {
+                        worker_idx: widx,
                         aux_initialized,
                         node_lp_raw,
                         epoch_idx,
-                        mask,
-                        seed_primals.is_some(),
-                    )
+                        done_mask: mask,
+                        has_primals: seed_primals.is_some(),
+                        shape: problem_shape,
+                    })
                 }
             })
             .collect();
@@ -1038,6 +1051,7 @@ fn solve_initial_root_lp_concurrent(
                         ran = true;
                         let heur_input = root_tasks::ConcurrentRootHeurInput {
                             ctx: &ctx_arc,
+                            problem_shape,
                             bounds: &bounds_arc,
                             generation,
                             epoch_idx,
@@ -1196,6 +1210,16 @@ fn build_aux_root_lp(
     aux_opts.polish = lp_solver::PolishMode::Off;
 
     let mut aux_lp = lp_node::NodeLp::new(Arc::clone(&st.shared.ctx.problems.problem), aux_opts)?;
+    if let Some(lvl) = st
+        .shared
+        .ctx
+        .problems
+        .problem
+        .objectives()
+        .level(st.shared.ctx.objective.active_level)
+    {
+        aux_lp.activate_objective(lvl.objective())?;
+    }
     for &(col_id, b) in tight_bounds {
         let _ = aux_lp.tighten(col_id, domain::Side::Lower, b.lower());
         let _ = aux_lp.tighten(col_id, domain::Side::Upper, b.upper());
@@ -1275,25 +1299,41 @@ fn adopt_winning_aux_lp(
     }
 }
 
-fn select_root_heuristic_task(
+const fn aux_root_lp_eligible(shape: root_tasks::ProblemShape) -> bool {
+    shape.cols <= MAX_AUX_LP_COLS
+        && shape.rows.saturating_add(shape.cols) <= MAX_AUX_LP_TOTAL_DIM
+        && shape.nnz <= MAX_AUX_LP_NNZ
+}
+
+#[derive(Clone, Copy)]
+struct RootTaskSelectCtx {
     worker_idx: usize,
     aux_initialized: bool,
     node_lp_raw: u64,
     epoch_idx: u64,
     done_mask: u16,
     has_primals: bool,
+    shape: root_tasks::ProblemShape,
+}
+
+fn select_root_heuristic_task(
+    ctx: RootTaskSelectCtx,
 ) -> Option<(usize, root_tasks::ConcurrentRootTask)> {
-    if node_lp_raw < ROOT_HEAVY_HEUR_THRESHOLD_RAW {
-        if worker_idx == 1 && !aux_initialized && (done_mask & 1) == 0 && has_primals {
+    if ctx.node_lp_raw < ROOT_HEAVY_HEUR_THRESHOLD_RAW {
+        if ctx.worker_idx == 1
+            && !ctx.aux_initialized
+            && (ctx.done_mask & 1) == 0
+            && ctx.has_primals
+        {
             return Some((0, root_tasks::ConcurrentRootTask::Rounding));
         }
         return None;
     }
 
-    let slot_off = if aux_initialized {
-        worker_idx.saturating_sub(2)
+    let slot_off = if ctx.aux_initialized {
+        ctx.worker_idx.saturating_sub(2)
     } else {
-        worker_idx.saturating_sub(1)
+        ctx.worker_idx.saturating_sub(1)
     };
     let initial: &[(bool, root_tasks::ConcurrentRootTask)] = match slot_off % 3 {
         0 => &[
@@ -1338,27 +1378,49 @@ fn select_root_heuristic_task(
 
     for (idx, &(req_primals, task)) in initial.iter().enumerate() {
         let bit = idx.saturating_add(1);
-        if bit < 16 && (done_mask & (1_u16 << bit)) == 0 && (!req_primals || has_primals) {
+        if bit < 16
+            && (ctx.done_mask & (1_u16 << bit)) == 0
+            && (!req_primals || ctx.has_primals)
+            && root_tasks::is_task_eligible(ctx.shape, task)
+        {
             return Some((bit, task));
         }
     }
 
-    if epoch_idx >= ROOT_HEUR_REFRESH_EPOCHS && epoch_idx.is_multiple_of(ROOT_HEUR_REFRESH_EPOCHS) {
-        let round = epoch_idx / ROOT_HEUR_REFRESH_EPOCHS;
+    if ctx.epoch_idx >= ROOT_HEUR_REFRESH_EPOCHS
+        && ctx.epoch_idx.is_multiple_of(ROOT_HEUR_REFRESH_EPOCHS)
+        && root_tasks::allow_periodic_refresh(ctx.shape)
+    {
+        let round = ctx.epoch_idx / ROOT_HEUR_REFRESH_EPOCHS;
         let salt =
-            round.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::try_from(worker_idx).unwrap_or(0);
-        let task = match (slot_off.wrapping_add(usize::try_from(round).unwrap_or(0))) % 4 {
-            0 if has_primals => root_tasks::ConcurrentRootTask::Rounding,
-            0 => root_tasks::ConcurrentRootTask::SetCover { seed_salt: salt },
-            1 => root_tasks::ConcurrentRootTask::RapidClique {
-                mode: rapid_clique::RapidCliqueMode::Fast,
-            },
-            2 => root_tasks::ConcurrentRootTask::ShiftPropagate {
+            round.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::try_from(ctx.worker_idx).unwrap_or(0);
+        let base = slot_off.wrapping_add(usize::try_from(round).unwrap_or(0));
+        let shift_start = if root_tasks::is_task_eligible(
+            ctx.shape,
+            root_tasks::ConcurrentRootTask::ShiftPropagate {
                 start_set: types::RapidStartSet::Extended,
             },
-            _ => root_tasks::ConcurrentRootTask::FeasibilityJump { seed_salt: salt },
+        ) {
+            types::RapidStartSet::Extended
+        } else {
+            types::RapidStartSet::Standard
         };
-        return Some((15, task));
+        for offset in 0..4_usize {
+            let task = match base.wrapping_add(offset) % 4 {
+                0 if ctx.has_primals => root_tasks::ConcurrentRootTask::Rounding,
+                0 => root_tasks::ConcurrentRootTask::SetCover { seed_salt: salt },
+                1 => root_tasks::ConcurrentRootTask::RapidClique {
+                    mode: rapid_clique::RapidCliqueMode::Fast,
+                },
+                2 => root_tasks::ConcurrentRootTask::ShiftPropagate {
+                    start_set: shift_start,
+                },
+                _ => root_tasks::ConcurrentRootTask::FeasibilityJump { seed_salt: salt },
+            };
+            if root_tasks::is_task_eligible(ctx.shape, task) {
+                return Some((15, task));
+            }
+        }
     }
 
     None
@@ -1436,12 +1498,13 @@ pub(crate) fn handle_optimal_root_lp(
                 root_cuts::RootRayCheck::Infeasible => {
                     #[cfg(feature = "vipr")]
                     if let Some(rec) = &mut st.proof.recorder {
-                        let _ = leaf::derive_exact_leaf_into_dag(
+                        let _ = leaf::derive_exact_leaf_with_hint_into_dag(
                             rec,
                             &st.shared.ctx.problems.problem,
                             st.shared.ctx.objective.active_level,
                             store::NodeId::ROOT,
                             vipr::CutoffUsage::Disabled,
+                            None,
                         )?;
                     }
                     let out = runner.flush_main_slot();
@@ -1958,120 +2021,196 @@ fn polish_root_runner_exact_dual(
 
 #[cfg(test)]
 mod tests {
-    use milp_exact::number;
-    use milp_lp::node as lp_node;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    use crate::solve::root_tasks;
+    use milp_core::model::{builder, column, level, row};
+    use milp_core::{clock, domain, exec};
+    use milp_exact::number;
+    use milp_lp::{node as lp_node, solver as lp_solver, structure};
+    use milp_presolve::postsolve;
+
+    use crate::config;
+    use crate::node::state;
+    use crate::schedule;
+    use crate::solve::{self, level_state, root_tasks};
 
     #[test]
     fn select_root_heuristic_task_respects_light_and_heavy_thresholds() {
+        let small_shape = root_tasks::ProblemShape {
+            rows: 1_000,
+            cols: 2_000,
+            nnz: 10_000,
+        };
+        let make_ctx =
+            |worker_idx, aux_initialized, node_lp_raw, epoch_idx, done_mask, has_primals, shape| {
+                super::RootTaskSelectCtx {
+                    worker_idx,
+                    aux_initialized,
+                    node_lp_raw,
+                    epoch_idx,
+                    done_mask,
+                    has_primals,
+                    shape,
+                }
+            };
+
         // Below heavy threshold: only worker 1 runs Rounding once when primals are available.
         assert_eq!(
-            super::select_root_heuristic_task(
+            super::select_root_heuristic_task(make_ctx(
                 1,
                 false,
                 super::ROOT_PARALLEL_THRESHOLD_RAW,
                 0,
                 0,
-                false
-            ),
+                false,
+                small_shape,
+            )),
             None
         );
         assert_eq!(
-            super::select_root_heuristic_task(
+            super::select_root_heuristic_task(make_ctx(
                 1,
                 false,
                 super::ROOT_PARALLEL_THRESHOLD_RAW,
                 0,
                 0,
-                true
-            ),
+                true,
+                small_shape,
+            )),
             Some((0, root_tasks::ConcurrentRootTask::Rounding))
         );
         assert_eq!(
-            super::select_root_heuristic_task(
+            super::select_root_heuristic_task(make_ctx(
                 2,
                 false,
                 super::ROOT_PARALLEL_THRESHOLD_RAW,
                 0,
                 0,
-                true
-            ),
+                true,
+                small_shape,
+            )),
             None
         );
         assert_eq!(
-            super::select_root_heuristic_task(
+            super::select_root_heuristic_task(make_ctx(
                 1,
                 false,
                 super::ROOT_PARALLEL_THRESHOLD_RAW,
                 1,
                 1,
-                true
-            ),
+                true,
+                small_shape,
+            )),
             None
         );
 
         // Above heavy threshold: distinct roles across workers and deterministic refresh every 32 epochs.
-        let t1 = super::select_root_heuristic_task(
+        let t1 = super::select_root_heuristic_task(make_ctx(
             1,
             false,
             super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
             0,
             0,
             true,
-        );
-        let t2 = super::select_root_heuristic_task(
+            small_shape,
+        ));
+        let t2 = super::select_root_heuristic_task(make_ctx(
             2,
             false,
             super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
             0,
             0,
             true,
-        );
-        let t3 = super::select_root_heuristic_task(
+            small_shape,
+        ));
+        let t3 = super::select_root_heuristic_task(make_ctx(
             3,
             false,
             super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
             0,
             0,
             true,
-        );
+            small_shape,
+        ));
         assert!(t1.is_some() && t2.is_some() && t3.is_some());
         assert_ne!(t1, t2);
         assert_ne!(t2, t3);
 
         // When aux LP owns worker 1, worker 2 inherits slot offset 0.
-        let t2_shifted = super::select_root_heuristic_task(
+        let t2_shifted = super::select_root_heuristic_task(make_ctx(
             2,
             true,
             super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
             0,
             0,
             true,
-        );
+            small_shape,
+        ));
         assert_eq!(t2_shifted, t1);
 
         let all_initial_done = (1_u16 << 1) | (1_u16 << 2);
         assert_eq!(
-            super::select_root_heuristic_task(
+            super::select_root_heuristic_task(make_ctx(
                 2,
                 true,
                 super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
                 1,
                 all_initial_done,
-                true
-            ),
+                true,
+                small_shape,
+            )),
             None
         );
-        let refresh = super::select_root_heuristic_task(
+        let refresh = super::select_root_heuristic_task(make_ctx(
             2,
             true,
             super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
             super::ROOT_HEUR_REFRESH_EPOCHS,
             all_initial_done,
             true,
-        );
+            small_shape,
+        ));
         assert!(matches!(refresh, Some((15, _))));
+
+        // Wide short matrix skips DepGraph immediately and dispatches FeasibilityJump on worker 3.
+        let wide_short = root_tasks::ProblemShape {
+            rows: 508,
+            cols: 63_009,
+            nnz: 409_349,
+        };
+        assert!(!super::aux_root_lp_eligible(wide_short));
+        let w3_wide = super::select_root_heuristic_task(make_ctx(
+            3,
+            false,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+            wide_short,
+        ));
+        assert!(matches!(
+            w3_wide,
+            Some((2, root_tasks::ConcurrentRootTask::FeasibilityJump { .. }))
+        ));
+
+        // Tall medium-width matrix stays eligible for auxiliary LP while skipping large-row DFS.
+        let tall_medium = root_tasks::ProblemShape {
+            rows: 160_634,
+            cols: 6_250,
+            nnz: 500_000,
+        };
+        assert!(super::aux_root_lp_eligible(tall_medium));
+        let w2_tall = super::select_root_heuristic_task(make_ctx(
+            2,
+            true,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+            tall_medium,
+        ));
+        assert_eq!(w2_tall, Some((1, root_tasks::ConcurrentRootTask::Rounding)));
     }
 
     #[test]
@@ -2133,6 +2272,107 @@ mod tests {
                 safe_bound: Some(ref sb),
                 ..
             } if *sb == number::Rational::from(15)
+        ));
+    }
+
+    #[test]
+    fn build_aux_root_lp_activates_active_level_objective() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let _r = b
+            .add_row(row::Row::at_most(
+                vec![(x, 1)],
+                5,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let o0 = b.objective(vec![(x, 1)]).unwrap();
+        let o1 = b.objective(vec![(x, -1)]).unwrap();
+        let l0 = b
+            .level(level::Level::new(
+                o0,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Earlier,
+            ))
+            .unwrap();
+        let l1 = b
+            .level(level::Level::new(
+                o1,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let _ = l0;
+        let prob = Arc::new(b.build());
+        let ps = Arc::new(postsolve::Postsolve::identity());
+        let raw_struct = structure::Structure::new();
+        let ctx = Arc::new(state::LevelContext::new(
+            Arc::clone(&prob),
+            Arc::clone(&prob),
+            ps,
+            &raw_struct,
+            l1,
+            Vec::new(),
+        ));
+        let cfg = Arc::new(config::EngineConfig::default());
+        let req = solve::SolveRequest::new(prob, l1);
+        let spec = solve::LevelSpec::from_request(
+            &req,
+            Arc::clone(&cfg),
+            exec::Execution::Inline,
+            exec::SolveId::new(1),
+        );
+        let shared_state = state::SharedState::new(1, &cfg).with_active_level(l1);
+        let cache = level_state::SharedArcCache::new(&shared_state);
+        let st = level_state::LevelState {
+            shared: level_state::SharedSearchState {
+                ctx,
+                state: shared_state,
+                cache,
+            },
+            root: level_state::RootSearchState {
+                primals: None,
+                last_node_primals: None,
+                warm: level_state::LevelRootWarm::default(),
+                status: level_state::RootStatusFlags::default(),
+                observers: level_state::ObserverWatermarks::default(),
+            },
+            scheduler: level_state::SearchSchedulerState {
+                policy: schedule::PolicyState::new(),
+                paused_nodes: BTreeMap::new(),
+                pending_sb: None,
+                generation: 0,
+                nodes_at_generation_start: 0,
+            },
+            proof: level_state::LevelProofState::default(),
+        };
+
+        let mut aux =
+            super::build_aux_root_lp(&spec, &st, &[(x, domain::Bounds::new(0, 4).unwrap())])
+                .unwrap();
+        let mut clk =
+            clock::WorkClock::new(clock::WorkerId::new(1), cfg.control.work.family_weights());
+        let mut solve_req = lp_node::NodeSolveRequest::default();
+        solve_req.pivot_limit = lp_solver::PivotLimit::new(64);
+        solve_req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+        let out = aux
+            .node_lp
+            .solve_with_cancel(solve_req, &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            out,
+            lp_node::NodeOutcome::Optimal {
+                safe_bound: Some(ref sb),
+                ..
+            } if *sb == number::Rational::from(-4)
         ));
     }
 }

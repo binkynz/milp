@@ -1123,12 +1123,13 @@ pub(crate) fn finalize_with_vipr(
                         let _ = rec.assume_gridded_cutoff(obj)?;
                     }
                     for nid in open_leaves {
-                        let _ = leaf::derive_exact_leaf_into_dag(
+                        let _ = leaf::derive_exact_leaf_with_hint_into_dag(
                             rec,
                             &st.shared.ctx.problems.problem,
                             st.shared.ctx.objective.active_level,
                             nid,
                             vipr::CutoffUsage::Allowed,
+                            None,
                         )?;
                     }
                 }
@@ -1149,12 +1150,13 @@ pub(crate) fn finalize_with_vipr(
                     let _ = rec.assume_gridded_cutoff(obj)?;
                 }
                 for nid in open_leaves {
-                    match leaf::derive_exact_leaf_into_dag(
+                    match leaf::derive_exact_leaf_with_hint_into_dag(
                         rec,
                         &st.shared.ctx.problems.problem,
                         st.shared.ctx.objective.active_level,
                         nid,
                         vipr::CutoffUsage::Allowed,
+                        None,
                     ) {
                         Ok(_) => {}
                         Err(vipr::ViprError::NonCertifiableLeafLp(_)) => break,

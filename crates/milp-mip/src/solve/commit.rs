@@ -370,12 +370,13 @@ fn record_coordinator_spawn_vipr(
             c0.id,
             closed_id,
         )?;
-        let _ = leaf::derive_exact_leaf_into_dag(
+        let _ = leaf::derive_exact_leaf_with_hint_into_dag(
             rec,
             &ctx.problems.problem,
             ctx.objective.active_level,
             closed_id,
             vipr::CutoffUsage::Allowed,
+            None,
         )?;
         return Ok(());
     }
@@ -385,29 +386,26 @@ fn record_coordinator_spawn_vipr(
         let down_id = allocator.next_id();
         let up_id = allocator.next_id();
         rec.record_branch(parent_id, cand.column, cand.below, down_id, up_id)?;
-        let _ = leaf::derive_exact_leaf_into_dag(
-            rec,
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            down_id,
-            vipr::CutoffUsage::Allowed,
-        )?;
-        let _ = leaf::derive_exact_leaf_into_dag(
-            rec,
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            up_id,
-            vipr::CutoffUsage::Allowed,
-        )?;
+        for nid in [down_id, up_id] {
+            let _ = leaf::derive_exact_leaf_with_hint_into_dag(
+                rec,
+                &ctx.problems.problem,
+                ctx.objective.active_level,
+                nid,
+                vipr::CutoffUsage::Allowed,
+                None,
+            )?;
+        }
         return Ok(());
     }
 
-    let _ = leaf::derive_exact_leaf_into_dag(
+    let _ = leaf::derive_exact_leaf_with_hint_into_dag(
         rec,
         &ctx.problems.problem,
         ctx.objective.active_level,
         parent_id,
         vipr::CutoffUsage::Allowed,
+        None,
     )?;
 
     Ok(())
@@ -494,15 +492,7 @@ pub(crate) fn record_spawn_fragment(
         } else {
             &up_bounds
         };
-        let _ = leaf::derive_exact_leaf_into_fragment(
-            frag,
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            snap,
-            closed_bounds,
-            closed_id,
-            vipr::CutoffUsage::Allowed,
-        )?;
+        derive_spawn_fragment_leaf(frag, ctx, snap, closed_bounds, closed_id)?;
         return Ok(());
     }
     if spawned.is_empty()
@@ -518,35 +508,36 @@ pub(crate) fn record_spawn_fragment(
             up_id,
             parent_bounds,
         )?;
-        let _ = leaf::derive_exact_leaf_into_fragment(
-            frag,
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            snap,
-            &down_bounds,
-            down_id,
-            vipr::CutoffUsage::Allowed,
-        )?;
-        let _ = leaf::derive_exact_leaf_into_fragment(
-            frag,
-            &ctx.problems.problem,
-            ctx.objective.active_level,
-            snap,
-            &up_bounds,
-            up_id,
-            vipr::CutoffUsage::Allowed,
-        )?;
+        for (bounds, nid) in [(&down_bounds, down_id), (&up_bounds, up_id)] {
+            derive_spawn_fragment_leaf(frag, ctx, snap, bounds, nid)?;
+        }
         return Ok(());
     }
 
-    let _ = leaf::derive_exact_leaf_into_fragment(
+    derive_spawn_fragment_leaf(frag, ctx, snap, parent_bounds, parent_id)?;
+
+    Ok(())
+}
+
+#[cfg(feature = "vipr")]
+fn derive_spawn_fragment_leaf(
+    frag: &mut stitch::WorkerProofFragment,
+    ctx: &state::LevelContext,
+    snap: &stitch::ViprEpochSnapshot,
+    active_bounds: &stitch::FragmentActiveBounds,
+    node_id: store::NodeId,
+) -> Result<(), vipr::ViprError> {
+    let _ = leaf::derive_exact_leaf_with_hint_into_fragment(
         frag,
-        &ctx.problems.problem,
-        ctx.objective.active_level,
-        snap,
-        parent_bounds,
-        parent_id,
-        vipr::CutoffUsage::Allowed,
+        &leaf::FragmentLeafSpec {
+            problem: &ctx.problems.problem,
+            active_level: ctx.objective.active_level,
+            snap,
+            active_bounds,
+            node_id,
+            cutoff_policy: vipr::CutoffUsage::Allowed,
+        },
+        None,
     )?;
 
     Ok(())
@@ -583,12 +574,13 @@ pub(crate) fn close_vipr_pruned_leaves(
             let _ = rec.assume_gridded_cutoff(new_inc)?;
         }
         for pid in pruned_ids {
-            let _ = leaf::derive_exact_leaf_into_dag(
+            let _ = leaf::derive_exact_leaf_with_hint_into_dag(
                 rec,
                 &st.shared.ctx.problems.problem,
                 st.shared.ctx.objective.active_level,
                 pid,
                 vipr::CutoffUsage::Allowed,
+                None,
             )?;
         }
     }

@@ -180,6 +180,7 @@ pub fn separate(
     } else {
         None
     };
+    let mut base_lookup = separate::SupportBaseLookup::new(env.model.problem.rows().len(), bases);
 
     for base in bases {
         if env.is_cancelled() {
@@ -194,7 +195,7 @@ pub fn separate(
                 .saturating_mul(4),
         );
         if let Some(knapsack) = extract_knapsack(env, bases, base, var_bounds.as_mut())
-            && let Some(cut) = separate_knapsack(env, bases, &knapsack)
+            && let Some(cut) = separate_knapsack(env, &mut base_lookup, &knapsack)
         {
             cuts.push(cut);
         }
@@ -463,7 +464,7 @@ fn select_var_bound(
 
 fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack: &BinaryKnapsack,
 ) -> Option<cut::Cut> {
     let cfg = env.control.settings.knapsack;
@@ -617,7 +618,7 @@ fn separate_knapsack(
 
     separate_gub_knapsack(
         env,
-        bases,
+        base_lookup,
         knapsack,
         &scaled_weights,
         capacity,
@@ -948,7 +949,7 @@ fn build_gub_groups(
 
 fn separate_gub_knapsack(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack: &BinaryKnapsack,
     weights: &[(graph::BinaryLiteral, i128)],
     capacity: i128,
@@ -1032,7 +1033,7 @@ fn separate_gub_knapsack(
                     for cover_order in [CoverOrder::Density, CoverOrder::Value] {
                         consider(lift_gub_cover(
                             env,
-                            bases,
+                            base_lookup,
                             knapsack,
                             &groups,
                             GubCoverInput {
@@ -1054,7 +1055,7 @@ fn separate_gub_knapsack(
         for cover_order in [CoverOrder::Density, CoverOrder::Value] {
             consider(lift_gub_cover(
                 env,
-                bases,
+                base_lookup,
                 knapsack,
                 &groups,
                 GubCoverInput {
@@ -1088,7 +1089,7 @@ struct GubCandidate {
 
 fn lift_gub_cover(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
+    base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack: &BinaryKnapsack,
     groups: &[GubGroup],
     input: GubCoverInput<'_>,
@@ -1352,7 +1353,7 @@ fn lift_gub_cover(
             validity = separate::join_validity(validity, rec.validity, env.scope.lineage)?;
             if let Some(sr) = rec.support_row
                 && let Some((sr_rows, sr_val)) =
-                    separate::row_premises_from_support(env, bases, sr, &rec.members)
+                    base_lookup.row_premises_from_support(env, sr, &rec.members)
             {
                 validity = separate::join_validity(validity, sr_val, env.scope.lineage)?;
                 row_premises.extend(sr_rows);

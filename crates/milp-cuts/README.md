@@ -17,31 +17,41 @@ metrics steer selection and orthogonality filtering only; deterministic work acc
    GUB-partitioned DP cover lifting over `Structure::gub_links` clique partitions, and DP-first
    lifting (`KnapsackConfig`).
 2. **Complemented Mixed-Integer Rounding** (Marchand and Wolsey 2001) — exact `c-MIR` aggregation
-   and rounding with steered divisor scaling, complementation, fractionality `f0` rescue, and
-   multi-row combinations.
+   and rounding with steered divisor scaling, complementation, fractionality `f0` rescue, two-row
+   partner aggregation, and 3-row `(seed, b1, b2)` complementarity triplet aggregation across
+   continuous targets sharing a fractional binary column.
 3. **Cliques and odd cycles** (Padberg 1973; Atamtürk, Nemhauser, and Savelsbergh 2000) — conflict
    graph separation over `milp_lp::structure::Structure`.
-4. **Zero-half** (Caprara and Fischetti 1996) — modulo-2 row aggregation via Gaussian elimination.
+4. **Zero-half** (Caprara and Fischetti 1996) — `u64`-packed GF(2) parity elimination (`ParityRow`)
+   over pure-integer and rank-1 active cut bases (`CutRound::collect_cut_bases`) with nearest-bound
+   shifts.
 5. **Flow covers** (Padberg, Van Roy, and Wolsey 1985; Gu, Nemhauser, and Savelsbergh 1999) —
    lifted single-node fixed-charge flow cover inequalities supporting non-zero lower-bound shifts,
    VLB residual decomposition, and `CutRound` facility VUB projection into binary cover base
    inequalities.
-6. **Strong Chvátal–Gomory** (Letchford and Lodi 2002) — strengthened pure-integer rounding cuts.
+6. **Strong Chvátal–Gomory** (Letchford and Lodi 2002) — strengthened Chvátal–Gomory rounding cuts
+   with continuous VUB and bound elimination, quantile divisor sampling (`max_divisors = 25`
+   expanded across `{1, 2, 4, 8}`), and rank-dependent dynamism caps.
 7. **Gomory Mixed-Integer** (Gomory 1960; Balas, Ceria, Cornuéjols, and Natraj 1996) — exact
    scaled B-inverse tableau row separation with continuous VUB substitution and dynamism-bounded
    relaxation.
-8. **Implied bounds** (Hoffman and Padberg 1991) — binary variable-upper-bound and implication cuts.
+8. **Implied bounds** (Hoffman and Padberg 1991) — binary variable-upper-bound,
+   `Structure::implications`, probing deduction, and `Structure::gub_links` clique implied-bound
+   cuts (`emit_gub_link_cuts`).
 9. **Lift-and-project disjunctive CGLP** (Balas, Ceria, and Cornuéjols 1993) — linear-programming
    split cut generation with cooperative cancellation.
 
-Worker tasks fork copy-on-write `CutPool` overlays (`CutPool::fork_overlay`), emit canonical
-`PoolDelta` (`BaseSlotOverride`) lifecycle transitions reconciled via
+All finalizations support fallback exact VUB/VLB elimination (`exact::{FallbackContext, RemainderSub}`,
+`separate::finalize_cut_with_fallback`) for unbounded remainder columns during power-of-two
+coefficient relaxation. Worker tasks fork copy-on-write `CutPool` overlays (`CutPool::fork_overlay`),
+emit canonical `PoolDelta` (`BaseSlotOverride`) lifecycle transitions reconciled via
 `CutPool::merge_overlay_deltas`, retire slack/dominated cuts via `CutRound::settle_post_resolve` and
 `CutPool::age_and_deactivate`, retain eviction-safe derivation archives (`ProofRetention`), and sync
 bandit/cooling statistics with `CutScheduler::sync_from_coordinator`. Candidate cuts carry 64-bit
 modulo support signatures (`sig_mask`) for bitmask-accelerated normalized-direction deduplication,
-in-place RHS tightening, and dense-scratch orthogonality filtering, while tree separators lift cuts
-to `Region::Global` whenever every supporting row, implication, and variable bound holds globally.
+in-place RHS tightening, and reused-scratch objective-parallelism and orthogonality selection
+(`pool::selection`), while tree separators lift cuts to `Region::Global` whenever every supporting
+row, implication, and variable bound holds globally.
 
 ## Example
 

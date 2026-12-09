@@ -28,13 +28,29 @@ enum RawLeafResult<R> {
     Bound { step: R, bound: BigRational },
 }
 
+/// Owned relaxation hint extracted from a worker node LP before its undo mark unwinds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedLeafHint {
+    /// Active simplex basis partition `(B, N)` over problem columns and rows.
+    Basis(basis::BasisPartition),
+    /// Exact rational Farkas multipliers over original problem rows.
+    Farkas(Vec<(row::Id, number::Rational)>),
+}
+
+impl OwnedLeafHint {
+    /// Borrows this owned hint as a [`basis::LeafHint`].
+    #[must_use]
+    pub(crate) fn as_hint(&self) -> basis::LeafHint<'_> {
+        match self {
+            Self::Basis(partition) => basis::LeafHint::Basis(partition),
+            Self::Farkas(mults) => basis::LeafHint::Farkas(mults),
+        }
+    }
+}
+
 /// Extracts an active problem-coordinate [`basis::BasisPartition`] from a solved
 /// [`lp_node::NodeLp`], returning `None` when no iterate is available or nonbasic active cutting
 /// planes require falling back to a full LP solve.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "extractor for worker NodeLp basis reuse hints")
-)]
 pub(crate) fn extract_node_lp_basis_hint(
     node_lp: &mut lp_node::NodeLp,
 ) -> Option<basis::BasisPartition> {
@@ -66,10 +82,6 @@ pub(crate) fn extract_node_lp_basis_hint(
 
 /// Extracts original-problem Farkas multipliers from a [`lp_node::NodeFarkas`] certificate,
 /// returning `None` if any non-zero multiplier references an auxiliary cut or unmapped row.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "extractor for worker NodeFarkas reuse hints")
-)]
 pub(crate) fn extract_node_farkas_hint(
     farkas: &lp_node::NodeFarkas,
 ) -> Option<Vec<(row::Id, number::Rational)>> {
@@ -106,6 +118,7 @@ pub(crate) fn derive_exact_root_claim_into_dag(
 }
 
 /// Derives an exact leaf [`basis::ProvedClaim`] for `node_id` directly inside `rec`.
+#[cfg(test)]
 pub(crate) fn derive_exact_leaf_into_dag(
     rec: &mut vipr::ViprRecorder,
     problem: &problem::MipProblem,
@@ -113,36 +126,18 @@ pub(crate) fn derive_exact_leaf_into_dag(
     node_id: store::NodeId,
     cutoff_policy: vipr::CutoffUsage,
 ) -> Result<basis::ProvedClaim, vipr::ViprError> {
-    let claim = derive_claim_into_dag(
-        rec,
-        problem,
-        active_level,
-        node_id,
-        dag::StepScope::Node(node_id),
-        cutoff_policy,
-        None,
-    )?;
-    rec.record_leaf(node_id, claim.clone())?;
-
-    Ok(claim)
+    derive_exact_leaf_with_hint_into_dag(rec, problem, active_level, node_id, cutoff_policy, None)
 }
 
 /// Derives an exact leaf [`basis::ProvedClaim`] for `node_id` directly inside `rec` using an
-/// explicit [`basis::LeafHint`] with automatic fallback to a warm-started or slack LP solve.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "entry point for coordinator basis/ray reuse hints"
-    )
-)]
-pub(crate) fn derive_exact_leaf_with_hint_into_dag(
+/// optional [`basis::LeafHint`] with automatic fallback to a warm-started or slack LP solve.
+pub(crate) fn derive_exact_leaf_with_hint_into_dag<'a>(
     rec: &mut vipr::ViprRecorder,
     problem: &problem::MipProblem,
     active_level: level::Id,
     node_id: store::NodeId,
     cutoff_policy: vipr::CutoffUsage,
-    hint: basis::LeafHint<'_>,
+    hint: impl Into<Option<basis::LeafHint<'a>>>,
 ) -> Result<basis::ProvedClaim, vipr::ViprError> {
     let claim = derive_claim_into_dag(
         rec,
@@ -151,7 +146,7 @@ pub(crate) fn derive_exact_leaf_with_hint_into_dag(
         node_id,
         dag::StepScope::Node(node_id),
         cutoff_policy,
-        Some(hint),
+        hint.into(),
     )?;
     rec.record_leaf(node_id, claim.clone())?;
 
@@ -211,6 +206,7 @@ fn derive_claim_into_dag(
     Ok(claim)
 }
 
+/// Target problem, active-bounds snapshot, and leaf settings for fragment proof derivation.
 pub(crate) struct FragmentLeafSpec<'a> {
     pub(crate) problem: &'a problem::MipProblem,
     pub(crate) active_level: level::Id,
@@ -220,42 +216,14 @@ pub(crate) struct FragmentLeafSpec<'a> {
     pub(crate) cutoff_policy: vipr::CutoffUsage,
 }
 
-/// Derives an exact leaf [`stitch::LocalClaim`] for `node_id` inside worker fragment `frag`.
-pub(crate) fn derive_exact_leaf_into_fragment(
-    frag: &mut stitch::WorkerProofFragment,
-    problem: &problem::MipProblem,
-    active_level: level::Id,
-    snap: &stitch::ViprEpochSnapshot,
-    active_bounds: &stitch::FragmentActiveBounds,
-    node_id: store::NodeId,
-    cutoff_policy: vipr::CutoffUsage,
-) -> Result<stitch::LocalClaim, vipr::ViprError> {
-    let spec = FragmentLeafSpec {
-        problem,
-        active_level,
-        snap,
-        active_bounds,
-        node_id,
-        cutoff_policy,
-    };
-    derive_leaf_into_fragment_with_opt_hint(frag, &spec, None)
-}
-
-/// Derives an exact leaf [`stitch::LocalClaim`] inside worker fragment `frag` using an explicit
+/// Derives an exact leaf [`stitch::LocalClaim`] inside worker fragment `frag` using an optional
 /// [`basis::LeafHint`] with automatic fallback to a warm-started or slack LP solve.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "entry point for worker NodeLp basis/ray reuse hints"
-    )
-)]
-pub(crate) fn derive_exact_leaf_with_hint_into_fragment(
+pub(crate) fn derive_exact_leaf_with_hint_into_fragment<'a>(
     frag: &mut stitch::WorkerProofFragment,
     spec: &FragmentLeafSpec<'_>,
-    hint: basis::LeafHint<'_>,
+    hint: impl Into<Option<basis::LeafHint<'a>>>,
 ) -> Result<stitch::LocalClaim, vipr::ViprError> {
-    derive_leaf_into_fragment_with_opt_hint(frag, spec, Some(hint))
+    derive_leaf_into_fragment_with_opt_hint(frag, spec, hint.into())
 }
 
 fn derive_leaf_into_fragment_with_opt_hint(
@@ -624,4 +592,342 @@ fn extract_cached_basis_from_lp(
         partition: basis::BasisPartition::new(col_statuses, row_statuses),
         primals,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::model::{builder, column, level, row};
+    use milp_core::space::node as space_node;
+    use milp_core::{clock, domain, exec};
+    use milp_exact::number;
+    use milp_format::vipr as format_vipr;
+    use milp_lp::structure;
+    use milp_presolve::postsolve;
+
+    use crate::config;
+    use crate::node::{self, state, store, worker};
+    use crate::vipr::{self, stitch};
+
+    fn make_hint_test_context() -> (Arc<state::LevelContext>, column::Id, column::Id, column::Id) {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let y = b
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let _r0 = b
+            .add_row(row::Row::at_least(
+                vec![(x0, 2), (x1, 2), (y, 1)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = b.objective(vec![(x0, 7), (x1, 5), (y, 3)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let prob = Arc::new(b.build());
+        let ps = Arc::new(postsolve::Postsolve::identity());
+        let raw_struct = structure::Structure::new();
+        let ctx = Arc::new(state::LevelContext::new(
+            Arc::clone(&prob),
+            prob,
+            ps,
+            &raw_struct,
+            level::Id::new(0),
+            Vec::new(),
+        ));
+
+        (ctx, x0, x1, y)
+    }
+
+    fn make_spec<'a>(
+        ctx: &'a Arc<state::LevelContext>,
+        cfg: &'a config::EngineConfig,
+        shared_state: &'a state::SharedState,
+        incumbent_bound: Option<&'a number::Rational>,
+    ) -> node::NodeRunSpec<'a> {
+        node::NodeRunSpec {
+            ctx,
+            cfg,
+            shared: node::NodeSharedSlice {
+                global_fixings: &shared_state.tree.global_fixings,
+                incumbent_bound,
+                topology: node::ExecutionTopology::SingleWorker,
+                nodes_processed: 0,
+            },
+            limits: node::NodeRunLimits {
+                slice_mode: node::SliceMode::Whole,
+                tree_cuts: node::TreeCutsMode::Off,
+                effective_cut_families: 0,
+                single_work_remaining: None,
+            },
+        }
+    }
+
+    #[test]
+    fn node_step_extracts_basis_and_farkas_hints_only_when_certified() {
+        let (ctx, x0, x1, y) = make_hint_test_context();
+        let inc = number::Rational::from(8);
+
+        let uncert_cfg = config::EngineConfig::default();
+        let mut uncert_worker =
+            worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &uncert_cfg).unwrap();
+        let uncert_shared =
+            state::SharedState::new(ctx.problems.problem.columns().len(), &uncert_cfg);
+        let uncert_spec = make_spec(&ctx, &uncert_cfg, &uncert_shared, Some(&inc));
+        let mut uncert_tables = node::NodeSolveTables {
+            pseudocosts: &uncert_shared.tree.pseudocosts,
+            clauses: None,
+            cut_pool: None,
+            cancel: None,
+        };
+
+        let mut uncert_cutoff = store::NodeRecord::new(
+            store::NodeId::new(clock::WorkerId::MAIN, 1),
+            None,
+            0.0,
+            1,
+            0,
+            space_node::Lineage::default(),
+            vec![store::NodeBoundDelta::new(x0, domain::Side::Lower, 1).with_depth(1)],
+        );
+        let out_uncert_cut = node::run_node_step(
+            &uncert_spec,
+            &mut uncert_cutoff,
+            &mut uncert_worker,
+            &mut uncert_tables,
+            |_, _, _, _, _| panic!("expected closed node"),
+        )
+        .unwrap();
+        assert!(matches!(
+            out_uncert_cut.kind,
+            node::NodeStepKind::ClosedCutoff | node::NodeStepKind::ClosedDominated
+        ));
+        assert_eq!(out_uncert_cut.vipr_leaf_hint, None);
+
+        let mut uncert_inf = store::NodeRecord::new(
+            store::NodeId::new(clock::WorkerId::MAIN, 2),
+            None,
+            0.0,
+            3,
+            0,
+            space_node::Lineage::default(),
+            vec![
+                store::NodeBoundDelta::new(x0, domain::Side::Upper, 0).with_depth(1),
+                store::NodeBoundDelta::new(y, domain::Side::Upper, 2).with_depth(2),
+                store::NodeBoundDelta::new(x1, domain::Side::Upper, 0).with_depth(3),
+            ],
+        );
+        let out_uncert_inf = node::run_node_step(
+            &uncert_spec,
+            &mut uncert_inf,
+            &mut uncert_worker,
+            &mut uncert_tables,
+            |_, _, _, _, _| panic!("expected infeasible node"),
+        )
+        .unwrap();
+        assert!(matches!(
+            out_uncert_inf.kind,
+            node::NodeStepKind::DomainCrossed | node::NodeStepKind::ClosedInfeasible
+        ));
+        assert_eq!(out_uncert_inf.vipr_leaf_hint, None);
+
+        let cert_cfg = config::EngineConfig::certified();
+        let mut cert_worker =
+            worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cert_cfg).unwrap();
+        let cert_shared = state::SharedState::new(ctx.problems.problem.columns().len(), &cert_cfg);
+        let cert_spec_no_inc = make_spec(&ctx, &cert_cfg, &cert_shared, None);
+        let cert_spec = make_spec(&ctx, &cert_cfg, &cert_shared, Some(&inc));
+        let mut cert_tables = node::NodeSolveTables {
+            pseudocosts: &cert_shared.tree.pseudocosts,
+            clauses: None,
+            cut_pool: None,
+            cancel: None,
+        };
+
+        let mut rec = vipr::ViprRecorder::new(
+            &ctx.problems.problem,
+            level::Id::new(0),
+            &cert_cfg,
+            &exec::Execution::Inline,
+            None,
+        )
+        .unwrap();
+
+        let down_id = store::NodeId::new(clock::WorkerId::MAIN, 1);
+        let up_id = store::NodeId::new(clock::WorkerId::MAIN, 2);
+        rec.record_branch(store::NodeId::ROOT, x0, 0, down_id, up_id)
+            .unwrap();
+        let g_lo = store::NodeId::new(clock::WorkerId::MAIN, 3);
+        let g_hi = store::NodeId::new(clock::WorkerId::MAIN, 4);
+        rec.record_branch(down_id, y, 2, g_lo, g_hi).unwrap();
+        let leaf_lo = store::NodeId::new(clock::WorkerId::MAIN, 5);
+        let leaf_hi = store::NodeId::new(clock::WorkerId::MAIN, 6);
+        rec.record_branch(g_lo, x1, 0, leaf_lo, leaf_hi).unwrap();
+
+        let mut leaf_hi_node = store::NodeRecord::new(
+            leaf_hi,
+            None,
+            0.0,
+            3,
+            0,
+            space_node::Lineage::default(),
+            vec![
+                store::NodeBoundDelta::new(x0, domain::Side::Upper, 0).with_depth(1),
+                store::NodeBoundDelta::new(y, domain::Side::Upper, 2).with_depth(2),
+                store::NodeBoundDelta::new(x1, domain::Side::Lower, 1).with_depth(3),
+            ],
+        );
+        let out_leaf_hi = node::run_node_step(
+            &cert_spec_no_inc,
+            &mut leaf_hi_node,
+            &mut cert_worker,
+            &mut cert_tables,
+            |_, _, _, _, _| panic!("expected integral accepted leaf"),
+        )
+        .unwrap();
+        assert!(matches!(
+            out_leaf_hi.kind,
+            node::NodeStepKind::IntegralAccepted {
+                ref children, ..
+            } if children.is_empty()
+        ));
+        assert!(matches!(
+            out_leaf_hi.vipr_leaf_hint,
+            Some(super::OwnedLeafHint::Basis(_))
+        ));
+
+        let _ = rec.assume_gridded_cutoff(&inc).unwrap();
+
+        let mut up_node = store::NodeRecord::new(
+            up_id,
+            None,
+            0.0,
+            1,
+            0,
+            space_node::Lineage::default(),
+            vec![store::NodeBoundDelta::new(x0, domain::Side::Lower, 1).with_depth(1)],
+        );
+        let out_up = node::run_node_step(
+            &cert_spec,
+            &mut up_node,
+            &mut cert_worker,
+            &mut cert_tables,
+            |_, _, _, _, _| panic!("expected cutoff/dominated node"),
+        )
+        .unwrap();
+        assert!(matches!(
+            out_up.kind,
+            node::NodeStepKind::ClosedCutoff | node::NodeStepKind::ClosedDominated
+        ));
+        assert!(matches!(
+            out_up.vipr_leaf_hint,
+            Some(super::OwnedLeafHint::Basis(_))
+        ));
+
+        let mut leaf_lo_node = store::NodeRecord::new(
+            leaf_lo,
+            None,
+            0.0,
+            3,
+            0,
+            space_node::Lineage::default(),
+            vec![
+                store::NodeBoundDelta::new(x0, domain::Side::Upper, 0).with_depth(1),
+                store::NodeBoundDelta::new(y, domain::Side::Upper, 2).with_depth(2),
+                store::NodeBoundDelta::new(x1, domain::Side::Upper, 0).with_depth(3),
+            ],
+        );
+        let out_inf = node::run_node_step(
+            &cert_spec,
+            &mut leaf_lo_node,
+            &mut cert_worker,
+            &mut cert_tables,
+            |_, _, _, _, _| panic!("expected LP infeasible node"),
+        )
+        .unwrap();
+        assert!(matches!(out_inf.kind, node::NodeStepKind::ClosedInfeasible));
+        assert!(matches!(
+            out_inf.vipr_leaf_hint,
+            Some(super::OwnedLeafHint::Farkas(_))
+        ));
+
+        let snap = rec
+            .snapshot_for_nodes(&[Some(up_id), Some(leaf_lo), Some(leaf_hi), Some(g_hi)])
+            .unwrap();
+        let mut frag = stitch::WorkerProofFragment::new(clock::WorkerId::MAIN);
+
+        for (task_slot, nid, policy, hint) in [
+            (
+                clock::WorkerId::MAIN,
+                up_id,
+                vipr::CutoffUsage::Allowed,
+                out_up.vipr_leaf_hint.as_ref(),
+            ),
+            (
+                clock::WorkerId::new(1),
+                leaf_lo,
+                vipr::CutoffUsage::Disabled,
+                out_inf.vipr_leaf_hint.as_ref(),
+            ),
+            (
+                clock::WorkerId::new(2),
+                leaf_hi,
+                vipr::CutoffUsage::Disabled,
+                out_leaf_hi.vipr_leaf_hint.as_ref(),
+            ),
+            (
+                clock::WorkerId::new(3),
+                g_hi,
+                vipr::CutoffUsage::Allowed,
+                None,
+            ),
+        ] {
+            let bounds =
+                stitch::FragmentActiveBounds::from_global(snap.task_bounds(task_slot).unwrap());
+            let steps_before = frag.steps.len();
+            let _ = super::derive_exact_leaf_with_hint_into_fragment(
+                &mut frag,
+                &super::FragmentLeafSpec {
+                    problem: &ctx.problems.problem,
+                    active_level: level::Id::new(0),
+                    snap: &snap,
+                    active_bounds: &bounds,
+                    node_id: nid,
+                    cutoff_policy: policy,
+                },
+                hint.map(super::OwnedLeafHint::as_hint),
+            )
+            .unwrap();
+            if hint.is_some() {
+                assert!(frag.steps.len() - steps_before <= 2);
+            }
+        }
+
+        rec.stitch_fragments(vec![frag]).unwrap();
+        let bytes = rec
+            .finish_and_emit(
+                Some(&[
+                    number::Rational::from(0),
+                    number::Rational::from(1),
+                    number::Rational::from(1),
+                ]),
+                Some(&inc),
+            )
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            format_vipr::checker::Checker::new(&text).check(),
+            format_vipr::checker::Verdict::Accepted
+        );
+    }
 }

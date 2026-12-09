@@ -232,6 +232,8 @@ pub(crate) struct NodeStepResult {
     pub kind: NodeStepKind,
     pub emitted_cuts: Vec<cut::Cut>,
     pub applied_cut_refs: Vec<row_origin::RowRef>,
+    #[cfg(feature = "vipr")]
+    pub vipr_leaf_hint: Option<vipr::leaf::OwnedLeafHint>,
 }
 
 /// Candidate evaluation result breakdown with separated lazy cuts and rejection reason.
@@ -306,6 +308,8 @@ where
             kind: leaf_kind,
             emitted_cuts: Vec::new(),
             applied_cut_refs: Vec::new(),
+            #[cfg(feature = "vipr")]
+            vipr_leaf_hint: None,
         });
     }
 
@@ -531,6 +535,8 @@ where
                                 kind: NodeStepKind::ClosedInfeasible,
                                 emitted_cuts,
                                 applied_cut_refs,
+                                #[cfg(feature = "vipr")]
+                                vipr_leaf_hint: None,
                             });
                         }
                         eval::LazyCutApplyOutcome::Applied {
@@ -666,6 +672,8 @@ where
         }
     }
 
+    #[cfg(feature = "vipr")]
+    let mut vipr_leaf_hint: Option<vipr::leaf::OwnedLeafHint> = None;
     let kind = match lp_outcome {
         lp_node::NodeOutcome::Infeasible { farkas } => {
             if spec.cfg.search.conflict.switches.proofs.is_on() {
@@ -722,6 +730,10 @@ where
                     }
                 }
             }
+            #[cfg(feature = "vipr")]
+            {
+                vipr_leaf_hint = extract_farkas_leaf_hint(spec.cfg.runtime.certified, &farkas);
+            }
             worker.pending.metrics.tree.processed =
                 worker.pending.metrics.tree.processed.saturating_add(1);
             worker.pending.metrics.tree.pruned =
@@ -729,6 +741,13 @@ where
             NodeStepKind::ClosedInfeasible
         }
         lp_node::NodeOutcome::Cutoff { .. } => {
+            #[cfg(feature = "vipr")]
+            {
+                vipr_leaf_hint = extract_lp_basis_leaf_hint(
+                    spec.cfg.runtime.certified,
+                    &mut worker.relaxation.node_lp,
+                );
+            }
             worker.pending.metrics.tree.processed =
                 worker.pending.metrics.tree.processed.saturating_add(1);
             worker.pending.metrics.tree.pruned =
@@ -781,6 +800,13 @@ where
             );
 
             if dominated {
+                #[cfg(feature = "vipr")]
+                {
+                    vipr_leaf_hint = extract_lp_basis_leaf_hint(
+                        spec.cfg.runtime.certified,
+                        &mut worker.relaxation.node_lp,
+                    );
+                }
                 worker.pending.metrics.tree.processed =
                     worker.pending.metrics.tree.processed.saturating_add(1);
                 worker.pending.metrics.tree.pruned =
@@ -802,7 +828,7 @@ where
 
                 if let Some(cands) = cands_opt {
                     if cands.is_empty() {
-                        evaluate_integral_node(
+                        let step_kind = evaluate_integral_node(
                             spec,
                             node,
                             worker,
@@ -810,7 +836,15 @@ where
                             node_lb.as_ref(),
                             &primals_approx,
                             &mut emitted_cuts,
-                        )
+                        );
+                        #[cfg(feature = "vipr")]
+                        if closes_as_optimal_leaf(&step_kind) {
+                            vipr_leaf_hint = extract_lp_basis_leaf_hint(
+                                spec.cfg.runtime.certified,
+                                &mut worker.relaxation.node_lp,
+                            );
+                        }
+                        step_kind
                     } else {
                         let parent_basis = worker
                             .relaxation
@@ -866,6 +900,8 @@ where
         kind,
         emitted_cuts,
         applied_cut_refs,
+        #[cfg(feature = "vipr")]
+        vipr_leaf_hint,
     })
 }
 
@@ -1571,4 +1607,37 @@ fn polish_worker_dual_bound(
         worker.pending.metrics.record_node_lp(pol.spent_raw);
     }
     pol.apply_monotone(raw_sb, node_lb);
+}
+
+#[cfg(feature = "vipr")]
+fn extract_lp_basis_leaf_hint(
+    certified: config::types::CertifiedMode,
+    node_lp: &mut lp_node::NodeLp,
+) -> Option<vipr::leaf::OwnedLeafHint> {
+    if !certified.is_on() {
+        return None;
+    }
+
+    vipr::leaf::extract_node_lp_basis_hint(node_lp).map(vipr::leaf::OwnedLeafHint::Basis)
+}
+
+#[cfg(feature = "vipr")]
+fn extract_farkas_leaf_hint(
+    certified: config::types::CertifiedMode,
+    farkas: &lp_node::NodeFarkas,
+) -> Option<vipr::leaf::OwnedLeafHint> {
+    if !certified.is_on() {
+        return None;
+    }
+
+    vipr::leaf::extract_node_farkas_hint(farkas).map(vipr::leaf::OwnedLeafHint::Farkas)
+}
+
+#[cfg(feature = "vipr")]
+fn closes_as_optimal_leaf(kind: &NodeStepKind) -> bool {
+    match kind {
+        NodeStepKind::IntegralRejected => true,
+        NodeStepKind::IntegralAccepted { children, .. } => children.is_empty(),
+        _ => false,
+    }
 }

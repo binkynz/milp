@@ -648,34 +648,26 @@ fn execute_node_step_once(
         node::NodeStepKind::ClosedInfeasible => {
             spawn::record_node_clock_ops(worker, node, 0);
             #[cfg(feature = "vipr")]
-            if let Some((snap, frag_bounds, frag)) = vipr_ctx.as_mut() {
-                let _ = leaf::derive_exact_leaf_into_fragment(
-                    frag,
-                    &view.env.ctx.problems.problem,
-                    view.env.ctx.objective.active_level,
-                    snap,
-                    frag_bounds,
-                    node_id,
-                    vipr::CutoffUsage::Disabled,
-                )?;
-            }
+            derive_node_fragment_leaf(
+                vipr_ctx,
+                view,
+                node_id,
+                vipr::CutoffUsage::Disabled,
+                step_res.vipr_leaf_hint.as_ref(),
+            )?;
         }
         node::NodeStepKind::ClosedCutoff
         | node::NodeStepKind::ClosedDominated
         | node::NodeStepKind::IntegralRejected => {
             spawn::record_node_clock_ops(worker, node, 0);
             #[cfg(feature = "vipr")]
-            if let Some((snap, frag_bounds, frag)) = vipr_ctx.as_mut() {
-                let _ = leaf::derive_exact_leaf_into_fragment(
-                    frag,
-                    &view.env.ctx.problems.problem,
-                    view.env.ctx.objective.active_level,
-                    snap,
-                    frag_bounds,
-                    node_id,
-                    vipr::CutoffUsage::Allowed,
-                )?;
-            }
+            derive_node_fragment_leaf(
+                vipr_ctx,
+                view,
+                node_id,
+                vipr::CutoffUsage::Allowed,
+                step_res.vipr_leaf_hint.as_ref(),
+            )?;
         }
         node::NodeStepKind::IntegralAccepted {
             children,
@@ -687,21 +679,19 @@ fn execute_node_step_once(
             spawned_nodes = children;
             spawn::record_node_clock_ops(worker, node, spawned_nodes.len());
             #[cfg(feature = "vipr")]
-            if let Some((snap, frag_bounds, frag)) = vipr_ctx.as_mut() {
-                if lazy_cuts > 0 {
+            {
+                if vipr_ctx.is_some() && lazy_cuts > 0 {
                     return Err(vipr::ViprError::CutsEnabled.into());
                 }
                 if spawned_nodes.is_empty() {
-                    let _ = leaf::derive_exact_leaf_into_fragment(
-                        frag,
-                        &view.env.ctx.problems.problem,
-                        view.env.ctx.objective.active_level,
-                        snap,
-                        frag_bounds,
+                    derive_node_fragment_leaf(
+                        vipr_ctx,
+                        view,
                         node_id,
                         vipr::CutoffUsage::Disabled,
+                        step_res.vipr_leaf_hint.as_ref(),
                     )?;
-                } else {
+                } else if let Some((snap, frag_bounds, frag)) = vipr_ctx.as_mut() {
                     commit::record_spawn_fragment(
                         frag,
                         view.env.ctx,
@@ -772,6 +762,32 @@ fn execute_node_step_once(
         emitted_cuts: step_res.emitted_cuts,
         last_node_primals,
     })
+}
+
+#[cfg(feature = "vipr")]
+fn derive_node_fragment_leaf(
+    vipr_ctx: &mut OptViprCtx<'_>,
+    view: &barrier::NodeEpochView<'_>,
+    node_id: store::NodeId,
+    cutoff_policy: vipr::CutoffUsage,
+    hint: Option<&leaf::OwnedLeafHint>,
+) -> Result<(), vipr::ViprError> {
+    if let Some((snap, frag_bounds, frag)) = vipr_ctx.as_mut() {
+        let _ = leaf::derive_exact_leaf_with_hint_into_fragment(
+            frag,
+            &leaf::FragmentLeafSpec {
+                problem: &view.env.ctx.problems.problem,
+                active_level: view.env.ctx.objective.active_level,
+                snap,
+                active_bounds: frag_bounds,
+                node_id,
+                cutoff_policy,
+            },
+            hint.map(leaf::OwnedLeafHint::as_hint),
+        )?;
+    }
+
+    Ok(())
 }
 
 fn record_worker_overlay_pool_changes(

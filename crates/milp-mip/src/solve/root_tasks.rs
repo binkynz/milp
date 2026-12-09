@@ -11,7 +11,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use milp_core::model::column;
+use milp_core::model::{column, problem};
 use milp_core::{clock, domain};
 use milp_exact::number;
 use milp_lp::{basis, solver as lp_solver};
@@ -748,9 +748,90 @@ pub(crate) const fn submip_kind_to_heur_id(kind: submip::SubMipKind) -> heuristi
     }
 }
 
+const MAX_DEP_GRAPH_FREE_BINS: usize = 4_096;
+const MAX_DEP_GRAPH_COLS: usize = 16_384;
+const MAX_DEP_GRAPH_ROWS: usize = 32_768;
+const MAX_DEP_GRAPH_NNZ: u64 = 1_500_000;
+
+const MAX_RAPID_CLIQUE_ROWS: usize = 32_768;
+const MAX_RAPID_CLIQUE_NNZ: u64 = 1_500_000;
+const MAX_RAPID_CLIQUE_WIDE_COLS: usize = 65_536;
+const MAX_RAPID_CLIQUE_SHORT_ROWS: usize = 4_096;
+
+const MAX_SHIFT_NNZ: u64 = 1_500_000;
+const MAX_SHIFT_LARGE_DIM: usize = 100_000;
+const MAX_SHIFT_EXTENDED_COLS: usize = 32_768;
+const MAX_SHIFT_EXTENDED_ROWS: usize = 32_768;
+const MAX_SHIFT_EXTENDED_NNZ: u64 = 1_000_000;
+
+const MAX_REFRESH_NNZ: u64 = 1_500_000;
+const MAX_REFRESH_DIM: usize = 100_000;
+
+/// Deterministic static problem dimensions used to guard concurrent root tasks against unpriced
+/// quadratic or full-matrix setup overhead on wide and large instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProblemShape {
+    pub rows: usize,
+    pub cols: usize,
+    pub nnz: u64,
+}
+
+impl ProblemShape {
+    /// Summarizes static row, column, and nonzero counts from `problem`.
+    #[must_use]
+    pub(crate) fn from_problem(problem: &problem::MipProblem) -> Self {
+        Self {
+            rows: problem.rows().len(),
+            cols: problem.columns().len(),
+            nnz: schedule::problem_nnz(problem),
+        }
+    }
+}
+
+/// Returns `true` when `task` has bounded unpriced setup and scan overhead on `shape`.
+#[must_use]
+pub(crate) const fn is_task_eligible(shape: ProblemShape, task: ConcurrentRootTask) -> bool {
+    match task {
+        ConcurrentRootTask::DepGraph { .. } => {
+            shape.cols <= MAX_DEP_GRAPH_COLS
+                && shape.rows <= MAX_DEP_GRAPH_ROWS
+                && shape.nnz <= MAX_DEP_GRAPH_NNZ
+        }
+        ConcurrentRootTask::RapidClique { .. } => {
+            shape.rows <= MAX_RAPID_CLIQUE_ROWS
+                && shape.nnz <= MAX_RAPID_CLIQUE_NNZ
+                && (shape.cols <= MAX_RAPID_CLIQUE_WIDE_COLS
+                    || shape.rows <= MAX_RAPID_CLIQUE_SHORT_ROWS)
+        }
+        ConcurrentRootTask::ShiftPropagate { start_set } => {
+            let base_ok = shape.nnz <= MAX_SHIFT_NNZ
+                && !(shape.rows > MAX_SHIFT_LARGE_DIM && shape.cols > MAX_SHIFT_LARGE_DIM);
+            match start_set {
+                types::RapidStartSet::Standard => base_ok,
+                types::RapidStartSet::Extended => {
+                    base_ok
+                        && shape.cols <= MAX_SHIFT_EXTENDED_COLS
+                        && shape.rows <= MAX_SHIFT_EXTENDED_ROWS
+                        && shape.nnz <= MAX_SHIFT_EXTENDED_NNZ
+                }
+            }
+        }
+        ConcurrentRootTask::SetCover { .. }
+        | ConcurrentRootTask::FeasibilityJump { .. }
+        | ConcurrentRootTask::Rounding => true,
+    }
+}
+
+/// Returns `true` when periodic concurrent root heuristic refreshes are warranted on `shape`.
+#[must_use]
+pub(crate) const fn allow_periodic_refresh(shape: ProblemShape) -> bool {
+    shape.nnz <= MAX_REFRESH_NNZ && !(shape.rows > MAX_REFRESH_DIM && shape.cols > MAX_REFRESH_DIM)
+}
+
 /// Borrowed immutable context shared across concurrent root heuristic worker tasks.
 pub(crate) struct ConcurrentRootHeurInput<'a> {
     pub ctx: &'a state::LevelContext,
+    pub problem_shape: ProblemShape,
     pub bounds: &'a [domain::Bounds],
     pub generation: u64,
     pub epoch_idx: u64,
@@ -787,7 +868,10 @@ pub(crate) fn run_concurrent_root_task(
     task: ConcurrentRootTask,
     input: &ConcurrentRootHeurInput<'_>,
 ) -> Option<state::IncumbentState> {
-    if input.role_cap == 0 || clock::CancelToken::flag_cancelled(input.cancel) {
+    if input.role_cap == 0
+        || clock::CancelToken::flag_cancelled(input.cancel)
+        || !is_task_eligible(input.problem_shape, task)
+    {
         return None;
     }
 
@@ -875,12 +959,32 @@ fn evaluate_concurrent_lp_free(
     evaluate_concurrent_candidate(slot, input, cand)
 }
 
+fn count_free_binary_cols(problem: &problem::MipProblem, bounds: &[domain::Bounds]) -> usize {
+    problem
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|&(slot, (_, def))| {
+            if def.integrality() != column::Integrality::Integer {
+                return false;
+            }
+            let b = bounds.get(slot).copied().unwrap_or_else(|| def.bounds());
+            !b.is_fixed() && b.lower() >= 0 && b.upper() <= 1
+        })
+        .count()
+}
+
 fn run_concurrent_dep_graph(
     slot: &mut barrier::WorkerSlot,
     input: &ConcurrentRootHeurInput<'_>,
     restarts: usize,
     seed_salt: u64,
 ) -> Option<state::IncumbentState> {
+    let free_bins = count_free_binary_cols(&input.ctx.problems.problem, input.bounds);
+    if !(2..=MAX_DEP_GRAPH_FREE_BINS).contains(&free_bins) || restarts == 0 {
+        return None;
+    }
+
     let mut req = dep_graph::DepGraphRequest::new(
         &input.ctx.problems.problem,
         &input.ctx.problems.structure,
@@ -1073,4 +1177,117 @@ fn run_concurrent_rounding(
     finish_concurrent_search_metrics(slot, mark);
 
     evaluate_concurrent_lp_free(slot, input, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+
+    use crate::config::types;
+    use crate::primal::rapid_clique;
+
+    #[test]
+    fn problem_shape_gates_wide_and_giant_concurrent_root_tasks() {
+        let small = super::ProblemShape {
+            rows: 512,
+            cols: 1_024,
+            nnz: 4_096,
+        };
+        let dep = super::ConcurrentRootTask::DepGraph {
+            restarts: 6,
+            seed_salt: 1,
+        };
+        let clique = super::ConcurrentRootTask::RapidClique {
+            mode: rapid_clique::RapidCliqueMode::Fast,
+        };
+        let shift_std = super::ConcurrentRootTask::ShiftPropagate {
+            start_set: types::RapidStartSet::Standard,
+        };
+        let shift_ext = super::ConcurrentRootTask::ShiftPropagate {
+            start_set: types::RapidStartSet::Extended,
+        };
+        let cover = super::ConcurrentRootTask::SetCover { seed_salt: 2 };
+
+        assert!(super::is_task_eligible(small, dep));
+        assert!(super::is_task_eligible(small, clique));
+        assert!(super::is_task_eligible(small, shift_std));
+        assert!(super::is_task_eligible(small, shift_ext));
+        assert!(super::allow_periodic_refresh(small));
+
+        let wide_short = super::ProblemShape {
+            rows: 508,
+            cols: 63_009,
+            nnz: 409_349,
+        };
+        assert!(!super::is_task_eligible(wide_short, dep));
+        assert!(super::is_task_eligible(wide_short, clique));
+        assert!(super::is_task_eligible(wide_short, shift_std));
+        assert!(!super::is_task_eligible(wide_short, shift_ext));
+        assert!(super::is_task_eligible(wide_short, cover));
+
+        let giant_square = super::ProblemShape {
+            rows: 169_577,
+            cols: 167_056,
+            nnz: 1_200_000,
+        };
+        assert!(!super::is_task_eligible(giant_square, dep));
+        assert!(!super::is_task_eligible(giant_square, clique));
+        assert!(!super::is_task_eligible(giant_square, shift_std));
+        assert!(!super::allow_periodic_refresh(giant_square));
+        assert!(super::is_task_eligible(giant_square, cover));
+
+        let dense_medium = super::ProblemShape {
+            rows: 5_196,
+            cols: 2_602,
+            nnz: 850_000,
+        };
+        assert!(super::is_task_eligible(dense_medium, dep));
+        assert!(super::is_task_eligible(dense_medium, clique));
+        assert!(super::is_task_eligible(dense_medium, shift_ext));
+        assert!(super::allow_periodic_refresh(dense_medium));
+    }
+
+    #[test]
+    fn count_free_binary_cols_respects_active_bounds_and_integrality() {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x2 = b
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let _x3 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        b.add_row(row::Row::at_least(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let obj = b.objective(vec![(x0, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let prob = b.build();
+
+        assert_eq!(super::count_free_binary_cols(&prob, &[]), 2);
+        let tightened = vec![
+            domain::Bounds::new(1, 1).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+            domain::Bounds::new(0, 5).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+        ];
+        assert_eq!(super::count_free_binary_cols(&prob, &tightened), 1);
+    }
 }

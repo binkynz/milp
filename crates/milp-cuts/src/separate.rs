@@ -689,66 +689,505 @@ pub(crate) fn find_vub_row_premise_with_scope(
     None
 }
 
-pub(crate) fn row_premises_from_support(
-    env: &SeparationEnv<'_>,
-    bases: &[BaseInequality],
-    support_row: model_row::Id,
-    lits: &[graph::BinaryLiteral],
-) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
-    let matches_lits = |deriv: &exact::Derivation| {
-        lits.iter().all(|lit| {
-            let c = deriv.coefficient(lit.column);
-            match lit.polarity {
-                graph::LiteralPolarity::Positive => c > 0,
-                graph::LiteralPolarity::Negative => c < 0,
-                _ => false,
-            }
-        })
-    };
+const LINEAR_BASE_SCAN_LIMIT: usize = 16;
+const LINEAR_TERM_SCAN_LIMIT: usize = 32;
 
-    for base in bases {
-        if base
-            .rows
-            .iter()
-            .any(|(p, _)| matches!(p, cut::RowPremise::Problem { row, .. } if *row == support_row))
-            && matches_lits(&base.derivation)
-        {
-            return Some((base.rows.clone(), base.validity));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSortState {
+    Unchecked,
+    Canonical,
+    NonCanonical,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideMask {
+    UpperOnly,
+    LowerOnly,
+    Both,
+}
+
+impl SideMask {
+    fn from_exact(has_upper: bool, has_lower: bool) -> Option<Self> {
+        match (has_upper, has_lower) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::UpperOnly),
+            (false, true) => Some(Self::LowerOnly),
+            (false, false) => None,
         }
     }
 
+    fn allows_upper(self) -> bool {
+        matches!(self, Self::UpperOnly | Self::Both)
+    }
+
+    fn allows_lower(self) -> bool {
+        matches!(self, Self::LowerOnly | Self::Both)
+    }
+}
+
+/// Deterministic CSR mapping from problem row slots to ascending indices into a `BaseInequality`
+/// slice.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowBaseIndex {
+    offsets: Vec<usize>,
+    base_indices: Vec<usize>,
+}
+
+impl RowBaseIndex {
+    pub(crate) fn build(problem_row_count: usize, bases: &[BaseInequality]) -> Self {
+        if bases.is_empty() {
+            return Self::default();
+        }
+        let mut offsets = vec![0_usize; problem_row_count.saturating_add(1)];
+        let mut total_entries = 0_usize;
+        for base in bases {
+            for (premise, _) in &base.rows {
+                let cut::RowPremise::Problem { row, .. } = *premise else {
+                    continue;
+                };
+                let Some(next_slot) = row.slot().checked_add(1) else {
+                    continue;
+                };
+                if next_slot >= offsets.len() {
+                    let Some(new_len) = next_slot.checked_add(1) else {
+                        continue;
+                    };
+                    offsets.resize(new_len, 0);
+                }
+                if let Some(cell) = offsets.get_mut(next_slot) {
+                    *cell = cell.saturating_add(1);
+                    total_entries = total_entries.saturating_add(1);
+                }
+            }
+        }
+        if total_entries == 0 {
+            return Self::default();
+        }
+        let mut running = 0_usize;
+        for cell in &mut offsets {
+            running = running.saturating_add(*cell);
+            *cell = running;
+        }
+        let mut cursors = offsets.clone();
+        let mut base_indices = vec![0_usize; running];
+        for (base_idx, base) in bases.iter().enumerate() {
+            for (premise, _) in &base.rows {
+                let cut::RowPremise::Problem { row, .. } = *premise else {
+                    continue;
+                };
+                let slot = row.slot();
+                let Some(cursor) = cursors.get_mut(slot) else {
+                    continue;
+                };
+                let write_at = *cursor;
+                if let Some(dst) = base_indices.get_mut(write_at) {
+                    *dst = base_idx;
+                    *cursor = write_at.saturating_add(1);
+                }
+            }
+        }
+
+        Self {
+            offsets,
+            base_indices,
+        }
+    }
+
+    pub(crate) fn base_indices_for(&self, row: model_row::Id) -> &[usize] {
+        let slot = row.slot();
+        let (Some(&start), Some(&end)) = (
+            self.offsets.get(slot),
+            self.offsets.get(slot.saturating_add(1)),
+        ) else {
+            return &[];
+        };
+
+        self.base_indices.get(start..end).unwrap_or(&[])
+    }
+}
+
+#[derive(Default)]
+struct SupportRowScratch {
+    sort_states: Vec<RowSortState>,
+    col_targets: Vec<(model_col::Id, bool, i128)>,
+}
+
+impl SupportRowScratch {
+    fn is_canonical_row(
+        &mut self,
+        problem_rows: usize,
+        row: model_row::Id,
+        terms: &[(model_col::Id, i64)],
+    ) -> bool {
+        if terms.len() <= LINEAR_TERM_SCAN_LIMIT {
+            return false;
+        }
+        let slot = row.slot();
+        let min_len = problem_rows.max(slot.saturating_add(1));
+        if self.sort_states.len() < min_len {
+            self.sort_states.resize(min_len, RowSortState::Unchecked);
+        }
+        let Some(state) = self.sort_states.get_mut(slot) else {
+            return false;
+        };
+        match *state {
+            RowSortState::Canonical => true,
+            RowSortState::NonCanonical => false,
+            RowSortState::Unchecked => {
+                let canonical = terms
+                    .windows(2)
+                    .all(|w| matches!(w, [(c0, _), (c1, _)] if c0 < c1));
+                *state = if canonical {
+                    RowSortState::Canonical
+                } else {
+                    RowSortState::NonCanonical
+                };
+                canonical
+            }
+        }
+    }
+
+    fn match_row_terms(
+        &mut self,
+        problem_rows: usize,
+        support_row: model_row::Id,
+        terms: &[(model_col::Id, i64)],
+        lits: &[graph::BinaryLiteral],
+        mask: SideMask,
+    ) -> (bool, bool) {
+        if lits.iter().any(|lit| {
+            !matches!(
+                lit.polarity,
+                graph::LiteralPolarity::Positive | graph::LiteralPolarity::Negative
+            )
+        }) {
+            return (false, false);
+        }
+
+        // Use binary search on long, strictly sorted rows when `lits` is small enough to beat
+        // scanning `terms`.
+        if lits.len().saturating_mul(8) < terms.len()
+            && self.is_canonical_row(problem_rows, support_row, terms)
+        {
+            let mut upper_ok = mask.allows_upper();
+            let mut lower_ok = mask.allows_lower();
+            for &lit in lits {
+                let coeff = match terms.binary_search_by_key(&lit.column, |&(c, _)| c) {
+                    Ok(idx) => terms.get(idx).map_or(0_i128, |&(_, v)| i128::from(v)),
+                    Err(_) => 0_i128,
+                };
+                if coeff == 0 {
+                    return (false, false);
+                }
+                if upper_ok {
+                    upper_ok = coeff_matches_polarity(coeff, lit.polarity);
+                }
+                if lower_ok {
+                    lower_ok = coeff
+                        .checked_neg()
+                        .is_some_and(|neg| coeff_matches_polarity(neg, lit.polarity));
+                }
+                if !upper_ok && !lower_ok {
+                    return (false, false);
+                }
+            }
+
+            return (upper_ok, lower_ok);
+        }
+
+        match lits {
+            [lit0] => match_single_lit_linear(terms, *lit0, mask),
+            [lit0, lit1] => match_two_lits_linear(terms, *lit0, *lit1, mask),
+            _ => self.match_many_lits_linear(terms, lits, mask),
+        }
+    }
+
+    fn match_many_lits_linear(
+        &mut self,
+        terms: &[(model_col::Id, i64)],
+        lits: &[graph::BinaryLiteral],
+        mask: SideMask,
+    ) -> (bool, bool) {
+        self.col_targets.clear();
+        self.col_targets.extend(lits.iter().map(|lit| {
+            (
+                lit.column,
+                matches!(lit.polarity, graph::LiteralPolarity::Positive),
+                0_i128,
+            )
+        }));
+        self.col_targets.sort_unstable_by_key(|&(col, _, _)| col);
+        let mut write = 0_usize;
+        for read in 0..self.col_targets.len() {
+            let Some(&(col, want_pos, _)) = self.col_targets.get(read) else {
+                continue;
+            };
+            if write > 0
+                && let Some(&(prev_col, prev_want_pos, _)) = self.col_targets.get(write - 1)
+                && prev_col == col
+            {
+                if prev_want_pos != want_pos {
+                    return (false, false);
+                }
+                continue;
+            }
+            if let Some(slot) = self.col_targets.get_mut(write) {
+                *slot = (col, want_pos, 0_i128);
+            }
+            write += 1;
+        }
+        self.col_targets.truncate(write);
+
+        let mut cursor = 0_usize;
+        let mut prev_col: Option<model_col::Id> = None;
+        let mut monotonic = true;
+        for &(col, val) in terms {
+            if monotonic && prev_col.is_some_and(|p| col <= p) {
+                monotonic = false;
+            }
+            prev_col = Some(col);
+            let idx = if monotonic {
+                while let Some(&(t_col, _, _)) = self.col_targets.get(cursor) {
+                    if t_col < col {
+                        cursor += 1;
+                    } else {
+                        break;
+                    }
+                }
+                match self.col_targets.get(cursor) {
+                    Some(&(t_col, _, _)) if t_col == col => Some(cursor),
+                    _ => None,
+                }
+            } else {
+                self.col_targets
+                    .binary_search_by_key(&col, |&(c, _, _)| c)
+                    .ok()
+            };
+            if let Some(pos) = idx
+                && let Some((_, _, acc)) = self.col_targets.get_mut(pos)
+            {
+                let Some(sum) = acc.checked_add(i128::from(val)) else {
+                    return (false, false);
+                };
+                *acc = sum;
+            }
+        }
+
+        let upper_ok = mask.allows_upper()
+            && self
+                .col_targets
+                .iter()
+                .all(|&(_, want_pos, acc)| if want_pos { acc > 0 } else { acc < 0 });
+        let lower_ok = mask.allows_lower()
+            && self.col_targets.iter().all(|&(_, want_pos, acc)| {
+                acc.checked_neg()
+                    .is_some_and(|neg| if want_pos { neg > 0 } else { neg < 0 })
+            });
+
+        (upper_ok, lower_ok)
+    }
+}
+
+/// Lazily indexed row-premise lookup over a `BaseInequality` slice with zero-allocation fallback
+/// inspection on raw problem rows.
+pub(crate) struct SupportBaseLookup<'a> {
+    problem_rows: usize,
+    bases: &'a [BaseInequality],
+    row_index: Option<RowBaseIndex>,
+    scratch: SupportRowScratch,
+}
+
+impl<'a> SupportBaseLookup<'a> {
+    pub(crate) fn new(problem_rows: usize, bases: &'a [BaseInequality]) -> Self {
+        Self {
+            problem_rows,
+            bases,
+            row_index: None,
+            scratch: SupportRowScratch::default(),
+        }
+    }
+
+    pub(crate) fn row_premises_from_support(
+        &mut self,
+        env: &SeparationEnv<'_>,
+        support_row: model_row::Id,
+        lits: &[graph::BinaryLiteral],
+    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+        if self.bases.len() <= LINEAR_BASE_SCAN_LIMIT {
+            for base in self.bases {
+                if base.rows.iter().any(|(p, _)| {
+                    matches!(p, cut::RowPremise::Problem { row, .. } if *row == support_row)
+                }) && deriv_matches_lits(&base.derivation, lits)
+                {
+                    return Some((base.rows.clone(), base.validity));
+                }
+            }
+        } else {
+            let problem_rows = self.problem_rows;
+            let bases = self.bases;
+            let index = self
+                .row_index
+                .get_or_insert_with(|| RowBaseIndex::build(problem_rows, bases));
+            let mut prev_idx: Option<usize> = None;
+            for &base_idx in index.base_indices_for(support_row) {
+                if prev_idx == Some(base_idx) {
+                    continue;
+                }
+                prev_idx = Some(base_idx);
+                if let Some(base) = bases.get(base_idx)
+                    && deriv_matches_lits(&base.derivation, lits)
+                {
+                    return Some((base.rows.clone(), base.validity));
+                }
+            }
+        }
+
+        problem_row_premises_from_support(env, support_row, lits, &mut self.scratch)
+    }
+}
+
+fn deriv_matches_lits(deriv: &exact::Derivation, lits: &[graph::BinaryLiteral]) -> bool {
+    lits.iter()
+        .all(|lit| coeff_matches_polarity(deriv.coefficient(lit.column), lit.polarity))
+}
+
+fn coeff_matches_polarity(coeff: i128, polarity: graph::LiteralPolarity) -> bool {
+    match polarity {
+        graph::LiteralPolarity::Positive => coeff > 0,
+        graph::LiteralPolarity::Negative => coeff < 0,
+        _ => false,
+    }
+}
+
+fn match_single_lit_linear(
+    terms: &[(model_col::Id, i64)],
+    lit: graph::BinaryLiteral,
+    mask: SideMask,
+) -> (bool, bool) {
+    let mut acc = 0_i128;
+    for &(col, val) in terms {
+        if col == lit.column {
+            let Some(sum) = acc.checked_add(i128::from(val)) else {
+                return (false, false);
+            };
+            acc = sum;
+        }
+    }
+    let upper_ok = mask.allows_upper() && coeff_matches_polarity(acc, lit.polarity);
+    let lower_ok = mask.allows_lower()
+        && acc
+            .checked_neg()
+            .is_some_and(|neg| coeff_matches_polarity(neg, lit.polarity));
+
+    (upper_ok, lower_ok)
+}
+
+fn match_two_lits_linear(
+    terms: &[(model_col::Id, i64)],
+    lit0: graph::BinaryLiteral,
+    lit1: graph::BinaryLiteral,
+    mask: SideMask,
+) -> (bool, bool) {
+    let mut c0 = 0_i128;
+    let mut c1 = 0_i128;
+    for &(col, val) in terms {
+        if col == lit0.column {
+            let Some(sum) = c0.checked_add(i128::from(val)) else {
+                return (false, false);
+            };
+            c0 = sum;
+        }
+        if col == lit1.column {
+            let Some(sum) = c1.checked_add(i128::from(val)) else {
+                return (false, false);
+            };
+            c1 = sum;
+        }
+    }
+    let upper_ok = mask.allows_upper()
+        && coeff_matches_polarity(c0, lit0.polarity)
+        && coeff_matches_polarity(c1, lit1.polarity);
+    let lower_ok = mask.allows_lower()
+        && c0
+            .checked_neg()
+            .is_some_and(|neg| coeff_matches_polarity(neg, lit0.polarity))
+        && c1
+            .checked_neg()
+            .is_some_and(|neg| coeff_matches_polarity(neg, lit1.polarity));
+
+    (upper_ok, lower_ok)
+}
+
+fn problem_row_premises_from_support(
+    env: &SeparationEnv<'_>,
+    support_row: model_row::Id,
+    lits: &[graph::BinaryLiteral],
+    scratch: &mut SupportRowScratch,
+) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
     let row_def = env.model.problem.rows().get(support_row)?;
     let (glob_lo, glob_hi) = row_def.bounds();
     let (sides, from_local) = match env.relaxation.row_sides.get(support_row.slot()).copied() {
         Some(s) => (s, true),
         None => (global_row_sides(row_def), false),
     };
-    for side in [domain::Side::Upper, domain::Side::Lower] {
-        let Some((deriv, val)) =
-            exact::Derivation::of_problem_row(env.model.problem, support_row, side, sides)
-        else {
-            continue;
-        };
-        if !matches_lits(&deriv) {
-            continue;
-        }
-        let matches_global = match side {
-            domain::Side::Upper => glob_hi == Some(val),
-            domain::Side::Lower => glob_lo == Some(val),
-        };
-        let row_validity = if from_local && !matches_global {
-            env.scope.validity
-        } else {
-            env.model.problem.validity()
-        };
+    let upper_val = sides.exact_upper();
+    let lower_val = sides
+        .exact_lower()
+        .filter(|&val| i128::from(val).checked_neg().is_some());
+    let mask = SideMask::from_exact(upper_val.is_some(), lower_val.is_some())?;
 
-        return Some((
-            vec![(cut::RowPremise::problem(support_row, side, 1, val), 1)],
-            row_validity,
-        ));
-    }
+    let (upper_ok, lower_ok) = if lits.is_empty() {
+        let upper_ok = upper_val.is_some()
+            && exact::Derivation::of_problem_row(
+                env.model.problem,
+                support_row,
+                domain::Side::Upper,
+                sides,
+            )
+            .is_some();
+        let lower_ok = !upper_ok
+            && lower_val.is_some()
+            && exact::Derivation::of_problem_row(
+                env.model.problem,
+                support_row,
+                domain::Side::Lower,
+                sides,
+            )
+            .is_some();
 
-    None
+        (upper_ok, lower_ok)
+    } else {
+        scratch.match_row_terms(
+            env.model.problem.rows().len(),
+            support_row,
+            row_def.terms(),
+            lits,
+            mask,
+        )
+    };
+
+    let (side, val) = if upper_ok && let Some(val) = upper_val {
+        (domain::Side::Upper, val)
+    } else if lower_ok && let Some(val) = lower_val {
+        (domain::Side::Lower, val)
+    } else {
+        return None;
+    };
+
+    let matches_global = match side {
+        domain::Side::Upper => glob_hi == Some(val),
+        domain::Side::Lower => glob_lo == Some(val),
+    };
+    let row_validity = if from_local && !matches_global {
+        env.scope.validity
+    } else {
+        env.model.problem.validity()
+    };
+
+    Some((
+        vec![(cut::RowPremise::problem(support_row, side, 1, val), 1)],
+        row_validity,
+    ))
 }
 
 pub(crate) fn literal_value(lit: graph::BinaryLiteral, point: &[f64]) -> f64 {
@@ -949,5 +1388,389 @@ pub fn run_separator(
         cut::SeparatorSlot::Gomory => gomory::separate(lp, env),
         cut::SeparatorSlot::Implied => implied::separate(env),
         cut::SeparatorSlot::Cglp => cglp::separate(lp, env),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::model::{builder, column as model_col, level as model_level, row as model_row};
+    use milp_core::space::{node as space_node, validity};
+    use milp_core::{domain, row_origin};
+    use milp_lp::node::view as lp_view;
+    use milp_lp::structure::{self, graph};
+
+    use crate::{cut, exact, separate};
+
+    fn reference_row_premises_from_support(
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        support_row: model_row::Id,
+        lits: &[graph::BinaryLiteral],
+    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+        let matches_lits = |deriv: &exact::Derivation| {
+            lits.iter().all(|lit| {
+                let c = deriv.coefficient(lit.column);
+                match lit.polarity {
+                    graph::LiteralPolarity::Positive => c > 0,
+                    graph::LiteralPolarity::Negative => c < 0,
+                    _ => false,
+                }
+            })
+        };
+
+        for base in bases {
+            if base.rows.iter().any(
+                |(p, _)| matches!(p, cut::RowPremise::Problem { row, .. } if *row == support_row),
+            ) && matches_lits(&base.derivation)
+            {
+                return Some((base.rows.clone(), base.validity));
+            }
+        }
+
+        let row_def = env.model.problem.rows().get(support_row)?;
+        let (glob_lo, glob_hi) = row_def.bounds();
+        let (sides, from_local) = match env.relaxation.row_sides.get(support_row.slot()).copied() {
+            Some(s) => (s, true),
+            None => (separate::global_row_sides(row_def), false),
+        };
+        for side in [domain::Side::Upper, domain::Side::Lower] {
+            let Some((deriv, val)) =
+                exact::Derivation::of_problem_row(env.model.problem, support_row, side, sides)
+            else {
+                continue;
+            };
+            if !matches_lits(&deriv) {
+                continue;
+            }
+            let matches_global = match side {
+                domain::Side::Upper => glob_hi == Some(val),
+                domain::Side::Lower => glob_lo == Some(val),
+            };
+            let row_validity = if from_local && !matches_global {
+                env.scope.validity
+            } else {
+                env.model.problem.validity()
+            };
+
+            return Some((
+                vec![(cut::RowPremise::problem(support_row, side, 1, val), 1)],
+                row_validity,
+            ));
+        }
+
+        None
+    }
+
+    fn exact_sides(lo: i64, hi: i64) -> lp_view::BoundSides {
+        lp_view::BoundSides::new(
+            domain::Bounds::new(lo, hi).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        )
+    }
+
+    #[test]
+    fn indexed_support_lookup_matches_reference_across_bases_and_orders() {
+        let mut pb = builder::Builder::new();
+        let cols: Vec<model_col::Id> = (0..40)
+            .map(|_| {
+                pb.add_column(
+                    model_col::Column::bounded(0, 1, model_col::Integrality::Integer).unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let col = |i: usize| *cols.get(i).unwrap();
+
+        // Add 20 rows so `bases.len() > LINEAR_BASE_SCAN_LIMIT`.
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let c0 = col(i % 10);
+            let c1 = col((i + 1) % 10);
+            let r = pb
+                .add_row(
+                    model_row::Row::between(
+                        vec![(c0, 2), (c1, -3)],
+                        -5,
+                        5,
+                        model_row::Origin::Model(model_row::Tag::new(u32::try_from(i).unwrap())),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            rows.push(r);
+        }
+        let row = |i: usize| *rows.get(i).unwrap();
+
+        // Row with long strictly canonical terms (> 32) not placed in `bases` later.
+        let long_terms: Vec<(model_col::Id, i64)> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, if i % 2 == 0 { 3 } else { -2 }))
+            .collect();
+        let long_canon_row = pb
+            .add_row(model_row::Row::equal(
+                long_terms,
+                0,
+                model_row::Origin::Model(model_row::Tag::new(100)),
+            ))
+            .unwrap();
+
+        // Row with unsorted and canceling duplicate terms (> 32 terms).
+        let mut noncanon_terms: Vec<(model_col::Id, i64)> = cols
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, &c)| (c, if i % 3 == 0 { 4 } else { -1 }))
+            .collect();
+        noncanon_terms.push((
+            col(5),
+            -noncanon_terms
+                .iter()
+                .find(|&&(c, _)| c == col(5))
+                .unwrap()
+                .1,
+        ));
+        let noncanon_row = pb
+            .add_row(
+                model_row::Row::between(
+                    noncanon_terms,
+                    -100,
+                    100,
+                    model_row::Origin::Model(model_row::Tag::new(101)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let prob = pb.build();
+        let stores = structure::Structure::new();
+        let col_sides = vec![exact_sides(0, 1); cols.len()];
+
+        // Deliberately omit `long_canon_row` and `noncanon_row` from `row_sides` for the last
+        // slot, and give `rows[0]` a tightened local lower bound while keeping `rows[1]` global.
+        let mut row_sides = vec![exact_sides(-5, 5); rows.len()];
+        row_sides.push(exact_sides(0, 0));
+        // Leave `noncanon_row` absent from `row_sides` so `global_row_sides` fallback is tested.
+        *row_sides.get_mut(0).unwrap() = exact_sides(-3, 5);
+        let row_side = |i: usize| *row_sides.get(i).unwrap();
+
+        let point = vec![0.5; cols.len()];
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 7));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 7));
+        let scope = separate::SeparationScope::root(node_scope, model_level::Id::new(0))
+            .with_lineage(Some(&lin));
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+
+        // Build > 16 bases including duplicate-row premises and multiple bases per row.
+        let mut bases = Vec::new();
+        for (idx, &r) in rows.iter().enumerate() {
+            if idx == 1 {
+                continue;
+            }
+            if let Some((deriv, val)) =
+                exact::Derivation::of_problem_row(&prob, r, domain::Side::Upper, row_side(r.slot()))
+            {
+                let mut prem = vec![(cut::RowPremise::problem(r, domain::Side::Upper, 1, val), 1)];
+                if idx == 2 {
+                    prem.push((cut::RowPremise::problem(r, domain::Side::Upper, 1, val), 1));
+                    prem.push((
+                        cut::RowPremise::cut(
+                            row_origin::RowRef::Pool(row_origin::PoolRef::new(0)),
+                            1,
+                        ),
+                        1,
+                    ));
+                }
+                bases.push(separate::BaseInequality::new(deriv, prem, prob.validity()));
+            }
+        }
+        // Push a second base for `rows[0]` with Lower side and local validity, after Upper side.
+        if let Some((deriv, val)) =
+            exact::Derivation::of_problem_row(&prob, row(0), domain::Side::Lower, row_side(0))
+        {
+            bases.push(separate::BaseInequality::new(
+                deriv,
+                vec![(
+                    cut::RowPremise::problem(row(0), domain::Side::Lower, 1, val),
+                    1,
+                )],
+                node_scope,
+            ));
+        }
+        // Push two matching bases for `rows[3]` so lowest-index ordering is exercised.
+        if let Some((deriv, val)) =
+            exact::Derivation::of_problem_row(&prob, row(3), domain::Side::Upper, row_side(3))
+        {
+            bases.push(separate::BaseInequality::new(
+                deriv.clone(),
+                vec![(
+                    cut::RowPremise::problem(row(3), domain::Side::Upper, 2, val),
+                    1,
+                )],
+                node_scope,
+            ));
+            bases.push(separate::BaseInequality::new(
+                deriv,
+                vec![(
+                    cut::RowPremise::problem(row(3), domain::Side::Upper, 3, val),
+                    1,
+                )],
+                prob.validity(),
+            ));
+        }
+        assert!(bases.len() > separate::LINEAR_BASE_SCAN_LIMIT);
+
+        let mut lookup = separate::SupportBaseLookup::new(prob.rows().len(), &bases);
+
+        let pos = |c: model_col::Id| graph::BinaryLiteral::new(c, graph::LiteralPolarity::Positive);
+        let neg = |c: model_col::Id| graph::BinaryLiteral::new(c, graph::LiteralPolarity::Negative);
+
+        let queries: Vec<(model_row::Id, Vec<graph::BinaryLiteral>)> = vec![
+            (row(0), vec![pos(col(0)), neg(col(1))]),
+            (row(0), vec![neg(col(0)), pos(col(1))]),
+            (row(0), vec![pos(col(0)), pos(col(1))]),
+            (row(1), vec![pos(col(1)), neg(col(2))]),
+            (row(1), vec![neg(col(1)), pos(col(2))]),
+            (row(2), vec![pos(col(2)), neg(col(3))]),
+            (row(3), vec![pos(col(3)), neg(col(4))]),
+            (long_canon_row, vec![pos(col(0))]),
+            (long_canon_row, vec![neg(col(0))]),
+            (long_canon_row, vec![pos(col(0)), neg(col(1))]),
+            (long_canon_row, vec![neg(col(0)), pos(col(1))]),
+            (long_canon_row, vec![pos(col(0)), neg(col(1)), pos(col(2))]),
+            (long_canon_row, vec![pos(col(0)), neg(col(0))]),
+            (long_canon_row, vec![]),
+            (noncanon_row, vec![pos(col(5))]),
+            (noncanon_row, vec![neg(col(5))]),
+            (noncanon_row, vec![pos(col(0)), neg(col(1)), neg(col(2))]),
+            (noncanon_row, vec![neg(col(0)), pos(col(1)), pos(col(2))]),
+            (
+                noncanon_row,
+                vec![
+                    pos(col(0)),
+                    neg(col(1)),
+                    neg(col(2)),
+                    pos(col(3)),
+                    neg(col(4)),
+                ],
+            ),
+            (model_row::Id::new(999), vec![pos(col(0))]),
+        ];
+
+        // Run queries twice so both unchecked and cached `RowSortState` paths are exercised.
+        for _pass in 0..2 {
+            for (row_id, lits) in &queries {
+                let got = lookup.row_premises_from_support(&env, *row_id, lits);
+                let expected = reference_row_premises_from_support(&env, &bases, *row_id, lits);
+                assert_eq!(got, expected, "mismatch for row={row_id:?}, lits={lits:?}");
+            }
+        }
+
+        // Verify linear small-base path (`bases.len() <= LINEAR_BASE_SCAN_LIMIT`) too.
+        let small_bases = bases.get(..3).unwrap();
+        let mut small_lookup = separate::SupportBaseLookup::new(prob.rows().len(), small_bases);
+        for (row_id, lits) in &queries {
+            let got = small_lookup.row_premises_from_support(&env, *row_id, lits);
+            let expected = reference_row_premises_from_support(&env, small_bases, *row_id, lits);
+            assert_eq!(
+                got, expected,
+                "small-bases mismatch for row={row_id:?}, lits={lits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_handles_steering_and_local_sides_identically_to_reference() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .add_column(model_col::Column::bounded(0, 1, model_col::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(model_col::Column::bounded(0, 1, model_col::Integrality::Integer).unwrap())
+            .unwrap();
+        let r_at_most = pb
+            .add_row(model_row::Row::at_most(
+                vec![(x0, 1), (x1, -2)],
+                4,
+                model_row::Origin::Model(model_row::Tag::new(0)),
+            ))
+            .unwrap();
+        let r_tightened = pb
+            .add_row(
+                model_row::Row::between(
+                    vec![(x0, -1), (x1, 1)],
+                    -5,
+                    5,
+                    model_row::Origin::Model(model_row::Tag::new(1)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let prob = pb.build();
+        let stores = structure::Structure::new();
+        let col_sides = vec![exact_sides(0, 1); 2];
+
+        let steering_both = lp_view::BoundSides::new(
+            domain::Bounds::new(-10, 10).unwrap(),
+            lp_view::SideAuthority::Steering,
+            lp_view::SideAuthority::Steering,
+        );
+        let tightened_upper = lp_view::BoundSides::new(
+            domain::Bounds::new(-5, 2).unwrap(),
+            lp_view::SideAuthority::Exact,
+            lp_view::SideAuthority::Exact,
+        );
+        let row_sides = vec![steering_both, tightened_upper];
+        let point = [0.2, 0.8];
+        let node_scope = validity::Validity::below(space_node::NodeId::new(0, 3));
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 3));
+        let scope = separate::SeparationScope::root(node_scope, model_level::Id::new(0))
+            .with_lineage(Some(&lin));
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            scope,
+        );
+        let mut lookup = separate::SupportBaseLookup::new(prob.rows().len(), &[]);
+
+        let l_pos0_neg1 = vec![
+            graph::BinaryLiteral::new(x0, graph::LiteralPolarity::Positive),
+            graph::BinaryLiteral::new(x1, graph::LiteralPolarity::Negative),
+        ];
+        let l_neg0_pos1 = vec![
+            graph::BinaryLiteral::new(x0, graph::LiteralPolarity::Negative),
+            graph::BinaryLiteral::new(x1, graph::LiteralPolarity::Positive),
+        ];
+
+        assert_eq!(
+            lookup.row_premises_from_support(&env, r_at_most, &l_pos0_neg1),
+            reference_row_premises_from_support(&env, &[], r_at_most, &l_pos0_neg1)
+        );
+        assert_eq!(
+            lookup.row_premises_from_support(&env, r_at_most, &l_pos0_neg1),
+            None
+        );
+
+        let tightened_res = lookup.row_premises_from_support(&env, r_tightened, &l_neg0_pos1);
+        assert_eq!(
+            tightened_res,
+            reference_row_premises_from_support(&env, &[], r_tightened, &l_neg0_pos1)
+        );
+        assert_eq!(tightened_res.map(|(_, v)| v), Some(node_scope));
+
+        let global_side_res = lookup.row_premises_from_support(&env, r_tightened, &l_pos0_neg1);
+        assert_eq!(
+            global_side_res,
+            reference_row_premises_from_support(&env, &[], r_tightened, &l_pos0_neg1)
+        );
+        assert_eq!(global_side_res.map(|(_, v)| v), Some(prob.validity()));
     }
 }

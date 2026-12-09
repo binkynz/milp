@@ -40,6 +40,7 @@ Key flags on `run`:
 - `--threads <M>`: per-instance solver thread count for `miplib` and `multilevel`.
 - `--budget <K>`: calibrated deterministic work budget multiplier (default `16`, where `WORK_UNITS_PER_BUDGET_UNIT = 441_706`).
 - `--raw-work-limit <W>`: exact per-instance deterministic work-unit limit (mutually exclusive with `--budget`).
+- `--phases-out <path>`: optional per-instance 11-phase deterministic work-share export (`.tsv` or `.json`) recording `Presolve`, `RootLp`, `RootCuts`, `RootHeuristics`, `NodeLp`, `StrongBranching`, `TreeCuts`, `PropagationConflict`, `TreeHeuristics`, `SubMip`, and `RestartLexHandoff` shares and raw ticks alongside `heur_lp_raw`, `node_lp_raw`, and `other_raw`.
 - `--only`, `--permutations`, `--scale`, `--settings`, `--timeout`, `--out`.
 
 ## Output & Regression Gates

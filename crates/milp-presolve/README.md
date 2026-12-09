@@ -8,15 +8,24 @@ All reductions rest strictly on exact integer (`i128`) and rational arithmetic w
 floating-point tolerances or wall-clock inspection:
 
 - **Bound, clique & equality reductions:** activity tightening, clique/implication and
-  generalized-upper-bound link extraction (`Structure::gub_links`), probing and 2-SAT SCCs,
-  parallel-row/column merging, lexicographic dominance (`pass::dominated`), marginal dual fixing
-  (`pass::dual_fix`), slack folding (`Record::SlackFolded`), and bounded non-unit continuous
-  equality substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`).
+  generalized-upper-bound link extraction (`Structure::gub_links`), indicator-triggered probing
+  (`IndicatorIndex` pre-indexing live triggers by literal and promoting `forced <= 0` when fixed to
+  `1`), `O(nnz)` stamped disjunctive covering refutation (`pass::probe::check_disjunctive_covering`
+  with `DisjunctiveScratch` and `extract_probe_at_most_one`), bounded permutation-invariant big-M
+  `AtMostOne` switch detection and probing (`detect_row_big_m_switch`,
+  `probe_big_m_disjunctive_switches`, `MAX_BIG_M_SWITCH_COUNT = 16`), 2-SAT SCCs, stamp-filtered
+  parallel-row/column merging (`MergeLog` bulk sorting), lexicographic dominance
+  (`pass::dominated` with stamp-filtered partner deduplication), marginal dual fixing
+  (`pass::dual_fix`), slack folding (`Record::SlackFolded`), `O(k)` prefix/suffix-GCD wide-row
+  pivot selection (`pass::substitute::select_pivot`), and bounded non-unit continuous equality
+  substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`).
 - **Indicator-aware presolve (`pass::indicator`):** keeps model indicator rows unpinned for
-  reduction, attaches conservative trigger/payload locks, eliminates fixed triggers (`lit == 0`
-  retires, `lit == 1` enforces `forced <= 0`), tightens oversized indicator big-M coefficients
-  and re-emits tightened live indicators when `scale >= upper`, and pairs complementary binary
-  branches (`Record::ComplementaryTightened`, `Record::ComplementaryBranchEliminated`).
+  reduction with incremental live-indicator column counts, attaches conservative trigger/payload
+  locks, eliminates or promotes triggered indicators (`promote_triggered_indicator_row`,
+  `promote_triggered_for_literal`: `lit == 0` retires, `lit == 1` enforces `forced <= 0`), tightens
+  oversized indicator big-M coefficients and re-emits tightened live indicators when
+  `scale >= upper`, and pairs complementary binary branches (`Record::ComplementaryTightened`,
+  `Record::ComplementaryBranchEliminated`).
 - **Multi-objective presolve & unpinned grid recovery (`working::objective`, `emit`):**
   priority-ordered `LexCostProfile` checks across declared levels allow multi-objective dominance
   and dual-fixing; objectives without attached rows or explicit grids remain

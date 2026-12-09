@@ -58,39 +58,64 @@ caller-owned bounded `ThreadPool` parallel execution available through `milp::lp
   superincreasing trailing passes (`milp-mip::solve::tie_passes`).
 - **9 exact cutting-plane families (`milp-cuts`):** lifted 0-1 knapsack covers (with variable
   upper/lower bound substitution, GUB-partitioned DP lifting over `Structure::gub_links` clique
-  partitions, and DP-first lifting), steered and multi-row `c-MIR` (with complementation and `f0`
-  rescue), conflict cliques and odd cycles, `{0, 1/2}` zero-half, lifted flow covers (with facility
-  VUB projection onto binary cover bases), strong Chvátal–Gomory, Gomory mixed-integer (with
-  continuous VUB substitution and dynamism-bounded relaxation), implied-bound, and
-  lift-and-project disjunctive CGLP cuts — with root-adaptive family activation
-  (`CutFamilyBoost::Adaptive`), node-to-global `Region::Global` cut lifting, 64-bit modulo `sig_mask`
-  orthogonality pre-filtering and in-place tightening in `CutPool`, copy-on-write overlay delta
-  merging (`PoolDelta` / `merge_overlay_deltas`), basis-aware aging (`age_and_deactivate` /
-  `settle_post_resolve`), and cross-node `CutScheduler` synchronization.
+  partitions, and DP-first lifting), steered and multi-row `c-MIR` (with complementation, `f0`
+  rescue, and 3-row binary-continuous complementarity triplet aggregation), conflict cliques and odd
+  cycles, `u64`-packed GF(2) parity `{0, 1/2}` zero-half (over pure-integer and rank-1 active cut
+  bases), lifted flow covers (with facility VUB projection onto binary cover bases), strong
+  Chvátal–Gomory (with continuous VUB/bound elimination and 25-quantile divisor sampling), Gomory
+  mixed-integer (with continuous VUB substitution and dynamism-bounded relaxation), implied-bound
+  (binary VUB, implication, probing, and `Structure::gub_links` clique cuts), and
+  lift-and-project disjunctive CGLP cuts — with fallback exact VUB/VLB elimination for unbounded
+  remainders, widened root-adaptive family activation (`CutFamilyBoost::Adaptive`), node-to-global
+  `Region::Global` cut lifting, 64-bit modulo `sig_mask` orthogonality pre-filtering and in-place
+  tightening in `CutPool`, copy-on-write overlay delta merging (`PoolDelta` /
+  `merge_overlay_deltas`), basis-aware aging (`age_and_deactivate` / `settle_post_resolve`), and
+  cross-node `CutScheduler` synchronization.
 - **Exact `i128` presolve, indicator reduction, GUB structure, postsolve & replay (`milp-presolve`):**
-  lossless domain, clique, generalized-upper-bound (`Structure::gub_links`), probing,
-  parallel-row/column, priority-ordered lexicographic dominance (`LexCostProfile`), marginal
-  dual-fixing, slack folding, and unpinned objective GCD grid recovery (`derive_grid`) alongside
-  native indicator resolution, big-M tightening, complementary binary-branch pairing
-  (`pass::indicator`), conservative trigger/payload locks, bounded non-unit continuous
-  substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`), exact rational/scaled
-  `Postsolve` uncrushing, and independent infeasibility/indicator/dominance `Replay` verification.
-- **Multi-prime Dixon & exact linear solving (`milp-exact`, `milp-lp`):** p-adic lifting and Wang
-  rational reconstruction over `PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback,
-  bidirectional Markowitz modular LU pivoting, Hadamard-derived adaptive step ceilings, bounded
-  multi-prime Dixon-first exact `Completion` (`DixonPolicy::AlwaysFirst`), and sparse rational
-  Markowitz fallback.
+  lossless domain, clique, generalized-upper-bound (`Structure::gub_links`), indicator-triggered
+  probing (`IndicatorIndex`), `O(nnz)` stamped disjunctive covering refutation
+  (`check_disjunctive_covering`), bounded permutation-invariant big-M `AtMostOne` switch probing
+  (`detect_row_big_m_switch` / `probe_big_m_disjunctive_switches`), stamp-filtered
+  parallel-row/column merging (`MergeLog` bulk sorting), priority-ordered lexicographic dominance
+  (`LexCostProfile` with stamp-filtered partner deduplication), marginal dual-fixing, slack folding,
+  `O(k)` prefix/suffix-GCD wide-row pivot selection (`pass::substitute`), unpinned objective GCD
+  grid recovery (`derive_grid`), native indicator resolution with incremental live-indicator
+  counts, big-M tightening, complementary binary-branch pairing (`pass::indicator`), conservative
+  trigger/payload locks, bounded non-unit continuous substitutions up to `MAX_PIVOT_DENOM = 64`
+  (`Record::ScaledSubstituted`), exact rational/scaled `Postsolve` uncrushing, and independent
+  infeasibility/indicator/dominance/probing `Replay` verification.
+- **Multi-prime Dixon, dual simplex & exact linear solving (`milp-exact`, `milp-simplex`, `milp-lp`):**
+  p-adic lifting and Wang rational reconstruction over `PRIME = 2^61 - 1` with
+  `SECONDARY_PRIME = 2^61 - 31` fallback, bidirectional Markowitz modular LU pivoting,
+  Hadamard-derived adaptive step ceilings, `Crash::Auto` + bounded multi-prime Dixon-first exact
+  `Completion` (`DixonPolicy::AlwaysFirst`) with sparse rational Markowitz fallback, division-free
+  cross-multiplied CHUZR selection (`CrossBest`) on un-shortlisted small-row lists (`< 256` rows,
+  covering `<= 200`-row LPs), sparse-vs-dense DSE weight updates, `wide_aspect_ratio`-locked DSE
+  pricing (`Account::for_shape`), incremental two-pass windowed BFRT (`Breakpoints::collect_windowed`)
+  preserving prefix flips across `Window` fallback, bounded Phase-II primal simplex cleanup
+  fallback (`dual::cleanup`) when dual cleanup rounds exhaust, and exact column or steered-row
+  recession rays (`View::row_ray`).
 - **Primal heuristics, conflict analysis & LP relaxation integration (`milp-mip`, `milp-lp`):**
+  watch-list-indexed `ActivityPropagator` deductions over `Structure::{gub_links, cliques,
+  implications}`, LP-free `DepGraphSearch` and `RapidCliqueDfs` constructive heuristics,
   proportional work-anchored heuristic scheduling with failure-amortized earned allowance,
-  `is_large_mip`-gated pre-LP constructive search with wide-gap incumbent exemption
-  (`PRE_LP_WIDE_GAP_PPM = 200_000`), Balas–Carrera Lagrangian `SetCover` with 1-drop pruning
-  (post-`Breakout` root-walk fallback), 4-pass shift-and-propagate breakpoint repair,
-  general-integer `LocalBranching`/`Proximity` sub-MIPs, `O(1)` column-indexed `DomainTrail`
-  metadata with per-side symmetry taint tracking, flat CSR literal-arena `ConflictClauseStore`
-  with separate lower/upper watch lists and GUB/relaxed explanations, fractional and root-cut
-  lazy separation, root `Cutoff` basis/primal retention, `load_basis_or_adapt` basis transfer,
-  `Bound::Direct` / `BoundEvaluationPolicy::Direct` stopped-bound checks, and on-demand exact dual
-  basis polishing (`NodeLp::exact_dual_polish`).
+  `is_large_mip`-gated / `is_sparse_wide_mip`-capped pre-LP constructive search with wide-gap
+  incumbent exemption (`PRE_LP_WIDE_GAP_PPM = 200_000`), Balas–Carrera Lagrangian `SetCover` with
+  1-drop pruning (post-`Breakout` root-walk fallback), 4-pass shift-and-propagate breakpoint repair,
+  coupled-equality 2-opt jump repair, 8-strategy diving (`BasisRoom`, `Conflict`, `Pseudocost`),
+  constraint-propagated Feasibility Pump 2.0 with restarts and mid-pump `FeasibilityJump` repair,
+  general-integer `LocalBranching`/`Proximity` and top-4 solution-pool `Crossover`/`Dins` sub-MIPs,
+  `O(1)` column-indexed `DomainTrail` metadata with per-side symmetry taint tracking, flat CSR
+  literal-arena `ConflictClauseStore` with separate lower/upper watch lists, GUB/relaxed
+  explanations, and `ConflictSwitches::objective_prop` exact objective-cutoff propagation,
+  fractional and root-cut lazy separation, epoch-indexed delta sync (`CutRevDelta`,
+  `ClauseRevDelta`, `EpochDeltaSync`), pre-incumbent parallel local subtree batching
+  (`MAX_LOCAL_NODES_PRE_INC = 5`), concurrent root LP racing and pre-frontier heuristic epochs,
+  fail-closed component incumbent reassembly on cancellation, cached-basis/dual/Farkas VIPR leaf
+  derivation (`CachedLpBasis`, `LeafHint`), root `Cutoff` basis/primal retention,
+  `load_basis_or_adapt` basis transfer, `BoundEvaluationPolicy::{Direct, OnDemand, SteeringOnly}`
+  and `NodeLp::solve_steered_primals`, and on-demand exact dual basis polishing
+  (`NodeLp::exact_dual_polish`).
 - **Formal & differential-oracle verification:** 5 TLC-checked TLA+ specifications under `specs/`,
   structure-aware `libFuzzer` targets, and bare-vs-maximal `differential_oracle` suites
   (`crates/milp-mip/tests/differential_oracle.rs`, `crates/milp/tests/differential_oracle.rs`)

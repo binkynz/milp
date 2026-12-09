@@ -80,6 +80,8 @@ impl VarBoundsIndex {
     fn build(env: &separate::SeparationEnv<'_>, bases: &[separate::BaseInequality]) -> Self {
         let mut raw: BTreeMap<(model_col::Id, graph::BinaryLiteral), VarBoundLink> =
             BTreeMap::new();
+        let mut base_lookup =
+            separate::SupportBaseLookup::new(env.model.problem.rows().len(), bases);
 
         let record_vub =
             |raw: &mut BTreeMap<(model_col::Id, graph::BinaryLiteral), VarBoundLink>,
@@ -310,7 +312,7 @@ impl VarBoundsIndex {
                             let mut rows = Vec::new();
                             if let Some(sr) = rec.support_row
                                 && let Some((sr_rows, sr_val)) =
-                                    separate::row_premises_from_support(env, bases, sr, &[lit])
+                                    base_lookup.row_premises_from_support(env, sr, &[lit])
                                 && let Some(joined) =
                                     separate::join_validity(scope, sr_val, env.scope.lineage)
                             {
@@ -365,7 +367,7 @@ impl VarBoundsIndex {
                             let mut rows = Vec::new();
                             if let Some(sr) = rec.support_row
                                 && let Some((sr_rows, sr_val)) =
-                                    separate::row_premises_from_support(env, bases, sr, &[lit])
+                                    base_lookup.row_premises_from_support(env, sr, &[lit])
                                 && let Some(joined) =
                                     separate::join_validity(scope, sr_val, env.scope.lineage)
                             {
