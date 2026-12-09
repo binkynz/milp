@@ -451,7 +451,7 @@ fn commit_pair(
         obj.remove_col(col_slot);
     }
     if let Some(entry) = working.columns.costs.get_mut(c_idx) {
-        *entry = objective::Cost::Unset;
+        *entry = objective::LexCostProfile::ZeroAll;
     }
     let head_id = column::Id::new(head_slot);
     let col_id = column::Id::new(col_slot);

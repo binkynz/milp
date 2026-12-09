@@ -1,29 +1,36 @@
 //! Replay verification of terminal presolve contradictions and shared working-state helpers.
 
+use std::collections::BTreeSet;
+
 use milp_core::model::column;
 use milp_core::{clock, domain};
 
-use crate::clique::{self, bounds};
+use crate::clique::bounds;
+use crate::pass::dominated;
 use crate::replay::probe;
 use crate::working::{canonical, probe as working_probe, row as working_row, strengthen};
 use crate::{implied, outcome, scheduler};
 
-pub(super) const REPLAY_CLIQUE_CAP: usize = 32_768;
+pub(super) struct ReplayState {
+    pub(super) rows: Vec<working_row::Row>,
+    pub(super) by_column: Vec<Vec<(u32, i64)>>,
+    pub(super) boxes: Vec<domain::Bounds>,
+    pub(super) opens: Vec<working_row::Open>,
+    pub(super) kinds: Vec<column::Integrality>,
+    pub(super) cliques: probe::ReplayCliqueIndex,
+}
 
 pub(super) fn verify_contradiction(
-    rows: &[working_row::Row],
-    by_column: &[Vec<(u32, i64)>],
-    boxes: &[domain::Bounds],
-    opens: &[working_row::Open],
-    kinds: &[column::Integrality],
+    state: &mut ReplayState,
     contradiction: &outcome::Contradiction,
 ) -> bool {
     match contradiction {
         outcome::Contradiction::Row(row_id) => {
-            let Some(listed) = rows.get(row_id.slot()) else {
+            let Some(listed) = state.rows.get(row_id.slot()) else {
                 return false;
             };
-            let Some(span) = working_row::Span::over(listed.terms(), boxes, opens) else {
+            let Some(span) = working_row::Span::over(listed.terms(), &state.boxes, &state.opens)
+            else {
                 return false;
             };
             let (open_lo, open_hi) = span.open();
@@ -35,65 +42,69 @@ pub(super) fn verify_contradiction(
                     .is_some_and(|u| open_lo == 0 && span.least() > u)
         }
         outcome::Contradiction::CliqueRow { row, witness: _ } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-            let Some(table) = clique::CliqueTable::extract(
-                probe::live_row_slices(rows),
-                col_view,
-                REPLAY_CLIQUE_CAP,
-                None,
-                None,
-            ) else {
+            let terms = listed.terms();
+            let row_lower = listed.lower();
+            let row_upper = listed.upper();
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            let Some(table) = state.cliques.get_or_update(&state.rows, col_view) else {
                 return false;
             };
             let allow = |_: usize, w: u32| w != row.get();
             let (c_lo, c_hi, _, _) = bounds::row_clique_bounds_filtered(
-                &table,
-                listed.terms(),
+                table,
+                terms,
                 col_view,
                 bounds::EvalColumnMode::All,
                 &allow,
             );
-            listed.lower().is_some_and(|l| c_hi.is_some_and(|m| m < l))
-                || listed.upper().is_some_and(|u| c_lo.is_some_and(|m| m > u))
+            row_lower.is_some_and(|l| c_hi.is_some_and(|m| m < l))
+                || row_upper.is_some_and(|u| c_lo.is_some_and(|m| m > u))
         }
         outcome::Contradiction::Column { column, row } => {
-            let Some(listed) = rows.get(row.slot()) else {
-                return false;
-            };
-            let Some(span) = working_row::Span::over(listed.terms(), boxes, opens) else {
-                return false;
-            };
-            let Some(coeff) = listed
-                .terms()
-                .iter()
-                .find(|&&(c, _)| c == column.get())
-                .map(|&(_, a)| a)
-            else {
-                return false;
-            };
             let (Some(&b), Some(&o), Some(&k)) = (
-                boxes.get(column.slot()),
-                opens.get(column.slot()),
-                kinds.get(column.slot()),
+                state.boxes.get(column.slot()),
+                state.opens.get(column.slot()),
+                state.kinds.get(column.slot()),
             ) else {
                 return false;
             };
-            let ded =
-                implied::Implied::of(&span, (listed.lower(), listed.upper()), coeff, (b, o), k);
-            if ded.into_iter().flatten().any(|(side, val)| match side {
-                domain::Side::Lower => !o.is_upper_open() && val > i128::from(b.upper()),
-                domain::Side::Upper => !o.is_lower_open() && val < i128::from(b.lower()),
-            }) {
-                return true;
+            if let Some(listed) = state.rows.get(row.slot())
+                && let Some(span) =
+                    working_row::Span::over(listed.terms(), &state.boxes, &state.opens)
+                && let Some(coeff) = listed
+                    .terms()
+                    .iter()
+                    .find(|&&(c, _)| c == column.get())
+                    .map(|&(_, a)| a)
+            {
+                let ded =
+                    implied::Implied::of(&span, (listed.lower(), listed.upper()), coeff, (b, o), k);
+                if ded.into_iter().flatten().any(|(side, val)| match side {
+                    domain::Side::Lower => !o.is_upper_open() && val > i128::from(b.upper()),
+                    domain::Side::Upper => !o.is_lower_open() && val < i128::from(b.lower()),
+                }) {
+                    return true;
+                }
             }
-            if strengthen::RowMath::is_unit_span_integer(column.slot(), boxes, opens, kinds) {
+            if strengthen::RowMath::is_unit_span_integer(
+                column.slot(),
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
+            ) {
                 let mut work_clock =
                     clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
                 let mut dummy_sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
-                let engine = working_probe::ProbeEngine::new(rows, by_column, boxes, opens, kinds);
+                let engine = working_probe::ProbeEngine::new(
+                    &state.rows,
+                    &state.by_column,
+                    &state.boxes,
+                    &state.opens,
+                    &state.kinds,
+                );
                 let o_lo =
                     engine.probe_branch(column.get(), b.lower(), 1_024, &mut dummy_sched, None);
                 let o_hi =
@@ -116,21 +127,13 @@ pub(super) fn verify_contradiction(
             witness,
         } => {
             verify_contradiction(
-                rows,
-                by_column,
-                boxes,
-                opens,
-                kinds,
+                state,
                 &outcome::Contradiction::CliqueRow {
                     row: *row,
                     witness: *witness,
                 },
             ) || verify_contradiction(
-                rows,
-                by_column,
-                boxes,
-                opens,
-                kinds,
+                state,
                 &outcome::Contradiction::Column {
                     column: *column,
                     row: *row,
@@ -138,10 +141,10 @@ pub(super) fn verify_contradiction(
             )
         }
         outcome::Contradiction::RowDivisor { row, .. } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
             matches!(
                 strengthen::RowMath::scale_row(
                     listed.terms(),
@@ -153,18 +156,103 @@ pub(super) fn verify_contradiction(
             )
         }
         outcome::Contradiction::ParallelRows { first, second } => {
-            let (Some(r1), Some(r2)) = (rows.get(first.slot()), rows.get(second.slot())) else {
+            let (Some(r1), Some(r2)) =
+                (state.rows.get(first.slot()), state.rows.get(second.slot()))
+            else {
                 return false;
             };
             canonical::Canonical::parallel_conflict(
                 (r1.terms(), r1.lower(), r1.upper()),
                 (r2.terms(), r2.lower(), r2.upper()),
-                boxes,
-                opens,
-                kinds,
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
             )
         }
     }
+}
+
+pub(super) fn verify_dominated_fix(state: &ReplayState, column: column::Id, value: i64) -> bool {
+    let col_i = column.get();
+    let c_i = column.slot();
+    let (Some(&b_i), Some(&o_i), Some(&k_i)) = (
+        state.boxes.get(c_i),
+        state.opens.get(c_i),
+        state.kinds.get(c_i),
+    ) else {
+        return false;
+    };
+    let can_dec = !o_i.is_lower_open() && value == b_i.lower();
+    let can_inc = !o_i.is_upper_open() && value == b_i.upper();
+    if !can_dec && !can_inc {
+        return false;
+    }
+    let Some(inc_i) = state.by_column.get(c_i) else {
+        return false;
+    };
+    let mut partners = BTreeSet::new();
+    for &(row_slot, coeff_i) in inc_i {
+        if coeff_i == 0 {
+            continue;
+        }
+        let Ok(r_idx) = usize::try_from(row_slot) else {
+            continue;
+        };
+        let Some(listed) = state.rows.get(r_idx) else {
+            continue;
+        };
+        if listed.liveness() != working_row::Liveness::Live {
+            continue;
+        }
+        for &(col_j, coeff_j) in listed.terms() {
+            if col_j != col_i && coeff_j != 0 {
+                partners.insert(col_j);
+            }
+        }
+    }
+    for col_j in partners {
+        let Ok(c_j) = usize::try_from(col_j) else {
+            continue;
+        };
+        let (Some(&b_j), Some(&o_j), Some(&k_j)) = (
+            state.boxes.get(c_j),
+            state.opens.get(c_j),
+            state.kinds.get(c_j),
+        ) else {
+            continue;
+        };
+        if (o_j.both_bounded() && b_j.is_fixed())
+            || (k_i == column::Integrality::Continuous && k_j == column::Integrality::Integer)
+        {
+            continue;
+        }
+        if can_dec
+            && o_j.is_upper_open()
+            && dominated::shift_dominates(
+                &state.rows,
+                &state.by_column,
+                col_i,
+                col_j,
+                dominated::ShiftDirection::DecreaseFirst,
+            )
+        {
+            return true;
+        }
+        if can_inc
+            && o_j.is_lower_open()
+            && dominated::shift_dominates(
+                &state.rows,
+                &state.by_column,
+                col_i,
+                col_j,
+                dominated::ShiftDirection::IncreaseFirst,
+            )
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -497,4 +585,67 @@ pub(super) fn build_incidence(rows: &[working_row::Row], num_cols: usize) -> Vec
     }
 
     by_column
+}
+
+pub(super) fn remove_row_from_incidence(
+    by_column: &mut [Vec<(u32, i64)>],
+    row_slot: u32,
+    terms: &[(u32, i64)],
+) {
+    for &(col_slot, _) in terms {
+        if let Ok(c_idx) = usize::try_from(col_slot)
+            && let Some(bucket) = by_column.get_mut(c_idx)
+        {
+            bucket.retain(|&(r, _)| r != row_slot);
+        }
+    }
+}
+
+pub(super) fn update_row_coeff_in_incidence(
+    by_column: &mut [Vec<(u32, i64)>],
+    row_slot: u32,
+    col_slot: u32,
+    new_coeff: i64,
+) {
+    if let Ok(c_idx) = usize::try_from(col_slot)
+        && let Some(bucket) = by_column.get_mut(c_idx)
+        && let Ok(pos) = bucket.binary_search_by_key(&row_slot, |&(r, _)| r)
+        && let Some(entry) = bucket.get_mut(pos)
+    {
+        entry.1 = new_coeff;
+    }
+}
+
+pub(super) fn rewrite_row_incidence(
+    by_column: &mut [Vec<(u32, i64)>],
+    row_slot: u32,
+    old_terms: &[(u32, i64)],
+    new_terms: &[(u32, i64)],
+) {
+    let mut sorted_new: Vec<u32> = new_terms.iter().map(|&(c, _)| c).collect();
+    sorted_new.sort_unstable();
+    for &(col_slot, _) in old_terms {
+        if sorted_new.binary_search(&col_slot).is_ok() {
+            continue;
+        }
+        if let Ok(c_idx) = usize::try_from(col_slot)
+            && let Some(bucket) = by_column.get_mut(c_idx)
+        {
+            bucket.retain(|&(r, _)| r != row_slot);
+        }
+    }
+    for &(col_slot, coeff) in new_terms {
+        if let Ok(c_idx) = usize::try_from(col_slot)
+            && let Some(bucket) = by_column.get_mut(c_idx)
+        {
+            match bucket.binary_search_by_key(&row_slot, |&(r, _)| r) {
+                Ok(pos) => {
+                    if let Some(entry) = bucket.get_mut(pos) {
+                        entry.1 = coeff;
+                    }
+                }
+                Err(pos) => bucket.insert(pos, (row_slot, coeff)),
+            }
+        }
+    }
 }

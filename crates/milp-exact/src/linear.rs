@@ -2,11 +2,11 @@
 //!
 //! Combines p-adic lifting and Wang rational reconstruction ([`crate::dixon`]) with a
 //! deterministic, work-bounded sparse Markowitz Gaussian elimination fallback over [`BigRational`].
-//! Unlimited calls attempt p-adic lifting first (clearing per-row denominators when given
-//! rational coefficients) and fall back cleanly when the matrix is singular modulo both
-//! `2^61 - 1` and `2^61 - 31` or lifting exceeds its Hadamard step budget, while step-limited
-//! calls enforce exact deterministic 64-bit word-operation bounds and cooperative atomic
-//! cancellation.
+//! Unlimited calls (and explicit [`DixonPolicy::AlwaysFirst`] calls) attempt p-adic lifting
+//! first (clearing per-row denominators when given rational coefficients) and fall back cleanly
+//! when the matrix is singular modulo both `2^61 - 1` and `2^61 - 31` or lifting exceeds its
+//! Hadamard step budget, while step-limited fallback enforces exact deterministic 64-bit
+//! word-operation bounds and cooperative atomic cancellation.
 //!
 //! # References
 //!
@@ -35,6 +35,19 @@ pub enum Limit {
     Unlimited,
     /// Caps sparse Markowitz elimination at the given 64-bit word-operation count.
     Steps(u64),
+}
+
+/// Policy controlling whether bounded deterministic p-adic Dixon lifting is attempted prior to
+/// sparse Markowitz fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DixonPolicy {
+    /// Attempt p-adic Dixon lifting only when the fallback limit is [`Limit::Unlimited`].
+    #[default]
+    UnlimitedOnly,
+    /// Always attempt bounded multi-prime p-adic Dixon lifting first, falling back to sparse
+    /// Markowitz elimination under `limit` only on singularity or step-cap exhaustion.
+    AlwaysFirst,
 }
 
 /// Solution returned by the exact sparse linear solver paired with fallback work spent.
@@ -191,12 +204,25 @@ pub fn solve_rational(
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<SolveResult<BTreeMap<usize, BigRational>>> {
+    solve_rational_with(equations, DixonPolicy::UnlimitedOnly, limit, abort)
+}
+
+/// Solves a sparse rational linear system using `dixon` policy before falling back to sparse
+/// Markowitz elimination under `limit`, returning a map from unknown key to exact [`BigRational`].
+pub fn solve_rational_with(
+    equations: Vec<RationalEquation>,
+    dixon: DixonPolicy,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<BTreeMap<usize, BigRational>>> {
     if is_aborted(abort) {
         return None;
     }
-    if limit == Limit::Unlimited
-        && let Some((nums, common_den)) = try_dixon_rational(&equations)
-    {
+    let try_dixon = match dixon {
+        DixonPolicy::UnlimitedOnly => limit == Limit::Unlimited,
+        DixonPolicy::AlwaysFirst => true,
+    };
+    if try_dixon && let Some((nums, common_den)) = try_dixon_rational(&equations) {
         let keys: Vec<usize> = nums.keys().copied().collect();
         let num_vec: Vec<BigInt> = nums.into_values().collect();
         let rat_vec = rational::Rational::to_rationals(&num_vec, &common_den);
@@ -223,12 +249,25 @@ pub fn solve_rational_scaled(
     limit: Limit,
     abort: Option<&AtomicBool>,
 ) -> Option<SolveResult<(BTreeMap<usize, BigInt>, BigInt)>> {
+    solve_rational_scaled_with(equations, DixonPolicy::UnlimitedOnly, limit, abort)
+}
+
+/// Solves a sparse rational linear system using `dixon` policy before falling back to sparse
+/// Markowitz elimination under `limit`, returning `(numerators_by_key, common_denominator)`.
+pub fn solve_rational_scaled_with(
+    equations: Vec<RationalEquation>,
+    dixon: DixonPolicy,
+    limit: Limit,
+    abort: Option<&AtomicBool>,
+) -> Option<SolveResult<(BTreeMap<usize, BigInt>, BigInt)>> {
     if is_aborted(abort) {
         return None;
     }
-    if limit == Limit::Unlimited
-        && let Some(solution) = try_dixon_rational(&equations)
-    {
+    let try_dixon = match dixon {
+        DixonPolicy::UnlimitedOnly => limit == Limit::Unlimited,
+        DixonPolicy::AlwaysFirst => true,
+    };
+    if try_dixon && let Some(solution) = try_dixon_rational(&equations) {
         return Some(SolveResult {
             solution,
             markowitz_ops: 0,
@@ -939,6 +978,83 @@ mod tests {
         assert_eq!(
             linear::solve_rational(singular_eqs, linear::Limit::Unlimited, None),
             None
+        );
+    }
+
+    #[test]
+    fn dixon_always_first_solves_under_step_cap_and_falls_back_on_dual_prime_singularity() {
+        let eqs = vec![
+            (
+                BTreeMap::from([(10, rat(1, 2)), (20, rat(1, 3))]),
+                rat(5, 6),
+            ),
+            (
+                BTreeMap::from([(10, rat(3, 4)), (20, rat(-1, 2))]),
+                rat(1, 4),
+            ),
+        ];
+        // Even with Steps(0), DixonPolicy::AlwaysFirst reconstructs exact solution with 0 Markowitz ops.
+        let solved = linear::solve_rational_with(
+            eqs.clone(),
+            linear::DixonPolicy::AlwaysFirst,
+            linear::Limit::Steps(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(solved.markowitz_ops, 0);
+        assert_eq!(solved.solution.get(&10), Some(&rat(1, 1)));
+        assert_eq!(solved.solution.get(&20), Some(&rat(1, 1)));
+
+        let scaled = linear::solve_rational_scaled_with(
+            eqs,
+            linear::DixonPolicy::AlwaysFirst,
+            linear::Limit::Steps(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(scaled.markowitz_ops, 0);
+        assert_eq!(scaled.solution.0.get(&10), Some(&BigInt::from(1)));
+        assert_eq!(scaled.solution.0.get(&20), Some(&BigInt::from(1)));
+        assert_eq!(scaled.solution.1, BigInt::from(1));
+
+        // Dual-prime singular system falls back to step-limited Markowitz cleanly.
+        let p1 = BigInt::from(dixon::PRIME);
+        let p2 = BigInt::from(dixon::SECONDARY_PRIME);
+        let both_eqs = vec![
+            (
+                BTreeMap::from([(0, BigRational::from_integer(p1.clone()))]),
+                rat(3, 1),
+            ),
+            (
+                BTreeMap::from([(0, rat(1, 1)), (1, BigRational::from_integer(p2.clone()))]),
+                rat(2, 1),
+            ),
+        ];
+        assert_eq!(
+            linear::solve_rational_scaled_with(
+                both_eqs.clone(),
+                linear::DixonPolicy::AlwaysFirst,
+                linear::Limit::Steps(1),
+                None,
+            ),
+            None
+        );
+        let fallback = linear::solve_rational_scaled_with(
+            both_eqs,
+            linear::DixonPolicy::AlwaysFirst,
+            linear::Limit::Steps(1_000),
+            None,
+        )
+        .unwrap();
+        assert!(fallback.markowitz_ops > 0);
+        let (nums, den) = fallback.solution;
+        assert_eq!(
+            BigRational::new(nums.get(&0).unwrap().clone(), den.clone()),
+            BigRational::new(BigInt::from(3), p1.clone())
+        );
+        assert_eq!(
+            BigRational::new(nums.get(&1).unwrap().clone(), den),
+            BigRational::new(&p1 * 2_i64 - 3_i64, &p1 * &p2)
         );
     }
 

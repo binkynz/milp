@@ -13,7 +13,7 @@ use crate::working::{row as working_row, strengthen};
 
 const DEFAULT_EDGE_LIMIT: usize = 250_000;
 const CLIQUE_PAIRWISE_LIMIT: usize = 32;
-const MAX_BUCKET_EDGES: usize = 64;
+const MAX_BUCKET_EDGES: usize = 256;
 
 /// Controls whether binary cliques are expanded into pairwise implications when building the graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,25 +121,49 @@ impl ImplicationGraph {
         to: clique::Literal,
         witness: Witness,
     ) {
-        if self.edge_count >= self.edge_limit || from == to {
+        if from == to {
             return;
         }
-        if let Some(idx) = from.index()
-            && let Some(bucket) = self.edges.get_mut(idx)
-            && bucket.len() < MAX_BUCKET_EDGES
-            && !bucket.iter().any(|&(dest, _)| dest == to)
+        let (Some(idx), Some(idx_c)) = (from.index(), to.negated().index()) else {
+            return;
+        };
+        let contra_to = from.negated();
+        let need_fwd = self
+            .edges
+            .get(idx)
+            .is_some_and(|bucket| !bucket.iter().any(|&(dest, _)| dest == to));
+        let same_pair = idx == idx_c && to == contra_to;
+        let need_rev = !same_pair
+            && self
+                .edges
+                .get(idx_c)
+                .is_some_and(|bucket| !bucket.iter().any(|&(dest, _)| dest == contra_to));
+        let added = usize::from(need_fwd).saturating_add(usize::from(need_rev));
+        if added == 0 || self.edge_count.saturating_add(added) > self.edge_limit {
+            return;
+        }
+        if need_fwd
+            && self
+                .edges
+                .get(idx)
+                .is_none_or(|bucket| bucket.len() >= MAX_BUCKET_EDGES)
         {
+            return;
+        }
+        if need_rev
+            && self
+                .edges
+                .get(idx_c)
+                .is_none_or(|bucket| bucket.len() >= MAX_BUCKET_EDGES)
+        {
+            return;
+        }
+        if need_fwd && let Some(bucket) = self.edges.get_mut(idx) {
             bucket.push((to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
         }
-        // Always add contrapositive `~to => ~from`.
-        if self.edge_count < self.edge_limit
-            && let Some(idx_c) = to.negated().index()
-            && let Some(bucket_c) = self.edges.get_mut(idx_c)
-            && bucket_c.len() < MAX_BUCKET_EDGES
-            && !bucket_c.iter().any(|&(dest, _)| dest == from.negated())
-        {
-            bucket_c.push((from.negated(), witness));
+        if need_rev && let Some(bucket_c) = self.edges.get_mut(idx_c) {
+            bucket_c.push((contra_to, witness));
             self.edge_count = self.edge_count.saturating_add(1);
         }
     }

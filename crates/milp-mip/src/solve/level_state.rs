@@ -5,14 +5,16 @@ use std::sync::Arc;
 
 #[cfg(feature = "vipr")]
 use milp_core::invariant;
-use milp_core::model::{level, problem};
+use milp_core::model::{column, level, problem};
 use milp_core::row_origin;
 use milp_core::space::{acceptor, validity};
 use milp_core::{certificate, clock, domain};
 use milp_cuts::{cut, pool};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, structure, symmetry as lp_symmetry};
-use milp_presolve::{outcome as presolve_outcome, postsolve, primal, scheduler as presolve_sched};
+use milp_presolve::{
+    outcome as presolve_outcome, postsolve, primal, record, scheduler as presolve_sched,
+};
 
 use crate::config::{self, types};
 use crate::metrics;
@@ -125,6 +127,7 @@ pub(crate) struct LevelRootWarm {
     pub basis: Option<basis::BasisSnapshot>,
     pub crossover: Option<basis::CrossoverSnapshot>,
     pub reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+    pub optimal_face_rcs: Option<reduced_costs::SafeReducedCostTable>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,6 +327,18 @@ pub(crate) fn record_root_reduced_costs(
     let Some(sb) = safe_bound else {
         return;
     };
+    let active_level = st.shared.ctx.objective.active_level;
+    let position = st.shared.ctx.objective.cutoff_config.position;
+    let mut no_level_scoped_fixings = position == level::Position::Last
+        || (st.scheduler.generation == 0
+            && st
+                .shared
+                .state
+                .tree
+                .global_fixings
+                .iter()
+                .all(|f| f.validity.reach() != validity::Reach::Level(active_level)));
+
     let mut effective_fixings = st.shared.state.tree.global_fixings.clone();
     if let Some(slot_arc) = runner.slots.first() {
         let slot = slot_arc
@@ -332,6 +347,9 @@ pub(crate) fn record_root_reduced_costs(
         let validity = st.shared.ctx.objective.base_validity;
         for entry in slot.state.relaxation.trail.entries() {
             if entry.depth == 0 {
+                if entry.validity.reach() == validity::Reach::Level(active_level) {
+                    no_level_scoped_fixings = false;
+                }
                 effective_fixings.push(reduced_costs::GlobalFixing::new(
                     entry.column,
                     entry.side,
@@ -358,7 +376,7 @@ pub(crate) fn record_root_reduced_costs(
         }
     }
     let Some(table) = reduced_costs::SafeReducedCostTable::from_root_outcome(
-        st.shared.ctx.objective.active_level,
+        active_level,
         &st.shared.ctx.problems.problem,
         st.shared.ctx.objective.cutoff_config,
         st.shared.ctx.objective.base_validity,
@@ -368,6 +386,17 @@ pub(crate) fn record_root_reduced_costs(
     ) else {
         return;
     };
+    if no_level_scoped_fixings {
+        let should_update_face = st
+            .root
+            .warm
+            .optimal_face_rcs
+            .as_ref()
+            .is_none_or(|cur| table.raw_lp_lb() >= cur.raw_lp_lb());
+        if should_update_face {
+            st.root.warm.optimal_face_rcs = Some(table.clone());
+        }
+    }
     let should_replace = st
         .root
         .warm
@@ -497,16 +526,246 @@ pub(crate) fn assemble_result(
 }
 
 pub(crate) fn populate_optimal_face_fixings(st: &LevelState, res: &mut solve::LevelResult) {
-    if res.verdict == solve::LevelVerdict::Optimal
-        && st.shared.ctx.problems.postsolve.is_identity()
-        && let (Some(inc), Some(rc_table)) = (
-            res.witnesses.incumbent.as_ref(),
-            st.root.warm.reduced_costs.as_ref(),
-        )
-    {
-        res.witnesses.warm_start.optimal_face_fixings =
-            rc_table.exact_zero_gap_fixings(&inc.candidate.active_value);
+    if res.verdict != solve::LevelVerdict::Optimal {
+        return;
     }
+    if st.shared.ctx.objective.cutoff_config.position == level::Position::Earlier
+        && st.scheduler.generation > 0
+    {
+        return;
+    }
+    let Some(inc) = res.witnesses.incumbent.as_ref() else {
+        return;
+    };
+
+    let orig_prob = &st.shared.ctx.problems.original_problem;
+    let red_prob = &st.shared.ctx.problems.problem;
+    let post = &st.shared.ctx.problems.postsolve;
+    let mut raw_fixings: Vec<(column::Id, domain::Side, i64)> = Vec::new();
+
+    if !post.is_identity() {
+        collect_presolve_face_fixings(orig_prob, red_prob, post, &mut raw_fixings);
+    }
+
+    if let Some(rc_table) = st.root.warm.optimal_face_rcs.as_ref() {
+        let red_fixings = rc_table.exact_optimal_face_fixings(&inc.candidate.active_value);
+        for (red_col, side, val) in red_fixings {
+            if post.is_identity() {
+                if orig_prob
+                    .columns()
+                    .get(red_col)
+                    .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                {
+                    raw_fixings.push((red_col, side, val));
+                }
+            } else if post.stands(red_col) {
+                invert_extreme_merged_run(orig_prob, post, red_col, side, val, &mut raw_fixings);
+            } else if let Some(orig_col) = post.original(red_col)
+                && post.status(orig_col) == Some(postsolve::Fate::Kept(red_col))
+                && orig_prob
+                    .columns()
+                    .get(orig_col)
+                    .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+            {
+                raw_fixings.push((orig_col, side, val));
+            }
+        }
+    }
+
+    res.witnesses.warm_start.optimal_face_fixings =
+        canonicalize_optimal_face_fixings(orig_prob, raw_fixings);
+}
+
+fn has_non_sound_fixing(post: &postsolve::Postsolve, target: column::Id) -> bool {
+    post.records().iter().any(|rec| {
+        matches!(
+            rec,
+            record::Record::Fixed {
+                column,
+                fixing: record::Fixing::Dominated
+                    | record::Fixing::Dual
+                    | record::Fixing::Chosen,
+                ..
+            } if *column == target
+        )
+    })
+}
+
+fn collect_presolve_face_fixings(
+    orig_prob: &problem::MipProblem,
+    red_prob: &problem::MipProblem,
+    post: &postsolve::Postsolve,
+    out: &mut Vec<(column::Id, domain::Side, i64)>,
+) {
+    let mut checked_heads = Vec::new();
+    for (orig_col, orig_spec) in orig_prob.columns().iter() {
+        if orig_spec.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        match post.status(orig_col) {
+            Some(postsolve::Fate::Fixed {
+                value,
+                fixing: record::Fixing::Forced | record::Fixing::Probed,
+            }) => {
+                out.push((orig_col, domain::Side::Lower, value));
+                out.push((orig_col, domain::Side::Upper, value));
+            }
+            Some(postsolve::Fate::Kept(red_col)) if !post.stands(red_col) => {
+                if let Some(red_spec) = red_prob.columns().get(red_col)
+                    && let Some(r_box) = red_spec.finite()
+                    && r_box.is_fixed()
+                    && !has_non_sound_fixing(post, orig_col)
+                {
+                    let v = r_box.lower();
+                    out.push((orig_col, domain::Side::Lower, v));
+                    out.push((orig_col, domain::Side::Upper, v));
+                }
+            }
+            Some(postsolve::Fate::Kept(red_col)) if post.stands(red_col) => {
+                checked_heads.push(red_col);
+            }
+            Some(postsolve::Fate::Merged { into, .. }) => {
+                checked_heads.push(into);
+            }
+            _ => {}
+        }
+    }
+
+    checked_heads.sort_unstable();
+    checked_heads.dedup();
+    for red_head in checked_heads {
+        let members = post.members(red_head);
+        if members.iter().any(|&(m, _)| has_non_sound_fixing(post, m)) {
+            continue;
+        }
+        if let Some(head_spec) = red_prob.columns().get(red_head)
+            && let Some(h_box) = head_spec.finite()
+        {
+            if h_box.upper() == 0 {
+                invert_extreme_merged_run(orig_prob, post, red_head, domain::Side::Upper, 0, out);
+            }
+            if h_box.lower() > 0 {
+                invert_extreme_merged_run(
+                    orig_prob,
+                    post,
+                    red_head,
+                    domain::Side::Lower,
+                    h_box.lower(),
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn invert_extreme_merged_run(
+    orig_prob: &problem::MipProblem,
+    post: &postsolve::Postsolve,
+    red_col: column::Id,
+    side: domain::Side,
+    val: i64,
+    out: &mut Vec<(column::Id, domain::Side, i64)>,
+) {
+    let members = post.members(red_col);
+    if members.is_empty() {
+        return;
+    }
+    let mut sum_upper: i128 = 0;
+    for &(orig_m, opt_u) in &members {
+        let Some(u) = opt_u else {
+            return;
+        };
+        if u <= 0 {
+            return;
+        }
+        let Some(orig_spec) = orig_prob.columns().get(orig_m) else {
+            return;
+        };
+        if orig_spec.integrality() != column::Integrality::Integer {
+            return;
+        }
+        let Some(next) = sum_upper.checked_add(i128::from(u)) else {
+            return;
+        };
+        sum_upper = next;
+    }
+
+    match side {
+        domain::Side::Upper if val == 0 => {
+            let all_nonneg = members.iter().all(|&(orig_m, _)| {
+                orig_prob
+                    .columns()
+                    .get(orig_m)
+                    .and_then(|c| c.finite())
+                    .is_some_and(|b| b.lower() == 0)
+            });
+            if all_nonneg {
+                for &(orig_m, _) in &members {
+                    out.push((orig_m, domain::Side::Lower, 0));
+                    out.push((orig_m, domain::Side::Upper, 0));
+                }
+            }
+        }
+        domain::Side::Lower if i128::from(val) == sum_upper => {
+            let all_bounded = members.iter().all(|&(orig_m, opt_u)| {
+                opt_u.is_some_and(|u| {
+                    orig_prob
+                        .columns()
+                        .get(orig_m)
+                        .and_then(|c| c.finite())
+                        .is_some_and(|b| b.lower() == 0 && b.upper() == u)
+                })
+            });
+            if all_bounded {
+                for &(orig_m, opt_u) in &members {
+                    if let Some(u) = opt_u {
+                        out.push((orig_m, domain::Side::Lower, u));
+                        out.push((orig_m, domain::Side::Upper, u));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonicalize_optimal_face_fixings(
+    orig_prob: &problem::MipProblem,
+    raw_fixings: Vec<(column::Id, domain::Side, i64)>,
+) -> Vec<(column::Id, domain::Side, i64)> {
+    let mut best: BTreeMap<(column::Id, domain::Side), i64> = BTreeMap::new();
+    for (col, side, val) in raw_fixings {
+        let Some(col_spec) = orig_prob.columns().get(col) else {
+            continue;
+        };
+        if col_spec.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let tightens = match side {
+            domain::Side::Lower => col_spec.lower().finite().is_none_or(|lo| val > lo),
+            domain::Side::Upper => col_spec.upper().finite().is_none_or(|hi| val < hi),
+        };
+        if !tightens {
+            continue;
+        }
+        let valid_against_other = match side {
+            domain::Side::Lower => col_spec.upper().finite().is_none_or(|hi| val <= hi),
+            domain::Side::Upper => col_spec.lower().finite().is_none_or(|lo| val >= lo),
+        };
+        if !valid_against_other {
+            continue;
+        }
+        best.entry((col, side))
+            .and_modify(|cur| match side {
+                domain::Side::Lower => *cur = (*cur).max(val),
+                domain::Side::Upper => *cur = (*cur).min(val),
+            })
+            .or_insert(val);
+    }
+
+    best.into_iter()
+        .map(|((col, side), val)| (col, side, val))
+        .collect()
 }
 
 #[cfg(feature = "vipr")]

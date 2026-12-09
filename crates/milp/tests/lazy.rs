@@ -701,3 +701,415 @@ fn lazy_cut_try_le_ge_eq_between_with_decimal_and_rational_in_real_solve() {
         vec![rat(41, 2)]
     );
 }
+
+#[test]
+fn root_cuts_fractional_lazy_separation_observes_fractional_points_and_cuts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct FractionalRootSeparator {
+        x: model::Var,
+        y: model::Var,
+        support: Vec<model::Var>,
+        observed_fractional: Arc<Mutex<Vec<(f64, f64)>>>,
+        cuts_emitted: Arc<AtomicUsize>,
+    }
+
+    impl lazy::LazyFamily for FractionalRootSeparator {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let xv = point.int_value(self.x).unwrap_or(0);
+            let yv = point.int_value(self.y).unwrap_or(0);
+            if xv + yv <= 1 {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(vec![lazy::LazyCut::le([(self.x, 1), (self.y, 1)], 1)])
+            }
+        }
+
+        fn separate(&self, point: &lazy::RelaxedPoint, out: &mut Vec<lazy::LazyCut>) {
+            let xv = point.value(self.x).unwrap_or(0.0);
+            let yv = point.value(self.y).unwrap_or(0.0);
+            let x_frac = (xv - xv.round()).abs() > 0.05;
+            let y_frac = (yv - yv.round()).abs() > 0.05;
+            if (x_frac || y_frac)
+                && let Ok(mut guard) = self.observed_fractional.lock()
+            {
+                guard.push((xv, yv));
+            }
+            if xv + yv > 1.0 + 1e-6 {
+                self.cuts_emitted.fetch_add(1, Ordering::Relaxed);
+                out.push(lazy::LazyCut::le([(self.x, 1), (self.y, 1)], 1));
+            }
+        }
+    }
+
+    for presolve in [options::Presolve::Enabled, options::Presolve::Disabled] {
+        let mut b = model::Builder::new();
+        let x = b.add_integer(0, 2).unwrap();
+        let y = b.add_integer(0, 2).unwrap();
+        // Coprime 2u + 3v <= 7, 3u + 2v <= 7 keeps root LP strictly fractional at (1.4, 1.4)
+        // even under full presolve, until separate_fractional emits x + y <= 1.
+        b.add_le([(x, 2), (y, 3)], 7).unwrap();
+        b.add_le([(x, 3), (y, 2)], 7).unwrap();
+        b.set_objective(model::Sense::Maximize, [(x, 10), (y, 11)])
+            .unwrap();
+
+        let observed_fractional = Arc::new(Mutex::new(Vec::new()));
+        let cuts_emitted = Arc::new(AtomicUsize::new(0));
+        b.add_lazy_family(FractionalRootSeparator {
+            x,
+            y,
+            support: vec![x, y],
+            observed_fractional: Arc::clone(&observed_fractional),
+            cuts_emitted: Arc::clone(&cuts_emitted),
+        })
+        .unwrap();
+
+        let mdl = b.build().unwrap();
+        let opts = options::Options::default().with_presolve(presolve);
+        let out = mdl.solve(&opts).unwrap();
+        assert_eq!(out.status(), solve::Status::Optimal);
+        assert_eq!(out.objective(), Some(&exact::Rational::from(11)));
+        let sol = out.solution().unwrap();
+        assert_eq!(sol.int_value(x), Some(0));
+        assert_eq!(sol.int_value(y), Some(1));
+        assert_eq!(
+            check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap(),
+            vec![exact::Rational::from(11)]
+        );
+        assert!(
+            !observed_fractional.lock().unwrap().is_empty(),
+            "expected separate() to see fractional root LP point with presolve={presolve:?}"
+        );
+        assert!(
+            cuts_emitted.load(Ordering::Relaxed) >= 1,
+            "expected separate() to emit fractional cut with presolve={presolve:?}"
+        );
+    }
+}
+
+#[test]
+fn root_cuts_captures_all_int_lazy_rejection_and_resolves_cleanly() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Optimal case (Presolve::Disabled + Presolve::Enabled):
+    //    - With Presolve::Disabled: 2x + 2y <= 3 gives fractional LP (1, 0.5, 1) -> root_cuts
+    //      separates x + y <= 1 -> step.all_int at (1, 0, 1) -> lazy check rejects -> lifts x + z <= 1.
+    //    - With Presolve::Enabled: 2u + 3v <= 7, 3u + 2v <= 7 (u,v in [0,2]) stays fractional
+    //      at (1.4, 1.4, 1) -> root_cuts cuts -> step.all_int -> lazy check rejects iteratively.
+    struct NoBothWithZ {
+        x: model::Var,
+        y: model::Var,
+        z: model::Var,
+        support: Vec<model::Var>,
+        checks: Arc<AtomicUsize>,
+    }
+
+    impl lazy::LazyFamily for NoBothWithZ {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::IntegralOnly
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            let xv = point.int_value(self.x).unwrap_or(0);
+            let yv = point.int_value(self.y).unwrap_or(0);
+            let zv = point.int_value(self.z).unwrap_or(0);
+            let mut cuts = Vec::new();
+            if xv + zv > 1 {
+                cuts.push(lazy::LazyCut::le([(self.x, 1), (self.z, 1)], 1));
+            }
+            if yv + zv > 1 {
+                cuts.push(lazy::LazyCut::le([(self.y, 1), (self.z, 1)], 1));
+            }
+            if cuts.is_empty() {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(cuts)
+            }
+        }
+    }
+
+    for presolve in [options::Presolve::Disabled, options::Presolve::Enabled] {
+        let mut b = model::Builder::new();
+        let x = b.add_binary().unwrap();
+        let y = b.add_binary().unwrap();
+        let z = b.add_binary().unwrap();
+        b.add_le([(x, 2), (y, 2)], 3).unwrap();
+        b.set_objective(model::Sense::Maximize, [(x, 6), (y, 4), (z, 5)])
+            .unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        b.add_lazy_family(NoBothWithZ {
+            x,
+            y,
+            z,
+            support: vec![x, y, z],
+            checks: Arc::clone(&checks),
+        })
+        .unwrap();
+        let mdl = b.build().unwrap();
+        let out = mdl
+            .solve(&options::Options::default().with_presolve(presolve))
+            .unwrap();
+        assert_eq!(out.status(), solve::Status::Optimal);
+        assert_eq!(out.objective(), Some(&exact::Rational::from(6)));
+        let sol = out.solution().unwrap();
+        assert_eq!(sol.int_value(x), Some(1));
+        assert_eq!(sol.int_value(y), Some(0));
+        assert_eq!(sol.int_value(z), Some(0));
+        assert!(checks.load(Ordering::Relaxed) >= 1);
+    }
+
+    // Multi-round step.all_int lazy rejection under full presolve (coprime fractional initial LP).
+    struct IterativeCutFamily {
+        u: model::Var,
+        v: model::Var,
+        z: model::Var,
+        support: Vec<model::Var>,
+        checks: Arc<AtomicUsize>,
+    }
+
+    impl lazy::LazyFamily for IterativeCutFamily {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::IntegralOnly
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            let uv = point.int_value(self.u).unwrap_or(0);
+            let vv = point.int_value(self.v).unwrap_or(0);
+            let zv = point.int_value(self.z).unwrap_or(0);
+            let mut cuts = Vec::new();
+            if uv + vv > 1 {
+                cuts.push(lazy::LazyCut::le([(self.u, 1), (self.v, 1)], 1));
+            }
+            if vv + zv > 1 {
+                cuts.push(lazy::LazyCut::le([(self.v, 1), (self.z, 1)], 1));
+            }
+            if cuts.is_empty() {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(cuts)
+            }
+        }
+    }
+
+    let mut b_iter = model::Builder::new();
+    let u = b_iter.add_integer(0, 2).unwrap();
+    let v = b_iter.add_integer(0, 2).unwrap();
+    let z = b_iter.add_binary().unwrap();
+    b_iter.add_le([(u, 2), (v, 3)], 7).unwrap();
+    b_iter.add_le([(u, 3), (v, 2)], 7).unwrap();
+    b_iter
+        .set_objective(model::Sense::Maximize, [(u, 10), (v, 11), (z, 5)])
+        .unwrap();
+    let iter_checks = Arc::new(AtomicUsize::new(0));
+    b_iter
+        .add_lazy_family(IterativeCutFamily {
+            u,
+            v,
+            z,
+            support: vec![u, v, z],
+            checks: Arc::clone(&iter_checks),
+        })
+        .unwrap();
+    let mdl_iter = b_iter.build().unwrap();
+    let out_iter = mdl_iter.solve(&options::Options::default()).unwrap();
+    assert_eq!(out_iter.status(), solve::Status::Optimal);
+    // (u=1, v=0, z=1) gives 10 + 0 + 5 = 15, vs (u=0, v=1, z=0) = 11.
+    assert_eq!(out_iter.objective(), Some(&exact::Rational::from(15)));
+    let sol_iter = out_iter.solution().unwrap();
+    assert_eq!(sol_iter.int_value(u), Some(1));
+    assert_eq!(sol_iter.int_value(v), Some(0));
+    assert_eq!(sol_iter.int_value(z), Some(1));
+    assert!(iter_checks.load(Ordering::Relaxed) >= 1);
+
+    // 2. Infeasible case: root_cuts turns LP all_int at (1, 0, 1), lazy cut x + y + z >= 3 is
+    //    contradicted by x + y <= 1, proving infeasibility cleanly inside run_root_cuts.
+    struct RequireAllThree {
+        x: model::Var,
+        y: model::Var,
+        z: model::Var,
+        support: Vec<model::Var>,
+    }
+
+    impl lazy::LazyFamily for RequireAllThree {
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let sum = point.int_value(self.x).unwrap_or(0)
+                + point.int_value(self.y).unwrap_or(0)
+                + point.int_value(self.z).unwrap_or(0);
+            if sum >= 3 {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(vec![lazy::LazyCut::ge(
+                    [(self.x, 1), (self.y, 1), (self.z, 1)],
+                    3,
+                )])
+            }
+        }
+    }
+
+    for presolve in [options::Presolve::Disabled, options::Presolve::Enabled] {
+        let mut b_inf = model::Builder::new();
+        let xi = b_inf.add_binary().unwrap();
+        let yi = b_inf.add_binary().unwrap();
+        let zi = b_inf.add_binary().unwrap();
+        b_inf.add_le([(xi, 2), (yi, 2)], 3).unwrap();
+        b_inf
+            .set_objective(model::Sense::Maximize, [(xi, 6), (yi, 4), (zi, 5)])
+            .unwrap();
+        b_inf
+            .add_lazy_family(RequireAllThree {
+                x: xi,
+                y: yi,
+                z: zi,
+                support: vec![xi, yi, zi],
+            })
+            .unwrap();
+        let out_inf = b_inf
+            .build()
+            .unwrap()
+            .solve(&options::Options::default().with_presolve(presolve))
+            .unwrap();
+        assert_eq!(out_inf.status(), solve::Status::Infeasible);
+    }
+}
+
+#[test]
+fn tree_cuts_fractional_lazy_separation_runs_in_branching_nodes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct TreeFractionalSep {
+        b0: model::Var,
+        x: model::Var,
+        y: model::Var,
+        support: Vec<model::Var>,
+        tree_frac_seen: Arc<Mutex<Vec<(f64, f64, f64)>>>,
+        cuts_emitted: Arc<AtomicUsize>,
+    }
+
+    impl lazy::LazyFamily for TreeFractionalSep {
+        fn capabilities(&self) -> lazy::Capabilities {
+            lazy::Capabilities::Fractional
+        }
+
+        fn support(&self) -> &[model::Var] {
+            &self.support
+        }
+
+        fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+            let xv = point.int_value(self.x).unwrap_or(0);
+            let yv = point.int_value(self.y).unwrap_or(0);
+            if xv + yv <= 1 {
+                lazy::LazyVerdict::Accept
+            } else {
+                lazy::LazyVerdict::Reject(vec![lazy::LazyCut::le([(self.x, 1), (self.y, 1)], 1)])
+            }
+        }
+
+        fn separate(&self, point: &lazy::RelaxedPoint, out: &mut Vec<lazy::LazyCut>) {
+            let b0v = point.value(self.b0).unwrap_or(0.0);
+            let xv = point.value(self.x).unwrap_or(0.0);
+            let yv = point.value(self.y).unwrap_or(0.0);
+            if b0v < 0.1
+                && xv > 0.05
+                && xv < 0.95
+                && yv > 0.05
+                && yv < 0.95
+                && let Ok(mut g) = self.tree_frac_seen.lock()
+            {
+                g.push((b0v, xv, yv));
+            }
+            if xv + yv > 1.0 + 1e-6 {
+                self.cuts_emitted.fetch_add(1, Ordering::Relaxed);
+                out.push(lazy::LazyCut::le([(self.x, 1), (self.y, 1)], 1));
+            }
+        }
+    }
+
+    // Build a problem where root LP prefers b0 = 1 (keeping x = y = 0 at root), while a non-tight
+    // multi-item knapsack forces >= 8 nodes to close b0 = 1 before branching into b0 = 0 where
+    // (x, y) becomes strictly fractional in tree_cuts.
+    let mut b = model::Builder::new();
+    let b0 = b.add_binary().unwrap();
+    let x = b.add_binary().unwrap();
+    let y = b.add_binary().unwrap();
+    let a = b.add_continuous(0, 1).unwrap();
+    // Odd weights modulo 4 (5, 9, 13, 17, 21, 25): no subset of <= 3 sums to >= 62? Wait: 17+21+25=63.
+    // Instead: weights [11, 13, 17, 19, 23, 29], cap 50 -> max integer sum < 50 (e.g. 29+19=48).
+    // Give b0 a requirement: 50*b0 <= sum w_i z_i where z_i in [0, 1] are integer vars with
+    // cap 50 on a single-row knapsack? Wait: use general integers z_i in [0, 3] with distinct
+    // weights [100, 101, 103, 107, 109, 113] and cap 250 -> integer max is 226 < 250!
+    // Because z_i in [0, 3], 250*b0 <= sum w_i z_i allows b0 = 1 at root LP (sum = 250) while no
+    // integer assignment reaches 250, forcing tree exploration before settling b0 = 0!
+    let weights = [100_i64, 101, 103, 107, 109, 113];
+    let zs: Vec<model::Var> = (0..weights.len())
+        .map(|_| b.add_integer(0, 3).unwrap())
+        .collect();
+    b.add_le(zs.iter().copied().zip(weights), 250).unwrap();
+    let mut b0_terms: Vec<(model::Var, i64)> = zs.iter().copied().zip(weights).collect();
+    b0_terms.push((b0, -250));
+    b.add_ge(b0_terms, 0).unwrap();
+
+    // When b0 = 1, x = 0 and y = 0; when b0 = 0, (x, y, a) has fractional relaxation (2/3, 2/3, 0).
+    b.add_le([(x, 1), (b0, 1)], 1).unwrap();
+    b.add_le([(y, 1), (b0, 1)], 1).unwrap();
+    b.add_le([(x, 3), (a, -1)], 2).unwrap();
+    b.add_le([(y, 3), (a, -1)], 2).unwrap();
+
+    let mut obj_terms: Vec<(model::Var, i64)> = zs.iter().copied().zip(weights).collect();
+    obj_terms.extend([(b0, 100), (x, 9), (y, 9), (a, -8)]);
+    b.set_objective(model::Sense::Maximize, obj_terms).unwrap();
+
+    let tree_frac_seen = Arc::new(Mutex::new(Vec::new()));
+    let cuts_emitted = Arc::new(AtomicUsize::new(0));
+    b.add_lazy_family(TreeFractionalSep {
+        b0,
+        x,
+        y,
+        support: vec![b0, x, y],
+        tree_frac_seen: Arc::clone(&tree_frac_seen),
+        cuts_emitted: Arc::clone(&cuts_emitted),
+    })
+    .unwrap();
+
+    let mdl = b.build().unwrap();
+    let out = mdl.solve(&options::Options::default()).unwrap();
+    assert_eq!(out.status(), solve::Status::Optimal);
+    // Max z sum is 113 * 2 = 226, b0 = 0, x + y = 1, a = 1 => 226 + 1 = 227.
+    assert_eq!(out.objective(), Some(&exact::Rational::from(227)));
+    let sol = out.solution().unwrap();
+    assert_eq!(sol.int_value(b0), Some(0));
+    assert_eq!(sol.int_value(x).unwrap() + sol.int_value(y).unwrap(), 1);
+    assert_eq!(
+        check::check_model(&mdl, sol, check::CheckMode::Integral).unwrap(),
+        vec![exact::Rational::from(227)]
+    );
+    assert!(
+        !tree_frac_seen.lock().unwrap().is_empty(),
+        "expected separate() to run on fractional tree node when b0 = 0"
+    );
+    assert!(cuts_emitted.load(Ordering::Relaxed) >= 1);
+}

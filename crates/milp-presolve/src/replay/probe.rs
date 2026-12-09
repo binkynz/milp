@@ -11,9 +11,110 @@ use crate::record;
 use crate::scheduler;
 use crate::working::{probe, row as working_row, strengthen};
 
-const REPLAY_CLIQUE_CAP: usize = 32_768;
+pub(super) const REPLAY_CLIQUE_CAP: usize = clique::MAX_CLIQUES;
 const REPLAY_MAX_PROBE_COLUMNS: usize = 512;
 const REPLAY_PROBE_STEP_CAP: u64 = 512;
+
+/// Lazy, dirty-tracked incremental clique table reused across replay verification steps.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplayCliqueIndex {
+    table: Option<clique::CliqueTable>,
+    dirty_bits: Vec<u64>,
+    dirty_queue: Vec<u32>,
+}
+
+impl ReplayCliqueIndex {
+    pub(crate) fn new(num_rows: usize) -> Self {
+        Self {
+            table: None,
+            dirty_bits: vec![0; num_rows.div_ceil(64)],
+            dirty_queue: Vec::new(),
+        }
+    }
+
+    pub(crate) fn mark_row(&mut self, row_slot: u32) {
+        if self.table.is_none() {
+            return;
+        }
+        let Ok(idx) = usize::try_from(row_slot) else {
+            return;
+        };
+        let word = idx / 64;
+        let mask = 1_u64 << (idx % 64);
+        if word >= self.dirty_bits.len() {
+            self.dirty_bits.resize(word.saturating_add(1), 0);
+        }
+        if let Some(slot) = self.dirty_bits.get_mut(word)
+            && (*slot & mask) == 0
+        {
+            *slot |= mask;
+            self.dirty_queue.push(row_slot);
+        }
+    }
+
+    pub(crate) fn mark_column(&mut self, col_slot: usize, by_column: &[Vec<(u32, i64)>]) {
+        if self.table.is_none() {
+            return;
+        }
+        let Some(inc) = by_column.get(col_slot) else {
+            return;
+        };
+        for &(row_slot, coeff) in inc {
+            if coeff != 0 {
+                self.mark_row(row_slot);
+            }
+        }
+    }
+
+    fn take_dirty_sorted(&mut self) -> Vec<u32> {
+        let mut dirty = std::mem::take(&mut self.dirty_queue);
+        for &r in &dirty {
+            if let Ok(idx) = usize::try_from(r)
+                && let Some(slot) = self.dirty_bits.get_mut(idx / 64)
+            {
+                *slot &= !(1_u64 << (idx % 64));
+            }
+        }
+        dirty.sort_unstable();
+
+        dirty
+    }
+
+    pub(crate) fn get_or_update(
+        &mut self,
+        rows: &[working_row::Row],
+        col_view: working_row::ColumnView<'_>,
+    ) -> Option<&clique::CliqueTable> {
+        if self.table.is_none() {
+            self.table = clique::CliqueTable::extract(
+                live_row_slices(rows),
+                col_view,
+                REPLAY_CLIQUE_CAP,
+                None,
+                None,
+            );
+            return self.table.as_ref();
+        }
+        if !self.dirty_queue.is_empty() {
+            let dirty = self.take_dirty_sorted();
+            let refreshed = self
+                .table
+                .as_mut()
+                .is_some_and(|table| table.refresh_rows(&dirty, rows, col_view, REPLAY_CLIQUE_CAP));
+            if !refreshed {
+                self.table = clique::CliqueTable::extract(
+                    live_row_slices(rows),
+                    col_view,
+                    REPLAY_CLIQUE_CAP,
+                    None,
+                    None,
+                );
+            }
+        }
+
+        self.table.as_ref()
+    }
+}
 
 pub(crate) fn live_row_slices<'a>(
     rows: &'a [working_row::Row],
@@ -118,8 +219,8 @@ pub(crate) fn verify_probed_fix(
     boxes: &[domain::Bounds],
     opens: &[working_row::Open],
     kinds: &[column::Integrality],
-    col_id: column::Id,
-    value: i64,
+    cliques_idx: &mut ReplayCliqueIndex,
+    (col_id, value): (column::Id, i64),
 ) -> bool {
     let idx = col_id.slot();
     if !strengthen::RowMath::is_unit_span_integer(idx, boxes, opens, kinds) {
@@ -148,17 +249,11 @@ pub(crate) fn verify_probed_fix(
 
     // Also allow SCC forced implied literal verification (including `Witness::Probing` edges).
     let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-    let Some(cliques) = clique::CliqueTable::extract(
-        live_row_slices(rows),
-        col_view,
-        REPLAY_CLIQUE_CAP,
-        None,
-        None,
-    ) else {
+    let Some(cliques) = cliques_idx.get_or_update(rows, col_view) else {
         return false;
     };
     let mut impls = graph::ImplicationGraph::new(boxes.len());
-    impls.populate_from(live_row_slices(rows), &cliques, col_view, None, None);
+    impls.populate_from(live_row_slices(rows), cliques, col_view, None, None);
     add_probing_edges(rows, by_column, col_view, &mut impls);
     let Some(scc) = impls.analyze(|_| true, None) else {
         return false;
@@ -178,6 +273,7 @@ pub(crate) fn verify_probed_substituted(
     rows: &[working_row::Row],
     by_column: &[Vec<(u32, i64)>],
     col_view: working_row::ColumnView<'_>,
+    cliques_idx: &mut ReplayCliqueIndex,
     (col_id, target_id, relation): (column::Id, column::Id, record::Relation),
 ) -> bool {
     let (boxes, opens, kinds) = (col_view.boxes, col_view.opens, col_view.kinds);
@@ -225,17 +321,11 @@ pub(crate) fn verify_probed_substituted(
     }
 
     let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-    let Some(cliques) = clique::CliqueTable::extract(
-        live_row_slices(rows),
-        col_view,
-        REPLAY_CLIQUE_CAP,
-        None,
-        None,
-    ) else {
+    let Some(cliques) = cliques_idx.get_or_update(rows, col_view) else {
         return false;
     };
     let mut impls = graph::ImplicationGraph::new(boxes.len());
-    impls.populate_from(live_row_slices(rows), &cliques, col_view, None, None);
+    impls.populate_from(live_row_slices(rows), cliques, col_view, None, None);
     add_probing_edges(rows, by_column, col_view, &mut impls);
     let Some(scc) = impls.analyze(|_| true, None) else {
         return false;

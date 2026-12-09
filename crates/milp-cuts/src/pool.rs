@@ -12,7 +12,7 @@ pub(crate) mod purge;
 pub(crate) mod selection;
 mod storage;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use milp_core::model::{level as model_level, problem};
@@ -91,6 +91,7 @@ pub(crate) enum ScanStatus {
 pub struct PoolRecord {
     cut: cut::Cut,
     divisor: i64,
+    dir_hash: u64,
     life: CutLife,
     lp_age: settings::Age,
     pool_age: settings::Age,
@@ -138,6 +139,23 @@ impl PoolRecord {
 
     pub(crate) fn set_pool_age(&mut self, age: settings::Age) {
         self.pool_age = age;
+    }
+
+    pub(crate) fn replace_tightened(
+        &mut self,
+        cut: cut::Cut,
+        divisor: i64,
+        dir_hash: u64,
+        life: CutLife,
+        round_added: u64,
+    ) {
+        self.cut = cut;
+        self.divisor = divisor;
+        self.dir_hash = dir_hash;
+        self.life = life;
+        self.lp_age = settings::Age::default();
+        self.pool_age = settings::Age::default();
+        self.round_added = round_added;
     }
 }
 
@@ -338,6 +356,8 @@ pub struct PoolSelection {
     pub filtered_duplicate: u64,
     /// Number of candidates filtered by orthogonality checks.
     pub filtered_parallel: u64,
+    /// Pooled slots tightened in place by [`CutPool::select_and_commit`].
+    pub(crate) tightened: BTreeSet<row_origin::PoolRef>,
 }
 
 /// Subtree-local cut store keyed by [`row_origin::LocalRef`].
@@ -345,7 +365,7 @@ pub struct PoolSelection {
 pub struct LocalCutStore {
     base_offset: u32,
     entries: Vec<storage::LocalEntry>,
-    by_direction: BTreeMap<storage::DirectionKey, Vec<row_origin::LocalRef>>,
+    by_direction: BTreeMap<u64, Vec<row_origin::LocalRef>>,
 }
 
 impl LocalCutStore {
@@ -426,14 +446,14 @@ pub struct CutPool {
     base_overrides: BTreeMap<u32, storage::BaseSlotState>,
     records: BTreeMap<u32, PoolRecord>,
     next_slot: u32,
-    exact_index: BTreeMap<storage::ExactKey, row_origin::PoolRef>,
-    direction_index: BTreeMap<storage::DirectionKey, Vec<row_origin::PoolRef>>,
+    direction_index: BTreeMap<u64, Vec<row_origin::PoolRef>>,
     local: LocalCutStore,
     archived_proofs: BTreeMap<row_origin::RowRef, cut::CutProof>,
     proof_retention: ProofRetention,
     counts: PoolCounts,
     live_records: usize,
     evicted_records: usize,
+    scratch: Vec<f64>,
 }
 
 impl CutPool {
@@ -479,7 +499,6 @@ impl CutPool {
             base_overrides: BTreeMap::new(),
             records: BTreeMap::new(),
             next_slot: base_next_slot,
-            exact_index: BTreeMap::new(),
             direction_index: BTreeMap::new(),
             local: LocalCutStore::forked(base_local_len),
             archived_proofs: BTreeMap::new(),
@@ -487,6 +506,7 @@ impl CutPool {
             counts,
             live_records,
             evicted_records,
+            scratch: Vec::new(),
         }
     }
 
@@ -616,8 +636,16 @@ impl CutPool {
             config: req.config.selection,
             overrides: req.overrides,
         };
-        let out =
-            selection::select_candidates(self, valid_candidates, reoffered_rows, scanned, &sel_ctx);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let out = selection::select_candidates(
+            self,
+            valid_candidates,
+            reoffered_rows,
+            scanned,
+            &sel_ctx,
+            &mut scratch,
+        );
+        self.scratch = scratch;
 
         let retired = purge::settle_scanned(self, &out.reoffered, &out.scanned, req.config.purge);
         self.counts.deduplicated = self
@@ -630,13 +658,25 @@ impl CutPool {
             .saturating_add(out.filtered_parallel);
 
         let mut selected = Vec::with_capacity(out.fresh.len().saturating_add(out.reoffered.len()));
+        let mut tightened = BTreeSet::new();
+        let mut reoffered_keep: BTreeSet<row_origin::PoolRef> =
+            out.reoffered.iter().copied().collect();
         for cut in out.fresh {
-            if let Some(rref) = self.commit_cut(cut.clone(), req.target.lineage, req.round_index) {
+            if let Some((rref, tightened_in_place)) =
+                self.commit_or_tighten_selected(cut.clone(), req.target.lineage, req.round_index)
+            {
+                if tightened_in_place && let Some(pref) = rref.pool() {
+                    reoffered_keep.remove(&pref);
+                    tightened.insert(pref);
+                }
                 selected.push((rref, cut));
             }
         }
-        let mut reoffered = Vec::with_capacity(out.reoffered.len());
+        let mut reoffered = Vec::with_capacity(reoffered_keep.len());
         for pref in out.reoffered {
+            if !reoffered_keep.contains(&pref) {
+                continue;
+            }
             if let Some(cut_clone) = self.reactivate_pooled(pref) {
                 self.counts.reoffered = self.counts.reoffered.saturating_add(1);
                 reoffered.push(pref);
@@ -653,6 +693,7 @@ impl CutPool {
             retired,
             filtered_duplicate: out.filtered_duplicate,
             filtered_parallel: out.filtered_parallel,
+            tightened,
         }
     }
 
@@ -673,18 +714,17 @@ impl CutPool {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.checked_add(1)?;
         let pref = row_origin::PoolRef::new(slot);
-        let (dir_key, divisor) = storage::DirectionKey::of(cut.terms());
-        let exact_key = storage::ExactKey::of_cut(&cut);
+        let (dir_hash, divisor) = storage::normalized_hash_and_divisor(cut.terms());
         let rref = row_origin::RowRef::Pool(pref);
 
-        self.check_and_mark_dominated(pref, &dir_key, divisor, &cut);
-        self.exact_index.insert(exact_key, pref);
-        self.direction_index.entry(dir_key).or_default().push(pref);
+        self.check_and_mark_dominated(pref, dir_hash, divisor, &cut);
+        self.direction_index.entry(dir_hash).or_default().push(pref);
         self.records.insert(
             slot,
             PoolRecord {
                 cut,
                 divisor,
+                dir_hash,
                 life: CutLife::ActiveInLp,
                 lp_age: settings::Age::default(),
                 pool_age: settings::Age::default(),
@@ -701,9 +741,10 @@ impl CutPool {
     /// exact global cuts against existing live pool records.
     ///
     /// When `cut` has [`validity::Region::Global`] and matches a live [`PoolRecord`] in
-    /// `exact_index` whose [`validity::Reach`] covers `cut.validity().reach()`, any parked
-    /// [`CutLife::Pooled`] record is reactivated to [`CutLife::ActiveInLp`] with reset LP age and
-    /// its existing [`row_origin::RowRef`] is returned without inserting a duplicate record.
+    /// the normalized direction index whose [`validity::Reach`] covers `cut.validity().reach()`,
+    /// any parked [`CutLife::Pooled`] record is reactivated to [`CutLife::ActiveInLp`] with reset
+    /// LP age and its existing [`row_origin::RowRef`] is returned without inserting a duplicate
+    /// record.
     pub fn commit_cut_dedup(
         &mut self,
         cut: cut::Cut,
@@ -711,10 +752,9 @@ impl CutPool {
         round_added: u64,
     ) -> Option<row_origin::RowRef> {
         if cut.validity().region() == validity::Region::Global {
-            let exact_key = storage::ExactKey::of_cut(&cut);
-            if let Some(existing_pref) = self.find_exact(&exact_key)
+            let (dir_hash, divisor) = storage::normalized_hash_and_divisor(cut.terms());
+            if let Some(existing_pref) = self.find_equivalent_covering(&cut, dir_hash, divisor)
                 && let Some(meta) = self.slot_meta(existing_pref)
-                && meta.cut.validity().reach().covers(cut.validity().reach())
             {
                 if meta.life == CutLife::Pooled {
                     let _ = self.reactivate_pooled(existing_pref);
@@ -991,8 +1031,11 @@ fn prefer_overlay_override(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::model::{builder, column, level};
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
     use milp_core::row_origin;
+    use milp_core::space::{node as space_node, validity};
+    use milp_lp::node::view as lp_view;
 
     use crate::{cut, pool, settings};
 
@@ -1164,5 +1207,205 @@ mod tests {
             pool::CutLife::ActiveInLp
         );
         assert_eq!(coordinator.counts().reoffered, 1);
+    }
+
+    #[test]
+    fn select_and_commit_routes_global_vs_local_and_tightens_rhs_in_place() {
+        let mut pb = builder::Builder::new();
+        let x = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 1), (y, 1)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = pb.objective(vec![(x, -1), (y, -1)]).unwrap();
+        let l0 = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let prob = pb.build();
+
+        let node_id = space_node::NodeId::new(0, 3);
+        let lin = space_node::Lineage::root(node_id);
+        let node_scope = validity::Validity::below(node_id);
+        let bound_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 4).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            );
+            2
+        ];
+        let point = [1.5_f64, 1.5_f64];
+
+        // 1. A global cut enters CutPool and a Below(node_id) cut enters LocalCutStore.
+        let global_cut = cut::Cut::new(
+            vec![(x, 2), (y, 2)],
+            4,
+            cut::SeparatorSlot::Mir,
+            cut::CutProof::combined(
+                prob.validity(),
+                cut::CombinedProof::new(
+                    vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 3), 1)],
+                    vec![(cut::ColumnPremise::new(x, domain::Side::Lower, 0), 1)],
+                    1,
+                    cut::RoundMode::IntegerRounded,
+                ),
+            ),
+        )
+        .unwrap();
+        let local_bound_cut = cut::Cut::new(
+            vec![(x, 1)],
+            1,
+            cut::SeparatorSlot::Implied,
+            cut::CutProof::combined(
+                node_scope,
+                cut::CombinedProof::new(
+                    vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 3), 1)],
+                    vec![(cut::ColumnPremise::new(x, domain::Side::Upper, 1), 1)],
+                    1,
+                    cut::RoundMode::Exact,
+                ),
+            ),
+        )
+        .unwrap();
+
+        let mut cut_pool = pool::CutPool::new();
+        let req1 = pool::SelectionRequest::new(
+            &prob,
+            &bound_sides,
+            l0,
+            Some(&lin),
+            &point,
+            vec![global_cut, local_bound_cut],
+        );
+        let sel1 = cut_pool.select_and_commit(req1);
+        assert_eq!(sel1.selected.len(), 2);
+        let global_ref = sel1
+            .selected
+            .iter()
+            .find(|(_, c)| c.terms().len() == 2)
+            .map(|(r, c)| (*r, c.validity()))
+            .expect("expected global 2-term cut");
+        assert_eq!(global_ref.1.region(), validity::Region::Global);
+        let pref = global_ref
+            .0
+            .pool()
+            .expect("global cut must enter global pool");
+        let local_ref = sel1
+            .selected
+            .iter()
+            .find(|(_, c)| c.terms().len() == 1)
+            .map(|(r, c)| (*r, c.validity()))
+            .expect("expected retained 1-term local cut");
+        assert_eq!(local_ref.1, node_scope);
+        assert!(matches!(local_ref.0, row_origin::RowRef::Local(_)));
+        assert_eq!(cut_pool.live_count(), 1);
+
+        // 2. Offering same normalized direction `(1, 1)` with strictly tighter RHS `1` updates `pref` in-place!
+        let tighter_cut = cut::Cut::new(
+            vec![(x, 1), (y, 1)],
+            1,
+            cut::SeparatorSlot::Mir,
+            cut::CutProof::combined(
+                prob.validity(),
+                cut::CombinedProof::new(
+                    vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 1, 3), 1)],
+                    Vec::new(),
+                    1,
+                    cut::RoundMode::IntegerRounded,
+                ),
+            ),
+        )
+        .unwrap();
+        let point_after_lp = [1.0_f64, 1.0_f64];
+        let req2 = pool::SelectionRequest::new(
+            &prob,
+            &bound_sides,
+            l0,
+            Some(&lin),
+            &point_after_lp,
+            vec![tighter_cut],
+        );
+        let sel2 = cut_pool.select_and_commit(req2);
+        assert_eq!(sel2.selected.len(), 1);
+        assert_eq!(
+            sel2.selected.first().unwrap().0,
+            row_origin::RowRef::Pool(pref)
+        );
+        assert_eq!(cut_pool.live_count(), 1);
+        assert_eq!(cut_pool.get(pref).unwrap().cut().upper(), 1);
+    }
+
+    #[test]
+    fn selection_bitmask_and_dense_scratch_handle_modulo64_collisions_and_pretrim() {
+        let mut pb = builder::Builder::new();
+        let mut cols = Vec::with_capacity(66);
+        for _ in 0..66 {
+            cols.push(pb.add_column(column::Column::binary().unwrap()).unwrap());
+        }
+        let obj = pb.objective(vec![(*cols.first().unwrap(), -1)]).unwrap();
+        let l0 = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let prob = pb.build();
+
+        let bound_sides = vec![
+            lp_view::BoundSides::new(
+                domain::Bounds::new(0, 1).unwrap(),
+                lp_view::SideAuthority::Exact,
+                lp_view::SideAuthority::Exact,
+            );
+            66
+        ];
+        let point = vec![0.8_f64; 66];
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        );
+        // Col 0 and Col 64 collide mod 64 (`0 & 63 == 64 & 63 == 0`) yet are orthogonal (cosine = 0)!
+        let c0 = *cols.first().unwrap();
+        let c64 = *cols.get(64).unwrap();
+        let c1 = *cols.get(1).unwrap();
+        let cut_a =
+            cut::Cut::new(vec![(c0, 2)], 1, cut::SeparatorSlot::Mir, proof.clone()).unwrap();
+        let cut_b =
+            cut::Cut::new(vec![(c64, 2)], 1, cut::SeparatorSlot::Mir, proof.clone()).unwrap();
+        let cut_c = cut::Cut::new(vec![(c1, 2)], 1, cut::SeparatorSlot::Mir, proof).unwrap();
+
+        let mut cut_pool = pool::CutPool::new();
+        let mut cfg = settings::CutSettings::standard();
+        cfg.selection.round_cap = settings::Count::new(8);
+        let req = pool::SelectionRequest::new(
+            &prob,
+            &bound_sides,
+            l0,
+            None,
+            &point,
+            vec![cut_a, cut_b, cut_c],
+        )
+        .with_config(cfg);
+        let sel = cut_pool.select_and_commit(req);
+        assert_eq!(sel.selected.len(), 3);
     }
 }

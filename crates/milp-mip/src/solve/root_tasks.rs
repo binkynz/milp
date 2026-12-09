@@ -590,12 +590,12 @@ fn run_root_rens_role(
         .record_heur_split(metrics::Phase::SubMip, spent, lp_spent);
     let mut found = None;
     let mut eval_spent = 0_u64;
-    if let submip::SubMipStepOutcome::Found { point: pt, .. } = step_out {
+    if let submip::SubMipStepOutcome::Found { values, .. } = step_out {
         let (inc, ev) = tree_heur::evaluate_heuristic_candidate(
             &mut slot.state,
             input,
             metrics::Phase::RootHeuristics,
-            candidate::CandidatePoint::ReducedIntegral(pt),
+            candidate::CandidatePoint::ReducedRational(values),
             cancel_atomic,
         );
         found = inc;

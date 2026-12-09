@@ -316,6 +316,7 @@ impl submip::SubMipRunner {
             spec: submip::SubMipSpec {
                 kind: spec.target.kind,
                 ctx,
+                parent_cols: spec.target.problem.columns().len(),
                 config: child_cfg,
                 stop_mode: if matches!(
                     spec.target.kind,
@@ -375,9 +376,9 @@ impl submip::SubMipRunner {
                 submip::SubMipStepOutcome::Yielded { spent_raw } => {
                     total_delta = total_delta.saturating_add(spent_raw);
                     if spent_raw == 0 || clock.is_frame_expired() {
-                        return match session.state.incumbent.best_point {
-                            Some(pt) => submip::SubMipStepOutcome::Found {
-                                point: pt,
+                        return match session.state.incumbent.best_values {
+                            Some(values) => submip::SubMipStepOutcome::Found {
+                                values,
                                 spent_raw: total_delta,
                             },
                             None => submip::SubMipStepOutcome::Exhausted {
@@ -386,9 +387,9 @@ impl submip::SubMipRunner {
                         };
                     }
                 }
-                submip::SubMipStepOutcome::Found { point, spent_raw } => {
+                submip::SubMipStepOutcome::Found { values, spent_raw } => {
                     return submip::SubMipStepOutcome::Found {
-                        point,
+                        values,
                         spent_raw: total_delta.saturating_add(spent_raw),
                     };
                 }

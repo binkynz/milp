@@ -343,7 +343,7 @@ fn run_epoch_loop(
                 paused_count: st.scheduler.paused_nodes.len(),
                 worker_has_paused_sb: &paused_flags,
                 worker_has_paused_submip: &submip_states,
-                local_primals: None,
+                local_primals: st.root.last_node_primals.as_deref(),
             };
             let plan = epoch::plan_epoch(
                 &st.scheduler.policy,
@@ -376,7 +376,7 @@ fn run_epoch_loop(
                 paused_count: st.scheduler.paused_nodes.len(),
                 worker_has_paused_sb: &paused_flags,
                 worker_has_paused_submip: &submip_states,
-                local_primals: None,
+                local_primals: st.root.last_node_primals.as_deref(),
             };
             let plan = epoch::plan_epoch(
                 &st.scheduler.policy,

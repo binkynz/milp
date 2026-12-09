@@ -35,6 +35,7 @@ struct MarginalCandidate {
     target: i64,
     abs_cost: u64,
     abs_coeff: u64,
+    cost_profile: objective::LexCostProfile,
     min_act: i128,
     max_act: i128,
     delta_act: i128,
@@ -85,11 +86,8 @@ pub(crate) fn run(
         if !allow_nonzero_cost && !cost.is_zero() {
             continue;
         }
-        if matches!(cost, objective::Cost::Named) {
-            continue;
-        }
-        // Decreasing `x` is valid when `down == 0` and objective coefficient is `>= 0`.
-        // Increasing `x` is valid when `up == 0` and objective coefficient is `<= 0`.
+        // Decreasing `x` is valid when `down == 0` and all objective coefficients are `>= 0`.
+        // Increasing `x` is valid when `up == 0` and all objective coefficients are `<= 0`.
         let fix_target = if locks.down() == 0 && cost.is_nonnegative() && !open.is_lower_open() {
             Some(bounds.lower())
         } else if locks.up() == 0 && cost.is_nonpositive() && !open.is_upper_open() {
@@ -115,7 +113,7 @@ pub(crate) fn run(
         }
     }
 
-    if !allow_nonzero_cost || working.matrix.objectives.len() > 1 {
+    if !allow_nonzero_cost {
         return Ok(true);
     }
 
@@ -260,14 +258,63 @@ fn relax_act(cand: &MarginalCandidate, side: RowSide) -> i128 {
     }
 }
 
-fn cmp_ratio_desc(lhs: &MarginalCandidate, rhs: &MarginalCandidate) -> Ordering {
-    let lhs_cross = u128::from(lhs.abs_cost) * u128::from(rhs.abs_coeff);
-    let rhs_cross = u128::from(rhs.abs_cost) * u128::from(lhs.abs_coeff);
-    rhs_cross.cmp(&lhs_cross)
+fn cmp_ratio_desc(
+    lhs: &MarginalCandidate,
+    rhs: &MarginalCandidate,
+    objectives: &[objective::Objective],
+    level_order: &[objective::LevelOrder],
+) -> Ordering {
+    if objectives.len() <= 1
+        || (lhs.cost_profile.single_coeff().is_some()
+            && lhs.cost_profile.single_coeff().map(|(i, _)| i)
+                == rhs.cost_profile.single_coeff().map(|(i, _)| i))
+    {
+        let lhs_cross = u128::from(lhs.abs_cost) * u128::from(rhs.abs_coeff);
+        let rhs_cross = u128::from(rhs.abs_cost) * u128::from(lhs.abs_coeff);
+        return rhs_cross.cmp(&lhs_cross);
+    }
+    for lvl in level_order {
+        let Some(obj) = objectives.get(lvl.obj_slot) else {
+            continue;
+        };
+        let l_c = obj.coeff(lhs.col_slot).unsigned_abs();
+        let r_c = obj.coeff(rhs.col_slot).unsigned_abs();
+        let ord = (u128::from(r_c) * u128::from(lhs.abs_coeff))
+            .cmp(&(u128::from(l_c) * u128::from(rhs.abs_coeff)));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    Ordering::Equal
 }
 
-fn cmp_candidate_order(lhs: &MarginalCandidate, rhs: &MarginalCandidate) -> Ordering {
-    cmp_ratio_desc(lhs, rhs).then_with(|| lhs.col_slot.cmp(&rhs.col_slot))
+fn cmp_candidate_order(
+    lhs: &MarginalCandidate,
+    rhs: &MarginalCandidate,
+    objectives: &[objective::Objective],
+    level_order: &[objective::LevelOrder],
+) -> Ordering {
+    cmp_ratio_desc(lhs, rhs, objectives, level_order).then_with(|| lhs.col_slot.cmp(&rhs.col_slot))
+}
+
+fn shares_single_objective(
+    continuous: &[MarginalCandidate],
+    integers: &[MarginalCandidate],
+) -> bool {
+    let mut common: Option<usize> = None;
+    for cand in continuous.iter().chain(integers) {
+        let Some((obj_idx, _)) = cand.cost_profile.single_coeff() else {
+            return false;
+        };
+        match common {
+            None => common = Some(obj_idx),
+            Some(prev) if prev != obj_idx => return false,
+            _ => {}
+        }
+    }
+
+    common.is_some()
 }
 
 fn fix_marginal_side(
@@ -322,14 +369,7 @@ fn fix_marginal_side(
             continue;
         }
 
-        let objective::Cost::Fixed(cost_val) = cost else {
-            let Some(next) = add_to_rest(rest_worst) else {
-                return Ok(());
-            };
-            rest_worst = next;
-            continue;
-        };
-        if cost_val == 0 {
+        if cost.is_zero() || matches!(cost, objective::LexCostProfile::Mixed) {
             let Some(next) = add_to_rest(rest_worst) else {
                 return Ok(());
             };
@@ -337,9 +377,10 @@ fn fix_marginal_side(
             continue;
         }
 
+        let cost_nonneg = cost.is_nonnegative();
         let profitable = match side {
-            RowSide::Upper => (coeff > 0 && cost_val < 0) || (coeff < 0 && cost_val > 0),
-            RowSide::Lower => (coeff > 0 && cost_val > 0) || (coeff < 0 && cost_val < 0),
+            RowSide::Upper => (coeff > 0 && !cost_nonneg) || (coeff < 0 && cost_nonneg),
+            RowSide::Lower => (coeff > 0 && cost_nonneg) || (coeff < 0 && !cost_nonneg),
         };
         if !profitable {
             let Some(next) = add_to_rest(rest_worst) else {
@@ -371,11 +412,13 @@ fn fix_marginal_side(
                 }
             }
         };
+        let abs_cost = cost.single_coeff().map_or(1, |(_, val)| val.unsigned_abs());
         let candidate = MarginalCandidate {
             col_slot,
             target,
-            abs_cost: cost_val.unsigned_abs(),
+            abs_cost,
             abs_coeff: coeff.unsigned_abs(),
+            cost_profile: cost,
             min_act,
             max_act,
             delta_act,
@@ -389,9 +432,22 @@ fn fix_marginal_side(
     if continuous.is_empty() && integers.is_empty() {
         return Ok(());
     }
+    let total_cands = continuous.len().saturating_add(integers.len());
+    if working.matrix.objectives.len() > 1
+        && total_cands > 1
+        && !shares_single_objective(&continuous, &integers)
+        && objective::has_tolerance_before_last(
+            &working.matrix.objectives,
+            &working.guards.level_order,
+        )
+    {
+        return Ok(());
+    }
 
-    continuous.sort_by(cmp_candidate_order);
-    integers.sort_by(cmp_candidate_order);
+    let objectives = &working.matrix.objectives;
+    let level_order = &working.guards.level_order;
+    continuous.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
+    integers.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
 
     // Sound greedy exchange needs continuous absorbers or integers sharing one uniform `|a|`.
     // When mixing continuous and integer singletons, only the steepest global integer can lead.
@@ -399,7 +455,7 @@ fn fix_marginal_side(
     if let Some(first_cont) = continuous.first() {
         let mut int_iter = integers.iter();
         if let Some(top_int) = int_iter.next() {
-            if cmp_ratio_desc(top_int, first_cont) != Ordering::Greater {
+            if cmp_ratio_desc(top_int, first_cont, objectives, level_order) != Ordering::Greater {
                 plan.push(*top_int);
             } else {
                 let Some(next) = rest_worst.checked_add(worst_act(top_int, side)) else {

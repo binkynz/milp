@@ -193,6 +193,61 @@ impl SafeReducedCostTable {
             .collect()
     }
 
+    /// Returns exact `(column, side, value)` bound tightenings valid across every optimal-face
+    /// point with objective `<= incumbent` (`k_max = floor(max(0, incumbent - raw_lp_lb) / abs_rc)`),
+    /// without subtracting 1 under [`level::Position::Earlier`] so optimal ties are preserved.
+    ///
+    /// When `abs_rc > max(0, incumbent - raw_lp_lb)` (`k_max == 0`), the opposite bound tightens
+    /// all the way to `anchor_value`, fixing the variable across the entire optimal face.
+    #[must_use]
+    pub fn exact_optimal_face_fixings(
+        &self,
+        incumbent: &number::Rational,
+    ) -> Vec<(column::Id, domain::Side, i64)> {
+        if self
+            .basis_validity
+            .join(self.cutoff_config.at_cutoff_validity)
+            .is_none()
+        {
+            return Vec::new();
+        }
+
+        let gap = incumbent.clone() - self.raw_lp_lb.clone();
+        let gap_br = gap.to_big_rational();
+        let non_pos_gap = !gap_br.is_positive();
+        let max_span = i128::from(domain::Bounds::LIMIT).saturating_mul(2);
+        let mut out = Vec::with_capacity(self.entries.len());
+
+        for entry in &self.entries {
+            let k_max = if non_pos_gap {
+                0_i128
+            } else {
+                let ratio = &gap_br / entry.abs_rc.to_big_rational();
+                let floored = ratio.floor().numer().clone();
+                let Some(k) = floored.to_i128() else {
+                    continue;
+                };
+                if k > max_span {
+                    continue;
+                }
+                k.max(0)
+            };
+
+            let target = match entry.anchor_side {
+                domain::Side::Lower => i128::from(entry.anchor_value).checked_add(k_max),
+                domain::Side::Upper => i128::from(entry.anchor_value).checked_sub(k_max),
+            };
+            if let Some(bound_128) = target
+                && domain::Bounds::admits(bound_128)
+                && let Ok(bound_i64) = i64::try_from(bound_128)
+            {
+                out.push((entry.column, entry.anchor_side.other(), bound_i64));
+            }
+        }
+
+        out
+    }
+
     /// Derives exact sound [`GlobalFixing`]s against `incumbent`, monotonically tightening
     /// opposite bounds stored in `self` so repeated calls never emit duplicate fixings.
     pub fn derive_fixings(&mut self, incumbent: &number::Rational) -> Vec<GlobalFixing> {

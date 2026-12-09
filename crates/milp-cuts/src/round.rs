@@ -243,6 +243,8 @@ impl CutRound {
         let allocation = scheduler.allocate(request.settings.families);
         let density = scheduler.density_control();
 
+        let round_settings = request.settings;
+
         let mut stats = CutStats::new();
         stats.rounds = 1;
         let mut candidates = Vec::new();
@@ -276,7 +278,7 @@ impl CutRound {
                     stop: RoundStop::Cancelled,
                 });
             }
-            if !request.settings.families.runs(slot) {
+            if !round_settings.families.runs(slot) {
                 continue;
             }
             let fam_budget = allocation.family_budget(slot);
@@ -300,7 +302,7 @@ impl CutRound {
                     .with_lineage(lineage_opt),
             )
             .with_control(separate::PassControl::new(
-                request.settings,
+                round_settings,
                 budget,
                 request.cancel,
             ));
@@ -377,7 +379,7 @@ impl CutRound {
             &point,
             candidates,
         )
-        .with_config(request.settings)
+        .with_config(round_settings)
         .with_round_index(scheduler.epoch_stats().rounds_completed);
         sel_req.overrides.min_efficacy = Some(min_eff);
         sel_req.overrides.round_cap = Some(scaled_cap);
@@ -388,13 +390,26 @@ impl CutRound {
         let mut slot_applied = [0_u32; cut::SEPARATOR_COUNT];
 
         for (rref, cut) in &pool_selection.selected {
+            let is_reoffered = rref
+                .pool()
+                .is_some_and(|pref| pool_selection.reoffered.contains(&pref));
+            let is_tightened = rref
+                .pool()
+                .is_some_and(|pref| pool_selection.tightened.contains(&pref));
             let applied = match lp.is_cut_deactivated(*rref) {
-                Some(true) => {
+                Some(true) if is_reoffered => {
                     lp.reactivate_cuts(&[*rref])?;
                     lp.rescope_cut(*rref, cut.validity());
                     true
                 }
-                Some(false) => false,
+                Some(true) | Some(false) if is_tightened => {
+                    lp.forget_deactivated_cuts(&[*rref])?;
+                    let append_res =
+                        lp.append_cut(cut.terms(), cut.upper(), cut.validity(), *rref)?;
+                    pool.settle_append(*rref, append_res, pool::StickyMode::Freeable);
+                    matches!(append_res, lp_node::CutAppended::Applied(_))
+                }
+                Some(_) => false,
                 None => {
                     let append_res =
                         lp.append_cut(cut.terms(), cut.upper(), cut.validity(), *rref)?;
@@ -459,10 +474,11 @@ mod tests {
     use std::sync::Arc;
 
     use milp_core::clock;
-    use milp_core::model::{builder, column, level, row};
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row, value};
     use milp_lp::{node, solver, structure};
 
-    use crate::{pool, round, scheduler, settings};
+    use crate::{cut, pool, round, scheduler, settings};
 
     #[test]
     fn round_separates_fractional_knapsack_cut() {
@@ -525,6 +541,122 @@ mod tests {
             outcome.stats,
             outcome.stop,
             outcome.pool_selection
+        );
+    }
+
+    #[test]
+    fn round_replaces_lp_row_when_pooled_cut_tightens_in_place() {
+        let mut pb = builder::Builder::new();
+        let x = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = pb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let r0 = pb
+            .add_row(row::Row::at_most(
+                vec![(x, 2), (y, 2)],
+                3,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = pb.objective(vec![(x, -3), (y, -2)]).unwrap();
+        let lvl = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = Arc::new(pb.build());
+
+        let mut lp = node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let initial = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(matches!(initial, node::NodeOutcome::Optimal { .. }));
+
+        let mut cut_pool = pool::CutPool::new();
+        let proof = cut::CutProof::combined(
+            problem.validity(),
+            cut::CombinedProof::new(
+                vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 2, 3), 1)],
+                Vec::new(),
+                2,
+                cut::RoundMode::IntegerRounded,
+            ),
+        );
+        let loose_cut =
+            cut::Cut::new(vec![(x, 1), (y, 1)], 2, cut::SeparatorSlot::Mir, proof).unwrap();
+        let sides = crate::exact::read_col_bound_sides(&lp);
+        let sel1 = cut_pool.select_and_commit(pool::SelectionRequest::new(
+            &problem,
+            &sides,
+            lvl,
+            None,
+            &[2.0_f64, 2.0_f64],
+            vec![loose_cut.clone()],
+        ));
+        let (rref, _) = *sel1.selected.first().unwrap();
+        assert!(matches!(
+            lp.append_cut(
+                loose_cut.terms(),
+                loose_cut.upper(),
+                loose_cut.validity(),
+                rref
+            )
+            .unwrap(),
+            node::CutAppended::Applied(_)
+        ));
+        let _ = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+
+        let mut cut_scheduler =
+            scheduler::CutScheduler::new(16).with_node_entered(scheduler::ContextMode::Root);
+        let stores = structure::Structure::new();
+        let driver = round::CutRound::new();
+        let outcome = driver
+            .run(
+                &mut lp,
+                &mut cut_pool,
+                &mut cut_scheduler,
+                &mut clk,
+                round::RoundRequest::new(
+                    lvl,
+                    problem.validity(),
+                    &stores,
+                    settings::CutSettings::standard(),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.stop, round::RoundStop::Completed);
+        assert!(
+            outcome.applied_refs.contains(&rref),
+            "expected tightened pooled cut {rref:?} in applied_refs={:?}",
+            outcome.applied_refs
+        );
+        assert_eq!(cut_pool.live_count(), 1);
+        let pref = rref.pool().unwrap();
+        assert_eq!(cut_pool.get(pref).unwrap().cut().upper(), 1);
+
+        let after = lp
+            .solve_with_cancel(node::NodeSolveRequest::default(), &mut clk, None)
+            .unwrap();
+        assert!(
+            matches!(
+                after,
+                node::NodeOutcome::Optimal {
+                    safe_value: Some(ref val),
+                    ..
+                } if *val == value::Value::ratio(-3, 1).unwrap()
+            ),
+            "expected integer LP bound -3 after in-place RHS tightening, got {after:?}"
         );
     }
 }

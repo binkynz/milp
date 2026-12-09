@@ -529,31 +529,11 @@ impl working::Working {
         }
         touched_cols.sort_unstable();
         touched_cols.dedup();
-        let single_objective = self.matrix.objectives.len() == 1;
         for col_slot in touched_cols {
             if let Ok(idx) = usize::try_from(col_slot)
                 && let Some(entry) = self.columns.costs.get_mut(idx)
             {
-                *entry = if single_objective {
-                    match self
-                        .matrix
-                        .objectives
-                        .first()
-                        .map_or(0, |obj| obj.coeff(col_slot))
-                    {
-                        0 => objective::Cost::Unset,
-                        coeff => objective::Cost::Fixed(coeff),
-                    }
-                } else if self
-                    .matrix
-                    .objectives
-                    .iter()
-                    .any(|obj| obj.contains(col_slot))
-                {
-                    objective::Cost::Named
-                } else {
-                    objective::Cost::Unset
-                };
+                *entry = objective::column_profile(col_slot, &self.matrix.objectives);
             }
         }
         self.charge(obj_write);

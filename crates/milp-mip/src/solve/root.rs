@@ -155,45 +155,9 @@ pub(crate) fn run_root_stage(
             );
         }
         lp_node::NodeOutcome::Cutoff { safe_bound, .. } => {
-            st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
-            let lb = st
-                .shared
-                .ctx
-                .objective
-                .cutoff_config
-                .bound_from_safe(&safe_bound);
-            st.shared.state.metrics.set_root_dual_bound(lb.clone());
-            root_node.bound.lower = Some(lb.clone());
-            if let Some(inc) = st.shared.state.incumbent.as_ref()
-                && level_state::bound_closes_incumbent(
-                    &st.shared.ctx,
-                    &lb,
-                    &inc.candidate.active_value,
-                )
+            if let Some(res) =
+                handle_root_cutoff_outcome(spec, st, runner, runtime, &mut root_node, safe_bound)
             {
-                if let Some(slot_arc) = runner.slots.first() {
-                    let mut slot = slot_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    st.root.warm.basis = Some(
-                        slot.state
-                            .relaxation
-                            .node_lp
-                            .save_basis(basis::WeightRetention::Keep),
-                    );
-                    st.root.warm.crossover =
-                        Some(slot.state.relaxation.node_lp.crossover_snapshot());
-                }
-                let out = runner.flush_main_slot();
-                st.shared
-                    .state
-                    .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
-                level_state::emit_progress(spec, st, runtime);
-                let mut res = build_optimal_root_result(st);
-                if res.witnesses.dual_bound.is_none() {
-                    res.witnesses.dual_bound =
-                        st.shared.state.incumbent_objective().cloned().or(Some(lb));
-                }
                 return Ok(Some(res));
             }
         }
@@ -275,6 +239,59 @@ pub(crate) fn run_root_stage(
     }
 
     Ok(None)
+}
+
+pub(crate) fn handle_root_cutoff_outcome(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    runtime: &mut solve::LevelRuntime<'_, '_, '_>,
+    root_node: &mut store::NodeRecord,
+    safe_bound: number::Rational,
+) -> Option<solve::LevelResult> {
+    let cfg = &spec.execution.cfg;
+    st.root.status.relaxation_status = level_state::RelaxationBoundedness::Bounded;
+    let lb = st
+        .shared
+        .ctx
+        .objective
+        .cutoff_config
+        .bound_from_safe(&safe_bound);
+    st.shared.state.metrics.set_root_dual_bound(lb.clone());
+    root_node.bound.lower = Some(lb.clone());
+    if let Some(slot_arc) = runner.slots.first() {
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.root.warm.basis = Some(
+            slot.state
+                .relaxation
+                .node_lp
+                .save_basis(basis::WeightRetention::Keep),
+        );
+        st.root.warm.crossover = Some(slot.state.relaxation.node_lp.crossover_snapshot());
+        let primals = slot.state.relaxation.node_lp.iterate().map_or_else(
+            || vec![0.0; st.shared.ctx.problems.problem.columns().len()],
+            |it| it.col_values(),
+        );
+        level_state::set_root_primals(st, Some(primals));
+    }
+    if let Some(inc) = st.shared.state.incumbent.as_ref()
+        && level_state::bound_closes_incumbent(&st.shared.ctx, &lb, &inc.candidate.active_value)
+    {
+        let out = runner.flush_main_slot();
+        st.shared
+            .state
+            .commit_epoch_barrier(vec![out], &st.shared.ctx, cfg);
+        level_state::emit_progress(spec, st, runtime);
+        let mut res = build_optimal_root_result(st);
+        if res.witnesses.dual_bound.is_none() {
+            res.witnesses.dual_bound = st.shared.state.incumbent_objective().cloned().or(Some(lb));
+        }
+        return Some(res);
+    }
+
+    None
 }
 
 enum RootPropOrLp {
@@ -657,7 +674,7 @@ pub(crate) fn handle_optimal_root_lp(
             let c_valid = cut_item.validity();
             let terms = cut_item.terms().to_vec();
             let upper = cut_item.upper();
-            if root_cuts::cut_contradicts_exact_trail(&terms, upper, &slot.state.relaxation.trail) {
+            if eval::cut_contradicts_exact_trail(&terms, upper, &slot.state.relaxation.trail) {
                 drop(slot);
                 st.root.status.verified_ray = None;
                 let out = runner.flush_main_slot();

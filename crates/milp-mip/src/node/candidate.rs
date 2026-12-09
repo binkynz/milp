@@ -44,6 +44,8 @@ pub enum CandidatePoint {
     ReducedComplete(point::Point),
     /// Integral assignment in original [`problem::MipProblem`] coordinates.
     OriginalIntegral(point::Point),
+    /// Exact rational assignment in presolved coordinates requiring exact rational uncrushing.
+    ReducedRational(Vec<number::Rational>),
     /// Exact rational vector in original [`problem::MipProblem`] coordinates.
     OriginalRational(Vec<number::Rational>),
 }
@@ -315,6 +317,16 @@ impl CandidateEvaluator {
         Some(lazy::Locks::new(down_sum, up_sum))
     }
 
+    /// Returns `true` when at least one registered [`lazy::LazyFamily`] declares
+    /// [`lazy::Capabilities::Fractional`].
+    #[must_use]
+    pub fn has_fractional_families(problem: &problem::MipProblem) -> bool {
+        problem
+            .families()
+            .iter()
+            .any(|family| family.capabilities() == lazy::Capabilities::Fractional)
+    }
+
     /// Separates globally valid lazy rows at a floating-point relaxation `relaxed` point,
     /// querying ONLY families whose [`lazy::LazyFamily::capabilities`] is
     /// [`lazy::Capabilities::Fractional`].
@@ -435,6 +447,48 @@ impl CandidateEvaluator {
                     }
                 } else {
                     (cand_vals, certificate::Optimality::Proved)
+                }
+            }
+            CandidatePoint::ReducedRational(vals) => {
+                let Some(lifted) = ctx.model.postsolve.uncrush_rational(&vals) else {
+                    return EvaluationOutcome::Rejected {
+                        reason: RejectionReason::PostsolveFailed,
+                        violated_lazy_rows: Vec::new(),
+                    };
+                };
+                clock.record(
+                    clock::CounterFamily::Setup,
+                    u64::try_from(lifted.len()).unwrap_or(u64::MAX),
+                );
+                if check::check_problem(ctx.model.problem, &lifted, check::CheckMode::Integral)
+                    .is_ok()
+                {
+                    let opt = if has_continuous {
+                        certificate::Optimality::Unproved
+                    } else {
+                        certificate::Optimality::Proved
+                    };
+                    (lifted, opt)
+                } else if has_continuous {
+                    let Some(lifted_pt) =
+                        rational_slice_to_integral_point(ctx.model.problem, &lifted)
+                    else {
+                        return EvaluationOutcome::Rejected {
+                            reason: RejectionReason::PostsolveFailed,
+                            violated_lazy_rows: Vec::new(),
+                        };
+                    };
+                    match complete_from_integral(ctx, &lifted_pt, clock) {
+                        Ok(res) => res,
+                        Err(reason) => {
+                            return EvaluationOutcome::Rejected {
+                                reason,
+                                violated_lazy_rows: Vec::new(),
+                            };
+                        }
+                    }
+                } else {
+                    (lifted, certificate::Optimality::Proved)
                 }
             }
             CandidatePoint::ReducedIntegral(pt) => {
@@ -609,6 +663,27 @@ impl CandidateEvaluator {
     }
 }
 
+fn rational_slice_to_integral_point(
+    problem: &problem::MipProblem,
+    values: &[number::Rational],
+) -> Option<point::Point> {
+    if values.len() != problem.columns().len() {
+        return None;
+    }
+    let mut ints = Vec::with_capacity(values.len());
+    for (col_id, col_def) in problem.columns().iter() {
+        let r = values.get(col_id.slot())?;
+        if col_def.integrality() == column::Integrality::Integer {
+            let v = r.as_i128().and_then(|x| i64::try_from(x).ok())?;
+            ints.push(v);
+        } else {
+            ints.push(0);
+        }
+    }
+
+    Some(point::Point::new(ints))
+}
+
 pub(crate) fn charge_meter(clock: &mut clock::WorkClock, meter: &lazy::Meter, fallback_ops: u64) {
     let spent = meter.spent().max(meter.reported()).max(fallback_ops);
     clock.record(clock::CounterFamily::Polish, spent);
@@ -748,7 +823,7 @@ fn complete_from_integral(
     point: &point::Point,
     clock: &mut clock::WorkClock,
 ) -> Result<(Vec<number::Rational>, certificate::Optimality), RejectionReason> {
-    let _ = pre_screen_integral_candidate;
+    pre_screen_integral_candidate(ctx, point)?;
     let mut fixed = Vec::new();
     for (col_id, col_def) in ctx.model.problem.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {

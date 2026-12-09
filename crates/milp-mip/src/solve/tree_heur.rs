@@ -498,7 +498,7 @@ pub(crate) fn run_submip_chunk_task(
                 slot.submip_session = Some(session);
                 paused_submip = epoch::PausedSubMipState::Paused;
             }
-            submip::SubMipStepOutcome::Found { point, spent_raw } => {
+            submip::SubMipStepOutcome::Found { values, spent_raw } => {
                 slot.state.pending.metrics.record_heur_split(
                     metrics::Phase::SubMip,
                     spent_raw.max(clock_total),
@@ -508,7 +508,7 @@ pub(crate) fn run_submip_chunk_task(
                     &mut slot.state,
                     input,
                     metrics::Phase::SubMip,
-                    candidate::CandidatePoint::ReducedIntegral(point),
+                    candidate::CandidatePoint::ReducedRational(values),
                     cancel_atomic,
                 );
                 found_incumbent = inc;

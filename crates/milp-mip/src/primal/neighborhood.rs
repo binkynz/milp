@@ -1,11 +1,9 @@
 //! Neighborhood sub-MIP construction (`Rins`, `Rens`, `LocalBranching`, `Proximity`, `Fixing`).
 
-use std::cmp::Ordering;
-
 use num_traits::ToPrimitive as _;
 
 use milp_core::domain;
-use milp_core::model::{builder, column, level, problem, row};
+use milp_core::model::{builder, column, level, priority, problem, row, tie};
 
 use crate::config::types;
 use crate::node;
@@ -366,22 +364,37 @@ pub(crate) fn build_fixing(
     rebuild_with_bounds(spec.target.problem, &updated, &[], None)
 }
 
-pub(crate) fn build_local_branching(
-    spec: &NeighborhoodSpec<'_>,
-    base_boxes: &[domain::Bounds],
-) -> Option<problem::MipProblem> {
-    let inc = spec.hints.incumbent?;
-    let mut terms = Vec::new();
-    let mut ones = 0_i64;
-    let mut binaries = 0_u32;
+struct DistanceTerms {
+    terms: Vec<(column::Id, i64)>,
+    ones: i128,
+    tracked_vars: u32,
+    extra_cols: Vec<column::Column>,
+    extra_rows: Vec<row::Row>,
+}
 
-    for (col_id, col_def) in spec.target.problem.columns().iter() {
+fn collect_distance_slacks(
+    src: &problem::MipProblem,
+    base_boxes: &[domain::Bounds],
+    inc: &[i64],
+) -> Option<DistanceTerms> {
+    let base_cols = src.columns().len();
+    let mut next_tag = u32::try_from(src.rows().len()).unwrap_or(0);
+    let mut terms = Vec::new();
+    let mut ones = 0_i128;
+    let mut tracked_vars = 0_u32;
+    let mut extra_cols = Vec::new();
+    let mut extra_rows = Vec::new();
+
+    for (col_id, col_def) in src.columns().iter() {
         if col_def.integrality() != column::Integrality::Integer {
             continue;
         }
         let b = base_boxes.get(col_id.slot()).copied()?;
+        if b.is_fixed() {
+            continue;
+        }
         if b.lower() == 0 && b.upper() == 1 {
-            binaries = binaries.saturating_add(1);
+            tracked_vars = tracked_vars.saturating_add(1);
             let iv = inc.get(col_id.slot()).copied().unwrap_or(0);
             if iv == 1 {
                 terms.push((col_id, -1));
@@ -389,15 +402,103 @@ pub(crate) fn build_local_branching(
             } else {
                 terms.push((col_id, 1));
             }
+            continue;
         }
+        if b.lower() <= -domain::BOUND_LIMIT || b.upper() >= domain::BOUND_LIMIT {
+            continue;
+        }
+        let iv = inc
+            .get(col_id.slot())
+            .copied()
+            .unwrap_or(b.lower())
+            .clamp(b.lower(), b.upper());
+        let down_span = i128::from(iv).checked_sub(i128::from(b.lower()))?;
+        let up_span = i128::from(b.upper()).checked_sub(i128::from(iv))?;
+        let down_ok = down_span == 0 || domain::Coefficient::admits(down_span);
+        let up_ok = up_span == 0 || domain::Coefficient::admits(up_span);
+        if !down_ok || !up_ok {
+            continue;
+        }
+
+        let mut d_minus = None;
+        let mut d_plus = None;
+        if down_span > 0 {
+            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
+            let d_id = column::Id::new(slot);
+            extra_cols.push(column::Column::binary().ok()?);
+            let span_i64 = i64::try_from(down_span).ok()?;
+            extra_rows.push(row::Row::at_least(
+                vec![(col_id, 1), (d_id, span_i64)],
+                iv,
+                row::Origin::Model(row::Tag::new(next_tag)),
+            ));
+            next_tag = next_tag.saturating_add(1);
+            terms.push((d_id, 1));
+            d_minus = Some(d_id);
+        }
+        if up_span > 0 {
+            let slot = u32::try_from(base_cols.checked_add(extra_cols.len())?).ok()?;
+            let d_id = column::Id::new(slot);
+            extra_cols.push(column::Column::binary().ok()?);
+            let neg_span_i64 = i64::try_from(up_span.checked_neg()?).ok()?;
+            extra_rows.push(row::Row::at_most(
+                vec![(col_id, 1), (d_id, neg_span_i64)],
+                iv,
+                row::Origin::Model(row::Tag::new(next_tag)),
+            ));
+            next_tag = next_tag.saturating_add(1);
+            terms.push((d_id, 1));
+            d_plus = Some(d_id);
+        }
+        if let (Some(dm), Some(dp)) = (d_minus, d_plus) {
+            extra_rows.push(row::Row::at_most(
+                vec![(dm, 1), (dp, 1)],
+                1,
+                row::Origin::Model(row::Tag::new(next_tag)),
+            ));
+            next_tag = next_tag.saturating_add(1);
+        }
+        tracked_vars = tracked_vars.saturating_add(1);
     }
-    if binaries <= 2 || spec.params.radius == 0 || spec.params.radius >= binaries {
+
+    Some(DistanceTerms {
+        terms,
+        ones,
+        tracked_vars,
+        extra_cols,
+        extra_rows,
+    })
+}
+
+pub(crate) fn build_local_branching(
+    spec: &NeighborhoodSpec<'_>,
+    base_boxes: &[domain::Bounds],
+) -> Option<problem::MipProblem> {
+    let inc = spec.hints.incumbent?;
+    let mut dist = collect_distance_slacks(spec.target.problem, base_boxes, inc)?;
+    if dist.tracked_vars <= 2
+        || spec.params.radius == 0
+        || spec.params.radius >= dist.tracked_vars
+        || dist.terms.is_empty()
+    {
         return None;
     }
+    let ones = i64::try_from(dist.ones).ok()?;
     let rhs = i64::from(spec.params.radius).checked_sub(ones)?;
-    let extra_row = row::Row::at_most(terms, rhs, row::Origin::Level(spec.target.active_level));
+    let ball_row = row::Row::at_most(
+        dist.terms,
+        rhs,
+        row::Origin::Level(spec.target.active_level),
+    );
+    dist.extra_rows.push(ball_row);
 
-    rebuild_with_bounds(spec.target.problem, base_boxes, &[extra_row], None)
+    rebuild_with_bounds_and_extras(
+        spec.target.problem,
+        base_boxes,
+        &dist.extra_cols,
+        &dist.extra_rows,
+        None,
+    )
 }
 
 pub(crate) fn build_proximity(
@@ -422,32 +523,18 @@ pub(crate) fn build_proximity(
         row::Origin::Level(spec.target.active_level),
     );
 
-    let mut hamming_terms = Vec::new();
-    let mut ones = 0_i128;
-    for (col_id, col_def) in spec.target.problem.columns().iter() {
-        if col_def.integrality() != column::Integrality::Integer {
-            continue;
-        }
-        let b = base_boxes.get(col_id.slot()).copied()?;
-        if b.lower() == 0 && b.upper() == 1 {
-            let iv = inc.get(col_id.slot()).copied().unwrap_or(0);
-            if iv == 1 {
-                hamming_terms.push((col_id, -1_i64));
-                ones = ones.saturating_add(1);
-            } else {
-                hamming_terms.push((col_id, 1_i64));
-            }
-        }
-    }
-    if hamming_terms.is_empty() {
+    let mut dist = collect_distance_slacks(spec.target.problem, base_boxes, inc)?;
+    if dist.terms.is_empty() {
         return None;
     }
+    dist.extra_rows.push(cutoff_row);
 
-    rebuild_with_bounds(
+    rebuild_with_bounds_and_extras(
         spec.target.problem,
         base_boxes,
-        &[cutoff_row],
-        Some((hamming_terms, ones)),
+        &dist.extra_cols,
+        &dist.extra_rows,
+        Some((dist.terms, dist.ones)),
     )
 }
 
@@ -457,13 +544,30 @@ pub(crate) fn rebuild_with_bounds(
     extra_rows: &[row::Row],
     override_obj: Option<(Vec<(column::Id, i64)>, i128)>,
 ) -> Option<problem::MipProblem> {
+    rebuild_with_bounds_and_extras(src, bounds, &[], extra_rows, override_obj)
+}
+
+fn rebuild_with_bounds_and_extras(
+    src: &problem::MipProblem,
+    bounds: &[domain::Bounds],
+    extra_cols: &[column::Column],
+    extra_rows: &[row::Row],
+    override_obj: Option<(Vec<(column::Id, i64)>, i128)>,
+) -> Option<problem::MipProblem> {
     let mut built = builder::Builder::new();
-    let mut col_ids = Vec::with_capacity(src.columns().len());
+    let total_cols = src.columns().len().checked_add(extra_cols.len())?;
+    let mut col_ids = Vec::with_capacity(total_cols);
+    let mut built_cols = Vec::with_capacity(total_cols);
 
     for (idx, (_, col_def)) in src.columns().iter().enumerate() {
         let b = bounds.get(idx).copied()?;
         let new_col = column::Column::from_domain(b, col_def.integrality());
+        built_cols.push(new_col);
         col_ids.push(built.add_column(new_col).ok()?);
+    }
+    for &ec in extra_cols {
+        built_cols.push(ec);
+        col_ids.push(built.add_column(ec).ok()?);
     }
 
     let remap_terms = |terms: &[(column::Id, i64)]| -> Option<Vec<(column::Id, i64)>> {
@@ -473,15 +577,17 @@ pub(crate) fn rebuild_with_bounds(
             .collect()
     };
 
+    let mut row_ids = Vec::with_capacity(src.rows().len());
     for (_, r_def) in src.rows().iter() {
         let terms = remap_terms(r_def.terms())?;
-        built
+        let rid = built
             .add_row(row::Row::from_domain(
                 terms,
                 r_def.domain_range(),
                 r_def.origin(),
             ))
             .ok()?;
+        row_ids.push(rid);
     }
     for er in extra_rows {
         let terms = remap_terms(er.terms())?;
@@ -489,6 +595,39 @@ pub(crate) fn rebuild_with_bounds(
             .add_row(row::Row::from_domain(terms, er.domain_range(), er.origin()))
             .ok()?;
     }
+
+    for ind in src.indicators().records() {
+        let lit = *col_ids.get(ind.literal().slot())?;
+        let forced = *col_ids.get(ind.forced().slot())?;
+        let r = *row_ids.get(ind.row().slot())?;
+        let lit_binary = built_cols.get(lit.slot()).is_some_and(|col| {
+            col.integrality() == column::Integrality::Integer
+                && col
+                    .finite()
+                    .is_some_and(|b| b.lower() == 0 && b.upper() == 1)
+        });
+        let forced_positive = built_cols
+            .get(forced.slot())
+            .and_then(column::Column::finite)
+            .is_some_and(|b| b.upper() > 0);
+        if lit_binary && forced_positive {
+            built.indicator(lit, forced, r).ok()?;
+        }
+    }
+
+    for entry in src.tie().entries() {
+        let col = *col_ids.get(entry.column().slot())?;
+        let mapped = tie::Entry::new(entry.coordinate(), col, entry.scale());
+        built.tie(mapped).ok()?;
+    }
+
+    let mut classes: Vec<Option<priority::Class>> = (0..src.columns().len())
+        .map(|slot| src.priorities().classes().get(slot).copied().flatten())
+        .collect();
+    classes.resize(col_ids.len(), None);
+    built
+        .priorities(classes, src.priorities().indicators())
+        .ok()?;
 
     if let Some((hamming_terms, offset)) = override_obj {
         let mapped = remap_terms(&hamming_terms)?;
@@ -525,6 +664,5 @@ pub(crate) fn rebuild_with_bounds(
     }
 
     let built_prob = built.build();
-    let _ = Ordering::Equal;
     built_prob.with_families(src.families().clone()).ok()
 }

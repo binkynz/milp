@@ -436,6 +436,11 @@ where
                     }
                 }
 
+                let lp_primals_before_cuts = worker
+                    .relaxation
+                    .node_lp
+                    .iterate()
+                    .map(|it| it.col_values());
                 let cut_settings = spec
                     .cfg
                     .relaxation
@@ -474,6 +479,7 @@ where
                     .cuts
                     .applied
                     .saturating_add(round_out.stats.total_applied());
+                let mut round_applied_refs = round_out.applied_refs.clone();
                 for rref in &round_out.applied_refs {
                     applied_cut_refs.push(*rref);
                     if let Some(pref) = rref.pool()
@@ -484,7 +490,74 @@ where
                         emitted_cuts.push(rec.cut().clone());
                     }
                 }
-                if round_out.applied_refs.is_empty() {
+                if candidate::CandidateEvaluator::has_fractional_families(
+                    &spec.ctx.problems.original_problem,
+                ) && round_out.stop == round::RoundStop::Completed
+                    && !tables
+                        .cancel
+                        .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                    && let Some(primals) = lp_primals_before_cuts
+                {
+                    let relaxed_orig = spec
+                        .ctx
+                        .problems
+                        .postsolve
+                        .uncrush_relaxed(point::Relaxed::new(primals));
+                    let lazy_before = worker.runtime.clock.spent_raw();
+                    let lazy_rows = candidate::CandidateEvaluator::separate_fractional(
+                        &spec.ctx.problems.original_problem,
+                        &relaxed_orig,
+                        &mut worker.runtime.clock,
+                    );
+                    let lazy_spent = worker.runtime.clock.spent_raw().saturating_sub(lazy_before);
+                    worker
+                        .pending
+                        .metrics
+                        .record_phase(metrics::Phase::TreeCuts, lazy_spent);
+                    match eval::apply_lazy_rows_to_lp(
+                        &lazy_rows,
+                        spec.ctx,
+                        &worker.relaxation.trail,
+                        pool,
+                        &mut worker.relaxation.node_lp,
+                        u64::from(round_idx),
+                    )? {
+                        eval::LazyCutApplyOutcome::ProvedInfeasible => {
+                            worker.pending.metrics.tree.processed =
+                                worker.pending.metrics.tree.processed.saturating_add(1);
+                            worker.pending.metrics.tree.pruned =
+                                worker.pending.metrics.tree.pruned.saturating_add(1);
+                            return Ok(NodeStepResult {
+                                kind: NodeStepKind::ClosedInfeasible,
+                                emitted_cuts,
+                                applied_cut_refs,
+                            });
+                        }
+                        eval::LazyCutApplyOutcome::Applied {
+                            applied_refs: lazy_refs,
+                            newly_minted_cuts,
+                            generated_count,
+                        } => {
+                            worker.pending.metrics.cuts.generated = worker
+                                .pending
+                                .metrics
+                                .cuts
+                                .generated
+                                .saturating_add(generated_count);
+                            let applied_u64 = u64::try_from(lazy_refs.len()).unwrap_or(u64::MAX);
+                            worker.pending.metrics.cuts.applied = worker
+                                .pending
+                                .metrics
+                                .cuts
+                                .applied
+                                .saturating_add(applied_u64);
+                            applied_cut_refs.extend(lazy_refs.iter().copied());
+                            round_applied_refs.extend(lazy_refs);
+                            emitted_cuts.extend(newly_minted_cuts);
+                        }
+                    }
+                }
+                if round_applied_refs.is_empty() {
                     let summary = eval::build_round_outcome_summary(
                         0,
                         prev_round_lb.as_ref(),
@@ -542,7 +615,7 @@ where
                             &mut worker.relaxation.node_lp,
                             pool,
                             &mut worker.policies.cut_scheduler,
-                            &round_out.applied_refs,
+                            &round_applied_refs,
                             cut_settings.purge,
                             summary,
                         )?;

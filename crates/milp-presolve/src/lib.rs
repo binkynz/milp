@@ -23,6 +23,7 @@
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 
+pub mod component;
 pub mod outcome;
 pub mod postsolve;
 pub mod primal;
@@ -47,6 +48,9 @@ const _: fn() = || {
     assert_send_sync::<settings::ColumnSettings>();
     assert_send_sync::<settings::Caps>();
     assert_send_sync::<settings::SettingsError>();
+    assert_send_sync::<component::ComponentSlice>();
+    assert_send_sync::<component::Decomposition>();
+    assert_send_sync::<component::TrivialVerdict>();
     assert_send_sync::<outcome::Outcome>();
     assert_send_sync::<outcome::Reduced>();
     assert_send_sync::<outcome::Infeasible>();

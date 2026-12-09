@@ -18,7 +18,7 @@ const MAX_DOMINATED_PAIRS_CHECKED: usize = 65_536;
 const MAX_DOMINATED_PARTNERS_PER_COLUMN: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShiftDirection {
+pub(crate) enum ShiftDirection {
     DecreaseFirst,
     IncreaseFirst,
 }
@@ -36,6 +36,7 @@ pub(crate) fn run(
         return Ok(true);
     }
     let num_cols = working.columns.boxes.len();
+    let multi_obj = working.matrix.objectives.len() > 1;
     let mut pairs_checked = 0_usize;
 
     for c_i in 0..num_cols {
@@ -63,19 +64,18 @@ pub(crate) fn run(
         if o_i.both_bounded() && b_i.is_fixed() {
             continue;
         }
-        let objective::Cost::Fixed(obj_i) = cost_i else {
-            continue;
-        };
-        if working.matrix.objectives.len() > 1 {
-            continue;
-        }
-        if working
-            .matrix
-            .objectives
-            .first()
-            .is_some_and(|obj| obj.coeff(col_i) != obj_i)
-        {
-            continue;
+        if !multi_obj {
+            let Some((_, obj_i)) = cost_i.single_coeff() else {
+                continue;
+            };
+            if working
+                .matrix
+                .objectives
+                .first()
+                .is_some_and(|obj| obj.coeff(col_i) != obj_i)
+            {
+                continue;
+            }
         }
         if pairs_checked >= MAX_DOMINATED_PAIRS_CHECKED {
             return Ok(true);
@@ -136,26 +136,47 @@ pub(crate) fn run(
                 // Increasing integer `j` cannot safely compensate for fractional continuous `i`.
                 continue;
             }
-            let objective::Cost::Fixed(obj_j) = cost_j else {
-                continue;
-            };
-            if working
-                .matrix
-                .objectives
-                .first()
-                .is_some_and(|obj| obj.coeff(col_j) != obj_j)
-            {
-                continue;
+            if !multi_obj {
+                let Some((_, obj_j)) = cost_j.single_coeff() else {
+                    continue;
+                };
+                if working
+                    .matrix
+                    .objectives
+                    .first()
+                    .is_some_and(|obj| obj.coeff(col_j) != obj_j)
+                {
+                    continue;
+                }
             }
             if o_j.both_bounded() && b_j.is_fixed() {
                 continue;
             }
+            let dec_cost_ok = if !multi_obj {
+                cost_j.single_coeff().map_or(0, |(_, c)| c)
+                    <= cost_i.single_coeff().map_or(0, |(_, c)| c)
+            } else if cost_i.is_zero() && cost_j.is_zero() {
+                true
+            } else {
+                objective::dominates_cost_vector(
+                    &working.matrix.objectives,
+                    &working.guards.level_order,
+                    col_j,
+                    col_i,
+                )
+            };
             // Decreasing `i` (`x_i -> x_i - d`, `x_j -> x_j + d`): preserves or improves
-            // objective (`obj_j <= obj_i`) and feasibility whenever `j` has an open upper bound.
+            // objective vector and feasibility whenever `j` has an open upper bound.
             if !o_i.is_lower_open()
-                && obj_j <= obj_i
                 && o_j.is_upper_open()
-                && shift_dominates(working, col_i, col_j, ShiftDirection::DecreaseFirst)
+                && dec_cost_ok
+                && shift_dominates(
+                    &working.matrix.rows,
+                    &working.matrix.by_column,
+                    col_i,
+                    col_j,
+                    ShiftDirection::DecreaseFirst,
+                )
             {
                 if working.fix_column(col_i, b_i.lower(), record::Fixing::Dominated, None)
                     == rewrite::BoundUpdate::Updated
@@ -164,12 +185,31 @@ pub(crate) fn run(
                 }
                 break;
             }
+            let inc_cost_ok = if !multi_obj {
+                cost_i.single_coeff().map_or(0, |(_, c)| c)
+                    <= cost_j.single_coeff().map_or(0, |(_, c)| c)
+            } else if cost_i.is_zero() && cost_j.is_zero() {
+                true
+            } else {
+                objective::dominates_cost_vector(
+                    &working.matrix.objectives,
+                    &working.guards.level_order,
+                    col_i,
+                    col_j,
+                )
+            };
             // Increasing `i` (`x_i -> x_i + d`, `x_j -> x_j - d`): preserves or improves
-            // objective (`obj_i <= obj_j`) and feasibility whenever `j` has an open lower bound.
+            // objective vector and feasibility whenever `j` has an open lower bound.
             if !o_i.is_upper_open()
-                && obj_i <= obj_j
                 && o_j.is_lower_open()
-                && shift_dominates(working, col_i, col_j, ShiftDirection::IncreaseFirst)
+                && inc_cost_ok
+                && shift_dominates(
+                    &working.matrix.rows,
+                    &working.matrix.by_column,
+                    col_i,
+                    col_j,
+                    ShiftDirection::IncreaseFirst,
+                )
             {
                 if working.fix_column(col_i, b_i.upper(), record::Fixing::Dominated, None)
                     == rewrite::BoundUpdate::Updated
@@ -184,8 +224,9 @@ pub(crate) fn run(
     Ok(true)
 }
 
-fn shift_dominates(
-    working: &working::Working,
+pub(crate) fn shift_dominates(
+    rows_slice: &[working_row::Row],
+    by_column: &[Vec<(u32, i64)>],
     col_i: u32,
     col_j: u32,
     direction: ShiftDirection,
@@ -197,10 +238,7 @@ fn shift_dominates(
     let Ok(c_j) = usize::try_from(col_j) else {
         return false;
     };
-    let (Some(inc_i), Some(inc_j)) = (
-        working.matrix.by_column.get(c_i),
-        working.matrix.by_column.get(c_j),
-    ) else {
+    let (Some(inc_i), Some(inc_j)) = (by_column.get(c_i), by_column.get(c_j)) else {
         return false;
     };
     // Gather all live rows containing `col_i` or `col_j`.
@@ -219,7 +257,7 @@ fn shift_dominates(
         let Ok(r_idx) = usize::try_from(row_slot) else {
             return false;
         };
-        let Some(listed) = working.matrix.rows.get(r_idx) else {
+        let Some(listed) = rows_slice.get(r_idx) else {
             continue;
         };
         if listed.liveness() != working_row::Liveness::Live {

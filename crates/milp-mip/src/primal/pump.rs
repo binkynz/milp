@@ -153,7 +153,13 @@ impl FeasibilityPump {
             .map(|(id, _)| id)
             .collect();
 
-        if binary_cols.is_empty() && general_int_cols.is_empty() {
+        let mut all_int_cols: Vec<column::Id> =
+            Vec::with_capacity(binary_cols.len().saturating_add(general_int_cols.len()));
+        all_int_cols.extend_from_slice(&binary_cols);
+        all_int_cols.extend_from_slice(&general_int_cols);
+        all_int_cols.sort_unstable();
+
+        if all_int_cols.is_empty() {
             return dive::DiveOutcome::NoPoint;
         }
 
@@ -239,7 +245,7 @@ impl FeasibilityPump {
         {
             let active_cols = match scope {
                 pump_lp::PumpStageScope::BinaryOnly => &binary_cols,
-                pump_lp::PumpStageScope::AllIntegers => &general_int_cols,
+                pump_lp::PumpStageScope::AllIntegers => &all_int_cols,
             };
             let mut history: Vec<Vec<i64>> = Vec::new();
             let mut stall_rounds = 0_u32;
@@ -554,5 +560,78 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn stage2_pump_tracks_binary_columns_and_fails_closed_without_base_lp() {
+        let mut b = builder::Builder::new();
+        let bin = b.add_column(column::Column::binary().unwrap()).unwrap();
+        let int_col = b
+            .add_column(column::Column::bounded(0, 3, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let cont = b
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        // Require bin = 1 and int_col >= 1; fractional seed [0.5, 1.0, 0.0] has integral int_col
+        // while bin is fractional.
+        b.add_row(row::Row::at_least(
+            vec![(bin, 2), (cont, 1)],
+            2,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        b.add_row(row::Row::at_least(
+            vec![(int_col, 1)],
+            1,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+        let obj = b
+            .objective(vec![(bin, 1), (int_col, 1), (cont, 2)])
+            .unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(100_000);
+        let costs = crate::primal::level_costs(&problem, level::Id::new(0));
+        assert!(!super::pump_lp::complete_continuous_feasible(
+            &mut None,
+            &problem,
+            &costs,
+            &[0, 1, 0],
+            &config::PumpPivotConfig::default(),
+            &mut frame,
+            None,
+        ));
+        let _ = frame.finish();
+
+        let store = structure::Structure::new();
+        let cfg = config::EngineConfig::default();
+        let mut rng = clock::DeterministicRng::new(7, 0, 0, clock::WorkerId::MAIN);
+        let mut p_frame = clk.push_frame(200_000);
+        let preq = pump::PumpRequest::new(&problem, &store, level::Id::new(0), &cfg.search.dive)
+            .with_seed(Some(&[0.5, 1.0, 0.0]));
+        let p_out = pump::FeasibilityPump::new().run(&preq, &mut rng, &mut p_frame);
+        match p_out {
+            dive::DiveOutcome::Candidate(
+                crate::node::candidate::CandidatePoint::ReducedIntegral(pt),
+            ) => {
+                assert!(
+                    pt.value(bin).is_some_and(|v| v == 0 || v == 1),
+                    "binary must stay valid binary"
+                );
+            }
+            dive::DiveOutcome::NoPoint => {}
+            other => panic!("unexpected pump outcome: {other:?}"),
+        }
     }
 }

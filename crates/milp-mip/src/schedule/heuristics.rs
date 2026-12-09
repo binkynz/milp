@@ -406,8 +406,7 @@ impl HeuristicLedger {
         }
     }
 
-    /// Merges another worker's ledger delta deterministically.
-    pub fn merge_from(&mut self, other: &Self) {
+    fn merge_counts_and_work(&mut self, other: &Self) {
         self.counts.calls = self.counts.calls.saturating_add(other.counts.calls);
         self.counts.successes = self.counts.successes.saturating_add(other.counts.successes);
         self.work.total_work_raw = self
@@ -431,6 +430,11 @@ impl HeuristicLedger {
             .work
             .tree_failed_work_raw
             .saturating_add(other.work.tree_failed_work_raw);
+    }
+
+    /// Merges another worker's ledger delta deterministically.
+    pub fn merge_from(&mut self, other: &Self) {
+        self.merge_counts_and_work(other);
         if other.counts.calls > 0 {
             if other.counts.consecutive_misses == 0 {
                 self.counts.consecutive_misses = 0;
@@ -903,9 +907,47 @@ impl HeuristicManager {
         let mut sorted: Vec<HeuristicDelta> = deltas.into_iter().collect();
         sorted.sort_by_key(|d| d.worker);
 
-        for delta in sorted {
-            for (dst, src) in self.ledgers.iter_mut().zip(delta.ledgers.iter()) {
-                dst.merge_from(src);
+        for (idx, dst) in self.ledgers.iter_mut().enumerate() {
+            let mut any_root_reset = false;
+            let mut root_misses_sum = 0_u32;
+            let mut any_tree_reset = false;
+            let mut tree_misses_sum = 0_u32;
+            for delta in &sorted {
+                if let Some(src) = delta.ledgers.get(idx) {
+                    dst.merge_counts_and_work(src);
+                    if src.counts.calls > 0 {
+                        if src.counts.consecutive_misses == 0 {
+                            any_root_reset = true;
+                        } else {
+                            root_misses_sum =
+                                root_misses_sum.saturating_add(src.counts.consecutive_misses);
+                        }
+                    }
+                    if src.counts.tree_calls > 0 {
+                        if src.counts.tree_consecutive_misses == 0 {
+                            any_tree_reset = true;
+                        } else {
+                            tree_misses_sum =
+                                tree_misses_sum.saturating_add(src.counts.tree_consecutive_misses);
+                        }
+                    }
+                }
+            }
+            if any_root_reset {
+                dst.counts.consecutive_misses = 0;
+            } else if root_misses_sum > 0 {
+                dst.counts.consecutive_misses = dst
+                    .counts
+                    .consecutive_misses
+                    .saturating_add(root_misses_sum);
+            }
+            if any_tree_reset {
+                dst.counts.tree_consecutive_misses = 0;
+            } else if tree_misses_sum > 0 {
+                dst.counts.tree_consecutive_misses = dst
+                    .counts
+                    .tree_consecutive_misses
+                    .saturating_add(tree_misses_sum);
             }
         }
     }
@@ -1490,5 +1532,60 @@ mod tests {
             heuristics::IncumbentPresence::Absent,
             &cfg,
         ));
+    }
+
+    #[test]
+    fn merge_deltas_is_worker_order_independent_for_same_epoch_hits_and_misses() {
+        let mut hit = heuristics::HeuristicDelta::new(clock::WorkerId::new(0));
+        if let Some(l) = hit.ledgers.get_mut(heuristics::HeuristicId::Diving.index()) {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Root,
+                1_000,
+                5_000,
+                heuristics::HeuristicOutcome::ProducedCandidate,
+            );
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                1_000,
+                5_000,
+                heuristics::HeuristicOutcome::FoundIncumbent,
+            );
+        }
+        let mut miss = heuristics::HeuristicDelta::new(clock::WorkerId::new(1));
+        if let Some(l) = miss
+            .ledgers
+            .get_mut(heuristics::HeuristicId::Diving.index())
+        {
+            l.record_in_stage(
+                heuristics::ExecutionStage::Root,
+                1_000,
+                5_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+            l.record_in_stage(
+                heuristics::ExecutionStage::Tree,
+                1_000,
+                5_000,
+                heuristics::HeuristicOutcome::NoProgress,
+            );
+        }
+
+        let mut mgr_a = heuristics::HeuristicManager::new();
+        mgr_a.merge_deltas([hit, miss]);
+
+        // Swap worker IDs so the miss arrives on worker 0 and the hit on worker 1.
+        let mut hit_swapped = hit;
+        hit_swapped.worker = clock::WorkerId::new(1);
+        let mut miss_swapped = miss;
+        miss_swapped.worker = clock::WorkerId::new(0);
+        let mut mgr_b = heuristics::HeuristicManager::new();
+        mgr_b.merge_deltas([miss_swapped, hit_swapped]);
+
+        let la = mgr_a.ledger(heuristics::HeuristicId::Diving);
+        let lb = mgr_b.ledger(heuristics::HeuristicId::Diving);
+        assert_eq!(la.counts.consecutive_misses, 0);
+        assert_eq!(lb.counts.consecutive_misses, 0);
+        assert_eq!(la.counts.tree_consecutive_misses, 0);
+        assert_eq!(lb.counts.tree_consecutive_misses, 0);
     }
 }

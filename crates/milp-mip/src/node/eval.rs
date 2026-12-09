@@ -4,10 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use num_traits::ToPrimitive as _;
 
-use milp_core::clock;
 use milp_core::model::{column, level, problem, row, value as model_value};
 use milp_core::space::{lazy, point, validity};
-use milp_cuts::{cut, scheduler};
+use milp_core::{clock, row_origin};
+use milp_cuts::{cut, pool, scheduler};
 use milp_exact::number;
 use milp_lp::{basis, completion, node as lp_node, solver, symmetry as lp_symmetry};
 use milp_presolve::postsolve;
@@ -311,6 +311,129 @@ pub(crate) fn lazy_rows_to_cuts(
         cuts: out,
         proved_infeasible,
     }
+}
+
+/// Result of converting, checking against trail bounds, committing, and applying lazy rows into
+/// a [`pool::CutPool`] and [`lp_node::NodeLp`].
+pub(crate) enum LazyCutApplyOutcome {
+    Applied {
+        applied_refs: Vec<row_origin::RowRef>,
+        newly_minted_cuts: Vec<cut::Cut>,
+        generated_count: u64,
+    },
+    ProvedInfeasible,
+}
+
+/// Returns `true` when `sum(terms) <= upper` strictly contradicts exact trail bounds.
+pub(crate) fn cut_contradicts_exact_trail(
+    terms: &[(column::Id, i64)],
+    upper: i64,
+    trail: &trail::DomainTrail,
+) -> bool {
+    let mut min_act = 0_i128;
+    for &(col, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(bounds) = trail.bounds(col) else {
+            return false;
+        };
+        let Some(origin) = trail.origin(col) else {
+            return false;
+        };
+        let contrib = if coeff > 0 {
+            if origin.lower != trail::BoundOrigin::Exact {
+                return false;
+            }
+            i128::from(coeff).checked_mul(i128::from(bounds.lower()))
+        } else {
+            if origin.upper != trail::BoundOrigin::Exact {
+                return false;
+            }
+            i128::from(coeff).checked_mul(i128::from(bounds.upper()))
+        };
+        let Some(c) = contrib else {
+            return false;
+        };
+        let Some(next) = min_act.checked_add(c) else {
+            return false;
+        };
+        min_act = next;
+    }
+
+    min_act > i128::from(upper)
+}
+
+/// Converts globally valid original-space `lazy_rows` via [`lazy_rows_to_cuts`], checks trail
+/// consistency, deduplicates into `cut_pool`, and appends or reactivates sticky cuts in `node_lp`.
+pub(crate) fn apply_lazy_rows_to_lp(
+    lazy_rows: &[(lazy::Id, row::Row)],
+    ctx: &state::LevelContext,
+    trail: &trail::DomainTrail,
+    cut_pool: &mut pool::CutPool,
+    node_lp: &mut lp_node::NodeLp,
+    round_added: u64,
+) -> Result<LazyCutApplyOutcome, cut::CutError> {
+    if lazy_rows.is_empty() {
+        return Ok(LazyCutApplyOutcome::Applied {
+            applied_refs: Vec::new(),
+            newly_minted_cuts: Vec::new(),
+            generated_count: 0,
+        });
+    }
+    let converted = lazy_rows_to_cuts(
+        lazy_rows,
+        &ctx.problems.postsolve,
+        ctx.objective.base_validity,
+    );
+    if converted.proved_infeasible {
+        return Ok(LazyCutApplyOutcome::ProvedInfeasible);
+    }
+
+    let generated_count = u64::try_from(converted.cuts.len()).unwrap_or(u64::MAX);
+    let mut applied_refs = Vec::with_capacity(converted.cuts.len());
+    let mut newly_minted_cuts = Vec::new();
+    for cut_item in converted.cuts {
+        if cut_contradicts_exact_trail(cut_item.terms(), cut_item.upper(), trail) {
+            return Ok(LazyCutApplyOutcome::ProvedInfeasible);
+        }
+        let Some(rref) = cut_pool.commit_cut_dedup(cut_item.clone(), None, round_added) else {
+            continue;
+        };
+        let is_newly_minted = rref
+            .pool()
+            .is_some_and(|pref| !cut_pool.is_inherited_slot(pref));
+        let applied = match node_lp.is_cut_deactivated(rref) {
+            Some(true) => {
+                node_lp.reactivate_cuts(&[rref])?;
+                node_lp.rescope_cut(rref, cut_item.validity());
+                true
+            }
+            Some(false) => false,
+            None => {
+                let append_res = node_lp.append_cut(
+                    cut_item.terms(),
+                    cut_item.upper(),
+                    cut_item.validity(),
+                    rref,
+                )?;
+                cut_pool.settle_append(rref, append_res, pool::StickyMode::Sticky);
+                matches!(append_res, lp_node::CutAppended::Applied(_))
+            }
+        };
+        if applied {
+            applied_refs.push(rref);
+            if is_newly_minted {
+                newly_minted_cuts.push(cut_item);
+            }
+        }
+    }
+
+    Ok(LazyCutApplyOutcome::Applied {
+        applied_refs,
+        newly_minted_cuts,
+        generated_count,
+    })
 }
 
 /// Computes node validity joined along `node.lineage` back to `ctx.objective.base_validity`.

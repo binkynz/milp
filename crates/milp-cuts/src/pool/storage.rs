@@ -11,6 +11,7 @@ use milp_exact::integer;
 use crate::{cut, pool, settings};
 
 const PARALLEL_CHECK_WINDOW: usize = 512;
+const HASH_INIT: u64 = 0x517c_c1b7_2722_0a95;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BaseSlotState {
@@ -44,46 +45,56 @@ pub(super) struct LocalEntry {
     pub(super) status: LocalEntryStatus,
 }
 
-/// Canonical primitive normal `(terms / gcd)` used for exact dominance comparison.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DirectionKey {
-    nonzeros: usize,
-    direction: Vec<(model_col::Id, i64)>,
+const fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
-impl DirectionKey {
-    pub(super) fn of(terms: &[(model_col::Id, i64)]) -> (Self, i64) {
-        let gcd_u64 = terms.iter().fold(0_u64, |acc, &(_, v)| {
-            integer::gcd_u64(acc, v.unsigned_abs())
-        });
-        let divisor = i64::try_from(gcd_u64).ok().filter(|&d| d > 0).unwrap_or(1);
-        let direction: Vec<(model_col::Id, i64)> =
-            terms.iter().map(|&(col, v)| (col, v / divisor)).collect();
-
-        (
-            Self {
-                nonzeros: direction.len(),
-                direction,
-            },
-            divisor,
-        )
-    }
-}
-
-/// Exact `(terms, upper)` deduplication key for [`pool::CutPool`].
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ExactKey {
-    terms: Vec<(model_col::Id, i64)>,
-    upper: i64,
-}
-
-impl ExactKey {
-    pub(super) fn of_cut(cut: &cut::Cut) -> Self {
-        Self {
-            terms: cut.terms().to_vec(),
-            upper: cut.upper(),
+/// Computes canonical `(hash, gcd_divisor)` over normalized `terms / gcd` without heap allocation.
+pub(super) fn normalized_hash_and_divisor(terms: &[(model_col::Id, i64)]) -> (u64, i64) {
+    let mut gcd_u64 = 0_u64;
+    for &(_, v) in terms {
+        gcd_u64 = integer::gcd_u64(gcd_u64, v.unsigned_abs());
+        if gcd_u64 == 1 {
+            break;
         }
     }
+    let divisor = i64::try_from(gcd_u64).ok().filter(|&d| d > 0).unwrap_or(1);
+    let mut hash = mix64(HASH_INIT ^ u64::try_from(terms.len()).unwrap_or(u64::MAX));
+    if divisor == 1 {
+        for &(col, v) in terms {
+            hash = mix64(hash ^ u64::from(col.get()));
+            hash = mix64(hash ^ (v as u64));
+        }
+    } else {
+        for &(col, v) in terms {
+            hash = mix64(hash ^ u64::from(col.get()));
+            hash = mix64(hash ^ ((v / divisor) as u64));
+        }
+    }
+
+    (hash, divisor)
+}
+
+pub(super) fn same_normalized_direction(
+    left_terms: &[(model_col::Id, i64)],
+    left_divisor: i64,
+    right_terms: &[(model_col::Id, i64)],
+    right_divisor: i64,
+) -> bool {
+    if left_terms.len() != right_terms.len() {
+        return false;
+    }
+    if left_divisor == 1 && right_divisor == 1 {
+        return left_terms == right_terms;
+    }
+
+    left_terms
+        .iter()
+        .zip(right_terms)
+        .all(|(&(lc, lv), &(rc, rv))| lc == rc && (lv / left_divisor) == (rv / right_divisor))
 }
 
 impl pool::LocalCutStore {
@@ -101,14 +112,24 @@ impl pool::LocalCutStore {
         {
             return None;
         }
-        let (key, divisor) = DirectionKey::of(cut.terms());
+        let (dir_hash, divisor) = normalized_hash_and_divisor(cut.terms());
         let base_off = usize::try_from(self.base_offset).unwrap_or(0);
-        let existing = self.by_direction.get(&key).map_or(&[][..], Vec::as_slice);
+        let existing = self
+            .by_direction
+            .get(&dir_hash)
+            .map_or(&[][..], Vec::as_slice);
         for &lref in existing {
             if let Some(rel) = lref.slot().checked_sub(base_off)
                 && let Some(entry) = self.entries.get_mut(rel)
             {
-                if entry.status == LocalEntryStatus::Refused {
+                if entry.status == LocalEntryStatus::Refused
+                    || !same_normalized_direction(
+                        cut.terms(),
+                        divisor,
+                        entry.cut.terms(),
+                        entry.divisor,
+                    )
+                {
                     continue;
                 }
                 let valid_here = match entry.cut.validity().region() {
@@ -143,7 +164,7 @@ impl pool::LocalCutStore {
             regions: vec![(node_id, proof)],
             status: LocalEntryStatus::Active,
         });
-        self.by_direction.entry(key).or_default().push(lref);
+        self.by_direction.entry(dir_hash).or_default().push(lref);
 
         Some(lref)
     }
@@ -159,11 +180,47 @@ impl pool::LocalCutStore {
 }
 
 impl pool::CutPool {
-    pub(super) fn find_exact(&self, exact: &ExactKey) -> Option<row_origin::PoolRef> {
-        self.exact_index
-            .get(exact)
-            .copied()
-            .or_else(|| self.base.as_ref()?.exact_index.get(exact).copied())
+    pub(super) fn find_equivalent_covering(
+        &self,
+        cut: &cut::Cut,
+        dir_hash: u64,
+        divisor: i64,
+    ) -> Option<row_origin::PoolRef> {
+        let local_refs = self
+            .direction_index
+            .get(&dir_hash)
+            .map_or(&[][..], Vec::as_slice);
+        let base_refs = self
+            .base
+            .as_ref()
+            .and_then(|b| b.direction_index.get(&dir_hash))
+            .map_or(&[][..], Vec::as_slice);
+
+        for &pref in local_refs.iter().chain(base_refs.iter()) {
+            let Some(meta) = self.slot_meta(pref) else {
+                continue;
+            };
+            if meta.life == pool::CutLife::Refused
+                || meta.life == pool::CutLife::Retired
+                || meta.life == pool::CutLife::Evicted
+            {
+                continue;
+            }
+            if !same_normalized_direction(cut.terms(), divisor, meta.cut.terms(), meta.divisor)
+                || !meta.cut.validity().reach().covers(cut.validity().reach())
+            {
+                continue;
+            }
+            let lhs = i128::from(cut.upper()).checked_mul(i128::from(meta.divisor));
+            let rhs = i128::from(meta.cut.upper()).checked_mul(i128::from(divisor));
+            if let (Some(lhs), Some(rhs)) = (lhs, rhs)
+                && lhs == rhs
+            {
+                return Some(pref);
+            }
+        }
+
+        None
     }
 
     pub(crate) fn slot_meta(&self, pref: row_origin::PoolRef) -> Option<SlotMeta<'_>> {
@@ -258,29 +315,22 @@ impl pool::CutPool {
     }
 
     pub(crate) fn is_fresh_candidate(&self, cut: &cut::Cut) -> bool {
-        let exact = ExactKey::of_cut(cut);
-        if let Some(pref) = self.find_exact(&exact)
-            && let Some(meta) = self.slot_meta(pref)
-            && meta.life.is_active_in_lp()
-            && meta.cut.validity().reach().covers(cut.validity().reach())
-        {
-            return false;
-        }
-        let (dir_key, divisor) = DirectionKey::of(cut.terms());
+        let (dir_hash, divisor) = normalized_hash_and_divisor(cut.terms());
         let base_refs = self
             .base
             .as_ref()
-            .and_then(|b| b.direction_index.get(&dir_key))
+            .and_then(|b| b.direction_index.get(&dir_hash))
             .map_or(&[][..], Vec::as_slice);
         let local_refs = self
             .direction_index
-            .get(&dir_key)
+            .get(&dir_hash)
             .map_or(&[][..], Vec::as_slice);
         for &pref in base_refs.iter().chain(local_refs.iter()) {
             let Some(meta) = self.slot_meta(pref) else {
                 continue;
             };
             if !meta.life.is_active_in_lp()
+                || !same_normalized_direction(cut.terms(), divisor, meta.cut.terms(), meta.divisor)
                 || !meta.cut.validity().reach().covers(cut.validity().reach())
             {
                 continue;
@@ -299,10 +349,13 @@ impl pool::CutPool {
         true
     }
 
-    pub(crate) fn active_cuts_for_parallel_check(&self, point: &[f64]) -> Vec<(&cut::Cut, f64)> {
+    pub(crate) fn active_cuts_for_parallel_check(
+        &self,
+        point: &[f64],
+    ) -> Vec<(&cut::Cut, u64, f64)> {
         let local_iter = self.records.iter().rev().filter_map(|(&slot, rec)| {
             (rec.life() == pool::CutLife::ActiveInLp || rec.life() == pool::CutLife::Sticky)
-                .then(|| (rec.cut(), rec.cut().efficacy(point)))
+                .then(|| (rec.cut(), rec.cut().sig_mask(), rec.cut().efficacy(point)))
                 .filter(|_| slot >= self.base_next_slot)
         });
         let base_iter = self
@@ -312,7 +365,7 @@ impl pool::CutPool {
             .filter_map(|(&slot, _)| {
                 let meta = self.slot_meta(row_origin::PoolRef::new(slot))?;
                 (meta.life == pool::CutLife::ActiveInLp || meta.life == pool::CutLife::Sticky)
-                    .then(|| (meta.cut, meta.cut.efficacy(point)))
+                    .then(|| (meta.cut, meta.cut.sig_mask(), meta.cut.efficacy(point)))
             });
 
         local_iter
@@ -394,18 +447,13 @@ impl pool::CutPool {
         let Some(rec) = self.records.remove(&pref.get()) else {
             return false;
         };
-        let exact_key = ExactKey::of_cut(&rec.cut);
-        if self.exact_index.get(&exact_key).copied() == Some(pref) {
-            self.exact_index.remove(&exact_key);
-        }
-        let (dir_key, _) = DirectionKey::of(rec.cut.terms());
         let mut remove_dir = false;
-        if let Some(list) = self.direction_index.get_mut(&dir_key) {
+        if let Some(list) = self.direction_index.get_mut(&rec.dir_hash) {
             list.retain(|&p| p != pref);
             remove_dir = list.is_empty();
         }
         if remove_dir {
-            self.direction_index.remove(&dir_key);
+            self.direction_index.remove(&rec.dir_hash);
         }
         if self.proof_retention == pool::ProofRetention::ArchiveOnEvict {
             self.archived_proofs
@@ -418,20 +466,85 @@ impl pool::CutPool {
         true
     }
 
+    pub(super) fn commit_or_tighten_selected(
+        &mut self,
+        cut: cut::Cut,
+        lineage: Option<&space_node::Lineage>,
+        round_added: u64,
+    ) -> Option<(row_origin::RowRef, bool)> {
+        if cut.validity().region() != validity::Region::Global {
+            return self
+                .commit_cut(cut, lineage, round_added)
+                .map(|rref| (rref, false));
+        }
+
+        let (dir_hash, divisor) = normalized_hash_and_divisor(cut.terms());
+        let mut target_pref: Option<row_origin::PoolRef> = None;
+        if let Some(list) = self.direction_index.get(&dir_hash) {
+            for &pref in list {
+                let Some(rec) = self.records.get(&pref.get()) else {
+                    continue;
+                };
+                if rec.life() == pool::CutLife::Refused
+                    || rec.life() == pool::CutLife::Retired
+                    || rec.life() == pool::CutLife::Evicted
+                {
+                    continue;
+                }
+                if !same_normalized_direction(cut.terms(), divisor, rec.cut().terms(), rec.divisor)
+                    || rec.cut().validity().region() != validity::Region::Global
+                    || !cut.validity().reach().covers(rec.cut().validity().reach())
+                {
+                    continue;
+                }
+                let lhs = i128::from(cut.upper()).checked_mul(i128::from(rec.divisor));
+                let rhs = i128::from(rec.cut().upper()).checked_mul(i128::from(divisor));
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs)
+                    && lhs < rhs
+                {
+                    let prefer = target_pref.is_none() || rec.life().is_active_in_lp();
+                    if prefer {
+                        target_pref = Some(pref);
+                        if rec.life().is_active_in_lp() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(pref) = target_pref {
+            if let Some(rec) = self.records.get_mut(&pref.get()) {
+                let next_life = if rec.life() == pool::CutLife::Sticky {
+                    pool::CutLife::Sticky
+                } else {
+                    pool::CutLife::ActiveInLp
+                };
+                rec.replace_tightened(cut.clone(), divisor, dir_hash, next_life, round_added);
+            }
+            self.check_and_mark_dominated(pref, dir_hash, divisor, &cut);
+            self.counts.committed = self.counts.committed.saturating_add(1);
+            return Some((row_origin::RowRef::Pool(pref), true));
+        }
+
+        self.commit_cut(cut, lineage, round_added)
+            .map(|rref| (rref, false))
+    }
+
     pub(super) fn check_and_mark_dominated(
         &mut self,
         new_pref: row_origin::PoolRef,
-        dir_key: &DirectionKey,
+        dir_hash: u64,
         new_divisor: i64,
         new_cut: &cut::Cut,
     ) {
         let mut candidates = Vec::new();
         if let Some(ref base) = self.base
-            && let Some(list) = base.direction_index.get(dir_key)
+            && let Some(list) = base.direction_index.get(&dir_hash)
         {
             candidates.extend_from_slice(list);
         }
-        if let Some(list) = self.direction_index.get(dir_key) {
+        if let Some(list) = self.direction_index.get(&dir_hash) {
             candidates.extend_from_slice(list);
         }
         if candidates.is_empty() {
@@ -444,6 +557,12 @@ impl pool::CutPool {
             }
             if let Some(old_meta) = self.slot_meta(old_pref)
                 && old_meta.life == pool::CutLife::ActiveInLp
+                && same_normalized_direction(
+                    new_cut.terms(),
+                    new_divisor,
+                    old_meta.cut.terms(),
+                    old_meta.divisor,
+                )
                 && new_reach.covers(old_meta.cut.validity().reach())
             {
                 let lhs = i128::from(new_cut.upper()).checked_mul(i128::from(old_meta.divisor));

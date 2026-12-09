@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use milp_core::domain;
-use milp_core::model::{column, objective, problem};
+use milp_core::model::{column, level, objective, problem};
 
 use crate::working::{row, substitute};
 
@@ -14,33 +14,96 @@ pub(crate) enum ObjectiveGuard {
     Pinned,
 }
 
-/// Cost status cached per column across working objectives (`Unset` when zero in every
-/// objective, `Fixed(c)` when single-objective cost `c`, or `Named` in multi-objective models).
+/// Priority-ordered level metadata referencing one working objective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cost {
-    Unset,
-    Named,
-    Fixed(i64),
+pub(crate) struct LevelOrder {
+    pub(crate) obj_slot: usize,
+    pub(crate) rule: level::Rule,
+    pub(crate) position: level::Position,
 }
 
-impl Cost {
-    pub(crate) fn is_zero(self) -> bool {
-        matches!(self, Self::Unset | Self::Fixed(0))
+/// Extracted objective guards, objective-to-level indices, initial offsets, and priority order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectiveMetadata {
+    pub(crate) guards: Vec<ObjectiveGuard>,
+    pub(crate) objective_levels: Vec<Vec<usize>>,
+    pub(crate) level_offsets: Vec<i128>,
+    pub(crate) level_order: Vec<LevelOrder>,
+}
+
+/// Exact cost profile cached per column across all working objectives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LexCostProfile {
+    ZeroAll,
+    Single { obj_idx: usize, coeff: i64 },
+    ParetoNonNegative,
+    ParetoNonPositive,
+    Mixed,
+}
+
+impl LexCostProfile {
+    pub(crate) const fn is_zero(self) -> bool {
+        matches!(self, Self::ZeroAll)
     }
 
-    pub(crate) fn is_nonpositive(self) -> bool {
+    pub(crate) const fn is_nonpositive(self) -> bool {
         match self {
-            Self::Unset => true,
-            Self::Fixed(c) => c <= 0,
-            Self::Named => false,
+            Self::ZeroAll | Self::ParetoNonPositive => true,
+            Self::Single { coeff, .. } => coeff <= 0,
+            Self::ParetoNonNegative | Self::Mixed => false,
         }
     }
 
-    pub(crate) fn is_nonnegative(self) -> bool {
+    pub(crate) const fn is_nonnegative(self) -> bool {
         match self {
-            Self::Unset => true,
-            Self::Fixed(c) => c >= 0,
-            Self::Named => false,
+            Self::ZeroAll | Self::ParetoNonNegative => true,
+            Self::Single { coeff, .. } => coeff >= 0,
+            Self::ParetoNonPositive | Self::Mixed => false,
+        }
+    }
+
+    pub(crate) const fn single_coeff(self) -> Option<(usize, i64)> {
+        match self {
+            Self::Single { obj_idx, coeff } => Some((obj_idx, coeff)),
+            Self::ZeroAll | Self::ParetoNonNegative | Self::ParetoNonPositive | Self::Mixed => None,
+        }
+    }
+
+    pub(crate) fn merge_term(self, obj_idx: usize, coeff: i64) -> Self {
+        if coeff == 0 {
+            return self;
+        }
+        match self {
+            Self::ZeroAll => Self::Single { obj_idx, coeff },
+            Self::Single {
+                obj_idx: prev_idx,
+                coeff: prev_coeff,
+            } => {
+                if prev_idx == obj_idx {
+                    Self::Single { obj_idx, coeff }
+                } else if prev_coeff > 0 && coeff > 0 {
+                    Self::ParetoNonNegative
+                } else if prev_coeff < 0 && coeff < 0 {
+                    Self::ParetoNonPositive
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::ParetoNonNegative => {
+                if coeff > 0 {
+                    Self::ParetoNonNegative
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::ParetoNonPositive => {
+                if coeff < 0 {
+                    Self::ParetoNonPositive
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::Mixed => Self::Mixed,
         }
     }
 }
@@ -185,20 +248,24 @@ impl Objective {
     }
 }
 
-/// Determines per-objective mutation guards and objective-to-level offset mappings.
-pub(crate) fn objective_metadata(
-    problem: &problem::MipProblem,
-) -> (Vec<ObjectiveGuard>, Vec<Vec<usize>>, Vec<i128>) {
+/// Determines per-objective mutation guards, objective-to-level offset mappings, and priority order.
+pub(crate) fn objective_metadata(problem: &problem::MipProblem) -> ObjectiveMetadata {
     let num_objs = problem.objectives().objectives().len();
     let mut guards = vec![ObjectiveGuard::Mutable; num_objs];
     let mut by_obj = vec![Vec::new(); num_objs];
     let mut offsets = Vec::new();
+    let mut level_order = Vec::new();
     for (lvl_slot, (_, listed)) in problem.objectives().levels().enumerate() {
         let obj_slot = listed.objective().slot();
         if let Some(bucket) = by_obj.get_mut(obj_slot) {
             bucket.push(lvl_slot);
         }
         offsets.push(listed.offset());
+        level_order.push(LevelOrder {
+            obj_slot,
+            rule: listed.rule(),
+            position: listed.position(),
+        });
         if (listed.row().is_some() || listed.grid().is_some())
             && let Some(g) = guards.get_mut(obj_slot)
         {
@@ -206,13 +273,29 @@ pub(crate) fn objective_metadata(
         }
     }
 
-    (guards, by_obj, offsets)
+    ObjectiveMetadata {
+        guards,
+        objective_levels: by_obj,
+        level_offsets: offsets,
+        level_order,
+    }
 }
 
-/// Recomputes `Cost` flags per column across all working objectives.
-pub(crate) fn column_costs(num_cols: usize, objectives: &[Objective]) -> Vec<Cost> {
-    let mut costs = vec![Cost::Unset; num_cols];
-    for obj in objectives {
+/// Computes the exact [`LexCostProfile`] of one column across all working objectives.
+pub(crate) fn column_profile(col_slot: u32, objectives: &[Objective]) -> LexCostProfile {
+    let mut profile = LexCostProfile::ZeroAll;
+    for (obj_idx, obj) in objectives.iter().enumerate() {
+        let coeff = obj.coeff(col_slot);
+        profile = profile.merge_term(obj_idx, coeff);
+    }
+
+    profile
+}
+
+/// Recomputes [`LexCostProfile`] flags per column across all working objectives.
+pub(crate) fn column_costs(num_cols: usize, objectives: &[Objective]) -> Vec<LexCostProfile> {
+    let mut costs = vec![LexCostProfile::ZeroAll; num_cols];
+    for (obj_idx, obj) in objectives.iter().enumerate() {
         for (slot, coeff) in obj.terms() {
             let Ok(idx) = usize::try_from(slot) else {
                 continue;
@@ -220,20 +303,82 @@ pub(crate) fn column_costs(num_cols: usize, objectives: &[Objective]) -> Vec<Cos
             let Some(entry) = costs.get_mut(idx) else {
                 continue;
             };
-            *entry = match *entry {
-                Cost::Unset => {
-                    if objectives.len() == 1 {
-                        Cost::Fixed(coeff)
-                    } else {
-                        Cost::Named
-                    }
-                }
-                Cost::Fixed(_) | Cost::Named => Cost::Named,
-            };
+            *entry = entry.merge_term(obj_idx, coeff);
         }
     }
 
     costs
+}
+
+/// Returns `true` when `level_order` covers every working objective in `objectives`.
+pub(crate) fn covers_all_objectives(objectives: &[Objective], level_order: &[LevelOrder]) -> bool {
+    if objectives.is_empty() || level_order.is_empty() {
+        return false;
+    }
+    let mut covered = vec![false; objectives.len()];
+    for lvl in level_order {
+        if let Some(slot) = covered.get_mut(lvl.obj_slot) {
+            *slot = true;
+        }
+    }
+
+    covered.into_iter().all(|flag| flag)
+}
+
+/// Returns `true` when multi-objective comparison must respect an earlier non-exact hold tolerance.
+pub(crate) fn has_tolerance_before_last(
+    objectives: &[Objective],
+    level_order: &[LevelOrder],
+) -> bool {
+    if objectives.len() <= 1 {
+        return false;
+    }
+    !covers_all_objectives(objectives, level_order)
+        || level_order
+            .iter()
+            .any(|lvl| lvl.position == level::Position::Earlier && lvl.rule != level::Rule::Exact)
+}
+
+/// Returns `true` when `better_col`'s objective vector is at least as good as `worse_col`'s across
+/// all working objectives under exact lexicographic priority and tolerance-safe componentwise rules.
+pub(crate) fn dominates_cost_vector(
+    objectives: &[Objective],
+    level_order: &[LevelOrder],
+    better_col: u32,
+    worse_col: u32,
+) -> bool {
+    if objectives.len() <= 1 {
+        return objectives
+            .first()
+            .is_none_or(|obj| obj.coeff(better_col) <= obj.coeff(worse_col));
+    }
+    if !covers_all_objectives(objectives, level_order) {
+        return objectives
+            .iter()
+            .all(|obj| obj.coeff(better_col) <= obj.coeff(worse_col));
+    }
+    let mut saw_tolerance = false;
+    for lvl in level_order {
+        let Some(obj) = objectives.get(lvl.obj_slot) else {
+            return false;
+        };
+        let c_better = obj.coeff(better_col);
+        let c_worse = obj.coeff(worse_col);
+        if c_better > c_worse {
+            return false;
+        }
+        if c_better < c_worse
+            && !saw_tolerance
+            && (lvl.rule == level::Rule::Exact || lvl.position == level::Position::Last)
+        {
+            return true;
+        }
+        if lvl.position == level::Position::Earlier && lvl.rule != level::Rule::Exact {
+            saw_tolerance = true;
+        }
+    }
+
+    true
 }
 
 /// Checks whether eliminating column `col` is disallowed because it appears in a pinned objective.
@@ -301,9 +446,27 @@ mod tests {
         let mip = pb.build();
 
         let mut work = working::Working::from_problem(&mip, &primal::NoHold::new());
-        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Fixed(5)));
-        assert_eq!(work.columns.costs.get(1), Some(&objective::Cost::Fixed(3)));
-        assert_eq!(work.columns.costs.get(2), Some(&objective::Cost::Fixed(5)));
+        assert_eq!(
+            work.columns.costs.first(),
+            Some(&objective::LexCostProfile::Single {
+                obj_idx: 0,
+                coeff: 5
+            })
+        );
+        assert_eq!(
+            work.columns.costs.get(1),
+            Some(&objective::LexCostProfile::Single {
+                obj_idx: 0,
+                coeff: 3
+            })
+        );
+        assert_eq!(
+            work.columns.costs.get(2),
+            Some(&objective::LexCostProfile::Single {
+                obj_idx: 0,
+                coeff: 5
+            })
+        );
 
         let formula = substitute::Formula {
             column: x2.get(),
@@ -326,10 +489,22 @@ mod tests {
             work.matrix.objectives.first().map(|o| o.coeff(x0.get())),
             Some(0)
         );
-        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Unset));
+        assert_eq!(
+            work.columns.costs.first(),
+            Some(&objective::LexCostProfile::ZeroAll)
+        );
         assert!(work.columns.costs.first().is_some_and(|c| c.is_zero()));
-        assert_eq!(work.columns.costs.get(1), Some(&objective::Cost::Fixed(3)));
-        assert_eq!(work.columns.costs.get(2), Some(&objective::Cost::Unset));
+        assert_eq!(
+            work.columns.costs.get(1),
+            Some(&objective::LexCostProfile::Single {
+                obj_idx: 0,
+                coeff: 3
+            })
+        );
+        assert_eq!(
+            work.columns.costs.get(2),
+            Some(&objective::LexCostProfile::ZeroAll)
+        );
 
         let mut work_clock =
             clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
@@ -399,7 +574,10 @@ mod tests {
             work.matrix.objectives.first().map(|o| o.coeff(x0.get())),
             Some(0)
         );
-        assert_eq!(work.columns.costs.first(), Some(&objective::Cost::Unset));
+        assert_eq!(
+            work.columns.costs.first(),
+            Some(&objective::LexCostProfile::ZeroAll)
+        );
 
         let mut pb_indiv = builder::Builder::new();
         let xi = pb_indiv

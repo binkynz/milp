@@ -1429,3 +1429,306 @@ fn scaled_non_unit_continuous_substitution_rational_uncrush_and_replay_infeasibi
 
     Ok(())
 }
+
+#[test]
+fn multi_objective_dual_fix_dominance_and_continuous_folding_preserve_lex_optima()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Part A: Multi-objective (`Rule::Exact`) with zero-cost, Pareto dual-fix, lexicographic
+    // dominated pair (`x_dom` better on L0 even though worse on L1), and continuous folding slack.
+    let mut pb = builder::Builder::new();
+    let x_zero = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x_pareto = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x_dom = pb.add_column(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Integer,
+    )?)?;
+    let x_weak = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let slack = pb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Continuous)?;
+    let tag = row::Tag::new(91);
+
+    pb.row_domain(
+        vec![(x_pareto, 1), (x_dom, 1), (x_weak, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x_dom, 1), (x_weak, 1), (slack, -1)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x_zero, 1), (x_dom, 1), (x_weak, 1)],
+        domain::Range::AtMost(3),
+        row::Origin::Model(tag),
+    )?;
+
+    let o0 = pb.objective(vec![(x_pareto, 2), (x_dom, 1), (x_weak, 3), (slack, 1)])?;
+    let o1 = pb.objective(vec![(x_pareto, 1), (x_dom, 5), (x_weak, 0), (slack, 2)])?;
+    pb.level(level::Level::new(
+        o0,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Earlier,
+    ))?;
+    pb.level(level::Level::new(
+        o1,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip = pb.build();
+
+    let out = primal::Presolve::run(
+        &mip,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Reduced(reduced) = out else {
+        return Err(format!("expected Reduced on multi-objective model, got {out:?}").into());
+    };
+    assert!(
+        reduced.problem().columns().len() < mip.columns().len(),
+        "expected multi-objective reductions to eliminate columns"
+    );
+    // Verify uncrushing every integer point of `reduced` preserves the exact lexicographic optimum (1, 5).
+    let mut best_red: Option<(number::Rational, number::Rational)> = None;
+    let rcols = reduced.problem().columns().len();
+    for mask in 0..(1_usize << rcols.min(10)) {
+        let mut vals = vec![0_i64; rcols];
+        for (idx, val) in vals.iter_mut().enumerate() {
+            let lb = reduced
+                .problem()
+                .columns()
+                .get(column::Id::new(u32::try_from(idx)?))
+                .map_or(0, |c| c.domain_bounds().lower());
+            *val = lb + i64::from((mask >> idx) & 1 == 1);
+        }
+        let pt = point::Point::new(vals);
+        let uncrushed = reduced.postsolve().uncrush(&pt);
+        if let Ok(ev) = check_integral_exact(&mip, uncrushed.values())
+            && let (Some(e0), Some(e1)) = (ev.first().cloned(), ev.get(1).cloned())
+        {
+            let key = (e0, e1);
+            if best_red.as_ref().is_none_or(|b| key < *b) {
+                best_red = Some(key);
+            }
+        }
+    }
+    assert_eq!(
+        best_red,
+        Some((number::Rational::from(1_i64), number::Rational::from(5_i64)))
+    );
+
+    // Part B: Tolerance hold on level 0 (`Absolute { amount: 2 }`) blocks lexicographic dominance
+    // when the secondary objective disagrees, keeping `(x_dom=0, x_weak=1)` feasible!
+    let mut pb_tol = builder::Builder::new();
+    let d0 = pb_tol.add_column(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Integer,
+    )?)?;
+    let w0 = pb_tol.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    pb_tol.row_domain(
+        vec![(d0, 1), (w0, 1)],
+        domain::Range::AtLeast(1),
+        row::Origin::Model(tag),
+    )?;
+    pb_tol.row_domain(
+        vec![(d0, 1), (w0, 1)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    let tol_o0 = pb_tol.objective(vec![(d0, 1), (w0, 2)])?;
+    let tol_o1 = pb_tol.objective(vec![(d0, 10), (w0, 0)])?;
+    pb_tol.level(level::Level::new(
+        tol_o0,
+        0,
+        None,
+        level::Rule::Absolute { amount: 2 },
+        None,
+        level::Position::Earlier,
+    ))?;
+    pb_tol.level(level::Level::new(
+        tol_o1,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))?;
+    let mip_tol = pb_tol.build();
+
+    let out_tol = primal::Presolve::run(
+        &mip_tol,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    match out_tol {
+        outcome::Outcome::Unchanged(_) => {}
+        outcome::Outcome::Reduced(red_tol) => {
+            // Confirm `w0 = 1, d0 = 0` (`obj0 = 2 <= 1 + 2`, `obj1 = 0`) remains reachable via crush/uncrush.
+            let target = point::Point::new(vec![0, 1]);
+            let crushed = red_tol
+                .postsolve()
+                .crush(target)
+                .ok_or("tolerance-optimal trade-off point must stay feasible in reduced problem")?;
+            let uncrushed = red_tol.postsolve().uncrush(&crushed);
+            let eval = check_integral_exact(&mip_tol, uncrushed.values())?;
+            assert_eq!(eval.first(), Some(&number::Rational::from(2_i64)));
+            assert_eq!(eval.get(1), Some(&number::Rational::from(0_i64)));
+        }
+        other => return Err(format!("unexpected tolerance outcome: {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn replay_verifies_dominated_fixing_and_incremental_clique_mutations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tag = row::Tag::new(92);
+
+    // Part A: Explicit replay check of `record::Fixing::Dominated` (valid vs forged).
+    let mut pb_dom = builder::Builder::new();
+    let x_dom = pb_dom.add_column(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Integer,
+    )?)?;
+    let x_weak = pb_dom.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let r_ge = pb_dom.row_domain(
+        vec![(x_dom, 1), (x_weak, 1)],
+        domain::Range::AtLeast(3),
+        row::Origin::Model(tag),
+    )?;
+    // Reachable at build time (`0 + 0 <= 2`), contradicting `r_ge` once `x_weak` is handled.
+    let r_le = pb_dom.row_domain(
+        vec![(x_dom, 1), (x_weak, 1)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb_dom.objective(vec![(x_dom, 1), (x_weak, 5)])?;
+    let mip_dom = pb_dom.build();
+
+    let valid_records = vec![
+        record::Record::Fixed {
+            column: x_weak,
+            value: 0,
+            fixing: record::Fixing::Dominated,
+        },
+        record::Record::Tightened {
+            column: x_dom,
+            side: domain::Side::Upper,
+            value: 2,
+            row: r_le,
+        },
+    ];
+    let dom_contradiction = outcome::Contradiction::Row(r_ge);
+    assert!(replay::check(&mip_dom, &valid_records, &dom_contradiction));
+
+    // Break dominance structurally (`2 * x_dom + x_weak <= 2`): increasing `x_dom` while decreasing
+    // `x_weak` increases row activity, so fixing `x_weak = 0` by `Dominated` MUST fail replay.
+    let mut pb_forged = builder::Builder::new();
+    let fd = pb_forged.add_column(column::Column::sided(
+        column::Side::Finite(0),
+        column::Side::Free,
+        column::Integrality::Integer,
+    )?)?;
+    let fw = pb_forged.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let fr_ge = pb_forged.row_domain(
+        vec![(fd, 1), (fw, 1)],
+        domain::Range::AtLeast(3),
+        row::Origin::Model(tag),
+    )?;
+    let fr_le = pb_forged.row_domain(
+        vec![(fd, 2), (fw, 1)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb_forged.objective(vec![(fd, 1), (fw, 5)])?;
+    let mip_forged = pb_forged.build();
+    let forged_records = vec![
+        record::Record::Fixed {
+            column: fw,
+            value: 0,
+            fixing: record::Fixing::Dominated,
+        },
+        record::Record::Tightened {
+            column: fd,
+            side: domain::Side::Upper,
+            value: 1,
+            row: fr_le,
+        },
+    ];
+    assert!(!replay::check(
+        &mip_forged,
+        &forged_records,
+        &outcome::Contradiction::Row(fr_ge)
+    ));
+
+    // Part B: End-to-end infeasible clique problem exercising incremental `ReplayCliqueIndex`
+    // across clique tightening, row removal, and `CliqueRow` contradiction replay.
+    let mut pb_clique = builder::Builder::new();
+    let b0 = pb_clique.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let b1 = pb_clique.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let b2 = pb_clique.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let aux = pb_clique.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    pb_clique.row_domain(
+        vec![(b0, 1), (b1, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    pb_clique.row_domain(
+        vec![(b0, 1), (b2, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    pb_clique.row_domain(
+        vec![(b1, 1), (b2, 1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    // `b0 + b1 + b2 >= 2` is infeasible modulo the 3 pairwise cliques; `aux` stays coupled in a
+    // tightened row before removal/tightening updates `ReplayCliqueIndex` incrementally.
+    pb_clique.row_domain(
+        vec![(b0, 1), (b1, 1), (b2, 1), (aux, 2)],
+        domain::Range::AtLeast(2),
+        row::Origin::Model(tag),
+    )?;
+    pb_clique.row_domain(
+        vec![(aux, 1)],
+        domain::Range::AtMost(0),
+        row::Origin::Model(tag),
+    )?;
+    pb_clique.objective(vec![(b0, 1), (b1, 1), (b2, 1)])?;
+    let mip_clique = pb_clique.build();
+
+    let out_clique = primal::Presolve::run(
+        &mip_clique,
+        settings::Settings::strengthened(),
+        &primal::NoHold::new(),
+        acceptor::Acceptance::Every,
+    );
+    let outcome::Outcome::Infeasible(inf_clique) = out_clique else {
+        return Err(format!("expected Infeasible clique model, got {out_clique:?}").into());
+    };
+    assert!(replay::check(
+        &mip_clique,
+        inf_clique.records(),
+        &inf_clique.contradiction()
+    ));
+    assert!(replay::check(
+        &mip_clique,
+        inf_clique.chain(),
+        &inf_clique.contradiction()
+    ));
+
+    Ok(())
+}

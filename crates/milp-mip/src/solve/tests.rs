@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::exec;
-use milp_core::model::{builder, column, level, problem, row};
+use milp_core::model::{builder, column, level, problem, row, tie};
 use milp_core::row_origin;
 use milp_core::space::{node as space_node, point, validity};
 use milp_core::{raw, scale};
@@ -1795,4 +1795,530 @@ fn barrier_inline_node_resets_stale_heur_delta_between_nodes() {
     assert_eq!(diving.counts.tree_calls, 0);
     assert_eq!(diving.work.tree_work_raw, 0);
     let _ = (x, y, z, &mut runner);
+}
+
+#[test]
+fn two_worker_root_dispatch_runs_all_roles_without_overshoot_and_cutoff_saves_primals() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x2 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x3 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
+        3,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj = b
+        .objective(vec![(x0, 2), (x1, 2), (x2, 3), (x3, 4)])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let problem = Arc::new(b.build());
+    let (lvl, _) = problem.objectives().levels().next().unwrap();
+
+    let mut cfg = config::EngineConfig::default().with_execution(types::ExecutionMode::Dedicated(
+        types::WorkerCount::new(2).unwrap(),
+    ));
+    cfg.control.work.parallel_threshold = types::ParallelThreshold::AlwaysParallel;
+    cfg.search.heur.pace.root_no_inc_floor = types::WorkUnits::new(65_536).unwrap();
+
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&problem),
+        Arc::clone(&problem),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let mut shared_state = state::SharedState::new(problem.columns().len(), &cfg);
+    shared_state.tree.node_store.push_frontier(
+        store::NodeRecord::new(
+            store::NodeId::ROOT,
+            None,
+            0.0,
+            0,
+            0,
+            space_node::Lineage::default(),
+            Vec::new(),
+        ),
+        &cfg.control.memory,
+    );
+    let mut d0 = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d0.record_phase(metrics::Phase::RootLp, 10_000);
+    d0.record_node_lp(10_000);
+    shared_state.commit_epoch_barrier(Vec::new(), &ctx, &cfg);
+    shared_state.metrics.merge_delta(d0);
+
+    let cache = level_state::SharedArcCache::new(&shared_state);
+    let mut st = level_state::LevelState {
+        shared: level_state::SharedSearchState {
+            ctx: Arc::clone(&ctx),
+            state: shared_state,
+            cache,
+        },
+        root: level_state::RootSearchState {
+            primals: Some(vec![0.5, 0.5, 0.5, 0.0]),
+            last_node_primals: None,
+            warm: level_state::LevelRootWarm::default(),
+            status: level_state::RootStatusFlags::default(),
+            observers: level_state::ObserverWatermarks::default(),
+        },
+        scheduler: level_state::SearchSchedulerState {
+            policy: schedule::PolicyState::new(),
+            paused_nodes: BTreeMap::new(),
+            pending_sb: None,
+            generation: 0,
+            nodes_at_generation_start: 0,
+        },
+        proof: level_state::LevelProofState {
+            #[cfg(feature = "vipr")]
+            recorder: None,
+            #[cfg(feature = "vipr")]
+            root_claim: None,
+        },
+    };
+    let mut runner = barrier::BarrierRunner::new(
+        exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap()),
+        exec::SolveId::new(0),
+        &ctx,
+        0,
+        &cfg,
+    )
+    .unwrap();
+    {
+        let slot_arc = runner.slots.first().unwrap();
+        let mut slot = slot_arc.lock().unwrap();
+        st.root.warm.basis = Some(
+            slot.state
+                .relaxation
+                .node_lp
+                .save_basis(basis::WeightRetention::Keep),
+        );
+    }
+
+    let req = solve::SolveRequest::new(Arc::clone(&problem), lvl);
+    let spec = solve::LevelSpec::from_request(
+        &req,
+        Arc::new(cfg),
+        exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap()),
+        exec::SolveId::new(0),
+    );
+    let mut runtime = solve::LevelRuntime {
+        observer: None,
+        cancel: None,
+        prior_work: 0,
+    };
+    crate::solve::root_heuristics::run_root_heuristics(&spec, &mut st, &mut runner, &mut runtime)
+        .unwrap();
+    let rens_calls = st
+        .scheduler
+        .policy
+        .heur_mgr
+        .ledger(heuristics::HeuristicId::Rens)
+        .counts
+        .calls;
+    assert!(
+        rens_calls >= 1,
+        "2-worker root heuristics must not drop Rens (rens_calls={rens_calls})"
+    );
+    let root_heur_spent = st
+        .shared
+        .state
+        .metrics
+        .phase_raw(metrics::Phase::RootHeuristics)
+        .saturating_add(st.shared.state.metrics.phase_raw(metrics::Phase::SubMip));
+    assert!(
+        root_heur_spent
+            <= cfg
+                .search
+                .heur
+                .pace
+                .root_no_inc_floor
+                .get()
+                .saturating_mul(2),
+        "2-worker root heuristic budget must remain bounded, spent={root_heur_spent}"
+    );
+
+    // Also test pre-incumbent 2-worker dispatch directly with [LpFreeWalk, Rens] and tight cap
+    // (`phase_cap = 32_768` < `2 * root_parallel_worker_floor`) to verify neither `Rens` is
+    // dropped nor `phase_cap` overshot by `W`.
+    let mut shared_pre = state::SharedState::new(problem.columns().len(), &cfg);
+    shared_pre.tree.node_store.push_frontier(
+        store::NodeRecord::new(
+            store::NodeId::ROOT,
+            None,
+            0.0,
+            0,
+            0,
+            space_node::Lineage::default(),
+            Vec::new(),
+        ),
+        &cfg.control.memory,
+    );
+    let mut d_pre = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+    d_pre.record_phase(metrics::Phase::RootLp, 10_000);
+    d_pre.record_node_lp(10_000);
+    shared_pre.commit_epoch_barrier(Vec::new(), &ctx, &cfg);
+    shared_pre.metrics.merge_delta(d_pre);
+    let cache_pre = level_state::SharedArcCache::new(&shared_pre);
+    let mut st_pre = level_state::LevelState {
+        shared: level_state::SharedSearchState {
+            ctx: Arc::clone(&ctx),
+            state: shared_pre,
+            cache: cache_pre,
+        },
+        root: level_state::RootSearchState {
+            primals: Some(vec![0.5, 0.5, 0.5, 0.0]),
+            last_node_primals: None,
+            warm: level_state::LevelRootWarm {
+                basis: st.root.warm.basis.clone(),
+                ..level_state::LevelRootWarm::default()
+            },
+            status: level_state::RootStatusFlags::default(),
+            observers: level_state::ObserverWatermarks::default(),
+        },
+        scheduler: level_state::SearchSchedulerState {
+            policy: schedule::PolicyState::new(),
+            paused_nodes: BTreeMap::new(),
+            pending_sb: None,
+            generation: 0,
+            nodes_at_generation_start: 0,
+        },
+        proof: level_state::LevelProofState {
+            #[cfg(feature = "vipr")]
+            recorder: None,
+            #[cfg(feature = "vipr")]
+            root_claim: None,
+        },
+    };
+    let tight_plan = schedule::RootHeurPlan {
+        roles: vec![
+            schedule::RootHeurRole::LpFreeWalk,
+            schedule::RootHeurRole::Rens,
+        ],
+        phase_cap: 32_768,
+        stop_policy: schedule::RootHeurStopPolicy::RunAllWorkers,
+        deferred_stage: schedule::DeferredRootTransition::KeepPending,
+    };
+    crate::solve::root_heuristics::dispatch_root_plan(
+        &spec,
+        &mut st_pre,
+        &mut runner,
+        &tight_plan,
+        None,
+    )
+    .unwrap();
+    assert!(
+        st_pre
+            .scheduler
+            .policy
+            .heur_mgr
+            .ledger(heuristics::HeuristicId::Rens)
+            .counts
+            .calls
+            >= 1,
+        "2-worker pre-incumbent dispatch must run Rens alongside LpFreeWalk"
+    );
+    let pre_spent = st_pre
+        .shared
+        .state
+        .metrics
+        .phase_raw(metrics::Phase::RootHeuristics)
+        .saturating_add(
+            st_pre
+                .shared
+                .state
+                .metrics
+                .phase_raw(metrics::Phase::SubMip),
+        );
+    assert!(
+        pre_spent <= tight_plan.phase_cap.saturating_add(8_192),
+        "2-worker pre-incumbent dispatch must divide phase_cap across active roles (spent={pre_spent}, cap={})",
+        tight_plan.phase_cap
+    );
+}
+
+#[test]
+fn non_closing_root_cutoff_populates_primals_and_warm_basis() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x0, 1), (x1, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    let obj = b.objective(vec![(x0, 2), (x1, 2)]).unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        Some(2),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    b.tie(tie::Entry::new(tie::Coordinate::new(0), x0, 1))
+        .unwrap();
+    let problem = Arc::new(b.build());
+    let (lvl, _) = problem.objectives().levels().next().unwrap();
+
+    let mut cfg = config::EngineConfig::default();
+    cfg.relaxation.presolve.enabled = types::FeatureSwitch::Off;
+    let inc = state::IncumbentState::from_accepted(
+        &problem,
+        candidate::AcceptedCandidate {
+            values: vec![number::Rational::from(0), number::Rational::from(1)],
+            raw_values: None,
+            level_values: vec![number::Rational::from(2)],
+            raw_objectives: None,
+            active_value: number::Rational::from(2),
+            optimality: milp_core::certificate::Optimality::Proved,
+        },
+    );
+    let ctx = Arc::new(state::LevelContext::new(
+        Arc::clone(&problem),
+        Arc::clone(&problem),
+        Arc::new(postsolve::Postsolve::identity()),
+        &structure::Structure::new(),
+        lvl,
+        Vec::new(),
+    ));
+    let mut shared_state = state::SharedState::new(problem.columns().len(), &cfg);
+    shared_state.offer_incumbent(inc);
+    let cache = level_state::SharedArcCache::new(&shared_state);
+    let mut st = level_state::LevelState {
+        shared: level_state::SharedSearchState {
+            ctx: Arc::clone(&ctx),
+            state: shared_state,
+            cache,
+        },
+        root: level_state::RootSearchState {
+            primals: None,
+            last_node_primals: None,
+            warm: level_state::LevelRootWarm::default(),
+            status: level_state::RootStatusFlags::default(),
+            observers: level_state::ObserverWatermarks::default(),
+        },
+        scheduler: level_state::SearchSchedulerState {
+            policy: schedule::PolicyState::new(),
+            paused_nodes: BTreeMap::new(),
+            pending_sb: None,
+            generation: 0,
+            nodes_at_generation_start: 0,
+        },
+        proof: level_state::LevelProofState {
+            #[cfg(feature = "vipr")]
+            recorder: None,
+            #[cfg(feature = "vipr")]
+            root_claim: None,
+        },
+    };
+    let mut runner = barrier::BarrierRunner::new(
+        exec::Execution::Inline,
+        exec::SolveId::new(1),
+        &ctx,
+        0,
+        &cfg,
+    )
+    .unwrap();
+    let req = solve::SolveRequest::new(Arc::clone(&problem), lvl);
+    let spec = solve::LevelSpec::from_request(
+        &req,
+        Arc::new(cfg),
+        exec::Execution::Inline,
+        exec::SolveId::new(1),
+    );
+    let mut runtime = solve::LevelRuntime {
+        observer: None,
+        cancel: None,
+        prior_work: 0,
+    };
+    let mut root_node = store::NodeRecord::new(
+        store::NodeId::ROOT,
+        None,
+        0.0,
+        0,
+        0,
+        space_node::Lineage::default(),
+        Vec::new(),
+    );
+    let early = crate::solve::root::handle_root_cutoff_outcome(
+        &spec,
+        &mut st,
+        &mut runner,
+        &mut runtime,
+        &mut root_node,
+        number::Rational::from(2),
+    );
+    assert!(early.is_none());
+    assert!(st.root.primals.is_some());
+    assert!(st.root.warm.basis.is_some());
+    assert!(st.shared.cache.root_primals.is_some());
+}
+
+#[test]
+fn repeated_exact_hold_lowering_with_level_placeholder_and_tie_is_idempotent() {
+    // 1. Partial-fixing idempotency: placeholder row holds `x0 + x1 + x2 <= 10`, face-fixing fixes
+    // `x0 = 2`, first lowering rewrites the placeholder to `x1 + x2 <= 3`. Re-applying `(L0, 5)`
+    // must keep `x1 + x2 <= 3` without double-subtracting `fixed_sum = 2`.
+    let mut b = builder::Builder::new();
+    let bounds03 = domain::Bounds::new(0, 3).unwrap();
+    let x0 = b
+        .add_column(column::Column::from_domain(
+            bounds03,
+            column::Integrality::Integer,
+        ))
+        .unwrap();
+    let x1 = b
+        .add_column(column::Column::from_domain(
+            bounds03,
+            column::Integrality::Integer,
+        ))
+        .unwrap();
+    let x2 = b
+        .add_column(column::Column::from_domain(
+            bounds03,
+            column::Integrality::Integer,
+        ))
+        .unwrap();
+    let l0 = level::Id::new(0);
+    b.add_row(row::Row::at_least(
+        vec![(x1, 1), (x2, 1)],
+        3,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x0, 1)],
+        2,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let hold_row = b
+        .add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            10,
+            row::Origin::Level(l0),
+        ))
+        .unwrap();
+    let obj0 = b.objective(vec![(x0, 1), (x1, 1), (x2, 1)]).unwrap();
+    let obj1 = b.objective(vec![(x1, 1)]).unwrap();
+    b.level(level::Level::new(
+        obj0,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        Some(hold_row),
+        level::Position::Earlier,
+    ))
+    .unwrap();
+    b.level(level::Level::new(
+        obj1,
+        0,
+        Some(1),
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    b.tie(tie::Entry::new(tie::Coordinate::new(0), x2, 1))
+        .unwrap();
+    let prob = Arc::new(b.build());
+
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+    let first = holds::apply_exact_holds_and_face_fixings(
+        &prob,
+        &[(l0, number::Rational::from(5))],
+        &[(x0, domain::Side::Upper, 2)],
+        &mut clk,
+    )
+    .unwrap();
+    let updated_row = first.rows().get(hold_row).unwrap();
+    assert_eq!(updated_row.terms(), &[(x1, 1), (x2, 1)]);
+    assert_eq!(updated_row.bounds(), (None, Some(3)));
+
+    let second =
+        holds::apply_exact_holds_to_problem(&first, &[(l0, number::Rational::from(5))]).unwrap();
+    let second_row = second.rows().get(hold_row).unwrap();
+    assert_eq!(second_row.terms(), &[(x1, 1), (x2, 1)]);
+    assert_eq!(second_row.bounds(), (None, Some(3)));
+
+    // 2. Elided placeholder idempotency: fixing x0 = 5 with hold `x0 <= 5` elides the placeholder to
+    // `[] <= 0`; re-applying `(l0, 5)` must stay feasible instead of reading `0 - 5 < 0`.
+    let mut b_elide = builder::Builder::new();
+    let y0 = b_elide
+        .add_column(column::Column::bounded(5, 5, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let y_hold = b_elide
+        .add_row(row::Row::at_most(vec![(y0, 1)], 10, row::Origin::Level(l0)))
+        .unwrap();
+    let y_obj0 = b_elide.objective(vec![(y0, 1)]).unwrap();
+    let y_obj1 = b_elide.objective(Vec::new()).unwrap();
+    b_elide
+        .level(level::Level::new(
+            y_obj0,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            Some(y_hold),
+            level::Position::Earlier,
+        ))
+        .unwrap();
+    b_elide
+        .level(level::Level::new(
+            y_obj1,
+            0,
+            Some(1),
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+    let elide_prob = b_elide.build();
+    let elided_once =
+        holds::apply_exact_holds_to_problem(&elide_prob, &[(l0, number::Rational::from(5))])
+            .unwrap();
+    assert!(elided_once.rows().get(y_hold).unwrap().terms().is_empty());
+    let elided_twice =
+        holds::apply_exact_holds_to_problem(&elided_once, &[(l0, number::Rational::from(5))])
+            .unwrap();
+    assert!(elided_twice.rows().get(y_hold).unwrap().terms().is_empty());
+
+    // 3. Full LexOrchestrator solve exercises tie_passes re-lowering after bake & sweep.
+    let mut bare_cfg = config::EngineConfig::without_heuristics();
+    bare_cfg.relaxation.presolve = config::PresolveConfig::off();
+    bare_cfg.relaxation.cuts = config::CutConfig::off();
+    let orch = solve::LexOrchestrator::new();
+    let out_def = orch
+        .solve(
+            Arc::clone(&prob),
+            &config::EngineConfig::default(),
+            &solve::SolveOptions::default(),
+        )
+        .unwrap();
+    let out_bare = orch
+        .solve(
+            Arc::clone(&prob),
+            &bare_cfg,
+            &solve::SolveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(out_def.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(out_bare.status.verdict, solve::LevelVerdict::Optimal);
+    assert_eq!(out_def.levels.level_values, out_bare.levels.level_values);
+    assert_eq!(
+        out_def.witnesses.incumbent.as_ref().unwrap().exact_tie,
+        out_bare.witnesses.incumbent.as_ref().unwrap().exact_tie
+    );
 }

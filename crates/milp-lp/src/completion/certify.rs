@@ -96,7 +96,12 @@ pub(crate) fn reconstruct_exact_completion(
         primal_eqs.push((terms, rhs));
     }
 
-    let primal_res = linear::solve_rational_scaled(primal_eqs, limit, cancel)?;
+    let primal_res = linear::solve_rational_scaled_with(
+        primal_eqs,
+        linear::DixonPolicy::AlwaysFirst,
+        limit,
+        cancel,
+    )?;
     let (x_map, x_den) = primal_res.solution;
     let mut ops = primal_res.markowitz_ops;
     if !x_den.is_positive() {
@@ -148,7 +153,12 @@ pub(crate) fn reconstruct_exact_completion(
                 other => other,
             };
             let mut status = reduce::DualCertification::Unverified;
-            if let Some(dual_res) = linear::solve_rational(dual_eqs, dual_limit, cancel) {
+            if let Some(dual_res) = linear::solve_rational_with(
+                dual_eqs,
+                linear::DixonPolicy::AlwaysFirst,
+                dual_limit,
+                cancel,
+            ) {
                 ops = ops.saturating_add(dual_res.markowitz_ops);
                 if verify_dual_signs(
                     reduced,

@@ -508,34 +508,31 @@ impl Empty {
                 .is_some_and(|s| s == working::SteeringStatus::Steered)
                 && (open.is_lower_open() || open.is_upper_open())
             {
-                // Avoid guessing unbounded direction if primary objective cost drives an open side.
-                if matches!(cost, objective::Cost::Named) {
+                // Avoid guessing unbounded direction if mixed objective signs pull opposite ways.
+                if matches!(cost, objective::LexCostProfile::Mixed) {
                     continue;
                 }
             }
-            let target = match cost {
-                objective::Cost::Fixed(c) if c > 0 => {
-                    if open.is_lower_open() {
-                        continue;
-                    }
+            let target = if cost.is_zero() {
+                if !open.is_lower_open() {
                     bounds.lower()
-                }
-                objective::Cost::Fixed(c) if c < 0 => {
-                    if open.is_upper_open() {
-                        continue;
-                    }
+                } else if !open.is_upper_open() {
                     bounds.upper()
+                } else {
+                    0
                 }
-                objective::Cost::Unset | objective::Cost::Fixed(_) => {
-                    if !open.is_lower_open() {
-                        bounds.lower()
-                    } else if !open.is_upper_open() {
-                        bounds.upper()
-                    } else {
-                        0
-                    }
+            } else if cost.is_nonnegative() {
+                if open.is_lower_open() {
+                    continue;
                 }
-                objective::Cost::Named => continue,
+                bounds.lower()
+            } else if cost.is_nonpositive() {
+                if open.is_upper_open() {
+                    continue;
+                }
+                bounds.upper()
+            } else {
+                continue;
             };
             let reason = if is_forced {
                 record::Fixing::Forced

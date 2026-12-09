@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::model::{level, problem};
+use milp_core::model::{column, level, problem};
 use milp_core::space::{hold, node as space_node, validity};
-use milp_core::{raw, row_origin, scale};
+use milp_core::{clock, domain, raw, row_origin, scale};
 use milp_cuts::pool;
 use milp_exact::number;
 use milp_lp::{basis, structure};
@@ -677,4 +677,21 @@ pub fn apply_exact_holds_to_problem(
     held: &[(level::Id, number::Rational)],
 ) -> Result<problem::MipProblem, HoldError> {
     holds_apply::apply_exact_holds_to_problem(problem, held)
+}
+
+/// Applies optimal-face bound fixings, runs an `O(nnz)` exact activity propagation sweep, and
+/// lowers/elides `held` objective rows into a simplified [`problem::MipProblem`].
+pub(crate) fn apply_exact_holds_and_face_fixings(
+    problem: &problem::MipProblem,
+    held: &[(level::Id, number::Rational)],
+    face_fixings: &[(column::Id, domain::Side, i64)],
+    prop_clock: &mut clock::WorkClock,
+) -> Result<problem::MipProblem, HoldError> {
+    holds_apply::apply_exact_holds_and_face_fixings(problem, held, face_fixings, prop_clock)
+}
+
+pub(crate) fn rational_to_core_value_ceil_pub(
+    r: &number::Rational,
+) -> milp_core::model::value::Value {
+    holds_apply::rational_to_core_value_ceil(r)
 }

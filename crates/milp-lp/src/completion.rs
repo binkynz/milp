@@ -323,13 +323,23 @@ mod tests {
         assert_eq!(res_held.status, completion::CompletionStatus::Optimal);
         assert_eq!(res_held.objective, Some(number::Rational::from(5)));
 
-        // Cutoff strictly below 5 triggers Cutoff.
+        // Cutoff strictly below 5 triggers Cutoff, using Dixon p-adic lifting under step limit.
         let req_cut = completion::CompletionRequest::single_level(&problem, &fixed, &costs)
             .with_held_constraints(&held)
             .with_cutoff(number::Rational::new(9, 2).unwrap())
             .with_markowitz_limit(linear::Limit::Steps(10_000));
         let res_cut = completion::Completion::complete(&req_cut, &mut clk, None);
         assert_eq!(res_cut.status, completion::CompletionStatus::Cutoff);
+        assert_eq!(res_cut.markowitz_ops, 0);
+
+        // Even with a 0-step Markowitz fallback cap, nonsingular completion certifies via Dixon.
+        let req_zero_mk = completion::CompletionRequest::single_level(&problem, &fixed, &costs)
+            .with_held_constraints(&held)
+            .with_markowitz_limit(linear::Limit::Steps(0));
+        let res_zero_mk = completion::Completion::complete(&req_zero_mk, &mut clk, None);
+        assert_eq!(res_zero_mk.status, completion::CompletionStatus::Optimal);
+        assert_eq!(res_zero_mk.objective, Some(number::Rational::from(5)));
+        assert_eq!(res_zero_mk.markowitz_ops, 0);
 
         // Cancellation returns Aborted immediately.
         let flag = AtomicBool::new(true);

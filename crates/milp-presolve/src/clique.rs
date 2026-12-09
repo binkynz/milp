@@ -22,7 +22,7 @@ use milp_core::model::row;
 use crate::scheduler;
 use crate::working::{row as working_row, strengthen};
 
-const MAX_CLIQUES: usize = 65_536;
+pub(crate) const MAX_CLIQUES: usize = 65_536;
 const MAX_STAR_CLIQUES_PER_ROW: usize = 8;
 
 /// Polarity of a unit-span integer literal in a clique or implication graph.
@@ -198,6 +198,8 @@ pub(crate) struct CliqueTable {
     cliques: Vec<Clique>,
     by_literal: Vec<Vec<usize>>,
     by_row: BTreeMap<u32, Vec<usize>>,
+    free_slots: Vec<usize>,
+    active_count: usize,
     truncation: Truncation,
     exact_count: usize,
 }
@@ -216,6 +218,8 @@ impl CliqueTable {
             cliques: Vec::new(),
             by_literal: vec![Vec::new(); num_lits],
             by_row: BTreeMap::new(),
+            free_slots: Vec::new(),
+            active_count: 0,
             truncation: Truncation::Complete,
             exact_count: 0,
         };
@@ -233,13 +237,13 @@ impl CliqueTable {
             if slice.placement == RowPlacement::Aside || slice.terms.len() < 2 {
                 continue;
             }
-            if table.cliques.len() >= cap {
+            if table.active_count >= cap {
                 table.truncation = Truncation::Truncated;
                 break;
             }
             let extracted = extract_row_cliques(slice, columns);
             for c in extracted {
-                if table.cliques.len() >= cap {
+                if table.active_count >= cap {
                     table.truncation = Truncation::Truncated;
                     break;
                 }
@@ -254,12 +258,108 @@ impl CliqueTable {
                 if c.kind == CliqueKind::ExactlyOne {
                     table.exact_count = table.exact_count.saturating_add(1);
                 }
+                table.active_count = table.active_count.saturating_add(1);
                 table.by_row.entry(c.row.get()).or_default().push(c_idx);
                 table.cliques.push(c);
             }
         }
 
         Some(table)
+    }
+
+    pub(crate) fn refresh_rows(
+        &mut self,
+        dirty_rows: &[u32],
+        rows: &[working_row::Row],
+        columns: working_row::ColumnView<'_>,
+        max_cliques: usize,
+    ) -> bool {
+        if self.truncation == Truncation::Truncated {
+            return false;
+        }
+        let cap = max_cliques.min(MAX_CLIQUES);
+        for &row_slot in dirty_rows {
+            self.remove_row_cliques(row_slot);
+            let Ok(r_idx) = usize::try_from(row_slot) else {
+                continue;
+            };
+            let Some(listed) = rows.get(r_idx) else {
+                continue;
+            };
+            if listed.liveness() != working_row::Liveness::Live
+                || listed.guard() == working_row::Guard::Protected
+                || listed.terms().len() < 2
+            {
+                continue;
+            }
+            let slice = RowSlice {
+                id: row::Id::new(row_slot),
+                terms: listed.terms(),
+                lower: listed.lower(),
+                upper: listed.upper(),
+                placement: RowPlacement::Active,
+            };
+            let extracted = extract_row_cliques(slice, columns);
+            for c in extracted {
+                if self.active_count >= cap {
+                    self.truncation = Truncation::Truncated;
+                    return false;
+                }
+                let c_idx = if let Some(slot) = self.free_slots.pop() {
+                    slot
+                } else {
+                    self.cliques.len()
+                };
+                for &lit in &c.literals {
+                    if let Some(lit_idx) = lit.index()
+                        && let Some(bucket) = self.by_literal.get_mut(lit_idx)
+                        && let Err(pos) = bucket.binary_search(&c_idx)
+                    {
+                        bucket.insert(pos, c_idx);
+                    }
+                }
+                if c.kind == CliqueKind::ExactlyOne {
+                    self.exact_count = self.exact_count.saturating_add(1);
+                }
+                self.active_count = self.active_count.saturating_add(1);
+                self.by_row.entry(row_slot).or_default().push(c_idx);
+                if let Some(slot) = self.cliques.get_mut(c_idx) {
+                    *slot = c;
+                } else {
+                    self.cliques.push(c);
+                }
+            }
+        }
+
+        true
+    }
+
+    fn remove_row_cliques(&mut self, row_slot: u32) {
+        let Some(indices) = self.by_row.remove(&row_slot) else {
+            return;
+        };
+        for c_idx in indices {
+            let Some(clique) = self.cliques.get_mut(c_idx) else {
+                continue;
+            };
+            let literals = std::mem::take(&mut clique.literals);
+            if literals.is_empty() {
+                continue;
+            }
+            if clique.kind == CliqueKind::ExactlyOne {
+                self.exact_count = self.exact_count.saturating_sub(1);
+            }
+            for lit in literals {
+                if let Some(lit_idx) = lit.index()
+                    && let Some(bucket) = self.by_literal.get_mut(lit_idx)
+                    && let Ok(pos) = bucket.binary_search(&c_idx)
+                {
+                    bucket.remove(pos);
+                }
+            }
+            self.active_count = self.active_count.saturating_sub(1);
+            self.free_slots.push(c_idx);
+        }
     }
 
     pub(crate) fn cliques(&self) -> &[Clique] {

@@ -98,8 +98,13 @@ pub(crate) fn extract(
         })
     };
     let cancel = scheduler.cancel_token();
-    let clique_table =
-        clique::CliqueTable::extract(slices(), col_view, 32_768, Some(scheduler), cancel)?;
+    let clique_table = clique::CliqueTable::extract(
+        slices(),
+        col_view,
+        clique::MAX_CLIQUES,
+        Some(scheduler),
+        cancel,
+    )?;
     let mut impl_graph = clique_graph::ImplicationGraph::new(boxes.len());
     if !impl_graph.populate_from_mode(
         slices(),

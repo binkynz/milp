@@ -21,7 +21,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use milp_core::clock;
-use milp_core::space::point;
 use milp_exact::number;
 
 use crate::config;
@@ -52,10 +51,10 @@ pub enum SubMipStepOutcome {
         /// Raw deterministic work spent in this chunk.
         spent_raw: u64,
     },
-    /// Found a feasible integral assignment on the child problem (must be evaluated on parent).
+    /// Found a feasible assignment on the child problem (must be evaluated on parent).
     Found {
-        /// Integral child assignment in `problem` column coordinates.
-        point: point::Point,
+        /// Exact rational child assignment in parent column coordinates.
+        values: Vec<number::Rational>,
         /// Raw deterministic work spent in this chunk.
         spent_raw: u64,
     },
@@ -93,6 +92,8 @@ pub struct SubMipSpec {
     pub kind: SubMipKind,
     /// Restricted working/child level context.
     pub ctx: Arc<state::LevelContext>,
+    /// Parent working problem column count before auxiliary neighborhood slacks.
+    pub parent_cols: usize,
     /// Inline sub-MIP engine configuration.
     pub config: config::EngineConfig,
     /// Stop immediately on first improving integer feasible candidate (`Proximity` / `Fixing`).
@@ -112,8 +113,8 @@ pub struct SubMipTables {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct SubMipIncumbent {
-    /// Best integral child point discovered so far, in `problem` column coordinates.
-    pub best_point: Option<point::Point>,
+    /// Best exact rational child assignment discovered so far, in parent column coordinates.
+    pub best_values: Option<Vec<number::Rational>>,
     /// Best active-level objective value discovered so far.
     pub best_obj: Option<number::Rational>,
 }
@@ -189,6 +190,20 @@ impl SubMipSession {
         self.record_clock_delta(parent_clock, None)
     }
 
+    fn found_or_exhausted(&self, spent_raw: u64) -> SubMipStepOutcome {
+        match self.state.incumbent.best_values.clone() {
+            Some(values) => SubMipStepOutcome::Found { values, spent_raw },
+            None => SubMipStepOutcome::Exhausted { spent_raw },
+        }
+    }
+
+    fn found_or_infeasible(&self, spent_raw: u64) -> SubMipStepOutcome {
+        match self.state.incumbent.best_values.clone() {
+            Some(values) => SubMipStepOutcome::Found { values, spent_raw },
+            None => SubMipStepOutcome::Infeasible { spent_raw },
+        }
+    }
+
     /// Executes at most one deterministic work chunk (`budget.chunk_work_raw`) inline on this
     /// session's single [`worker::WorkerState`], returning [`SubMipStepOutcome`].
     pub fn step(
@@ -203,13 +218,7 @@ impl SubMipSession {
             || self.budget.total_spent_raw >= self.budget.total_budget_raw
         {
             let tail = self.flush_step_work(parent_clock);
-            return match self.state.incumbent.best_point.clone() {
-                Some(pt) => SubMipStepOutcome::Found {
-                    point: pt,
-                    spent_raw: tail,
-                },
-                None => SubMipStepOutcome::Exhausted { spent_raw: tail },
-            };
+            return self.found_or_exhausted(tail);
         }
 
         let remaining = self
@@ -231,15 +240,7 @@ impl SubMipSession {
             if parent_clock.is_frame_expired()
                 || self.budget.total_spent_raw >= self.budget.total_budget_raw
             {
-                return match self.state.incumbent.best_point.clone() {
-                    Some(pt) => SubMipStepOutcome::Found {
-                        point: pt,
-                        spent_raw: step_spent,
-                    },
-                    None => SubMipStepOutcome::Exhausted {
-                        spent_raw: step_spent,
-                    },
-                };
+                return self.found_or_exhausted(step_spent);
             }
             if step_spent >= slice_cap {
                 return SubMipStepOutcome::Yielded {
@@ -254,15 +255,7 @@ impl SubMipSession {
             else {
                 let tail = self.flush_step_work(parent_clock);
                 step_spent = step_spent.saturating_add(tail);
-                return match self.state.incumbent.best_point.clone() {
-                    Some(pt) => SubMipStepOutcome::Found {
-                        point: pt,
-                        spent_raw: step_spent,
-                    },
-                    None => SubMipStepOutcome::Infeasible {
-                        spent_raw: step_spent,
-                    },
-                };
+                return self.found_or_infeasible(step_spent);
             };
 
             let inc_ref = self.state.incumbent.best_obj.clone();
@@ -407,15 +400,7 @@ impl SubMipSession {
                                 || self.budget.total_spent_raw >= self.budget.total_budget_raw
                                 || step_spent == 0
                             {
-                                return match self.state.incumbent.best_point.clone() {
-                                    Some(pt) => SubMipStepOutcome::Found {
-                                        point: pt,
-                                        spent_raw: step_spent,
-                                    },
-                                    None => SubMipStepOutcome::Exhausted {
-                                        spent_raw: step_spent,
-                                    },
-                                };
+                                return self.found_or_exhausted(step_spent);
                             }
                             return SubMipStepOutcome::Yielded {
                                 spent_raw: step_spent,
@@ -435,15 +420,7 @@ impl SubMipSession {
                             || self.budget.total_spent_raw >= self.budget.total_budget_raw
                             || step_spent == 0
                         {
-                            return match self.state.incumbent.best_point.clone() {
-                                Some(pt) => SubMipStepOutcome::Found {
-                                    point: pt,
-                                    spent_raw: step_spent,
-                                },
-                                None => SubMipStepOutcome::Exhausted {
-                                    spent_raw: step_spent,
-                                },
-                            };
+                            return self.found_or_exhausted(step_spent);
                         }
                         return SubMipStepOutcome::Yielded {
                             spent_raw: step_spent,
@@ -454,26 +431,13 @@ impl SubMipSession {
                     self.state
                         .node_store
                         .return_active(node_id, &self.spec.config.control.memory);
-                    return match self.state.incumbent.best_point.clone() {
-                        Some(pt) => SubMipStepOutcome::Found {
-                            point: pt,
-                            spent_raw: step_spent,
-                        },
-                        None => SubMipStepOutcome::Exhausted {
-                            spent_raw: step_spent,
-                        },
-                    };
+                    return self.found_or_exhausted(step_spent);
                 }
             };
 
             if let Some(inc) = accepted_inc {
-                let pts: Vec<i64> = inc
-                    .candidate
-                    .values
-                    .iter()
-                    .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
-                    .collect();
-                let pt = point::Point::new(pts);
+                let mut values = inc.candidate.values;
+                values.truncate(self.spec.parent_cols);
                 let better = self
                     .state
                     .incumbent
@@ -482,10 +446,10 @@ impl SubMipSession {
                     .is_none_or(|cur| inc.candidate.active_value < *cur);
                 if better {
                     self.state.incumbent.best_obj = Some(inc.candidate.active_value);
-                    self.state.incumbent.best_point = Some(pt.clone());
+                    self.state.incumbent.best_values = Some(values.clone());
                     if self.spec.stop_mode == SubMipStopMode::StopOnFirst {
                         return SubMipStepOutcome::Found {
-                            point: pt,
+                            values,
                             spent_raw: step_spent,
                         };
                     }

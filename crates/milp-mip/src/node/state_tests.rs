@@ -240,6 +240,20 @@ fn safe_reduced_cost_table_fixes_within_exact_rational_gap() {
         tbl.exact_zero_gap_fixings(&number::Rational::new(21, 2).unwrap()),
         vec![(x0, domain::Side::Upper, 0), (x1, domain::Side::Lower, 3)]
     );
+
+    // At inc = 12 (raw_lp_lb = 10.5, gap = 1.5):
+    // - x0 has abs_rc = 2 > 1.5 -> k_max = 0 -> fixed to Upper 0
+    // - x1 has abs_rc = 3 > 1.5 -> k_max = 0 -> fixed to Lower 3
+    // Even under Position::Earlier, exact_optimal_face_fixings preserves ties (at inc = 12.5,
+    // gap = 2.0 == rc(x0), so k_max = 1 -> x0 <= 1 rather than pruning x0 = 1).
+    assert_eq!(
+        tbl_early.exact_optimal_face_fixings(&number::Rational::from(12)),
+        vec![(x0, domain::Side::Upper, 0), (x1, domain::Side::Lower, 3)]
+    );
+    assert_eq!(
+        tbl_early.exact_optimal_face_fixings(&number::Rational::new(25, 2).unwrap()),
+        vec![(x0, domain::Side::Upper, 1), (x1, domain::Side::Lower, 3)]
+    );
 }
 
 #[test]

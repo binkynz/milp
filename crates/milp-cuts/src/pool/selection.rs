@@ -18,6 +18,8 @@ use milp_lp::node::view as lp_view;
 
 use crate::{cut, pool, settings};
 
+const PRE_TRIM_CANDIDATES: usize = 10_000;
+
 /// Result of ranking and orthogonality-filtering candidate and re-offered cuts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SelectionOutput {
@@ -34,6 +36,7 @@ pub(crate) fn select_candidates(
     reoffered: Vec<(row_origin::PoolRef, cut::Cut)>,
     scanned: Vec<(row_origin::PoolRef, pool::ScanStatus)>,
     ctx: &SelectionContext<'_>,
+    scratch: &mut Vec<f64>,
 ) -> SelectionOutput {
     let min_efficacy = ctx
         .overrides
@@ -88,15 +91,20 @@ pub(crate) fn select_candidates(
         })
         .collect();
 
-    ranked.sort_by(|left, right| {
+    let cmp_ranked = |left: &(usize, f64, cut::Cut), right: &(usize, f64, cut::Cut)| {
         right
             .1
             .total_cmp(&left.1)
             .then_with(|| left.0.cmp(&right.0))
-    });
+    };
+    if ranked.len() > PRE_TRIM_CANDIDATES {
+        ranked.select_nth_unstable_by(PRE_TRIM_CANDIDATES - 1, cmp_ranked);
+        ranked.truncate(PRE_TRIM_CANDIDATES);
+    }
+    ranked.sort_by(cmp_ranked);
 
     let best_score = ranked.first().map_or(0.0, |(_, s, _)| *s);
-    let active_cuts: Vec<(&cut::Cut, f64)> = pool_ref.active_cuts_for_parallel_check(ctx.point);
+    let active_cuts = pool_ref.active_cuts_for_parallel_check(ctx.point);
 
     let kept = if ctx.config.per_column == settings::PerColumnPolicy::On {
         select_per_column(&ranked, ctx.problem, ctx.point, round_cap)
@@ -104,10 +112,14 @@ pub(crate) fn select_candidates(
         select_orthogonal(
             &ranked,
             &active_cuts,
-            ctx.config.parallel,
-            best_score,
-            max_cosine_scale,
-            round_cap,
+            OrthogonalPolicy {
+                parallel: ctx.config.parallel,
+                best_score,
+                max_cosine_scale,
+                round_cap,
+                ncols: ctx.problem.columns().len(),
+            },
+            scratch,
         )
     };
     let filtered_parallel = u64::try_from(ranked.len().saturating_sub(kept.len())).unwrap_or(0);
@@ -252,41 +264,101 @@ fn is_at_minimizing_bound(col: model_col::Id, coeff: i64, ctx: &SelectionContext
     (val - (bound as f64)).abs() <= 1e-6
 }
 
-fn select_orthogonal(
-    ranked: &[(usize, f64, cut::Cut)],
-    active_cuts: &[(&cut::Cut, f64)],
+#[derive(Clone, Copy)]
+struct OrthogonalPolicy {
     parallel: settings::ParallelPolicy,
     best_score: f64,
     max_cosine_scale: f64,
     round_cap: usize,
+    ncols: usize,
+}
+
+#[inline]
+fn dense_dot_parallelism(
+    cand: &cut::Cut,
+    other: &cut::Cut,
+    scratch: &[f64],
+    cand_in_bounds: bool,
+) -> f64 {
+    if cand_in_bounds
+        && other
+            .terms()
+            .last()
+            .is_none_or(|&(col, _)| col.slot() < scratch.len())
+    {
+        let dot: f64 = other
+            .terms()
+            .iter()
+            .map(|&(col, v)| (v as f64) * scratch.get(col.slot()).copied().unwrap_or(0.0))
+            .sum();
+
+        dot.abs() / (other.norm() * cand.norm())
+    } else {
+        other.parallelism(cand)
+    }
+}
+
+fn select_orthogonal(
+    ranked: &[(usize, f64, cut::Cut)],
+    active_cuts: &[(&cut::Cut, u64, f64)],
+    policy: OrthogonalPolicy,
+    scratch: &mut Vec<f64>,
 ) -> Vec<(usize, cut::Cut)> {
-    let mut kept: Vec<(usize, cut::Cut)> = Vec::with_capacity(round_cap.min(ranked.len()));
+    if scratch.len() < policy.ncols {
+        scratch.resize(policy.ncols, 0.0);
+    }
+    let mut kept: Vec<(usize, u64, cut::Cut)> =
+        Vec::with_capacity(policy.round_cap.min(ranked.len()));
     for (orig_idx, score, cut) in ranked {
-        if kept.len() >= round_cap {
+        if kept.len() >= policy.round_cap {
             break;
         }
-        let near_kept = kept.iter().any(|(_, other)| {
-            parallel.rejects(other.parallelism(cut), *score, best_score, max_cosine_scale)
-        });
-        if near_kept {
-            continue;
+        let cand_mask = cut.sig_mask();
+        let mut all_in_bounds = true;
+        for &(col, coeff) in cut.terms() {
+            if let Some(slot) = scratch.get_mut(col.slot()) {
+                *slot = coeff as f64;
+            } else {
+                all_in_bounds = false;
+            }
         }
-        let near_active = active_cuts.iter().any(|&(active, active_eff)| {
-            active_eff > 1e-6
-                && parallel.rejects(
-                    active.parallelism(cut),
+
+        let near_kept = kept.iter().any(|(_, other_mask, other)| {
+            (cand_mask & *other_mask) != 0
+                && policy.parallel.rejects(
+                    dense_dot_parallelism(cut, other, scratch, all_in_bounds),
                     *score,
-                    best_score,
-                    max_cosine_scale,
+                    policy.best_score,
+                    policy.max_cosine_scale,
                 )
         });
-        if near_active {
+        let near_active = !near_kept
+            && active_cuts
+                .iter()
+                .any(|&(active, active_mask, active_eff)| {
+                    active_eff > 1e-6
+                        && (cand_mask & active_mask) != 0
+                        && policy.parallel.rejects(
+                            dense_dot_parallelism(cut, active, scratch, all_in_bounds),
+                            *score,
+                            policy.best_score,
+                            policy.max_cosine_scale,
+                        )
+                });
+
+        for &(col, _) in cut.terms() {
+            if let Some(slot) = scratch.get_mut(col.slot()) {
+                *slot = 0.0;
+            }
+        }
+
+        if near_kept || near_active {
             continue;
         }
-        kept.push((*orig_idx, cut.clone()));
+        kept.push((*orig_idx, cand_mask, cut.clone()));
     }
 
-    kept
+    kept.into_iter().map(|(idx, _, cut)| (idx, cut)).collect()
 }
 
 fn select_per_column(

@@ -78,7 +78,7 @@ pub(crate) struct Columns {
     pub(crate) boxes: Vec<domain::Bounds>,
     pub(crate) opens: Vec<row::Open>,
     pub(crate) kinds: Vec<column::Integrality>,
-    pub(crate) costs: Vec<objective::Cost>,
+    pub(crate) costs: Vec<objective::LexCostProfile>,
     pub(crate) meta: Vec<ColumnMeta>,
 }
 
@@ -112,6 +112,7 @@ pub(crate) struct Guards {
     pub(crate) protected: protected::Protected,
     pub(crate) objective_levels: Vec<Vec<usize>>,
     pub(crate) level_offsets: Vec<i128>,
+    pub(crate) level_order: Vec<objective::LevelOrder>,
     pub(crate) steered: Vec<SteeringStatus>,
 }
 
@@ -320,14 +321,15 @@ impl Working {
             rows.push(w_row);
         }
 
-        let (obj_guards, objective_levels, level_offsets) = objective::objective_metadata(problem);
+        let meta = objective::objective_metadata(problem);
         let objectives: Vec<objective::Objective> = problem
             .objectives()
             .objectives()
             .iter()
             .enumerate()
             .map(|(idx, listed)| {
-                let guard = obj_guards
+                let guard = meta
+                    .guards
                     .get(idx)
                     .copied()
                     .unwrap_or(objective::ObjectiveGuard::Pinned);
@@ -354,8 +356,9 @@ impl Working {
             },
             guards: Guards {
                 protected: protected_map,
-                objective_levels,
-                level_offsets,
+                objective_levels: meta.objective_levels,
+                level_offsets: meta.level_offsets,
+                level_order: meta.level_order,
                 steered,
             },
             journal: Journal {

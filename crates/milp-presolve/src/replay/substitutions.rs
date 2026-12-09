@@ -7,20 +7,13 @@ use crate::record;
 use crate::replay::{contradiction, probe};
 use crate::working::{row as working_row, strengthen, substitute};
 
-pub(super) fn step(
-    rows: &mut [working_row::Row],
-    by_column: &mut Vec<Vec<(u32, i64)>>,
-    boxes: &mut [domain::Bounds],
-    opens: &mut [working_row::Open],
-    kinds: &mut [column::Integrality],
-    rec: record::Record,
-) -> bool {
+pub(super) fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
     match rec {
         record::Record::ImpliedInteger { column, row } => {
-            if kinds.get(column.slot()) != Some(&column::Integrality::Continuous) {
+            if state.kinds.get(column.slot()) != Some(&column::Integrality::Continuous) {
                 return false;
             }
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -42,8 +35,11 @@ pub(super) fn step(
                 let Ok(ci) = usize::try_from(col_slot) else {
                     return false;
                 };
-                let (Some(&b), Some(&o), Some(&k)) = (boxes.get(ci), opens.get(ci), kinds.get(ci))
-                else {
+                let (Some(&b), Some(&o), Some(&k)) = (
+                    state.boxes.get(ci),
+                    state.opens.get(ci),
+                    state.kinds.get(ci),
+                ) else {
                     return false;
                 };
                 if o.both_bounded() && b.is_fixed() {
@@ -69,13 +65,18 @@ pub(super) fn step(
                     let Ok(ci) = usize::try_from(col_slot) else {
                         return false;
                     };
-                    let fixed_int = boxes
+                    let fixed_int = state
+                        .boxes
                         .get(ci)
-                        .zip(opens.get(ci))
+                        .zip(state.opens.get(ci))
                         .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
                     if fixed_int {
                         i128::from(a).saturating_mul(i128::from(
-                            boxes.get(ci).copied().map_or(0, domain::Bounds::lower),
+                            state
+                                .boxes
+                                .get(ci)
+                                .copied()
+                                .map_or(0, domain::Bounds::lower),
                         )) % a_abs
                             == 0
                     } else {
@@ -85,18 +86,15 @@ pub(super) fn step(
             if !exact_div {
                 return false;
             }
-            if let Some(k) = kinds.get_mut(column.slot()) {
+            if let Some(k) = state.kinds.get_mut(column.slot()) {
                 *k = column::Integrality::Integer;
+                state.cliques.mark_column(column.slot(), &state.by_column);
                 return true;
             }
             false
         }
         record::Record::Substituted { column, row } => replay_equality_substitution(
-            rows,
-            by_column,
-            boxes,
-            opens,
-            kinds,
+            state,
             EqualitySpec {
                 column,
                 row,
@@ -105,17 +103,13 @@ pub(super) fn step(
         ),
         record::Record::ScaledSubstituted { column, row, denom } => {
             if denom <= 1
-                || kinds.get(column.slot()).copied() != Some(column::Integrality::Continuous)
+                || state.kinds.get(column.slot()).copied() != Some(column::Integrality::Continuous)
             {
                 return false;
             }
 
             replay_equality_substitution(
-                rows,
-                by_column,
-                boxes,
-                opens,
-                kinds,
+                state,
                 EqualitySpec {
                     column,
                     row,
@@ -124,11 +118,7 @@ pub(super) fn step(
             )
         }
         record::Record::SlackFolded { column, row, denom } => replay_slack_folded(
-            rows,
-            by_column,
-            boxes,
-            opens,
-            kinds,
+            state,
             EqualitySpec {
                 column,
                 row,
@@ -136,7 +126,7 @@ pub(super) fn step(
             },
         ),
         record::Record::BoundSubstituted { column, row } => {
-            let Some(def) = rows.get(row.slot()) else {
+            let Some(def) = state.rows.get(row.slot()) else {
                 return false;
             };
             if def.liveness() != working_row::Liveness::Live
@@ -144,20 +134,23 @@ pub(super) fn step(
             {
                 return false;
             }
-            for (r_idx, other) in rows.iter().enumerate() {
-                if r_idx == row.slot() || other.liveness() != working_row::Liveness::Live {
-                    continue;
-                }
-                if other
-                    .terms()
-                    .iter()
-                    .any(|&(c, a)| c == column.get() && a != 0)
-                {
-                    return false;
+            if let Some(inc) = state.by_column.get(column.slot()) {
+                for &(r_slot, coeff) in inc {
+                    if coeff != 0
+                        && r_slot != row.get()
+                        && usize::try_from(r_slot)
+                            .ok()
+                            .and_then(|ri| state.rows.get(ri))
+                            .is_some_and(|other| other.liveness() == working_row::Liveness::Live)
+                    {
+                        return false;
+                    }
                 }
             }
-            let (Some(&bounds), Some(&open)) = (boxes.get(column.slot()), opens.get(column.slot()))
-            else {
+            let (Some(&bounds), Some(&open)) = (
+                state.boxes.get(column.slot()),
+                state.opens.get(column.slot()),
+            ) else {
                 return false;
             };
             let (Some(lo), Some(hi)) = (def.lower(), def.upper()) else {
@@ -182,7 +175,7 @@ pub(super) fn step(
                 Some(lo),
                 Some(hi),
                 column.get(),
-                kinds,
+                &state.kinds,
                 substitute::Limits::Enforced,
             ) else {
                 return false;
@@ -216,22 +209,33 @@ pub(super) fn step(
             {
                 return false;
             }
+            let old_terms = def.terms().to_vec();
+            state.cliques.mark_row(row.get());
             if new_lo.is_none() && new_hi.is_none() {
-                if let Some(def_mut) = rows.get_mut(row.slot()) {
+                if let Some(def_mut) = state.rows.get_mut(row.slot()) {
                     def_mut.remove();
                 }
+                contradiction::remove_row_from_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                );
             } else {
-                let remaining: Vec<(u32, i64)> = def
-                    .terms()
+                let remaining: Vec<(u32, i64)> = old_terms
                     .iter()
                     .copied()
                     .filter(|&(slot, a)| slot != column.get() && a != 0)
                     .collect();
-                if let Some(def_mut) = rows.get_mut(row.slot()) {
+                contradiction::rewrite_row_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                    &remaining,
+                );
+                if let Some(def_mut) = state.rows.get_mut(row.slot()) {
                     def_mut.rewrite_sides(remaining, new_lo, new_hi);
                 }
             }
-            *by_column = contradiction::build_incidence(rows, boxes.len());
             true
         }
         record::Record::ProbedSubstituted {
@@ -240,15 +244,18 @@ pub(super) fn step(
             relation,
         } => {
             if !probe::verify_probed_substituted(
-                rows,
-                by_column,
-                working_row::ColumnView::new(boxes, opens, kinds),
+                &state.rows,
+                &state.by_column,
+                working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds),
+                &mut state.cliques,
                 (column, target, relation),
             ) {
                 return false;
             }
-            let (Some(&cb), Some(&rb)) = (boxes.get(column.slot()), boxes.get(target.slot()))
-            else {
+            let (Some(&cb), Some(&rb)) = (
+                state.boxes.get(column.slot()),
+                state.boxes.get(target.slot()),
+            ) else {
                 return false;
             };
             let (rhs, coeff) = match relation {
@@ -272,11 +279,24 @@ pub(super) fn step(
                 terms: vec![(target.get(), coeff)],
             };
             let mut row_updates = Vec::new();
-            for (r_idx, r) in rows.iter().enumerate() {
-                if r.liveness() != working_row::Liveness::Live {
+            let mut seen_rows: Vec<usize> = state
+                .by_column
+                .get(column.slot())
+                .map(|inc| {
+                    inc.iter()
+                        .filter_map(|&(r_slot, c)| {
+                            (c != 0).then(|| usize::try_from(r_slot).ok()).flatten()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            seen_rows.sort_unstable();
+            seen_rows.dedup();
+            for r_idx in seen_rows {
+                let Some(r) = state.rows.get(r_idx) else {
                     continue;
-                }
-                if !r.terms().iter().any(|&(c, a)| c == column.get() && a != 0) {
+                };
+                if r.liveness() != working_row::Liveness::Live {
                     continue;
                 }
                 if r.guard() == working_row::Guard::Protected {
@@ -286,8 +306,8 @@ pub(super) fn step(
                     r.terms(),
                     r.lower(),
                     r.upper(),
-                    boxes,
-                    opens,
+                    &state.boxes,
+                    &state.opens,
                     &formula,
                     substitute::Limits::Enforced,
                 ) else {
@@ -295,12 +315,20 @@ pub(super) fn step(
                 };
                 row_updates.push((r_idx, rw));
             }
+            state.cliques.mark_column(column.slot(), &state.by_column);
             for (r_idx, rw) in row_updates {
-                if let Some(r_mut) = rows.get_mut(r_idx) {
+                let r_slot = u32::try_from(r_idx).unwrap_or(u32::MAX);
+                if let Some(r_mut) = state.rows.get_mut(r_idx) {
+                    let old_terms = r_mut.terms().to_vec();
+                    contradiction::rewrite_row_incidence(
+                        &mut state.by_column,
+                        r_slot,
+                        &old_terms,
+                        &rw.terms,
+                    );
                     r_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
                 }
             }
-            *by_column = contradiction::build_incidence(rows, boxes.len());
             true
         }
         record::Record::Fixed {
@@ -311,7 +339,10 @@ pub(super) fn step(
             if !domain::Bounds::admits(i128::from(value)) {
                 return false;
             }
-            let (Some(&b), Some(&o)) = (boxes.get(column.slot()), opens.get(column.slot())) else {
+            let (Some(&b), Some(&o)) = (
+                state.boxes.get(column.slot()),
+                state.opens.get(column.slot()),
+            ) else {
                 return false;
             };
             let in_bounds = (o.is_lower_open() || value >= b.lower())
@@ -320,27 +351,41 @@ pub(super) fn step(
                 return false;
             }
             let ok = match fixing {
-                record::Fixing::Probed => {
-                    probe::verify_probed_fix(rows, by_column, boxes, opens, kinds, column, value)
-                }
+                record::Fixing::Probed => probe::verify_probed_fix(
+                    &state.rows,
+                    &state.by_column,
+                    &state.boxes,
+                    &state.opens,
+                    &state.kinds,
+                    &mut state.cliques,
+                    (column, value),
+                ),
                 record::Fixing::Forced => {
                     o.both_bounded() && b.lower() == value && b.upper() == value
                 }
-                record::Fixing::Chosen => by_column.get(column.slot()).is_none_or(|inc| {
+                record::Fixing::Chosen => state.by_column.get(column.slot()).is_none_or(|inc| {
                     inc.iter().all(|&(r, a)| {
                         a == 0
                             || usize::try_from(r)
                                 .ok()
-                                .and_then(|ri| rows.get(ri))
+                                .and_then(|ri| state.rows.get(ri))
                                 .is_none_or(|listed| {
                                     listed.liveness() != working_row::Liveness::Live
                                 })
                     })
                 }),
                 record::Fixing::Dual => contradiction::verify_dual_fix(
-                    rows, by_column, boxes, opens, kinds, column, value,
+                    &state.rows,
+                    &state.by_column,
+                    &state.boxes,
+                    &state.opens,
+                    &state.kinds,
+                    column,
+                    value,
                 ),
-                record::Fixing::Dominated => false,
+                record::Fixing::Dominated => {
+                    contradiction::verify_dominated_fix(state, column, value)
+                }
             };
             if !ok {
                 return false;
@@ -348,15 +393,16 @@ pub(super) fn step(
             let Ok(fixed) = domain::Bounds::fixed(value) else {
                 return false;
             };
-            if let Some(slot) = boxes.get_mut(column.slot()) {
+            if let Some(slot) = state.boxes.get_mut(column.slot()) {
                 *slot = fixed;
             }
-            if let Some(slot) = opens.get_mut(column.slot()) {
+            if let Some(slot) = state.opens.get_mut(column.slot()) {
                 *slot = working_row::Open::new(
                     working_row::SideFreedom::Bounded,
                     working_row::SideFreedom::Bounded,
                 );
             }
+            state.cliques.mark_column(column.slot(), &state.by_column);
             true
         }
         record::Record::Merged { .. } | record::Record::Joined { .. } => true,
@@ -371,14 +417,10 @@ struct EqualitySpec {
 }
 
 fn replay_equality_substitution(
-    rows: &mut [working_row::Row],
-    by_column: &mut Vec<Vec<(u32, i64)>>,
-    boxes: &[domain::Bounds],
-    opens: &[working_row::Open],
-    kinds: &[column::Integrality],
+    state: &mut contradiction::ReplayState,
     spec: EqualitySpec,
 ) -> bool {
-    let Some(def) = rows.get(spec.row.slot()) else {
+    let Some(def) = state.rows.get(spec.row.slot()) else {
         return false;
     };
     if def.liveness() != working_row::Liveness::Live || def.guard() != working_row::Guard::Open {
@@ -389,7 +431,7 @@ fn replay_equality_substitution(
         def.lower(),
         def.upper(),
         spec.column.get(),
-        kinds,
+        &state.kinds,
         substitute::Limits::Enforced,
     ) else {
         return false;
@@ -397,45 +439,60 @@ fn replay_equality_substitution(
     if formula.denom != spec.expected_denom {
         return false;
     }
-    let (Some(&bounds), Some(&open)) =
-        (boxes.get(spec.column.slot()), opens.get(spec.column.slot()))
-    else {
+    let (Some(&bounds), Some(&open)) = (
+        state.boxes.get(spec.column.slot()),
+        state.opens.get(spec.column.slot()),
+    ) else {
         return false;
     };
-    let mut incident_indices = Vec::new();
-    for (r_idx, r) in rows.iter().enumerate() {
-        if r.liveness() != working_row::Liveness::Live || r_idx == spec.row.slot() {
-            continue;
-        }
-        if !r
-            .terms()
-            .iter()
-            .any(|&(c, a)| c == spec.column.get() && a != 0)
-        {
-            continue;
-        }
-        if r.guard() != working_row::Guard::Open {
+    let mut incident_indices: Vec<usize> = state
+        .by_column
+        .get(spec.column.slot())
+        .map(|inc| {
+            inc.iter()
+                .filter_map(|&(r_slot, coeff)| {
+                    (coeff != 0 && r_slot != spec.row.get())
+                        .then(|| usize::try_from(r_slot).ok())
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    incident_indices.sort_unstable();
+    incident_indices.dedup();
+    for &r_idx in &incident_indices {
+        let Some(r) = state.rows.get(r_idx) else {
+            return false;
+        };
+        if r.liveness() == working_row::Liveness::Live && r.guard() != working_row::Guard::Open {
             return false;
         }
-        incident_indices.push(r_idx);
     }
     let witnesses: Option<&working_row::Row> = None;
     if !substitute::SubMath::is_implied_free_with_witness(
-        &formula, bounds, open, boxes, opens, witnesses,
+        &formula,
+        bounds,
+        open,
+        &state.boxes,
+        &state.opens,
+        witnesses,
     ) {
         return false;
     }
     let mut row_updates = Vec::with_capacity(incident_indices.len());
     for r_idx in incident_indices {
-        let Some(r) = rows.get(r_idx) else {
+        let Some(r) = state.rows.get(r_idx) else {
             return false;
         };
+        if r.liveness() != working_row::Liveness::Live {
+            continue;
+        }
         let Some(rw) = substitute::SubMath::substitute_into_row(
             r.terms(),
             r.lower(),
             r.upper(),
-            boxes,
-            opens,
+            &state.boxes,
+            &state.opens,
             &formula,
             substitute::Limits::Enforced,
         ) else {
@@ -443,58 +500,47 @@ fn replay_equality_substitution(
         };
         row_updates.push((r_idx, rw));
     }
+    state.cliques.mark_row(spec.row.get());
+    state
+        .cliques
+        .mark_column(spec.column.slot(), &state.by_column);
     for (r_idx, rw) in row_updates {
-        if let Some(r_mut) = rows.get_mut(r_idx) {
+        let r_slot = u32::try_from(r_idx).unwrap_or(u32::MAX);
+        if let Some(r_mut) = state.rows.get_mut(r_idx) {
+            let old_terms = r_mut.terms().to_vec();
+            contradiction::rewrite_row_incidence(
+                &mut state.by_column,
+                r_slot,
+                &old_terms,
+                &rw.terms,
+            );
             r_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
         }
     }
-    if let Some(def_mut) = rows.get_mut(spec.row.slot()) {
+    if let Some(def_mut) = state.rows.get_mut(spec.row.slot()) {
+        let old_def_terms = def_mut.terms().to_vec();
         def_mut.remove();
+        contradiction::remove_row_from_incidence(
+            &mut state.by_column,
+            spec.row.get(),
+            &old_def_terms,
+        );
     }
-    *by_column = contradiction::build_incidence(rows, boxes.len());
 
     true
 }
 
-struct FoldReplayContext<'a> {
-    column: column::Id,
-    row: row::Id,
-    denom: i64,
-    boxes: &'a [domain::Bounds],
-    opens: &'a [working_row::Open],
-    kinds: &'a [column::Integrality],
-}
-
-fn replay_slack_folded(
-    rows: &mut [working_row::Row],
-    by_column: &mut Vec<Vec<(u32, i64)>>,
-    boxes: &[domain::Bounds],
-    opens: &[working_row::Open],
-    kinds: &[column::Integrality],
-    spec: EqualitySpec,
-) -> bool {
+fn replay_slack_folded(state: &mut contradiction::ReplayState, spec: EqualitySpec) -> bool {
     if spec.expected_denom < 1
-        || kinds.get(spec.column.slot()).copied() != Some(column::Integrality::Continuous)
+        || state.kinds.get(spec.column.slot()).copied() != Some(column::Integrality::Continuous)
     {
         return false;
     }
-    let ctx = FoldReplayContext {
-        column: spec.column,
-        row: spec.row,
-        denom: spec.expected_denom,
-        boxes,
-        opens,
-        kinds,
-    };
-    verify_and_apply_fold(rows, by_column, &ctx)
+    verify_and_apply_fold(state, spec)
 }
 
-fn verify_and_apply_fold(
-    rows: &mut [working_row::Row],
-    by_column: &mut Vec<Vec<(u32, i64)>>,
-    ctx: &FoldReplayContext<'_>,
-) -> bool {
-    let Some(def) = rows.get(ctx.row.slot()) else {
+fn verify_and_apply_fold(state: &mut contradiction::ReplayState, spec: EqualitySpec) -> bool {
+    let Some(def) = state.rows.get(spec.row.slot()) else {
         return false;
     };
     if def.liveness() != working_row::Liveness::Live
@@ -506,7 +552,7 @@ fn verify_and_apply_fold(
     let def_coeff = def
         .terms()
         .iter()
-        .find(|&&(c, a)| c == ctx.column.get() && a != 0)
+        .find(|&&(c, a)| c == spec.column.get() && a != 0)
         .map_or(0, |&(_, a)| a);
     let Some((rhs, dir)) = substitute::SubMath::fold_direction(def_coeff, def.lower(), def.upper())
     else {
@@ -516,31 +562,49 @@ fn verify_and_apply_fold(
         def.terms(),
         Some(rhs),
         Some(rhs),
-        ctx.column.get(),
-        ctx.kinds,
+        spec.column.get(),
+        &state.kinds,
         substitute::Limits::Enforced,
     ) else {
         return false;
     };
-    if formula.denom != ctx.denom {
+    if formula.denom != spec.expected_denom {
         return false;
     }
     let (Some(&bounds), Some(&open)) = (
-        ctx.boxes.get(ctx.column.slot()),
-        ctx.opens.get(ctx.column.slot()),
+        state.boxes.get(spec.column.slot()),
+        state.opens.get(spec.column.slot()),
     ) else {
         return false;
     };
 
+    let mut inc_rows: Vec<usize> = state
+        .by_column
+        .get(spec.column.slot())
+        .map(|inc| {
+            inc.iter()
+                .filter_map(|&(r_slot, c)| {
+                    (c != 0 && r_slot != spec.row.get())
+                        .then(|| usize::try_from(r_slot).ok())
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    inc_rows.sort_unstable();
+    inc_rows.dedup();
     let mut other_row: Option<(usize, i64)> = None;
-    for (r_idx, r) in rows.iter().enumerate() {
-        if r.liveness() != working_row::Liveness::Live || r_idx == ctx.row.slot() {
+    for r_idx in inc_rows {
+        let Some(r) = state.rows.get(r_idx) else {
+            continue;
+        };
+        if r.liveness() != working_row::Liveness::Live {
             continue;
         }
         let coeff = r
             .terms()
             .iter()
-            .find(|&&(c, a)| c == ctx.column.get() && a != 0)
+            .find(|&&(c, a)| c == spec.column.get() && a != 0)
             .map_or(0, |&(_, a)| a);
         if coeff == 0 {
             continue;
@@ -553,36 +617,59 @@ fn verify_and_apply_fold(
         }
         other_row = Some((r_idx, coeff));
     }
-    let other_ref = other_row.and_then(|(idx, _)| rows.get(idx));
+    let other_ref = other_row.and_then(|(idx, _)| state.rows.get(idx));
     if !substitute::SubMath::is_implied_free_with_witness(
-        &formula, bounds, open, ctx.boxes, ctx.opens, other_ref,
+        &formula,
+        bounds,
+        open,
+        &state.boxes,
+        &state.opens,
+        other_ref,
     ) {
         return false;
     }
 
-    if let Some((other_idx, _)) = other_row {
-        let Some(other_r) = rows.get(other_idx) else {
+    let other_update = if let Some((other_idx, _)) = other_row {
+        let Some(other_r) = state.rows.get(other_idx) else {
             return false;
         };
         let Some(rw) = substitute::SubMath::substitute_into_row(
             other_r.terms(),
             other_r.lower(),
             other_r.upper(),
-            ctx.boxes,
-            ctx.opens,
+            &state.boxes,
+            &state.opens,
             &formula,
             substitute::Limits::Enforced,
         ) else {
             return false;
         };
-        if let Some(other_mut) = rows.get_mut(other_idx) {
-            other_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
-        }
+        Some((other_idx, rw))
+    } else {
+        None
+    };
+
+    state.cliques.mark_row(spec.row.get());
+    state
+        .cliques
+        .mark_column(spec.column.slot(), &state.by_column);
+    if let Some((other_idx, rw)) = other_update
+        && let Some(other_mut) = state.rows.get_mut(other_idx)
+    {
+        let r_slot = u32::try_from(other_idx).unwrap_or(u32::MAX);
+        let old_terms = other_mut.terms().to_vec();
+        contradiction::rewrite_row_incidence(&mut state.by_column, r_slot, &old_terms, &rw.terms);
+        other_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
     }
-    if let Some(def_mut) = rows.get_mut(ctx.row.slot()) {
+    if let Some(def_mut) = state.rows.get_mut(spec.row.slot()) {
+        let old_def_terms = def_mut.terms().to_vec();
         def_mut.remove();
+        contradiction::remove_row_from_incidence(
+            &mut state.by_column,
+            spec.row.get(),
+            &old_def_terms,
+        );
     }
-    *by_column = contradiction::build_incidence(rows, ctx.boxes.len());
 
     true
 }

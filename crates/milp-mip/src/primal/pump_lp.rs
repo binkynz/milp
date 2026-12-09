@@ -491,7 +491,7 @@ pub(super) fn complete_continuous_feasible(
     cancel: Option<&AtomicBool>,
 ) -> bool {
     let Some(base_lp) = base.as_mut() else {
-        return true;
+        return false;
     };
     let completion_cap = adaptive_completion_pivots(problem, pivots);
     let mark = base_lp.lp.mark();

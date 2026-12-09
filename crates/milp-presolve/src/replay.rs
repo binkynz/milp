@@ -14,8 +14,7 @@ mod substitutions;
 use milp_core::model::{column, problem, row};
 use milp_core::{clock, domain};
 
-use crate::clique;
-use crate::clique::bounds;
+use crate::clique::{self, bounds};
 use crate::implied;
 use crate::outcome;
 use crate::record;
@@ -30,17 +29,17 @@ pub fn check(
     records: &[record::Record],
     contradiction: &outcome::Contradiction,
 ) -> bool {
-    let mut boxes: Vec<domain::Bounds> = problem
+    let boxes: Vec<domain::Bounds> = problem
         .columns()
         .iter()
         .map(|(_, col)| col.domain_bounds())
         .collect();
-    let mut opens: Vec<working_row::Open> = problem
+    let opens: Vec<working_row::Open> = problem
         .columns()
         .iter()
         .map(|(_, col)| working_row::Open::from_column(col))
         .collect();
-    let mut kinds: Vec<column::Integrality> = problem
+    let kinds: Vec<column::Integrality> = problem
         .columns()
         .iter()
         .map(|(_, col)| col.integrality())
@@ -63,22 +62,24 @@ pub fn check(
             *listed = working_row::Row::from_model(model_row, working_row::Guard::Protected);
         }
     }
-    let mut by_column = contradiction::build_incidence(&rows, boxes.len());
+    let by_column = contradiction::build_incidence(&rows, boxes.len());
+    let cliques = probe::ReplayCliqueIndex::new(rows.len());
+    let mut state = contradiction::ReplayState {
+        rows,
+        by_column,
+        boxes,
+        opens,
+        kinds,
+        cliques,
+    };
 
     for &rec in records {
-        if !step(
-            &mut rows,
-            &mut by_column,
-            &mut boxes,
-            &mut opens,
-            &mut kinds,
-            rec,
-        ) {
+        if !step(&mut state, rec) {
             return false;
         }
     }
 
-    contradiction::verify_contradiction(&rows, &by_column, &boxes, &opens, &kinds, contradiction)
+    contradiction::verify_contradiction(&mut state, contradiction)
 }
 
 /// Extracts a pruned dependency subsequence of `records` ending in `contradiction`.
@@ -91,14 +92,7 @@ pub fn chain(
     dependency::extract(problem, records, contradiction)
 }
 
-fn step(
-    rows: &mut [working_row::Row],
-    by_column: &mut Vec<Vec<(u32, i64)>>,
-    boxes: &mut [domain::Bounds],
-    opens: &mut [working_row::Open],
-    kinds: &mut [column::Integrality],
-    rec: record::Record,
-) -> bool {
+fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
     match rec {
         record::Record::Tightened {
             column,
@@ -106,13 +100,14 @@ fn step(
             value,
             row,
         } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live {
                 return false;
             }
-            let Some(span) = working_row::Span::over(listed.terms(), boxes, opens) else {
+            let Some(span) = working_row::Span::over(listed.terms(), &state.boxes, &state.opens)
+            else {
                 return false;
             };
             let Some(coeff) = listed
@@ -124,9 +119,9 @@ fn step(
                 return false;
             };
             let (Some(&b), Some(&o), Some(&k)) = (
-                boxes.get(column.slot()),
-                opens.get(column.slot()),
-                kinds.get(column.slot()),
+                state.boxes.get(column.slot()),
+                state.opens.get(column.slot()),
+                state.kinds.get(column.slot()),
             ) else {
                 return false;
             };
@@ -142,7 +137,18 @@ fn step(
             if !ok {
                 return false;
             }
-            contradiction::apply_box_update(boxes, opens, column.slot(), side, value)
+            if contradiction::apply_box_update(
+                &mut state.boxes,
+                &mut state.opens,
+                column.slot(),
+                side,
+                value,
+            ) {
+                state.cliques.mark_column(column.slot(), &state.by_column);
+                true
+            } else {
+                false
+            }
         }
         record::Record::CliqueTightened {
             column,
@@ -151,7 +157,7 @@ fn step(
             row,
             witness: _,
         } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live {
@@ -165,33 +171,25 @@ fn step(
             else {
                 return false;
             };
-            let Some(&k) = kinds.get(column.slot()) else {
+            let Some(&k) = state.kinds.get(column.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-            let Some(table) = clique::CliqueTable::extract(
-                probe::live_row_slices(rows),
-                col_view,
-                contradiction::REPLAY_CLIQUE_CAP,
-                None,
-                None,
-            ) else {
+            let terms = listed.terms();
+            let row_lower = listed.lower();
+            let row_upper = listed.upper();
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            let Some(table) = state.cliques.get_or_update(&state.rows, col_view) else {
                 return false;
             };
             let allow = |_: usize, w: u32| w != row.get();
             let (r_lo, r_hi, _, _) = bounds::row_clique_bounds_filtered(
-                &table,
-                listed.terms(),
+                table,
+                terms,
                 col_view,
                 bounds::EvalColumnMode::Excluding(column.get()),
                 &allow,
             );
-            let ded = implied::Implied::from_rest(
-                (r_lo, r_hi),
-                (listed.lower(), listed.upper()),
-                coeff,
-                k,
-            );
+            let ded = implied::Implied::from_rest((r_lo, r_hi), (row_lower, row_upper), coeff, k);
             let ok = ded.into_iter().flatten().any(|(s, v)| {
                 s == side
                     && match side {
@@ -199,23 +197,42 @@ fn step(
                         domain::Side::Upper => v <= i128::from(value),
                     }
             });
-            ok && contradiction::apply_box_update(boxes, opens, column.slot(), side, value)
+            if ok
+                && contradiction::apply_box_update(
+                    &mut state.boxes,
+                    &mut state.opens,
+                    column.slot(),
+                    side,
+                    value,
+                )
+            {
+                state.cliques.mark_column(column.slot(), &state.by_column);
+                true
+            } else {
+                false
+            }
         }
         record::Record::ProbedTightened {
             column,
             side,
             value,
             probe,
-        } => probe::verify_probed_tightened(
-            rows,
-            by_column,
-            boxes,
-            opens,
-            kinds,
-            (column, side, value, probe),
-        ),
+        } => {
+            let ok = probe::verify_probed_tightened(
+                &state.rows,
+                &state.by_column,
+                &mut state.boxes,
+                &mut state.opens,
+                &state.kinds,
+                (column, side, value, probe),
+            );
+            if ok {
+                state.cliques.mark_column(column.slot(), &state.by_column);
+            }
+            ok
+        }
         record::Record::RowRemoved { row } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -223,7 +240,8 @@ fn step(
             {
                 return false;
             }
-            let Some(span) = working_row::Span::over(listed.terms(), boxes, opens) else {
+            let Some(span) = working_row::Span::over(listed.terms(), &state.boxes, &state.opens)
+            else {
                 return false;
             };
             let (open_lo, open_hi) = span.open();
@@ -236,9 +254,15 @@ fn step(
             if !(lo_sat && hi_sat) {
                 return false;
             }
-            if let Some(listed_mut) = rows.get_mut(row.slot()) {
+            let old_terms = listed.terms().to_vec();
+            if let Some(listed_mut) = state.rows.get_mut(row.slot()) {
                 listed_mut.remove();
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::remove_row_from_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
@@ -247,7 +271,9 @@ fn step(
             if row == by {
                 return false;
             }
-            let (Some(target), Some(witness)) = (rows.get(row.slot()), rows.get(by.slot())) else {
+            let (Some(target), Some(witness)) =
+                (state.rows.get(row.slot()), state.rows.get(by.slot()))
+            else {
                 return false;
             };
             if target.liveness() != working_row::Liveness::Live
@@ -256,7 +282,7 @@ fn step(
             {
                 return false;
             }
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
             let t_slice = clique::RowSlice {
                 id: row,
                 terms: target.terms(),
@@ -287,15 +313,21 @@ fn step(
             {
                 return false;
             }
-            if let Some(target_mut) = rows.get_mut(row.slot()) {
+            let old_terms = target.terms().to_vec();
+            if let Some(target_mut) = state.rows.get_mut(row.slot()) {
                 target_mut.remove();
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::remove_row_from_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
         }
         record::Record::CliqueRowRemoved { row } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -303,17 +335,14 @@ fn step(
             {
                 return false;
             }
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-            let Some(table) = clique::CliqueTable::extract(
-                probe::live_row_slices(rows),
-                col_view,
-                contradiction::REPLAY_CLIQUE_CAP,
-                None,
-                None,
-            ) else {
+            let terms = listed.terms();
+            let row_lower = listed.lower();
+            let row_upper = listed.upper();
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            let Some(table) = state.cliques.get_or_update(&state.rows, col_view) else {
                 return false;
             };
-            let rows_ref = &*rows;
+            let rows_ref = &state.rows;
             let allow = |_: usize, w: u32| {
                 w != row.get()
                     && usize::try_from(w)
@@ -322,30 +351,36 @@ fn step(
                         .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
             };
             let (least, most, _, _) = bounds::row_clique_bounds_filtered(
-                &table,
-                listed.terms(),
+                table,
+                terms,
                 col_view,
                 bounds::EvalColumnMode::All,
                 &allow,
             );
-            let lo_sat = listed
-                .lower()
-                .is_none_or(|lo| least.is_some_and(|act| act >= lo));
-            let hi_sat = listed
-                .upper()
-                .is_none_or(|hi| most.is_some_and(|act| act <= hi));
+            let lo_sat = row_lower.is_none_or(|lo| least.is_some_and(|act| act >= lo));
+            let hi_sat = row_upper.is_none_or(|hi| most.is_some_and(|act| act <= hi));
             if !(lo_sat && hi_sat) {
                 return false;
             }
-            if let Some(listed_mut) = rows.get_mut(row.slot()) {
+            let old_terms = state
+                .rows
+                .get(row.slot())
+                .map(|r| r.terms().to_vec())
+                .unwrap_or_default();
+            if let Some(listed_mut) = state.rows.get_mut(row.slot()) {
                 listed_mut.remove();
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::remove_row_from_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
         }
         record::Record::SideDropped { row, side } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -359,7 +394,8 @@ fn step(
             if lo >= hi {
                 return false;
             }
-            let Some(span) = working_row::Span::over(listed.terms(), boxes, opens) else {
+            let Some(span) = working_row::Span::over(listed.terms(), &state.boxes, &state.opens)
+            else {
                 return false;
             };
             let (open_lo, open_hi) = span.open();
@@ -370,17 +406,18 @@ fn step(
             if !ok {
                 return false;
             }
-            if let Some(listed_mut) = rows.get_mut(row.slot()) {
+            if let Some(listed_mut) = state.rows.get_mut(row.slot()) {
                 match side {
                     domain::Side::Lower => listed_mut.set_sides(None, Some(hi)),
                     domain::Side::Upper => listed_mut.set_sides(Some(lo), None),
                 }
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
         }
         record::Record::CliqueSideDropped { row, side } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -394,17 +431,12 @@ fn step(
             if lo >= hi {
                 return false;
             }
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-            let Some(table) = clique::CliqueTable::extract(
-                probe::live_row_slices(rows),
-                col_view,
-                contradiction::REPLAY_CLIQUE_CAP,
-                None,
-                None,
-            ) else {
+            let terms = listed.terms();
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            let Some(table) = state.cliques.get_or_update(&state.rows, col_view) else {
                 return false;
             };
-            let rows_ref = &*rows;
+            let rows_ref = &state.rows;
             let allow = |_: usize, w: u32| {
                 w != row.get()
                     && usize::try_from(w)
@@ -413,8 +445,8 @@ fn step(
                         .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
             };
             let (least, most, _, _) = bounds::row_clique_bounds_filtered(
-                &table,
-                listed.terms(),
+                table,
+                terms,
                 col_view,
                 bounds::EvalColumnMode::All,
                 &allow,
@@ -426,20 +458,21 @@ fn step(
             if !ok {
                 return false;
             }
-            if let Some(listed_mut) = rows.get_mut(row.slot()) {
+            if let Some(listed_mut) = state.rows.get_mut(row.slot()) {
                 match side {
                     domain::Side::Lower => listed_mut.set_sides(None, Some(hi)),
                     domain::Side::Upper => listed_mut.set_sides(Some(lo), None),
                 }
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
         }
         record::Record::RowScaled { row, .. } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
             if let strengthen::ScaleResult::Scaled {
                 terms,
                 lower,
@@ -449,19 +482,27 @@ fn step(
                 listed.lower(),
                 listed.upper(),
                 col_view,
-            ) && let Some(r_mut) = rows.get_mut(row.slot())
-            {
-                r_mut.rewrite_sides(terms, lower, upper);
-                *by_column = contradiction::build_incidence(rows, boxes.len());
-                return true;
+            ) {
+                let old_terms = listed.terms().to_vec();
+                contradiction::rewrite_row_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    &old_terms,
+                    &terms,
+                );
+                if let Some(r_mut) = state.rows.get_mut(row.slot()) {
+                    r_mut.rewrite_sides(terms, lower, upper);
+                    state.cliques.mark_row(row.get());
+                    return true;
+                }
             }
             false
         }
         record::Record::CoefficientTightened { row, column, delta } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
             let Some(step) = strengthen::RowMath::apply_coefficient_tighten(
                 listed.terms(),
                 listed.lower(),
@@ -472,10 +513,16 @@ fn step(
             ) else {
                 return false;
             };
-            if let Some(r_mut) = rows.get_mut(row.slot()) {
+            if let Some(r_mut) = state.rows.get_mut(row.slot()) {
                 r_mut.set_coeff_at(step.pos, step.coeff);
                 r_mut.set_sides(step.lower, step.upper);
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::update_row_coeff_in_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    column.get(),
+                    step.coeff,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
@@ -483,23 +530,20 @@ fn step(
         record::Record::CliqueCoefficientTightened {
             row, column, delta, ..
         } => {
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
-            let Some(table) = clique::CliqueTable::extract(
-                probe::live_row_slices(rows),
-                col_view,
-                contradiction::REPLAY_CLIQUE_CAP,
-                None,
-                None,
-            ) else {
+            let terms = listed.terms().to_vec();
+            let row_lower = listed.lower();
+            let row_upper = listed.upper();
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
+            let Some(table) = state.cliques.get_or_update(&state.rows, col_view) else {
                 return false;
             };
             let Some(slack_val) = strengthen::RowMath::unit_span_slack_value(
-                listed.terms(),
-                listed.lower(),
-                listed.upper(),
+                &terms,
+                row_lower,
+                row_upper,
                 col_view,
                 column.get(),
             ) else {
@@ -507,8 +551,8 @@ fn step(
             };
             let allow = |_: usize, w: u32| w != row.get();
             let (c_lo, c_hi, _, _) = bounds::row_clique_bounds_filtered(
-                &table,
-                listed.terms(),
+                table,
+                &terms,
                 col_view,
                 bounds::EvalColumnMode::Pinned {
                     column: column.get(),
@@ -516,7 +560,7 @@ fn step(
                 },
                 &allow,
             );
-            let m_slack = match (listed.lower(), listed.upper()) {
+            let m_slack = match (row_lower, row_upper) {
                 (None, Some(_)) => c_hi,
                 (Some(_), None) => c_lo,
                 _ => None,
@@ -525,9 +569,9 @@ fn step(
                 return false;
             };
             let Some(step) = strengthen::RowMath::apply_coefficient_tighten_with_bound(
-                listed.terms(),
-                listed.lower(),
-                listed.upper(),
+                &terms,
+                row_lower,
+                row_upper,
                 col_view,
                 column.get(),
                 delta,
@@ -535,10 +579,16 @@ fn step(
             ) else {
                 return false;
             };
-            if let Some(r_mut) = rows.get_mut(row.slot()) {
+            if let Some(r_mut) = state.rows.get_mut(row.slot()) {
                 r_mut.set_coeff_at(step.pos, step.coeff);
                 r_mut.set_sides(step.lower, step.upper);
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::update_row_coeff_in_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    column.get(),
+                    step.coeff,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
@@ -552,7 +602,7 @@ fn step(
             if delta <= 0 {
                 return false;
             }
-            let Some(listed) = rows.get(row.slot()) else {
+            let Some(listed) = state.rows.get(row.slot()) else {
                 return false;
             };
             if listed.liveness() != working_row::Liveness::Live
@@ -566,18 +616,32 @@ fn step(
             ) {
                 return false;
             }
-            if !strengthen::RowMath::is_unit_span_integer(column.slot(), boxes, opens, kinds)
-                || !strengthen::RowMath::is_unit_span_integer(probe.slot(), boxes, opens, kinds)
-            {
+            if !strengthen::RowMath::is_unit_span_integer(
+                column.slot(),
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
+            ) || !strengthen::RowMath::is_unit_span_integer(
+                probe.slot(),
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
+            ) {
                 return false;
             }
-            let Some(&probe_bounds) = boxes.get(probe.slot()) else {
+            let Some(&probe_bounds) = state.boxes.get(probe.slot()) else {
                 return false;
             };
             let mut work_clock =
                 clock::WorkClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform());
             let mut dummy_sched = scheduler::PresolveScheduler::new(&mut work_clock, None);
-            let engine = working_probe::ProbeEngine::new(rows, by_column, boxes, opens, kinds);
+            let engine = working_probe::ProbeEngine::new(
+                &state.rows,
+                &state.by_column,
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
+            );
             let o0 = engine.probe_branch(
                 probe.get(),
                 probe_bounds.lower(),
@@ -599,7 +663,7 @@ fn step(
             ) {
                 return false;
             }
-            let col_view = working_row::ColumnView::new(boxes, opens, kinds);
+            let col_view = working_row::ColumnView::new(&state.boxes, &state.opens, &state.kinds);
             let Some(step) = strengthen::RowMath::apply_coefficient_tighten(
                 listed.terms(),
                 listed.lower(),
@@ -610,33 +674,61 @@ fn step(
             ) else {
                 return false;
             };
-            if let Some(r_mut) = rows.get_mut(row.slot()) {
+            if let Some(r_mut) = state.rows.get_mut(row.slot()) {
                 r_mut.set_coeff_at(step.pos, step.coeff);
                 r_mut.set_sides(step.lower, step.upper);
-                *by_column = contradiction::build_incidence(rows, boxes.len());
+                contradiction::update_row_coeff_in_incidence(
+                    &mut state.by_column,
+                    row.get(),
+                    column.get(),
+                    step.coeff,
+                );
+                state.cliques.mark_row(row.get());
                 return true;
             }
             false
         }
         record::Record::RowMerged { row, into } => {
-            let (Some(r_drop), Some(r_keep)) = (rows.get(row.slot()), rows.get(into.slot())) else {
+            let (Some(r_drop), Some(r_keep)) =
+                (state.rows.get(row.slot()), state.rows.get(into.slot()))
+            else {
                 return false;
             };
             let first = (r_keep.terms(), r_keep.lower(), r_keep.upper());
             let second = (r_drop.terms(), r_drop.lower(), r_drop.upper());
-            match canonical::Canonical::merge_rows(first, second, boxes, opens, kinds) {
+            match canonical::Canonical::merge_rows(
+                first,
+                second,
+                &state.boxes,
+                &state.opens,
+                &state.kinds,
+            ) {
                 canonical::MergeResult::Merged {
                     terms,
                     lower,
                     upper,
                 } => {
-                    if let Some(keep_mut) = rows.get_mut(into.slot()) {
+                    let old_keep_terms = r_keep.terms().to_vec();
+                    let old_drop_terms = r_drop.terms().to_vec();
+                    contradiction::rewrite_row_incidence(
+                        &mut state.by_column,
+                        into.get(),
+                        &old_keep_terms,
+                        &terms,
+                    );
+                    contradiction::remove_row_from_incidence(
+                        &mut state.by_column,
+                        row.get(),
+                        &old_drop_terms,
+                    );
+                    if let Some(keep_mut) = state.rows.get_mut(into.slot()) {
                         keep_mut.rewrite_sides(terms, lower, upper);
                     }
-                    if let Some(drop_mut) = rows.get_mut(row.slot()) {
+                    if let Some(drop_mut) = state.rows.get_mut(row.slot()) {
                         drop_mut.remove();
                     }
-                    *by_column = contradiction::build_incidence(rows, boxes.len());
+                    state.cliques.mark_row(into.get());
+                    state.cliques.mark_row(row.get());
                     true
                 }
                 canonical::MergeResult::Infeasible | canonical::MergeResult::Invalid => false,
@@ -648,9 +740,7 @@ fn step(
         | record::Record::SlackFolded { .. }
         | record::Record::BoundSubstituted { .. }
         | record::Record::ProbedSubstituted { .. }
-        | record::Record::Fixed { .. }) => {
-            substitutions::step(rows, by_column, boxes, opens, kinds, other)
-        }
+        | record::Record::Fixed { .. }) => substitutions::step(state, other),
         record::Record::Merged { .. } | record::Record::Joined { .. } => true,
     }
 }

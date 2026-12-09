@@ -43,22 +43,10 @@ pub(crate) fn enforce_lazy_families(
                 })
                 .collect(),
         );
-        let mut any_separated = false;
-        for family in ctx.model.problem.families().iter() {
-            if family.capabilities() == lazy::Capabilities::Fractional {
-                let mut rows = Vec::new();
-                let mut meter = lazy::Meter::default();
-                family.separate(&relaxed, &mut rows, &mut meter);
-                candidate::charge_meter(clock, &meter, 1);
-                if !rows.is_empty() {
-                    any_separated = true;
-                    for r in rows {
-                        separated_out.push((family.id(), r));
-                    }
-                }
-            }
-        }
-        if any_separated {
+        let fractional_rows =
+            candidate::CandidateEvaluator::separate_fractional(ctx.model.problem, &relaxed, clock);
+        if !fractional_rows.is_empty() {
+            separated_out.extend(fractional_rows);
             return Err(candidate::RejectionReason::LazyViolated);
         }
 

@@ -212,7 +212,7 @@ fn fold_continuous_inequalities(
     scheduler: &mut scheduler::PresolveScheduler<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<bool, outcome::Contradiction> {
-    if acceptance != acceptor::Acceptance::Every || working.matrix.objectives.len() > 1 {
+    if acceptance != acceptor::Acceptance::Every {
         return Ok(true);
     }
 
@@ -239,14 +239,10 @@ fn fold_continuous_inequalities(
             || working.guards.protected.column(col_idx) != protected::Guard::Open
             || (open.both_bounded() && bounds.is_fixed())
             || objective::touches_pinned(&working.matrix.objectives, column::Id::new(col_slot))
+            || matches!(cost, objective::LexCostProfile::Mixed)
         {
             continue;
         }
-        let cost_val = match cost {
-            objective::Cost::Unset => 0,
-            objective::Cost::Fixed(v) => v,
-            objective::Cost::Named => continue,
-        };
 
         let Some(incidents) = collect_open_pair(working, col_idx) else {
             continue;
@@ -258,9 +254,9 @@ fn fold_continuous_inequalities(
         };
         let try_count = if incidents.len() == 1 { 1 } else { 2 };
         for &(def_inc, other_inc) in candidate_pairs.iter().take(try_count) {
-            if let Some((def_row_id, formula, max_fill)) = prepare_fold(
-                working, col_slot, bounds, open, cost_val, def_inc, other_inc,
-            ) {
+            if let Some((def_row_id, formula, max_fill)) =
+                prepare_fold(working, col_slot, bounds, open, cost, def_inc, other_inc)
+            {
                 let rec = record::Record::SlackFolded {
                     column: column::Id::new(col_slot),
                     row: def_row_id,
@@ -317,7 +313,7 @@ fn prepare_fold(
     col_slot: u32,
     bounds: domain::Bounds,
     open: working_row::Open,
-    cost_val: i64,
+    cost: objective::LexCostProfile,
     def_inc: RowIncident,
     other_inc: Option<RowIncident>,
 ) -> Option<(row::Id, substitute::Formula, i64)> {
@@ -328,8 +324,8 @@ fn prepare_fold(
     let (rhs, dir) =
         substitute::SubMath::fold_direction(def_inc.coeff, def_row.lower(), def_row.upper())?;
     let cost_ok = match dir {
-        substitute::FoldDirection::Increase => cost_val <= 0,
-        substitute::FoldDirection::Decrease => cost_val >= 0,
+        substitute::FoldDirection::Increase => cost.is_nonpositive(),
+        substitute::FoldDirection::Decrease => cost.is_nonnegative(),
     };
     if !cost_ok {
         return None;

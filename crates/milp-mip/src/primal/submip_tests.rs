@@ -1,7 +1,8 @@
 //! Unit tests for neighborhood sub-MIP construction and execution.
 
 use milp_core::clock;
-use milp_core::model::{builder, column, level, row};
+use milp_core::model::{builder, column, level, priority, row, tie};
+use milp_exact::number;
 
 use crate::config;
 use crate::primal::{neighborhood, submip};
@@ -112,4 +113,191 @@ fn submip_runner_builds_and_runs_all_four_neighborhoods_inline_with_chunking() {
     };
     assert!(spent_after_first > 0);
     assert!(session.total_spent_raw() > 0);
+}
+
+#[test]
+fn submip_preserves_metadata_general_int_slacks_and_fractional_continuous() {
+    let mut b = builder::Builder::new();
+    let x0 = b.add_column(column::Column::binary().unwrap()).unwrap();
+    let x1 = b
+        .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let x2 = b
+        .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let x3_cont = b
+        .add_column(column::Column::bounded(0, 100, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    let y_frac = b
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+
+    // Indicator row: x1 + 4 * x0 <= 4
+    let ind_row = b
+        .add_row(row::Row::at_most(
+            vec![(x1, 1), (x0, 4)],
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+    b.indicator(x0, x1, ind_row).unwrap();
+    // Force fractional continuous y_frac = 3/2 when x1 + x2 = 1 or 2*y_frac + x1 >= 3.
+    b.add_row(row::Row::at_least(
+        vec![(x1, 1), (x2, 1)],
+        2,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(y_frac, 2), (x1, 1)],
+        3,
+        row::Origin::Model(row::Tag::new(2)),
+    ))
+    .unwrap();
+    b.add_row(row::Row::at_least(
+        vec![(x3_cont, 1), (x2, 1)],
+        1,
+        row::Origin::Model(row::Tag::new(3)),
+    ))
+    .unwrap();
+
+    let obj = b
+        .objective(vec![(x0, 5), (x1, 1), (x2, 2), (x3_cont, 1), (y_frac, 4)])
+        .unwrap();
+    b.level(level::Level::new(
+        obj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    b.tie(tie::Entry::new(tie::Coordinate::new(0), x1, 1))
+        .unwrap();
+    b.priorities(
+        vec![
+            Some(priority::Class::new(0)),
+            Some(priority::Class::new(1)),
+            None,
+            None,
+            None,
+        ],
+        Some(priority::Class::new(0)),
+    )
+    .unwrap();
+    let problem = b.build();
+
+    let runner = submip::SubMipRunner::new();
+    let cfg = config::EngineConfig::default();
+    let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+    // RENS leaving x0 and x1 unfixed preserves indicators, priorities, and tie entries.
+    let rens_spec = neighborhood::NeighborhoodSpec::new(
+        &problem,
+        level::Id::new(0),
+        &[],
+        submip::SubMipKind::Rens,
+    )
+    .with_references(Some(&[0.5, 1.5, 2.0, 0.0, 1.5]), None);
+    let rens_child = runner
+        .build_neighborhood(&rens_spec)
+        .expect("RENS child should build");
+    assert_eq!(rens_child.indicators().records().len(), 1);
+    assert_eq!(rens_child.tie().entries().len(), 1);
+    assert_eq!(
+        rens_child.priorities().indicators(),
+        Some(priority::Class::new(0))
+    );
+    assert_eq!(
+        rens_child.priorities().class(x1),
+        Some(priority::Class::new(1))
+    );
+    assert_eq!(
+        rens_child.columns().get(x3_cont).unwrap().integrality(),
+        column::Integrality::Continuous
+    );
+
+    // RINS fixing the indicator literal x0=0 drops invalid indicator metadata without failing.
+    let rins_spec = neighborhood::NeighborhoodSpec::new(
+        &problem,
+        level::Id::new(0),
+        &[],
+        submip::SubMipKind::Rins,
+    )
+    .with_references(Some(&[0.0, 0.5, 1.5, 0.0, 1.25]), Some(&[0, 0, 2, 0, 2]));
+    let rins_child = runner
+        .build_neighborhood(&rins_spec)
+        .expect("RINS fixing indicator switch should still build");
+    assert!(rins_child.indicators().records().is_empty());
+
+    // LocalBranching over mixed binary + general integers (`x0, x1, x2`, radius=2) finds optimal
+    // fractional continuous coordinate y_frac = 3/2 when x1=0, x2=2 (not truncated to 0!).
+    let lb_spec = neighborhood::NeighborhoodSpec::new(
+        &problem,
+        level::Id::new(0),
+        &[],
+        submip::SubMipKind::LocalBranching,
+    )
+    .with_references(None, Some(&[1, 0, 4, 0, 2]))
+    .with_params(cfg.search.heur.submip.rins.floor_per_mille, 2, None);
+    let lb_out = runner.run_inline(&lb_spec, &cfg, 200_000, &mut clk, None);
+    match lb_out {
+        submip::SubMipStepOutcome::Found { values, .. } => {
+            assert_eq!(values.len(), problem.columns().len());
+            let y_val = values.get(y_frac.slot()).expect("y_frac value");
+            assert_eq!(*y_val, number::Rational::new(3, 2).unwrap());
+        }
+        other => panic!("expected LocalBranching Found with rational y_frac, got {other:?}"),
+    }
+
+    // Proximity on pure general integers builds binary distance slacks and improves objective.
+    let mut gb = builder::Builder::new();
+    let g0 = gb
+        .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let g1 = gb
+        .add_column(column::Column::bounded(0, 5, column::Integrality::Integer).unwrap())
+        .unwrap();
+    let gc = gb
+        .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+        .unwrap();
+    gb.add_row(row::Row::at_least(
+        vec![(g0, 1), (g1, 1)],
+        2,
+        row::Origin::Model(row::Tag::new(0)),
+    ))
+    .unwrap();
+    gb.add_row(row::Row::at_least(
+        vec![(gc, 2), (g0, 1)],
+        3,
+        row::Origin::Model(row::Tag::new(1)),
+    ))
+    .unwrap();
+    let gobj = gb.objective(vec![(g0, 3), (g1, 1), (gc, 2)]).unwrap();
+    gb.level(level::Level::new(
+        gobj,
+        0,
+        None,
+        level::Rule::Exact,
+        None,
+        level::Position::Last,
+    ))
+    .unwrap();
+    let gen_prob = gb.build();
+    let prox_spec = neighborhood::NeighborhoodSpec::new(
+        &gen_prob,
+        level::Id::new(0),
+        &[],
+        submip::SubMipKind::Proximity,
+    )
+    .with_references(None, Some(&[2, 2, 1]))
+    .with_params(cfg.search.heur.submip.rins.floor_per_mille, 2, Some(6));
+    let prox_out = runner.run_inline(&prox_spec, &cfg, 200_000, &mut clk, None);
+    match prox_out {
+        submip::SubMipStepOutcome::Found { values, .. } => {
+            assert_eq!(values.len(), gen_prob.columns().len());
+        }
+        other => panic!("expected Proximity Found on general integers, got {other:?}"),
+    }
 }

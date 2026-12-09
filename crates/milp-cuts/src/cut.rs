@@ -449,6 +449,7 @@ pub struct Cut {
     terms: Vec<(model_col::Id, i64)>,
     upper: i64,
     norm: f64,
+    sig_mask: u64,
     family: row_origin::CutFamily,
     slot: SeparatorSlot,
     proof: CutProof,
@@ -482,6 +483,7 @@ impl Cut {
         }
         let mut prev: Option<model_col::Id> = None;
         let mut sq_sum = 0.0_f64;
+        let mut sig_mask = 0_u64;
         for &(col, coeff) in &terms {
             if coeff == 0 {
                 return Err(CutError::ZeroCoefficient);
@@ -498,6 +500,7 @@ impl Cut {
             }
             prev = Some(col);
             sq_sum += (coeff as f64).powi(2);
+            sig_mask |= 1_u64 << (col.slot() & 63);
         }
         let norm = sq_sum.sqrt().max(f64::MIN_POSITIVE);
 
@@ -505,6 +508,7 @@ impl Cut {
             terms,
             upper,
             norm,
+            sig_mask,
             family: slot.cut_family(),
             slot,
             proof,
@@ -551,6 +555,13 @@ impl Cut {
     #[must_use]
     pub const fn norm(&self) -> f64 {
         self.norm
+    }
+
+    /// Returns the 64-bit modulo column bitmask (`1u64 << (col & 63)`) for fast disjointness
+    /// filtering during orthogonality selection.
+    #[must_use]
+    pub(crate) const fn sig_mask(&self) -> u64 {
+        self.sig_mask
     }
 
     /// Returns the level and subtree [`validity::Validity`] scope of this cut.
