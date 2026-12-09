@@ -48,8 +48,8 @@ pub(crate) struct Pricing {
 impl Pricing {
     pub(crate) fn new(
         shape: (u32, u32),
-        devex: settings::Devex,
-        chuzr: settings::Chuzr,
+        (devex, chuzr): (settings::Devex, settings::Chuzr),
+        wide_aspect_ratio: u32,
     ) -> Pricing {
         let mode = match devex {
             settings::Devex::Always => Mode::Devex,
@@ -59,7 +59,7 @@ impl Pricing {
             weights: weight::Weights::new(shape, mode),
             selection: selection::Selection::new(shape.0, chuzr),
             devex,
-            account: account::Account::new(devex),
+            account: account::Account::for_shape(devex, shape, wide_aspect_ratio),
         }
     }
 

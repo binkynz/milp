@@ -164,6 +164,7 @@ pub fn lock_fixing_detailed(
         }
     }
 
+    let base_prop = primal::propagator_with_structure(problem, structure_store, &base_boxes);
     let base_inputs = PropDiveInputs {
         model: PropModelView {
             problem,
@@ -171,6 +172,7 @@ pub fn lock_fixing_detailed(
             active_level,
             base_boxes: &base_boxes,
             free_cols: &free_cols,
+            base_prop: &base_prop,
         },
         scores: PropScores {
             costs: &costs,
@@ -384,6 +386,7 @@ struct PropModelView<'a> {
     active_level: level::Id,
     base_boxes: &'a [domain::Bounds],
     free_cols: &'a [column::Id],
+    base_prop: &'a propagation::activity::ActivityPropagator<'a>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -473,10 +476,7 @@ fn run_prop_fixing_order(
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&AtomicBool>,
 ) -> (Option<candidate::CandidatePoint>, Vec<(column::Id, i64)>) {
-    let mut prop = propagation::activity::ActivityPropagator::with_bounds(
-        inputs.model.problem,
-        inputs.model.base_boxes,
-    );
+    let mut prop = inputs.model.base_prop.clone();
     let _ = prop.propagate(primal::PROP_DIVE_SWEEP_WORK, frame.clock_mut());
     *vals = inputs
         .model

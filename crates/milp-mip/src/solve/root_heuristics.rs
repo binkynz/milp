@@ -63,11 +63,22 @@ pub(crate) fn run_pre_lp_first_point(
     let structure_store = &st.shared.ctx.problems.structure;
     let active_level = st.shared.ctx.objective.active_level;
     let grain = cfg.control.work.slice.grain.get();
-    let lock_budget = nnz
-        .saturating_mul(6)
-        .clamp(grain.saturating_mul(2), schedule::PRE_LP_LOCK_FIXING_CAP);
+    let sparse_wide = is_sparse_wide_mip(problem, nnz);
+    let fast_cap = schedule::fast_pre_lp_cap(nnz);
+    let pre_lp_cap = if sparse_wide { fast_cap } else { u64::MAX / 2 };
+    let mut pre_lp_frame = limit_frame.push_frame(pre_lp_cap);
+    let lock_budget = {
+        let base = nnz
+            .saturating_mul(6)
+            .clamp(grain.saturating_mul(2), schedule::PRE_LP_LOCK_FIXING_CAP);
+        if sparse_wide {
+            base.min(fast_cap / 2)
+        } else {
+            base
+        }
+    };
     let (lock_res, lock_spent) = {
-        let mut frame = limit_frame.push_frame(lock_budget);
+        let mut frame = pre_lp_frame.push_frame(lock_budget);
         let res = lock_fixing::lock_fixing_detailed(
             problem,
             structure_store,
@@ -79,7 +90,7 @@ pub(crate) fn run_pre_lp_first_point(
         let sp = frame.finish();
         (res, sp)
     };
-    let (jump_out, spent, sub_inc_opt, sub_spent, sub_lp_spent) = if limit_frame.is_expired() {
+    let (jump_out, spent, sub_inc_opt, sub_spent, sub_lp_spent) = if pre_lp_frame.is_expired() {
         (primal::LpFreeOutcome::NoPoint, 0_u64, None, 0_u64, 0_u64)
     } else {
         match lock_res {
@@ -111,18 +122,25 @@ pub(crate) fn run_pre_lp_first_point(
                             submip::SubMipKind::Fixing,
                         )
                         .with_fixed_assignments(Some(prefix));
-                        let child_budget = nnz
-                            .saturating_mul(8)
-                            .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::PRE_LP_SUBMIP_CAP);
-                        let sub_mark = metrics::HeurClockMark::start(limit_frame.clock_mut());
+                        let child_budget = {
+                            let base = nnz
+                                .saturating_mul(8)
+                                .clamp(schedule::PRE_LP_SUBMIP_FLOOR, schedule::PRE_LP_SUBMIP_CAP);
+                            if sparse_wide {
+                                base.min(fast_cap / 2).max(grain.saturating_mul(2))
+                            } else {
+                                base
+                            }
+                        };
+                        let sub_mark = metrics::HeurClockMark::start(pre_lp_frame.clock_mut());
                         let sub_out = submip::SubMipRunner::new().run_inline(
                             &fspec,
                             cfg,
                             child_budget,
-                            limit_frame.clock_mut(),
+                            pre_lp_frame.clock_mut(),
                             cancel_atomic,
                         );
-                        let (_, sub_lp) = sub_mark.finish(limit_frame.clock_mut());
+                        let (_, sub_lp) = sub_mark.finish(pre_lp_frame.clock_mut());
                         sub_lp_used = sub_lp;
                         sub_used = match sub_out {
                             submip::SubMipStepOutcome::Found { values, spent_raw } => {
@@ -145,7 +163,7 @@ pub(crate) fn run_pre_lp_first_point(
                         sub_used,
                         sub_lp_used,
                     )
-                } else if limit_frame.is_expired() {
+                } else if pre_lp_frame.is_expired() {
                     (
                         primal::LpFreeOutcome::NoPoint,
                         0_u64,
@@ -155,10 +173,17 @@ pub(crate) fn run_pre_lp_first_point(
                     )
                 } else {
                     let jump_cfg = jump::JumpConfig {
-                        idle_limit: nnz.saturating_mul(64).clamp(
-                            schedule::PRE_LP_JUMP_IDLE_MIN,
-                            schedule::PRE_LP_JUMP_IDLE_MAX,
-                        ),
+                        idle_limit: {
+                            let base = nnz.saturating_mul(64).clamp(
+                                schedule::PRE_LP_JUMP_IDLE_MIN,
+                                schedule::PRE_LP_JUMP_IDLE_MAX,
+                            );
+                            if sparse_wide {
+                                base.min(fast_cap)
+                            } else {
+                                base
+                            }
+                        },
                         sample: 25,
                         ..jump::JumpConfig::default()
                     };
@@ -170,10 +195,17 @@ pub(crate) fn run_pre_lp_first_point(
                         jump_cfg,
                     )
                     .with_cancel(cancel_atomic);
-                    let budget = nnz
-                        .saturating_mul(16)
-                        .clamp(grain.saturating_mul(2), schedule::PRE_LP_WALK_WORK_CAP);
-                    let mut frame = limit_frame.push_frame(budget);
+                    let budget = {
+                        let base = nnz
+                            .saturating_mul(16)
+                            .clamp(grain.saturating_mul(2), schedule::PRE_LP_WALK_WORK_CAP);
+                        if sparse_wide {
+                            base.min(fast_cap)
+                        } else {
+                            base
+                        }
+                    };
+                    let mut frame = pre_lp_frame.push_frame(budget);
                     let out = jump::FeasibilityJump::new().run(&freq, &mut rt.rng, &mut frame);
                     let sp = frame.finish();
                     (out, sp, None, sub_used, sub_lp_used)
@@ -181,6 +213,7 @@ pub(crate) fn run_pre_lp_first_point(
             }
         }
     };
+    let _ = pre_lp_frame.finish();
     let mut found = sub_inc_opt;
     let mut eval_spent = 0_u64;
     let mut eval_lp = 0_u64;
@@ -377,6 +410,21 @@ fn dispatch_root_plan_with_spent(
     let lock_scan = schedule::LockScanPolicy::ScanStatic;
     if num_workers == 1 {
         let had_inc_at_start = st.shared.state.incumbent.is_some();
+        let lp_raw = st
+            .shared
+            .state
+            .metrics
+            .node_lp_raw()
+            .max(st.shared.state.metrics.phase_raw(metrics::Phase::RootLp));
+        let mut effective_phase_cap = plan.phase_cap;
+        let nnz_post = schedule::problem_nnz(&st.shared.ctx.problems.problem);
+        if !had_inc_at_start
+            && lp_raw > 0
+            && is_sparse_wide_mip(&st.shared.ctx.problems.problem, nnz_post)
+        {
+            effective_phase_cap = effective_phase_cap
+                .min(lp_raw.saturating_mul(2).max(schedule::PRE_LP_FAST_WORK_CAP));
+        }
         let mut post_lp_improved = false;
         let root_heur_baseline = if had_inc_at_start {
             st.shared
@@ -408,10 +456,10 @@ fn dispatch_root_plan_with_spent(
                 .phase_raw(metrics::Phase::SubMip)
                 .saturating_sub(submip_start);
             let spent_root_heur = spent_heur.saturating_add(spent_sub);
-            if spent_root_heur >= plan.phase_cap {
+            if spent_root_heur >= effective_phase_cap {
                 break;
             }
-            let rem_phase = plan.phase_cap.saturating_sub(spent_root_heur);
+            let rem_phase = effective_phase_cap.saturating_sub(spent_root_heur);
             let before_obj = st.shared.state.incumbent_objective().cloned();
             // Skip redundant LP-free constructive walk once any incumbent is already available.
             if before_obj.is_some() && role == schedule::RootHeurRole::LpFreeWalk {
@@ -520,6 +568,16 @@ fn dispatch_root_plan_with_spent(
     }
 
     Ok(())
+}
+
+fn is_sparse_wide_mip(problem: &problem::MipProblem, nnz: u64) -> bool {
+    let nrows = u64::try_from(problem.rows().len()).unwrap_or(0);
+    let ncols = u64::try_from(problem.columns().len()).unwrap_or(0);
+    if ncols == 0 || nrows == 0 {
+        return false;
+    }
+
+    ncols < 20_000 && ncols >= nrows.saturating_mul(4) && nnz <= ncols.saturating_mul(4)
 }
 
 pub(crate) fn classify_pre_lp_incumbent(

@@ -4,14 +4,45 @@
 //! coefficient summation, bound substitution, integer rounding, and engine-limit relaxation uses
 //! checked `i128` arithmetic rather than floating-point approximations.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use milp_core::domain;
 use milp_core::model::{column as model_col, problem, row as model_row};
+use milp_core::space::{node as space_node, validity};
 use milp_exact::integer;
 use milp_lp::node::{self as lp_node, cuts as lp_cuts, view as lp_view};
 
 use crate::cut;
+
+/// Exact problem, bound-side, and lineage context passed when finalizing cuts with fallback VUB/VLB
+/// substitution.
+#[derive(Clone, Copy)]
+pub(crate) struct FallbackContext<'a> {
+    pub(crate) problem: &'a problem::MipProblem,
+    pub(crate) bound_sides: &'a [lp_view::BoundSides],
+    pub(crate) lineage: Option<&'a space_node::Lineage>,
+}
+
+/// Exact variable-bound substitution `(var <=/>= factor * binary + offset)` used to eliminate an
+/// unbounded remainder column during power-of-two coefficient relaxation.
+#[derive(Clone, Debug)]
+pub(crate) struct RemainderSub {
+    pub(crate) side: domain::Side,
+    pub(crate) binary: model_col::Id,
+    pub(crate) factor: i128,
+    pub(crate) offset: i128,
+    pub(crate) row_premises: Vec<(cut::RowPremise, i128)>,
+    pub(crate) col_premises: Vec<(cut::ColumnPremise, i128)>,
+    pub(crate) validity: validity::Validity,
+}
+
+struct SubstitutedRemainders {
+    deriv: Derivation,
+    extra_rows: Vec<(cut::RowPremise, i128)>,
+    extra_cols: Vec<(cut::ColumnPremise, i128)>,
+    validity: Option<validity::Validity>,
+}
 
 /// Exact integer linear inequality `sum(a_j * x_j) <= upper` in checked `i128` arithmetic.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,9 +374,30 @@ impl Derivation {
         slot: cut::SeparatorSlot,
         problem: &problem::MipProblem,
         bound_sides: &[lp_view::BoundSides],
-        mut proof: cut::CutProof,
+        proof: cut::CutProof,
     ) -> Option<cut::Cut> {
-        let (reduced, _divisor, round_mode) = self.gcd_reduce(problem)?;
+        self.build_cut_with_fallback(
+            slot,
+            FallbackContext {
+                problem,
+                bound_sides,
+                lineage: None,
+            },
+            proof,
+            |_, _| None,
+        )
+    }
+
+    /// Relaxes and finalizes a cut, using `fallback` to substitute `(None, None)` remainder
+    /// columns from exact VUB/VLB relations when needed to fit engine coefficient limits.
+    pub(crate) fn build_cut_with_fallback(
+        &self,
+        slot: cut::SeparatorSlot,
+        ctx: FallbackContext<'_>,
+        mut proof: cut::CutProof,
+        mut fallback: impl FnMut(model_col::Id, domain::Side) -> Option<RemainderSub>,
+    ) -> Option<cut::Cut> {
+        let (reduced, _divisor, round_mode) = self.gcd_reduce(ctx.problem)?;
         if let cut::ProofOrigin::Combined(ref mut comb) = proof.origin
             && round_mode == cut::RoundMode::IntegerRounded
         {
@@ -355,7 +407,14 @@ impl Derivation {
             return Some(cut);
         }
 
-        let (relaxed, relaxed_proof) = reduced.relax_to_limits(bound_sides)?;
+        let limit = u128::try_from(domain::COEFFICIENT_LIMIT).ok()?;
+        let (relaxed, relaxed_proof) = reduced.relax_to_cap_with(
+            ctx.bound_sides,
+            limit / 2,
+            Some(&mut proof),
+            ctx.lineage,
+            &mut fallback,
+        )?;
         match &mut proof.origin {
             cut::ProofOrigin::Combined(comb) => comb.relaxed = Some(relaxed_proof),
             cut::ProofOrigin::Split(split) => split.relaxed = Some(relaxed_proof),
@@ -431,10 +490,33 @@ impl Derivation {
         slot: cut::SeparatorSlot,
         problem: &problem::MipProblem,
         bound_sides: &[lp_view::BoundSides],
-        mut proof: cut::CutProof,
+        proof: cut::CutProof,
         max_dynamism: u128,
     ) -> Option<cut::Cut> {
-        let (reduced, _divisor, round_mode) = self.gcd_reduce(problem)?;
+        self.build_cut_bounded_dynamism_with_fallback(
+            slot,
+            FallbackContext {
+                problem,
+                bound_sides,
+                lineage: None,
+            },
+            proof,
+            max_dynamism,
+            |_, _| None,
+        )
+    }
+
+    /// Relaxes and finalizes a dynamism-bounded cut, using `fallback` to substitute `(None, None)`
+    /// remainder columns from exact VUB/VLB relations when needed.
+    pub(crate) fn build_cut_bounded_dynamism_with_fallback(
+        &self,
+        slot: cut::SeparatorSlot,
+        ctx: FallbackContext<'_>,
+        mut proof: cut::CutProof,
+        max_dynamism: u128,
+        mut fallback: impl FnMut(model_col::Id, domain::Side) -> Option<RemainderSub>,
+    ) -> Option<cut::Cut> {
+        let (reduced, _divisor, round_mode) = self.gcd_reduce(ctx.problem)?;
         if let cut::ProofOrigin::Combined(ref mut comb) = proof.origin
             && round_mode == cut::RoundMode::IntegerRounded
         {
@@ -451,7 +533,13 @@ impl Derivation {
         if cap == 0 {
             return None;
         }
-        let (relaxed, relaxed_proof) = reduced.relax_to_cap(bound_sides, cap)?;
+        let (relaxed, relaxed_proof) = reduced.relax_to_cap_with(
+            ctx.bound_sides,
+            cap,
+            Some(&mut proof),
+            ctx.lineage,
+            &mut fallback,
+        )?;
         match &mut proof.origin {
             cut::ProofOrigin::Combined(comb) => comb.relaxed = Some(relaxed_proof),
             cut::ProofOrigin::Split(split) => split.relaxed = Some(relaxed_proof),
@@ -481,6 +569,7 @@ impl Derivation {
 
     /// Relaxes oversized coefficients using exact active finite column bounds so the resulting
     /// inequality fits within [`domain::COEFFICIENT_LIMIT`] and `i64` bounds.
+    #[cfg(test)]
     fn relax_to_limits(
         &self,
         bound_sides: &[lp_view::BoundSides],
@@ -490,10 +579,22 @@ impl Derivation {
         self.relax_to_cap(bound_sides, limit / 2)
     }
 
+    #[cfg(test)]
     fn relax_to_cap(
         &self,
         bound_sides: &[lp_view::BoundSides],
         cap: u128,
+    ) -> Option<(Self, cut::RelaxedProof)> {
+        self.relax_to_cap_with(bound_sides, cap, None, None, &mut |_, _| None)
+    }
+
+    fn relax_to_cap_with(
+        &self,
+        bound_sides: &[lp_view::BoundSides],
+        cap: u128,
+        mut proof: Option<&mut cut::CutProof>,
+        lineage: Option<&space_node::Lineage>,
+        fallback: &mut impl FnMut(model_col::Id, domain::Side) -> Option<RemainderSub>,
     ) -> Option<(Self, cut::RelaxedProof)> {
         let max_abs = self
             .terms
@@ -504,19 +605,177 @@ impl Derivation {
         if cap == 0 {
             return None;
         }
-        let mut shift = 1_u32;
-        while shift < 80 {
-            let d = 1_u128 << shift;
+        let mut start_shift = 1_u32;
+        while start_shift < 80 {
+            let d = 1_u128 << start_shift;
             if max_abs.div_ceil(d) <= cap {
                 break;
             }
-            shift = shift.saturating_add(1);
+            start_shift = start_shift.saturating_add(1);
         }
-        let divisor = 1_i128.checked_shl(shift)?;
-        if divisor <= 1 {
+
+        for shift in start_shift..80 {
+            let Some(divisor) = 1_i128.checked_shl(shift) else {
+                break;
+            };
+            if divisor <= 1 {
+                continue;
+            }
+            let Some(sub_res) = self.substitute_unbounded_remainders(
+                bound_sides,
+                divisor,
+                proof.as_deref(),
+                lineage,
+                fallback,
+            ) else {
+                continue;
+            };
+            let Some((relaxed, rel_proof)) =
+                sub_res.deriv.relax_bounded_only(bound_sides, cap, divisor)
+            else {
+                continue;
+            };
+            if let Some(p) = proof.as_deref_mut() {
+                if let cut::ProofOrigin::Combined(ref mut comb) = p.origin {
+                    let scale = comb.divisor.max(1);
+                    for (rp, w) in sub_res.extra_rows {
+                        let scaled = w.checked_mul(scale)?;
+                        comb.rows.push((rp, scaled));
+                    }
+                    for (cp, w) in sub_res.extra_cols {
+                        let scaled = w.checked_mul(scale)?;
+                        comb.columns.push((cp, scaled));
+                    }
+                } else if !sub_res.extra_rows.is_empty() || !sub_res.extra_cols.is_empty() {
+                    continue;
+                }
+                if let Some(val) = sub_res.validity {
+                    p.validity = val;
+                }
+            }
+            return Some((relaxed, rel_proof));
+        }
+
+        None
+    }
+
+    fn substitute_unbounded_remainders(
+        &self,
+        bound_sides: &[lp_view::BoundSides],
+        divisor: i128,
+        proof: Option<&cut::CutProof>,
+        lineage: Option<&space_node::Lineage>,
+        fallback: &mut impl FnMut(model_col::Id, domain::Side) -> Option<RemainderSub>,
+    ) -> Option<SubstitutedRemainders> {
+        let needs_sub = self.terms.iter().any(|&(col, coeff)| {
+            coeff.rem_euclid(divisor) != 0
+                && bound_sides
+                    .get(col.slot())
+                    .is_some_and(|s| s.exact_lower().is_none() && s.exact_upper().is_none())
+        });
+        if !needs_sub {
+            return Some(SubstitutedRemainders {
+                deriv: self.clone(),
+                extra_rows: Vec::new(),
+                extra_cols: Vec::new(),
+                validity: proof.map(|p| p.validity),
+            });
+        }
+        let proof_ref = proof?;
+        if !matches!(proof_ref.origin, cut::ProofOrigin::Combined(_)) {
             return None;
         }
 
+        let mut working_terms: BTreeMap<model_col::Id, i128> = self.terms.iter().copied().collect();
+        let mut working_upper = self.upper;
+        let mut extra_rows = Vec::new();
+        let mut extra_cols = Vec::new();
+        let mut joined_validity = proof_ref.validity;
+
+        for &(col, coeff) in self.terms.iter() {
+            let sides = bound_sides.get(col.slot())?;
+            if sides.exact_lower().is_some() || sides.exact_upper().is_some() {
+                continue;
+            }
+            let r_lo = coeff.rem_euclid(divisor);
+            if r_lo == 0 {
+                continue;
+            }
+            let r_hi = r_lo.checked_sub(divisor)?;
+            let sub = fallback(col, domain::Side::Upper)
+                .or_else(|| fallback(col, domain::Side::Lower))?;
+            let bin_sides = bound_sides.get(sub.binary.slot())?;
+            if bin_sides.exact_lower().is_none() && bin_sides.exact_upper().is_none() {
+                return None;
+            }
+            let next_val = match lineage {
+                Some(lin) => joined_validity.join_along(sub.validity, lin),
+                None => joined_validity.join(sub.validity),
+            }?;
+            joined_validity = next_val;
+
+            let (weight, target_coeff, bin_delta, upper_delta) = match sub.side {
+                domain::Side::Upper => {
+                    // Add `(-r_hi) * (col - factor * bin <= offset)` -> col moves by `-r_hi` to `(q_lo+1)*divisor`.
+                    let w = r_hi.checked_neg()?;
+                    let tc = coeff.checked_add(w)?;
+                    let bd = r_hi.checked_mul(sub.factor)?;
+                    let ud = w.checked_mul(sub.offset)?;
+                    (w, tc, bd, ud)
+                }
+                domain::Side::Lower => {
+                    // Add `r_lo * (-col + factor * bin <= -offset)` -> col moves by `-r_lo` to `q_lo*divisor`.
+                    let w = r_lo;
+                    let tc = coeff.checked_sub(w)?;
+                    let bd = w.checked_mul(sub.factor)?;
+                    let ud = w.checked_mul(sub.offset)?.checked_neg()?;
+                    (w, tc, bd, ud)
+                }
+            };
+            if target_coeff == 0 {
+                working_terms.remove(&col);
+            } else {
+                working_terms.insert(col, target_coeff);
+            }
+            if bin_delta != 0 {
+                let entry = working_terms.entry(sub.binary).or_insert(0);
+                *entry = entry.checked_add(bin_delta)?;
+                if *entry == 0 {
+                    working_terms.remove(&sub.binary);
+                }
+            }
+            working_upper = working_upper.checked_add(upper_delta)?;
+            for (rp, rw) in sub.row_premises {
+                extra_rows.push((rp, rw.checked_mul(weight)?));
+            }
+            for (cp, cw) in sub.col_premises {
+                extra_cols.push((cp, cw.checked_mul(weight)?));
+            }
+        }
+
+        let mut sorted: Vec<(model_col::Id, i128)> = working_terms.into_iter().collect();
+        let terms = canonicalize_sorted_terms(&mut sorted)?;
+        if terms.is_empty() {
+            return None;
+        }
+        Some(SubstitutedRemainders {
+            deriv: Self {
+                terms,
+                upper: working_upper,
+            },
+            extra_rows,
+            extra_cols,
+            validity: Some(joined_validity),
+        })
+    }
+
+    fn relax_bounded_only(
+        &self,
+        bound_sides: &[lp_view::BoundSides],
+        cap: u128,
+        divisor: i128,
+    ) -> Option<(Self, cut::RelaxedProof)> {
+        let cap_i128 = i128::try_from(cap).ok()?;
         let mut relaxed_terms = Vec::with_capacity(self.terms.len());
         let mut relaxed_upper = self.upper;
         let mut used_bounds = Vec::new();
@@ -525,6 +784,9 @@ impl Derivation {
             let r_lo = coeff.checked_sub(q_lo.checked_mul(divisor)?)?;
             if r_lo == 0 {
                 if q_lo != 0 {
+                    if q_lo.abs() > cap_i128 {
+                        return None;
+                    }
                     relaxed_terms.push((col, q_lo));
                 }
                 continue;
@@ -551,6 +813,9 @@ impl Derivation {
             relaxed_upper = relaxed_upper.checked_sub(r.checked_mul(i128::from(val))?)?;
             used_bounds.push(cut::ColumnPremise::new(col, side, val));
             if q != 0 {
+                if q.abs() > cap_i128 {
+                    return None;
+                }
                 relaxed_terms.push((col, q));
             }
         }

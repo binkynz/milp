@@ -15,7 +15,11 @@ use milp_core::space::validity;
 use milp_core::{clock, domain};
 
 use crate::propagation::{lists, row_activity};
-use crate::structure::{graph, tables};
+use crate::structure::{self, graph, tables};
+
+const MAX_CLIQUE_LEN: usize = 256;
+const MAX_CLIQUE_WATCH_ENTRIES: usize = 32_768;
+const MAX_IMPL_WATCH_ENTRIES: usize = 65_536;
 
 /// Outcome of running activity-based bound propagation.
 #[non_exhaustive]
@@ -52,6 +56,20 @@ pub enum PropagationOrigin {
         link_index: usize,
         /// Optional supporting clique row paired with `PropagatedBound::row`.
         clique_row: Option<model_row::Id>,
+    },
+    /// Binary literal clique (`AtMostOne` or `ExactlyOne`) deduction using `clique_index`.
+    Clique {
+        /// Index of the propagating [`graph::CliqueRecord`] in the global clique table.
+        clique_index: usize,
+        /// Optional supporting problem row paired with `PropagatedBound::row`.
+        support_row: Option<model_row::Id>,
+    },
+    /// Binary-to-bound implication (or contrapositive) deduction using `record_index`.
+    Implication {
+        /// Index of the propagating [`graph::ImplicationRecord`] in the global implication graph.
+        record_index: usize,
+        /// Optional supporting problem row paired with `PropagatedBound::row`.
+        support_row: Option<model_row::Id>,
     },
 }
 
@@ -116,15 +134,33 @@ struct IndexedGubLink {
 }
 
 #[derive(Clone, Debug)]
+struct IndexedClique {
+    orig_index: usize,
+    record: graph::CliqueRecord,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IndexedImplication {
+    orig_index: usize,
+    record: graph::ImplicationRecord,
+}
+
+#[derive(Clone, Debug)]
 struct ActivityState {
-    watch: lists::WatchLists<(usize, i64)>,
+    watch: Arc<lists::WatchLists<(usize, i64)>>,
     gub_links: Arc<[IndexedGubLink]>,
-    gub_watch: lists::WatchLists<usize>,
+    gub_watch: Arc<lists::WatchLists<usize>>,
+    cliques: Arc<[IndexedClique]>,
+    clique_watch: Arc<lists::WatchLists<usize>>,
+    implications: Arc<[IndexedImplication]>,
+    impl_watch: Arc<lists::WatchLists<usize>>,
     boxes: Vec<row_activity::ColBox>,
     activities: Vec<row_activity::RowActivity>,
     max_spreads: Vec<Option<i128>>,
     queue: BTreeSet<usize>,
     gub_queue: BTreeSet<usize>,
+    clique_queue: BTreeSet<usize>,
+    impl_queue: BTreeSet<usize>,
     trail: Vec<TrailEntry>,
 }
 
@@ -166,14 +202,44 @@ impl OwnedActivityPropagator {
         );
         state.queue.clear();
         state.gub_queue.clear();
+        state.clique_queue.clear();
+        state.impl_queue.clear();
 
         Self { problem, state }
     }
 
-    /// Schedules all rows and GUB links in `problem` for an initial root fixpoint propagation sweep.
+    /// Initializes an [`OwnedActivityPropagator`] over `problem` and globally-scoped
+    /// `structure` tables with empty propagation queues.
+    #[must_use]
+    pub fn from_problem_with_structure(
+        problem: Arc<problem::MipProblem>,
+        structure_store: &structure::Structure,
+    ) -> Self {
+        let mut state = ActivityState::assemble_with_gubs(
+            &problem,
+            ActivityState::boxes_from_problem(&problem),
+            structure_store.gub_links.records(),
+        );
+        let ncols = problem.columns().len();
+        state.attach_cliques(&problem, ncols, structure_store.cliques.records());
+        state.attach_implications(&problem, ncols, structure_store.implications.records());
+        state.queue.clear();
+        state.gub_queue.clear();
+        state.clique_queue.clear();
+        state.impl_queue.clear();
+
+        Self { problem, state }
+    }
+
+    /// Schedules all rows, GUB links, cliques, and implications in `problem` for an initial root
+    /// fixpoint propagation sweep.
     pub fn enqueue_all(&mut self) {
         self.state.queue.extend(0..self.problem.rows().len());
         self.state.gub_queue.extend(0..self.state.gub_links.len());
+        self.state.clique_queue.extend(0..self.state.cliques.len());
+        self.state
+            .impl_queue
+            .extend(0..self.state.implications.len());
     }
 
     /// Returns the currently active `(lower, upper)` endpoints for `column`.
@@ -261,9 +327,36 @@ impl<'p> ActivityPropagator<'p> {
         self
     }
 
+    /// Attaches globally-scoped binary literal `cliques` to this propagator and schedules them in
+    /// the fixpoint queue.
+    #[must_use]
+    pub fn with_cliques(mut self, cliques: &[graph::CliqueRecord]) -> Self {
+        self.state
+            .attach_cliques(self.problem, self.problem.columns().len(), cliques);
+        self
+    }
+
+    /// Attaches globally-scoped binary-to-bound `implications` to this propagator and schedules
+    /// only fixed/tightened entries in the fixpoint queue.
+    #[must_use]
+    pub fn with_implications(mut self, implications: &[graph::ImplicationRecord]) -> Self {
+        self.state
+            .attach_implications(self.problem, self.problem.columns().len(), implications);
+        self
+    }
+
+    /// Attaches globally-scoped GUB links, binary cliques, and bound implications from
+    /// `structure_store` to this propagator.
+    #[must_use]
+    pub fn with_structure(self, structure_store: &structure::Structure) -> Self {
+        self.with_gub_links(structure_store.gub_links.records())
+            .with_cliques(structure_store.cliques.records())
+            .with_implications(structure_store.implications.records())
+    }
+
     /// Returns the variable-indexed watch lists mapping column slots to `(row_slot, coeff)`.
     #[must_use]
-    pub const fn watch_lists(&self) -> &lists::WatchLists<(usize, i64)> {
+    pub fn watch_lists(&self) -> &lists::WatchLists<(usize, i64)> {
         &self.state.watch
     }
 
@@ -333,13 +426,13 @@ impl ActivityState {
         boxes: Vec<row_activity::ColBox>,
         raw_gubs: &[tables::GubLink],
     ) -> Self {
-        let watch = lists::WatchLists::build(problem.columns().len(), || {
+        let watch = Arc::new(lists::WatchLists::build(problem.columns().len(), || {
             problem.rows().iter().flat_map(|(r_id, row)| {
                 row.terms()
                     .iter()
                     .map(move |&(col, coeff)| (col.slot(), (r_id.slot(), coeff)))
             })
-        });
+        }));
         let activities: Vec<row_activity::RowActivity> = problem
             .rows()
             .iter()
@@ -372,12 +465,18 @@ impl ActivityState {
         let mut state = Self {
             watch,
             gub_links: Arc::from([]),
-            gub_watch: lists::WatchLists::build(problem.columns().len(), std::iter::empty),
+            gub_watch: Arc::new(lists::WatchLists::default()),
+            cliques: Arc::from([]),
+            clique_watch: Arc::new(lists::WatchLists::default()),
+            implications: Arc::from([]),
+            impl_watch: Arc::new(lists::WatchLists::default()),
             boxes,
             activities,
             max_spreads,
             queue,
             gub_queue: BTreeSet::new(),
+            clique_queue: BTreeSet::new(),
+            impl_queue: BTreeSet::new(),
             trail: Vec::new(),
         };
         if !raw_gubs.is_empty() {
@@ -388,6 +487,9 @@ impl ActivityState {
     }
 
     fn attach_gub_links(&mut self, ncols: usize, raw_gubs: &[tables::GubLink]) {
+        if raw_gubs.is_empty() || ncols == 0 {
+            return;
+        }
         let indexed: Vec<IndexedGubLink> = raw_gubs
             .iter()
             .enumerate()
@@ -397,8 +499,11 @@ impl ActivityState {
                 link: link.clone(),
             })
             .collect();
+        if indexed.is_empty() {
+            return;
+        }
         let gub_links: Arc<[IndexedGubLink]> = indexed.into();
-        let gub_watch = lists::WatchLists::build(ncols, || {
+        let gub_watch = Arc::new(lists::WatchLists::build(ncols, || {
             gub_links.iter().enumerate().flat_map(|(pos, entry)| {
                 let link = &entry.link;
                 std::iter::once((link.target.slot(), pos)).chain(
@@ -407,10 +512,110 @@ impl ActivityState {
                         .map(move |t| (t.literal.column.slot(), pos)),
                 )
             })
-        });
+        }));
         self.gub_queue = (0..gub_links.len()).collect();
         self.gub_links = gub_links;
         self.gub_watch = gub_watch;
+    }
+
+    fn attach_cliques(
+        &mut self,
+        problem: &problem::MipProblem,
+        ncols: usize,
+        raw_cliques: &[graph::CliqueRecord],
+    ) {
+        if raw_cliques.is_empty() || ncols == 0 {
+            return;
+        }
+        let mut watched_entries = 0_usize;
+        let mut indexed = Vec::new();
+        for (orig_index, rec) in raw_cliques.iter().enumerate() {
+            if rec.validity.region() != validity::Region::Global
+                || rec.members.len() < 2
+                || rec.members.len() > MAX_CLIQUE_LEN
+                || !rec.members.iter().all(|m| m.column.slot() < ncols)
+            {
+                continue;
+            }
+            if watched_entries.saturating_add(rec.members.len()) > MAX_CLIQUE_WATCH_ENTRIES {
+                break;
+            }
+            watched_entries = watched_entries.saturating_add(rec.members.len());
+            indexed.push(IndexedClique {
+                orig_index,
+                record: rec.clone(),
+            });
+        }
+        if indexed.is_empty() {
+            return;
+        }
+        let cliques: Arc<[IndexedClique]> = indexed.into();
+        let clique_watch = Arc::new(lists::WatchLists::build(ncols, || {
+            cliques.iter().enumerate().flat_map(|(pos, entry)| {
+                entry
+                    .record
+                    .members
+                    .iter()
+                    .map(move |m| (m.column.slot(), pos))
+            })
+        }));
+        self.clique_queue.clear();
+        seed_structure_queue(problem, &self.boxes, &clique_watch, &mut self.clique_queue);
+        self.cliques = cliques;
+        self.clique_watch = clique_watch;
+    }
+
+    fn attach_implications(
+        &mut self,
+        problem: &problem::MipProblem,
+        ncols: usize,
+        raw_implications: &[graph::ImplicationRecord],
+    ) {
+        if raw_implications.is_empty() || ncols == 0 {
+            return;
+        }
+        let mut watched_entries = 0_usize;
+        let mut indexed = Vec::new();
+        for (orig_index, rec) in raw_implications.iter().enumerate() {
+            if rec.validity.region() != validity::Region::Global
+                || rec.antecedent.slot() >= ncols
+                || (rec.when_zero.is_none() && rec.when_one.is_none())
+            {
+                continue;
+            }
+            let z_ok = rec.when_zero.is_none_or(|b| b.column.slot() < ncols);
+            let o_ok = rec.when_one.is_none_or(|b| b.column.slot() < ncols);
+            if !z_ok || !o_ok {
+                continue;
+            }
+            let entries = 1_usize
+                + usize::from(rec.when_zero.is_some())
+                + usize::from(rec.when_one.is_some());
+            if watched_entries.saturating_add(entries) > MAX_IMPL_WATCH_ENTRIES {
+                break;
+            }
+            watched_entries = watched_entries.saturating_add(entries);
+            indexed.push(IndexedImplication {
+                orig_index,
+                record: *rec,
+            });
+        }
+        if indexed.is_empty() {
+            return;
+        }
+        let implications: Arc<[IndexedImplication]> = indexed.into();
+        let impl_watch = Arc::new(lists::WatchLists::build(ncols, || {
+            implications.iter().enumerate().flat_map(|(pos, entry)| {
+                let r = &entry.record;
+                std::iter::once((r.antecedent.slot(), pos))
+                    .chain(r.when_zero.into_iter().map(move |b| (b.column.slot(), pos)))
+                    .chain(r.when_one.into_iter().map(move |b| (b.column.slot(), pos)))
+            })
+        }));
+        self.impl_queue.clear();
+        seed_structure_queue(problem, &self.boxes, &impl_watch, &mut self.impl_queue);
+        self.implications = implications;
+        self.impl_watch = impl_watch;
     }
 
     fn bounds(&self, column: model_col::Id) -> Option<(domain::Endpoint, domain::Endpoint)> {
@@ -436,6 +641,8 @@ impl ActivityState {
         }
         self.queue.clear();
         self.gub_queue.clear();
+        self.clique_queue.clear();
+        self.impl_queue.clear();
     }
 
     fn tighten_with_reason(
@@ -505,6 +712,12 @@ impl ActivityState {
         for &gub_pos in self.gub_watch.get(column.slot()) {
             self.gub_queue.insert(gub_pos);
         }
+        for &clique_pos in self.clique_watch.get(column.slot()) {
+            self.clique_queue.insert(clique_pos);
+        }
+        for &impl_pos in self.impl_watch.get(column.slot()) {
+            self.impl_queue.insert(impl_pos);
+        }
 
         PropagationVerdict::Holds
     }
@@ -533,6 +746,28 @@ impl ActivityState {
                     break;
                 }
                 if self.propagate_gub_link(problem, gub_pos, &mut scanned, clock)
+                    == PropagationVerdict::Empty
+                {
+                    return PropagationVerdict::Empty;
+                }
+                continue;
+            }
+            if let Some(clique_pos) = self.clique_queue.pop_first() {
+                if scanned >= max_entries {
+                    break;
+                }
+                if self.propagate_clique(problem, clique_pos, &mut scanned, clock)
+                    == PropagationVerdict::Empty
+                {
+                    return PropagationVerdict::Empty;
+                }
+                continue;
+            }
+            if let Some(impl_pos) = self.impl_queue.pop_first() {
+                if scanned >= max_entries {
+                    break;
+                }
+                if self.propagate_implication(problem, impl_pos, &mut scanned, clock)
                     == PropagationVerdict::Empty
                 {
                     return PropagationVerdict::Empty;
@@ -901,6 +1136,256 @@ impl ActivityState {
         PropagationVerdict::Holds
     }
 
+    fn propagate_clique(
+        &mut self,
+        problem: &problem::MipProblem,
+        clique_pos: usize,
+        scanned: &mut u64,
+        clock: &mut clock::WorkClock,
+    ) -> PropagationVerdict {
+        let Some(entry) = self.cliques.get(clique_pos).cloned() else {
+            return PropagationVerdict::Holds;
+        };
+        let rec = &entry.record;
+        let member_count = rec.members.len();
+        if member_count < 2 {
+            return PropagationVerdict::Holds;
+        }
+
+        let mut fixed_one_pos: Option<usize> = None;
+        let mut free_count = 0_usize;
+        let mut sole_free: Option<graph::BinaryLiteral> = None;
+        let mut unfixed_nonzeros = 0_usize;
+
+        for (pos, &member) in rec.members.iter().enumerate() {
+            let Some(cbox) = self.boxes.get(member.column.slot()).copied() else {
+                continue;
+            };
+            if cbox.integrality != model_col::Integrality::Integer {
+                continue;
+            }
+            let (is_one, is_zero) = match member.polarity {
+                graph::LiteralPolarity::Positive => (
+                    cbox.lower.finite().is_some_and(|lo| lo >= 1),
+                    cbox.upper.finite().is_some_and(|hi| hi <= 0),
+                ),
+                graph::LiteralPolarity::Negative => (
+                    cbox.upper.finite().is_some_and(|hi| hi <= 0),
+                    cbox.lower.finite().is_some_and(|lo| lo >= 1),
+                ),
+            };
+            if is_one && is_zero {
+                return PropagationVerdict::Empty;
+            }
+            if is_one {
+                if fixed_one_pos.is_some() {
+                    let cost = u64::try_from(member_count).unwrap_or(1);
+                    *scanned = scanned.saturating_add(cost);
+                    clock.record(clock::CounterFamily::Propagation, cost);
+                    return PropagationVerdict::Empty;
+                }
+                fixed_one_pos = Some(pos);
+            } else if !is_zero {
+                free_count = free_count.saturating_add(1);
+                unfixed_nonzeros = unfixed_nonzeros.saturating_add(1);
+                sole_free = Some(member);
+            }
+        }
+
+        let needs_empty_sos1 = fixed_one_pos.is_none()
+            && rec.sense == graph::CliqueSense::ExactlyOne
+            && free_count == 0;
+        let needs_force_sole = fixed_one_pos.is_none()
+            && rec.sense == graph::CliqueSense::ExactlyOne
+            && free_count == 1;
+        let needs_force_others = fixed_one_pos.is_some() && unfixed_nonzeros > 0;
+        if !needs_empty_sos1 && !needs_force_sole && !needs_force_others {
+            return PropagationVerdict::Holds;
+        }
+
+        let cost = u64::try_from(member_count).unwrap_or(1);
+        *scanned = scanned.saturating_add(cost);
+        clock.record(clock::CounterFamily::Propagation, cost);
+
+        if needs_empty_sos1 {
+            return PropagationVerdict::Empty;
+        }
+
+        let origin = PropagationOrigin::Clique {
+            clique_index: entry.orig_index,
+            support_row: rec.support_row,
+        };
+        let reason_row = rec.support_row.unwrap_or_else(|| model_row::Id::new(0));
+
+        if let Some(one_pos) = fixed_one_pos {
+            for (pos, &member) in rec.members.iter().enumerate() {
+                if pos == one_pos {
+                    continue;
+                }
+                let Some(cbox) = self.boxes.get(member.column.slot()).copied() else {
+                    continue;
+                };
+                if cbox.integrality != model_col::Integrality::Integer {
+                    continue;
+                }
+                let is_zero = match member.polarity {
+                    graph::LiteralPolarity::Positive => {
+                        cbox.upper.finite().is_some_and(|hi| hi <= 0)
+                    }
+                    graph::LiteralPolarity::Negative => {
+                        cbox.lower.finite().is_some_and(|lo| lo >= 1)
+                    }
+                };
+                if is_zero {
+                    continue;
+                }
+                let (side, val) = match member.polarity {
+                    graph::LiteralPolarity::Positive => (domain::Side::Upper, 0_i64),
+                    graph::LiteralPolarity::Negative => (domain::Side::Lower, 1_i64),
+                };
+                if self.tighten_with_origin(
+                    problem,
+                    member.column,
+                    side,
+                    val,
+                    Some((reason_row, origin)),
+                ) == PropagationVerdict::Empty
+                {
+                    return PropagationVerdict::Empty;
+                }
+            }
+        } else if needs_force_sole && let Some(sole) = sole_free {
+            let (side, val) = match sole.polarity {
+                graph::LiteralPolarity::Positive => (domain::Side::Lower, 1_i64),
+                graph::LiteralPolarity::Negative => (domain::Side::Upper, 0_i64),
+            };
+            if self.tighten_with_origin(problem, sole.column, side, val, Some((reason_row, origin)))
+                == PropagationVerdict::Empty
+            {
+                return PropagationVerdict::Empty;
+            }
+        }
+
+        PropagationVerdict::Holds
+    }
+
+    fn propagate_implication(
+        &mut self,
+        problem: &problem::MipProblem,
+        impl_pos: usize,
+        scanned: &mut u64,
+        clock: &mut clock::WorkClock,
+    ) -> PropagationVerdict {
+        let Some(entry) = self.implications.get(impl_pos).copied() else {
+            return PropagationVerdict::Holds;
+        };
+        let rec = entry.record;
+        let Some(ant_box) = self.boxes.get(rec.antecedent.slot()).copied() else {
+            return PropagationVerdict::Holds;
+        };
+        if ant_box.integrality != model_col::Integrality::Integer {
+            return PropagationVerdict::Holds;
+        }
+        let is_zero = ant_box.upper.finite().is_some_and(|hi| hi <= 0);
+        let is_one = ant_box.lower.finite().is_some_and(|lo| lo >= 1);
+        if is_zero && is_one {
+            return PropagationVerdict::Empty;
+        }
+
+        let origin = PropagationOrigin::Implication {
+            record_index: entry.orig_index,
+            support_row: rec.support_row,
+        };
+        let reason_row = rec.support_row.unwrap_or_else(|| model_row::Id::new(0));
+
+        if is_zero {
+            if let Some(imp) = rec.when_zero
+                && let Some(cbox) = self.boxes.get(imp.column.slot()).copied()
+                && would_tighten_or_conflict(cbox, imp.side, imp.value)
+            {
+                *scanned = scanned.saturating_add(1);
+                clock.record(clock::CounterFamily::Propagation, 1);
+                if self.tighten_with_origin(
+                    problem,
+                    imp.column,
+                    imp.side,
+                    imp.value,
+                    Some((reason_row, origin)),
+                ) == PropagationVerdict::Empty
+                {
+                    return PropagationVerdict::Empty;
+                }
+            }
+            return PropagationVerdict::Holds;
+        }
+
+        if is_one {
+            if let Some(imp) = rec.when_one
+                && let Some(cbox) = self.boxes.get(imp.column.slot()).copied()
+                && would_tighten_or_conflict(cbox, imp.side, imp.value)
+            {
+                *scanned = scanned.saturating_add(1);
+                clock.record(clock::CounterFamily::Propagation, 1);
+                if self.tighten_with_origin(
+                    problem,
+                    imp.column,
+                    imp.side,
+                    imp.value,
+                    Some((reason_row, origin)),
+                ) == PropagationVerdict::Empty
+                {
+                    return PropagationVerdict::Empty;
+                }
+            }
+            return PropagationVerdict::Holds;
+        }
+
+        // Antecedent is free in [0, 1]; check binary contrapositives when a consequent bound is
+        // already incompatible with its current column box.
+        let ant_binary = ant_box.lower.finite().is_some_and(|lo| lo >= 0)
+            && ant_box.upper.finite().is_some_and(|hi| hi <= 1);
+        if !ant_binary {
+            return PropagationVerdict::Holds;
+        }
+        if let Some(imp) = rec.when_one
+            && let Some(cbox) = self.boxes.get(imp.column.slot()).copied()
+            && implication_violated(cbox, problem.columns().get(imp.column), imp)
+        {
+            *scanned = scanned.saturating_add(1);
+            clock.record(clock::CounterFamily::Propagation, 1);
+            if self.tighten_with_origin(
+                problem,
+                rec.antecedent,
+                domain::Side::Upper,
+                0,
+                Some((reason_row, origin)),
+            ) == PropagationVerdict::Empty
+            {
+                return PropagationVerdict::Empty;
+            }
+            return PropagationVerdict::Holds;
+        }
+        if let Some(imp) = rec.when_zero
+            && let Some(cbox) = self.boxes.get(imp.column.slot()).copied()
+            && implication_violated(cbox, problem.columns().get(imp.column), imp)
+        {
+            *scanned = scanned.saturating_add(1);
+            clock.record(clock::CounterFamily::Propagation, 1);
+            if self.tighten_with_origin(
+                problem,
+                rec.antecedent,
+                domain::Side::Lower,
+                1,
+                Some((reason_row, origin)),
+            ) == PropagationVerdict::Empty
+            {
+                return PropagationVerdict::Empty;
+            }
+        }
+
+        PropagationVerdict::Holds
+    }
+
     fn apply_implied(
         &mut self,
         problem: &problem::MipProblem,
@@ -1003,5 +1488,47 @@ fn would_tighten_or_conflict(cbox: row_activity::ColBox, side: domain::Side, val
     match side {
         domain::Side::Lower => cbox.lower.finite().is_none_or(|lo| value > lo),
         domain::Side::Upper => cbox.upper.finite().is_none_or(|hi| value < hi),
+    }
+}
+
+fn seed_structure_queue(
+    problem: &problem::MipProblem,
+    boxes: &[row_activity::ColBox],
+    watch: &lists::WatchLists<usize>,
+    queue: &mut BTreeSet<usize>,
+) {
+    if watch.is_empty() {
+        return;
+    }
+    for (slot, (&cbox, (_, col_def))) in boxes.iter().zip(problem.columns().iter()).enumerate() {
+        let model_box = row_activity::ColBox::from_column(col_def);
+        let fixed_bin = cbox.integrality == model_col::Integrality::Integer
+            && (cbox.lower.finite().is_some_and(|lo| lo >= 1)
+                || cbox.upper.finite().is_some_and(|hi| hi <= 0));
+        if fixed_bin || cbox != model_box {
+            for &pos in watch.get(slot) {
+                queue.insert(pos);
+            }
+        }
+    }
+}
+
+fn implication_violated(
+    cbox: row_activity::ColBox,
+    col_def: Option<&model_col::Column>,
+    imp: graph::BoundImplication,
+) -> bool {
+    let is_int = cbox.integrality == model_col::Integrality::Integer;
+    match imp.side {
+        domain::Side::Upper => {
+            let has_exact_lo =
+                is_int || col_def.is_some_and(|cd| !matches!(cd.lower(), model_col::Side::Free));
+            has_exact_lo && cbox.lower.finite().is_some_and(|lo| lo > imp.value)
+        }
+        domain::Side::Lower => {
+            let has_exact_hi =
+                is_int || col_def.is_some_and(|cd| !matches!(cd.upper(), model_col::Side::Free));
+            has_exact_hi && cbox.upper.finite().is_some_and(|hi| hi < imp.value)
+        }
     }
 }

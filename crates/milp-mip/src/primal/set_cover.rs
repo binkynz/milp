@@ -1621,7 +1621,7 @@ fn finalize_cover_candidate(
     }
 
     if !non_cover_ints.is_empty() || primal::count_violated_rows(problem, &vals) > 0 {
-        let mut prop = propagation::activity::ActivityPropagator::with_bounds(problem, base_boxes);
+        let mut prop = primal::propagator_with_structure(problem, req.structure, base_boxes);
         for (local, &col_id) in model.cover_cols.iter().enumerate() {
             let val = i64::from(selected.get(local).copied().unwrap_or(false));
             if prop.tighten(col_id, domain::Side::Lower, val)

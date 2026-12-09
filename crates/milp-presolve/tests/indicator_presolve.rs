@@ -581,3 +581,436 @@ fn dual_fix_respects_indicator_direction_and_acceptance() -> Result<(), Box<dyn 
 
     Ok(())
 }
+
+#[test]
+fn disjunctive_covering_b_zero_fixes_b_one_and_promotes_opposite_indicator()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Triangle cover on 3 partition rows with 3 facility binaries u0, u1, u2:
+    //   p0: x00 + x10 == 1,  p1: x01 + x21 == 1,  p2: x12 + x22 == 1
+    //   x_{g,p} <= u_g
+    // When b == 0 (via b + b_off == 1 and WorkingIndicator b_off == 1 => excess <= 0):
+    //   u0 + u1 + u2 - excess <= 1  becomes  sum u_g <= 1, which cannot cover p0..p2.
+    // Hence presolve proves b = 1, b_off = 0, and promotes the opposite indicator (b == 1 => z <= 0).
+    let mut pb = builder::Builder::new();
+    let b = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let b_off = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let excess = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let z = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let u2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x00 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x10 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x01 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x21 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x12 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x22 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+    let tag = row::Tag::new(201);
+    pb.row_domain(
+        vec![(b, 1), (b_off, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    let ind_row = pb.row_domain(
+        vec![(excess, 1), (b_off, 2)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb.indicator(b_off, excess, ind_row)?;
+
+    let opp_ind = pb.row_domain(
+        vec![(z, 1), (b, 2)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb.indicator(b, z, opp_ind)?;
+
+    for (x, u) in [
+        (x00, u0),
+        (x10, u1),
+        (x01, u0),
+        (x21, u2),
+        (x12, u1),
+        (x22, u2),
+    ] {
+        pb.row_domain(
+            vec![(x, 1), (u, -1)],
+            domain::Range::AtMost(0),
+            row::Origin::Model(tag),
+        )?;
+    }
+    pb.row_domain(
+        vec![(x00, 1), (x10, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x01, 1), (x21, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x12, 1), (x22, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+
+    // Objective prefers b = 0 and z = 2 if allowed, but b = 1 and z = 0 are forced.
+    pb.objective(vec![(b, 10), (z, -3), (u0, 1), (u1, 1), (u2, 2)])?;
+    let mip = pb.build();
+
+    let out = verify_bare_vs_presolved(&mip, acceptor::Acceptance::Every)?;
+    let outcome::Outcome::Reduced(red) = out else {
+        return Err("expected reduced outcome for b == 0 disjunctive cover".into());
+    };
+    let reduced_opt = brute_force_lex_optimum(red.problem()).ok_or("missing reduced optimum")?;
+    let red_pt = point::Point::new(reduced_opt.0);
+    let uncrushed = red
+        .postsolve()
+        .try_uncrush(&red_pt)
+        .ok_or("uncrush failed")?;
+    assert_eq!(uncrushed.values().get(b.slot()).copied(), Some(1));
+    assert_eq!(uncrushed.values().get(b_off.slot()).copied(), Some(0));
+    assert_eq!(uncrushed.values().get(z.slot()).copied(), Some(0));
+    assert_eq!(red.problem().indicators().records().len(), 0);
+
+    Ok(())
+}
+
+#[test]
+fn disjunctive_covering_b_one_fixes_b_zero() -> Result<(), Box<dyn std::error::Error>> {
+    // Direct `b == 1 => excess <= 0` indicator triggering `sum u_g <= 1` against triangle cover.
+    let mut pb = builder::Builder::new();
+    let b = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let excess = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+    let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let u2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x00 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x10 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x01 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x21 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x12 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+    let x22 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+    let tag = row::Tag::new(202);
+    pb.row_domain(
+        vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+        domain::Range::AtMost(1),
+        row::Origin::Model(tag),
+    )?;
+    let ind_row = pb.row_domain(
+        vec![(excess, 1), (b, 2)],
+        domain::Range::AtMost(2),
+        row::Origin::Model(tag),
+    )?;
+    pb.indicator(b, excess, ind_row)?;
+
+    for (x, u) in [
+        (x00, u0),
+        (x10, u1),
+        (x01, u0),
+        (x21, u2),
+        (x12, u1),
+        (x22, u2),
+    ] {
+        pb.row_domain(
+            vec![(x, 1), (u, -1)],
+            domain::Range::AtMost(0),
+            row::Origin::Model(tag),
+        )?;
+    }
+    pb.row_domain(
+        vec![(x00, 1), (x10, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x01, 1), (x21, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+    pb.row_domain(
+        vec![(x12, 1), (x22, 1)],
+        domain::Range::Equal(1),
+        row::Origin::Model(tag),
+    )?;
+
+    // Objective rewards b = 1, so presolve must fix b = 0 without losing feasibility or wrong optimum.
+    pb.objective(vec![(b, -10), (u0, 1), (u1, 1), (u2, 2)])?;
+    let mip = pb.build();
+
+    let out = verify_bare_vs_presolved(&mip, acceptor::Acceptance::Every)?;
+    let outcome::Outcome::Reduced(red) = out else {
+        return Err("expected reduced outcome for b == 1 disjunctive cover".into());
+    };
+    let reduced_opt = brute_force_lex_optimum(red.problem()).ok_or("missing reduced optimum")?;
+    let red_pt = point::Point::new(reduced_opt.0);
+    let uncrushed = red
+        .postsolve()
+        .try_uncrush(&red_pt)
+        .ok_or("uncrush failed")?;
+    assert_eq!(uncrushed.values().get(b.slot()).copied(), Some(0));
+
+    Ok(())
+}
+
+#[test]
+fn disjunctive_covering_negative_cases_preserve_feasible_branch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tag = row::Tag::new(203);
+
+    // Case A: Single facility u2 CAN cover all 3 rows, so b == 0 IS feasible!
+    {
+        let mut pb = builder::Builder::new();
+        let b = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let b_off = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let excess = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+        let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x00 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x20 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x11 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x21 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+        pb.row_domain(
+            vec![(b, 1), (b_off, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(tag),
+        )?;
+        let ind_row = pb.row_domain(
+            vec![(excess, 1), (b_off, 2)],
+            domain::Range::AtMost(2),
+            row::Origin::Model(tag),
+        )?;
+        pb.indicator(b_off, excess, ind_row)?;
+
+        for (x, u) in [(x00, u0), (x20, u2), (x11, u1), (x21, u2)] {
+            pb.row_domain(
+                vec![(x, 1), (u, -1)],
+                domain::Range::AtMost(0),
+                row::Origin::Model(tag),
+            )?;
+        }
+        pb.row_domain(
+            vec![(x00, 1), (x20, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x11, 1), (x21, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.objective(vec![(b, 10), (u0, 1), (u1, 1), (u2, 3)])?;
+        let mip = pb.build();
+
+        let out = verify_bare_vs_presolved(&mip, acceptor::Acceptance::Every)?;
+        assert!(!matches!(out, outcome::Outcome::Infeasible(_)));
+        let Some((opt_pt, _)) = brute_force_lex_optimum(&mip) else {
+            return Err("expected feasible optimum in Case A".into());
+        };
+        assert_eq!(opt_pt.get(b.slot()).copied(), Some(0));
+    }
+
+    // Case B: No single u_j covers all rows, EXCEPT all u_j == 0 IS feasible via slack column w!
+    {
+        let mut pb = builder::Builder::new();
+        let b = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let excess = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let w = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (excess, -1)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(tag),
+        )?;
+        let ind_row = pb.row_domain(
+            vec![(excess, 1), (b, 1)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.indicator(b, excess, ind_row)?;
+        pb.row_domain(
+            vec![(x0, 1), (u0, -1)],
+            domain::Range::AtMost(0),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x1, 1), (u1, -1)],
+            domain::Range::AtMost(0),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x0, 1), (w, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x1, 1), (w, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.objective(vec![(b, -10), (w, 2), (u0, 1), (u1, 1)])?;
+        let mip = pb.build();
+
+        let out = verify_bare_vs_presolved(&mip, acceptor::Acceptance::Every)?;
+        assert!(!matches!(out, outcome::Outcome::Infeasible(_)));
+        let Some((opt_pt, _)) = brute_force_lex_optimum(&mip) else {
+            return Err("expected feasible optimum in Case B".into());
+        };
+        assert_eq!(opt_pt.get(b.slot()).copied(), Some(1));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cond_card_cover_closes_level0_in_presolve_and_replays_infeasible_variant()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Mirrors the two-level `cond_card_cover` structure:
+    // Level 0 minimizes `v`, with `v + v_off == 1`, `sum u_g - excess <= 1`, and
+    // `WorkingIndicator(v_off, excess, ind_row)`.
+    // Level 1 minimizes covering costs over x_{g,p}.
+    let build_model = |forbid_v_one: bool| -> Result<
+        (problem::MipProblem, column::Id, column::Id),
+        Box<dyn std::error::Error>,
+    > {
+        let mut pb = builder::Builder::new();
+        let v_hi = i64::from(!forbid_v_one);
+        let v = pb.column_domain(domain::Bounds::new(0, v_hi)?, column::Integrality::Integer)?;
+        let v_off = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let excess = pb.column_domain(domain::Bounds::new(0, 2)?, column::Integrality::Integer)?;
+        let u0 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u1 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let u2 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x00 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x10 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x01 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x21 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x12 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+        let x22 = pb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?;
+
+        let tag = row::Tag::new(204);
+        pb.row_domain(
+            vec![(v, 1), (v_off, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1), (excess, -1)],
+            domain::Range::AtMost(1),
+            row::Origin::Model(tag),
+        )?;
+        let ind_row = pb.row_domain(
+            vec![(excess, 1), (v_off, 2)],
+            domain::Range::AtMost(2),
+            row::Origin::Model(tag),
+        )?;
+        pb.indicator(v_off, excess, ind_row)?;
+        pb.row_domain(
+            vec![(u0, 1), (u1, 1), (u2, 1)],
+            domain::Range::AtMost(2),
+            row::Origin::Model(tag),
+        )?;
+        for (x, u) in [
+            (x00, u0),
+            (x10, u1),
+            (x01, u0),
+            (x21, u2),
+            (x12, u1),
+            (x22, u2),
+        ] {
+            pb.row_domain(
+                vec![(x, 1), (u, -1)],
+                domain::Range::AtMost(0),
+                row::Origin::Model(tag),
+            )?;
+        }
+        pb.row_domain(
+            vec![(x00, 1), (x10, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x01, 1), (x21, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+        pb.row_domain(
+            vec![(x12, 1), (x22, 1)],
+            domain::Range::Equal(1),
+            row::Origin::Model(tag),
+        )?;
+
+        let o0 = pb.objective(vec![(v, 1)])?;
+        let o1 = pb.objective(vec![
+            (x00, 5),
+            (x10, 2),
+            (x01, 3),
+            (x21, 7),
+            (x12, 6),
+            (x22, 1),
+            (u0, 2),
+            (u1, 2),
+            (u2, 2),
+        ])?;
+        pb.level(level::Level::new(
+            o0,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Earlier,
+        ))?;
+        pb.level(level::Level::new(
+            o1,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))?;
+        pb.tie(tie::Entry::new(tie::Coordinate::new(0), v, 1))?;
+        Ok((pb.build(), v, v_off))
+    };
+
+    // Feasible multi-level instance: Level 0 `v = 1` fixed in presolve!
+    let (mip_ok, v, v_off) = build_model(false)?;
+    let out_ok = verify_bare_vs_presolved(&mip_ok, acceptor::Acceptance::Every)?;
+    let outcome::Outcome::Reduced(red) = out_ok else {
+        return Err("expected cond_card_cover-style model to reduce in presolve".into());
+    };
+    let red_opt = brute_force_lex_optimum(red.problem()).ok_or("expected reduced optimum")?;
+    let red_pt = point::Point::new(red_opt.0);
+    let uncrushed = red
+        .postsolve()
+        .try_uncrush(&red_pt)
+        .ok_or("expected try_uncrush success")?;
+    assert_eq!(uncrushed.values().get(v.slot()).copied(), Some(1));
+    assert_eq!(uncrushed.values().get(v_off.slot()).copied(), Some(0));
+
+    // Infeasible variant (`v <= 0`): `v_off = 1` is forced, indicator triggers, replay verifies
+    // both `records()` and minimal `chain()`.
+    let (mip_inf, _, _) = build_model(true)?;
+    let out_inf = verify_bare_vs_presolved(&mip_inf, acceptor::Acceptance::Every)?;
+    assert!(matches!(out_inf, outcome::Outcome::Infeasible(_)));
+
+    Ok(())
+}

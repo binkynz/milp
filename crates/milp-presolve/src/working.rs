@@ -329,17 +329,7 @@ impl Working {
             }
             rows.push(w_row);
         }
-        let indicators: Vec<WorkingIndicator> = problem
-            .indicators()
-            .records()
-            .iter()
-            .map(|ind| WorkingIndicator {
-                literal: ind.literal().get(),
-                forced: ind.forced().get(),
-                row: ind.row().get(),
-                liveness: row::Liveness::Live,
-            })
-            .collect();
+        let indicators = build_indicators_from_problem(problem);
 
         let meta = objective::objective_metadata(problem);
         let objectives: Vec<objective::Objective> = problem
@@ -514,49 +504,15 @@ impl Working {
     }
 
     pub(crate) fn retire_indicators_for_row(&mut self, row_slot: u32) {
-        for ind in &mut self.matrix.indicators {
-            if ind.row == row_slot {
-                ind.liveness = row::Liveness::Removed;
-            }
-        }
+        retire_indicators_for_row_in(&mut self.matrix.indicators, row_slot);
     }
 
     pub(crate) fn retire_indicators_for_column(&mut self, col_slot: u32) {
-        for ind in &mut self.matrix.indicators {
-            if ind.literal == col_slot || ind.forced == col_slot {
-                ind.liveness = row::Liveness::Removed;
-            }
-        }
+        retire_indicators_for_column_in(&mut self.matrix.indicators, col_slot);
     }
 
     pub(crate) fn sync_indicators_for_row(&mut self, row_slot: u32) {
-        if self.matrix.indicators.is_empty() {
-            return;
-        }
-        let Ok(r_idx) = usize::try_from(row_slot) else {
-            return;
-        };
-        let Some(listed) = self.matrix.rows.get(r_idx) else {
-            return;
-        };
-        let is_live_row = listed.liveness() == row::Liveness::Live;
-        let is_at_most = listed.lower().is_none() && listed.upper().is_some();
-        for ind in &mut self.matrix.indicators {
-            if ind.row != row_slot || ind.liveness != row::Liveness::Live {
-                continue;
-            }
-            let has_both = listed
-                .terms()
-                .iter()
-                .any(|&(c, a)| c == ind.literal && a != 0)
-                && listed
-                    .terms()
-                    .iter()
-                    .any(|&(c, a)| c == ind.forced && a != 0);
-            if !is_live_row || !is_at_most || !has_both {
-                ind.liveness = row::Liveness::Removed;
-            }
-        }
+        sync_indicators_for_row_in(&mut self.matrix.indicators, &self.matrix.rows, row_slot);
     }
 
     pub(crate) fn record_contradiction(&mut self, contradiction: outcome::Contradiction) {
@@ -602,5 +558,71 @@ impl Working {
                     )
                 })
         })
+    }
+}
+
+pub(crate) fn build_indicators_from_problem(
+    problem: &problem::MipProblem,
+) -> Vec<WorkingIndicator> {
+    problem
+        .indicators()
+        .records()
+        .iter()
+        .map(|ind| WorkingIndicator {
+            literal: ind.literal().get(),
+            forced: ind.forced().get(),
+            row: ind.row().get(),
+            liveness: row::Liveness::Live,
+        })
+        .collect()
+}
+
+pub(crate) fn retire_indicators_for_row_in(indicators: &mut [WorkingIndicator], row_slot: u32) {
+    for ind in indicators {
+        if ind.row == row_slot {
+            ind.liveness = row::Liveness::Removed;
+        }
+    }
+}
+
+pub(crate) fn retire_indicators_for_column_in(indicators: &mut [WorkingIndicator], col_slot: u32) {
+    for ind in indicators {
+        if ind.literal == col_slot || ind.forced == col_slot {
+            ind.liveness = row::Liveness::Removed;
+        }
+    }
+}
+
+pub(crate) fn sync_indicators_for_row_in(
+    indicators: &mut [WorkingIndicator],
+    rows: &[row::Row],
+    row_slot: u32,
+) {
+    if indicators.is_empty() {
+        return;
+    }
+    let Ok(r_idx) = usize::try_from(row_slot) else {
+        return;
+    };
+    let Some(listed) = rows.get(r_idx) else {
+        return;
+    };
+    let is_live_row = listed.liveness() == row::Liveness::Live;
+    let is_at_most = listed.lower().is_none() && listed.upper().is_some();
+    for ind in indicators {
+        if ind.row != row_slot || ind.liveness != row::Liveness::Live {
+            continue;
+        }
+        let has_both = listed
+            .terms()
+            .iter()
+            .any(|&(c, a)| c == ind.literal && a != 0)
+            && listed
+                .terms()
+                .iter()
+                .any(|&(c, a)| c == ind.forced && a != 0);
+        if !is_live_row || !is_at_most || !has_both {
+            ind.liveness = row::Liveness::Removed;
+        }
     }
 }

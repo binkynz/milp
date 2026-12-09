@@ -494,7 +494,7 @@ pub struct EpochDirectives {
 pub fn effective_cut_families(
     cfg: &config::CutConfig,
     problem: &problem::MipProblem,
-    _structure: &structure::Structure,
+    structure: &structure::Structure,
     scope: CutScope,
 ) -> u16 {
     if cfg.policy.enabled.is_off() || cfg.policy.family_bits == 0 {
@@ -517,19 +517,26 @@ pub fn effective_cut_families(
         return bits;
     };
 
+    const MEDIUM_STRONG_CG_ROW_LIMIT: usize = 1_850;
+    const MEDIUM_STRONG_CG_COL_LIMIT: usize = 4_000;
+
     let rows = problem.rows().len();
     let cols = problem.columns().len();
     if rows <= compact_row_limit {
         bits |= 1_u16 << cut::SeparatorSlot::StrongCg.index();
         bits |= 1_u16 << cut::SeparatorSlot::Implied.index();
-    } else if cols >= wide_col_min && rows <= wide_row_limit {
+    } else if (rows <= MEDIUM_STRONG_CG_ROW_LIMIT && cols <= MEDIUM_STRONG_CG_COL_LIMIT)
+        || (cols >= wide_col_min && rows <= wide_row_limit)
+    {
         bits |= 1_u16 << cut::SeparatorSlot::StrongCg.index();
     }
     if flow_row_limit > 0 && flow_col_limit > 0 && rows <= flow_row_limit && cols <= flow_col_limit
     {
         bits |= 1_u16 << cut::SeparatorSlot::Flow.index();
     }
-    if implied_col_limit > 0 && cols <= implied_col_limit {
+    if implied_col_limit > 0
+        && (cols <= implied_col_limit || !structure.gub_links.records().is_empty())
+    {
         bits |= 1_u16 << cut::SeparatorSlot::Implied.index();
     }
 

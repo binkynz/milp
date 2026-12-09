@@ -12,6 +12,7 @@ pub(crate) mod basis;
 mod basis_fallback;
 pub(crate) mod basis_pivoting;
 mod basis_verification;
+mod cleanup;
 #[cfg(test)]
 pub(crate) mod fault;
 pub(crate) mod inverse;

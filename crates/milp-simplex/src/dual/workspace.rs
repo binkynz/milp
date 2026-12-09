@@ -21,6 +21,7 @@ pub(crate) struct Workspace {
     basis: BasisVectors,
     rho_bits: Vec<u64>,
     priced: u64,
+    wide_aspect_ratio: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +41,13 @@ struct BasisVectors {
 
 impl Workspace {
     pub(crate) fn new(scaling: &scale::Scaling) -> Workspace {
+        Workspace::with_wide_aspect_ratio(scaling, tolerance::WIDE_ASPECT_RATIO)
+    }
+
+    pub(crate) fn with_wide_aspect_ratio(
+        scaling: &scale::Scaling,
+        wide_aspect_ratio: u32,
+    ) -> Workspace {
         let rows = scaling.rows();
 
         Workspace {
@@ -56,6 +64,7 @@ impl Workspace {
             },
             rho_bits: Vec::new(),
             priced: 0,
+            wide_aspect_ratio,
         }
     }
 
@@ -74,6 +83,7 @@ impl Workspace {
             },
             rho_bits: Vec::new(),
             priced: 0,
+            wide_aspect_ratio: tolerance::WIDE_ASPECT_RATIO,
         }
     }
 
@@ -207,11 +217,12 @@ impl Workspace {
                 .sum()
         };
         let density = self.tableau.rho.count() as f64 / f64::from(scaling.rows().max(1));
-        let aspect = if scaling.structurals() > scaling.rows().saturating_mul(4) {
-            MatrixAspect::Wide
-        } else {
-            MatrixAspect::Standard
-        };
+        let aspect =
+            if scaling.structurals() > scaling.rows().saturating_mul(self.wide_aspect_ratio) {
+                MatrixAspect::Wide
+            } else {
+                MatrixAspect::Standard
+            };
         let mut cached_entries: Option<usize> = None;
         let by_rows = (aspect == MatrixAspect::Standard && density < tolerance::PRICE_ROW_DENSITY)
             || {

@@ -109,7 +109,9 @@ pub struct SubMipTables {
     pub clauses: conflict::ConflictClauseStore,
 }
 
-/// Best child solution tracked across resumable sub-MIP step slices.
+const MAX_SOLUTION_POOL: usize = 4;
+
+/// Best child solution and top-4 verified solution pool tracked across resumable sub-MIP slices.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct SubMipIncumbent {
@@ -117,6 +119,34 @@ pub struct SubMipIncumbent {
     pub best_values: Option<Vec<number::Rational>>,
     /// Best active-level objective value discovered so far.
     pub best_obj: Option<number::Rational>,
+    /// Top-4 verified distinct solutions ordered best-first by `(active_value, values)`.
+    pub pool: Vec<(number::Rational, Vec<number::Rational>)>,
+}
+
+impl SubMipIncumbent {
+    /// Inserts a verified solution `(obj, values)` into the bounded top-4 solution pool,
+    /// keeping entries sorted best-first and deduplicated, and returns `true` if `best_obj`
+    /// strictly improved.
+    pub fn record_solution(
+        &mut self,
+        obj: number::Rational,
+        values: Vec<number::Rational>,
+    ) -> bool {
+        let strictly_better = self.best_obj.as_ref().is_none_or(|cur| obj < *cur);
+        if strictly_better {
+            self.best_obj = Some(obj.clone());
+            self.best_values = Some(values.clone());
+        }
+        if self.pool.iter().any(|(_, existing)| *existing == values) {
+            return strictly_better;
+        }
+        self.pool.push((obj, values));
+        self.pool
+            .sort_by(|(oa, va), (ob, vb)| oa.cmp(ob).then_with(|| va.cmp(vb)));
+        self.pool.truncate(MAX_SOLUTION_POOL);
+
+        strictly_better
+    }
 }
 
 /// Mutable search state owned by a [`SubMipSession`].
@@ -438,21 +468,15 @@ impl SubMipSession {
             if let Some(inc) = accepted_inc {
                 let mut values = inc.candidate.values;
                 values.truncate(self.spec.parent_cols);
-                let better = self
+                let strictly_better = self
                     .state
                     .incumbent
-                    .best_obj
-                    .as_ref()
-                    .is_none_or(|cur| inc.candidate.active_value < *cur);
-                if better {
-                    self.state.incumbent.best_obj = Some(inc.candidate.active_value);
-                    self.state.incumbent.best_values = Some(values.clone());
-                    if self.spec.stop_mode == SubMipStopMode::StopOnFirst {
-                        return SubMipStepOutcome::Found {
-                            values,
-                            spent_raw: step_spent,
-                        };
-                    }
+                    .record_solution(inc.candidate.active_value, values.clone());
+                if strictly_better && self.spec.stop_mode == SubMipStopMode::StopOnFirst {
+                    return SubMipStepOutcome::Found {
+                        values,
+                        spent_raw: step_spent,
+                    };
                 }
             }
         }

@@ -145,8 +145,13 @@ pub enum BoundEvaluationPolicy {
     /// Evaluate only direct dyadic safe bounds on [`NodeOutcome::Unsolved`] without running
     /// free-column correction or wide widening passes.
     Direct,
-    /// Defer exact dual-bound evaluation on [`NodeOutcome::Unsolved`].
+    /// Defer exact dual-bound evaluation on [`NodeOutcome::Unsolved`] and skip exact safe
+    /// bound evaluation on optimal outcomes unless reduced costs are requested.
     OnDemand,
+    /// Skip exact safe dual-bound and reduced-cost evaluation on optimal and unsolved outcomes,
+    /// returning approximate objective and primal values for steering while still certifying
+    /// infeasible and cutoff outcomes.
+    SteeringOnly,
 }
 
 /// Reason a [`NodeLp`] solve ended as [`NodeOutcome::Unsolved`].

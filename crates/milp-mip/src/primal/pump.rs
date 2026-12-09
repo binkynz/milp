@@ -15,10 +15,10 @@ use std::sync::atomic::AtomicBool;
 
 use num_traits::ToPrimitive as _;
 
-use milp_core::clock;
 use milp_core::model::{column, level, problem};
 use milp_core::space::point;
-use milp_lp::structure;
+use milp_core::{clock, domain};
+use milp_lp::{propagation, structure};
 
 use crate::config;
 use crate::config::types;
@@ -28,12 +28,18 @@ use crate::primal::{self, dive, pump_lp};
 const PPM_SCALE: u64 = 1_000_000;
 const NEAR_INTEGRAL_TOL: f64 = 1e-4;
 const MAX_NEAR_VIOLS: usize = 256;
+const MAX_MID_REPAIR_VIOLS: usize = 64;
 const DEFAULT_RANDOM_FLIPS: usize = 10;
 const NOISE_MODULUS: u64 = 1_001;
 const NOISE_SCALE: f64 = 1_000.0;
 const NOISE_OFFSET: f64 = 0.3;
 const FLIP_SCORE_THRESHOLD: f64 = 0.5;
-const HISTORY_WINDOW: usize = 3;
+const HISTORY_WINDOW: usize = 12;
+const FP2_ACTIVE_COL_LIMIT: usize = 2_048;
+const FP2_PROP_CAP_MIN: u64 = 256;
+const FP2_PROP_CAP_MAX: u64 = 2_048;
+const EMA_PREV_WEIGHT: f64 = 0.8;
+const EMA_CUR_WEIGHT: f64 = 0.2;
 const DIST_IMPROVEMENT_RATIO: f64 = 0.9;
 
 fn decay_blend_share(blend_share: u64, stall_rounds: u32, blend: &config::PumpBlendConfig) -> u64 {
@@ -211,8 +217,26 @@ impl FeasibilityPump {
             })
             .collect();
 
+        let base_prop = primal::propagator_with_structure(problem, structure_store, &boxes);
+        let nnz: u64 = problem
+            .rows()
+            .iter()
+            .map(|(_, r)| u64::try_from(r.terms().len()).unwrap_or(0))
+            .sum::<u64>()
+            .max(1);
+        let mid_repair_cap = nnz.saturating_mul(8).clamp(4_096, 16_384);
+        let prop_round_cap = (nnz / 2).clamp(FP2_PROP_CAP_MIN, FP2_PROP_CAP_MAX);
+        let max_restarts = if problem.columns().len() <= FP2_ACTIVE_COL_LIMIT
+            && binary_cols.len().saturating_add(general_int_cols.len()) <= 1_024
+        {
+            2_usize
+        } else {
+            1_usize
+        };
+
         let mut tried: BTreeSet<Vec<i64>> = BTreeSet::new();
         let mut best_near: Option<(usize, Vec<i64>)> = None;
+        let initial_lp = lp_vals.clone();
         struct PumpStageSpec {
             scope: pump_lp::PumpStageScope,
             max_rounds: u32,
@@ -237,152 +261,58 @@ impl FeasibilityPump {
             return dive::DiveOutcome::NoPoint;
         }
 
-        for PumpStageSpec {
-            scope,
-            max_rounds,
-            stall_cap,
-        } in stages
-        {
-            let active_cols = match scope {
-                pump_lp::PumpStageScope::BinaryOnly => &binary_cols,
-                pump_lp::PumpStageScope::AllIntegers => &all_int_cols,
-            };
-            let mut history: Vec<Vec<i64>> = Vec::new();
-            let mut stall_rounds = 0_u32;
-            let mut best_dist: Option<f64> = None;
-            let mut blend_share = if cfg.pump.mode == types::PumpMode::Objective {
-                u64::from(cfg.pump.blend.initial_ppm.get())
-            } else {
-                0_u64
-            };
+        for restart in 0..max_restarts {
+            if frame.is_expired() || clock::CancelToken::flag_cancelled(cancel) {
+                break;
+            }
+            if restart > 0 {
+                lp_vals = perturb_seed_primals(&initial_lp, &boxes, rng);
+            }
+            let mut mid_repairs_used = 0_u32;
+            for &PumpStageSpec {
+                scope,
+                max_rounds,
+                stall_cap,
+            } in &stages
+            {
+                let active_cols = match scope {
+                    pump_lp::PumpStageScope::BinaryOnly => &binary_cols,
+                    pump_lp::PumpStageScope::AllIntegers => &all_int_cols,
+                };
+                let mut history: Vec<Vec<i64>> = Vec::new();
+                let mut stall_rounds = 0_u32;
+                let mut best_dist: Option<f64> = None;
+                let mut ema_infeas = 0.0_f64;
+                let mut blend_share = if cfg.pump.mode == types::PumpMode::Objective {
+                    u64::from(cfg.pump.blend.initial_ppm.get())
+                } else {
+                    0_u64
+                };
 
-            for _round in 0..max_rounds {
-                if frame.is_expired() || clock::CancelToken::flag_cancelled(cancel) {
-                    break;
-                }
-                let mut rounded = primal::round_nearest_direct(problem, &boxes, &lp_vals);
-                frame.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(active_cols.len()).unwrap_or(1).max(1),
-                );
-                let all_active_near = active_cols.iter().all(|c| {
-                    let lv = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
-                    let tv = rounded
-                        .get(c.slot())
-                        .copied()
-                        .unwrap_or(0)
-                        .to_f64()
-                        .unwrap_or(0.0);
-                    (lv - tv).abs() <= NEAR_INTEGRAL_TOL
-                });
-                let viols = pump_lp::count_row_feasibility_violations(problem, &rounded);
-                if (viols == 0
-                    || (has_continuous
-                        && all_active_near
-                        && (scope != pump_lp::PumpStageScope::BinaryOnly
-                            || general_int_cols.is_empty())))
-                    && tried.insert(rounded.clone())
-                {
-                    let cont_ok = !has_continuous
-                        || pump_lp::complete_continuous_feasible(
-                            &mut base_pump_lp,
+                for round_idx in 0..max_rounds {
+                    if frame.is_expired() || clock::CancelToken::flag_cancelled(cancel) {
+                        break;
+                    }
+                    let mut rounded = if !history.is_empty() {
+                        round_propagated_fp2(
                             problem,
-                            &costs,
-                            &rounded,
-                            &cfg.pump.pivots,
+                            &base_prop,
+                            &boxes,
+                            active_cols,
+                            &lp_vals,
+                            prop_round_cap,
                             frame,
-                            cancel,
-                        );
-                    if cont_ok {
-                        return dive::DiveOutcome::Candidate(
-                            candidate::CandidatePoint::ReducedIntegral(point::Point::new(rounded)),
-                        );
-                    }
-                }
-                if viols > 0 && viols <= MAX_NEAR_VIOLS {
-                    let replace = best_near.as_ref().is_none_or(|(bv, _)| viols < *bv);
-                    if replace {
-                        best_near = Some((viols, rounded.clone()));
-                    }
-                }
-
-                // Cycle detection & random perturbation over active columns.
-                let key: Vec<i64> = active_cols
-                    .iter()
-                    .map(|c| rounded.get(c.slot()).copied().unwrap_or(0))
-                    .collect();
-                if history.last() == Some(&key) {
-                    let lo_f = cfg.pump.flips.min.get().min(cfg.pump.flips.max.get());
-                    let hi_f = cfg.pump.flips.min.get().max(cfg.pump.flips.max.get());
-                    let span = u64::from(hi_f.saturating_sub(lo_f)).saturating_add(1);
-                    let flips = usize::try_from(u64::from(lo_f) + rng.next_bounded(span))
-                        .unwrap_or(DEFAULT_RANDOM_FLIPS);
-                    let mut ranked: Vec<(f64, column::Id)> = active_cols
-                        .iter()
-                        .copied()
-                        .map(|c| {
-                            let lp_v = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
-                            let t_v = rounded
-                                .get(c.slot())
-                                .copied()
-                                .unwrap_or(0)
-                                .to_f64()
-                                .unwrap_or(0.0);
-                            ((lp_v - t_v).abs(), c)
-                        })
-                        .collect();
-                    ranked.sort_by(|(da, ca), (db, cb)| db.total_cmp(da).then_with(|| ca.cmp(cb)));
-                    for &(_, col) in ranked.iter().take(flips) {
-                        pump_lp::flip_target(col, &boxes, &lp_vals, &mut rounded);
-                    }
-                } else if history.contains(&key) {
-                    for &col in active_cols {
-                        let lp_v = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
-                        let t_v = rounded
-                            .get(col.slot())
-                            .copied()
-                            .unwrap_or(0)
-                            .to_f64()
-                            .unwrap_or(0.0);
-                        let noise = rng.next_bounded(NOISE_MODULUS).to_f64().unwrap_or(0.0)
-                            / NOISE_SCALE
-                            - NOISE_OFFSET;
-                        if (lp_v - t_v).abs() + noise.max(0.0) > FLIP_SCORE_THRESHOLD {
-                            pump_lp::flip_target(col, &boxes, &lp_vals, &mut rounded);
-                        }
-                    }
-                }
-                history.push(
-                    active_cols
-                        .iter()
-                        .map(|c| rounded.get(c.slot()).copied().unwrap_or(0))
-                        .collect(),
-                );
-                if history.len() > HISTORY_WINDOW {
-                    history.remove(0);
-                }
-
-                // Solve projection LP toward `rounded` in place on persistent `base_pump_lp`.
-                let proj = pump_lp::ProjectionSpec {
-                    problem,
-                    boxes: &boxes,
-                    target: &rounded,
-                    locks: &locks_list,
-                    costs: &costs,
-                    blend_share_ppm: blend_share,
-                    scope,
-                    pivots: &cfg.pump.pivots,
-                };
-                let Some(next_lp) =
-                    pump_lp::solve_projection_lp(&mut base_pump_lp, &proj, frame, cancel)
-                else {
-                    break;
-                };
-                lp_vals = next_lp;
-
-                let dist: f64 = active_cols
-                    .iter()
-                    .map(|c| {
+                        )
+                    } else {
+                        primal::round_nearest_direct(problem, &boxes, &lp_vals)
+                    };
+                    frame.record(
+                        clock::CounterFamily::Scan,
+                        u64::try_from(active_cols.len()).unwrap_or(1).max(1),
+                    );
+                    let mut active_frac_sum = 0.0_f64;
+                    let mut all_active_near = true;
+                    for c in active_cols {
                         let lv = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
                         let tv = rounded
                             .get(c.slot())
@@ -390,23 +320,34 @@ impl FeasibilityPump {
                             .unwrap_or(0)
                             .to_f64()
                             .unwrap_or(0.0);
-                        (lv - tv).abs()
-                    })
-                    .sum();
-                if dist <= node::INTEGRALITY_EPS {
-                    let final_pt = primal::round_nearest_direct(problem, &boxes, &lp_vals);
-                    if (pump_lp::count_row_feasibility_violations(problem, &final_pt) == 0
+                        let gap = (lv - tv).abs();
+                        active_frac_sum += gap;
+                        if gap > NEAR_INTEGRAL_TOL {
+                            all_active_near = false;
+                        }
+                    }
+                    let avg_infeas =
+                        active_frac_sum / active_cols.len().max(1).to_f64().unwrap_or(1.0);
+                    ema_infeas = if round_idx == 0 {
+                        avg_infeas
+                    } else {
+                        EMA_PREV_WEIGHT * ema_infeas + EMA_CUR_WEIGHT * avg_infeas
+                    };
+
+                    let viols = pump_lp::count_row_feasibility_violations(problem, &rounded);
+                    if (viols == 0
                         || (has_continuous
+                            && all_active_near
                             && (scope != pump_lp::PumpStageScope::BinaryOnly
                                 || general_int_cols.is_empty())))
-                        && tried.insert(final_pt.clone())
+                        && tried.insert(rounded.clone())
                     {
                         let cont_ok = !has_continuous
                             || pump_lp::complete_continuous_feasible(
                                 &mut base_pump_lp,
                                 problem,
                                 &costs,
-                                &final_pt,
+                                &rounded,
                                 &cfg.pump.pivots,
                                 frame,
                                 cancel,
@@ -414,25 +355,177 @@ impl FeasibilityPump {
                         if cont_ok {
                             return dive::DiveOutcome::Candidate(
                                 candidate::CandidatePoint::ReducedIntegral(point::Point::new(
-                                    final_pt,
+                                    rounded,
                                 )),
                             );
                         }
                     }
-                    if stall_rounds >= stall_cap {
-                        break;
+                    if viols > 0 && viols <= MAX_NEAR_VIOLS {
+                        let replace = best_near.as_ref().is_none_or(|(bv, _)| viols < *bv);
+                        if replace {
+                            best_near = Some((viols, rounded.clone()));
+                        }
                     }
-                }
-                if best_dist.is_none_or(|b| dist < b * DIST_IMPROVEMENT_RATIO) {
-                    best_dist = Some(dist);
-                    stall_rounds = 0;
-                } else {
-                    stall_rounds = stall_rounds.saturating_add(1);
-                    if stall_rounds >= stall_cap {
-                        break;
+
+                    // Cycle detection, bounded mid-pump jump repair, and random perturbation.
+                    let key: Vec<i64> = active_cols
+                        .iter()
+                        .map(|c| rounded.get(c.slot()).copied().unwrap_or(0))
+                        .collect();
+                    if (blend_share == 0 || stall_rounds > 0)
+                        && history.contains(&key)
+                        && viols > 0
+                        && viols <= MAX_MID_REPAIR_VIOLS
+                        && mid_repairs_used < 2
+                        && !frame.is_expired()
+                    {
+                        mid_repairs_used = mid_repairs_used.saturating_add(1);
+                        let mid_jreq = primal::jump::JumpRequest::new(
+                            problem,
+                            active_level,
+                            &boxes,
+                            &rounded,
+                            primal::jump::JumpConfig::default(),
+                        )
+                        .with_cancel(cancel);
+                        let mut mid_jframe = frame.push_frame(mid_repair_cap);
+                        let mid_jout = primal::jump::FeasibilityJump::new().run(
+                            &mid_jreq,
+                            rng,
+                            &mut mid_jframe,
+                        );
+                        let _ = mid_jframe.finish();
+                        if let primal::LpFreeOutcome::Candidate(cand) = mid_jout {
+                            return dive::DiveOutcome::Candidate(cand);
+                        }
                     }
+                    if history.last() == Some(&key) {
+                        let lo_f = cfg.pump.flips.min.get().min(cfg.pump.flips.max.get());
+                        let hi_f = cfg.pump.flips.min.get().max(cfg.pump.flips.max.get());
+                        let span = u64::from(hi_f.saturating_sub(lo_f)).saturating_add(1);
+                        let flips = usize::try_from(u64::from(lo_f) + rng.next_bounded(span))
+                            .unwrap_or(DEFAULT_RANDOM_FLIPS);
+                        let mut ranked: Vec<(f64, column::Id)> = active_cols
+                            .iter()
+                            .copied()
+                            .map(|c| {
+                                let lp_v = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
+                                let t_v = rounded
+                                    .get(c.slot())
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .to_f64()
+                                    .unwrap_or(0.0);
+                                ((lp_v - t_v).abs(), c)
+                            })
+                            .collect();
+                        ranked.sort_by(|(da, ca), (db, cb)| {
+                            db.total_cmp(da).then_with(|| ca.cmp(cb))
+                        });
+                        for &(_, col) in ranked.iter().take(flips) {
+                            pump_lp::flip_target(col, &boxes, &lp_vals, &mut rounded);
+                        }
+                    } else if history.contains(&key) {
+                        for &col in active_cols {
+                            let lp_v = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
+                            let t_v = rounded
+                                .get(col.slot())
+                                .copied()
+                                .unwrap_or(0)
+                                .to_f64()
+                                .unwrap_or(0.0);
+                            let noise = rng.next_bounded(NOISE_MODULUS).to_f64().unwrap_or(0.0)
+                                / NOISE_SCALE
+                                - NOISE_OFFSET;
+                            if (lp_v - t_v).abs() + noise.max(0.0) > FLIP_SCORE_THRESHOLD {
+                                pump_lp::flip_target(col, &boxes, &lp_vals, &mut rounded);
+                            }
+                        }
+                    }
+                    history.push(
+                        active_cols
+                            .iter()
+                            .map(|c| rounded.get(c.slot()).copied().unwrap_or(0))
+                            .collect(),
+                    );
+                    if history.len() > HISTORY_WINDOW {
+                        history.remove(0);
+                    }
+
+                    // Solve projection LP toward `rounded` in place with EMA distance boost
+                    // once initial objective-blending rounds have had a chance to steer quality.
+                    let proj = pump_lp::ProjectionSpec {
+                        problem,
+                        boxes: &boxes,
+                        target: &rounded,
+                        locks: &locks_list,
+                        costs: &costs,
+                        blend_share_ppm: blend_share,
+                        ema_infeas: if round_idx >= 4 { ema_infeas } else { 0.0 },
+                        scope,
+                        pivots: &cfg.pump.pivots,
+                    };
+                    let Some(next_lp) =
+                        pump_lp::solve_projection_lp(&mut base_pump_lp, &proj, frame, cancel)
+                    else {
+                        break;
+                    };
+                    lp_vals = next_lp;
+
+                    let dist: f64 = active_cols
+                        .iter()
+                        .map(|c| {
+                            let lv = lp_vals.get(c.slot()).copied().unwrap_or(0.0);
+                            let tv = rounded
+                                .get(c.slot())
+                                .copied()
+                                .unwrap_or(0)
+                                .to_f64()
+                                .unwrap_or(0.0);
+                            (lv - tv).abs()
+                        })
+                        .sum();
+                    if dist <= node::INTEGRALITY_EPS {
+                        let final_pt = primal::round_nearest_direct(problem, &boxes, &lp_vals);
+                        if (pump_lp::count_row_feasibility_violations(problem, &final_pt) == 0
+                            || (has_continuous
+                                && (scope != pump_lp::PumpStageScope::BinaryOnly
+                                    || general_int_cols.is_empty())))
+                            && tried.insert(final_pt.clone())
+                        {
+                            let cont_ok = !has_continuous
+                                || pump_lp::complete_continuous_feasible(
+                                    &mut base_pump_lp,
+                                    problem,
+                                    &costs,
+                                    &final_pt,
+                                    &cfg.pump.pivots,
+                                    frame,
+                                    cancel,
+                                );
+                            if cont_ok {
+                                return dive::DiveOutcome::Candidate(
+                                    candidate::CandidatePoint::ReducedIntegral(point::Point::new(
+                                        final_pt,
+                                    )),
+                                );
+                            }
+                        }
+                        if stall_rounds >= stall_cap {
+                            break;
+                        }
+                    }
+                    if best_dist.is_none_or(|b| dist < b * DIST_IMPROVEMENT_RATIO) {
+                        best_dist = Some(dist);
+                        stall_rounds = 0;
+                    } else {
+                        stall_rounds = stall_rounds.saturating_add(1);
+                        if stall_rounds >= stall_cap {
+                            break;
+                        }
+                    }
+                    blend_share = decay_blend_share(blend_share, stall_rounds, &cfg.pump.blend);
                 }
-                blend_share = decay_blend_share(blend_share, stall_rounds, &cfg.pump.blend);
             }
         }
 
@@ -458,6 +551,120 @@ impl FeasibilityPump {
 
         dive::DiveOutcome::NoPoint
     }
+}
+
+fn round_propagated_fp2(
+    problem: &problem::MipProblem,
+    base_prop: &propagation::activity::ActivityPropagator<'_>,
+    boxes: &[domain::Bounds],
+    active_cols: &[column::Id],
+    lp_vals: &[f64],
+    prop_round_cap: u64,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Vec<i64> {
+    let mut vals = primal::round_nearest_direct(problem, boxes, lp_vals);
+    if active_cols.len() > FP2_ACTIVE_COL_LIMIT {
+        return vals;
+    }
+    let mut order: Vec<(f64, column::Id)> = active_cols
+        .iter()
+        .copied()
+        .filter_map(|col| {
+            let lv = lp_vals.get(col.slot()).copied().unwrap_or(0.0);
+            let frac = if lv.is_finite() {
+                (lv - lv.round()).abs()
+            } else {
+                0.5
+            };
+            (frac > NEAR_INTEGRAL_TOL).then_some((frac, col))
+        })
+        .collect();
+    if order.is_empty() {
+        return vals;
+    }
+    order.sort_by(|(fa, ca), (fb, cb)| fa.total_cmp(fb).then_with(|| ca.cmp(cb)));
+
+    let mut prop = base_prop.clone();
+    let mut prop_frame = frame.push_frame(prop_round_cap);
+    for (_, col) in order {
+        if prop_frame.is_expired() {
+            break;
+        }
+        let Some(base_b) = boxes.get(col.slot()).copied() else {
+            continue;
+        };
+        let Some((lo_ep, hi_ep)) = prop.bounds(col) else {
+            continue;
+        };
+        let lo = lo_ep.finite().unwrap_or(base_b.lower()).max(base_b.lower());
+        let hi = hi_ep.finite().unwrap_or(base_b.upper()).min(base_b.upper());
+        if lo > hi {
+            continue;
+        }
+        let target = vals.get(col.slot()).copied().unwrap_or(lo).clamp(lo, hi);
+        if lo == hi {
+            if let Some(cell) = vals.get_mut(col.slot()) {
+                *cell = lo;
+            }
+            continue;
+        }
+        let mark = prop.mark();
+        let ok = prop.tighten(col, domain::Side::Lower, target)
+            != propagation::activity::PropagationVerdict::Empty
+            && prop.tighten(col, domain::Side::Upper, target)
+                != propagation::activity::PropagationVerdict::Empty
+            && prop.propagate(64, prop_frame.clock_mut())
+                != propagation::activity::PropagationVerdict::Empty;
+        if ok {
+            if let Some(cell) = vals.get_mut(col.slot()) {
+                *cell = target;
+            }
+            continue;
+        }
+        prop.undo(mark);
+        let alt = if target > lo { target - 1 } else { target + 1 }.clamp(lo, hi);
+        let alt_mark = prop.mark();
+        let alt_ok = alt != target
+            && prop.tighten(col, domain::Side::Lower, alt)
+                != propagation::activity::PropagationVerdict::Empty
+            && prop.tighten(col, domain::Side::Upper, alt)
+                != propagation::activity::PropagationVerdict::Empty
+            && prop.propagate(64, prop_frame.clock_mut())
+                != propagation::activity::PropagationVerdict::Empty;
+        if alt_ok {
+            if let Some(cell) = vals.get_mut(col.slot()) {
+                *cell = alt;
+            }
+        } else {
+            prop.undo(alt_mark);
+        }
+    }
+    let _ = prop_frame.finish();
+
+    vals
+}
+
+fn perturb_seed_primals(
+    base: &[f64],
+    boxes: &[domain::Bounds],
+    rng: &mut clock::DeterministicRng,
+) -> Vec<f64> {
+    base.iter()
+        .enumerate()
+        .map(|(slot, &v)| {
+            let Some(b) = boxes.get(slot).copied() else {
+                return v;
+            };
+            if b.is_fixed() || !v.is_finite() {
+                return v;
+            }
+            let lo = b.lower().to_f64().unwrap_or(0.0);
+            let hi = b.upper().to_f64().unwrap_or(0.0);
+            let draw = rng.next_bounded(101).to_f64().unwrap_or(50.0) / 100.0;
+            let sample = lo + draw * (hi - lo);
+            0.75 * v + 0.25 * sample
+        })
+        .collect()
 }
 
 #[cfg(test)]

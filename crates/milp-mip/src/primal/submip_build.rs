@@ -204,6 +204,55 @@ impl submip::SubMipRunner {
             .0
     }
 
+    /// Builds a Crossover neighborhood sub-MIP from `spec.hints.solution_pool`.
+    #[must_use]
+    pub fn build_crossover(
+        &self,
+        spec: &neighborhood::NeighborhoodSpec<'_>,
+    ) -> Option<problem::MipProblem> {
+        let base_boxes = primal::active_bounds_vec(spec.target.problem, spec.target.bounds);
+        neighborhood::build_crossover(spec, &base_boxes)
+    }
+
+    /// Builds a Distance-Induced Neighborhood Search (DINS) sub-MIP from LP, incumbent, and
+    /// solution pool hints.
+    #[must_use]
+    pub fn build_dins(
+        &self,
+        spec: &neighborhood::NeighborhoodSpec<'_>,
+    ) -> Option<problem::MipProblem> {
+        let base_boxes = primal::active_bounds_vec(spec.target.problem, spec.target.bounds);
+        neighborhood::build_dins(spec, &base_boxes)
+    }
+
+    /// Opens a chunked inline [`submip::SubMipSession`] for a Crossover neighborhood.
+    #[must_use]
+    pub fn start_crossover_session_with_cancel(
+        &self,
+        spec: &neighborhood::NeighborhoodSpec<'_>,
+        cfg: &config::EngineConfig,
+        total_budget_raw: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<submip::SubMipSession> {
+        let built_child = self.build_crossover(spec)?;
+        self.start_session_from_child(spec, built_child, cfg, total_budget_raw, None, cancel)
+            .0
+    }
+
+    /// Opens a chunked inline [`submip::SubMipSession`] for a DINS neighborhood.
+    #[must_use]
+    pub fn start_dins_session_with_cancel(
+        &self,
+        spec: &neighborhood::NeighborhoodSpec<'_>,
+        cfg: &config::EngineConfig,
+        total_budget_raw: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<submip::SubMipSession> {
+        let built_child = self.build_dins(spec)?;
+        self.start_session_from_child(spec, built_child, cfg, total_budget_raw, None, cancel)
+            .0
+    }
+
     fn start_session_inner(
         &self,
         spec: &neighborhood::NeighborhoodSpec<'_>,
@@ -215,6 +264,25 @@ impl submip::SubMipRunner {
         let Some(built_child) = self.build_neighborhood(spec) else {
             return (None, 0);
         };
+        self.start_session_from_child(
+            spec,
+            built_child,
+            cfg,
+            total_budget_raw,
+            pre_clock_target,
+            cancel,
+        )
+    }
+
+    fn start_session_from_child(
+        &self,
+        spec: &neighborhood::NeighborhoodSpec<'_>,
+        built_child: problem::MipProblem,
+        cfg: &config::EngineConfig,
+        total_budget_raw: u64,
+        pre_clock_target: Option<&mut clock::WorkClock>,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<submip::SubMipSession>, u64) {
         let child_problem = Arc::new(built_child);
         let child_level = match spec.target.kind {
             submip::SubMipKind::Proximity => level::Id::new(0),

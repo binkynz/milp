@@ -336,4 +336,124 @@ mod tests {
         );
         assert_eq!(structure::Structure::new().gub_links.records().len(), 0);
     }
+
+    #[test]
+    fn clique_and_implication_propagation_tightens_and_rewinds() {
+        let mut b = builder::Builder::new();
+        let x0 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x2 = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let cap = b
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let obj = b.objective(vec![(cap, 1)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let mut st = structure::Structure::new();
+        st.cliques.insert(graph::CliqueRecord::new(
+            vec![
+                graph::BinaryLiteral::new(x0, graph::LiteralPolarity::Positive),
+                graph::BinaryLiteral::new(x1, graph::LiteralPolarity::Positive),
+                graph::BinaryLiteral::new(x2, graph::LiteralPolarity::Positive),
+            ],
+            graph::CliqueSense::ExactlyOne,
+            None,
+            problem.validity(),
+        ));
+        st.implications.insert(graph::ImplicationRecord::new(
+            x0,
+            Some(graph::BoundImplication::new(cap, domain::Side::Upper, 4)),
+            Some(graph::BoundImplication::new(cap, domain::Side::Upper, 2)),
+            None,
+            problem.validity(),
+        ));
+
+        let mut prop = activity::ActivityPropagator::new(&problem).with_structure(&st);
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+
+        let mark = prop.mark();
+        assert_eq!(
+            prop.tighten(x0, domain::Side::Lower, 1),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(x1),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(0)))
+        );
+        assert_eq!(
+            prop.bounds(x2),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(0)))
+        );
+        assert_eq!(
+            prop.bounds(cap),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(2)))
+        );
+
+        prop.undo(mark);
+        assert_eq!(
+            prop.bounds(cap),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(10)))
+        );
+
+        // Contrapositive: tightening `cap >= 3` rules out `x0 == 1`, leaving `x0 == 0`.
+        assert_eq!(
+            prop.tighten(cap, domain::Side::Lower, 3),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(x0),
+            Some((domain::Endpoint::Finite(0), domain::Endpoint::Finite(0)))
+        );
+        assert_eq!(
+            prop.bounds(cap),
+            Some((domain::Endpoint::Finite(3), domain::Endpoint::Finite(4)))
+        );
+
+        // If `x1 == 0` too, `ExactlyOne` forces `x2 == 1`.
+        assert_eq!(
+            prop.tighten(x1, domain::Side::Upper, 0),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.propagate(1_000, &mut clk),
+            activity::PropagationVerdict::Holds
+        );
+        assert_eq!(
+            prop.bounds(x2),
+            Some((domain::Endpoint::Finite(1), domain::Endpoint::Finite(1)))
+        );
+
+        // Tightening `cap >= 5` contradicts the already-propagated `when_zero: cap <= 4`.
+        assert_eq!(
+            prop.tighten(cap, domain::Side::Lower, 5),
+            activity::PropagationVerdict::Empty
+        );
+    }
 }

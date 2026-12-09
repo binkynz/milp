@@ -55,6 +55,24 @@ impl<'e> View<'e> {
             .map(|value| bound::Safe::new(value, binding)))
     }
 
+    /// Evaluates only the uncorrected dyadic exact safe dual lower bound, skipping 384-bit
+    /// free-column correction and wide widening passes.
+    ///
+    /// Returns `Ok(None)` if direct evaluation encounters an out-of-range sum or steering
+    /// stand-in side. Fails with [`engine::InvariantError`] only on an internal invariant fault.
+    pub fn safe_direct(&self) -> Result<Option<bound::Safe>, engine::InvariantError> {
+        let binding = self.engine.binding();
+        let engine = self.engine;
+        let proven =
+            engine
+                .proof()
+                .optimum_direct(engine.model(), engine.scaling(), engine.state())?;
+
+        Ok(proven
+            .and_then(proof::Evaluated::bound)
+            .map(|value| bound::Safe::new(value, binding)))
+    }
+
     /// Captures the exact bound evaluation inputs as a [`deferred::Deferred`] token without
     /// running the exact pass now.
     ///
@@ -224,6 +242,46 @@ impl<'e> View<'e> {
         }
 
         ray::Ray::edge(self.engine, column)
+    }
+
+    /// Iterates over nonbasic row logicals resting at an active steering stand-in side whose
+    /// floating-point dual multiplier pushes outward (candidates for unbounded rays under a
+    /// structural basis).
+    ///
+    /// Floating point and steering only; use [`View::row_ray`] to obtain an exact direction.
+    pub fn row_ray_candidates(&self) -> impl Iterator<Item = (row::Id, bound::Side)> + '_ {
+        let model = self.engine.model();
+        let rows = if model.steered() { model.rows() } else { 0 };
+        let scaling = self.engine.scaling();
+        let price = self.engine.state().price();
+
+        (0..rows).filter_map(move |idx| {
+            let row_id = row::Id::new(idx);
+            let row_slot = slot::Row::from(row_id);
+            let steering = model.ranges().get(row_slot)?.steering();
+            let logical = scaling.logical_of(row_slot)?;
+            let side = match self.status_of(logical)? {
+                basis::Status::Lower if steering.lower.is_steering() => bound::Side::Lower,
+                basis::Status::Upper if steering.upper.is_steering() => bound::Side::Upper,
+                basis::Status::Basic | basis::Status::Lower | basis::Status::Upper => return None,
+            };
+            let reduced = price.reduced(logical).ok()?;
+            let outward = match side {
+                bound::Side::Lower => reduced > 0.0,
+                bound::Side::Upper => reduced < 0.0,
+            };
+            outward.then_some((row_id, side))
+        })
+    }
+
+    /// Computes the exact integral edge direction out of this basis when a nonbasic `row` logical
+    /// leaves its active side while all other nonbasic variables stay fixed.
+    ///
+    /// Performs no pivots and adds no work to engine counters. Returns `None` if `row` is unknown
+    /// or its logical is basic, if the exact basis system exceeds kernel size or 384-bit limits,
+    /// or if any reduced integral entry does not fit in `i128`.
+    pub fn row_ray(&self, row: row::Id) -> Option<ray::Ray> {
+        ray::Ray::row_edge(self.engine, row)
     }
 
     /// Returns the floating-point dual multiplier of `row` in model units (steering only), or

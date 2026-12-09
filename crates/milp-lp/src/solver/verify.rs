@@ -11,7 +11,7 @@ use milp_core::{domain, raw};
 use milp_exact::{linear, number, rational};
 use milp_simplex::engine::basis as simplex_basis;
 use milp_simplex::model::{column as simplex_column, row as simplex_row};
-use milp_simplex::solve::solution as simplex_solution;
+use milp_simplex::solve::{ray as simplex_ray, solution as simplex_solution};
 
 use crate::solver::verify_basis;
 
@@ -195,21 +195,17 @@ pub(crate) fn evaluate_basis(
         .any(|c| c.free_lower.is_free() || c.free_upper.is_free())
     {
         for (cand_col, _) in view.ray_candidates() {
-            if let Some(edge) = view.ray(cand_col) {
-                let entries: Vec<(u32, i128)> = edge
-                    .entries()
-                    .iter()
-                    .map(|&(id, val)| (id.get(), val))
-                    .collect();
-                if verify_recession_ray(&entries, cols, rows, costs_min) {
-                    let primals =
-                        reconstruct_primals(view, cols, rows, SteeringMode::AllowSteered, cancel)
-                            .map(|vals| vals.into_iter().map(number::Rational::from_big).collect());
-                    return BasisCheck::UnboundedRay {
-                        ray: entries,
-                        primals,
-                    };
-                }
+            if let Some(edge) = view.ray(cand_col)
+                && let Some(check) = try_ray_edge(view, &edge, cols, rows, costs_min, cancel)
+            {
+                return check;
+            }
+        }
+        for (cand_row, _) in view.row_ray_candidates() {
+            if let Some(edge) = view.row_ray(cand_row)
+                && let Some(check) = try_ray_edge(view, &edge, cols, rows, costs_min, cancel)
+            {
+                return check;
             }
         }
     }
@@ -217,6 +213,31 @@ pub(crate) fn evaluate_basis(
     verify_basis::reconstruct_basis_exact(
         view, cols, rows, costs_min, offset_min, need_duals, cancel,
     )
+}
+
+fn try_ray_edge(
+    view: &simplex_solution::View<'_>,
+    edge: &simplex_ray::Ray,
+    cols: &[ActiveCol],
+    rows: &[RowView<'_>],
+    costs_min: &[i64],
+    cancel: Option<&AtomicBool>,
+) -> Option<BasisCheck> {
+    let entries: Vec<(u32, i128)> = edge
+        .entries()
+        .iter()
+        .map(|&(id, val)| (id.get(), val))
+        .collect();
+    if !verify_recession_ray(&entries, cols, rows, costs_min) {
+        return None;
+    }
+
+    let primals = reconstruct_primals(view, cols, rows, SteeringMode::AllowSteered, cancel)
+        .map(|vals| vals.into_iter().map(number::Rational::from_big).collect());
+    Some(BasisCheck::UnboundedRay {
+        ray: entries,
+        primals,
+    })
 }
 
 pub(crate) fn verify_recession_ray(

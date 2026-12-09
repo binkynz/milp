@@ -84,6 +84,20 @@ impl Account {
         }
     }
 
+    pub(crate) fn for_shape(
+        devex: settings::Devex,
+        (rows, structurals): (u32, u32),
+        wide_aspect_ratio: u32,
+    ) -> Account {
+        let mut account = Account::new(devex);
+        if matches!(devex, settings::Devex::Account | settings::Devex::Rows)
+            && structurals > rows.saturating_mul(wide_aspect_ratio)
+        {
+            account.bar();
+        }
+        account
+    }
+
     pub(crate) fn bar(&mut self) {
         self.standing = Standing::Barred;
     }
@@ -685,5 +699,32 @@ mod tests {
                 assert_eq!(sw, Some(account::BoundarySwitch::Devex));
             }
         }
+    }
+
+    #[test]
+    fn wide_aspect_ratio_locks_adaptive_devex_crossover_to_exact_dse() {
+        let mut wide = account::Account::for_shape(settings::Devex::Account, (100, 401), 4);
+        assert!(wide.is_barred());
+        for _ in 0..8 {
+            assert_ne!(
+                feed_interval(
+                    &mut wide,
+                    pricing::Mode::Dse,
+                    weight::Provenance::Exact,
+                    100,
+                    50,
+                    (100, 2_000, 100, 50),
+                    (1.0, 0),
+                ),
+                Some(account::BoundarySwitch::Devex)
+            );
+        }
+
+        let standard = account::Account::for_shape(settings::Devex::Account, (100, 400), 4);
+        assert!(!standard.is_barred());
+
+        let always = account::Account::for_shape(settings::Devex::Always, (100, 1_000), 4);
+        assert!(!always.is_barred());
+        assert_eq!(always.active(), account::PricingArm::Devex);
     }
 }

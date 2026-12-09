@@ -40,6 +40,9 @@ pub(crate) struct Proof {
 struct Optimum {
     // None while no optimum stands; empty until the first request for its bound.
     settled: Option<OnceLock<Result<Evaluated, engine::InvariantError>>>,
+    // Same standing optimum, populated only by direct-only queries that skip free-column
+    // correction and widening passes.
+    direct: Option<OnceLock<Result<Evaluated, engine::InvariantError>>>,
     // The buffers of the last evaluation, kept for the next.
     spare: Mutex<Option<Evaluated>>,
 }
@@ -48,6 +51,7 @@ impl Optimum {
     fn new() -> Optimum {
         Optimum {
             settled: None,
+            direct: None,
             spare: Mutex::new(None),
         }
     }
@@ -59,11 +63,17 @@ impl Optimum {
         counters: &mut counter::Counters,
         tallied: &mut counter_diag::Diagnostics,
     ) {
-        let Some(settled) = self.settled.take() else {
-            return;
+        let settled = self.settled.take();
+        let direct = self.direct.take();
+        let evaluated = match (
+            settled.and_then(OnceLock::into_inner),
+            direct.and_then(OnceLock::into_inner),
+        ) {
+            (Some(Ok(eval)), _) | (_, Some(Ok(eval))) => Some(eval),
+            _ => None,
         };
 
-        if let Some(Ok(evaluated)) = settled.into_inner() {
+        if let Some(evaluated) = evaluated {
             if let Some(reading) = evaluated.reading() {
                 counters.read(reading);
                 counters.corrected(evaluated.effort());
@@ -80,15 +90,18 @@ impl Optimum {
     ) {
         self.forget(counters, tallied);
         self.settled = Some(OnceLock::new());
+        self.direct = Some(OnceLock::new());
     }
 
-    fn get(
+    fn get_with<'a>(
         &self,
+        slot: Option<&'a OnceLock<Result<Evaluated, engine::InvariantError>>>,
         model: &model::Model,
         scaling: &scale::Scaling,
         state: &state::State,
-    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
-        let Some(settled) = &self.settled else {
+        correction: evaluation::CorrectionPolicy,
+    ) -> Result<Option<&'a Evaluated>, engine::InvariantError> {
+        let Some(settled) = slot else {
             return Ok(None);
         };
 
@@ -100,17 +113,53 @@ impl Optimum {
                 .take();
             let mut evaluated =
                 spare.unwrap_or_else(|| Evaluated::new(model.rows(), model.columns()));
-            evaluated.evaluate(model, scaling, state)?;
+            evaluated.evaluate_with(model, scaling, state, correction)?;
             Ok(evaluated)
         });
         evaluated.as_ref().map(Some).map_err(|error| *error)
     }
 
+    fn get(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
+        self.get_with(
+            self.settled.as_ref(),
+            model,
+            scaling,
+            state,
+            evaluation::CorrectionPolicy::Allow,
+        )
+    }
+
+    fn get_direct(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
+        if let Some(Ok(evaluated)) = self.settled.as_ref().and_then(OnceLock::get) {
+            return Ok(Some(evaluated));
+        }
+
+        self.get_with(
+            self.direct.as_ref(),
+            model,
+            scaling,
+            state,
+            evaluation::CorrectionPolicy::Skip,
+        )
+    }
+
     // What an evaluation of the standing optimum found, and what its correction did, which
     // `forget` has yet to count.
     fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {
-        match self.settled.as_ref().and_then(OnceLock::get) {
-            Some(Ok(evaluated)) => evaluated
+        let settled = self.settled.as_ref().and_then(OnceLock::get);
+        let direct = self.direct.as_ref().and_then(OnceLock::get);
+        match (settled, direct) {
+            (Some(Ok(evaluated)), _) | (_, Some(Ok(evaluated))) => evaluated
                 .reading()
                 .map(|reading| (reading, evaluated.effort())),
             _ => None,
@@ -195,6 +244,15 @@ impl Proof {
         state: &state::State,
     ) -> Result<Option<&Evaluated>, engine::InvariantError> {
         self.optimum.get(model, scaling, state)
+    }
+
+    pub(crate) fn optimum_direct(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+    ) -> Result<Option<&Evaluated>, engine::InvariantError> {
+        self.optimum.get_direct(model, scaling, state)
     }
 
     pub(crate) fn uncounted(&self) -> Option<(evaluation::Reading, effort::Effort)> {

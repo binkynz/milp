@@ -15,6 +15,7 @@
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
+pub mod dep_graph;
 pub mod dive;
 #[cfg(test)]
 mod dive_tests;
@@ -27,6 +28,7 @@ pub mod lock_fixing;
 pub mod neighborhood;
 pub mod pump;
 mod pump_lp;
+pub mod rapid_clique;
 pub mod rounding;
 #[cfg(test)]
 mod rounding_tests;
@@ -45,6 +47,7 @@ use num_traits::ToPrimitive as _;
 
 use milp_core::model::{column, level, problem, row};
 use milp_core::{clock, domain};
+use milp_lp::{propagation, structure};
 
 use crate::node::{candidate, state};
 
@@ -391,5 +394,19 @@ pub(crate) fn collect_jump_trials(
     }
     if bounds.upper() > bounds.lower().saturating_add(1) {
         inc_rows.push_critical_trials(slot, cur, bounds, out, limit);
+    }
+}
+
+pub(crate) fn propagator_with_structure<'p>(
+    problem: &'p problem::MipProblem,
+    structure_store: &structure::Structure,
+    boxes: &[domain::Bounds],
+) -> propagation::activity::ActivityPropagator<'p> {
+    let prop = propagation::activity::ActivityPropagator::with_bounds(problem, boxes);
+    if problem.columns().len() < 20_000 {
+        prop.with_cliques(structure_store.cliques.records())
+            .with_implications(structure_store.implications.records())
+    } else {
+        prop
     }
 }

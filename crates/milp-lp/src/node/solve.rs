@@ -127,7 +127,9 @@ impl node::NodeLp {
         .with_bound(match request.bound_policy {
             node::BoundEvaluationPolicy::Each => simplex_solve::Bound::Each,
             node::BoundEvaluationPolicy::Direct => simplex_solve::Bound::Direct,
-            node::BoundEvaluationPolicy::OnDemand => simplex_solve::Bound::Asked,
+            node::BoundEvaluationPolicy::OnDemand | node::BoundEvaluationPolicy::SteeringOnly => {
+                simplex_solve::Bound::Asked
+            }
         });
         let classified = {
             let raw = self
@@ -142,6 +144,7 @@ impl node::NodeLp {
                 &self.cuts,
                 &self.scope.lineage,
                 raw,
+                request.bound_policy,
                 request.collect_reduced_costs,
             )
         };
@@ -205,6 +208,7 @@ fn classify_outcome_parts(
     cuts: &cuts::CutTable,
     lineage: &space_node::Lineage,
     raw: simplex_solve::Outcome<'_>,
+    bound_policy: node::BoundEvaluationPolicy,
     collect_rc: node::CollectReducedCosts,
 ) -> Result<node::NodeOutcome, node::NodeError> {
     let problem = &model.problem;
@@ -213,9 +217,26 @@ fn classify_outcome_parts(
     match raw {
         simplex_solve::Outcome::Optimal(view) => {
             let objective_approx = view.objective();
-            let safe_opt = view.safe().map_err(|_| {
-                node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::safe"))
-            })?;
+            let safe_opt = match bound_policy {
+                node::BoundEvaluationPolicy::Each | node::BoundEvaluationPolicy::Direct => {
+                    view.safe().map_err(|_| {
+                        node::NodeError::Invariant(core_invariant::Error::new(
+                            &"milp_lp::node::safe",
+                        ))
+                    })?
+                }
+                node::BoundEvaluationPolicy::OnDemand => if collect_rc
+                    == node::CollectReducedCosts::Yes
+                {
+                    view.safe()
+                } else {
+                    view.safe_direct()
+                }
+                .map_err(|_| {
+                    node::NodeError::Invariant(core_invariant::Error::new(&"milp_lp::node::safe"))
+                })?,
+                node::BoundEvaluationPolicy::SteeringOnly => None,
+            };
             let safe_bound = safe_opt.map(|s| number::Rational::from_value(s.value()));
             let safe_value = safe_bound.as_ref().and_then(rational_to_core_value);
             let primals_approx = ids
@@ -829,5 +850,125 @@ mod tests {
 
         nlp.undo(mark).unwrap();
         assert_eq!(nlp.exact_dual_polish(&mut clk, None), None);
+    }
+
+    #[test]
+    fn steering_and_on_demand_policies_defer_safe_bound_while_preserving_infeasible_and_cutoff() {
+        let problem = non_dyadic_continuous_problem();
+        let mut nlp =
+            node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        let req_steering = node::NodeSolveRequest {
+            bound_policy: node::BoundEvaluationPolicy::SteeringOnly,
+            collect_reduced_costs: node::CollectReducedCosts::Yes,
+            ..node::NodeSolveRequest::default()
+        };
+        let steering = nlp.solve_with_cancel(req_steering, &mut clk, None).unwrap();
+        assert!(matches!(
+            steering,
+            node::NodeOutcome::Optimal {
+                safe_bound: None,
+                safe_value: None,
+                ref primals_approx,
+                ref reduced_costs,
+                ..
+            } if !primals_approx.is_empty() && reduced_costs.is_empty()
+        ));
+
+        let mut req_on_demand = node::NodeSolveRequest {
+            bound_policy: node::BoundEvaluationPolicy::OnDemand,
+            ..node::NodeSolveRequest::default()
+        };
+        let on_demand = nlp
+            .solve_with_cancel(req_on_demand, &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            on_demand,
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(_),
+                ref reduced_costs,
+                ..
+            } if reduced_costs.is_empty()
+        ));
+
+        req_on_demand.collect_reduced_costs = node::CollectReducedCosts::Yes;
+        let with_rc = nlp
+            .solve_with_cancel(req_on_demand, &mut clk, None)
+            .unwrap();
+        assert!(matches!(
+            with_rc,
+            node::NodeOutcome::Optimal {
+                safe_bound: Some(_),
+                ..
+            }
+        ));
+
+        let mut cutoff_builder = builder::Builder::new();
+        let vars: Vec<_> = (0..30)
+            .map(|_| {
+                cutoff_builder
+                    .add_column(
+                        column::Column::bounded(0, 100_000, column::Integrality::Continuous)
+                            .unwrap(),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        for idx in 0..vars.len() {
+            let terms: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .map(|(j, &v)| (v, if j == idx { 31 } else { -1 }))
+                .collect();
+            cutoff_builder
+                .add_row(row::Row::at_least(
+                    terms,
+                    200,
+                    row::Origin::Model(row::Tag::new(u32::try_from(idx).unwrap())),
+                ))
+                .unwrap();
+        }
+        let obj = cutoff_builder
+            .objective(vars.iter().map(|&v| (v, 1)).collect())
+            .unwrap();
+        cutoff_builder
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let mut cutoff_nlp = node::NodeLp::new(
+            Arc::new(cutoff_builder.build()),
+            solver::LpOptions::default(),
+        )
+        .unwrap();
+        let req_cutoff = node::NodeSolveRequest {
+            bound_policy: node::BoundEvaluationPolicy::SteeringOnly,
+            cutoff: Some(5),
+            ..node::NodeSolveRequest::default()
+        };
+        let cutoff = cutoff_nlp
+            .solve_with_cancel(req_cutoff, &mut clk, None)
+            .unwrap();
+        assert!(matches!(cutoff, node::NodeOutcome::Cutoff { .. }));
+
+        let mark = nlp.mark();
+        let x0 = column::Id::new(0);
+        assert_eq!(
+            nlp.tighten(x0, domain::Side::Lower, 5).unwrap(),
+            solver::Tightened::Applied
+        );
+        let req_infeas = node::NodeSolveRequest {
+            bound_policy: node::BoundEvaluationPolicy::SteeringOnly,
+            ..node::NodeSolveRequest::default()
+        };
+        let infeas = nlp.solve_with_cancel(req_infeas, &mut clk, None).unwrap();
+        assert!(matches!(infeas, node::NodeOutcome::Infeasible { .. }));
+        nlp.undo(mark).unwrap();
     }
 }

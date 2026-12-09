@@ -189,60 +189,53 @@ impl Ratio {
                             self.hidden = pass2.hidden;
                             match pass2.mode {
                                 breakpoint::ScanMode::TwoBucket { inner, outer } => {
-                                    if let Some(found) = self.walk_within(
+                                    let initial = WalkCursor::start(params.slope);
+                                    match self.walk_within(
+                                        initial,
                                         inner,
                                         scaling,
-                                        params.slope,
                                         params.limits,
                                         &excluded,
                                     ) {
-                                        found
-                                    } else {
-                                        self.flips.clear();
-                                        self.breakpoints.merge_overflow();
-                                        if let Some(found) = self.walk_within(
-                                            outer,
-                                            scaling,
-                                            params.slope,
-                                            params.limits,
-                                            &excluded,
-                                        ) {
-                                            found
-                                        } else {
-                                            self.flips.clear();
-                                            self.hidden = self.breakpoints.collect(
-                                                row,
-                                                state,
-                                                params.direction,
-                                                params.limits,
-                                            )?;
-                                            self.walk(
+                                        WalkWithin::Found(found) => found,
+                                        WalkWithin::Exhausted(cursor) => {
+                                            self.breakpoints.merge_overflow();
+                                            match self.walk_within(
+                                                cursor,
+                                                outer,
                                                 scaling,
-                                                params.slope,
                                                 params.limits,
-                                                excluded,
-                                            )
+                                                &excluded,
+                                            ) {
+                                                WalkWithin::Found(found) => found,
+                                                WalkWithin::Exhausted(cursor2) => self
+                                                    .finish_window_fallback(
+                                                        (row, state, scaling),
+                                                        (params, outer),
+                                                        cursor2,
+                                                        &excluded,
+                                                    )?,
+                                            }
                                         }
                                     }
                                 }
                                 breakpoint::ScanMode::Window(limit) => {
-                                    if let Some(found) = self.walk_within(
+                                    let initial = WalkCursor::start(params.slope);
+                                    match self.walk_within(
+                                        initial,
                                         limit,
                                         scaling,
-                                        params.slope,
                                         params.limits,
                                         &excluded,
                                     ) {
-                                        found
-                                    } else {
-                                        self.flips.clear();
-                                        self.hidden = self.breakpoints.collect(
-                                            row,
-                                            state,
-                                            params.direction,
-                                            params.limits,
-                                        )?;
-                                        self.walk(scaling, params.slope, params.limits, excluded)
+                                        WalkWithin::Found(found) => found,
+                                        WalkWithin::Exhausted(cursor) => self
+                                            .finish_window_fallback(
+                                                (row, state, scaling),
+                                                (params, limit),
+                                                cursor,
+                                                &excluded,
+                                            )?,
                                     }
                                 }
                                 _ => self.walk(scaling, params.slope, params.limits, excluded),
@@ -257,16 +250,15 @@ impl Ratio {
                 }
             }
             breakpoint::ScanMode::Window(limit) => {
-                if let Some(found) =
-                    self.walk_within(limit, scaling, params.slope, params.limits, &excluded)
-                {
-                    found
-                } else {
-                    self.flips.clear();
-                    self.hidden =
-                        self.breakpoints
-                            .collect(row, state, params.direction, params.limits)?;
-                    self.walk(scaling, params.slope, params.limits, excluded)
+                let initial = WalkCursor::start(params.slope);
+                match self.walk_within(initial, limit, scaling, params.limits, &excluded) {
+                    WalkWithin::Found(found) => found,
+                    WalkWithin::Exhausted(cursor) => self.finish_window_fallback(
+                        (row, state, scaling),
+                        (params, limit),
+                        cursor,
+                        &excluded,
+                    )?,
                 }
             }
             _ => self.walk(scaling, params.slope, params.limits, excluded),
@@ -278,24 +270,39 @@ impl Ratio {
         Ok(choice)
     }
 
+    fn finish_window_fallback(
+        &mut self,
+        (row, state, scaling): (
+            &scattered::Scattered<slot::Var>,
+            &state::State,
+            &scale::Scaling,
+        ),
+        (params, limit): (Params, f64),
+        cursor: WalkCursor,
+        excluded: &impl Fn(slot::Var) -> bool,
+    ) -> Result<Choice, engine::InvariantError> {
+        self.breakpoints
+            .collect_above(row, state, params.direction, params.limits, limit)?;
+        Ok(self.walk_from(cursor, scaling, params.limits, excluded))
+    }
+
     fn walk_within(
         &mut self,
+        mut cursor: WalkCursor,
         limit: f64,
         scaling: &scale::Scaling,
-        mut slope: f64,
         limits: Limits,
         excluded: &impl Fn(slot::Var) -> bool,
-    ) -> Option<Choice> {
-        let mut start = 0;
-        let mut passed_groups = 0_u32;
-        let mut strongest: Option<Strongest> = None;
+    ) -> WalkWithin {
         loop {
-            let length = match self.breakpoints.next_within(start, limit) {
+            let length = match self.breakpoints.next_within(cursor.start, limit) {
                 breakpoint::NextWithin::Group(len) => len,
-                breakpoint::NextWithin::ExceedsLimit | breakpoint::NextWithin::Done => return None,
+                breakpoint::NextWithin::ExceedsLimit | breakpoint::NextWithin::Done => {
+                    return WalkWithin::Exhausted(cursor);
+                }
             };
-            let group = start..start + length;
-            let crossing = self.breakpoints.cross(group.clone(), slope);
+            let group = cursor.start..cursor.start + length;
+            let crossing = self.breakpoints.cross(group.clone(), cursor.slope);
             let members = self
                 .breakpoints
                 .candidates()
@@ -303,16 +310,16 @@ impl Ratio {
                 .unwrap_or_default();
 
             let breakpoint::Crossing::Passes { drop } = crossing else {
-                for _ in 0..passed_groups {
+                for _ in 0..cursor.passed_groups {
                     self.tally.passed();
                 }
                 if members
                     .iter()
-                    .any(|candidate| candidate.absorbs(scaling, slope))
+                    .any(|candidate| candidate.absorbs(scaling, cursor.slope))
                 {
                     self.tally.widely();
                 }
-                return Some(self.turn(group, strongest, excluded));
+                return WalkWithin::Found(self.turn(group, cursor.strongest, excluded));
             };
 
             let largest = Selection::largest(
@@ -320,13 +327,13 @@ impl Ratio {
                     .iter()
                     .filter(|candidate| !excluded(candidate.var())),
             );
-            strongest = Strongest::keep(strongest, largest, group, self.flips.len());
+            cursor.strongest = Strongest::keep(cursor.strongest, largest, group, self.flips.len());
 
             self.flips
                 .extend(members.iter().map(breakpoint::Candidate::var));
-            passed_groups += 1;
-            slope -= drop;
-            start += length;
+            cursor.passed_groups = cursor.passed_groups.saturating_add(1);
+            cursor.slope -= drop;
+            cursor.start += length;
             let _ = limits;
         }
     }
@@ -338,9 +345,22 @@ impl Ratio {
         limits: Limits,
         excluded: impl Fn(slot::Var) -> bool,
     ) -> Choice {
-        let mut slope = slope;
-        let mut start = 0;
-        let mut strongest: Option<Strongest> = None;
+        self.walk_from(WalkCursor::start(slope), scaling, limits, &excluded)
+    }
+
+    fn walk_from(
+        &mut self,
+        cursor: WalkCursor,
+        scaling: &scale::Scaling,
+        limits: Limits,
+        excluded: &impl Fn(slot::Var) -> bool,
+    ) -> Choice {
+        for _ in 0..cursor.passed_groups {
+            self.tally.passed();
+        }
+        let mut slope = cursor.slope;
+        let mut start = cursor.start;
+        let mut strongest = cursor.strongest;
         while let Some(length) = self.breakpoints.next(start) {
             let group = start..start + length;
             let crossing = self.breakpoints.cross(group.clone(), slope);
@@ -357,7 +377,7 @@ impl Ratio {
                 {
                     self.tally.widely();
                 }
-                return self.turn(group, strongest, &excluded);
+                return self.turn(group, strongest, excluded);
             };
 
             let largest = Selection::largest(
@@ -376,7 +396,7 @@ impl Ratio {
 
         let rounding = limits.rounding(slope, self.hidden);
         if let Some(strongest) = strongest.filter(|_| rounding) {
-            return self.back_to(strongest.group(), strongest.flips(), &excluded);
+            return self.back_to(strongest.group(), strongest.flips(), excluded);
         }
 
         let passed = !self.flips.is_empty();
@@ -635,6 +655,29 @@ impl Strongest {
     }
 }
 
+struct WalkCursor {
+    start: usize,
+    slope: f64,
+    passed_groups: u32,
+    strongest: Option<Strongest>,
+}
+
+impl WalkCursor {
+    fn start(slope: f64) -> WalkCursor {
+        WalkCursor {
+            start: 0,
+            slope,
+            passed_groups: 0,
+            strongest: None,
+        }
+    }
+}
+
+enum WalkWithin {
+    Found(Choice),
+    Exhausted(WalkCursor),
+}
+
 // What the ratio tests measured about themselves since they were last taken: their work, the
 // groups they stepped past, walks a wide box ended, ties on |α_rj| and each pivot's |α_rq|.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -690,8 +733,9 @@ mod tests {
     };
     use crate::engine::tolerance;
     use crate::index::Key as _;
-    use crate::model::{builder, fixture};
-    use crate::{scale, slot};
+    use crate::model::{builder, fixture, row};
+    use crate::sparse::scattered;
+    use crate::{scale, slot, state};
 
     // Any scaling serves: it only says whether a candidate's box is wide, which both walks ask alike.
     fn scaling() -> scale::Scaling {
@@ -902,5 +946,81 @@ mod tests {
             prop_assert_eq!(deferred.gain().to_bits(), sorted.gain().to_bits());
             prop_assert_eq!(deferred.tally, sorted.tally);
         }
+    }
+
+    #[test]
+    fn flip_window_fallback_retains_flips_and_matches_full_walk_bit_for_bit() {
+        let cols = 4_096_u32;
+        let mut build = builder::Builder::new();
+        let vars: Vec<_> = (0..cols)
+            .map(|_| build.column(fixture::bounds(0, 1)).unwrap())
+            .collect();
+        let terms = fixture::terms(vars.iter().map(|&col| (col, 1)));
+        build.row(terms, row::Range::AtMost(1)).unwrap();
+        let obj_terms = fixture::terms(
+            vars.iter()
+                .enumerate()
+                .map(|(i, &col)| (col, i64::try_from(i + 1).unwrap())),
+        );
+        let (build, _) = build.objective(obj_terms).unwrap();
+        let model = build.build();
+        let scaling = scale::Scaling::new(&model);
+        let mut st = state::State::slack(&model, &scaling);
+        for (i, &col) in vars.iter().enumerate() {
+            // Strictly increasing positive breakpoints at lower bound so prefix flips precede the pivot.
+            st.set_reduced(slot::Var::from(col), (i + 1) as f64)
+                .unwrap();
+        }
+
+        let build_row = || {
+            let mut vec = scattered::Scattered::new(scaling.structurals() + scaling.rows());
+            for &col in &vars {
+                vec.add(slot::Var::from(col), 1.0, scattered::Mode::Sparse)
+                    .unwrap();
+            }
+            vec.tidy();
+            vec
+        };
+
+        let mut row_seed = build_row();
+        let mut r_win = ratio::Ratio::default();
+        let _ = r_win
+            .choose_mut(
+                &mut row_seed,
+                ratio::Params {
+                    direction: 1.0,
+                    slope: 2.5,
+                    limits: limits(false),
+                },
+                &st,
+                &scaling,
+                |_| false,
+            )
+            .unwrap();
+        assert!(r_win.flip_window.is_active());
+
+        let mut r_full = r_win.clone();
+        r_full.flip_window = ratio::FlipWindow(0);
+        let mut row_win = build_row();
+        let mut row_full = build_row();
+        let params = ratio::Params {
+            direction: 1.0,
+            slope: 250.0,
+            limits: limits(false),
+        };
+
+        let choice_win = r_win
+            .choose_mut(&mut row_win, params, &st, &scaling, |_| false)
+            .unwrap();
+        let choice_full = r_full
+            .choose_mut(&mut row_full, params, &st, &scaling, |_| false)
+            .unwrap();
+
+        assert!(r_win.flips().len() > 200);
+        assert_eq!(choice_win, choice_full);
+        assert_eq!(r_win.flips(), r_full.flips());
+        assert_eq!(r_win.group(), r_full.group());
+        assert_eq!(r_win.gain().to_bits(), r_full.gain().to_bits());
+        assert_eq!(r_win.tally, r_full.tally);
     }
 }

@@ -997,9 +997,18 @@ impl DiveBanditLedger {
         nodes_processed: u64,
         incumbent: IncumbentPresence,
     ) -> dive::DiveStrategy {
+        let core_found: u64 = self.arms.iter().take(5).map(|a| a.found).sum();
+        let core_calls: u64 = self.arms.iter().take(5).map(|a| a.calls).sum();
+        let unlock_extended = nodes_processed > 0 && core_found == 0 && core_calls >= 8;
         let eligible = |s: dive::DiveStrategy| -> bool {
             !(s == dive::DiveStrategy::Linesearch
                 && (root_point == RootPointStatus::Absent || nodes_processed == 0))
+                && (!matches!(
+                    s,
+                    dive::DiveStrategy::BasisRoom
+                        | dive::DiveStrategy::Conflict
+                        | dive::DiveStrategy::Pseudocost
+                ) || unlock_extended)
         };
 
         for s in dive::DiveStrategy::ALL {
@@ -1288,7 +1297,7 @@ mod tests {
         bandit.record(
             dive::DiveStrategy::Coefficient,
             500,
-            heuristics::DiveOutcomeStatus::Improved,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
         );
         assert_eq!(
             bandit.select(
@@ -1329,13 +1338,68 @@ mod tests {
             500,
             heuristics::DiveOutcomeStatus::NoIncumbent,
         );
+        for _ in 0..3 {
+            let core_pick = bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            );
+            assert!(matches!(
+                core_pick,
+                dive::DiveStrategy::Fractional
+                    | dive::DiveStrategy::Coefficient
+                    | dive::DiveStrategy::VectorLength
+                    | dive::DiveStrategy::Linesearch
+                    | dive::DiveStrategy::Guided
+            ));
+            bandit.record(core_pick, 500, heuristics::DiveOutcomeStatus::NoIncumbent);
+        }
         assert_eq!(
             bandit.select(
                 heuristics::RootPointStatus::Available,
                 1,
                 heuristics::IncumbentPresence::Absent,
             ),
-            dive::DiveStrategy::Coefficient
+            dive::DiveStrategy::BasisRoom
+        );
+        bandit.record(
+            dive::DiveStrategy::BasisRoom,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
+        assert_eq!(
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
+            dive::DiveStrategy::Conflict
+        );
+        bandit.record(
+            dive::DiveStrategy::Conflict,
+            500,
+            heuristics::DiveOutcomeStatus::Improved,
+        );
+        assert_eq!(
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
+            dive::DiveStrategy::Pseudocost
+        );
+        bandit.record(
+            dive::DiveStrategy::Pseudocost,
+            500,
+            heuristics::DiveOutcomeStatus::NoIncumbent,
+        );
+        assert_eq!(
+            bandit.select(
+                heuristics::RootPointStatus::Available,
+                1,
+                heuristics::IncumbentPresence::Absent,
+            ),
+            dive::DiveStrategy::Conflict
         );
     }
 

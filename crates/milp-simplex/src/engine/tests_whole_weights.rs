@@ -563,8 +563,8 @@ fn a_snapshot_of_devex_weights_loads_with_no_coverage() {
     let scaling = crate::scale::Scaling::new(&model);
     let mut fresh = pricing::Pricing::new(
         (scaling.rows(), scaling.structurals()),
-        settings::Devex::Off,
-        settings::Chuzr::Gauged,
+        (settings::Devex::Off, settings::Chuzr::Gauged),
+        tolerance::WIDE_ASPECT_RATIO,
     );
     assert_eq!(fresh.load(kept.weights()), pricing::Coverage::None);
 
@@ -637,8 +637,8 @@ fn refresh_write_back_keeps_ranked_chuzr_heap_in_parity_with_scan() {
 
     let mut pricing = pricing::Pricing::new(
         (scaling.rows(), scaling.structurals()),
-        settings::Devex::Off,
-        settings::Chuzr::Ranked,
+        (settings::Devex::Off, settings::Chuzr::Ranked),
+        tolerances.wide_aspect_ratio,
     );
     // Start with drifted weights: row 0 has artificially tiny weight (score 4/0.1 = 40), row 1 has
     // weight 1 (score 4), row 2 has artificially huge weight (score 4/100 = 0.04).

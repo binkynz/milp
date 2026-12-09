@@ -169,7 +169,7 @@ impl ShiftPropagate {
         let problem = req.problem;
         let relaxed = req.relaxed;
         let cancel = req.cancel;
-        let mut prop = propagation::activity::ActivityPropagator::with_bounds(problem, base_boxes);
+        let mut prop = primal::propagator_with_structure(problem, req.structure, base_boxes);
         struct StackFrame {
             col: column::Id,
             mark: propagation::activity::ActivityMark,
@@ -567,7 +567,7 @@ fn four_pass_breakpoint_repair(
         return primal::count_violated_rows(req.problem, vals) == 0;
     }
 
-    let mut prop = propagation::activity::ActivityPropagator::with_bounds(req.problem, base_boxes);
+    let mut prop = primal::propagator_with_structure(req.problem, req.structure, base_boxes);
     let mut viol_cols = BTreeSet::new();
     let mut col_buf: Vec<usize> = Vec::new();
     let mut raw_buf: Vec<i64> = Vec::with_capacity(SHIFT_MAX_BREAKPOINTS);

@@ -786,7 +786,7 @@ pub struct StrongCgConfig {
 impl Default for StrongCgConfig {
     fn default() -> Self {
         Self {
-            max_divisors: Count::new(8),
+            max_divisors: Count::new(25),
             max_complements: Count::new(8),
             min_max_abs: Count::new(3),
             remainder_denom: Count::new(20),

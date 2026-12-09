@@ -17,10 +17,13 @@ use milp_core::{clock, domain};
 use crate::clique::{self, bounds};
 use crate::implied;
 use crate::outcome;
-use crate::pass::indicator as pass_indicator;
+use crate::pass::{indicator as pass_indicator, probe as pass_probe};
 use crate::record;
 use crate::scheduler;
-use crate::working::{canonical, probe as working_probe, row as working_row, strengthen};
+use crate::working;
+use crate::working::{
+    canonical, probe as working_probe, row as working_row, strengthen, substitute,
+};
 
 /// Verifies that every step in `records` follows validly from `problem` and concludes with
 /// `contradiction`.
@@ -58,6 +61,7 @@ pub fn check(
         .collect();
     let by_column = contradiction::build_incidence(&rows, boxes.len());
     let cliques = probe::ReplayCliqueIndex::new(rows.len());
+    let indicators = working::build_indicators_from_problem(problem);
     let mut state = contradiction::ReplayState {
         rows,
         by_column,
@@ -65,6 +69,7 @@ pub fn check(
         opens,
         kinds,
         cliques,
+        indicators,
     };
 
     for &rec in records {
@@ -219,6 +224,17 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                 &mut state.opens,
                 &state.kinds,
                 (column, side, value, probe),
+            ) || pass_probe::replay_verify_probed_tightened(
+                &state.rows,
+                &state.by_column,
+                (
+                    &mut state.boxes,
+                    &mut state.opens,
+                    &state.kinds,
+                    &state.indicators,
+                ),
+                &mut state.cliques,
+                (column, side, value, probe),
             );
             if ok {
                 state.cliques.mark_column(column.slot(), &state.by_column);
@@ -256,6 +272,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     row.get(),
                     &old_terms,
                 );
+                working::retire_indicators_for_row_in(&mut state.indicators, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -315,6 +332,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     row.get(),
                     &old_terms,
                 );
+                working::retire_indicators_for_row_in(&mut state.indicators, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -368,6 +386,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     row.get(),
                     &old_terms,
                 );
+                working::retire_indicators_for_row_in(&mut state.indicators, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -405,6 +424,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     domain::Side::Lower => listed_mut.set_sides(None, Some(hi)),
                     domain::Side::Upper => listed_mut.set_sides(Some(lo), None),
                 }
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -457,6 +477,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     domain::Side::Lower => listed_mut.set_sides(None, Some(hi)),
                     domain::Side::Upper => listed_mut.set_sides(Some(lo), None),
                 }
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -486,6 +507,11 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                 );
                 if let Some(r_mut) = state.rows.get_mut(row.slot()) {
                     r_mut.rewrite_sides(terms, lower, upper);
+                    working::sync_indicators_for_row_in(
+                        &mut state.indicators,
+                        &state.rows,
+                        row.get(),
+                    );
                     state.cliques.mark_row(row.get());
                     return true;
                 }
@@ -516,6 +542,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     column.get(),
                     step.coeff,
                 );
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -582,6 +609,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     column.get(),
                     step.coeff,
                 );
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -677,6 +705,7 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     column.get(),
                     step.coeff,
                 );
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
                 state.cliques.mark_row(row.get());
                 return true;
             }
@@ -721,6 +750,12 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                     if let Some(drop_mut) = state.rows.get_mut(row.slot()) {
                         drop_mut.remove();
                     }
+                    working::sync_indicators_for_row_in(
+                        &mut state.indicators,
+                        &state.rows,
+                        into.get(),
+                    );
+                    working::retire_indicators_for_row_in(&mut state.indicators, row.get());
                     state.cliques.mark_row(into.get());
                     state.cliques.mark_row(row.get());
                     true
@@ -803,13 +838,229 @@ fn step(state: &mut contradiction::ReplayState, rec: record::Record) -> bool {
                 false
             }
         }
-        other @ (record::Record::ImpliedInteger { .. }
-        | record::Record::Substituted { .. }
-        | record::Record::ScaledSubstituted { .. }
-        | record::Record::SlackFolded { .. }
-        | record::Record::BoundSubstituted { .. }
-        | record::Record::ProbedSubstituted { .. }
-        | record::Record::Fixed { .. }) => substitutions::step(state, other),
+        record::Record::Fixed {
+            column,
+            value,
+            fixing: record::Fixing::Probed,
+        } => replay_fixed_probed(state, column, value),
+        record::Record::ProbedSubstituted {
+            column,
+            target,
+            relation,
+        } => replay_probed_substituted(state, column, target, relation),
+        other @ (record::Record::Substituted { column, row }
+        | record::Record::ScaledSubstituted { column, row, .. }
+        | record::Record::SlackFolded { column, row, .. }
+        | record::Record::BoundSubstituted { column, row }) => {
+            if !substitutions::step(state, other) {
+                return false;
+            }
+            working::retire_indicators_for_column_in(&mut state.indicators, column.get());
+            if state
+                .rows
+                .get(row.slot())
+                .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+            {
+                working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, row.get());
+            } else {
+                working::retire_indicators_for_row_in(&mut state.indicators, row.get());
+            }
+            true
+        }
+        other @ (record::Record::ImpliedInteger { .. } | record::Record::Fixed { .. }) => {
+            substitutions::step(state, other)
+        }
         record::Record::Merged { .. } | record::Record::Joined { .. } => true,
     }
+}
+
+fn replay_fixed_probed(
+    state: &mut contradiction::ReplayState,
+    column: column::Id,
+    value: i64,
+) -> bool {
+    let rec = record::Record::Fixed {
+        column,
+        value,
+        fixing: record::Fixing::Probed,
+    };
+    if substitutions::step(state, rec) {
+        return true;
+    }
+    if !domain::Bounds::admits(i128::from(value)) {
+        return false;
+    }
+    let (Some(&b), Some(&o)) = (
+        state.boxes.get(column.slot()),
+        state.opens.get(column.slot()),
+    ) else {
+        return false;
+    };
+    let in_bounds =
+        (o.is_lower_open() || value >= b.lower()) && (o.is_upper_open() || value <= b.upper());
+    if !in_bounds {
+        return false;
+    }
+    let ok = pass_probe::replay_verify_probed_fix(
+        pass_probe::ReplayView {
+            rows: &state.rows,
+            by_column: &state.by_column,
+            boxes: &state.boxes,
+            opens: &state.opens,
+            kinds: &state.kinds,
+            indicators: &state.indicators,
+        },
+        &mut state.cliques,
+        (column, value),
+    );
+    if !ok {
+        return false;
+    }
+    let Ok(fixed) = domain::Bounds::fixed(value) else {
+        return false;
+    };
+    if let Some(slot) = state.boxes.get_mut(column.slot()) {
+        *slot = fixed;
+    }
+    if let Some(slot) = state.opens.get_mut(column.slot()) {
+        *slot = working_row::Open::new(
+            working_row::SideFreedom::Bounded,
+            working_row::SideFreedom::Bounded,
+        );
+    }
+    state.cliques.mark_column(column.slot(), &state.by_column);
+    true
+}
+
+fn replay_probed_substituted(
+    state: &mut contradiction::ReplayState,
+    column: column::Id,
+    target: column::Id,
+    relation: record::Relation,
+) -> bool {
+    let rec = record::Record::ProbedSubstituted {
+        column,
+        target,
+        relation,
+    };
+    let pre_rows: Vec<u32> = state
+        .by_column
+        .get(column.slot())
+        .map(|inc| {
+            inc.iter()
+                .filter_map(|&(r_slot, c)| (c != 0).then_some(r_slot))
+                .collect()
+        })
+        .unwrap_or_default();
+    if substitutions::step(state, rec) {
+        working::retire_indicators_for_column_in(&mut state.indicators, column.get());
+        for r_slot in pre_rows {
+            if let Ok(r_idx) = usize::try_from(r_slot) {
+                if state
+                    .rows
+                    .get(r_idx)
+                    .is_some_and(|r| r.liveness() == working_row::Liveness::Live)
+                {
+                    working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, r_slot);
+                } else {
+                    working::retire_indicators_for_row_in(&mut state.indicators, r_slot);
+                }
+            }
+        }
+        return true;
+    }
+    if !pass_probe::replay_verify_probed_substituted(
+        pass_probe::ReplayView {
+            rows: &state.rows,
+            by_column: &state.by_column,
+            boxes: &state.boxes,
+            opens: &state.opens,
+            kinds: &state.kinds,
+            indicators: &state.indicators,
+        },
+        &mut state.cliques,
+        (column, target, relation),
+    ) {
+        return false;
+    }
+    let (Some(&cb), Some(&rb)) = (
+        state.boxes.get(column.slot()),
+        state.boxes.get(target.slot()),
+    ) else {
+        return false;
+    };
+    let (rhs, coeff) = match relation {
+        record::Relation::Direct => {
+            let Some(r) = i128::from(cb.lower()).checked_sub(i128::from(rb.lower())) else {
+                return false;
+            };
+            (r, 1_i64)
+        }
+        record::Relation::Complemented => {
+            let Some(r) = i128::from(cb.lower()).checked_add(i128::from(rb.upper())) else {
+                return false;
+            };
+            (r, -1_i64)
+        }
+    };
+    let formula = substitute::Formula {
+        column: column.get(),
+        denom: 1,
+        rhs,
+        terms: vec![(target.get(), coeff)],
+    };
+    let mut seen_rows: Vec<usize> = state
+        .by_column
+        .get(column.slot())
+        .map(|inc| {
+            inc.iter()
+                .filter_map(|&(r_slot, c)| (c != 0).then(|| usize::try_from(r_slot).ok()).flatten())
+                .collect()
+        })
+        .unwrap_or_default();
+    seen_rows.sort_unstable();
+    seen_rows.dedup();
+    let mut row_updates = Vec::new();
+    for r_idx in seen_rows {
+        let Some(r) = state.rows.get(r_idx) else {
+            continue;
+        };
+        if r.liveness() != working_row::Liveness::Live {
+            continue;
+        }
+        if r.guard() == working_row::Guard::Protected {
+            return false;
+        }
+        let Some(rw) = substitute::SubMath::substitute_into_row(
+            r.terms(),
+            r.lower(),
+            r.upper(),
+            &state.boxes,
+            &state.opens,
+            &formula,
+            substitute::Limits::Enforced,
+        ) else {
+            return false;
+        };
+        row_updates.push((r_idx, rw));
+    }
+    state.cliques.mark_column(column.slot(), &state.by_column);
+    working::retire_indicators_for_column_in(&mut state.indicators, column.get());
+    for (r_idx, rw) in row_updates {
+        let Ok(r_slot) = u32::try_from(r_idx) else {
+            return false;
+        };
+        if let Some(r_mut) = state.rows.get_mut(r_idx) {
+            let old_terms = r_mut.terms().to_vec();
+            contradiction::rewrite_row_incidence(
+                &mut state.by_column,
+                r_slot,
+                &old_terms,
+                &rw.terms,
+            );
+            r_mut.rewrite_sides(rw.terms, rw.lower, rw.upper);
+            working::sync_indicators_for_row_in(&mut state.indicators, &state.rows, r_slot);
+        }
+    }
+    true
 }

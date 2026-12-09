@@ -771,6 +771,162 @@ pub(crate) fn literal_restore(
     }
 }
 
+pub(crate) fn finalize_cut_with_fallback(
+    deriv: &exact::Derivation,
+    slot: cut::SeparatorSlot,
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    proof: cut::CutProof,
+) -> Option<cut::Cut> {
+    deriv.build_cut_with_fallback(
+        slot,
+        exact::FallbackContext {
+            problem: env.model.problem,
+            bound_sides: env.relaxation.col_sides,
+            lineage: env.scope.lineage,
+        },
+        proof,
+        |col, side| lookup_remainder_sub(env, bases, col, side),
+    )
+}
+
+pub(crate) fn finalize_cut_bounded_dynamism_with_fallback(
+    deriv: &exact::Derivation,
+    slot: cut::SeparatorSlot,
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    proof: cut::CutProof,
+    max_dynamism: u128,
+) -> Option<cut::Cut> {
+    deriv.build_cut_bounded_dynamism_with_fallback(
+        slot,
+        exact::FallbackContext {
+            problem: env.model.problem,
+            bound_sides: env.relaxation.col_sides,
+            lineage: env.scope.lineage,
+        },
+        proof,
+        max_dynamism,
+        |col, side| lookup_remainder_sub(env, bases, col, side),
+    )
+}
+
+pub(crate) fn lookup_remainder_sub(
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    col: model_col::Id,
+    side: domain::Side,
+) -> Option<exact::RemainderSub> {
+    if side == domain::Side::Upper {
+        for &vub in env.model.structure.vubs.entries_of(col) {
+            if vub.factor == 0
+                || !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
+                || !is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
+            {
+                continue;
+            }
+            let Some((rows, row_val)) = find_vub_row_premise(env, bases, vub) else {
+                continue;
+            };
+            let Some(val) = join_validity(vub.validity, row_val, env.scope.lineage) else {
+                continue;
+            };
+            let mut col_premises = Vec::new();
+            if !is_global_binary_column(env.model.problem, vub.binary) {
+                push_local_binary_premises(
+                    env.model.problem,
+                    vub.binary,
+                    false,
+                    vub.factor.abs(),
+                    &mut col_premises,
+                );
+            }
+            return Some(exact::RemainderSub {
+                side: domain::Side::Upper,
+                binary: vub.binary,
+                factor: vub.factor,
+                offset: vub.offset,
+                row_premises: rows,
+                col_premises,
+                validity: val,
+            });
+        }
+    }
+
+    for base in bases {
+        let mut iter = base.derivation.terms();
+        let Some((c0, a0)) = iter.next() else {
+            continue;
+        };
+        let Some((c1, a1)) = iter.next() else {
+            continue;
+        };
+        if iter.next().is_some() {
+            continue;
+        }
+        let (a_var, bin, a_bin) = if c0 == col {
+            (a0, c1, a1)
+        } else if c1 == col {
+            (a1, c0, a0)
+        } else {
+            continue;
+        };
+        if !is_binary_column(env.model.problem, env.relaxation.col_sides, bin) {
+            continue;
+        }
+        let mut col_premises = Vec::new();
+        match (side, a_var) {
+            (domain::Side::Upper, 1) => {
+                // `col + a_bin * bin <= upper` => `col <= (-a_bin) * bin + upper`.
+                let factor = a_bin.checked_neg()?;
+                if !is_global_binary_column(env.model.problem, bin) {
+                    push_local_binary_premises(
+                        env.model.problem,
+                        bin,
+                        false,
+                        factor.abs(),
+                        &mut col_premises,
+                    );
+                }
+                return Some(exact::RemainderSub {
+                    side: domain::Side::Upper,
+                    binary: bin,
+                    factor,
+                    offset: base.derivation.upper(),
+                    row_premises: base.rows.clone(),
+                    col_premises,
+                    validity: base.validity,
+                });
+            }
+            (domain::Side::Lower, -1) => {
+                // `-col + a_bin * bin <= upper` => `col >= a_bin * bin - upper`.
+                let offset = base.derivation.upper().checked_neg()?;
+                if !is_global_binary_column(env.model.problem, bin) {
+                    push_local_binary_premises(
+                        env.model.problem,
+                        bin,
+                        false,
+                        a_bin.abs(),
+                        &mut col_premises,
+                    );
+                }
+                return Some(exact::RemainderSub {
+                    side: domain::Side::Lower,
+                    binary: bin,
+                    factor: a_bin,
+                    offset,
+                    row_premises: base.rows.clone(),
+                    col_premises,
+                    validity: base.validity,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
 pub(crate) fn is_cancellation_requested(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }

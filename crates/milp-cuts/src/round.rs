@@ -27,6 +27,10 @@ use crate::{cut, exact, pool, scheduler, separate, settings};
 const MAX_FACILITY_BASES: usize = 512;
 const MAX_FACILITY_INPUT_LEN: usize = 128;
 const MAX_VUB_SCAN_BASES: usize = 8_192;
+const MAX_CUT_BASES: usize = 48;
+const MAX_CUT_BASE_LEN: usize = 64;
+const MAX_CUT_BASE_COEFF: i64 = 1_000_000;
+const CUT_BASE_SLACK_CAP: f64 = 1.0 - 1e-6;
 
 /// Cumulative cutting-plane counters across a separation round or node loop.
 #[non_exhaustive]
@@ -250,6 +254,19 @@ impl CutRound {
         {
             bases.extend(projected);
         }
+
+        let cut_bases = if lineage_opt.is_none()
+            && request.settings.families.runs(cut::SeparatorSlot::ZeroHalf)
+        {
+            collect_cut_bases(lp, pool, &point, &request, lineage_opt)
+        } else {
+            Vec::new()
+        };
+        let bases_with_cuts = (!cut_bases.is_empty()).then(|| {
+            let mut combined = bases.clone();
+            combined.extend(cut_bases);
+            combined
+        });
         let allocation = scheduler.allocate(request.settings.families);
         let density = scheduler.density_control();
 
@@ -316,7 +333,13 @@ impl CutRound {
                 budget,
                 request.cancel,
             ));
-            let res = separate::run_separator(slot, lp, &env, &bases);
+            let sep_bases = match slot {
+                cut::SeparatorSlot::ZeroHalf => {
+                    bases_with_cuts.as_deref().unwrap_or(bases.as_slice())
+                }
+                _ => &bases,
+            };
+            let res = separate::run_separator(slot, lp, &env, sep_bases);
             round_work_spent = round_work_spent.saturating_add(res.work_spent);
 
             let idx = slot.index();
@@ -772,6 +795,89 @@ fn project_facility_bases(
     (!projected.is_empty()).then_some(projected)
 }
 
+fn is_rank_one_proof(proof: &cut::CutProof) -> bool {
+    match &proof.origin {
+        cut::ProofOrigin::Combined(comb) => comb
+            .rows
+            .iter()
+            .all(|(rp, _)| matches!(rp, cut::RowPremise::Problem { .. })),
+        cut::ProofOrigin::Split(split) => split.arms.iter().all(|arm| {
+            arm.weights
+                .iter()
+                .all(|(p, _)| !matches!(p, cut::SplitPremise::Row(cut::RowPremise::Cut { .. })))
+        }),
+    }
+}
+
+fn collect_cut_bases(
+    lp: &lp_node::NodeLp,
+    pool: &pool::CutPool,
+    point: &[f64],
+    request: &RoundRequest<'_>,
+    lineage: Option<&space_node::Lineage>,
+) -> Vec<separate::BaseInequality> {
+    let active = lp.active_cuts_list();
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(f64, usize, usize, separate::BaseInequality)> = Vec::new();
+    for (orig_idx, ac) in active.into_iter().enumerate() {
+        if !matches!(
+            ac.row_ref,
+            row_origin::RowRef::Pool(_) | row_origin::RowRef::Local(_)
+        ) {
+            continue;
+        }
+        if !pool.proof(ac.row_ref).is_none_or(is_rank_one_proof) {
+            continue;
+        }
+        if !structure::is_valid_at(ac.validity, request.level, lineage) {
+            continue;
+        }
+        let Some(joined_val) = join_validity_opt(request.validity, ac.validity, lineage) else {
+            continue;
+        };
+        if ac.terms.is_empty()
+            || ac.terms.len() > MAX_CUT_BASE_LEN
+            || ac.upper.saturating_abs() > MAX_CUT_BASE_COEFF
+        {
+            continue;
+        }
+        let mut act = 0.0_f64;
+        let mut coeff_ok = true;
+        for &(col, coeff) in &ac.terms {
+            if coeff.saturating_abs() > MAX_CUT_BASE_COEFF {
+                coeff_ok = false;
+                break;
+            }
+            act += (coeff as f64) * point.get(col.slot()).copied().unwrap_or(0.0);
+        }
+        if !coeff_ok || !act.is_finite() {
+            continue;
+        }
+        let slack = ((ac.upper as f64) - act).max(0.0);
+        if !slack.is_finite() || slack >= CUT_BASE_SLACK_CAP {
+            continue;
+        }
+        let Some(deriv) = exact::Derivation::of_active_cut(&ac) else {
+            continue;
+        };
+        let base = separate::BaseInequality::new(
+            deriv,
+            vec![(cut::RowPremise::cut(ac.row_ref, ac.upper), 1)],
+            joined_val,
+        );
+        ranked.push((slack, ac.terms.len(), orig_idx, base));
+    }
+    ranked.sort_by(|l, r| {
+        l.0.total_cmp(&r.0)
+            .then_with(|| l.1.cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+    });
+    ranked.truncate(MAX_CUT_BASES);
+    ranked.into_iter().map(|(_, _, _, base)| base).collect()
+}
+
 fn join_validity_opt(
     left: validity::Validity,
     right: validity::Validity,
@@ -790,9 +896,11 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::model::{builder, column, level, row, value};
+    use milp_core::row_origin;
+    use milp_core::space::{node as space_node, validity};
     use milp_lp::{node, solver, structure};
 
-    use crate::{cut, pool, round, scheduler, settings};
+    use crate::{cut, exact, pool, round, scheduler, settings};
 
     #[test]
     fn round_separates_fractional_knapsack_cut() {
@@ -1070,5 +1178,89 @@ mod tests {
             ),
             "expected triangle facility cover LP bound 2 after projected bases, got {after:?}"
         );
+    }
+
+    #[test]
+    fn rank_two_cut_bases_ingest_active_cuts_and_respect_validity() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let x1 = pb.add_column(column::Column::binary().unwrap()).unwrap();
+        let obj_row = pb
+            .add_row(row::Row::at_most(
+                vec![(x0, 1), (x1, -1)],
+                0,
+                row::Origin::Model(row::Tag::new(0)),
+            ))
+            .unwrap();
+        let obj = pb.objective(vec![(x0, -1), (x1, -1)]).unwrap();
+        let lvl = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let problem = Arc::new(pb.build());
+        let stores = Arc::new(structure::Structure::new());
+        let mut lp = node::NodeLp::new(Arc::clone(&problem), solver::LpOptions::default()).unwrap();
+        let cut_pool = pool::CutPool::new();
+
+        // Append a valid Rank-1 active cut `x0 + x1 <= 1` and a stale Below-other-node cut.
+        let r1_deriv = exact::Derivation::new([(x0, 1), (x1, 1)], 1).unwrap();
+        let r1_proof = cut::CutProof::combined(
+            problem.validity(),
+            cut::CombinedProof::new(
+                vec![(
+                    cut::RowPremise::problem(obj_row, domain::Side::Upper, 1, 0),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+        let r1_col_sides: Vec<_> = problem
+            .columns()
+            .iter()
+            .map(|(_, c)| {
+                node::view::BoundSides::new(
+                    c.bounds(),
+                    node::view::SideAuthority::Exact,
+                    node::view::SideAuthority::Exact,
+                )
+            })
+            .collect();
+        let r1_cut = r1_deriv
+            .into_cut(cut::SeparatorSlot::Mir, &problem, &r1_col_sides, r1_proof)
+            .unwrap();
+        let r1_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+        lp.append_cut(r1_cut.terms(), r1_cut.upper(), problem.validity(), r1_ref)
+            .unwrap();
+
+        let other_node = space_node::NodeId::new(0, 99);
+        let stale_validity = validity::Validity::below(other_node);
+        let stale_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
+        lp.append_cut(&[(x0, 1)], 1, stale_validity, stale_ref)
+            .unwrap();
+
+        let root_lin = space_node::Lineage::root(space_node::NodeId::new(0, 0));
+        let cur_lin = space_node::Lineage::below(&root_lin, space_node::NodeId::new(0, 1));
+        let req = round::RoundRequest::new(
+            lvl,
+            validity::Validity::below(space_node::NodeId::new(0, 1)),
+            &stores,
+            settings::CutSettings::standard(),
+        );
+
+        let pt = [0.5_f64, 0.5_f64];
+        let bases = super::collect_cut_bases(&lp, &cut_pool, &pt, &req, Some(&cur_lin));
+        assert_eq!(bases.len(), 1);
+        assert!(matches!(
+            bases.first().unwrap().rows.first().unwrap().0,
+            cut::RowPremise::Cut { row_ref, value: 1 } if row_ref == r1_ref
+        ));
     }
 }

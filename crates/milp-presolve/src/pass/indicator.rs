@@ -213,6 +213,119 @@ pub(crate) fn verify_complementary_contradiction(
         .is_some_and(|pb| !pb.branch0_feasible && !pb.branch1_feasible)
 }
 
+/// Promotes `ind.forced <= 0` globally when `ind.literal` is fixed to `1`, returning whether
+/// `ind.forced` narrowed.
+pub(crate) fn promote_triggered_indicator_row(
+    working: &mut working::Working,
+    ind: working::WorkingIndicator,
+    scheduler: &mut scheduler::PresolveScheduler<'_>,
+) -> Result<bool, outcome::Contradiction> {
+    if ind.liveness != working_row::Liveness::Live
+        || working.is_eliminated(ind.literal)
+        || working.is_eliminated(ind.forced)
+    {
+        return Ok(false);
+    }
+    let Ok(row_idx) = usize::try_from(ind.row) else {
+        return Ok(false);
+    };
+    let Some(row_ref) = working.matrix.rows.get(row_idx) else {
+        return Ok(false);
+    };
+    if row_ref.liveness() != working_row::Liveness::Live
+        || row_ref.guard() != working_row::Guard::Open
+    {
+        return Ok(false);
+    }
+    let Ok(lit_idx) = usize::try_from(ind.literal) else {
+        return Ok(false);
+    };
+    let is_lit_on = working
+        .columns
+        .opens
+        .get(lit_idx)
+        .is_some_and(|o| o.both_bounded())
+        && working
+            .columns
+            .boxes
+            .get(lit_idx)
+            .is_some_and(|b| b.is_fixed() && b.lower() == 1);
+    if !is_lit_on {
+        return Ok(false);
+    }
+    let row_id = row::Id::new(ind.row);
+    let Ok(f_idx) = usize::try_from(ind.forced) else {
+        return Ok(false);
+    };
+    let (Some(&fb), Some(&fo)) = (
+        working.columns.boxes.get(f_idx),
+        working.columns.opens.get(f_idx),
+    ) else {
+        return Ok(false);
+    };
+    match rewrite::check_side_bound(fb, fo, domain::Side::Upper, 0) {
+        rewrite::CheckedBound::Infeasible => {
+            let c = outcome::Contradiction::Column {
+                column: column::Id::new(ind.forced),
+                row: row_id,
+            };
+            working.record_contradiction(c);
+            Err(c)
+        }
+        rewrite::CheckedBound::Apply(val) => {
+            let rec = record::Record::Tightened {
+                column: column::Id::new(ind.forced),
+                side: domain::Side::Upper,
+                value: val,
+                row: row_id,
+            };
+            match working.apply_bound(
+                ind.forced,
+                domain::Side::Upper,
+                val,
+                Some(rec),
+                Some(row_id),
+            ) {
+                rewrite::BoundUpdate::Updated => {
+                    scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
+                    Ok(true)
+                }
+                rewrite::BoundUpdate::Infeasible => Err(working
+                    .journal
+                    .log
+                    .contradiction
+                    .unwrap_or(outcome::Contradiction::Row(row_id))),
+                rewrite::BoundUpdate::Unchanged => Ok(false),
+            }
+        }
+        rewrite::CheckedBound::Skip => Ok(false),
+    }
+}
+
+/// Promotes `forced <= 0` for every live indicator triggered by `lit_slot == 1`, returning
+/// updated `forced` column slots.
+pub(crate) fn promote_triggered_for_literal(
+    working: &mut working::Working,
+    lit_slot: u32,
+    scheduler: &mut scheduler::PresolveScheduler<'_>,
+) -> Result<Vec<u32>, outcome::Contradiction> {
+    let mut updated = Vec::new();
+    let count = working.matrix.indicators.len();
+    for ind_idx in 0..count {
+        let Some(ind) = working.matrix.indicators.get(ind_idx).copied() else {
+            continue;
+        };
+        if ind.liveness == working_row::Liveness::Live
+            && ind.literal == lit_slot
+            && promote_triggered_indicator_row(working, ind, scheduler)?
+        {
+            updated.push(ind.forced);
+        }
+    }
+
+    Ok(updated)
+}
+
 fn resolve_working_indicators(
     working: &mut working::Working,
     strengthen: settings::StrengthenMode,
@@ -274,47 +387,7 @@ fn resolve_working_indicators(
                 continue;
             }
             // Trigger is fixed ON (`lit == 1`): promote payload `forced <= 0` before linear cleanup.
-            if let Ok(f_idx) = usize::try_from(ind.forced)
-                && let (Some(&fb), Some(&fo)) = (
-                    working.columns.boxes.get(f_idx),
-                    working.columns.opens.get(f_idx),
-                )
-            {
-                match rewrite::check_side_bound(fb, fo, domain::Side::Upper, 0) {
-                    rewrite::CheckedBound::Infeasible => {
-                        let c = outcome::Contradiction::Column {
-                            column: column::Id::new(ind.forced),
-                            row: row_id,
-                        };
-                        working.record_contradiction(c);
-                        return Err(c);
-                    }
-                    rewrite::CheckedBound::Apply(val) => {
-                        let rec = record::Record::Tightened {
-                            column: column::Id::new(ind.forced),
-                            side: domain::Side::Upper,
-                            value: val,
-                            row: row_id,
-                        };
-                        if working.apply_bound(
-                            ind.forced,
-                            domain::Side::Upper,
-                            val,
-                            Some(rec),
-                            Some(row_id),
-                        ) == rewrite::BoundUpdate::Infeasible
-                        {
-                            return Err(working
-                                .journal
-                                .log
-                                .contradiction
-                                .unwrap_or(outcome::Contradiction::Row(row_id)));
-                        }
-                        scheduler.record_yield(scheduler::ReductionYield::Bound, 1);
-                    }
-                    rewrite::CheckedBound::Skip => {}
-                }
-            }
+            let _ = promote_triggered_indicator_row(working, ind, scheduler)?;
             if check_row_sat_or_infeasible(working, row_id, &terms, lower, upper, scheduler)? {
                 continue;
             }

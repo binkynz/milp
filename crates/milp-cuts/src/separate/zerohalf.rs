@@ -1,4 +1,4 @@
-//! `{0, 1/2}`-Chvátal-Gomory cuts via GF(2) parity elimination.
+//! `{0, 1/2}`-Chvátal-Gomory cuts via `u64`-packed GF(2) parity elimination.
 //!
 //! # References
 //!
@@ -44,13 +44,52 @@ impl RhsParity {
 
 #[derive(Clone, Debug)]
 struct ParityRow {
-    cols: BTreeSet<usize>,
-    bases: BTreeSet<usize>,
+    col_words: Vec<u64>,
+    base_words: Vec<u64>,
+    base_count: usize,
     rhs_parity: RhsParity,
     slack: f64,
 }
 
-/// Separates `{0, 1/2}`-Chvátal-Gomory cuts over pure-integer bases.
+impl ParityRow {
+    fn has_col(&self, col_slot: usize) -> bool {
+        let word = col_slot / 64;
+        let bit = 1_u64 << (col_slot & 63);
+        self.col_words.get(word).is_some_and(|&w| (w & bit) != 0)
+    }
+
+    fn cols_empty(&self) -> bool {
+        self.col_words.iter().all(|&w| w == 0)
+    }
+
+    fn xor_with(&mut self, pivot: &Self) {
+        for (dst, src) in self.col_words.iter_mut().zip(pivot.col_words.iter()) {
+            *dst ^= *src;
+        }
+        let mut count = 0_usize;
+        for (dst, src) in self.base_words.iter_mut().zip(pivot.base_words.iter()) {
+            *dst ^= *src;
+            count = count.saturating_add(usize::try_from(dst.count_ones()).unwrap_or(0));
+        }
+        self.base_count = count;
+        self.rhs_parity.toggle(pivot.rhs_parity);
+    }
+
+    fn extract_base_set(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.base_count);
+        for (w_idx, &word_val) in self.base_words.iter().enumerate() {
+            let mut w = word_val;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                out.push(w_idx * 64 + tz);
+                w &= w - 1;
+            }
+        }
+        out
+    }
+}
+
+/// Separates `{0, 1/2}`-Chvátal-Gomory cuts over pure-integer bases using `u64`-packed GF(2) LU.
 #[must_use]
 pub fn separate(
     env: &separate::SeparationEnv<'_>,
@@ -167,12 +206,14 @@ pub fn separate(
         .enumerate()
         .map(|(idx, &col)| (col, idx))
         .collect();
+    let col_words_len = odd_cols.len().div_ceil(64);
+    let base_words_len = selected_bases.len().div_ceil(64);
 
     let mut parity_rows = Vec::new();
     let mut usable_bases = Vec::new();
     for (base, slack) in selected_bases {
         let mut excluded_dist = 0.0_f64;
-        let mut cols = BTreeSet::new();
+        let mut col_words = vec![0_u64; col_words_len];
         let mut rhs = base.derivation.upper();
         let mut valid = true;
         for (col, coeff) in base.derivation.terms() {
@@ -193,7 +234,9 @@ pub fn separate(
             };
             rhs = next_rhs;
             if let Some(&slot) = col_slots.get(&col) {
-                cols.insert(slot);
+                if let Some(word) = col_words.get_mut(slot / 64) {
+                    *word |= 1_u64 << (slot & 63);
+                }
             } else {
                 excluded_dist += dist;
             }
@@ -203,11 +246,14 @@ pub fn separate(
         }
         let base_idx = usable_bases.len();
         usable_bases.push(base);
-        let mut bases_set = BTreeSet::new();
-        bases_set.insert(base_idx);
+        let mut base_words = vec![0_u64; base_words_len];
+        if let Some(word) = base_words.get_mut(base_idx / 64) {
+            *word |= 1_u64 << (base_idx & 63);
+        }
         parity_rows.push(ParityRow {
-            cols,
-            bases: bases_set,
+            col_words,
+            base_words,
+            base_count: 1,
             rhs_parity: RhsParity::from_rem(rhs.rem_euclid(2)),
             slack: slack + excluded_dist,
         });
@@ -220,8 +266,8 @@ pub fn separate(
 
     // Collect singletons already having empty odd-column set and odd RHS.
     for row in &active_rows {
-        if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd && row.slack < 1.0 - SLACK_TOL {
-            let set: Vec<usize> = row.bases.iter().copied().collect();
+        if row.cols_empty() && row.rhs_parity == RhsParity::Odd && row.slack < 1.0 - SLACK_TOL {
+            let set = row.extract_base_set();
             if seen_sets.insert(set.clone()) {
                 candidate_sets.push(set);
             }
@@ -235,11 +281,11 @@ pub fn separate(
         let pivot_pos = active_rows
             .iter()
             .enumerate()
-            .filter(|&(_, r)| r.cols.contains(&col_slot))
+            .filter(|&(_, r)| r.has_col(col_slot))
             .min_by(|(_, l), (_, r)| {
                 l.slack
                     .total_cmp(&r.slack)
-                    .then_with(|| l.bases.len().cmp(&r.bases.len()))
+                    .then_with(|| l.base_count.cmp(&r.base_count))
             })
             .map(|(idx, _)| idx);
         let Some(pivot_pos) = pivot_pos else {
@@ -250,7 +296,7 @@ pub fn separate(
             if env.is_cancelled() || work >= env.control.budget {
                 break;
             }
-            if !row.cols.contains(&col_slot) {
+            if !row.has_col(col_slot) {
                 continue;
             }
             work = work.saturating_add(1);
@@ -258,12 +304,10 @@ pub fn separate(
             if new_slack >= 1.0 - SLACK_TOL {
                 continue;
             }
-            xor_sets(&mut row.cols, &pivot.cols);
-            xor_sets(&mut row.bases, &pivot.bases);
-            row.rhs_parity.toggle(pivot.rhs_parity);
+            row.xor_with(&pivot);
             row.slack = new_slack;
-            if row.cols.is_empty() && row.rhs_parity == RhsParity::Odd {
-                let set: Vec<usize> = row.bases.iter().copied().collect();
+            if row.cols_empty() && row.rhs_parity == RhsParity::Odd {
+                let set = row.extract_base_set();
                 if seen_sets.insert(set.clone()) {
                     candidate_sets.push(set);
                     if candidate_sets.len() >= MAX_SETS {
@@ -282,20 +326,12 @@ pub fn separate(
         if work >= env.control.budget {
             break;
         }
-        if let Some(cut) = build_zerohalf_cut(env, &usable_bases, &shifts, &set, &mut work) {
+        if let Some(cut) = build_zerohalf_cut(env, bases, &usable_bases, &shifts, &set, &mut work) {
             cuts.push(cut);
         }
     }
 
     separate::SeparationResult::completed(cuts, work)
-}
-
-fn xor_sets(dst: &mut BTreeSet<usize>, src: &BTreeSet<usize>) {
-    for &item in src {
-        if !dst.remove(&item) {
-            dst.insert(item);
-        }
-    }
 }
 
 fn collect_shifts(
@@ -333,6 +369,7 @@ fn collect_shifts(
 
 fn build_zerohalf_cut(
     env: &separate::SeparationEnv<'_>,
+    all_bases: &[separate::BaseInequality],
     bases: &[&separate::BaseInequality],
     shifts: &BTreeMap<model_col::Id, (separate::Shift, f64)>,
     set: &[usize],
@@ -370,13 +407,10 @@ fn build_zerohalf_cut(
             continue;
         }
         let &(shift, _) = shifts.get(&col)?;
-        // Shift parity so `(coeff - 1) * x + ...` or `(coeff + 1) * x` becomes even!
-        // Specifically: add `x~ >= 0` once:
-        // - Lower(lo): `x - lo >= 0 => -x <= -lo`, adding `1 * (-x <= -lo)` adjusts coeff by -1 and upper by -lo.
-        // - Upper(hi): `hi - x >= 0 => x <= hi`, adding `1 * (x <= hi)` adjusts coeff by +1 and upper by +hi.
+        // Add `x~ >= 0` once to align parity before dividing by 2.
         let (adj_coeff, adj_rhs) = match shift {
-            separate::Shift::Lower(lo) => (coeff.checked_sub(1)?, i128::from(lo).checked_neg()?),
-            separate::Shift::Upper(hi) => (coeff.checked_add(1)?, i128::from(hi)),
+            separate::Shift::Lower(lo) => coeff.checked_sub(1).zip(i128::from(lo).checked_neg())?,
+            separate::Shift::Upper(hi) => coeff.checked_add(1).zip(Some(i128::from(hi)))?,
         };
         final_upper = final_upper.checked_add(adj_rhs)?;
         col_premises.push((shift.premise(col), 1_i128));
@@ -399,13 +433,155 @@ fn build_zerohalf_cut(
             cut::RoundMode::IntegerRounded,
         ),
     );
-    let cut = deriv.into_cut(
+    let cut = separate::finalize_cut_with_fallback(
+        &deriv,
         cut::SeparatorSlot::ZeroHalf,
-        env.model.problem,
-        env.relaxation.col_sides,
+        env,
+        all_bases,
         proof,
     )?;
     let eff = cut.efficacy(env.relaxation.point);
 
     (eff.is_finite() && eff >= MIN_EFFICACY).then_some(cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level, row};
+    use milp_lp::node as lp_node;
+    use milp_lp::structure;
+
+    use crate::{cut, separate};
+
+    fn run_zerohalf(pb: builder::Builder, point: &[f64]) -> Vec<cut::Cut> {
+        let prob = pb.build();
+        let col_sides = prob
+            .columns()
+            .iter()
+            .map(|(_, col)| {
+                lp_node::view::BoundSides::new(
+                    col.bounds(),
+                    lp_node::view::SideAuthority::Exact,
+                    lp_node::view::SideAuthority::Exact,
+                )
+            })
+            .collect::<Vec<_>>();
+        let row_sides = prob
+            .rows()
+            .iter()
+            .map(|(_, row_ref)| {
+                let (lo, hi) = row_ref.bounds();
+                let lo_auth = if lo.is_some() {
+                    lp_node::view::SideAuthority::Exact
+                } else {
+                    lp_node::view::SideAuthority::Steering
+                };
+                let hi_auth = if hi.is_some() {
+                    lp_node::view::SideAuthority::Exact
+                } else {
+                    lp_node::view::SideAuthority::Steering
+                };
+                lp_node::view::BoundSides::new(
+                    domain::Bounds::new(
+                        lo.unwrap_or(-domain::BOUND_LIMIT),
+                        hi.unwrap_or(domain::BOUND_LIMIT),
+                    )
+                    .unwrap(),
+                    lo_auth,
+                    hi_auth,
+                )
+            })
+            .collect::<Vec<_>>();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let stores = structure::Structure::new();
+        let scope = separate::SeparationScope::root(prob.validity(), level::Id::new(0));
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, point),
+            scope,
+        );
+
+        super::separate(&env, &bases).cuts
+    }
+
+    #[test]
+    fn bounded_general_int_midpoint_complements_into_cut() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, 2)],
+            5,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+
+        let cuts = run_zerohalf(pb, &[3.5, 0.75]);
+        let c = cuts.first().expect("expected general-integer midpoint cut");
+        assert!(c.efficacy(&[3.5, 0.75]) > 0.1);
+        for v0 in 0..=4 {
+            for v1 in 0..=4 {
+                if v0 + 2 * v1 <= 5 {
+                    let act: i64 = c
+                        .terms()
+                        .iter()
+                        .map(|&(id, val)| val * if id == x0 { v0 } else { v1 })
+                        .sum();
+                    assert!(act <= c.upper());
+                }
+            }
+        }
+        assert_eq!(
+            c.proof().as_combined().expect("combined").round_mode,
+            cut::RoundMode::IntegerRounded
+        );
+    }
+
+    #[test]
+    fn multi_row_gf2_lu_cancels_odd_variable() {
+        let mut pb = builder::Builder::new();
+        let x0 = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = pb
+            .add_column(column::Column::bounded(0, 4, column::Integrality::Integer).unwrap())
+            .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, 1)],
+            3,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        pb.add_row(row::Row::at_most(
+            vec![(x0, 1), (x1, -1)],
+            0,
+            row::Origin::Model(row::Tag::new(1)),
+        ))
+        .unwrap();
+
+        let cuts = run_zerohalf(pb, &[1.5, 1.5]);
+        assert!(
+            cuts.iter().any(|c| c.efficacy(&[1.5, 1.5]) > 0.1),
+            "expected multi-row GF(2) elimination cut (x0 <= 1), got: {cuts:?}"
+        );
+        for v0 in 0..=4 {
+            for v1 in 0..=4 {
+                if v0 + v1 <= 3 && v0 - v1 <= 0 {
+                    for c in &cuts {
+                        let act: i64 = c
+                            .terms()
+                            .iter()
+                            .map(|&(id, val)| val * if id == x0 { v0 } else { v1 })
+                            .sum();
+                        assert!(act <= c.upper());
+                    }
+                }
+            }
+        }
+    }
 }

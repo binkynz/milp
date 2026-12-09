@@ -40,8 +40,15 @@ impl Basis {
     ) -> Basis {
         Basis {
             inverse: inverse::Inverse::new(scaling, &tolerances.pivoting, factoring),
-            workspace: workspace::Workspace::new(scaling),
-            pricing: pricing::Pricing::new((scaling.rows(), scaling.structurals()), devex, chuzr),
+            workspace: workspace::Workspace::with_wide_aspect_ratio(
+                scaling,
+                tolerances.pricing.wide_aspect_ratio,
+            ),
+            pricing: pricing::Pricing::new(
+                (scaling.rows(), scaling.structurals()),
+                (devex, chuzr),
+                tolerances.pricing.wide_aspect_ratio,
+            ),
             recompute: recompute::Recompute::new(scaling.rows()),
             fallback: fallback::Fallback::Empty,
             trust: trust::Trust::new(tolerances.acceptance.drift),
@@ -243,7 +250,10 @@ impl Basis {
     ) -> Result<iteration::Work, engine::InvariantError> {
         let factored = self.inverse.status() == inverse::Status::Factored;
         self.inverse.grow(scaling);
-        self.workspace = workspace::Workspace::new(scaling);
+        self.workspace = workspace::Workspace::with_wide_aspect_ratio(
+            scaling,
+            self.tolerances.pricing.wide_aspect_ratio,
+        );
         self.recompute.grow(scaling.rows());
         #[cfg(any(test, debug_assertions))]
         {
@@ -277,7 +287,10 @@ impl Basis {
         };
         let factored = self.inverse.status() == inverse::Status::Factored;
         self.inverse.grow(scaling);
-        self.workspace = workspace::Workspace::new(scaling);
+        self.workspace = workspace::Workspace::with_wide_aspect_ratio(
+            scaling,
+            self.tolerances.pricing.wide_aspect_ratio,
+        );
         self.recompute.grow(scaling.rows());
         #[cfg(any(test, debug_assertions))]
         {
@@ -354,6 +367,19 @@ impl Basis {
     ) -> Result<(), engine::InvariantError> {
         self.recompute
             .reprice(&mut self.inverse, scaling, state, &self.tolerances)
+    }
+
+    pub(crate) fn recompute_duals(
+        &mut self,
+        state: &mut state::State,
+        scaling: &scale::Scaling,
+    ) -> Result<recompute::Residual, engine::InvariantError> {
+        self.recompute.duals(
+            &mut self.inverse,
+            scaling,
+            state,
+            self.tolerances.feasibility.dual,
+        )
     }
 
     // The sampled solve-error test, which a factor that passed one and has not changed since

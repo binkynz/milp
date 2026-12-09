@@ -20,6 +20,10 @@ pub(super) enum ThresholdMode {
     Fixed,
 }
 
+pub(super) const SCAN_ALL: u8 = 0;
+pub(super) const SCAN_BOUNDED: u8 = 1;
+pub(super) const SCAN_ABOVE: u8 = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterSkip {
     None,
@@ -74,8 +78,26 @@ impl breakpoint::Breakpoints {
     ) -> Result<f64, engine::InvariantError> {
         self.clear();
         let mut filter = Filter::new();
-        self.scan::<false>(row, state, (direction, limits), &mut filter)?;
+        self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
         Ok(filter.hidden)
+    }
+
+    // Appends only the candidates skipped by an earlier `Fixed(threshold(min_relaxed))` scan,
+    // keeping previously collected prefixes and flips untouched.
+    pub(crate) fn collect_above(
+        &mut self,
+        row: &scattered::Scattered<slot::Var>,
+        state: &state::State,
+        direction: f64,
+        limits: ratio::Limits,
+        min_relaxed: f64,
+    ) -> Result<(), engine::InvariantError> {
+        self.prepare_tail();
+        let mut filter = Filter::new();
+        filter.min_relaxed = min_relaxed;
+        filter.thresh = breakpoint::Breakpoints::threshold(min_relaxed);
+        filter.threshold_mode = ThresholdMode::Fixed;
+        self.scan::<SCAN_ABOVE>(row, state, (direction, limits), &mut filter)
     }
 
     // Single-pass scan that skips divisions and pushes for candidates provably beyond the lowest
@@ -94,9 +116,9 @@ impl breakpoint::Breakpoints {
             || row.keys_slice().len() >= breakpoint::Breakpoints::BOUNDED_MIN_KEYS;
         if bounded {
             breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
-            self.scan::<true>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
         } else {
-            self.scan::<false>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
         }
         Ok(self.finish_bounded(filter))
     }
@@ -122,7 +144,7 @@ impl breakpoint::Breakpoints {
             filter.min_relaxed = outer;
             filter.thresh = limit;
             filter.threshold_mode = ThresholdMode::Fixed;
-            self.scan::<true>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
             let mode = if filter.skip == FilterSkip::None {
                 breakpoint::ScanMode::Complete
             } else if inner.is_finite() && outer > inner {
@@ -138,7 +160,7 @@ impl breakpoint::Breakpoints {
                 mode,
             })
         } else {
-            self.scan::<false>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
             Ok(breakpoint::Scan {
                 hidden: filter.hidden,
                 eligible: filter.eligible,
@@ -287,9 +309,9 @@ impl breakpoint::Breakpoints {
             if filter.threshold_mode == ThresholdMode::Dynamic {
                 breakpoint::Breakpoints::probe(row, state, (direction, limits), &mut filter);
             }
-            self.scan::<true>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_BOUNDED>(row, state, (direction, limits), &mut filter)?;
         } else {
-            self.scan::<false>(row, state, (direction, limits), &mut filter)?;
+            self.scan::<SCAN_ALL>(row, state, (direction, limits), &mut filter)?;
         }
         Ok(self.finish_bounded(filter))
     }
@@ -393,7 +415,7 @@ impl breakpoint::Breakpoints {
         }
     }
 
-    fn scan<const BOUNDED: bool>(
+    fn scan<const MODE: u8>(
         &mut self,
         row: &scattered::Scattered<slot::Var>,
         state: &state::State,
@@ -421,7 +443,7 @@ impl breakpoint::Breakpoints {
             }
             if fast_lower {
                 if direction > 0.0 {
-                    self.scan_dense_lower::<BOUNDED, true>(
+                    self.scan_dense_lower::<MODE, true>(
                         (
                             row_values.get(..structurals).ok_or(missing)?,
                             sides.get(..structurals).ok_or(missing)?,
@@ -431,7 +453,7 @@ impl breakpoint::Breakpoints {
                         filter,
                     )?;
                 } else {
-                    self.scan_dense_lower::<BOUNDED, false>(
+                    self.scan_dense_lower::<MODE, false>(
                         (
                             row_values.get(..structurals).ok_or(missing)?,
                             sides.get(..structurals).ok_or(missing)?,
@@ -452,7 +474,7 @@ impl breakpoint::Breakpoints {
                     if alpha == 0.0 || side == 0 {
                         continue;
                     }
-                    self.push_entry::<BOUNDED>(
+                    self.push_entry::<MODE>(
                         (slot::Var::from_slot(slot), alpha),
                         side,
                         (direction, limits),
@@ -464,14 +486,14 @@ impl breakpoint::Breakpoints {
             }
             if direction.abs() == 1.0 {
                 if direction > 0.0 {
-                    return self.scan_dense_general::<BOUNDED, true>(
+                    return self.scan_dense_general::<MODE, true>(
                         (row_values, sides),
                         (scaled, reduced, fixed),
                         limits,
                         filter,
                     );
                 }
-                return self.scan_dense_general::<BOUNDED, false>(
+                return self.scan_dense_general::<MODE, false>(
                     (row_values, sides),
                     (scaled, reduced, fixed),
                     limits,
@@ -491,7 +513,7 @@ impl breakpoint::Breakpoints {
                         if alpha == 0.0 || side == 0 {
                             continue;
                         }
-                        self.push_entry::<BOUNDED>(
+                        self.push_entry::<MODE>(
                             (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                             side,
                             (direction, limits),
@@ -506,7 +528,7 @@ impl breakpoint::Breakpoints {
                 if alpha == 0.0 || side == 0 {
                     continue;
                 }
-                self.push_entry::<BOUNDED>(
+                self.push_entry::<MODE>(
                     (slot::Var::from_slot(base.saturating_add(offset)), alpha),
                     side,
                     (direction, limits),
@@ -518,7 +540,7 @@ impl breakpoint::Breakpoints {
             let sorted = row.tracking() == scattered::Index::Listed;
             if fast_lower {
                 if direction > 0.0 {
-                    self.scan_sparse_lower::<BOUNDED, true>(
+                    self.scan_sparse_lower::<MODE, true>(
                         (row.keys_slice(), structurals, sorted),
                         (row_values, sides, scaled, reduced),
                         (direction, limits),
@@ -526,7 +548,7 @@ impl breakpoint::Breakpoints {
                         filter,
                     )?;
                 } else {
-                    self.scan_sparse_lower::<BOUNDED, false>(
+                    self.scan_sparse_lower::<MODE, false>(
                         (row.keys_slice(), structurals, sorted),
                         (row_values, sides, scaled, reduced),
                         (direction, limits),
@@ -535,7 +557,7 @@ impl breakpoint::Breakpoints {
                     )?;
                 }
             } else if direction > 0.0 {
-                self.scan_sparse_general::<BOUNDED, true>(
+                self.scan_sparse_general::<MODE, true>(
                     row.keys_slice(),
                     (row_values, sides, scaled, reduced),
                     limits,
@@ -543,7 +565,7 @@ impl breakpoint::Breakpoints {
                     filter,
                 )?;
             } else {
-                self.scan_sparse_general::<BOUNDED, false>(
+                self.scan_sparse_general::<MODE, false>(
                     row.keys_slice(),
                     (row_values, sides, scaled, reduced),
                     limits,
@@ -563,7 +585,7 @@ impl breakpoint::Breakpoints {
                 if side == 0 {
                     continue;
                 }
-                self.push_entry::<BOUNDED>(
+                self.push_entry::<MODE>(
                     (var, alpha),
                     side,
                     (direction, limits),
@@ -575,7 +597,7 @@ impl breakpoint::Breakpoints {
         Ok(())
     }
 
-    fn scan_sparse_lower<const BOUNDED: bool, const DIR_POS: bool>(
+    fn scan_sparse_lower<const MODE: u8, const DIR_POS: bool>(
         &mut self,
         (keys, structurals, sorted): (&[slot::Var], usize, bool),
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
@@ -601,7 +623,7 @@ impl breakpoint::Breakpoints {
             let alpha = *row_values.get(slot).ok_or(missing)?;
             let directed = if DIR_POS { alpha } else { -alpha };
             if directed < pivot_tol || directed.is_nan() {
-                if directed <= 0.0 || *sides.get(slot).ok_or(missing)? == 0 {
+                if MODE == SCAN_ABOVE || directed <= 0.0 || *sides.get(slot).ok_or(missing)? == 0 {
                     continue;
                 }
                 let bounds = *scaled.get(slot).ok_or(missing)?;
@@ -611,15 +633,22 @@ impl breakpoint::Breakpoints {
             if *sides.get(slot).ok_or(missing)? == 0 {
                 continue;
             }
-            eligible += 1;
+            if MODE != SCAN_ABOVE {
+                eligible += 1;
+            }
             let d = *reduced.get(slot).ok_or(missing)?;
-            if BOUNDED && d > thresh * directed {
+            if MODE == SCAN_BOUNDED && d > thresh * directed {
                 skipped = FilterSkip::SkippedSome;
+                continue;
+            }
+            if MODE == SCAN_ABOVE
+                && d.partial_cmp(&(thresh * directed)) != Some(std::cmp::Ordering::Greater)
+            {
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
             let relaxed = (d + dual_tol) / directed;
-            if BOUNDED {
+            if MODE == SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }
@@ -640,7 +669,7 @@ impl breakpoint::Breakpoints {
             if side == 0 {
                 continue;
             }
-            self.push_entry::<BOUNDED>(
+            self.push_entry::<MODE>(
                 (var, alpha),
                 side,
                 (direction, limits),
@@ -651,7 +680,7 @@ impl breakpoint::Breakpoints {
         Ok(())
     }
 
-    fn scan_sparse_general<const BOUNDED: bool, const DIR_POS: bool>(
+    fn scan_sparse_general<const MODE: u8, const DIR_POS: bool>(
         &mut self,
         keys: &[slot::Var],
         (row_values, sides, scaled, reduced): (&[f64], &[i8], &[domain::Scaled], &[f64]),
@@ -685,19 +714,29 @@ impl breakpoint::Breakpoints {
             }
             let abs_alpha = alpha.abs();
             if abs_alpha < pivot_tol || abs_alpha.is_nan() {
-                let bounds = *scaled.get(slot).ok_or(missing)?;
-                filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
+                if MODE != SCAN_ABOVE {
+                    let bounds = *scaled.get(slot).ok_or(missing)?;
+                    filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
+                }
                 continue;
             }
-            eligible += 1;
+            if MODE != SCAN_ABOVE {
+                eligible += 1;
+            }
             let &d = reduced.get(slot).ok_or(missing)?;
-            if BOUNDED && side_f * d > thresh * abs_alpha {
+            if MODE == SCAN_BOUNDED && side_f * d > thresh * abs_alpha {
                 skipped = FilterSkip::SkippedSome;
+                continue;
+            }
+            if MODE == SCAN_ABOVE
+                && (side_f * d).partial_cmp(&(thresh * abs_alpha))
+                    != Some(std::cmp::Ordering::Greater)
+            {
                 continue;
             }
             let bounds = *scaled.get(slot).ok_or(missing)?;
             let relaxed = (d + side_f * dual_tol) / directed;
-            if BOUNDED {
+            if MODE == SCAN_BOUNDED {
                 filter.seed(relaxed);
                 thresh = filter.thresh;
             }
@@ -715,7 +754,7 @@ impl breakpoint::Breakpoints {
     }
 
     #[inline]
-    pub(super) fn push_entry<const BOUNDED: bool>(
+    pub(super) fn push_entry<const MODE: u8>(
         &mut self,
         (var, alpha): (slot::Var, f64),
         side: i8,
@@ -741,19 +780,29 @@ impl breakpoint::Breakpoints {
         }
         let abs_alpha = alpha.abs();
         if !limits.admits(alpha) {
-            let bounds = *scaled.get(slot).ok_or(missing)?;
-            filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
+            if MODE != SCAN_ABOVE {
+                let bounds = *scaled.get(slot).ok_or(missing)?;
+                filter.hidden += abs_alpha * (bounds.upper - bounds.lower);
+            }
             return Ok(());
         }
-        filter.eligible += 1;
+        if MODE != SCAN_ABOVE {
+            filter.eligible += 1;
+        }
         let d = *reduced.get(slot).ok_or(missing)?;
-        if BOUNDED && side * d > filter.thresh * directed.abs() {
+        if MODE == SCAN_BOUNDED && side * d > filter.thresh * directed.abs() {
             filter.skip = FilterSkip::SkippedSome;
+            return Ok(());
+        }
+        if MODE == SCAN_ABOVE
+            && (side * d).partial_cmp(&(filter.thresh * directed.abs()))
+                != Some(std::cmp::Ordering::Greater)
+        {
             return Ok(());
         }
         let bounds = *scaled.get(slot).ok_or(missing)?;
         let relaxed = (d + side * limits.dual()) / directed;
-        if BOUNDED {
+        if MODE == SCAN_BOUNDED {
             filter.seed(relaxed);
         }
         self.candidates.push(breakpoint::Candidate {

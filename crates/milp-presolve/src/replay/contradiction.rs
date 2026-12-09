@@ -6,8 +6,9 @@ use milp_core::model::column;
 use milp_core::{clock, domain};
 
 use crate::clique::bounds;
-use crate::pass::{dominated, indicator as pass_indicator};
+use crate::pass::{dominated, indicator as pass_indicator, probe as pass_probe};
 use crate::replay::probe;
+use crate::working;
 use crate::working::{canonical, probe as working_probe, row as working_row, strengthen};
 use crate::{implied, outcome, scheduler};
 
@@ -18,6 +19,7 @@ pub(super) struct ReplayState {
     pub(super) opens: Vec<working_row::Open>,
     pub(super) kinds: Vec<column::Integrality>,
     pub(super) cliques: probe::ReplayCliqueIndex,
+    pub(super) indicators: Vec<working::WorkingIndicator>,
 }
 
 pub(super) fn verify_contradiction(
@@ -118,6 +120,20 @@ pub(super) fn verify_contradiction(
                 ) {
                     return true;
                 }
+            }
+            if pass_probe::replay_verify_contradiction_column(
+                pass_probe::ReplayView {
+                    rows: &state.rows,
+                    by_column: &state.by_column,
+                    boxes: &state.boxes,
+                    opens: &state.opens,
+                    kinds: &state.kinds,
+                    indicators: &state.indicators,
+                },
+                &mut state.cliques,
+                *column,
+            ) {
+                return true;
             }
             false
         }

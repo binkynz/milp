@@ -417,6 +417,35 @@ impl Update {
     // magnitudes do not overflow or underflow spuriously and cancelling the two update terms
     // before adding w_i. Each write goes through the clamp so every weight stays finite and in
     // range and a NaN never reaches the floor.
+    fn use_dense_path(column: &scattered::Scattered<slot::Position>, rows: usize) -> bool {
+        column.pattern() == scattered::Pattern::Tidy
+            && (column.tracking() == scattered::Index::Lost
+                || column.count().saturating_mul(2) > rows)
+    }
+
+    #[inline]
+    fn carried_entry(&self, row: f64, weight: f64, alpha: f64, tau: f64) -> f64 {
+        let kappa = alpha / self.pivot;
+        weight + kappa * (kappa * row - 2.0 * tau)
+    }
+
+    #[inline]
+    fn devex_entry(&self, row: f64, weight: f64, alpha: f64) -> f64 {
+        let kappa = alpha / self.pivot;
+        let candidate = kappa * (kappa * row);
+        if candidate.is_finite() {
+            weight.max(candidate)
+        } else {
+            candidate
+        }
+    }
+
+    #[inline]
+    fn write_entry(weight: &mut f64, updated: f64, clamp: tally::Clamp, tally: &mut tally::Tally) {
+        tally.updated(updated, clamp.floor());
+        *weight = clamp.weight(updated, tally);
+    }
+
     fn carried(
         &self,
         weights: &mut index::Vec<slot::Position, f64>,
@@ -429,23 +458,44 @@ impl Update {
             at: "update::carried",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
+        let rows = weights.values().len();
 
-        for (position, alpha) in column.entries() {
-            if position == self.leaving {
-                continue;
+        if Self::use_dense_path(column, rows) {
+            let leaving_slot = self.leaving.slot();
+            let col_values = column.values().get(..rows).ok_or(missing)?;
+            let tau_values = tau.values().get(..rows).ok_or(missing)?;
+            let weight_values = weights.values_mut();
+            for (slot, ((weight, &alpha), &tau_value)) in weight_values
+                .iter_mut()
+                .zip(col_values)
+                .zip(tau_values)
+                .enumerate()
+            {
+                if alpha != 0.0 && slot != leaving_slot {
+                    let updated = self.carried_entry(row, *weight, alpha, tau_value);
+                    Self::write_entry(weight, updated, clamp, tally);
+                }
             }
+        } else {
+            for (position, alpha) in column.entries() {
+                if position == self.leaving {
+                    continue;
+                }
 
-            let kappa = alpha / self.pivot;
-            let tau = tau.value(position).ok_or(missing)?;
-            let weight = weights.get_mut(position).ok_or(missing)?;
-            let updated = *weight + kappa * (kappa * row - 2.0 * tau);
-            tally.updated(updated, clamp.floor());
-            *weight = clamp.weight(updated, tally);
+                let tau_value = tau.value(position).ok_or(missing)?;
+                let weight = weights.get_mut(position).ok_or(missing)?;
+                let updated = self.carried_entry(row, *weight, alpha, tau_value);
+                Self::write_entry(weight, updated, clamp, tally);
+            }
         }
 
         let updated = (row / self.pivot) / self.pivot;
-        tally.updated(updated, clamp.floor());
-        *weights.get_mut(self.leaving).ok_or(missing)? = clamp.weight(updated, tally);
+        Self::write_entry(
+            weights.get_mut(self.leaving).ok_or(missing)?,
+            updated,
+            clamp,
+            tally,
+        );
         Ok(())
     }
 
@@ -463,22 +513,28 @@ impl Update {
             at: "update::devex",
         };
         let row = *weights.get(self.leaving).ok_or(missing)?;
+        let rows = weights.values().len();
 
-        for (position, alpha) in column.entries() {
-            if position == self.leaving {
-                continue;
+        if Self::use_dense_path(column, rows) {
+            let leaving_slot = self.leaving.slot();
+            let col_values = column.values().get(..rows).ok_or(missing)?;
+            let weight_values = weights.values_mut();
+            for (slot, (weight, &alpha)) in weight_values.iter_mut().zip(col_values).enumerate() {
+                if alpha != 0.0 && slot != leaving_slot {
+                    let updated = self.devex_entry(row, *weight, alpha);
+                    Self::write_entry(weight, updated, clamp, tally);
+                }
             }
+        } else {
+            for (position, alpha) in column.entries() {
+                if position == self.leaving {
+                    continue;
+                }
 
-            let kappa = alpha / self.pivot;
-            let weight = weights.get_mut(position).ok_or(missing)?;
-            let candidate = kappa * (kappa * row);
-            let updated = if candidate.is_finite() {
-                weight.max(candidate)
-            } else {
-                candidate
-            };
-            tally.updated(updated, clamp.floor());
-            *weight = clamp.weight(updated, tally);
+                let weight = weights.get_mut(position).ok_or(missing)?;
+                let updated = self.devex_entry(row, *weight, alpha);
+                Self::write_entry(weight, updated, clamp, tally);
+            }
         }
 
         let leaving = (row / self.pivot) / self.pivot;
@@ -487,8 +543,12 @@ impl Update {
         } else {
             leaving
         };
-        tally.updated(updated, clamp.floor());
-        *weights.get_mut(self.leaving).ok_or(missing)? = clamp.weight(updated, tally);
+        Self::write_entry(
+            weights.get_mut(self.leaving).ok_or(missing)?,
+            updated,
+            clamp,
+            tally,
+        );
         Ok(())
     }
 }
@@ -1111,5 +1171,104 @@ mod tests {
             weight::Refresh::Keep
         );
         assert_eq!(devex.get(pos0).unwrap(), 0.01);
+    }
+
+    #[test]
+    fn dense_dse_and_devex_updates_match_sparse_entries_bit_for_bit() {
+        let tolerances = tolerance::Tolerances::default().pricing;
+        let rows = 16_u32;
+        let initial = [
+            2.5, 0.75, 4.0, 1.25, 9.0, 0.5, 3.5, 1.0, 6.25, 2.0, 1e-4, 8.0, 1e-12, 5.5, 0.25, 7.0,
+        ];
+        let alpha_entries = [
+            (0_u32, 1.5_f64),
+            (1, -2.0),
+            (3, 0.5),
+            (4, 3.25),
+            (6, -1.75),
+            (7, 4.0),
+            (9, 1e155),
+            (11, 0.125),
+            (12, -3.5),
+            (14, 2.25),
+        ];
+        let tau_entries = [
+            (0_u32, 0.5_f64),
+            (1, 1.25),
+            (3, -0.75),
+            (4, 2.0),
+            (6, 0.125),
+            (7, -1.5),
+            (9, 0.25),
+            (12, 3.0),
+        ];
+        assert!(alpha_entries.len().saturating_mul(2) > rows as usize);
+
+        let build = |entries: &[(u32, f64)], tidy: bool| {
+            let mut vec = scattered::Scattered::new(rows);
+            for &(slot, value) in entries {
+                vec.add(
+                    slot::Position::from_slot(slot),
+                    value,
+                    scattered::Mode::Sparse,
+                )
+                .unwrap();
+            }
+            if tidy {
+                vec.tidy();
+            }
+            vec
+        };
+
+        let alpha_sparse = build(&alpha_entries, false);
+        let alpha_dense = build(&alpha_entries, true);
+        let mut alpha_lost = scattered::Scattered::new(rows);
+        {
+            let values = alpha_lost.begin_dense_only_tidy();
+            for &(slot, value) in &alpha_entries {
+                *values.get_mut(slot as usize).unwrap() = value;
+            }
+        }
+        alpha_lost.finish_dense_only_tidy(alpha_entries.len());
+
+        let tau_dense = build(&tau_entries, true);
+        let pivot = slot::Position::from_slot(3);
+        let update = weight::Update::new(pivot, -0.5);
+
+        for mode in [pricing::Mode::Dse, pricing::Mode::Devex] {
+            let mut w_sparse = weight::Weights::new((rows, 0), mode);
+            let mut w_dense = weight::Weights::new((rows, 0), mode);
+            let mut w_lost = weight::Weights::new((rows, 0), mode);
+            let prov = match mode {
+                pricing::Mode::Dse => weight::Provenance::Exact,
+                pricing::Mode::Devex => weight::Provenance::Reference,
+            };
+            w_sparse.restore((&initial, prov)).unwrap();
+            w_dense.restore((&initial, prov)).unwrap();
+            w_lost.restore((&initial, prov)).unwrap();
+
+            w_sparse
+                .update(update, &alpha_sparse, &tau_dense, tolerances)
+                .unwrap();
+            w_dense
+                .update(update, &alpha_dense, &tau_dense, tolerances)
+                .unwrap();
+            w_lost
+                .update(update, &alpha_lost, &tau_dense, tolerances)
+                .unwrap();
+
+            let bits = |w: &weight::Weights| {
+                w.values()
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                bits(&w_dense),
+                bits(&w_sparse),
+                "mode={mode:?} listed dense"
+            );
+            assert_eq!(bits(&w_lost), bits(&w_sparse), "mode={mode:?} lost dense");
+        }
     }
 }

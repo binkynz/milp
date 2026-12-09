@@ -8,7 +8,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use crate::dual::{basis, iteration, perturbation, ratio, recompute, trust};
+use crate::dual::{basis, cleanup, iteration, perturbation, ratio, recompute, trust};
 use crate::factor::policy;
 use crate::state::{self, domain};
 use crate::{counter, engine, scale, solve};
@@ -68,7 +68,7 @@ impl Acceptance {
         allowance: domain::Allowance,
         cancel: Option<&AtomicBool>,
     ) -> Result<Verdict, engine::InvariantError> {
-        if basis.trust().accept() == trust::Accept::Carry {
+        if self.rounds < self.limit && basis.trust().accept() == trust::Accept::Carry {
             if basis.test_factor(state, scaling)? == recompute::Residual::Within {
                 return self.carry(
                     basis,
@@ -93,6 +93,21 @@ impl Acceptance {
         if !state.costs().altered() {
             self.branch = Branch::Full;
             return Ok(Verdict::Optimal);
+        }
+
+        if self.rounds >= self.limit {
+            step.perturbation.stop();
+            state.restore_costs();
+            return Ok(
+                match cleanup::solve(basis, step, (state, scaling, counters), allowance, cancel)? {
+                    cleanup::Outcome::Optimal => {
+                        self.branch = Branch::Altered;
+                        Verdict::Optimal
+                    }
+                    cleanup::Outcome::Cancelled => Verdict::Cancelled,
+                    cleanup::Outcome::Trouble => Verdict::Trouble(solve::Trouble::Cleanup),
+                },
+            );
         }
 
         state.restore_costs();

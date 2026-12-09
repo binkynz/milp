@@ -44,6 +44,7 @@ pub(super) struct ProjectionSpec<'a> {
     pub(super) locks: &'a [(u32, u32)],
     pub(super) costs: &'a [i64],
     pub(super) blend_share_ppm: u64,
+    pub(super) ema_infeas: f64,
     pub(super) scope: PumpStageScope,
     pub(super) pivots: &'a config::PumpPivotConfig,
 }
@@ -640,6 +641,11 @@ pub(super) fn solve_projection_lp(
     let scope = spec.scope;
     let proj_pivots = adaptive_projection_pivots(problem, spec.pivots);
     let (dist_w, _, _) = blended_weights(costs, blend_share_ppm);
+    let mid_dist_w = if spec.ema_infeas > 0.25 {
+        dist_w.saturating_mul(2).max(1)
+    } else {
+        dist_w.max(1)
+    };
 
     let needs_interior = scope == PumpStageScope::AllIntegers
         && problem.columns().iter().any(|(col_id, col_def)| {
@@ -689,9 +695,9 @@ pub(super) fn solve_projection_lp(
                 .clamp(b.lower(), b.upper());
             let var = *base_lp.vars.get(col_id.slot())?;
             if t == b.lower() {
-                obj_terms.push((var, dist_w));
+                obj_terms.push((var, mid_dist_w));
             } else if t == b.upper() {
-                obj_terms.push((var, -dist_w));
+                obj_terms.push((var, -mid_dist_w));
             }
         }
         append_blended_terms(
@@ -736,9 +742,9 @@ pub(super) fn solve_projection_lp(
             .unwrap_or(b.lower())
             .clamp(b.lower(), b.upper());
         if t == b.lower() {
-            obj_terms.push((col_id, dist_w));
+            obj_terms.push((col_id, mid_dist_w));
         } else if t == b.upper() {
-            obj_terms.push((col_id, -dist_w));
+            obj_terms.push((col_id, -mid_dist_w));
         } else if let Some(Some(pair)) = interior_lp.interior_pairs.get(col_id.slot()).copied() {
             if matches!(
                 interior_lp
@@ -754,7 +760,7 @@ pub(super) fn solve_projection_lp(
                 let _ = interior_lp.lp.undo(mark);
                 return None;
             }
-            obj_terms.push((pair.dist_col, dist_w));
+            obj_terms.push((pair.dist_col, mid_dist_w));
         }
     }
 

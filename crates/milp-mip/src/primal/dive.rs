@@ -15,14 +15,14 @@ use milp_core::space::point;
 use milp_core::{clock, domain};
 use milp_lp::{basis, node as lp_node, propagation, solver, structure};
 
-use crate::config;
+use crate::config::{self, types};
 use crate::node::{self, branch, candidate, pseudocost};
 use crate::primal::{self, sprint};
 
 const RAY_EPS: f64 = 1e-6;
 pub(crate) const ROUND_PROP_BACKTRACKS: usize = 10;
 
-/// The five LP-guided variable-selection and rounding-direction diving strategies.
+/// The eight LP-guided variable-selection and rounding-direction diving strategies.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DiveStrategy {
@@ -36,22 +36,31 @@ pub enum DiveStrategy {
     Linesearch,
     /// Follow incumbent values when present, or cheapest pseudocost direction otherwise.
     Guided,
+    /// Prefer variables aligned with reduced-cost tightening and minimal slack bound room.
+    BasisRoom,
+    /// Prioritize high-conflict and high-inference variables from node history.
+    Conflict,
+    /// Dive toward the side minimizing expected pseudocost objective degradation.
+    Pseudocost,
 }
 
 impl DiveStrategy {
     /// Total number of diving strategies.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 8;
 
-    /// All five strategies in canonical rotation order.
+    /// All eight strategies in canonical rotation order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Fractional,
         Self::Coefficient,
         Self::VectorLength,
         Self::Linesearch,
         Self::Guided,
+        Self::BasisRoom,
+        Self::Conflict,
+        Self::Pseudocost,
     ];
 
-    /// Dense zero-based index (`0..5`).
+    /// Dense zero-based index (`0..8`).
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
@@ -60,6 +69,9 @@ impl DiveStrategy {
             Self::VectorLength => 2,
             Self::Linesearch => 3,
             Self::Guided => 4,
+            Self::BasisRoom => 5,
+            Self::Conflict => 6,
+            Self::Pseudocost => 7,
         }
     }
 }
@@ -267,14 +279,21 @@ impl DivingDriver {
             .cadence
             .batch
             .cap_for_columns(req.target.problem.columns().len());
-        let mut prop = propagation::activity::ActivityPropagator::with_bounds(
+        let mut prop = primal::propagator_with_structure(
             req.target.problem,
+            req.target.structure,
             &active_boxes,
         );
 
         loop {
             if frame.is_expired() || clock::CancelToken::flag_cancelled(req.control.cancel) {
-                if let Some(pt) = tail_complete(req.target.problem, &active_boxes, lp, frame) {
+                if let Some(pt) = tail_complete(
+                    req.target.problem,
+                    req.target.structure,
+                    &active_boxes,
+                    lp,
+                    frame,
+                ) {
                     return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(pt));
                 }
                 return if clock::CancelToken::flag_cancelled(req.control.cancel) {
@@ -284,11 +303,66 @@ impl DivingDriver {
                 };
             }
 
-            let Some(iter) = lp.iterate() else {
-                return DiveOutcome::NoPoint;
+            let (primals, frac_basic) = {
+                let Some(iter) = lp.iterate() else {
+                    return DiveOutcome::NoPoint;
+                };
+                let primals = iter.col_values();
+                let frac_basic: Option<Vec<(column::Id, bool)>> = if req.target.strategy
+                    == DiveStrategy::BasisRoom
+                {
+                    Some(
+                        req.target
+                            .problem
+                            .columns()
+                            .iter()
+                            .filter_map(|(id, col)| {
+                                if col.integrality() != column::Integrality::Integer
+                                    || active_boxes
+                                        .get(id.slot())
+                                        .copied()
+                                        .is_none_or(domain::Bounds::is_fixed)
+                                {
+                                    return None;
+                                }
+                                let v = primals.get(id.slot()).copied().unwrap_or(0.0);
+                                if !v.is_finite() || (v - v.round()).abs() <= node::INTEGRALITY_EPS
+                                {
+                                    return None;
+                                }
+                                Some((
+                                    id,
+                                    iter.col_status(id) == Some(basis::VarBasisStatus::Basic),
+                                ))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                (primals, frac_basic)
             };
-            let primals = iter.col_values();
-            let picks = pick_dive_candidates(req, &active_boxes, &primals, &costs, &degrees);
+            let basis_hint: Option<Vec<(column::Id, bool, f64)>> = frac_basic.map(|entries| {
+                if let Some(tab) = lp.tableau() {
+                    entries
+                        .into_iter()
+                        .map(|(id, is_basic)| (id, is_basic, tab.reduced_cost(id).unwrap_or(0.0)))
+                        .collect()
+                } else {
+                    entries
+                        .into_iter()
+                        .map(|(id, is_basic)| (id, is_basic, 0.0))
+                        .collect()
+                }
+            });
+            let picks = pick_dive_candidates(
+                req,
+                &active_boxes,
+                &primals,
+                &costs,
+                &degrees,
+                basis_hint.as_deref(),
+            );
 
             if picks.is_empty() {
                 let int_vals: Vec<i64> = req
@@ -377,9 +451,13 @@ impl DivingDriver {
                             break;
                         }
                         Ok(lp_node::NodeOutcome::Unsolved { .. }) => {
-                            if let Some(pt) =
-                                tail_complete(req.target.problem, &active_boxes, lp, frame)
-                            {
+                            if let Some(pt) = tail_complete(
+                                req.target.problem,
+                                req.target.structure,
+                                &active_boxes,
+                                lp,
+                                frame,
+                            ) {
                                 return DiveOutcome::Candidate(
                                     candidate::CandidatePoint::ReducedIntegral(pt),
                                 );
@@ -406,7 +484,13 @@ impl DivingDriver {
                 continue;
             }
             if backtracks >= max_backtracks {
-                if let Some(pt) = tail_complete(req.target.problem, &active_boxes, lp, frame) {
+                if let Some(pt) = tail_complete(
+                    req.target.problem,
+                    req.target.structure,
+                    &active_boxes,
+                    lp,
+                    frame,
+                ) {
                     return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(pt));
                 }
                 return DiveOutcome::NoPoint;
@@ -437,7 +521,13 @@ impl DivingDriver {
                 lp_req.cutoff = req.hints.cutoff;
                 let alt_res = lp.solve_with_cancel(lp_req, frame.clock_mut(), req.control.cancel);
                 if !matches!(alt_res, Ok(lp_node::NodeOutcome::Optimal { .. })) {
-                    if let Some(pt) = tail_complete(req.target.problem, &active_boxes, lp, frame) {
+                    if let Some(pt) = tail_complete(
+                        req.target.problem,
+                        req.target.structure,
+                        &active_boxes,
+                        lp,
+                        frame,
+                    ) {
                         return DiveOutcome::Candidate(candidate::CandidatePoint::ReducedIntegral(
                             pt,
                         ));
@@ -461,6 +551,7 @@ fn pick_dive_candidates(
     primals: &[f64],
     costs: &[i64],
     degrees: &[u32],
+    basis_hint: Option<&[(column::Id, bool, f64)]>,
 ) -> Vec<(column::Id, pseudocost::BranchDirection, i64)> {
     let mut scored: Vec<(f64, u32, f64, column::Id, pseudocost::BranchDirection, i64)> = Vec::new();
     for (col_id, col_def) in req.target.problem.columns().iter() {
@@ -604,6 +695,81 @@ fn pick_dive_candidates(
                     (closer_dir, normalize_zero(min_frac), 0, 0.0)
                 }
             }
+            DiveStrategy::BasisRoom => {
+                let (is_basic, rc) = basis_hint
+                    .and_then(|entries| {
+                        entries
+                            .binary_search_by_key(&col_id, |&(c, _, _)| c)
+                            .ok()
+                            .and_then(|idx| entries.get(idx).copied())
+                    })
+                    .map_or((false, 0.0), |(_, b_flag, rc_v)| {
+                        (b_flag, if rc_v.is_finite() { rc_v } else { 0.0 })
+                    });
+                let (dir, move_dist, rc_pen) = if rc > RAY_EPS {
+                    (pseudocost::BranchDirection::Down, d_down, rc * d_down)
+                } else if rc < -RAY_EPS {
+                    (pseudocost::BranchDirection::Up, d_up, (-rc) * d_up)
+                } else {
+                    (closer_dir, min_frac, 0.0)
+                };
+                let span = b
+                    .upper()
+                    .saturating_sub(b.lower())
+                    .max(1)
+                    .to_f64()
+                    .unwrap_or(1.0);
+                let room_ratio = move_dist / span;
+                let basic_tier = u32::from(!is_basic);
+                (
+                    dir,
+                    normalize_zero(rc_pen + 1e-3 * room_ratio),
+                    basic_tier,
+                    normalize_zero(min_frac),
+                )
+            }
+            DiveStrategy::Conflict => {
+                if let Some(pc) = req.hints.pseudocosts {
+                    let h_score = pc.hybrid_score(
+                        col_id,
+                        0.0,
+                        0.0,
+                        d_down,
+                        d_up,
+                        types::HybridBranchMode::Always,
+                    );
+                    let lc =
+                        req.target
+                            .structure
+                            .locks
+                            .counts(col_id, req.target.active_level, None);
+                    let dir = if lc.down < lc.up {
+                        pseudocost::BranchDirection::Down
+                    } else if lc.up < lc.down {
+                        pseudocost::BranchDirection::Up
+                    } else {
+                        closer_dir
+                    };
+                    (dir, normalize_zero(-h_score), 0, normalize_zero(min_frac))
+                } else {
+                    (closer_dir, normalize_zero(min_frac), 0, 0.0)
+                }
+            }
+            DiveStrategy::Pseudocost => {
+                if let Some(pc) = req.hints.pseudocosts {
+                    let ed = pc.estimate(col_id, pseudocost::BranchDirection::Down, d_down);
+                    let eu = pc.estimate(col_id, pseudocost::BranchDirection::Up, d_up);
+                    let (dir, best_est, alt_est) = if ed <= eu {
+                        (pseudocost::BranchDirection::Down, ed, eu)
+                    } else {
+                        (pseudocost::BranchDirection::Up, eu, ed)
+                    };
+                    let ratio = best_est / (1.0 + alt_est);
+                    (dir, normalize_zero(ratio), 0, normalize_zero(min_frac))
+                } else {
+                    (closer_dir, normalize_zero(min_frac), 0, 0.0)
+                }
+            }
         };
 
         scored.push((primary, sec_u32, tert, col_id, dir, cand.below));
@@ -617,7 +783,7 @@ fn pick_dive_candidates(
             },
             ..*req
         };
-        return pick_dive_candidates(&fallback_req, boxes, primals, costs, degrees);
+        return pick_dive_candidates(&fallback_req, boxes, primals, costs, degrees, None);
     }
 
     scored.sort_by(|a, b| {
@@ -687,12 +853,13 @@ fn sync_prop_into_lp(
 
 fn tail_complete(
     problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
     boxes: &[domain::Bounds],
     lp: &lp_node::NodeLp,
     frame: &mut clock::ClockFrame<'_>,
 ) -> Option<point::Point> {
     let lp_vals = lp.iterate().map(|it| it.col_values()).unwrap_or_default();
-    let vals = sprint::round_with_propagation(problem, boxes, &lp_vals, frame);
+    let vals = sprint::round_with_propagation(problem, structure_store, boxes, &lp_vals, frame);
     if primal::count_pure_int_violations(problem, &vals) == 0 {
         Some(point::Point::new(vals))
     } else {

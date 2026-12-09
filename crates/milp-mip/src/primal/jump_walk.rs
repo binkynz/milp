@@ -5,6 +5,8 @@
 //! - Bo Luteberget, Giorgio Sartor (2023). Feasibility jump: An LP-free Lagrangian MIP heuristic.
 //!   Mathematical Programming Computation 15(2):365-388.
 
+use std::sync::atomic::AtomicBool;
+
 use milp_core::model::column;
 use milp_core::space::point;
 use milp_core::{clock, domain};
@@ -633,6 +635,18 @@ pub(crate) fn run_jump_walk(
         }
     }
 
+    if best_viols > 0 && !frame.is_expired() && !clock::CancelToken::flag_cancelled(cancel) {
+        let mut two_opt_target = TwoOptTarget {
+            inc_rows: &mut inc_rows,
+            scores: &scores,
+            base_boxes: &base_boxes,
+            values: &mut values,
+            best_viols: &mut best_viols,
+            best_values: &mut best_values,
+        };
+        repair_coupled_equality_two_opt(&mut two_opt_target, frame, cancel);
+    }
+
     if clock::CancelToken::flag_cancelled(cancel) {
         return primal::LpFreeOutcome::Cancelled;
     }
@@ -642,5 +656,227 @@ pub(crate) fn run_jump_walk(
         ))
     } else {
         primal::LpFreeOutcome::NoPoint
+    }
+}
+
+const TWO_OPT_MAX_VIOLS: usize = 16;
+const TWO_OPT_MAX_BROKEN_ROWS: usize = 8;
+const TWO_OPT_MAX_CANDS: usize = 16;
+const TWO_OPT_MAX_PARTNER_ROWS: usize = 4;
+const TWO_OPT_MAX_PARTNER_TERMS: usize = 16;
+const TWO_OPT_MAX_ROUNDS: usize = 4;
+const TWO_OPT_MAX_EVALS: usize = 128;
+
+struct TwoOptTarget<'a> {
+    inc_rows: &'a mut row_eval::IncrementalRows,
+    scores: &'a JumpScores,
+    base_boxes: &'a [domain::Bounds],
+    values: &'a mut [i64],
+    best_viols: &'a mut usize,
+    best_values: &'a mut Vec<i64>,
+}
+
+fn step_toward_row_feas(
+    inc_rows: &row_eval::IncrementalRows,
+    row_idx: usize,
+    cur: i64,
+    coeff: i64,
+    box_b: domain::Bounds,
+) -> Option<i64> {
+    if coeff == 0 || box_b.is_fixed() {
+        return None;
+    }
+    let act = inc_rows.activity_at(row_idx);
+    let (lo, hi) = inc_rows.bounds_at(row_idx);
+    let c128 = i128::from(coeff);
+    let abs_c = c128.abs();
+    let delta: i128 = if let Some(l) = lo
+        && act < l
+    {
+        let step = (l - act).saturating_add(abs_c - 1) / abs_c;
+        let step = step.max(1);
+        if c128 > 0 { step } else { -step }
+    } else if let Some(h) = hi
+        && act > h
+    {
+        let step = (act - h).saturating_add(abs_c - 1) / abs_c;
+        let step = step.max(1);
+        if c128 > 0 { -step } else { step }
+    } else {
+        return None;
+    };
+    let next = i128::from(cur)
+        .saturating_add(delta)
+        .clamp(i128::from(box_b.lower()), i128::from(box_b.upper()));
+    let next_i64 = i64::try_from(next).ok()?;
+    (next_i64 != cur).then_some(next_i64)
+}
+
+fn repair_coupled_equality_two_opt(
+    target: &mut TwoOptTarget<'_>,
+    frame: &mut clock::ClockFrame<'_>,
+    cancel: Option<&AtomicBool>,
+) {
+    if *target.best_viols == 0 || *target.best_viols > TWO_OPT_MAX_VIOLS {
+        return;
+    }
+    for (slot, &bv) in target.best_values.iter().enumerate() {
+        if target.values.get(slot).copied() != Some(bv) {
+            target.inc_rows.apply_move(target.values, slot, bv);
+        }
+    }
+    let synced_viols = target.inc_rows.viol_count();
+    if synced_viols == 0 {
+        *target.best_viols = 0;
+        return;
+    }
+    *target.best_viols = synced_viols;
+
+    let mut cur_penalty = target.inc_rows.penalty();
+    let mut evals = 0_usize;
+    let mut reads = 0_u64;
+
+    for _round in 0..TWO_OPT_MAX_ROUNDS {
+        if *target.best_viols == 0
+            || evals >= TWO_OPT_MAX_EVALS
+            || frame.is_expired()
+            || clock::CancelToken::flag_cancelled(cancel)
+        {
+            break;
+        }
+        let mut cands: Vec<(usize, i64, i64)> = Vec::new();
+        for &r_brk in target
+            .inc_rows
+            .broken_rows()
+            .iter()
+            .take(TWO_OPT_MAX_BROKEN_ROWS)
+        {
+            let Some(terms) = target.inc_rows.row_cols(r_brk) else {
+                continue;
+            };
+            for &(slot_a, coeff_a) in terms {
+                if cands.len() >= TWO_OPT_MAX_CANDS {
+                    break;
+                }
+                if target.scores.movable.get(slot_a).copied() != Some(Movability::Movable)
+                    || cands.iter().any(|&(s, _, _)| s == slot_a)
+                {
+                    continue;
+                }
+                let Some(box_a) = target.base_boxes.get(slot_a).copied() else {
+                    continue;
+                };
+                let Some(orig_a) = target.values.get(slot_a).copied() else {
+                    continue;
+                };
+                if let Some(cand_a) =
+                    step_toward_row_feas(target.inc_rows, r_brk, orig_a, coeff_a, box_a)
+                {
+                    cands.push((slot_a, orig_a, cand_a));
+                }
+            }
+            if cands.len() >= TWO_OPT_MAX_CANDS {
+                break;
+            }
+        }
+        if cands.is_empty() {
+            break;
+        }
+
+        let mut improved = false;
+        for (slot_a, orig_a, cand_a) in cands {
+            if evals >= TWO_OPT_MAX_EVALS
+                || frame.is_expired()
+                || clock::CancelToken::flag_cancelled(cancel)
+            {
+                break;
+            }
+            target.inc_rows.apply_move(target.values, slot_a, cand_a);
+            evals = evals.saturating_add(1);
+            reads = reads.saturating_add(
+                u64::try_from(target.inc_rows.col_rows(slot_a).map_or(1, |a| a.len())).unwrap_or(1),
+            );
+            if target.inc_rows.viol_count() == 0 {
+                *target.best_viols = 0;
+                *target.best_values = target.values.to_vec();
+                improved = true;
+                break;
+            }
+
+            let partner_rows: Vec<usize> = target
+                .inc_rows
+                .broken_rows()
+                .iter()
+                .copied()
+                .take(TWO_OPT_MAX_PARTNER_ROWS)
+                .collect();
+            let mut accepted_pair = false;
+            for pass in 0..2 {
+                if accepted_pair || evals >= TWO_OPT_MAX_EVALS {
+                    break;
+                }
+                for &r2 in &partner_rows {
+                    let b2 = target.inc_rows.bounds_at(r2);
+                    let is_eq = b2.0.is_some() && b2.0 == b2.1;
+                    if (pass == 0) != is_eq {
+                        continue;
+                    }
+                    let Some(terms2) = target.inc_rows.row_cols(r2) else {
+                        continue;
+                    };
+                    for &(slot_b, coeff_b) in terms2.iter().take(TWO_OPT_MAX_PARTNER_TERMS) {
+                        if evals >= TWO_OPT_MAX_EVALS {
+                            break;
+                        }
+                        if slot_b == slot_a
+                            || target.scores.movable.get(slot_b).copied()
+                                != Some(Movability::Movable)
+                        {
+                            continue;
+                        }
+                        let Some(box_b) = target.base_boxes.get(slot_b).copied() else {
+                            continue;
+                        };
+                        let Some(cur_b) = target.values.get(slot_b).copied() else {
+                            continue;
+                        };
+                        let Some(cand_b) =
+                            step_toward_row_feas(target.inc_rows, r2, cur_b, coeff_b, box_b)
+                        else {
+                            continue;
+                        };
+                        let (next_v, next_p, deg_b) =
+                            target.inc_rows.eval_move(slot_b, cur_b, cand_b);
+                        evals = evals.saturating_add(1);
+                        reads = reads.saturating_add(deg_b.max(1));
+                        if next_v < *target.best_viols
+                            || (next_v == *target.best_viols && next_p < cur_penalty)
+                        {
+                            target.inc_rows.apply_move(target.values, slot_b, cand_b);
+                            *target.best_viols = next_v;
+                            *target.best_values = target.values.to_vec();
+                            cur_penalty = target.inc_rows.penalty();
+                            accepted_pair = true;
+                            improved = true;
+                            break;
+                        }
+                    }
+                    if accepted_pair {
+                        break;
+                    }
+                }
+            }
+            if accepted_pair {
+                break;
+            }
+            target.inc_rows.apply_move(target.values, slot_a, orig_a);
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    if reads > 0 {
+        frame.record(clock::CounterFamily::Polish, reads);
     }
 }

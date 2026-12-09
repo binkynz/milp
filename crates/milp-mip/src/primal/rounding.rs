@@ -94,7 +94,7 @@ impl Rounding {
         let cancel = req.cancel;
         let base_boxes = primal::active_bounds_vec(problem, bounds);
         let costs = primal::level_costs(problem, active_level);
-        let mut prop = propagation::activity::ActivityPropagator::with_bounds(problem, &base_boxes);
+        let mut prop = primal::propagator_with_structure(problem, structure_store, &base_boxes);
 
         let mut int_cols: Vec<(f64, column::Id)> = Vec::new();
         for (col_id, col_def) in problem.columns().iter() {

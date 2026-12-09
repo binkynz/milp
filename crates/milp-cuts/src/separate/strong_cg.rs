@@ -246,14 +246,28 @@ impl PureRow {
         })
     }
 
-    fn strengthen(&self, env: &separate::SeparationEnv<'_>, divisor: i128) -> Option<cut::Cut> {
+    fn strengthen(
+        &self,
+        env: &separate::SeparationEnv<'_>,
+        bases: &[separate::BaseInequality],
+        divisor: i128,
+    ) -> Option<cut::Cut> {
         if divisor <= 1 {
             return None;
         }
         let cfg = env.control.settings.strong_cg;
         let frac_window_denom = i128::from(cfg.remainder_denom.get());
         let min_eff = cfg.min_efficacy.approximate();
-        let max_dyn = u128::from(cfg.max_dynamism.get());
+        let base_max_dyn = u128::from(cfg.max_dynamism.get());
+        let is_derived = self
+            .row_premises
+            .iter()
+            .any(|(rp, _)| matches!(rp, cut::RowPremise::Cut { .. }));
+        let max_dyn = if is_derived {
+            (base_max_dyn / 10).max(1_000)
+        } else {
+            base_max_dyn
+        };
 
         let mut shifted = Vec::with_capacity(self.integers.len());
         let mut upper = self.upper;
@@ -328,10 +342,11 @@ impl PureRow {
                 cut::RoundMode::IntegerRounded,
             ),
         );
-        let cut = deriv.into_cut(
+        let cut = separate::finalize_cut_with_fallback(
+            &deriv,
             cut::SeparatorSlot::StrongCg,
-            env.model.problem,
-            env.relaxation.col_sides,
+            env,
+            bases,
             proof,
         )?;
         let dyn_ok = cut.dynamism().is_some_and(|d| d <= max_dyn);
@@ -453,7 +468,7 @@ pub fn separate(
             break;
         }
         if let Some(row) = PureRow::from_base(env, bases, base)
-            && let Some(cut) = separate_pure_row(env, &row)
+            && let Some(cut) = separate_pure_row(env, bases, &row)
         {
             work = work.saturating_add(u64::try_from(len).unwrap_or(0).saturating_mul(48));
             cuts.push(cut);
@@ -465,31 +480,21 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-fn separate_pure_row(env: &separate::SeparationEnv<'_>, row: &PureRow) -> Option<cut::Cut> {
+fn separate_pure_row(
+    env: &separate::SeparationEnv<'_>,
+    bases: &[separate::BaseInequality],
+    row: &PureRow,
+) -> Option<cut::Cut> {
     let cfg = env.control.settings.strong_cg;
     let max_divisors = cfg.max_divisors.as_usize();
     let max_complements = cfg.max_complements.as_usize();
     let min_eff = cfg.min_efficacy.approximate();
 
-    let mut divisors: Vec<i128> = row
-        .integers
-        .iter()
-        .filter(|v| v.interior())
-        .map(|v| v.coeff.abs())
-        .filter(|&a| a > 1)
-        .collect();
-    divisors.sort_unstable_by(|l, r| r.cmp(l));
-    divisors.dedup();
+    let divisors = sample_quantile_divisors(row, max_divisors);
 
     let (best_divisor, mut best_cut) = divisors
         .into_iter()
-        .take(max_divisors)
-        .flat_map(|d| {
-            [1_i128, 2, 4, 8]
-                .into_iter()
-                .filter_map(move |m| d.checked_mul(m))
-        })
-        .filter_map(|d| Some((d, row.strengthen(env, d)?)))
+        .filter_map(|d| Some((d, row.strengthen(env, bases, d)?)))
         .max_by(|l, r| {
             l.1.efficacy(env.relaxation.point)
                 .total_cmp(&r.1.efficacy(env.relaxation.point))
@@ -511,7 +516,7 @@ fn separate_pure_row(env: &separate::SeparationEnv<'_>, row: &PureRow) -> Option
     let mut current = row.clone();
     for cand in comp_cands.into_iter().take(max_complements) {
         if let Some(flipped) = current.complemented(cand.col)
-            && let Some(cand_cut) = flipped.strengthen(env, best_divisor)
+            && let Some(cand_cut) = flipped.strengthen(env, bases, best_divisor)
             && cand_cut.efficacy(env.relaxation.point) > best_cut.efficacy(env.relaxation.point)
         {
             current = flipped;
@@ -521,6 +526,52 @@ fn separate_pure_row(env: &separate::SeparationEnv<'_>, row: &PureRow) -> Option
 
     (best_cut.efficacy(env.relaxation.point).cmp_opt(min_eff) == Ordering::Greater)
         .then_some(best_cut)
+}
+
+fn sample_quantile_divisors(row: &PureRow, max_divisors: usize) -> Vec<i128> {
+    if max_divisors == 0 {
+        return Vec::new();
+    }
+    let mut raw: Vec<i128> = row
+        .integers
+        .iter()
+        .filter(|v| v.interior())
+        .map(|v| v.coeff.abs())
+        .filter(|&a| a > 1)
+        .collect();
+    raw.sort_unstable_by(|l, r| r.cmp(l));
+    raw.dedup();
+
+    let sampled: Vec<i128> = if raw.len() > max_divisors {
+        if max_divisors == 1 {
+            raw.into_iter().take(1).collect()
+        } else {
+            let n = raw.len();
+            let mut out = Vec::with_capacity(max_divisors);
+            for i in 0..max_divisors {
+                let idx = (i * (n - 1)) / (max_divisors - 1);
+                if let Some(&val) = raw.get(idx) {
+                    out.push(val);
+                }
+            }
+            out.dedup();
+            out
+        }
+    } else {
+        raw
+    };
+
+    let mut expanded = Vec::with_capacity(sampled.len().saturating_mul(4));
+    for d in sampled {
+        for mult in [1_i128, 2, 4, 8] {
+            if let Some(m) = d.checked_mul(mult) {
+                expanded.push(m);
+            }
+        }
+    }
+    expanded.sort_unstable_by(|l, r| r.cmp(l));
+    expanded.dedup();
+    expanded
 }
 
 trait CmpFloatExt {
@@ -744,5 +795,81 @@ mod tests {
                 comb.columns
             );
         }
+    }
+
+    #[test]
+    fn strong_cg_quantile_samples_divisors_across_full_spectrum() {
+        let mut pb = builder::Builder::new();
+        let mut cols = Vec::new();
+        for _ in 0..12 {
+            cols.push(
+                pb.add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Integer).unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        // Coeffs 3, 6, 9, ..., 36 (`12` distinct magnitudes) plus rhs = 4 -> divisor 3 gives
+        // x0 + 2*x1 + ... + 12*x11 <= 1.
+        let terms: Vec<_> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from((i + 1) * 3).unwrap()))
+            .collect();
+        pb.add_row(row::Row::at_most(
+            terms,
+            4,
+            row::Origin::Model(row::Tag::new(0)),
+        ))
+        .unwrap();
+        let first_col = *cols.first().unwrap();
+        let obj = pb.objective(vec![(first_col, 1)]).unwrap();
+        let lvl = pb
+            .level(level::Level::new(
+                obj,
+                0,
+                None,
+                level::Rule::Exact,
+                None,
+                level::Position::Last,
+            ))
+            .unwrap();
+        let prob = Arc::new(pb.build());
+        let stores = milp_lp::structure::Structure::new();
+        let col_sides = vec![
+            milp_lp::node::view::BoundSides::new(
+                milp_core::domain::Bounds::new(0, 10).unwrap(),
+                milp_lp::node::view::SideAuthority::Exact,
+                milp_lp::node::view::SideAuthority::Exact,
+            );
+            12
+        ];
+        let row_sides = vec![milp_lp::node::view::BoundSides::new(
+            milp_core::domain::Bounds::new(-milp_core::domain::BOUND_LIMIT, 4).unwrap(),
+            milp_lp::node::view::SideAuthority::Steering,
+            milp_lp::node::view::SideAuthority::Exact,
+        )];
+        let mut point = vec![0.01_f64; 12];
+        if let Some(first) = point.first_mut() {
+            *first = 1.25;
+        }
+        let mut cfg = crate::settings::CutSettings::default();
+        cfg.strong_cg.max_divisors = crate::settings::Count::new(4);
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &stores),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        )
+        .with_settings(cfg);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let pure = super::PureRow::from_base(&env, &bases, bases.first().unwrap()).unwrap();
+        let sampled = super::sample_quantile_divisors(&pure, 4);
+        assert!(sampled.contains(&3) && sampled.contains(&36));
+        let res = separate::strong_cg::separate(&env, &bases);
+        assert!(
+            res.cuts.iter().any(|c| c.efficacy(&point) > 0.03),
+            "quantile strong-CG must separate cut across sampled divisors: {:?}",
+            res.cuts
+        );
     }
 }

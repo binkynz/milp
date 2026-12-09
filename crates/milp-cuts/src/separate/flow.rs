@@ -1449,12 +1449,8 @@ fn separate_cover(
             cut::RoundMode::Exact,
         ),
     );
-    let cut = deriv.into_cut(
-        cut::SeparatorSlot::Flow,
-        env.model.problem,
-        env.relaxation.col_sides,
-        proof,
-    )?;
+    let cut =
+        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Flow, env, &[], proof)?;
     let dyn_ok = cut.dynamism().is_some_and(|d| d <= max_dyn);
     let eff = cut.efficacy(env.relaxation.point);
 

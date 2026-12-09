@@ -23,16 +23,18 @@ pub struct SubMipTarget<'a> {
     pub kind: submip::SubMipKind,
 }
 
-/// Optional primal and partial-fixing hints inside [`NeighborhoodSpec`].
+/// Optional primal, solution-pool, and partial-fixing hints inside [`NeighborhoodSpec`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SubMipHints<'a> {
-    /// Reference LP relaxation primal values (`Rins` / `Rens`).
+    /// Reference LP relaxation primal values (`Rins` / `Rens` / `Dins`).
     pub relaxed: Option<&'a [f64]>,
-    /// Reference incumbent integer values (`Rins`, `LocalBranching`, `Proximity`).
+    /// Reference incumbent integer values (`Rins`, `LocalBranching`, `Proximity`, `Dins`).
     pub incumbent: Option<&'a [i64]>,
     /// Pre-propagated partial `(column, value)` integer fixings for `Fixing`.
     pub fixed_assignments: Option<&'a [(column::Id, i64)]>,
+    /// Multi-solution integer pool (up to 4 diverse incumbents) for `Crossover` / `Dins`.
+    pub solution_pool: Option<&'a [Vec<i64>]>,
 }
 
 /// Neighborhood construction thresholds inside [`NeighborhoodSpec`].
@@ -79,6 +81,7 @@ impl<'a> NeighborhoodSpec<'a> {
                 relaxed: None,
                 incumbent: None,
                 fixed_assignments: None,
+                solution_pool: None,
             },
             params: NeighborhoodParams {
                 floor_per_mille: const { types::PerMille::const_or_zero(250) },
@@ -107,6 +110,13 @@ impl<'a> NeighborhoodSpec<'a> {
         fixed_assignments: Option<&'a [(column::Id, i64)]>,
     ) -> Self {
         self.hints.fixed_assignments = fixed_assignments;
+        self
+    }
+
+    /// Attaches up to 4 verified/seed integer solution vectors for Crossover / DINS neighborhoods.
+    #[must_use]
+    pub const fn with_solution_pool(mut self, solution_pool: Option<&'a [Vec<i64>]>) -> Self {
+        self.hints.solution_pool = solution_pool;
         self
     }
 
@@ -506,22 +516,7 @@ pub(crate) fn build_proximity(
     base_boxes: &[domain::Bounds],
 ) -> Option<problem::MipProblem> {
     let inc = spec.hints.incumbent?;
-    let target_linear = spec.params.proximity_target_linear?;
-    let lvl = spec
-        .target
-        .problem
-        .objectives()
-        .level(spec.target.active_level)?;
-    let obj = spec
-        .target
-        .problem
-        .objectives()
-        .objective(lvl.objective())?;
-    let cutoff_row = row::Row::at_most(
-        obj.terms().to_vec(),
-        target_linear,
-        row::Origin::Level(spec.target.active_level),
-    );
+    let cutoff_row = optional_linear_cutoff_row(spec, CutoffScope::Always)?;
 
     let mut dist = collect_distance_slacks(spec.target.problem, base_boxes, inc)?;
     if dist.terms.is_empty() {
@@ -536,6 +531,223 @@ pub(crate) fn build_proximity(
         &dist.extra_rows,
         Some((dist.terms, dist.ones)),
     )
+}
+
+/// Builds a Crossover neighborhood sub-MIP fixing integer variables that agree across at least
+/// two pooled solutions (`spec.hints.solution_pool`).
+pub(crate) fn build_crossover(
+    spec: &NeighborhoodSpec<'_>,
+    base_boxes: &[domain::Bounds],
+) -> Option<problem::MipProblem> {
+    let pool = spec.hints.solution_pool?;
+    if pool.len() < 2 {
+        return None;
+    }
+    let primary = pool.first()?;
+    let secondary = pool.get(1)?;
+    let mut updated = base_boxes.to_vec();
+    let mut fixed_count = 0_usize;
+    let mut total_ints = 0_usize;
+    let mut partial_agree: Vec<(usize, column::Id, i64)> = Vec::new();
+
+    for (col_id, col_def) in spec.target.problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let b = base_boxes.get(col_id.slot()).copied()?;
+        if b.is_fixed() {
+            continue;
+        }
+        total_ints = total_ints.saturating_add(1);
+        let v0 = primary
+            .get(col_id.slot())
+            .copied()
+            .unwrap_or(b.lower())
+            .clamp(b.lower(), b.upper());
+        let matches = pool
+            .iter()
+            .filter(|sol| {
+                sol.get(col_id.slot())
+                    .copied()
+                    .map(|v| v.clamp(b.lower(), b.upper()) == v0)
+                    .unwrap_or(false)
+            })
+            .count();
+        let v1 = secondary
+            .get(col_id.slot())
+            .copied()
+            .unwrap_or(v0)
+            .clamp(b.lower(), b.upper());
+        if v0 == v1 && matches == pool.len() {
+            if let Ok(fb) = domain::Bounds::fixed(v0)
+                && let Some(slot) = updated.get_mut(col_id.slot())
+            {
+                *slot = fb;
+                fixed_count = fixed_count.saturating_add(1);
+            }
+        } else {
+            partial_agree.push((pool.len().saturating_sub(matches), col_id, v0));
+        }
+    }
+
+    if total_ints <= 1 {
+        return None;
+    }
+    let target = (total_ints
+        .saturating_mul(usize::try_from(spec.params.floor_per_mille.get()).unwrap_or(0)))
+    .div_ceil(1_000)
+    .min(total_ints.saturating_sub(1));
+    if fixed_count < target {
+        partial_agree.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, col_id, v0) in partial_agree {
+            if fixed_count >= target {
+                break;
+            }
+            if let Ok(fb) = domain::Bounds::fixed(v0)
+                && let Some(slot) = updated.get_mut(col_id.slot())
+            {
+                *slot = fb;
+                fixed_count = fixed_count.saturating_add(1);
+            }
+        }
+    }
+    if fixed_count == 0 || fixed_count >= total_ints {
+        return None;
+    }
+
+    rebuild_with_bounds(spec.target.problem, &updated, &[], None)
+}
+
+/// Builds a Distance-Induced Neighborhood Search (DINS) sub-MIP fixing strongly aligned integer
+/// variables and narrowing remaining integer domains around LP relaxation, incumbent, and solution
+/// pool intervals.
+pub(crate) fn build_dins(
+    spec: &NeighborhoodSpec<'_>,
+    base_boxes: &[domain::Bounds],
+) -> Option<problem::MipProblem> {
+    let lp = spec.hints.relaxed?;
+    let inc = spec.hints.incumbent?;
+    let pool = spec.hints.solution_pool.unwrap_or(&[]);
+    let mut updated = base_boxes.to_vec();
+    let mut fixed_count = 0_usize;
+    let mut total_ints = 0_usize;
+    let mut soft_pool: Vec<(f64, column::Id, i64)> = Vec::new();
+
+    for (col_id, col_def) in spec.target.problem.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let b = base_boxes.get(col_id.slot()).copied()?;
+        if b.is_fixed() {
+            continue;
+        }
+        total_ints = total_ints.saturating_add(1);
+        let lv = lp.get(col_id.slot()).copied().unwrap_or(0.0);
+        let iv = inc
+            .get(col_id.slot())
+            .copied()
+            .unwrap_or(b.lower())
+            .clamp(b.lower(), b.upper());
+        let diff = (lv - iv.to_f64().unwrap_or(0.0)).abs();
+        let all_pool_agree = pool.is_empty()
+            || pool.iter().all(|sol| {
+                sol.get(col_id.slot())
+                    .copied()
+                    .is_some_and(|pv| pv.clamp(b.lower(), b.upper()) == iv)
+            });
+        if diff <= 0.1 && all_pool_agree {
+            if let Ok(fb) = domain::Bounds::fixed(iv)
+                && let Some(slot) = updated.get_mut(col_id.slot())
+            {
+                *slot = fb;
+                fixed_count = fixed_count.saturating_add(1);
+            }
+        } else {
+            soft_pool.push((diff, col_id, iv));
+            if !pool.is_empty() && !(b.lower() == 0 && b.upper() == 1) {
+                let mut p_min = iv;
+                let mut p_max = iv;
+                for sol in pool {
+                    if let Some(&pv) = sol.get(col_id.slot()) {
+                        let clamped = pv.clamp(b.lower(), b.upper());
+                        p_min = p_min.min(clamped);
+                        p_max = p_max.max(clamped);
+                    }
+                }
+                if p_min > b.lower() || p_max < b.upper() {
+                    let lo = p_min.saturating_sub(1).max(b.lower());
+                    let hi = p_max.saturating_add(1).min(b.upper());
+                    if lo <= hi
+                        && let Ok(nb) = domain::Bounds::new(lo, hi)
+                        && let Some(slot) = updated.get_mut(col_id.slot())
+                    {
+                        *slot = nb;
+                    }
+                }
+            }
+        }
+    }
+
+    if total_ints <= 1 {
+        return None;
+    }
+    let target = (total_ints
+        .saturating_mul(usize::try_from(spec.params.floor_per_mille.get()).unwrap_or(0)))
+    .div_ceil(1_000)
+    .min(total_ints.saturating_sub(1));
+    if fixed_count < target {
+        soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, col_id, iv) in soft_pool {
+            if fixed_count >= target {
+                break;
+            }
+            if let Ok(fb) = domain::Bounds::fixed(iv)
+                && let Some(slot) = updated.get_mut(col_id.slot())
+            {
+                *slot = fb;
+                fixed_count = fixed_count.saturating_add(1);
+            }
+        }
+    }
+    if fixed_count == 0 || fixed_count >= total_ints {
+        return None;
+    }
+
+    rebuild_with_bounds(spec.target.problem, &updated, &[], None)
+}
+
+const MAX_RINS_CUTOFF_TERMS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CutoffScope {
+    Always,
+    LastLevelOnly,
+}
+
+fn optional_linear_cutoff_row(spec: &NeighborhoodSpec<'_>, scope: CutoffScope) -> Option<row::Row> {
+    let target_linear = spec.params.proximity_target_linear?;
+    let lvl = spec
+        .target
+        .problem
+        .objectives()
+        .level(spec.target.active_level)?;
+    if scope == CutoffScope::LastLevelOnly && lvl.position() != level::Position::Last {
+        return None;
+    }
+    let obj = spec
+        .target
+        .problem
+        .objectives()
+        .objective(lvl.objective())?;
+    if scope == CutoffScope::LastLevelOnly && obj.terms().len() > MAX_RINS_CUTOFF_TERMS {
+        return None;
+    }
+
+    Some(row::Row::at_most(
+        obj.terms().to_vec(),
+        target_linear,
+        row::Origin::Level(spec.target.active_level),
+    ))
 }
 
 pub(crate) fn rebuild_with_bounds(

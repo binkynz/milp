@@ -269,6 +269,7 @@ impl RootSprint {
 
 pub(crate) fn round_with_propagation(
     problem: &problem::MipProblem,
+    structure_store: &structure::Structure,
     boxes: &[domain::Bounds],
     lp_vals: &[f64],
     frame: &mut clock::ClockFrame<'_>,
@@ -284,7 +285,7 @@ pub(crate) fn round_with_propagation(
         col: column::Id,
     }
 
-    let mut prop = propagation::activity::ActivityPropagator::with_bounds(problem, boxes);
+    let mut prop = primal::propagator_with_structure(problem, structure_store, boxes);
     let mut order: Vec<RoundingCand> = problem
         .columns()
         .iter()

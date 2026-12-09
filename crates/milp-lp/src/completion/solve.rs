@@ -92,6 +92,7 @@ pub(crate) fn run_completion(
     };
 
     let mut primary = simplex_settings::Settings::default();
+    primary.dual.crash = simplex_settings::Crash::Auto;
     primary.dual.raise = simplex_settings::Raise::Steps;
     primary.dual.devex = simplex_settings::Devex::Account;
     primary.dual.refactor = simplex_settings::Trigger::Amortised;
@@ -125,6 +126,7 @@ pub(crate) fn run_completion(
         && !clock.is_frame_expired()
     {
         let mut strict = primary;
+        strict.dual.crash = simplex_settings::Crash::Off;
         strict.perturbation = simplex_settings::Perturbation::Off;
         strict.tolerances.feasibility.primal = 1.0e-12;
         strict.tolerances.feasibility.dual = 1.0e-12;

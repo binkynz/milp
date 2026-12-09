@@ -434,7 +434,7 @@ impl Selection {
 
         self.shortlist.clear();
         let mut best: Option<Choice> = None;
-        let mut best_threshold = 0.0_f64;
+        let mut cross_best: Option<CrossBest> = None;
         let mut ordered = Order::Free;
         let collect_shortlist = examined >= Shortlist::MIN_LISTED;
         let mut top_k = std::mem::take(&mut self.shortlist.top_k);
@@ -493,32 +493,17 @@ impl Selection {
                         dropped_floor = f64::INFINITY;
                     }
                     best = Choice::better(best, position, var, (infeasibility, weight));
-                    if let Some(top) = best {
-                        best_threshold =
-                            if top.score.is_finite() && top.score >= Shortlist::SCORE_MIN {
-                                top.score * (1.0 - Shortlist::TIE_REL_EPS)
-                            } else {
-                                0.0
-                            };
-                    }
                 }
                 return Ok(true);
             }
 
-            // Guard the threshold check against subnormal scores or products where `1 - eps`
-            // or `best_threshold * weight` can round back onto or above a tying candidate.
-            let bound = best_threshold * weight;
-            let below = best.is_some() && bound >= f64::MIN_POSITIVE && sq < bound;
-            if !below {
-                best = Choice::better(best, position, var, (infeasibility, weight));
-                if let Some(top) = best {
-                    best_threshold = if top.score.is_finite() && top.score >= Shortlist::SCORE_MIN {
-                        top.score * (1.0 - Shortlist::TIE_REL_EPS)
-                    } else {
-                        0.0
-                    };
-                }
-            }
+            // For un-shortlisted lists (including `rows <= 200`), use bounded division-free
+            // cross-multiplication within `[1e-75, 1e75]`, falling back to exact `Choice::score`
+            // division only on near-ties or out-of-range magnitudes.
+            cross_best = Some(match cross_best {
+                None => CrossBest::first(position, var, infeasibility, weight, sq),
+                Some(current) => current.consider(position, var, infeasibility, weight, sq),
+            });
             Ok(true)
         });
         if let Err(err) = retain_res {
@@ -527,6 +512,9 @@ impl Selection {
             return Err(err);
         }
         self.examined = self.examined.saturating_add(examined);
+        if !collect_shortlist && best.is_none() {
+            best = cross_best.map(CrossBest::into_choice);
+        }
 
         let chosen = match ordered {
             Order::Free => {
@@ -777,6 +765,112 @@ impl Choice {
     }
 }
 
+// Running best candidate maintained by division-free cross-multiplication within `[1e-75, 1e75]`,
+// lazily evaluating exact `sq / weight` division only when magnitudes exit that safe band or a
+// challenger lands within `Shortlist::TIE_REL_EPS`.
+#[derive(Clone, Copy, Debug)]
+struct CrossBest {
+    sq: f64,
+    weight: f64,
+    score: Option<f64>,
+    leaving: pivot::Leaving,
+    tie: pivot::Tie,
+    in_band: bool,
+}
+
+impl CrossBest {
+    const MIN_MAG: f64 = 1.0e-75;
+    const MAX_MAG: f64 = 1.0e75;
+
+    #[inline]
+    fn in_safe_band(sq: f64, weight: f64) -> bool {
+        (Self::MIN_MAG..=Self::MAX_MAG).contains(&sq)
+            && (Self::MIN_MAG..=Self::MAX_MAG).contains(&weight)
+    }
+
+    #[inline]
+    fn first(
+        position: slot::Position,
+        var: slot::Var,
+        infeasibility: f64,
+        weight: f64,
+        sq: f64,
+    ) -> CrossBest {
+        CrossBest {
+            sq,
+            weight,
+            score: None,
+            leaving: pivot::Leaving {
+                position,
+                var,
+                infeasibility,
+            },
+            tie: pivot::Tie::Alone,
+            in_band: Self::in_safe_band(sq, weight),
+        }
+    }
+
+    #[inline]
+    fn consider(
+        mut self,
+        position: slot::Position,
+        var: slot::Var,
+        infeasibility: f64,
+        weight: f64,
+        sq: f64,
+    ) -> CrossBest {
+        let cand_in_band = Self::in_safe_band(sq, weight);
+        if self.in_band && cand_in_band {
+            let lhs = sq * self.weight;
+            let rhs = self.sq * weight;
+            if lhs < rhs * (1.0 - Shortlist::TIE_REL_EPS) {
+                return self;
+            }
+            if lhs > rhs * (1.0 + Shortlist::TIE_REL_EPS) {
+                return CrossBest::first(position, var, infeasibility, weight, sq);
+            }
+        }
+
+        let top_score = *self
+            .score
+            .get_or_insert_with(|| Choice::score(self.leaving.infeasibility, self.weight));
+        let score = Choice::score(infeasibility, weight);
+        let tie = if score == top_score {
+            pivot::Tie::Tied
+        } else {
+            pivot::Tie::Alone
+        };
+        let replaces = score > top_score || (score == top_score && var < self.leaving.var);
+        if !replaces {
+            self.tie = self.tie.or(tie);
+            return self;
+        }
+
+        CrossBest {
+            sq,
+            weight,
+            score: Some(score),
+            leaving: pivot::Leaving {
+                position,
+                var,
+                infeasibility,
+            },
+            tie,
+            in_band: cand_in_band,
+        }
+    }
+
+    fn into_choice(self) -> Choice {
+        Choice {
+            score: self
+                .score
+                .unwrap_or_else(|| Choice::score(self.leaving.infeasibility, self.weight)),
+            leaving: self.leaving,
+            tie: self.tie,
+        }
+    }
+}
+
 // How CHUZR's choice was ordered: whatever order rows are looked at in, or only a scan in
 // position order gives it, as when a violation is not a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -890,6 +984,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next.leaving().var, slot::Var::from_slot(2));
+    }
+
+    #[test]
+    fn cross_best_matches_choice_better_across_bands_and_near_ties() {
+        let cases = [
+            (0_u32, 3.0_f64, 1.0_f64),
+            (4, 3.0 * (1.0 - 5e-13), 1.0),
+            (2, 3.0, 1.0),
+            (5, 1.0e40, 1.0e79),
+            (1, 1.0e40, 2.0e79),
+            (6, 1.0e-40, 1.0e-79),
+            (3, 5.0, 1.0),
+        ];
+        let expected = cases.iter().fold(None, |best, &(slot, infeas, weight)| {
+            selection::Choice::better(
+                best,
+                slot::Position::from_slot(slot),
+                slot::Var::from_slot(slot),
+                (infeas, weight),
+            )
+        });
+        let actual = cases
+            .iter()
+            .fold(
+                None,
+                |best: Option<selection::CrossBest>, &(slot, infeas, weight)| {
+                    let sq = infeas * infeas;
+                    let pos = slot::Position::from_slot(slot);
+                    let var = slot::Var::from_slot(slot);
+                    Some(match best {
+                        None => selection::CrossBest::first(pos, var, infeas, weight, sq),
+                        Some(cur) => cur.consider(pos, var, infeas, weight, sq),
+                    })
+                },
+            )
+            .map(selection::CrossBest::into_choice);
+        assert_eq!(actual, expected);
     }
     #[test]
     fn chuzr_crossover_defers_small_lists_and_switches_on_measured_work() {

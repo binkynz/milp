@@ -199,4 +199,47 @@ impl<'b> Pivoting<'b> {
 
         self.inverse.update(position)
     }
+
+    pub(crate) fn ftran_column(
+        self,
+        scaling: &scale::Scaling,
+        entering: slot::Var,
+    ) -> Result<(), engine::InvariantError> {
+        self.workspace
+            .ftran_entering(self.inverse, scaling, entering)
+    }
+
+    pub(crate) fn ftran_flip(
+        self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        var: slot::Var,
+    ) -> Result<(), engine::InvariantError> {
+        self.workspace
+            .ftran_flips(self.inverse, scaling, state, &[var])
+    }
+
+    pub(crate) fn pivot_row(
+        self,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        position: slot::Position,
+    ) -> Result<(), engine::InvariantError> {
+        self.workspace.btran_unit(self.inverse, position)?;
+        self.workspace.price_indexed(scaling, state)
+    }
+
+    pub(crate) fn primal_exchange(
+        self,
+        position: slot::Position,
+        _leaving: slot::Var,
+        entering: slot::Var,
+    ) -> Result<Option<policy::Reason>, engine::InvariantError> {
+        self.fallback
+            .changed(pivot::Change::new(position, entering));
+        self.pricing.mark_unweighed();
+        self.trust.updated();
+
+        self.inverse.update(position)
+    }
 }

@@ -185,6 +185,10 @@ impl Breakpoints {
         if !self.overflow.is_empty() {
             self.candidates.append(&mut self.overflow);
         }
+        self.prepare_tail();
+    }
+
+    pub(super) fn prepare_tail(&mut self) {
         self.cursor.passes = 0;
         self.cursor.sorting = Sorting::Scanning;
         self.cursor.loose = None;

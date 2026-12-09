@@ -7,7 +7,7 @@ use milp_exact::{integer, wide};
 use crate::bound::{effort, kernel};
 use crate::engine::{self, basis};
 use crate::index::Key as _;
-use crate::model::column;
+use crate::model::{column, row};
 use crate::slot;
 
 /// An exact integral direction over structural columns in model units, reduced to lowest terms.
@@ -40,14 +40,43 @@ impl Ray {
     // from its lower side, up from its upper one. None where it is basic, the system is past the
     // exact kernel's size or 384 bits, or an entry leaves i128. It pivots and counts nothing.
     pub(crate) fn edge(engine: &engine::Engine, column: column::Id) -> Option<Ray> {
-        let model = engine.model();
         let partition = engine.state().partition();
         let entering = slot::Var::from(column);
-        let step: i64 = match basis::Status::from(partition.status(entering).ok()?) {
-            basis::Status::Lower => -1,
-            basis::Status::Upper => 1,
-            basis::Status::Basic => return None,
-        };
+        let step = outward_step(basis::Status::from(partition.status(entering).ok()?))?;
+
+        Ray::edge_along(
+            engine,
+            EdgeSource::Column {
+                var: entering,
+                id: column.get(),
+                step,
+            },
+        )
+    }
+
+    // The edge out of the basis along a row's nonbasic logical away from its active side.
+    pub(crate) fn row_edge(engine: &engine::Engine, row: row::Id) -> Option<Ray> {
+        let model = engine.model();
+        if row.get() >= model.rows() {
+            return None;
+        }
+        let partition = engine.state().partition();
+        let row_slot = slot::Row::from(row);
+        let logical = engine.scaling().logical_of(row_slot)?;
+        let step = outward_step(basis::Status::from(partition.status(logical).ok()?))?;
+
+        Ray::edge_along(
+            engine,
+            EdgeSource::Row {
+                slot: row.get(),
+                step,
+            },
+        )
+    }
+
+    fn edge_along(engine: &engine::Engine, source: EdgeSource) -> Option<Ray> {
+        let model = engine.model();
+        let partition = engine.state().partition();
 
         // The unknowns: each basic structural, by its slot among them.
         let mut unknown_of = vec![None; usize::try_from(model.columns()).ok()?];
@@ -60,8 +89,8 @@ impl Ray {
             }
         }
 
-        // One equation per row whose logical stays at its side: Σ a_ij d_j = −a_iq · step over
-        // the basic structurals j.
+        // One equation per row whose logical stays at its side: Σ a_ij d_j = rhs_i over the
+        // basic structurals j.
         let mut equations = Vec::new();
         for row in 0..model.rows() {
             let logical = engine.scaling().logical_of(slot::Row::from_slot(row))?;
@@ -71,13 +100,25 @@ impl Ray {
             let mut terms = Vec::new();
             let mut moved = 0_i64;
             for (var, value) in model.by_row().line(row)? {
-                if var == entering {
+                if let EdgeSource::Column { var: entering, .. } = source
+                    && var == entering
+                {
                     moved = value;
                 } else if let Some(Some(unknown)) = unknown_of.get(var.slot()) {
                     terms.push((*unknown, value));
                 }
             }
-            let rhs = wide::Wide::from_i128(-i128::from(moved) * i128::from(step));
+            let rhs_i128 = match source {
+                EdgeSource::Column { step, .. } => -i128::from(moved) * i128::from(step),
+                EdgeSource::Row { slot, step } => {
+                    if row == slot {
+                        i128::from(step)
+                    } else {
+                        0
+                    }
+                }
+            };
+            let rhs = wide::Wide::from_i128(rhs_i128);
             equations.push((terms, integer::Fraction::integer(rhs)));
         }
         if equations.len() != basic.len() {
@@ -91,15 +132,17 @@ impl Ray {
             u32::try_from(basic.len()).ok()?,
             (&mut allowance, &mut effort::Effort::default()),
         )?;
-        let values: Vec<(u32, integer::Fraction<wide::Wide>)> = basic
+        let mut values: Vec<(u32, integer::Fraction<wide::Wide>)> = basic
             .into_iter()
             .zip(solved)
-            .chain(std::iter::once((
-                column.get(),
-                integer::Fraction::integer(wide::Wide::from_i128(i128::from(step))),
-            )))
             .filter(|(_, value)| !value.is_zero())
             .collect();
+        if let EdgeSource::Column { id, step, .. } = source {
+            values.push((
+                id,
+                integer::Fraction::integer(wide::Wide::from_i128(i128::from(step))),
+            ));
+        }
 
         Ray::integral(values)
     }
@@ -136,5 +179,78 @@ impl Ray {
             })
             .collect::<Option<Vec<_>>>()
             .map(Ray::new)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EdgeSource {
+    Column { var: slot::Var, id: u32, step: i64 },
+    Row { slot: u32, step: i64 },
+}
+
+fn outward_step(status: basis::Status) -> Option<i64> {
+    match status {
+        basis::Status::Lower => Some(-1),
+        basis::Status::Upper => Some(1),
+        basis::Status::Basic => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::engine::{self, settings};
+    use crate::model::{builder, column, fixture, row};
+    use crate::solve;
+
+    #[test]
+    fn row_ray_extracts_exact_unbounded_direction_from_steered_row_logical() {
+        // Maximize x (minimize -x) subject to x >= 1, with upper steering stand-in x <= 100.
+        // Under Crash::Triangular, x enters the basis leaving the row logical nonbasic at its
+        // steered upper bound; View::row_ray_candidates + View::row_ray yield the unbounded ray +x.
+        let mut build = builder::Builder::new();
+        let x = build
+            .steered(
+                fixture::bounds(0, 100),
+                column::Steering {
+                    lower: column::SideRole::Owned,
+                    upper: column::SideRole::Steering,
+                },
+            )
+            .unwrap();
+        build
+            .row(fixture::terms([(x, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x, -1)])).unwrap();
+        let model = Arc::new(build.build());
+
+        let mut solver = engine::Engine::new(
+            model,
+            settings::Settings {
+                dual: settings::DualRules {
+                    crash: settings::Crash::Triangular,
+                    ..settings::DualRules::default()
+                },
+                ..settings::Settings::default()
+            },
+        );
+        let outcome = solver
+            .solve(solve::Request {
+                budget: solve::Budget {
+                    pivots: solve::Pivots::new(100),
+                },
+                cutoff: None,
+                bound: solve::Bound::Asked,
+            })
+            .unwrap();
+        let solve::Outcome::Optimal(view) = outcome else {
+            panic!("expected Optimal under steering bounds, got {outcome:?}");
+        };
+        let candidates: Vec<_> = view.row_ray_candidates().collect();
+        assert_eq!(candidates.len(), 1);
+        let (row_id, _) = *candidates.first().unwrap();
+        let ray = view.row_ray(row_id).expect("exact row ray expected");
+        assert_eq!(ray.entries(), &[(x, 1)]);
     }
 }
