@@ -10,8 +10,10 @@ zero-finite half-steered floors), and sparse/4-row-blocked dense trailing-block 
 amortised refactorization (`Trigger::Amortised`) and strictness-escalation stale-basis refresh,
 while every dual lower bound (`bound::Safe`), reduced cost (`bound::Reduced`), cutoff check,
 recession ray (`solve::ray::Ray`), and Farkas infeasibility certificate
-(`bound::certificate::Farkas`) is proved in exact 384-bit / 3,584-bit arithmetic via `milp-exact`.
-Includes exact `i128` LP presolve/postsolve (`presolve`), trailed bound tightening
+(`bound::certificate::Farkas`) is proved in exact 384-bit / 3,584-bit arithmetic via `milp-exact`,
+with `solve::Bound::{Each, Direct, Asked}` allowing direct dyadic stopped-bound evaluation
+(`Bound::Direct`) without free-column correction or wide widening passes. Includes exact `i128` LP
+presolve/postsolve (`presolve`), trailed bound tightening
 (`mark`/`tighten`/`undo`), in-place lexicographic objective switching (`activate`), cooperative
 cancellation (`solve_with_cancel`, `presolve_with_cancel`), and opaque crossover snapshots
 (`engine::crossover::EngineSnapshot`).

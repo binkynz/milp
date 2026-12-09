@@ -45,35 +45,57 @@ caller-owned bounded `ThreadPool` parallel execution available through `milp::lp
 
 - **Exact symmetry detection & breaking (`milp-lp::symmetry`):** colored bipartite automorphism
   search without floating-point tolerances, decomposing moved columns into disjoint components
-  handled exclusively via walk-consistent block `S_k` orbitopal fixing (via bounded subgroup
-  involution closure), static canonical `Omega`-lex propagation, or canonical-side
-  (`Upper`/`Lower`) dynamic orbital fixing with CSR stabilizer indexing and work-capped
-  propagation (`propagate_symmetry_with_work`).
-- **Optimal-face collapse & exact tie-breaking (`add_tie_coordinate`, `add_tie_break`):**
-  post-optimality face collapse with reduced-cost fixings, exact integer bound propagation, and
-  GCD-reduced superincreasing trailing passes (`milp-mip::solve::tie_passes`).
+  handled exclusively via walk-consistent block `S_k` orbitopal fixing (via bounded `S_k` subgroup
+  involution closure), static canonical `Omega`-lex propagation, or canonical-side (`Upper`/`Lower`)
+  dynamic orbital fixing with CSR stabilizer indexing, work-capped propagation
+  (`propagate_symmetry_with_work`), default node/depth gating
+  (`SymmetryGateMode::AnyOf { min_nodes: 16, min_depth: 4 }`), and round-based cooldown backoff.
+- **Lexicographic decomposition, optimal-face collapse & exact tie-breaking (`add_tie_coordinate`, `add_tie_break`):**
+  canonical `O(N + M + nnz)` incidence-BFS component decomposition (`milp-presolve::component`) and
+  exact `i128` enumeration for trivial integer blocks, held-row elision and GCD-reduced fractional
+  hold scaling (`milp-mip::solve::holds_apply`), `Postsolve`-aware optimal-face reduced-cost
+  fixings (`exact_optimal_face_fixings`), exact integer bound propagation, and GCD-reduced
+  superincreasing trailing passes (`milp-mip::solve::tie_passes`).
 - **9 exact cutting-plane families (`milp-cuts`):** lifted 0-1 knapsack covers (with variable
-  upper/lower bound substitution and DP-first lifting), `c-MIR`, conflict cliques and odd cycles,
-  `{0, 1/2}` zero-half, lifted flow covers, strong Chvátal–Gomory, Gomory mixed-integer,
-  implied-bound, and lift-and-project disjunctive CGLP cuts, coordinated via `CutPool` overlay
-  delta merging (`PoolDelta` / `merge_overlay_deltas`), basis-aware aging
-  (`age_and_deactivate` / `settle_post_resolve`), and cross-node `CutScheduler` synchronization.
-- **Exact `i128` presolve, postsolve & replay (`milp-presolve`):** lossless domain, clique,
-  probing, parallel-row/column, dominance, and equality reductions—including bounded non-unit
-  continuous substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`)—with
-  exact rational/scaled `Postsolve` uncrushing and independent infeasibility `Replay` verification.
-- **Multi-prime Dixon & exact linear solving (`milp-exact`):** p-adic lifting and Wang rational
-  reconstruction over `PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback, bidirectional
-  Markowitz modular LU pivoting, Hadamard-derived adaptive step ceilings, and sparse rational
+  upper/lower bound substitution, GUB-partitioned DP lifting over `Structure::gub_links` clique
+  partitions, and DP-first lifting), steered and multi-row `c-MIR` (with complementation and `f0`
+  rescue), conflict cliques and odd cycles, `{0, 1/2}` zero-half, lifted flow covers (with facility
+  VUB projection onto binary cover bases), strong Chvátal–Gomory, Gomory mixed-integer (with
+  continuous VUB substitution and dynamism-bounded relaxation), implied-bound, and
+  lift-and-project disjunctive CGLP cuts — with root-adaptive family activation
+  (`CutFamilyBoost::Adaptive`), node-to-global `Region::Global` cut lifting, 64-bit modulo `sig_mask`
+  orthogonality pre-filtering and in-place tightening in `CutPool`, copy-on-write overlay delta
+  merging (`PoolDelta` / `merge_overlay_deltas`), basis-aware aging (`age_and_deactivate` /
+  `settle_post_resolve`), and cross-node `CutScheduler` synchronization.
+- **Exact `i128` presolve, indicator reduction, GUB structure, postsolve & replay (`milp-presolve`):**
+  lossless domain, clique, generalized-upper-bound (`Structure::gub_links`), probing,
+  parallel-row/column, priority-ordered lexicographic dominance (`LexCostProfile`), marginal
+  dual-fixing, slack folding, and unpinned objective GCD grid recovery (`derive_grid`) alongside
+  native indicator resolution, big-M tightening, complementary binary-branch pairing
+  (`pass::indicator`), conservative trigger/payload locks, bounded non-unit continuous
+  substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`), exact rational/scaled
+  `Postsolve` uncrushing, and independent infeasibility/indicator/dominance `Replay` verification.
+- **Multi-prime Dixon & exact linear solving (`milp-exact`, `milp-lp`):** p-adic lifting and Wang
+  rational reconstruction over `PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback,
+  bidirectional Markowitz modular LU pivoting, Hadamard-derived adaptive step ceilings, bounded
+  multi-prime Dixon-first exact `Completion` (`DixonPolicy::AlwaysFirst`), and sparse rational
   Markowitz fallback.
-- **On-demand exact dual basis polishing (`NodeLp::exact_dual_polish`):** certifies exact rational
-  dual lower bounds near zero gap (`<= 1e-7 * max(1, |inc|)`) when uncertified bounds trail the
-  incumbent, complementing calibrated dual-simplex LU refactorization and equilibration.
+- **Primal heuristics, conflict analysis & LP relaxation integration (`milp-mip`, `milp-lp`):**
+  proportional work-anchored heuristic scheduling with failure-amortized earned allowance,
+  `is_large_mip`-gated pre-LP constructive search with wide-gap incumbent exemption
+  (`PRE_LP_WIDE_GAP_PPM = 200_000`), Balas–Carrera Lagrangian `SetCover` with 1-drop pruning
+  (post-`Breakout` root-walk fallback), 4-pass shift-and-propagate breakpoint repair,
+  general-integer `LocalBranching`/`Proximity` sub-MIPs, `O(1)` column-indexed `DomainTrail`
+  metadata with per-side symmetry taint tracking, flat CSR literal-arena `ConflictClauseStore`
+  with separate lower/upper watch lists and GUB/relaxed explanations, fractional and root-cut
+  lazy separation, root `Cutoff` basis/primal retention, `load_basis_or_adapt` basis transfer,
+  `Bound::Direct` / `BoundEvaluationPolicy::Direct` stopped-bound checks, and on-demand exact dual
+  basis polishing (`NodeLp::exact_dual_polish`).
 - **Formal & differential-oracle verification:** 5 TLC-checked TLA+ specifications under `specs/`,
   structure-aware `libFuzzer` targets, and bare-vs-maximal `differential_oracle` suites
   (`crates/milp-mip/tests/differential_oracle.rs`, `crates/milp/tests/differential_oracle.rs`)
-  cross-checking single-worker, 4-worker, lazy-constraint, tie-breaking, and VIPR 1.0 certified
-  solves.
+  cross-checking single-worker, 4-worker, multi-level OR families, lazy-constraint (integral and
+  fractional), tie-breaking, and VIPR 1.0 certified solves.
 
 ## CLI Quick Start
 
@@ -107,18 +129,28 @@ cargo run --release -p milp-bench -- fetch --suite miplib
 cargo run --release -p milp-bench -- run --suite miplib --data path/to/miplib \
   --only near-opt --budget 64 --workers 2 --threads 4 --permutations 3 --out miplib.tsv
 cargo run --release -p milp-bench -- diff miplib-base.tsv miplib-cand.tsv --gate-panel
+
+cargo run --release -p milp-bench -- run --suite multilevel --raw-work-limit 200000 \
+  --workers 2 --threads 4 --permutations 3 --out multilevel.tsv
+cargo run --release -p milp-bench -- diff multilevel-base.tsv multilevel-cand.tsv --gate-low-budget
 ```
 
 - **Netlib + Kennington LP (`bench/manifests/netlib.tsv`, 109 instances):** `109/109` exact dual
   simplex coverage verified against 32-digit published optima (Koch 2003), with paired regression
   gating via `milp-bench diff --gate-netlib`.
 - **MIPLIB 2017 (`bench/manifests/miplib.tsv`, 185 instances):** deterministic calibrated work
-  budgets (default `--budget 16`, or extended sweeps such as `--budget 64`), multi-worker and
-  multi-threaded execution (`--workers`, `--threads`), deterministic row/column permutations
-  (`--permutations`), custom benchmark cache directories (`--data`), diagnostic panels (`tight-gap`,
-  `no-inc`, `proven`, and the 30-instance `--only near-opt` panel), Dual/Primal W/L tallies and
-  shifted geometric mean optimality-gap reporting (`geomean_gap_ratio`), independent exact MPS
-  solution checking, and paired gating via `--gate-miplib` or `--gate-panel`.
+  budgets (default `--budget 16`, extended `--budget 64`, or explicit `--raw-work-limit`),
+  multi-worker and multi-threaded execution (`--workers`, `--threads`), deterministic row/column
+  permutations (`--permutations`), custom benchmark cache directories (`--data`), diagnostic panels
+  (`tight-gap`, `no-inc`, `proven`, and the 30-instance `--only near-opt` panel), Dual/Primal W/L
+  tallies and shifted geometric mean optimality-gap reporting (`geomean_gap_ratio`), independent
+  exact MPS solution checking, and paired gating via `--gate-miplib` or `--gate-panel`.
+- **Multilevel OR (`--suite multilevel`, 16 instances):** deterministically generated feasible
+  multi-objective OR instances across 4 families (`block_assign_part`, `fac_cap_minmax`,
+  `sparse_bundle_setpack`, `multi_knap_fixed`; 500–5,000 variables, 2–8 lexicographic levels, no
+  download required), recording 21-column `BenchAnytime` progress (`levels_done`, `has_incumbent`,
+  `root_heur_pct`, `root_lp_pct`, `rel_gap`) and supporting paired permutation-aggregate gating via
+  `--gate-low-budget`.
 
 Every benchmark verdict is independently checked in exact rational arithmetic; soundness regressions
 (`wrong` or `error` verdicts) fail the harness unconditionally.

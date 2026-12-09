@@ -5,13 +5,32 @@ infeasibility replay verification, and structural knowledge extraction for `milp
 and `milp-lp`.
 
 All reductions rest strictly on exact integer (`i128`) and rational arithmetic with zero
-floating-point tolerances or wall-clock inspection, covering activity tightening, clique/implication
-extraction, probing and 2-SAT SCCs, parallel-row/column merging, dominance, dual fixing, and
-bounded non-unit continuous equality substitutions up to `MAX_PIVOT_DENOM = 64`
-(`Record::ScaledSubstituted`) with exact GCD-reduced `Postsolve` rational/scaled-row lifting and
-independent infeasibility `Replay` verification. Incremental bitset-backed dirty-queue/span tracking
-and per-pass `YieldController` gating schedule work strictly via deterministic `WorkClock` ticks
-and optional cooperative `AtomicBool` cancellation tokens.
+floating-point tolerances or wall-clock inspection:
+
+- **Bound, clique & equality reductions:** activity tightening, clique/implication and
+  generalized-upper-bound link extraction (`Structure::gub_links`), probing and 2-SAT SCCs,
+  parallel-row/column merging, lexicographic dominance (`pass::dominated`), marginal dual fixing
+  (`pass::dual_fix`), slack folding (`Record::SlackFolded`), and bounded non-unit continuous
+  equality substitutions up to `MAX_PIVOT_DENOM = 64` (`Record::ScaledSubstituted`).
+- **Indicator-aware presolve (`pass::indicator`):** keeps model indicator rows unpinned for
+  reduction, attaches conservative trigger/payload locks, eliminates fixed triggers (`lit == 0`
+  retires, `lit == 1` enforces `forced <= 0`), tightens oversized indicator big-M coefficients
+  and re-emits tightened live indicators when `scale >= upper`, and pairs complementary binary
+  branches (`Record::ComplementaryTightened`, `Record::ComplementaryBranchEliminated`).
+- **Multi-objective presolve & unpinned grid recovery (`working::objective`, `emit`):**
+  priority-ordered `LexCostProfile` checks across declared levels allow multi-objective dominance
+  and dual-fixing; objectives without attached rows or explicit grids remain
+  `ObjectiveGuard::Mutable` across continuous substitutions and recover exact integer GCD grids via
+  `emit`'s `derive_grid` when all surviving terms are integral.
+- **Component decomposition & trivial exact solver (`component`):** `decompose` performs
+  canonical `O(N + M + nnz)` incidence-BFS over unfixed columns, active rows, and indicators, and
+  `solve_trivial` solves zero-row or bounded integer components (`<= 12` unfixed integers, Cartesian
+  box `<= 4096`) in exact `i128` arithmetic without constructing an LP.
+- **Exact postsolve, replay & deterministic scheduling:** GCD-reduced `Postsolve` rational/scaled-row
+  uncrushing and lazy-row translation (`postsolve`), independent infeasibility/indicator/dominance
+  `Replay` verification (`replay`), free-slot incremental clique reclamation, incremental
+  bitset-backed dirty-queue/span tracking, and per-pass `YieldController` gating driven strictly
+  by deterministic `WorkClock` ticks and optional cooperative `AtomicBool` cancellation tokens.
 
 ## Example
 

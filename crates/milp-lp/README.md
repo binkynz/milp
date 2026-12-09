@@ -2,7 +2,19 @@
 
 Exact-verified linear programming layer for exact mixed-integer linear optimization.
 
-`milp-lp` provides dual simplex solving paired with exact rational basis reconstruction (`milp-exact`), automatic tight-tolerance basis polishing, on-demand exact dual basis polishing (`NodeLp::exact_dual_polish`), exact `i128` LP presolve/postsolve with unpresolved fallback, warm-started node LP relaxations (`NodeLp`), continuous completion with held lexicographic objective rows (`Completion`), validity-scoped global structural knowledge (`Structure`), exact `i128` domain propagation (`propagation`), and exact colored bipartite symmetry detection and component-separated propagation (`symmetry`: `S_k` block-involution closure orbitopal fixing, `Omega`-lex, and canonical-direction dynamic orbital fixing with CSR stabilizer indexing and work-capped `propagate_symmetry_with_work`).
+`milp-lp` provides dual simplex solving paired with exact rational basis reconstruction (`milp-exact`),
+automatic tight-tolerance basis polishing, on-demand exact dual basis polishing
+(`NodeLp::exact_dual_polish`), direct dyadic bound evaluation (`BoundEvaluationPolicy::Direct`),
+and `load_basis_or_adapt` basis transfer across divergent cut sets. It also delivers exact `i128` LP
+presolve/postsolve with unpresolved fallback, warm-started node LP relaxations (`NodeLp`), continuous
+completion with held lexicographic objective rows (`Completion`, using bounded multi-prime
+Dixon-first exact reconstruction via `DixonPolicy::AlwaysFirst` before Markowitz fallback),
+validity-scoped global structural knowledge (`Structure`, including epigraph and negated-clique
+`gub_links`), exact `i128` domain propagation (`propagation`, including two-way single-choice
+GUB propagation via `PropagationOrigin::GubLink`), and exact colored bipartite symmetry detection and
+component-separated propagation (`symmetry`: `S_k` block-involution closure orbitopal fixing, static
+`Omega`-lex, and canonical-direction dynamic orbital fixing with CSR stabilizer indexing and
+work-capped `propagate_symmetry_with_work`).
 
 ## Incremental LP solving
 

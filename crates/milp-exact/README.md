@@ -13,7 +13,8 @@ rational/dyadic helpers (`rational`), multi-prime p-adic Dixon linear system sol
 `PRIME = 2^61 - 1` with `SECONDARY_PRIME = 2^61 - 31` fallback, bidirectional Markowitz modular LU
 pivoting, relaxed hint-seeded Wang rational reconstruction, and Hadamard-derived adaptive step
 ceilings up to `HARD_MAX_STEPS = 8192`), and the unified Dixon-plus-Markowitz sparse exact linear
-solver (`linear`).
+solver (`linear`, supporting both `DixonPolicy::UnlimitedOnly` and `DixonPolicy::AlwaysFirst`
+bounded multi-prime Dixon reconstruction before sparse rational Markowitz fallback).
 
 ## Example
 

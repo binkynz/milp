@@ -45,6 +45,9 @@ pub(crate) const STALL_BOOST_MAX_EPOCHS: u64 = 12;
 pub(crate) const LP_PRESSURE_THROTTLE_PPM: u64 = 350_000;
 /// Heuristic LP share threshold (50%) above which LP-free heuristics accelerate (`500_000`).
 pub(crate) const LP_PRESSURE_AGILE_PPM: u64 = 500_000;
+/// Relative LP optimality gap threshold (20%) above which a pre-LP incumbent does not
+/// throttle post-LP root heuristics (`200_000`).
+pub(crate) const PRE_LP_WIDE_GAP_PPM: u64 = 200_000;
 /// Processed node threshold enabling early tree diving without an incumbent (`256`).
 pub(crate) const EARLY_DIVE_NODE_WINDOW: u64 = 256;
 /// Failed-work threshold below which dual progress resets a heuristic's miss counter (`100_000`).
@@ -52,8 +55,6 @@ pub(crate) const DUAL_RESET_FAILED_WORK_FLOOR: u64 = 100_000;
 /// Minimum heuristic budget floor cap in raw work units (`4_096`).
 pub(crate) const HEUR_BUDGET_FLOOR_CAP: u64 = 4_096;
 
-/// Minimum unfixed integer column count triggering the fast pre-LP constructive tier (`64`).
-pub(crate) const PRE_LP_MIN_FREE_INTEGERS: usize = 64;
 /// Minimum deterministic work cap for the fast pre-LP constructive tier (`8_192`).
 pub(crate) const PRE_LP_FAST_WORK_FLOOR: u64 = 8_192;
 /// Maximum deterministic work cap for the fast pre-LP constructive tier (`65_536`).

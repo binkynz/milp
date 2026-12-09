@@ -52,8 +52,7 @@ pub(crate) fn run_root_stage(
         && st.shared.state.incumbent.is_none()
         && !clock::CancelToken::flag_cancelled(cancel_atomic)
         && !level_state::work_limit_reached(spec, st)
-        && schedule::free_integer_count(&st.shared.ctx.problems.problem)
-            >= schedule::PRE_LP_MIN_FREE_INTEGERS
+        && schedule::is_large_mip(&st.shared.ctx.problems.problem)
         && (cfg.search.dive.lp_free.rapid.is_on() || cfg.search.dive.lp_free.lp_jump.is_on())
     {
         root_heuristics::run_pre_lp_first_point(spec, st, runner, cancel_atomic)?
