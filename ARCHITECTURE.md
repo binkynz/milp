@@ -126,9 +126,10 @@ dependency order (`milp-lp` and `milp-mip` dev-depend on `milp-format`):
   harnesses (`fuzz`), and Netlib/MIPLIB manifest loaders, `emps` expander, and published-bound
   comparators (`manifest`).
 - **`milp-bench`** *(unpublished)*: Automated Netlib+Kennington LP (109 instances), MIPLIB 2017
-  MILP (185 instances), and deterministically generated `multilevel` OR (16 instances across 4
-  families: `block_assign_part`, `fac_cap_minmax`, `sparse_bundle_setpack`, `multi_knap_fixed`;
-  500–5,000 variables, 2–8 lexicographic levels) benchmark fetcher, exact runner (`--data`,
+  MILP (185 instances), and deterministically generated `multilevel` OR (22 instances across 6
+  families: `block_assign_part`, `fac_cap_minmax`, `sparse_bundle_setpack`, `multi_knap_fixed`,
+  `cond_card_cover`, `wide_sparse_assign`; 417–9,020 variables, 2–8 lexicographic levels) benchmark
+  fetcher, exact runner (`--data`,
   `--workers`, `--threads`, `--budget`, `--raw-work-limit`, `--only near-opt`, `--permutations`),
   21-column anytime TSV reporter (`BenchRow`/`BenchAnytime`: `levels_done`, `has_incumbent`,
   `root_heur_pct`, `root_lp_pct`, `rel_gap`), and paired regression diff gate (`--gate-netlib`,
@@ -376,7 +377,7 @@ Five TLA+ specifications under `specs/` are model-checked with TLC via `./script
   for exact math, simplex kernels, and cut separation. Macro benchmarks run through `milp-bench`
   against SHA-256-pinned manifests in `bench/manifests/{netlib,miplib}.tsv` (`109/109` exact
   Netlib+Kennington coverage and 185-instance MIPLIB 2017 sweeps) plus the deterministically
-  generated 16-instance `multilevel` OR suite (`--only`, `--budget` or `--raw-work-limit`,
+  generated 22-instance `multilevel` OR suite (`--only`, `--budget` or `--raw-work-limit`,
   `--workers`, `--threads`, `--permutations`, `Dual/Primal W/L`, shifted `geomean_gap_ratio`,
   `BenchAnytime` columns, `--gate-netlib`, `--gate-miplib`, `--gate-panel`, and
   `--gate-low-budget`) without tracking any `.mps` or `.mps.gz` fixtures in the repository.

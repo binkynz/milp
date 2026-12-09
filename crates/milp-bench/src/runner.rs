@@ -526,21 +526,23 @@ mod tests {
     #[test]
     fn multilevel_filter_selects_by_family_and_instance_name() {
         let all = crate::multilevel::generate_suite();
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 22);
 
         let by_family = runner::select_multilevel_instances(
             all.clone(),
-            Some("block_assign_part,fac_cap_minmax"),
+            Some("block_assign_part,fac_cap_minmax,cond_card_cover"),
         );
-        assert_eq!(by_family.len(), 8);
-        assert!(
-            by_family
-                .iter()
-                .all(|i| i.family == "block_assign_part" || i.family == "fac_cap_minmax")
-        );
+        assert_eq!(by_family.len(), 11);
+        assert!(by_family.iter().all(|i| {
+            i.family == "block_assign_part"
+                || i.family == "fac_cap_minmax"
+                || i.family == "cond_card_cover"
+        }));
 
-        let by_name =
-            runner::select_multilevel_instances(all, Some("sbs_01_pack_2l,mkf_04_cap_5l"));
-        assert_eq!(by_name.len(), 2);
+        let by_name = runner::select_multilevel_instances(
+            all,
+            Some("sbs_01_pack_2l,mkf_04_cap_5l,wide_sparse_assign_200"),
+        );
+        assert_eq!(by_name.len(), 3);
     }
 }

@@ -145,9 +145,10 @@ cargo run --release -p milp-bench -- diff multilevel-base.tsv multilevel-cand.ts
   (`tight-gap`, `no-inc`, `proven`, and the 30-instance `--only near-opt` panel), Dual/Primal W/L
   tallies and shifted geometric mean optimality-gap reporting (`geomean_gap_ratio`), independent
   exact MPS solution checking, and paired gating via `--gate-miplib` or `--gate-panel`.
-- **Multilevel OR (`--suite multilevel`, 16 instances):** deterministically generated feasible
-  multi-objective OR instances across 4 families (`block_assign_part`, `fac_cap_minmax`,
-  `sparse_bundle_setpack`, `multi_knap_fixed`; 500–5,000 variables, 2–8 lexicographic levels, no
+- **Multilevel OR (`--suite multilevel`, 22 instances):** deterministically generated feasible
+  multi-objective OR instances across 6 families (4 variants each of `block_assign_part`,
+  `fac_cap_minmax`, `sparse_bundle_setpack`, and `multi_knap_fixed`, plus 3 variants each of
+  `cond_card_cover` and `wide_sparse_assign`; 417–9,020 variables, 2–8 lexicographic levels, no
   download required), recording 21-column `BenchAnytime` progress (`levels_done`, `has_incumbent`,
   `root_heur_pct`, `root_lp_pct`, `rel_gap`) and supporting paired permutation-aggregate gating via
   `--gate-low-budget`.

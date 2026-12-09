@@ -65,7 +65,7 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
         "--suite",
         "multilevel",
         "--only",
-        "bap_01_disjoint_4l",
+        "bap_01_disjoint_4l,cond_card_cover_30x15,wide_sparse_assign_200",
         "--raw-work-limit",
         "100000",
         "--workers",
@@ -82,11 +82,21 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
     );
     let content = fs::read_to_string(&out_tsv).unwrap();
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let parsed = milp_bench::BenchRow::parse_tsv_line(lines.get(1).unwrap(), 2).unwrap();
-    assert_eq!(parsed.id.suite, "multilevel");
-    assert_eq!(parsed.id.instance, "bap_01_disjoint_4l");
-    assert!(!parsed.is_wrong());
+    assert_eq!(lines.len(), 4);
+    for (idx, expected_name) in [
+        "bap_01_disjoint_4l",
+        "cond_card_cover_30x15",
+        "wide_sparse_assign_200",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let parsed =
+            milp_bench::BenchRow::parse_tsv_line(lines.get(idx + 1).unwrap(), idx + 2).unwrap();
+        assert_eq!(parsed.id.suite, "multilevel");
+        assert_eq!(parsed.id.instance, expected_name);
+        assert!(!parsed.is_wrong());
+    }
 
     let self_diff = run_bench_cli(&[
         "diff",

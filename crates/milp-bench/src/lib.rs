@@ -73,7 +73,7 @@ pub enum SuiteKind {
     Netlib,
     /// MIPLIB 2017 benchmark suite (185 instances).
     Miplib,
-    /// Deterministic multi-objective OR benchmark suite (16 instances across 4 families).
+    /// Deterministic multi-objective OR benchmark suite (22 instances across 6 families).
     Multilevel,
 }
 

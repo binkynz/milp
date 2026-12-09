@@ -86,6 +86,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- `feat(bench)`: expanded `SuiteKind::Multilevel` (`crates/milp-bench/src/multilevel.rs`) from 16 to 22 deterministic instances across 6 general OR families by adding `cond_card_cover` (`cond_card_cover_{30x15,60x25,100x30}` with complemented `v == 0` cardinality-violation indicator, VUB linking, global cardinality cap, min-max resource epigraph, and 3 lexicographic levels) and `wide_sparse_assign` (`wide_sparse_assign_{200,500,1000}` with wide sparse block partitioning, shared group load totals and activity VUB indicators, and 2 lexicographic levels), updating suite docs and tests accordingly.
 - `feat(presolve)`: added complementary binary-branch tightening and branch-elimination records (`Record::ComplementaryTightened`, `Record::ComplementaryBranchEliminated`, `Contradiction::ComplementaryPair`) with `replay` dependency/contradiction verification and integration coverage in `crates/milp-presolve/tests/indicator_presolve.rs`.
 - `feat(mip)`: added the Balas-Carrera Lagrangian set-covering and set-partitioning constructive heuristic (`milp_mip::primal::set_cover::{SetCover, SetCoverRequest, SetCoverOutcome}`, `HeuristicId::SetCover`) wired into root walk repair and in-tree heuristic dispatch.
 

@@ -1,10 +1,12 @@
 //! Deterministic multi-objective OR benchmark generator and exact verifier for
 //! `milp-bench run --suite multilevel`.
 //!
-//! Generates 16 feasible multi-level instances (4 instances across each of 4 canonical OR
-//! families, spanning 500–5,000 variables and 2–8 lexicographic levels) using `SplitMix64`,
-//! supports deterministic row/column permutation, solves via `milp-mip` (`LexOrchestrator`),
-//! and independently verifies every primal solution and level dual bound in exact arithmetic.
+//! Generates 22 feasible multi-level instances (across 6 canonical OR families: 4 variants each of
+//! `block_assign_part`, `fac_cap_minmax`, `sparse_bundle_setpack`, and `multi_knap_fixed`, plus
+//! 3 variants each of `cond_card_cover` and `wide_sparse_assign`, spanning 417–9,020 variables
+//! and 2–8 lexicographic levels) using `SplitMix64`, supports deterministic row/column
+//! permutation, solves via `milp-mip` (`LexOrchestrator`), and independently verifies every primal
+//! solution and level dual bound in exact arithmetic.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -34,7 +36,7 @@ pub struct MultilevelInstance {
     /// Canonical instance identifier.
     pub name: String,
     /// OR structural family name (`block_assign_part`, `fac_cap_minmax`,
-    /// `sparse_bundle_setpack`, or `multi_knap_fixed`).
+    /// `sparse_bundle_setpack`, `multi_knap_fixed`, `cond_card_cover`, or `wide_sparse_assign`).
     pub family: &'static str,
     /// Canonical multi-level MIP formulation.
     pub problem: problem::MipProblem,
@@ -117,13 +119,13 @@ fn hash_name(name: &str) -> u64 {
     h
 }
 
-/// Generates the canonical 16-instance deterministic multi-objective benchmark suite across all 4
+/// Generates the canonical 22-instance deterministic multi-objective benchmark suite across all 6
 /// general OR families (`block_assign_part`, `fac_cap_minmax`, `sparse_bundle_setpack`,
-/// `multi_knap_fixed`).
+/// `multi_knap_fixed`, `cond_card_cover`, `wide_sparse_assign`).
 #[must_use]
 pub fn generate_suite() -> Vec<MultilevelInstance> {
     let mut rng = SplitMix64::new(SUITE_SEED);
-    let mut suite = Vec::with_capacity(16);
+    let mut suite = Vec::with_capacity(22);
 
     for variant in 0..4 {
         suite.push(gen_block_assign_part(&mut rng, variant));
@@ -136,6 +138,12 @@ pub fn generate_suite() -> Vec<MultilevelInstance> {
     }
     for variant in 0..4 {
         suite.push(gen_multi_knap_fixed(&mut rng, variant));
+    }
+    for variant in 0..3 {
+        suite.push(gen_cond_card_cover(&mut rng, variant));
+    }
+    for variant in 0..3 {
+        suite.push(gen_wide_sparse_assign(&mut rng, variant));
     }
 
     suite
@@ -1736,16 +1744,411 @@ fn gen_multi_knap_fixed(rng: &mut SplitMix64, variant: usize) -> MultilevelInsta
     }
 }
 
+// Family 5: Conditional-cardinality set covering with violation indicator (`v == 0 => sum u_g <= 1`),
+// cardinality cap (`sum u_g <= K`), VUB linking (`x_{g,p} <= u_g`), and min-max epigraph `T_max`.
+fn gen_cond_card_cover(rng: &mut SplitMix64, variant: usize) -> MultilevelInstance {
+    struct Spec {
+        name: &'static str,
+        items: usize,
+        groups: usize,
+        k_cap: usize,
+    }
+    let spec = match variant {
+        0 => Spec {
+            name: "cond_card_cover_30x15",
+            items: 30,
+            groups: 15,
+            k_cap: 2,
+        },
+        1 => Spec {
+            name: "cond_card_cover_60x25",
+            items: 60,
+            groups: 25,
+            k_cap: 2,
+        },
+        _ => Spec {
+            name: "cond_card_cover_100x30",
+            items: 100,
+            groups: 30,
+            k_cap: 3,
+        },
+    };
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::new();
+    let mut tag = 0_u32;
+
+    let mut group_order: Vec<usize> = (0..spec.groups).collect();
+    rng.shuffle(&mut group_order);
+    let planted_groups: Vec<usize> = group_order.iter().take(spec.k_cap).copied().collect();
+    let mut planted_slot = vec![None; spec.groups];
+    for (slot, &g) in planted_groups.iter().enumerate() {
+        if let Some(dst) = planted_slot.get_mut(g) {
+            *dst = Some(slot);
+        }
+    }
+
+    let miss_lo = (spec.items * 10 / 100).max(2);
+    let miss_hi = (spec.items * 15 / 100).max(miss_lo);
+    let mut group_covers: Vec<Vec<usize>> = Vec::with_capacity(spec.groups);
+    let mut item_covers: Vec<Vec<usize>> = vec![Vec::new(); spec.items];
+
+    for (g, slot_opt) in planted_slot.iter().copied().enumerate() {
+        let miss_count = rng.range_usize(miss_lo, miss_hi);
+        let mut missed = BTreeSet::new();
+        let mut candidates: Vec<usize> = match slot_opt {
+            Some(slot) => {
+                if spec.k_cap == 3 {
+                    // Ensure every pair inside the planted triple misses at least one common item
+                    // that the remaining triple member covers.
+                    for other_slot in 0..spec.k_cap {
+                        if other_slot != slot {
+                            missed.insert(other_slot);
+                        }
+                    }
+                }
+                (0..spec.items)
+                    .filter(|&p| p % spec.k_cap != slot && !missed.contains(&p))
+                    .collect()
+            }
+            None => (0..spec.items).collect(),
+        };
+        rng.shuffle(&mut candidates);
+        for p in candidates {
+            if missed.len() >= miss_count {
+                break;
+            }
+            missed.insert(p);
+        }
+
+        let mut covered = Vec::with_capacity(spec.items.saturating_sub(missed.len()));
+        for p in 0..spec.items {
+            if !missed.contains(&p) {
+                covered.push(p);
+                if let Some(list) = item_covers.get_mut(p) {
+                    list.push(g);
+                }
+            }
+        }
+        group_covers.push(covered);
+    }
+
+    let u_cols: Vec<column::Id> = (0..spec.groups)
+        .map(|_| push_bin(&mut mb, &mut col_defs))
+        .collect();
+    let v_col = push_bin(&mut mb, &mut col_defs);
+    let v_off_col = push_bin(&mut mb, &mut col_defs);
+    let max_excess = i64::try_from(spec.groups.saturating_sub(1)).unwrap_or(1);
+    let excess_col = push_bounded(
+        &mut mb,
+        &mut col_defs,
+        0,
+        max_excess,
+        column::Integrality::Integer,
+    );
+    let max_t = i64::try_from(spec.items).unwrap_or(1).saturating_mul(24);
+    let t_max_col = push_bounded(
+        &mut mb,
+        &mut col_defs,
+        0,
+        max_t,
+        column::Integrality::Integer,
+    );
+
+    // Complement binary `v + v_off == 1` and indicator `v == 0 (v_off == 1) => excess <= 0`.
+    let _ = add_model_row(
+        &mut mb,
+        vec![(v_col, 1), (v_off_col, 1)],
+        domain::Range::Equal(1),
+        &mut tag,
+    );
+    let mut excess_terms: Vec<(column::Id, i64)> = u_cols.iter().map(|&u| (u, 1)).collect();
+    excess_terms.push((excess_col, -1));
+    let _ = add_model_row(&mut mb, excess_terms, domain::Range::AtMost(1), &mut tag);
+    if let Some(ind_row) = add_model_row(
+        &mut mb,
+        vec![(excess_col, 1), (v_off_col, max_excess)],
+        domain::Range::AtMost(max_excess),
+        &mut tag,
+    ) {
+        let _ = mb.indicator(v_off_col, excess_col, ind_row);
+    }
+
+    // Global cardinality cap: sum_g u_g <= K.
+    let cap_terms: Vec<(column::Id, i64)> = u_cols.iter().map(|&u| (u, 1)).collect();
+    let _ = add_model_row(
+        &mut mb,
+        cap_terms,
+        domain::Range::AtMost(i64::try_from(spec.k_cap).unwrap_or(2)),
+        &mut tag,
+    );
+
+    let mut item_arc_terms: Vec<Vec<(column::Id, i64)>> = vec![Vec::new(); spec.items];
+    let mut cost_terms: Vec<(column::Id, i64)> = Vec::new();
+
+    for (g, covered_items) in group_covers.iter().enumerate() {
+        let Some(&u_g) = u_cols.get(g) else {
+            continue;
+        };
+        let mut epi_terms = Vec::with_capacity(covered_items.len() + 1);
+        epi_terms.push((t_max_col, -1));
+
+        for &p in covered_items {
+            let x = push_bin(&mut mb, &mut col_defs);
+            let cost = rng.range_i64(1, 6);
+            let dur = rng.range_i64(4, 24);
+            cost_terms.push((x, cost));
+            epi_terms.push((x, dur));
+            if let Some(row_terms) = item_arc_terms.get_mut(p) {
+                row_terms.push((x, 1));
+            }
+            // VUB linking row: x_{g,p} - u_g <= 0.
+            let _ = add_model_row(
+                &mut mb,
+                vec![(x, 1), (u_g, -1)],
+                domain::Range::AtMost(0),
+                &mut tag,
+            );
+        }
+
+        // Epigraph resource usage row: sum_p duration_{g,p} x_{g,p} - T_max <= 0.
+        let _ = add_model_row(&mut mb, epi_terms, domain::Range::AtMost(0), &mut tag);
+    }
+
+    // Covering equality rows: sum_{g in covers(p)} x_{g,p} == 1.
+    for row_terms in item_arc_terms {
+        let _ = add_model_row(&mut mb, row_terms, domain::Range::Equal(1), &mut tag);
+    }
+
+    // Level 0: Min v.
+    push_level(
+        &mut mb,
+        &col_defs,
+        vec![(v_col, 1)],
+        LevelPushSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: true,
+            level_slot: 0,
+        },
+    );
+    // Level 1: Min sum_{g,p} cost_{g,p} x_{g,p}.
+    push_level(
+        &mut mb,
+        &col_defs,
+        cost_terms,
+        LevelPushSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: true,
+            level_slot: 1,
+        },
+    );
+    // Level 2: Min T_max.
+    push_level(
+        &mut mb,
+        &col_defs,
+        vec![(t_max_col, 1)],
+        LevelPushSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Last,
+            attach_hold_row: false,
+            level_slot: 2,
+        },
+    );
+
+    let _ = item_covers;
+    MultilevelInstance {
+        name: spec.name.to_owned(),
+        family: "cond_card_cover",
+        problem: mb.build(),
+        options: solve::SolveOptions::new(),
+    }
+}
+
+// Family 6: Wide sparse block-partitioned assignment linked to shared group activity indicators
+// and resource totals (2 lexicographic levels).
+fn gen_wide_sparse_assign(rng: &mut SplitMix64, variant: usize) -> MultilevelInstance {
+    struct Spec {
+        name: &'static str,
+        blocks: usize,
+        options: usize,
+        groups: usize,
+    }
+    let spec = match variant {
+        0 => Spec {
+            name: "wide_sparse_assign_200",
+            blocks: 200,
+            options: 9,
+            groups: 10,
+        },
+        1 => Spec {
+            name: "wide_sparse_assign_500",
+            blocks: 500,
+            options: 9,
+            groups: 10,
+        },
+        _ => Spec {
+            name: "wide_sparse_assign_1000",
+            blocks: 1_000,
+            options: 9,
+            groups: 10,
+        },
+    };
+
+    let mut mb = builder::Builder::new();
+    let mut col_defs = Vec::new();
+    let mut tag = 0_u32;
+
+    let mut group_order: Vec<usize> = (0..spec.groups).collect();
+    rng.shuffle(&mut group_order);
+    let active_count = (spec.groups * 7 / 10).max(2);
+    let active_groups: Vec<usize> = group_order.iter().take(active_count).copied().collect();
+
+    let mut group_load_terms: Vec<Vec<(column::Id, i64)>> = vec![Vec::new(); spec.groups];
+    let mut max_possible_t = vec![0_i64; spec.groups];
+    let mut planted_t = vec![0_i64; spec.groups];
+    let mut lvl0_terms: Vec<(column::Id, i64)> =
+        Vec::with_capacity(spec.blocks * spec.options + spec.groups);
+    let mut lvl1_terms: Vec<(column::Id, i64)> =
+        Vec::with_capacity(spec.blocks * spec.options + spec.groups);
+
+    for b in 0..spec.blocks {
+        let planted_opt = rng.range_usize(0, spec.options.saturating_sub(1));
+        let planted_grp = active_groups
+            .get(b % active_groups.len().max(1))
+            .copied()
+            .unwrap_or(0);
+        let mut other_groups: Vec<usize> = (0..spec.groups).filter(|&g| g != planted_grp).collect();
+        rng.shuffle(&mut other_groups);
+
+        let mut block_row = Vec::with_capacity(spec.options);
+        let mut other_cursor = 0_usize;
+
+        for j in 0..spec.options {
+            let x = push_bin(&mut mb, &mut col_defs);
+            let grp = if j == planted_opt {
+                planted_grp
+            } else {
+                let g = other_groups.get(other_cursor).copied().unwrap_or(0);
+                other_cursor = other_cursor.saturating_add(1);
+                g
+            };
+            let w = rng.range_i64(2, 12);
+            let c0 = rng.range_i64(1, 5);
+            let c1 = rng.range_i64(1, 16);
+
+            block_row.push((x, 1));
+            lvl0_terms.push((x, c0));
+            lvl1_terms.push((x, c1));
+            if let Some(g_terms) = group_load_terms.get_mut(grp) {
+                g_terms.push((x, w));
+            }
+            if let Some(m) = max_possible_t.get_mut(grp) {
+                *m = m.saturating_add(w);
+            }
+            if j == planted_opt
+                && let Some(pt) = planted_t.get_mut(grp)
+            {
+                *pt = pt.saturating_add(w);
+            }
+        }
+
+        // Partitioning equality: sum_{j} x_{b,j} == 1.
+        let _ = add_model_row(&mut mb, block_row, domain::Range::Equal(1), &mut tag);
+    }
+
+    let avg_planted = (i64::try_from(spec.blocks).unwrap_or(200) * 7
+        / i64::try_from(spec.groups).unwrap_or(10))
+    .max(20);
+
+    for (g, mut load_terms) in group_load_terms.into_iter().enumerate() {
+        let p_t = planted_t.get(g).copied().unwrap_or(0);
+        let m_t = max_possible_t.get(g).copied().unwrap_or(1);
+        let cap_g = if p_t > 0 {
+            (p_t + rng.range_i64(15, 60)).min(m_t).max(p_t)
+        } else {
+            avg_planted.min(m_t).max(1)
+        };
+        let y_g = push_bin(&mut mb, &mut col_defs);
+        let t_g = push_bounded(
+            &mut mb,
+            &mut col_defs,
+            0,
+            cap_g,
+            column::Integrality::Integer,
+        );
+
+        // Shared group load total: sum_{(b,j)->g} w_{b,j} x_{b,j} - t_g == 0.
+        load_terms.push((t_g, -1));
+        let _ = add_model_row(&mut mb, load_terms, domain::Range::Equal(0), &mut tag);
+
+        // Group activity indicator linking: t_g - cap_g * y_g <= 0.
+        let _ = add_model_row(
+            &mut mb,
+            vec![(t_g, 1), (y_g, -cap_g)],
+            domain::Range::AtMost(0),
+            &mut tag,
+        );
+
+        let fixed_cost = rng.range_i64(40, 120);
+        let load_cost = rng.range_i64(1, 4);
+        lvl0_terms.push((y_g, fixed_cost));
+        lvl1_terms.push((t_g, load_cost));
+    }
+
+    push_level(
+        &mut mb,
+        &col_defs,
+        lvl0_terms,
+        LevelPushSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Earlier,
+            attach_hold_row: true,
+            level_slot: 0,
+        },
+    );
+    push_level(
+        &mut mb,
+        &col_defs,
+        lvl1_terms,
+        LevelPushSpec {
+            offset: 0,
+            rule: level::Rule::Exact,
+            pos: level::Position::Last,
+            attach_hold_row: false,
+            level_slot: 1,
+        },
+    );
+
+    MultilevelInstance {
+        name: spec.name.to_owned(),
+        family: "wide_sparse_assign",
+        problem: mb.build(),
+        options: solve::SolveOptions::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::exec as core_exec;
+    use milp_core::model::{column, problem, row};
+    use milp_mip::{config, solve};
 
     use crate::multilevel;
 
     #[test]
-    fn generated_suite_covers_all_four_families_within_size_and_level_bounds() {
+    fn generated_suite_covers_all_six_families_within_size_and_level_bounds() {
         let suite = multilevel::generate_suite();
-        assert_eq!(suite.len(), 16);
+        assert_eq!(suite.len(), 22);
 
         let families: BTreeSet<&str> = suite.iter().map(|i| i.family).collect();
         assert_eq!(
@@ -1755,6 +2158,8 @@ mod tests {
                 "fac_cap_minmax",
                 "sparse_bundle_setpack",
                 "multi_knap_fixed",
+                "cond_card_cover",
+                "wide_sparse_assign",
             ])
         );
 
@@ -1764,8 +2169,8 @@ mod tests {
             let ncols = inst.problem.columns().len();
             let nlevels = inst.problem.objectives().levels().count();
             assert!(
-                (500..=5_000).contains(&ncols),
-                "{} has {ncols} cols outside 500..=5000",
+                (400..=9_500).contains(&ncols),
+                "{} has {ncols} cols outside 400..=9500",
                 inst.name
             );
             assert!(
@@ -1774,6 +2179,120 @@ mod tests {
                 inst.name
             );
         }
+
+        let ccc: Vec<_> = suite
+            .iter()
+            .filter(|i| i.family == "cond_card_cover")
+            .collect();
+        assert_eq!(ccc.len(), 3);
+        let ccc_names: BTreeSet<&str> = ccc.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            ccc_names,
+            BTreeSet::from([
+                "cond_card_cover_30x15",
+                "cond_card_cover_60x25",
+                "cond_card_cover_100x30",
+            ])
+        );
+        for inst in &ccc {
+            assert_eq!(inst.problem.objectives().levels().count(), 3);
+            assert_eq!(inst.problem.indicators().records().len(), 1);
+        }
+
+        let wsa: Vec<_> = suite
+            .iter()
+            .filter(|i| i.family == "wide_sparse_assign")
+            .collect();
+        assert_eq!(wsa.len(), 3);
+        let wsa_names: BTreeSet<&str> = wsa.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            wsa_names,
+            BTreeSet::from([
+                "wide_sparse_assign_200",
+                "wide_sparse_assign_500",
+                "wide_sparse_assign_1000",
+            ])
+        );
+        for (inst, (exp_cols, exp_rows)) in wsa.iter().zip([(1820, 221), (4520, 521), (9020, 1021)])
+        {
+            assert_eq!(inst.problem.columns().len(), exp_cols);
+            assert_eq!(inst.problem.rows().len(), exp_rows);
+            assert_eq!(inst.problem.objectives().levels().count(), 2);
+        }
+    }
+
+    #[test]
+    fn cond_card_cover_is_infeasible_at_v_zero_and_exact_solvable_at_v_one() {
+        let suite = multilevel::generate_suite();
+        let ccc_small = suite
+            .iter()
+            .find(|i| i.name == "cond_card_cover_30x15")
+            .expect("cond_card_cover_30x15 present");
+
+        // Fixing `v == 0` forces `sum_g u_g <= 1`, which must be infeasible because every group
+        // misses at least 2 items.
+        let v_col = ccc_small
+            .problem
+            .objectives()
+            .objectives()
+            .first()
+            .and_then(|obj| obj.terms().first().map(|&(cid, _)| cid))
+            .expect("level 0 objective has violation column v");
+        let mut rows: Vec<row::Row> = ccc_small
+            .problem
+            .rows()
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect();
+        let next_tag = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        rows.push(row::Row::from_domain(
+            vec![(v_col, 1)],
+            domain::Range::Equal(0),
+            row::Origin::Model(row::Tag::new(next_tag)),
+        ));
+        let cols: Vec<column::Column> = ccc_small
+            .problem
+            .columns()
+            .iter()
+            .map(|(_, c)| *c)
+            .collect();
+        let fixed_prob = Arc::new(problem::MipProblem::new(
+            column::Columns::new(cols),
+            row::Rows::new(rows),
+            ccc_small.problem.indicators().clone(),
+            ccc_small.problem.objectives().clone(),
+            ccc_small.problem.tie().clone(),
+            ccc_small.problem.priorities().clone(),
+            ccc_small.problem.annotations().clone(),
+        ));
+        let cfg = config::EngineConfig::default();
+        let opts = solve::SolveOptions::new().with_execution(core_exec::Execution::Inline);
+        let out = solve::LexOrchestrator::new()
+            .solve(fixed_prob, &cfg, &opts)
+            .expect("solve succeeds");
+        assert_eq!(out.verdict(), solve::LevelVerdict::Infeasible);
+
+        // Unconstrained smoke solve finds exact-checked `v = 1` and finishes Level 0.
+        let req = multilevel::MultilevelRunRequest {
+            work_limit: 500_000,
+            threads: 1,
+            engine_config: cfg,
+            timeout: None,
+            permutation: None,
+        };
+        let row = multilevel::run_instance(ccc_small, &req);
+        assert_ne!(row.outcome.verdict, "wrong");
+        assert!(row.anytime.has_incumbent);
+        assert_eq!(row.outcome.objective, "1");
+        assert!(row.anytime.levels_done >= 1);
+
+        let wsa_small = suite
+            .iter()
+            .find(|i| i.name == "wide_sparse_assign_200")
+            .expect("wide_sparse_assign_200 present");
+        let wsa_row = multilevel::run_instance(wsa_small, &req);
+        assert_ne!(wsa_row.outcome.verdict, "wrong");
+        assert!(wsa_row.anytime.has_incumbent);
     }
 
     #[test]
