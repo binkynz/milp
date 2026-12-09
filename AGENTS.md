@@ -49,6 +49,25 @@ Contributor and coding-agent guide for `milp` (`https://github.com/binkynz/milp`
 10. **Commits & changelog:** Use Conventional Commits (`type(scope): subject`, `!` for breaking
     changes). Keep history linear — rebase or cherry-pick only, no merge commits. Record user-visible
     changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+11. **Generality & anti-shortcut discipline:** Solve bottlenecks generally; never paper over them with
+    brittle heuristics or shape blacklists (follow the `principled-design` skill and audit every
+    diff threshold explicitly):
+    - **No matrix-shape blacklists or rectangular size walls** (e.g., `rows < X && cols > Y`,
+      dimension-pinned shape structs, or tests pinning benchmark dimensions). Bound cost with
+      continuous `WorkClock` budgets or true algorithmic complexity fixes (`O(nnz)` / watched literals
+      / incremental indices), never dimension cutoffs.
+    - **No self-destructing count cliffs or silent truncations** (e.g., clearing a table past `K`
+      entries or skipping rows past an arbitrary small length). Rank candidates deterministically by
+      impact and stop smoothly on a `WorkClock` budget while retaining work already completed.
+    - **Fix root representations rather than downstream band-aids:** preserve general structural
+      metadata end-to-end instead of reverse-engineering stripped rows downstream.
+    - **No unpriced `O(rows)` / `O(cols)` / `O(nnz)` setup loops:** make setup incremental / `O(1)`
+      or charge it honestly to `WorkClock`.
+    - **No dead knobs, unwired variants, or unexercised config fields:** every new option, variant,
+      or constant must have a live production caller and a test verifying it fires.
+    - **Parametric continuity tests:** verify new presolve, cut, root-control, and parallel
+      mechanisms across a scaling ladder (e.g., small/medium/large dimensions, `K = 1, 2, 3`, mixed
+      structures) so hidden truncation cliffs fail immediately.
 
 ## Verification
 
@@ -96,5 +115,6 @@ concurrently with wall-time benchmark sweeps. Never track `.mps` or `.mps.gz` fi
 | `bench-netlib` | `.agents/skills/bench-netlib/SKILL.md` | Fetching, running, and regression-gating the 109-instance Netlib + Kennington LP suite |
 | `bench-miplib` | `.agents/skills/bench-miplib/SKILL.md` | Fetching, running, and regression-gating the 185-instance MIPLIB 2017 benchmark suite |
 | `profile` | `.agents/skills/profile/SKILL.md` | Work-unit and wall-time profiling of LP and MILP bottlenecks without breaking determinism |
+| `principled-design` | `.agents/skills/principled-design/SKILL.md` | Audit changes for brittle shortcuts, count cliffs, shape walls, dead knobs, and unpriced loops |
 | `fuzz` | `.agents/skills/fuzz/SKILL.md` | Deep `proptest` sweeps, `cargo fuzz` targets, and regression seed minimization |
 | `release` | `.agents/skills/release/SKILL.md` | Version bump, changelog cut, dependency-order dry-run publish, and `v*` tag release |
