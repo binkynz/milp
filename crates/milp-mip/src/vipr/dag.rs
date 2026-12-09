@@ -48,6 +48,7 @@ pub struct ProofDag {
     step_scopes: Vec<StepScope>,
     basis: Arc<basis::ProblemBasis>,
     cutoff_premises: Vec<basis::CutoffPremise>,
+    cached_basis: Option<basis::CachedLpBasis>,
 }
 
 /// Scoped [`basis::ProofSink`] adapter attaching an explicit [`StepScope`] to appended DAG steps.
@@ -370,6 +371,7 @@ impl ProofDag {
             step_scopes,
             basis,
             cutoff_premises: Vec::new(),
+            cached_basis: None,
         })
     }
 
@@ -377,6 +379,14 @@ impl ProofDag {
     #[must_use]
     pub const fn basis(&self) -> &Arc<basis::ProblemBasis> {
         &self.basis
+    }
+
+    pub(crate) const fn cached_basis(&self) -> Option<&basis::CachedLpBasis> {
+        self.cached_basis.as_ref()
+    }
+
+    pub(crate) fn set_cached_basis(&mut self, cached: basis::CachedLpBasis) {
+        self.cached_basis = Some(cached);
     }
 
     /// Returns the VIPR problem header.

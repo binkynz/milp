@@ -5,7 +5,10 @@ use num_rational::BigRational;
 use num_traits::{One as _, Signed as _};
 
 use milp_core::domain;
+use milp_core::model::row;
+use milp_exact::number;
 use milp_format::vipr as format_vipr;
+use milp_lp::basis as lp_basis;
 
 use crate::vipr::{self, dag};
 
@@ -430,4 +433,71 @@ impl CutoffPremise {
             unscaled_rhs,
         }
     }
+}
+
+/// Active simplex basis partition over original model columns and rows.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BasisPartition {
+    /// Basis status per column slot (`0..problem.columns().len()`).
+    pub col_statuses: Vec<lp_basis::VarBasisStatus>,
+    /// Basis status per row slot (`0..problem.rows().len()`).
+    pub row_statuses: Vec<lp_basis::VarBasisStatus>,
+}
+
+impl BasisPartition {
+    /// Creates a [`BasisPartition`] from column and row basis status vectors.
+    #[must_use]
+    pub const fn new(
+        col_statuses: Vec<lp_basis::VarBasisStatus>,
+        row_statuses: Vec<lp_basis::VarBasisStatus>,
+    ) -> Self {
+        Self {
+            col_statuses,
+            row_statuses,
+        }
+    }
+}
+
+/// Relaxation basis, dual-multiplier, or Farkas-ray hint supplied to leaf derivation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub enum LeafHint<'a> {
+    /// Active simplex basis partition `(B, N)` over problem columns and rows.
+    Basis(&'a BasisPartition),
+    /// Pre-extracted exact rational row dual multipliers.
+    Duals(&'a [(row::Id, number::Rational)]),
+    /// Pre-extracted exact rational Farkas multipliers.
+    Farkas(&'a [(row::Id, number::Rational)]),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedLpBasis {
+    pub(crate) snapshot: lp_basis::BasisSnapshot,
+    pub(crate) partition: BasisPartition,
+    pub(crate) primals: Option<Vec<number::Rational>>,
+}
+
+pub(crate) fn primals_satisfy_bounds<R: Clone, B: BoundTable<R>>(
+    primals: &[number::Rational],
+    active: &B,
+) -> bool {
+    if primals.len() < active.col_count() {
+        return false;
+    }
+    for (col_slot, val) in primals.iter().enumerate().take(active.col_count()) {
+        let val_big = val.to_big_rational();
+        if let Some((_, lo)) = active.lower_bound(col_slot)
+            && &val_big < lo
+        {
+            return false;
+        }
+        if let Some((_, hi)) = active.upper_bound(col_slot)
+            && &val_big > hi
+        {
+            return false;
+        }
+    }
+
+    true
 }

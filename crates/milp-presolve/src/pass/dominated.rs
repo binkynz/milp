@@ -1,6 +1,5 @@
 //! Variable dominance detection and bound-fixing elimination.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::model::column;
@@ -38,6 +37,9 @@ pub(crate) fn run(
     let num_cols = working.columns.boxes.len();
     let multi_obj = working.matrix.objectives.len() > 1;
     let mut pairs_checked = 0_usize;
+    let mut partner_stamp = vec![0_u32; num_cols];
+    let mut stamp = 0_u32;
+    let mut partners: Vec<u32> = Vec::with_capacity(MAX_DOMINATED_PARTNERS_PER_COLUMN);
 
     for c_i in 0..num_cols {
         if scheduler::PresolveScheduler::flag_cancelled(cancel)
@@ -81,7 +83,12 @@ pub(crate) fn run(
             return Ok(true);
         }
         // Collect candidate partner columns sharing at least one live row with `c_i`.
-        let mut partners = BTreeSet::new();
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            partner_stamp.fill(0);
+            stamp = 1;
+        }
+        partners.clear();
         if let Some(inc_i) = working.matrix.by_column.get(c_i) {
             for &(row_slot, coeff_i) in inc_i {
                 if coeff_i == 0 {
@@ -97,8 +104,14 @@ pub(crate) fn run(
                     continue;
                 }
                 for &(col_j, coeff_j) in listed.terms() {
-                    if col_j != col_i && coeff_j != 0 {
-                        partners.insert(col_j);
+                    if col_j != col_i
+                        && coeff_j != 0
+                        && let Ok(j_idx) = usize::try_from(col_j)
+                        && let Some(slot) = partner_stamp.get_mut(j_idx)
+                        && *slot != stamp
+                    {
+                        *slot = stamp;
+                        partners.push(col_j);
                         if partners.len() >= MAX_DOMINATED_PARTNERS_PER_COLUMN {
                             break;
                         }
@@ -109,7 +122,8 @@ pub(crate) fn run(
                 }
             }
         }
-        for col_j in partners {
+        partners.sort_unstable();
+        for &col_j in &partners {
             if pairs_checked >= MAX_DOMINATED_PAIRS_CHECKED {
                 return Ok(true);
             }
@@ -231,7 +245,6 @@ pub(crate) fn shift_dominates(
     col_j: u32,
     direction: ShiftDirection,
 ) -> bool {
-    let mut ok = true;
     let Ok(c_i) = usize::try_from(col_i) else {
         return false;
     };
@@ -241,38 +254,36 @@ pub(crate) fn shift_dominates(
     let (Some(inc_i), Some(inc_j)) = (by_column.get(c_i), by_column.get(c_j)) else {
         return false;
     };
-    // Gather all live rows containing `col_i` or `col_j`.
-    let mut rows = BTreeSet::new();
-    for &(r, a) in inc_i {
-        if a != 0 {
-            rows.insert(r);
+    // Merge sorted `(row_slot, coeff)` lists without `BTreeSet` allocation while reading live
+    // coefficients from `listed.terms()` (which coefficient strengthening updates in place).
+    let term_coeff = |terms: &[(u32, i64)], col_slot: u32| -> i64 {
+        if terms.len() <= 16 {
+            terms
+                .iter()
+                .find(|&&(c, _)| c == col_slot)
+                .map_or(0_i64, |&(_, a)| a)
+        } else {
+            terms
+                .binary_search_by_key(&col_slot, |&(c, _)| c)
+                .ok()
+                .and_then(|pos| terms.get(pos).map(|&(_, a)| a))
+                .or_else(|| terms.iter().find(|&&(c, _)| c == col_slot).map(|&(_, a)| a))
+                .unwrap_or(0_i64)
         }
-    }
-    for &(r, a) in inc_j {
-        if a != 0 {
-            rows.insert(r);
-        }
-    }
-    for row_slot in rows {
+    };
+    let row_compat = |row_slot: u32| -> Result<bool, bool> {
         let Ok(r_idx) = usize::try_from(row_slot) else {
-            return false;
+            return Err(false);
         };
         let Some(listed) = rows_slice.get(r_idx) else {
-            continue;
+            return Ok(true);
         };
         if listed.liveness() != working_row::Liveness::Live {
-            continue;
+            return Ok(true);
         }
-        let a_i = listed
-            .terms()
-            .iter()
-            .find(|&&(c, _)| c == col_i)
-            .map_or(0_i64, |&(_, a)| a);
-        let a_j = listed
-            .terms()
-            .iter()
-            .find(|&&(c, _)| c == col_j)
-            .map_or(0_i64, |&(_, a)| a);
+        let terms = listed.terms();
+        let a_i = term_coeff(terms, col_i);
+        let a_j = term_coeff(terms, col_j);
         let delta = match direction {
             ShiftDirection::DecreaseFirst => i128::from(a_j).saturating_sub(i128::from(a_i)),
             ShiftDirection::IncreaseFirst => i128::from(a_i).saturating_sub(i128::from(a_j)),
@@ -283,11 +294,53 @@ pub(crate) fn shift_dominates(
             (Some(_), None) => delta >= 0,
             (None, None) => true,
         };
-        if !compatible {
-            ok = false;
-            break;
+
+        Ok(compatible)
+    };
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while i < inc_i.len() || j < inc_j.len() {
+        while let Some(&(_, a)) = inc_i.get(i) {
+            if a != 0 {
+                break;
+            }
+            i += 1;
+        }
+        while let Some(&(_, a)) = inc_j.get(j) {
+            if a != 0 {
+                break;
+            }
+            j += 1;
+        }
+        let row_slot = match (inc_i.get(i), inc_j.get(j)) {
+            (Some(&(ri, _)), Some(&(rj, _))) => {
+                if ri < rj {
+                    i += 1;
+                    ri
+                } else if rj < ri {
+                    j += 1;
+                    rj
+                } else {
+                    i += 1;
+                    j += 1;
+                    ri
+                }
+            }
+            (Some(&(ri, _)), None) => {
+                i += 1;
+                ri
+            }
+            (None, Some(&(rj, _))) => {
+                j += 1;
+                rj
+            }
+            (None, None) => break,
+        };
+        match row_compat(row_slot) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return false,
         }
     }
 
-    ok
+    true
 }

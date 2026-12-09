@@ -8,7 +8,7 @@ use num_traits::ToPrimitive as _;
 use milp_core::model::{column, level, problem};
 use milp_core::{clock, domain};
 use milp_exact::number;
-use milp_lp::basis;
+use milp_lp::{basis, propagation};
 
 use crate::metrics;
 use crate::node::{self, branch, branch_select, pseudocost, state, store, trail, worker};
@@ -208,7 +208,20 @@ pub(crate) fn branch_fractional_inline(
         cancel,
     } = input;
     let sb_before = worker.runtime.clock.spent_raw();
-    let max_clause_len = (!spec.cfg.runtime.certified.is_on()
+    let certified = spec.cfg.runtime.certified.is_on();
+    if !certified
+        && let Some(lp_cutoff) = frac.lp.lp_cutoff
+        && lp_cutoff < i64::MAX
+        && worker.propagate_objective_cutoff(spec.ctx, spec.cfg, lp_cutoff, node.tree.depth)
+            == propagation::activity::PropagationVerdict::Empty
+    {
+        worker.pending.metrics.tree.processed =
+            worker.pending.metrics.tree.processed.saturating_add(1);
+        worker.pending.metrics.tree.pruned = worker.pending.metrics.tree.pruned.saturating_add(1);
+        return (Vec::new(), None);
+    }
+
+    let max_clause_len = (!certified
         && spec.cfg.search.conflict.switches.clauses.is_on()
         && spec.cfg.search.conflict.switches.proofs.is_on())
     .then(|| {

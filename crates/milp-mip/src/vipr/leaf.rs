@@ -5,9 +5,11 @@ use std::sync::Arc;
 use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
-use milp_core::model::{column, level, problem};
+use milp_core::model::{column, level, problem, row};
 use milp_core::{domain, raw};
-use milp_lp::solver as lp_solver;
+use milp_exact::number;
+use milp_lp::node::{self as lp_node, cuts as lp_cuts};
+use milp_lp::{basis as lp_basis, solver as lp_solver};
 
 use crate::node::store;
 use crate::vipr::{self, basis, dag, derive, stitch};
@@ -26,6 +28,65 @@ enum RawLeafResult<R> {
     Bound { step: R, bound: BigRational },
 }
 
+/// Extracts an active problem-coordinate [`basis::BasisPartition`] from a solved
+/// [`lp_node::NodeLp`], returning `None` when no iterate is available or nonbasic active cutting
+/// planes require falling back to a full LP solve.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "extractor for worker NodeLp basis reuse hints")
+)]
+pub(crate) fn extract_node_lp_basis_hint(
+    node_lp: &mut lp_node::NodeLp,
+) -> Option<basis::BasisPartition> {
+    let active_cuts = node_lp.active_cuts_list();
+    let iterate = node_lp.iterate()?;
+    for active_cut in &active_cuts {
+        if iterate.cut_status(active_cut.row_ref) != Some(lp_basis::VarBasisStatus::Basic) {
+            return None;
+        }
+    }
+
+    let problem = node_lp.problem();
+    let mut col_statuses = Vec::with_capacity(problem.columns().len());
+    for (col_id, _) in problem.columns().iter() {
+        col_statuses.push(iterate.col_status(col_id)?);
+    }
+
+    let mut row_statuses = Vec::with_capacity(problem.rows().len());
+    for (row_id, _) in problem.rows().iter() {
+        row_statuses.push(
+            iterate
+                .row_status(row_id)
+                .unwrap_or(lp_basis::VarBasisStatus::Basic),
+        );
+    }
+
+    Some(basis::BasisPartition::new(col_statuses, row_statuses))
+}
+
+/// Extracts original-problem Farkas multipliers from a [`lp_node::NodeFarkas`] certificate,
+/// returning `None` if any non-zero multiplier references an auxiliary cut or unmapped row.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "extractor for worker NodeFarkas reuse hints")
+)]
+pub(crate) fn extract_node_farkas_hint(
+    farkas: &lp_node::NodeFarkas,
+) -> Option<Vec<(row::Id, number::Rational)>> {
+    let mut out = Vec::new();
+    for (origin, mult) in &farkas.multipliers {
+        if mult.is_zero() {
+            continue;
+        }
+        match origin {
+            lp_cuts::NodeRowOrigin::Problem(row_id) => out.push((*row_id, mult.clone())),
+            lp_cuts::NodeRowOrigin::Cut(_) | lp_cuts::NodeRowOrigin::Unmapped | _ => return None,
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
 /// Derives an exact assumption-free root [`basis::ProvedClaim`] without attaching a leaf claim
 /// to [`store::NodeId::ROOT`].
 pub(crate) fn derive_exact_root_claim_into_dag(
@@ -40,6 +101,7 @@ pub(crate) fn derive_exact_root_claim_into_dag(
         store::NodeId::ROOT,
         dag::StepScope::Global,
         vipr::CutoffUsage::Disabled,
+        None,
     )
 }
 
@@ -58,6 +120,38 @@ pub(crate) fn derive_exact_leaf_into_dag(
         node_id,
         dag::StepScope::Node(node_id),
         cutoff_policy,
+        None,
+    )?;
+    rec.record_leaf(node_id, claim.clone())?;
+
+    Ok(claim)
+}
+
+/// Derives an exact leaf [`basis::ProvedClaim`] for `node_id` directly inside `rec` using an
+/// explicit [`basis::LeafHint`] with automatic fallback to a warm-started or slack LP solve.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "entry point for coordinator basis/ray reuse hints"
+    )
+)]
+pub(crate) fn derive_exact_leaf_with_hint_into_dag(
+    rec: &mut vipr::ViprRecorder,
+    problem: &problem::MipProblem,
+    active_level: level::Id,
+    node_id: store::NodeId,
+    cutoff_policy: vipr::CutoffUsage,
+    hint: basis::LeafHint<'_>,
+) -> Result<basis::ProvedClaim, vipr::ViprError> {
+    let claim = derive_claim_into_dag(
+        rec,
+        problem,
+        active_level,
+        node_id,
+        dag::StepScope::Node(node_id),
+        cutoff_policy,
+        Some(hint),
     )?;
     rec.record_leaf(node_id, claim.clone())?;
 
@@ -71,6 +165,7 @@ fn derive_claim_into_dag(
     node_id: store::NodeId,
     scope: dag::StepScope,
     cutoff_policy: vipr::CutoffUsage,
+    explicit_hint: Option<basis::LeafHint<'_>>,
 ) -> Result<basis::ProvedClaim, vipr::ViprError> {
     let active_bounds = rec
         .node_bounds(node_id)
@@ -78,6 +173,16 @@ fn derive_claim_into_dag(
         .ok_or(vipr::ViprError::UnknownReference)?;
     let basis = Arc::clone(rec.dag().basis());
     let cutoff = rec.dag().active_cutoff();
+    let cached_basis = rec.dag().cached_basis().cloned();
+    let effective_hint = explicit_hint.or_else(|| {
+        cached_basis.as_ref().and_then(|cached| {
+            cached
+                .primals
+                .as_deref()
+                .filter(|p| basis::primals_satisfy_bounds(p, &active_bounds))
+                .map(|_| basis::LeafHint::Basis(&cached.partition))
+        })
+    });
     let input = LeafDerivationInput {
         problem,
         active_level,
@@ -85,14 +190,34 @@ fn derive_claim_into_dag(
         cutoff: cutoff.as_ref(),
         cutoff_policy,
     };
-    let mut sink = rec.dag_mut().scoped_sink(scope);
-    let raw = derive_exact_leaf_generic(&input, &active_bounds, &mut sink)?;
+    let (raw, new_cached) = {
+        let mut sink = rec.dag_mut().scoped_sink(scope);
+        derive_exact_leaf_generic(
+            &input,
+            &active_bounds,
+            effective_hint,
+            cached_basis.as_ref().map(|c| &c.snapshot),
+            &mut sink,
+        )?
+    };
+    if let Some(fresh_basis) = new_cached {
+        rec.dag_mut().set_cached_basis(fresh_basis);
+    }
     let claim = match raw {
         RawLeafResult::Absurd(step) => basis::ProvedClaim::Absurd(step),
         RawLeafResult::Bound { step, bound } => basis::ProvedClaim::Bound { step, bound },
     };
 
     Ok(claim)
+}
+
+pub(crate) struct FragmentLeafSpec<'a> {
+    pub(crate) problem: &'a problem::MipProblem,
+    pub(crate) active_level: level::Id,
+    pub(crate) snap: &'a stitch::ViprEpochSnapshot,
+    pub(crate) active_bounds: &'a stitch::FragmentActiveBounds,
+    pub(crate) node_id: store::NodeId,
+    pub(crate) cutoff_policy: vipr::CutoffUsage,
 }
 
 /// Derives an exact leaf [`stitch::LocalClaim`] for `node_id` inside worker fragment `frag`.
@@ -105,20 +230,74 @@ pub(crate) fn derive_exact_leaf_into_fragment(
     node_id: store::NodeId,
     cutoff_policy: vipr::CutoffUsage,
 ) -> Result<stitch::LocalClaim, vipr::ViprError> {
-    let input = LeafDerivationInput {
+    let spec = FragmentLeafSpec {
         problem,
         active_level,
-        basis: snap.basis(),
-        cutoff: snap.cutoff(),
+        snap,
+        active_bounds,
+        node_id,
         cutoff_policy,
     };
-    let mut sink = frag.sink(stitch::StepOwner::Node(node_id));
-    let raw = derive_exact_leaf_generic(&input, active_bounds, &mut sink)?;
+    derive_leaf_into_fragment_with_opt_hint(frag, &spec, None)
+}
+
+/// Derives an exact leaf [`stitch::LocalClaim`] inside worker fragment `frag` using an explicit
+/// [`basis::LeafHint`] with automatic fallback to a warm-started or slack LP solve.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "entry point for worker NodeLp basis/ray reuse hints"
+    )
+)]
+pub(crate) fn derive_exact_leaf_with_hint_into_fragment(
+    frag: &mut stitch::WorkerProofFragment,
+    spec: &FragmentLeafSpec<'_>,
+    hint: basis::LeafHint<'_>,
+) -> Result<stitch::LocalClaim, vipr::ViprError> {
+    derive_leaf_into_fragment_with_opt_hint(frag, spec, Some(hint))
+}
+
+fn derive_leaf_into_fragment_with_opt_hint(
+    frag: &mut stitch::WorkerProofFragment,
+    spec: &FragmentLeafSpec<'_>,
+    explicit_hint: Option<basis::LeafHint<'_>>,
+) -> Result<stitch::LocalClaim, vipr::ViprError> {
+    let cached_basis = frag.cached_basis().cloned();
+    let effective_hint = explicit_hint.or_else(|| {
+        cached_basis.as_ref().and_then(|cached| {
+            cached
+                .primals
+                .as_deref()
+                .filter(|p| basis::primals_satisfy_bounds(p, spec.active_bounds))
+                .map(|_| basis::LeafHint::Basis(&cached.partition))
+        })
+    });
+    let input = LeafDerivationInput {
+        problem: spec.problem,
+        active_level: spec.active_level,
+        basis: spec.snap.basis(),
+        cutoff: spec.snap.cutoff(),
+        cutoff_policy: spec.cutoff_policy,
+    };
+    let (raw, new_cached) = {
+        let mut sink = frag.sink(stitch::StepOwner::Node(spec.node_id));
+        derive_exact_leaf_generic(
+            &input,
+            spec.active_bounds,
+            effective_hint,
+            cached_basis.as_ref().map(|c| &c.snapshot),
+            &mut sink,
+        )?
+    };
+    if let Some(fresh_basis) = new_cached {
+        frag.set_cached_basis(fresh_basis);
+    }
     let claim = match raw {
         RawLeafResult::Absurd(step_ref) => stitch::LocalClaim::Absurd(step_ref),
         RawLeafResult::Bound { step, bound } => stitch::LocalClaim::Bound { step, bound },
     };
-    frag.record_leaf(node_id, claim.clone());
+    frag.record_leaf(spec.node_id, claim.clone());
 
     Ok(claim)
 }
@@ -141,8 +320,10 @@ pub(crate) fn derive_crossed_leaf_into_fragment(
 fn derive_exact_leaf_generic<S, B>(
     input: &LeafDerivationInput<'_>,
     active_bounds: &B,
+    hint: Option<basis::LeafHint<'_>>,
+    warm_snapshot: Option<&lp_basis::BasisSnapshot>,
     sink: &mut S,
-) -> Result<RawLeafResult<S::Ref>, vipr::ViprError>
+) -> Result<(RawLeafResult<S::Ref>, Option<basis::CachedLpBasis>), vipr::ViprError>
 where
     S: basis::ProofSink,
     B: basis::BoundTable<S::Ref>,
@@ -157,6 +338,12 @@ where
         .objectives()
         .objective(lvl.objective())
         .ok_or(vipr::ViprError::InvalidLevel(input.active_level))?;
+
+    if let Some(leaf_hint) = hint
+        && let Some(direct) = try_derive_leaf_from_hint(input, active_bounds, leaf_hint, sink)?
+    {
+        return Ok((direct, None));
+    }
 
     let mut builder = lp_solver::LpBuilder::new();
     let mut vars = Vec::with_capacity(input.problem.columns().len());
@@ -191,7 +378,7 @@ where
                 if let Ok(step) =
                     derive::derive_crossed_bound_with(active_bounds, col_id.slot(), sink)
                 {
-                    return Ok(RawLeafResult::Absurd(step));
+                    return Ok((RawLeafResult::Absurd(step), None));
                 }
                 return Err(err.into());
             }
@@ -215,7 +402,7 @@ where
                     row_id,
                     sink,
                 )?;
-                return Ok(RawLeafResult::Absurd(step));
+                return Ok((RawLeafResult::Absurd(step), None));
             }
             continue;
         }
@@ -229,7 +416,7 @@ where
                     row_id,
                     sink,
                 )?;
-                return Ok(RawLeafResult::Absurd(step));
+                return Ok((RawLeafResult::Absurd(step), None));
             }
             Err(err) => return Err(err.into()),
         }
@@ -257,13 +444,16 @@ where
                     row_id,
                     sink,
                 ) {
-                    return Ok(RawLeafResult::Absurd(step));
+                    return Ok((RawLeafResult::Absurd(step), None));
                 }
             }
             return Err(lp_solver::LpError::UnreachableRow.into());
         }
         Err(err) => return Err(err.into()),
     };
+    if let Some(snap) = warm_snapshot {
+        let _ = lp.load_basis_or_adapt(snap);
+    }
     let lp_out = lp.solve()?;
 
     match lp_out.verdict() {
@@ -285,7 +475,7 @@ where
                 sink,
             )?;
 
-            Ok(RawLeafResult::Absurd(step))
+            Ok((RawLeafResult::Absurd(step), None))
         }
         lp_solver::LpVerdict::Optimal => {
             let mut duals = Vec::new();
@@ -298,6 +488,13 @@ where
                     }
                 }
             }
+            let cached = extract_cached_basis_from_lp(
+                &lp,
+                &lp_out,
+                &vars,
+                &row_map,
+                input.problem.rows().len(),
+            );
             let (bound_step, bound) = derive::derive_dual_bound_with(
                 input.basis,
                 input.problem,
@@ -305,24 +502,9 @@ where
                 &duals,
                 sink,
             )?;
-            if input.cutoff_policy == vipr::CutoffUsage::Allowed
-                && let Some(&(cutoff_step, ref cutoff_rhs)) = input.cutoff
-                && &bound > cutoff_rhs
-            {
-                let absurd_step = derive::derive_cutoff_absurd_with(
-                    bound_step,
-                    &bound,
-                    cutoff_step,
-                    cutoff_rhs,
-                    sink,
-                )?;
-                return Ok(RawLeafResult::Absurd(absurd_step));
-            }
+            let res = finish_dual_bound_claim(input, bound_step, bound, sink)?;
 
-            Ok(RawLeafResult::Bound {
-                step: bound_step,
-                bound,
-            })
+            Ok((res, cached))
         }
         lp_solver::LpVerdict::Unbounded => Err(vipr::ViprError::NonCertifiableLeafLp("Unbounded")),
         lp_solver::LpVerdict::InfeasibleOrUnbounded => Err(vipr::ViprError::NonCertifiableLeafLp(
@@ -337,4 +519,109 @@ where
             Err(vipr::ViprError::NonCertifiableLeafLp("Unsolved"))
         }
     }
+}
+
+fn try_derive_leaf_from_hint<S, B>(
+    input: &LeafDerivationInput<'_>,
+    active_bounds: &B,
+    hint: basis::LeafHint<'_>,
+    sink: &mut S,
+) -> Result<Option<RawLeafResult<S::Ref>>, vipr::ViprError>
+where
+    S: basis::ProofSink,
+    B: basis::BoundTable<S::Ref>,
+{
+    let cutoff_rhs = if input.cutoff_policy == vipr::CutoffUsage::Allowed {
+        input.cutoff.map(|(_, rhs)| rhs)
+    } else {
+        None
+    };
+    match hint {
+        basis::LeafHint::Farkas(mults) => {
+            if mults.is_empty() {
+                return Ok(None);
+            }
+            match derive::derive_farkas_with(input.basis, input.problem, active_bounds, mults, sink)
+            {
+                Ok(step) => Ok(Some(RawLeafResult::Absurd(step))),
+                Err(_) => Ok(None),
+            }
+        }
+        basis::LeafHint::Basis(partition) => {
+            let Some((bound_step, bound)) = derive::try_derive_dual_bound_from_basis_with(
+                input.basis,
+                input.problem,
+                active_bounds,
+                partition,
+                cutoff_rhs,
+                sink,
+            )?
+            else {
+                return Ok(None);
+            };
+            finish_dual_bound_claim(input, bound_step, bound, sink).map(Some)
+        }
+        basis::LeafHint::Duals(duals) => {
+            let Some((bound_step, bound)) = derive::try_derive_dual_bound_from_duals_with(
+                input.basis,
+                input.problem,
+                active_bounds,
+                duals,
+                cutoff_rhs,
+                sink,
+            )?
+            else {
+                return Ok(None);
+            };
+            finish_dual_bound_claim(input, bound_step, bound, sink).map(Some)
+        }
+    }
+}
+
+fn finish_dual_bound_claim<S: basis::ProofSink>(
+    input: &LeafDerivationInput<'_>,
+    bound_step: S::Ref,
+    bound: BigRational,
+    sink: &mut S,
+) -> Result<RawLeafResult<S::Ref>, vipr::ViprError> {
+    if input.cutoff_policy == vipr::CutoffUsage::Allowed
+        && let Some(&(cutoff_step, ref cutoff_rhs)) = input.cutoff
+        && &bound > cutoff_rhs
+    {
+        let absurd_step =
+            derive::derive_cutoff_absurd_with(bound_step, &bound, cutoff_step, cutoff_rhs, sink)?;
+        return Ok(RawLeafResult::Absurd(absurd_step));
+    }
+
+    Ok(RawLeafResult::Bound {
+        step: bound_step,
+        bound,
+    })
+}
+
+fn extract_cached_basis_from_lp(
+    lp: &lp_solver::LpSolver,
+    lp_out: &lp_solver::LpOutcome,
+    vars: &[lp_solver::Var],
+    row_map: &[(lp_solver::Row, row::Id)],
+    num_rows: usize,
+) -> Option<basis::CachedLpBasis> {
+    let snapshot = lp.basis_snapshot(lp_basis::WeightRetention::Keep);
+    let mut col_statuses = Vec::with_capacity(vars.len());
+    for &var in vars {
+        col_statuses.push(lp.basis_var_status(&snapshot, var)?);
+    }
+    let mut row_statuses = vec![lp_basis::VarBasisStatus::Basic; num_rows];
+    for &(lp_row, prob_row) in row_map {
+        let status = lp.basis_row_status(&snapshot, lp_row)?;
+        let slot = row_statuses.get_mut(prob_row.slot())?;
+        *slot = status;
+    }
+    let primals = lp_out.primals_slice().map(ToOwned::to_owned);
+
+    Some(basis::CachedLpBasis {
+        snapshot,
+        partition: basis::BasisPartition::new(col_statuses, row_statuses),
+        primals,
+    })
 }

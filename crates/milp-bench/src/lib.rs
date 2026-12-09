@@ -179,6 +179,9 @@ pub struct RunArgs {
     /// Write results to `<path>` (`.tsv` or `.json`) in addition to printing to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Optional path to write per-instance 11-phase deterministic work shares (`.tsv` or `.json`).
+    #[arg(long)]
+    pub phases_out: Option<PathBuf>,
 }
 
 /// Arguments for `milp-bench diff`.

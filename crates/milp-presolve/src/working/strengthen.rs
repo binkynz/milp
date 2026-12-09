@@ -58,6 +58,9 @@ pub(crate) struct RowMath;
 
 impl RowMath {
     pub(crate) fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+        if a == 1 || b == 1 {
+            return 1;
+        }
         while b != 0 {
             let r = a % b;
             a = b;
@@ -83,7 +86,13 @@ impl RowMath {
     }
 
     pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+        if a == 1 || b == 1 {
+            return 1;
+        }
         while b != 0 {
+            if let (Ok(a64), Ok(b64)) = (u64::try_from(a), u64::try_from(b)) {
+                return u128::from(Self::gcd_u64(a64, b64));
+            }
             let r = a % b;
             a = b;
             b = r;

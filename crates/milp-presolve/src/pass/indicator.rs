@@ -333,6 +333,7 @@ fn resolve_working_indicators(
     cancel: Option<&AtomicBool>,
 ) -> Result<bool, outcome::Contradiction> {
     let count = working.matrix.indicators.len();
+    let mut terms: Vec<(u32, i64)> = Vec::new();
     for ind_idx in 0..count {
         if scheduler::PresolveScheduler::flag_cancelled(cancel)
             || !scheduler.record_work(1).is_running()
@@ -366,7 +367,8 @@ fn resolve_working_indicators(
             continue;
         }
 
-        let terms = row_ref.terms().to_vec();
+        terms.clear();
+        terms.extend_from_slice(row_ref.terms());
         let lower = row_ref.lower();
         let upper = row_ref.upper();
         working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));

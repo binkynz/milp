@@ -572,7 +572,7 @@ where
                 let mut re_req = lp_node::NodeSolveRequest::default();
                 re_req.pivot_limit = solver::PivotLimit::new(chunk_pivots);
                 re_req.cutoff = lp_cutoff;
-                re_req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                re_req.bound_policy = lp_node::BoundEvaluationPolicy::Direct;
                 let lp_re_before = worker.runtime.clock.spent_raw();
                 lp_outcome = worker.relaxation.node_lp.solve_with_cancel(
                     re_req,
@@ -623,7 +623,7 @@ where
                             let mut settle_req = lp_node::NodeSolveRequest::default();
                             settle_req.pivot_limit = solver::PivotLimit::new(chunk_pivots);
                             settle_req.cutoff = lp_cutoff;
-                            settle_req.bound_policy = lp_node::BoundEvaluationPolicy::Each;
+                            settle_req.bound_policy = lp_node::BoundEvaluationPolicy::Direct;
                             let settle_lp_before = worker.runtime.clock.spent_raw();
                             lp_outcome = worker.relaxation.node_lp.solve_with_cancel(
                                 settle_req,

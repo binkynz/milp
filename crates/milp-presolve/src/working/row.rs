@@ -390,6 +390,13 @@ impl Row {
         self.upper = upper;
     }
 
+    pub(crate) fn remove_term_col(&mut self, col_slot: u32) -> bool {
+        let before = self.terms.len();
+        self.terms.retain(|&(slot, _)| slot != col_slot);
+
+        self.terms.len() != before
+    }
+
     pub(crate) fn set_coeff_at(&mut self, pos: usize, coeff: i64) -> bool {
         if let Some(entry) = self.terms.get_mut(pos) {
             entry.1 = coeff;

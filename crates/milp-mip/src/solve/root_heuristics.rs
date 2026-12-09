@@ -9,12 +9,13 @@
 //! - Matteo Fischetti, Fred Glover, Andrea Lodi (2005). The feasibility pump. Mathematical
 //!   Programming 104(1):91-104.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 use num_traits::ToPrimitive as _;
 
 use milp_core::model::{column, problem};
-use milp_core::{clock, invariant};
+use milp_core::{clock, domain, invariant};
 use milp_lp::solver as lp_solver;
 
 use crate::metrics;
@@ -592,6 +593,73 @@ pub(crate) fn classify_pre_lp_incumbent(
     }
 }
 
+/// Collects active root variable bounds from `slot`'s constraint-propagation trail, falling back to
+/// problem column bounds.
+pub(crate) fn collect_slot_bounds(
+    slot: &barrier::WorkerSlot,
+    problem: &problem::MipProblem,
+) -> Vec<domain::Bounds> {
+    problem
+        .columns()
+        .iter()
+        .map(|(col_id, col_def)| {
+            slot.state
+                .relaxation
+                .trail
+                .bounds(col_id)
+                .unwrap_or_else(|| col_def.bounds())
+        })
+        .collect()
+}
+
+/// Commits root worker epoch outputs prior to pushing the initial `root_node` into
+/// [`crate::node::store::NodeStore`], preserving canonical `WorkerId` ordering without prematurely
+/// sealing an empty frontier tree's global lower bound equal to the incumbent.
+pub(crate) fn commit_pre_frontier_outputs(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    mut outputs: Vec<state::WorkerEpochOutput>,
+) {
+    if outputs.is_empty() {
+        return;
+    }
+    outputs.sort_by_key(state::WorkerEpochOutput::worker);
+    let prev_inc = st.shared.state.incumbent_objective().cloned();
+    let active_level = st.shared.ctx.objective.active_level;
+    let empty_live = BTreeSet::new();
+    let mut metric_deltas = Vec::with_capacity(outputs.len());
+
+    for mut out in outputs {
+        if let Some(inc) = out.incumbent.take()
+            && st.shared.state.offer_incumbent_for_level(active_level, inc)
+        {
+            out.metrics.tree.events.incumbents_found =
+                out.metrics.tree.events.incumbents_found.saturating_add(1);
+        }
+        st.shared
+            .state
+            .tree
+            .global_fixings
+            .extend(out.learning.global_fixings);
+        for rec in out.learning.cuts.learned_clauses {
+            st.shared.state.cuts.conflict_clauses.insert_with_lbd(
+                rec.lits,
+                rec.lbd,
+                rec.validity,
+                &empty_live,
+            );
+        }
+        metric_deltas.push(out.metrics);
+    }
+
+    st.shared.state.metrics.merge_deltas(metric_deltas);
+    let inc_ub = st.shared.state.incumbent_objective().cloned();
+    let _ = st.shared.state.metrics.update_bounds(None, inc_ub);
+    if st.shared.state.incumbent_objective() != prev_inc.as_ref() {
+        level_state::refresh_after_incumbent(spec, st);
+    }
+}
+
 pub(crate) fn extract_rounded_integers(problem: &problem::MipProblem, primals: &[f64]) -> Vec<i64> {
     problem
         .columns()
@@ -619,6 +687,8 @@ pub(crate) fn extract_rounded_integers(problem: &problem::MipProblem, primals: &
 
 #[cfg(test)]
 mod tests {
+    use milp_core::{domain, model};
+
     use crate::schedule;
 
     #[test]
@@ -639,5 +709,32 @@ mod tests {
             super::classify_pre_lp_incumbent(true, Some(schedule::PRE_LP_WIDE_GAP_PPM)),
             schedule::PreLpIncumbentStatus::Present
         );
+    }
+
+    #[test]
+    fn extract_rounded_integers_rounds_integers_and_zeroes_continuous_and_non_finite() {
+        let mut pb = model::builder::Builder::new();
+        let x0 = pb
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                model::column::Integrality::Integer,
+            )
+            .unwrap();
+        let x1 = pb
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                model::column::Integrality::Continuous,
+            )
+            .unwrap();
+        let x2 = pb
+            .column_domain(
+                domain::Bounds::new(0, 10).unwrap(),
+                model::column::Integrality::Integer,
+            )
+            .unwrap();
+        let _ = (x0, x1, x2);
+        let prob = pb.build();
+        let rounded = super::extract_rounded_integers(&prob, &[2.6, 4.9, f64::NAN]);
+        assert_eq!(rounded, vec![3, 0, 0]);
     }
 }

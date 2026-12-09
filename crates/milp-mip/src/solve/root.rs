@@ -12,21 +12,36 @@
 //!   Berlin. Published by Cuvillier, Göttingen, 2009.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
+use milp_core::model::{column, value as model_value};
 use milp_core::space::{node as space_node, point};
-use milp_core::{clock, invariant};
+use milp_core::{clock, domain, exec, invariant};
 use milp_exact::number;
 use milp_lp::{basis, node as lp_node, propagation, solver as lp_solver};
 
+use crate::config::types;
 use crate::metrics;
-use crate::node::{self, candidate, eval, store};
+use crate::node::{self, candidate, eval, state, store, worker};
+use crate::primal::rapid_clique;
 use crate::schedule;
-use crate::solve::{self, barrier, level_state, root_cuts, root_heuristics};
+use crate::solve::{self, barrier, level_state, root_cuts, root_heuristics, root_tasks};
 #[cfg(feature = "vipr")]
 use crate::vipr::{self, leaf};
 
 const ROOT_LP_CHUNK_PIVOTS: u32 = 256;
 const MAX_ROOT_LAZY_ROUNDS: usize = 64;
+const ROOT_PARALLEL_THRESHOLD_RAW: u64 = 65_536;
+const ROOT_AUX_LP_THRESHOLD_RAW: u64 = 16_777_216;
+const ROOT_HEAVY_HEUR_THRESHOLD_RAW: u64 = 8_388_608;
+const ROOT_EPOCH_WORK_RAW: u64 = 32_768;
+const ROOT_LIGHT_HEUR_ROLE_CAP_RAW: u64 = 16_384;
+const ROOT_LIGHT_EVAL_CAP_RAW: u64 = 32_768;
+const ROOT_LIGHT_EVAL_PIVOTS: u32 = 128;
+const ROOT_HEAVY_HEUR_ROLE_CAP_RAW: u64 = 32_768;
+const ROOT_HEAVY_EVAL_CAP_RAW: u64 = 131_072;
+const ROOT_HEAVY_EVAL_PIVOTS: u32 = 256;
+const ROOT_HEUR_REFRESH_EPOCHS: u64 = 32;
 
 /// Executes initial pre-LP first-point search, root LP relaxation, lazy separation, root cutting
 /// planes, and root primal heuristic fanout for `spec` and `st`.
@@ -78,7 +93,7 @@ pub(crate) fn run_root_stage(
         )));
     }
 
-    let root_lp_result = match solve_initial_root_lp(spec, st, runner, cancel_atomic)? {
+    let root_lp_result = match solve_initial_root_lp(spec, st, runner, runtime.cancel)? {
         RootPropOrLp::InfeasibleEarly => {
             let out = runner.flush_main_slot();
             st.shared
@@ -225,6 +240,10 @@ pub(crate) fn run_root_stage(
         .commit_epoch_barrier(vec![root_out], &st.shared.ctx, cfg);
     level_state::emit_progress(spec, st, runtime);
 
+    if !cfg.runtime.certified.is_on() && level_state::is_gap_closed(st) {
+        return Ok(Some(build_optimal_root_result(st)));
+    }
+
     if st.root.status.relaxation_status != level_state::RelaxationBoundedness::Unbounded
         && !cfg.runtime.certified.is_on()
         && !level_state::is_gap_closed(st)
@@ -306,6 +325,151 @@ pub(crate) struct OptimalRootData {
     reduced_costs: Vec<lp_node::SafeReducedCost>,
 }
 
+struct LpSolveCursor {
+    pivots_rem: u32,
+    bound_tracker: eval::ChunkBoundTracker,
+    corrector_throttle: eval::CorrectorThrottle,
+}
+
+impl LpSolveCursor {
+    fn new(max_node_pivots: u32) -> Self {
+        Self {
+            pivots_rem: max_node_pivots,
+            bound_tracker: eval::ChunkBoundTracker::default(),
+            corrector_throttle: eval::CorrectorThrottle::new(),
+        }
+    }
+}
+
+enum LpStepBound<'a> {
+    SingleLimit {
+        st: &'a level_state::LevelState,
+    },
+    EpochFrame {
+        cap: u64,
+        limit_st: Option<&'a level_state::LevelState>,
+    },
+}
+
+fn step_node_lp_chunks(
+    cfg: &crate::config::EngineConfig,
+    lp: &mut lp_node::NodeLp,
+    work_clock: &mut clock::WorkClock,
+    cursor: &mut LpSolveCursor,
+    lp_cutoff: Option<i64>,
+    bound: LpStepBound<'_>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Result<lp_node::NodeOutcome, solve::SolveError> {
+    let outcome = match bound {
+        LpStepBound::EpochFrame { cap, limit_st } => {
+            let mut frame = work_clock.push_frame(cap);
+            let out = loop {
+                let (step_out, unflushed, pivots_done) = step_lp_single_chunk(
+                    cfg,
+                    lp,
+                    frame.clock_mut(),
+                    cursor,
+                    lp_cutoff,
+                    cancel_atomic,
+                )?;
+                let single_expired = limit_st.is_some_and(|st| {
+                    let spent_total = st
+                        .shared
+                        .state
+                        .metrics
+                        .total_raw()
+                        .saturating_add(unflushed);
+                    cfg.control
+                        .work
+                        .work_limit
+                        .is_some_and(|l| spent_total >= l)
+                });
+                let stop_now = pivots_done
+                    || clock::CancelToken::flag_cancelled(cancel_atomic)
+                    || single_expired
+                    || frame.is_expired();
+                if !is_budget_unsolved(&step_out) || stop_now {
+                    break step_out;
+                }
+            };
+            let _ = frame.finish();
+            out
+        }
+        LpStepBound::SingleLimit { st } => loop {
+            let (step_out, unflushed, pivots_done) =
+                step_lp_single_chunk(cfg, lp, work_clock, cursor, lp_cutoff, cancel_atomic)?;
+            let spent_total = st
+                .shared
+                .state
+                .metrics
+                .total_raw()
+                .saturating_add(unflushed);
+            let single_expired = cfg
+                .control
+                .work
+                .work_limit
+                .is_some_and(|l| spent_total >= l);
+            let stop_now =
+                pivots_done || clock::CancelToken::flag_cancelled(cancel_atomic) || single_expired;
+            if !is_budget_unsolved(&step_out) || stop_now {
+                break step_out;
+            }
+        },
+    };
+
+    Ok(outcome)
+}
+
+fn step_lp_single_chunk(
+    cfg: &crate::config::EngineConfig,
+    lp: &mut lp_node::NodeLp,
+    clk: &mut clock::WorkClock,
+    cursor: &mut LpSolveCursor,
+    lp_cutoff: Option<i64>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Result<(lp_node::NodeOutcome, u64, bool), solve::SolveError> {
+    let step_pivots = cursor.pivots_rem.min(ROOT_LP_CHUNK_PIVOTS);
+    if step_pivots == 0 {
+        return Ok((
+            lp_node::NodeOutcome::Unsolved {
+                cause: lp_node::NodeUnsolvedCause::Budget,
+                safe_bound: None,
+                safe_value: None,
+            },
+            clk.unflushed_raw(),
+            true,
+        ));
+    }
+    let final_chunk = eval::FinalChunk::from_last(cursor.pivots_rem <= step_pivots);
+    let bound_policy = cursor.corrector_throttle.policy_for_chunk(final_chunk);
+    let mut req = lp_node::NodeSolveRequest::default();
+    req.pivot_limit = lp_solver::PivotLimit::new(step_pivots);
+    req.cutoff = lp_cutoff;
+    req.bound_policy = bound_policy;
+    if cfg.relaxation.cuts.policy.root_fixing.is_on() && !cfg.runtime.certified.is_on() {
+        req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
+    }
+    let mark = eval::CorrectorThrottle::snapshot_clock(clk);
+    let out = lp.solve_with_cancel(req, clk, cancel_atomic)?;
+    cursor
+        .corrector_throttle
+        .finish_chunk(bound_policy, &out, mark, clk);
+    cursor.bound_tracker.record(&out);
+    cursor.pivots_rem = cursor.pivots_rem.saturating_sub(step_pivots);
+
+    Ok((out, clk.unflushed_raw(), cursor.pivots_rem == 0))
+}
+
+fn record_root_lp_spent(pending: &mut worker::WorkerPendingDeltas, lp_spent: u64) {
+    if lp_spent > 0 {
+        pending
+            .metrics
+            .record_phase(metrics::Phase::RootLp, lp_spent);
+        pending.metrics.work.node_lp_raw =
+            pending.metrics.work.node_lp_raw.saturating_add(lp_spent);
+    }
+}
+
 pub(crate) fn solve_root_lp_chunked(
     spec: &solve::LevelSpec,
     st: &level_state::LevelState,
@@ -315,74 +479,30 @@ pub(crate) fn solve_root_lp_chunked(
 ) -> Result<lp_node::NodeOutcome, solve::SolveError> {
     let cfg = &spec.execution.cfg;
     let lp_before = slot.state.runtime.clock.spent_raw();
-    let mut pivots_rem = cfg.relaxation.lp.pivots.max_node_pivots.get();
-    let mut bound_tracker = eval::ChunkBoundTracker::default();
-    let mut corrector_throttle = eval::CorrectorThrottle::new();
-    let outcome = loop {
-        let step_pivots = pivots_rem.min(ROOT_LP_CHUNK_PIVOTS);
-        let final_chunk = eval::FinalChunk::from_last(pivots_rem <= step_pivots);
-        let bound_policy = corrector_throttle.policy_for_chunk(final_chunk);
-        let mut req = lp_node::NodeSolveRequest::default();
-        req.pivot_limit = lp_solver::PivotLimit::new(step_pivots);
-        req.cutoff = lp_cutoff;
-        req.bound_policy = bound_policy;
-        if cfg.relaxation.cuts.policy.root_fixing.is_on() && !cfg.runtime.certified.is_on() {
-            req.collect_reduced_costs = lp_node::CollectReducedCosts::Yes;
-        }
-        let step_out = {
-            let w = &mut slot.state;
-            let mark = eval::CorrectorThrottle::snapshot_clock(&w.runtime.clock);
-            let out =
-                w.relaxation
-                    .node_lp
-                    .solve_with_cancel(req, &mut w.runtime.clock, cancel_atomic)?;
-            corrector_throttle.finish_chunk(bound_policy, &out, mark, &w.runtime.clock);
-            bound_tracker.record(&out);
-            out
-        };
-        pivots_rem = pivots_rem.saturating_sub(step_pivots);
-        let spent_total = st
-            .shared
-            .state
-            .metrics
-            .total_raw()
-            .saturating_add(slot.state.runtime.clock.unflushed_raw());
-        let stop_now = pivots_rem == 0
-            || clock::CancelToken::flag_cancelled(cancel_atomic)
-            || cfg
-                .control
-                .work
-                .work_limit
-                .is_some_and(|l| spent_total >= l);
-        if !matches!(
-            step_out,
-            lp_node::NodeOutcome::Unsolved {
-                cause: lp_node::NodeUnsolvedCause::Budget,
-                ..
-            }
-        ) || stop_now
-        {
-            break bound_tracker
-                .finalize(step_out, eval::ReducedCostBoundPairing::PreserveWhenPresent);
-        }
+    let mut cursor = LpSolveCursor::new(cfg.relaxation.lp.pivots.max_node_pivots.get());
+    let raw_outcome = {
+        let w = &mut slot.state;
+        step_node_lp_chunks(
+            cfg,
+            &mut w.relaxation.node_lp,
+            &mut w.runtime.clock,
+            &mut cursor,
+            lp_cutoff,
+            LpStepBound::SingleLimit { st },
+            cancel_atomic,
+        )?
     };
+    let outcome = cursor.bound_tracker.finalize(
+        raw_outcome,
+        eval::ReducedCostBoundPairing::PreserveWhenPresent,
+    );
     let lp_spent = slot
         .state
         .runtime
         .clock
         .spent_raw()
         .saturating_sub(lp_before);
-    slot.state
-        .pending
-        .metrics
-        .record_phase(metrics::Phase::RootLp, lp_spent);
-    slot.state.pending.metrics.work.node_lp_raw = slot
-        .state
-        .pending
-        .metrics
-        .work
-        .node_lp_raw
-        .saturating_add(lp_spent);
+    record_root_lp_spent(&mut slot.state.pending, lp_spent);
 
     Ok(outcome)
 }
@@ -391,39 +511,857 @@ fn solve_initial_root_lp(
     spec: &solve::LevelSpec,
     st: &mut level_state::LevelState,
     runner: &mut barrier::BarrierRunner,
-    cancel_atomic: Option<&AtomicBool>,
+    cancel: Option<&clock::CancelToken>,
 ) -> Result<RootPropOrLp, solve::SolveError> {
     let cfg = &spec.execution.cfg;
-    let slot_arc = runner.slots.first().ok_or_else(|| {
-        solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root::slot"))
-    })?;
-    let mut slot = slot_arc
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(b) = &spec.warm_start.basis {
-        let _ = slot.state.relaxation.node_lp.load_basis_or_adapt(b);
-    }
-    if let Some(c) = &spec.warm_start.crossover {
-        slot.state.relaxation.node_lp.restore_crossover(c);
-    }
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let tight_bounds = {
+        let slot_arc = runner.slots.first().ok_or_else(|| {
+            solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root::slot"))
+        })?;
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(b) = &spec.warm_start.basis {
+            let _ = slot.state.relaxation.node_lp.load_basis_or_adapt(b);
+        }
+        if let Some(c) = &spec.warm_start.crossover {
+            slot.state.relaxation.node_lp.restore_crossover(c);
+        }
 
-    if !cfg.runtime.certified.is_on()
-        && slot
-            .state
-            .propagate_activity(&st.shared.ctx, node::NODE_PROP_ROOT_OPS, 0)
-            == propagation::activity::PropagationVerdict::Empty
-    {
-        return Ok(RootPropOrLp::InfeasibleEarly);
-    }
+        if !cfg.runtime.certified.is_on()
+            && slot
+                .state
+                .propagate_activity(&st.shared.ctx, node::NODE_PROP_ROOT_OPS, 0)
+                == propagation::activity::PropagationVerdict::Empty
+        {
+            return Ok(RootPropOrLp::InfeasibleEarly);
+        }
 
+        if runner.num_workers() <= 1 || cfg.runtime.certified.is_on() {
+            let lp_cutoff = st
+                .shared
+                .state
+                .incumbent_objective()
+                .and_then(|inc| st.shared.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
+            let outcome = solve_root_lp_chunked(spec, st, &mut slot, lp_cutoff, cancel_atomic)?;
+
+            return Ok(RootPropOrLp::Lp(Box::new(outcome)));
+        }
+
+        collect_tightened_root_bounds(&slot, &st.shared.ctx.problems.problem)
+    };
+
+    solve_initial_root_lp_concurrent(spec, st, runner, &tight_bounds, cancel)
+}
+
+fn collect_tightened_root_bounds(
+    slot: &barrier::WorkerSlot,
+    problem: &milp_core::model::problem::MipProblem,
+) -> Vec<(column::Id, domain::Bounds)> {
+    problem
+        .columns()
+        .iter()
+        .filter_map(|(col_id, col_def)| {
+            let cur = slot.state.relaxation.trail.bounds(col_id)?;
+            let orig = col_def.bounds();
+            if cur.lower() > orig.lower() || cur.upper() < orig.upper() {
+                Some((col_id, cur))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+struct PrimaryLpRunner {
+    cursor: LpSolveCursor,
+}
+
+struct AuxLpRunner {
+    node_lp: lp_node::NodeLp,
+    cursor: LpSolveCursor,
+}
+
+struct ParallelRootEpochReturn {
+    worker: clock::WorkerId,
+    output: state::WorkerEpochOutput,
+    lp_outcome: Option<lp_node::NodeOutcome>,
+    raw_safe_bound: Option<(number::Rational, Option<model_value::Value>)>,
+    primals: Option<Vec<f64>>,
+    basis: Option<basis::BasisSnapshot>,
+    crossover: Option<basis::CrossoverSnapshot>,
+    ran_heur: bool,
+}
+
+fn extract_raw_safe_bound(
+    outcome: &lp_node::NodeOutcome,
+) -> Option<(number::Rational, Option<model_value::Value>)> {
+    match outcome {
+        lp_node::NodeOutcome::Optimal {
+            safe_bound: Some(sb),
+            safe_value,
+            ..
+        }
+        | lp_node::NodeOutcome::Unsolved {
+            safe_bound: Some(sb),
+            safe_value,
+            ..
+        } => Some((sb.clone(), *safe_value)),
+        lp_node::NodeOutcome::Cutoff {
+            safe_bound,
+            safe_value,
+        } => Some((safe_bound.clone(), *safe_value)),
+        lp_node::NodeOutcome::Infeasible { .. }
+        | lp_node::NodeOutcome::Optimal {
+            safe_bound: None, ..
+        }
+        | lp_node::NodeOutcome::Unsolved {
+            safe_bound: None, ..
+        }
+        | _ => None,
+    }
+}
+
+fn merge_best_safe_bound(
+    best: &mut Option<(number::Rational, Option<model_value::Value>)>,
+    cand: Option<(number::Rational, Option<model_value::Value>)>,
+) {
+    let Some((sb, sv)) = cand else {
+        return;
+    };
+    let tighter = best.as_ref().is_none_or(|(cur_sb, _)| sb > *cur_sb);
+    if tighter {
+        *best = Some((sb, sv));
+    }
+}
+
+fn upgrade_unsolved_safe_bound(
+    outcome: lp_node::NodeOutcome,
+    best_raw: Option<&(number::Rational, Option<model_value::Value>)>,
+) -> lp_node::NodeOutcome {
+    let Some((best_sb, best_sv)) = best_raw else {
+        return outcome;
+    };
+    match outcome {
+        lp_node::NodeOutcome::Unsolved {
+            cause,
+            safe_bound,
+            safe_value,
+        } => {
+            if safe_bound.as_ref().is_none_or(|cur| *best_sb > *cur) {
+                lp_node::NodeOutcome::Unsolved {
+                    cause,
+                    safe_bound: Some(best_sb.clone()),
+                    safe_value: *best_sv,
+                }
+            } else {
+                lp_node::NodeOutcome::Unsolved {
+                    cause,
+                    safe_bound,
+                    safe_value,
+                }
+            }
+        }
+        lp_node::NodeOutcome::Optimal {
+            objective_approx,
+            safe_bound,
+            safe_value,
+            primals_approx,
+            reduced_costs,
+        } => {
+            if (safe_bound.is_none() || reduced_costs.is_empty())
+                && safe_bound.as_ref().is_none_or(|cur| *best_sb > *cur)
+            {
+                lp_node::NodeOutcome::Optimal {
+                    objective_approx,
+                    safe_bound: Some(best_sb.clone()),
+                    safe_value: *best_sv,
+                    primals_approx,
+                    reduced_costs,
+                }
+            } else {
+                lp_node::NodeOutcome::Optimal {
+                    objective_approx,
+                    safe_bound,
+                    safe_value,
+                    primals_approx,
+                    reduced_costs,
+                }
+            }
+        }
+        lp_node::NodeOutcome::Cutoff {
+            safe_bound,
+            safe_value,
+        } => {
+            if *best_sb > safe_bound {
+                lp_node::NodeOutcome::Cutoff {
+                    safe_bound: best_sb.clone(),
+                    safe_value: *best_sv,
+                }
+            } else {
+                lp_node::NodeOutcome::Cutoff {
+                    safe_bound,
+                    safe_value,
+                }
+            }
+        }
+        lp_node::NodeOutcome::Infeasible { farkas } => lp_node::NodeOutcome::Infeasible { farkas },
+        other => other,
+    }
+}
+
+fn is_budget_unsolved(outcome: &lp_node::NodeOutcome) -> bool {
+    matches!(
+        outcome,
+        lp_node::NodeOutcome::Unsolved {
+            cause: lp_node::NodeUnsolvedCause::Budget,
+            ..
+        }
+    )
+}
+
+fn is_settled_lp(outcome: &lp_node::NodeOutcome) -> bool {
+    !is_budget_unsolved(outcome)
+}
+
+fn solve_initial_root_lp_concurrent(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    tight_bounds: &[(column::Id, domain::Bounds)],
+    cancel: Option<&clock::CancelToken>,
+) -> Result<RootPropOrLp, solve::SolveError> {
+    let cfg = &spec.execution.cfg;
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let mut primary = PrimaryLpRunner {
+        cursor: LpSolveCursor::new(cfg.relaxation.lp.pivots.max_node_pivots.get()),
+    };
+    let mut best_raw_safe_bound: Option<(number::Rational, Option<model_value::Value>)> = None;
+
+    // Phase A: single bounded sequential warm solve up to 65_536 raw ticks without spawning
+    // helper workers, premature slot flushes, or intermediate ClockFrame interruptions on fast
+    // LPs (`workers == 1` equivalence when settled within 65_536 ticks).
     let lp_cutoff = st
         .shared
         .state
         .incumbent_objective()
         .and_then(|inc| st.shared.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
-    let outcome = solve_root_lp_chunked(spec, st, &mut slot, lp_cutoff, cancel_atomic)?;
+    let (step_out, single_limit_hit) = {
+        let slot_arc = runner.slots.first().ok_or_else(|| {
+            solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root::slot"))
+        })?;
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = slot.state.runtime.clock.spent_raw();
+        let out = {
+            let w = &mut slot.state;
+            step_node_lp_chunks(
+                cfg,
+                &mut w.relaxation.node_lp,
+                &mut w.runtime.clock,
+                &mut primary.cursor,
+                lp_cutoff,
+                LpStepBound::EpochFrame {
+                    cap: ROOT_PARALLEL_THRESHOLD_RAW,
+                    limit_st: Some(st),
+                },
+                cancel_atomic,
+            )?
+        };
+        let spent = slot.state.runtime.clock.spent_raw().saturating_sub(before);
+        record_root_lp_spent(&mut slot.state.pending, spent);
+        let spent_total = st
+            .shared
+            .state
+            .metrics
+            .total_raw()
+            .saturating_add(slot.state.runtime.clock.unflushed_raw());
+        let limit_hit = cfg
+            .control
+            .work
+            .work_limit
+            .is_some_and(|l| spent_total >= l);
+        (out, limit_hit)
+    };
+    primary.cursor.bound_tracker.record(&step_out);
+    merge_best_safe_bound(&mut best_raw_safe_bound, extract_raw_safe_bound(&step_out));
 
-    Ok(RootPropOrLp::Lp(Box::new(outcome)))
+    if is_settled_lp(&step_out) || primary.cursor.pivots_rem == 0 {
+        let fin = primary
+            .cursor
+            .bound_tracker
+            .finalize(step_out, eval::ReducedCostBoundPairing::PreserveWhenPresent);
+        return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+            fin,
+            best_raw_safe_bound.as_ref(),
+        ))));
+    }
+    if clock::CancelToken::any_cancelled(cancel) {
+        return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+            lp_node::NodeOutcome::Unsolved {
+                cause: lp_node::NodeUnsolvedCause::Cancelled,
+                safe_bound: None,
+                safe_value: None,
+            },
+            best_raw_safe_bound.as_ref(),
+        ))));
+    }
+    if single_limit_hit {
+        let root_out = runner.flush_main_slot();
+        root_heuristics::commit_pre_frontier_outputs(spec, st, vec![root_out]);
+        if let Some((ref sb, _)) = best_raw_safe_bound {
+            let lb = st.shared.ctx.objective.cutoff_config.bound_from_safe(sb);
+            let _ = st.shared.state.metrics.update_bounds(Some(lb), None);
+        }
+        return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+            lp_node::NodeOutcome::Unsolved {
+                cause: lp_node::NodeUnsolvedCause::Budget,
+                safe_bound: None,
+                safe_value: None,
+            },
+            best_raw_safe_bound.as_ref(),
+        ))));
+    }
+
+    // Flush Phase A deltas cleanly right before launching concurrent Phase B epochs.
+    let phase_a_out = runner.flush_main_slot();
+    root_heuristics::commit_pre_frontier_outputs(spec, st, vec![phase_a_out]);
+    if let Some((ref sb, _)) = best_raw_safe_bound {
+        let lb = st.shared.ctx.objective.cutoff_config.bound_from_safe(sb);
+        let _ = st.shared.state.metrics.update_bounds(Some(lb), None);
+    }
+
+    // Phase B: initial Root LP exceeded threshold without settling; launch concurrent barrier
+    // epochs pairing primary Worker 0, auxiliary strategy LP clone Worker 1, and constructive/primal
+    // heuristic Workers 2..(W-1).
+    runner.ensure_helper_slots(&st.shared.ctx, st.scheduler.generation, cfg)?;
+    let (bounds, mut seed_primals) = {
+        let slot_arc = runner.slots.first().ok_or_else(|| {
+            solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root::slot"))
+        })?;
+        let slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bounds_vec = Arc::new(root_heuristics::collect_slot_bounds(
+            &slot,
+            &st.shared.ctx.problems.problem,
+        ));
+        let primals_opt = slot
+            .state
+            .relaxation
+            .node_lp
+            .iterate()
+            .map(|it| Arc::new(it.col_values()));
+        (bounds_vec, primals_opt)
+    };
+
+    let aux_runner_arc: Arc<Mutex<Option<AuxLpRunner>>> = Arc::new(Mutex::new(None));
+    let mut aux_initialized = false;
+    let primary_arc = Arc::new(Mutex::new(primary));
+    let num_workers = runner.num_workers();
+    let mut heur_done_masks = vec![0_u16; num_workers];
+    let mut epoch_idx = 0_u64;
+
+    loop {
+        if !aux_initialized && st.shared.state.metrics.node_lp_raw() >= ROOT_AUX_LP_THRESHOLD_RAW {
+            let aux_lp = build_aux_root_lp(spec, st, tight_bounds)?;
+            *aux_runner_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(aux_lp);
+            aux_initialized = true;
+        }
+        let lp_cutoff = st
+            .shared
+            .state
+            .incumbent_objective()
+            .and_then(|inc| st.shared.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
+        let node_lp_raw = st.shared.state.metrics.node_lp_raw();
+        let aux_step_now = aux_initialized && epoch_idx.is_multiple_of(4);
+        let epoch_tasks: Vec<Option<(usize, root_tasks::ConcurrentRootTask)>> = (0..num_workers)
+            .map(|widx| {
+                if widx == 0 || (widx == 1 && aux_step_now) {
+                    None
+                } else {
+                    let mask = heur_done_masks.get(widx).copied().unwrap_or(0);
+                    select_root_heuristic_task(
+                        widx,
+                        aux_initialized,
+                        node_lp_raw,
+                        epoch_idx,
+                        mask,
+                        seed_primals.is_some(),
+                    )
+                }
+            })
+            .collect();
+
+        let ctx_arc = Arc::clone(&st.shared.ctx);
+        let cfg_arc = Arc::clone(cfg);
+        let slots = runner.slots.clone();
+        let bounds_arc = Arc::clone(&bounds);
+        let primals_arc = seed_primals.clone();
+        let inc_bound = Arc::new(st.shared.state.incumbent_objective().cloned());
+        let primary_clone = Arc::clone(&primary_arc);
+        let aux_clone = Arc::clone(&aux_runner_arc);
+        let tasks_arc = Arc::new(epoch_tasks.clone());
+        let (role_cap, eval_cap, eval_pivots) = if node_lp_raw < ROOT_HEAVY_HEUR_THRESHOLD_RAW {
+            (
+                ROOT_LIGHT_HEUR_ROLE_CAP_RAW,
+                ROOT_LIGHT_EVAL_CAP_RAW,
+                ROOT_LIGHT_EVAL_PIVOTS,
+            )
+        } else {
+            (
+                ROOT_HEAVY_HEUR_ROLE_CAP_RAW,
+                ROOT_HEAVY_EVAL_CAP_RAW,
+                ROOT_HEAVY_EVAL_PIVOTS,
+            )
+        };
+        let cancel_cloned = cancel.cloned();
+        let generation = u64::from(st.scheduler.generation);
+
+        let raw_results = runner.effective_execution.execute_epoch(
+            runner.solve_id,
+            cancel,
+            move |wid| -> Result<ParallelRootEpochReturn, solve::SolveError> {
+                let widx = wid.index();
+                let cancel_ref = cancel_cloned.as_ref().map(clock::CancelToken::as_atomic);
+                let slot_arc = slots.get(widx).ok_or_else(|| {
+                    solve::SolveError::Invariant(invariant::Error::new(
+                        &"milp_mip::solve::root::worker_slot",
+                    ))
+                })?;
+                let mut slot = slot_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+                let res_w = if widx == 0 {
+                    let mut p_guard = primary_clone
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let before = slot.state.runtime.clock.spent_raw();
+                    let w = &mut slot.state;
+                    let step_out = step_node_lp_chunks(
+                        &cfg_arc,
+                        &mut w.relaxation.node_lp,
+                        &mut w.runtime.clock,
+                        &mut p_guard.cursor,
+                        lp_cutoff,
+                        LpStepBound::EpochFrame {
+                            cap: ROOT_EPOCH_WORK_RAW,
+                            limit_st: None,
+                        },
+                        cancel_ref,
+                    )?;
+                    let spent = w.runtime.clock.spent_raw().saturating_sub(before);
+                    record_root_lp_spent(&mut w.pending, spent);
+                    let safe = extract_raw_safe_bound(&step_out);
+                    let need_seed = primals_arc.is_none() || epoch_idx.is_multiple_of(8);
+                    let prim = if need_seed || is_settled_lp(&step_out) {
+                        w.relaxation.node_lp.iterate().map(|it| it.col_values())
+                    } else {
+                        None
+                    };
+                    let output = slot.state.flush_epoch_output();
+                    ParallelRootEpochReturn {
+                        worker: wid,
+                        output,
+                        lp_outcome: Some(step_out),
+                        raw_safe_bound: safe,
+                        primals: prim,
+                        basis: None,
+                        crossover: None,
+                        ran_heur: false,
+                    }
+                } else if widx == 1 && aux_step_now {
+                    let mut aux_guard = aux_clone
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(aux) = aux_guard.as_mut() {
+                        let before = slot.state.runtime.clock.spent_raw();
+                        let step_out = step_node_lp_chunks(
+                            &cfg_arc,
+                            &mut aux.node_lp,
+                            &mut slot.state.runtime.clock,
+                            &mut aux.cursor,
+                            lp_cutoff,
+                            LpStepBound::EpochFrame {
+                                cap: ROOT_EPOCH_WORK_RAW,
+                                limit_st: None,
+                            },
+                            cancel_ref,
+                        )?;
+                        let spent = slot.state.runtime.clock.spent_raw().saturating_sub(before);
+                        record_root_lp_spent(&mut slot.state.pending, spent);
+                        let safe = extract_raw_safe_bound(&step_out);
+                        let settled = is_settled_lp(&step_out);
+                        let bas = if settled {
+                            Some(aux.node_lp.save_basis(basis::WeightRetention::Keep))
+                        } else {
+                            None
+                        };
+                        let xover = if settled {
+                            Some(aux.node_lp.crossover_snapshot())
+                        } else {
+                            None
+                        };
+                        let output = slot.state.flush_epoch_output();
+                        ParallelRootEpochReturn {
+                            worker: wid,
+                            output,
+                            lp_outcome: Some(step_out),
+                            raw_safe_bound: safe,
+                            primals: None,
+                            basis: bas,
+                            crossover: xover,
+                            ran_heur: false,
+                        }
+                    } else {
+                        ParallelRootEpochReturn {
+                            worker: wid,
+                            output: slot.state.flush_epoch_output(),
+                            lp_outcome: None,
+                            raw_safe_bound: None,
+                            primals: None,
+                            basis: None,
+                            crossover: None,
+                            ran_heur: false,
+                        }
+                    }
+                } else {
+                    let selected = tasks_arc.get(widx).and_then(|t| *t);
+                    let mut found = None;
+                    let mut ran = false;
+                    if let Some((_, task)) = selected {
+                        ran = true;
+                        let heur_input = root_tasks::ConcurrentRootHeurInput {
+                            ctx: &ctx_arc,
+                            bounds: &bounds_arc,
+                            generation,
+                            epoch_idx,
+                            incumbent_bound: inc_bound.as_ref().as_ref(),
+                            seed_primals: primals_arc.as_deref().map(Vec::as_slice),
+                            role_cap,
+                            eval_cap,
+                            eval_pivots,
+                            cancel: cancel_ref,
+                        };
+                        found = root_tasks::run_concurrent_root_task(&mut slot, task, &heur_input);
+                    }
+                    let mut output = slot.state.flush_epoch_output();
+                    output.incumbent = found;
+                    ParallelRootEpochReturn {
+                        worker: wid,
+                        output,
+                        lp_outcome: None,
+                        raw_safe_bound: None,
+                        primals: None,
+                        basis: None,
+                        crossover: None,
+                        ran_heur: ran,
+                    }
+                };
+
+                Ok(res_w)
+            },
+        );
+
+        let mut returns = match raw_results {
+            Ok(vec_res) => vec_res.into_iter().collect::<Result<Vec<_>, _>>()?,
+            Err(exec::ExecError::Cancelled { .. }) => {
+                return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+                    lp_node::NodeOutcome::Unsolved {
+                        cause: lp_node::NodeUnsolvedCause::Cancelled,
+                        safe_bound: None,
+                        safe_value: None,
+                    },
+                    best_raw_safe_bound.as_ref(),
+                ))));
+            }
+            Err(other) => return Err(solve::SolveError::Exec(other)),
+        };
+
+        returns.sort_by_key(|r| r.worker);
+        let outputs: Vec<state::WorkerEpochOutput> =
+            returns.iter().map(|r| r.output.clone()).collect();
+        root_heuristics::commit_pre_frontier_outputs(spec, st, outputs);
+
+        let mut w0_settled: Option<lp_node::NodeOutcome> = None;
+        let mut w1_settled: Option<AuxSettlement> = None;
+
+        for (r_opt, r) in epoch_tasks.iter().zip(returns) {
+            let widx = r.worker.index();
+            merge_best_safe_bound(&mut best_raw_safe_bound, r.raw_safe_bound);
+            if widx == 0 {
+                if let Some(p) = r.primals {
+                    seed_primals = Some(Arc::new(p));
+                }
+                if let Some(out) = r.lp_outcome
+                    && is_settled_lp(&out)
+                {
+                    w0_settled = Some(out);
+                }
+            } else if widx == 1 && aux_step_now {
+                if let Some(out) = r.lp_outcome
+                    && is_settled_lp(&out)
+                {
+                    w1_settled = Some(AuxSettlement {
+                        outcome: out,
+                        basis: r.basis,
+                        crossover: r.crossover,
+                    });
+                }
+            } else if r.ran_heur
+                && let Some((bit_idx, _)) = r_opt
+                && *bit_idx < 16
+                && let Some(mask) = heur_done_masks.get_mut(widx)
+            {
+                *mask |= 1_u16 << *bit_idx;
+            }
+        }
+
+        if let Some((ref sb, _)) = best_raw_safe_bound {
+            let lb = st.shared.ctx.objective.cutoff_config.bound_from_safe(sb);
+            st.shared.state.metrics.update_bounds(Some(lb), None);
+        }
+
+        if let Some(out0) = w0_settled {
+            return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+                out0,
+                best_raw_safe_bound.as_ref(),
+            ))));
+        }
+        if let Some(settlement) = w1_settled {
+            let adapted_out =
+                adopt_winning_aux_lp(spec, st, runner, settlement, lp_cutoff, cancel_atomic)?;
+            return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+                adapted_out,
+                best_raw_safe_bound.as_ref(),
+            ))));
+        }
+
+        if let Some((ref sb, sv)) = best_raw_safe_bound
+            && level_state::is_gap_closed(st)
+        {
+            return Ok(RootPropOrLp::Lp(Box::new(lp_node::NodeOutcome::Cutoff {
+                safe_bound: sb.clone(),
+                safe_value: sv,
+            })));
+        }
+
+        let primary_exhausted = primary_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cursor
+            .pivots_rem
+            == 0;
+        if clock::CancelToken::any_cancelled(cancel) {
+            return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+                lp_node::NodeOutcome::Unsolved {
+                    cause: lp_node::NodeUnsolvedCause::Cancelled,
+                    safe_bound: None,
+                    safe_value: None,
+                },
+                best_raw_safe_bound.as_ref(),
+            ))));
+        }
+        if primary_exhausted || level_state::work_limit_reached(spec, st) {
+            return Ok(RootPropOrLp::Lp(Box::new(upgrade_unsolved_safe_bound(
+                lp_node::NodeOutcome::Unsolved {
+                    cause: lp_node::NodeUnsolvedCause::Budget,
+                    safe_bound: None,
+                    safe_value: None,
+                },
+                best_raw_safe_bound.as_ref(),
+            ))));
+        }
+
+        epoch_idx = epoch_idx.saturating_add(1);
+    }
+}
+
+fn build_aux_root_lp(
+    spec: &solve::LevelSpec,
+    st: &level_state::LevelState,
+    tight_bounds: &[(column::Id, domain::Bounds)],
+) -> Result<AuxLpRunner, solve::SolveError> {
+    let cfg = &spec.execution.cfg;
+    let mut aux_opts = cfg.relaxation.lp.to_lp_options();
+    aux_opts.scaling = match aux_opts.scaling {
+        lp_solver::ScalingMode::Equilibrated => lp_solver::ScalingMode::BoxRow,
+        lp_solver::ScalingMode::BoxRow | _ => lp_solver::ScalingMode::Equilibrated,
+    };
+    aux_opts.polish = lp_solver::PolishMode::Off;
+
+    let mut aux_lp = lp_node::NodeLp::new(Arc::clone(&st.shared.ctx.problems.problem), aux_opts)?;
+    for &(col_id, b) in tight_bounds {
+        let _ = aux_lp.tighten(col_id, domain::Side::Lower, b.lower());
+        let _ = aux_lp.tighten(col_id, domain::Side::Upper, b.upper());
+    }
+    if let Some(b) = &spec.warm_start.basis {
+        let _ = aux_lp.load_basis_or_adapt(b);
+    }
+    if let Some(c) = &spec.warm_start.crossover {
+        aux_lp.restore_crossover(c);
+    }
+
+    Ok(AuxLpRunner {
+        node_lp: aux_lp,
+        cursor: LpSolveCursor::new(cfg.relaxation.lp.pivots.max_node_pivots.get()),
+    })
+}
+
+struct AuxSettlement {
+    outcome: lp_node::NodeOutcome,
+    basis: Option<basis::BasisSnapshot>,
+    crossover: Option<basis::CrossoverSnapshot>,
+}
+
+fn adopt_winning_aux_lp(
+    spec: &solve::LevelSpec,
+    st: &mut level_state::LevelState,
+    runner: &mut barrier::BarrierRunner,
+    settlement: AuxSettlement,
+    lp_cutoff: Option<i64>,
+    cancel_atomic: Option<&AtomicBool>,
+) -> Result<lp_node::NodeOutcome, solve::SolveError> {
+    let cfg = &spec.execution.cfg;
+    let resolved = {
+        let slot_arc = runner.slots.first().ok_or_else(|| {
+            solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::root::adopt"))
+        })?;
+        let mut slot = slot_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref bas) = settlement.basis {
+            let _ = slot.state.relaxation.node_lp.load_basis_or_adapt(bas);
+        }
+        if let Some(ref xover) = settlement.crossover {
+            slot.state.relaxation.node_lp.restore_crossover(xover);
+        }
+        let mut cursor = LpSolveCursor::new(ROOT_LP_CHUNK_PIVOTS);
+        let before = slot.state.runtime.clock.spent_raw();
+        let w = &mut slot.state;
+        let out = step_node_lp_chunks(
+            cfg,
+            &mut w.relaxation.node_lp,
+            &mut w.runtime.clock,
+            &mut cursor,
+            lp_cutoff,
+            LpStepBound::EpochFrame {
+                cap: ROOT_EPOCH_WORK_RAW,
+                limit_st: None,
+            },
+            cancel_atomic,
+        )?;
+        let spent = w.runtime.clock.spent_raw().saturating_sub(before);
+        record_root_lp_spent(&mut w.pending, spent);
+        out
+    };
+    let root_out = runner.flush_main_slot();
+    root_heuristics::commit_pre_frontier_outputs(spec, st, vec![root_out]);
+
+    if is_settled_lp(&resolved) {
+        Ok(resolved)
+    } else if matches!(
+        settlement.outcome,
+        lp_node::NodeOutcome::Infeasible { .. } | lp_node::NodeOutcome::Cutoff { .. }
+    ) {
+        Ok(settlement.outcome)
+    } else {
+        Ok(resolved)
+    }
+}
+
+fn select_root_heuristic_task(
+    worker_idx: usize,
+    aux_initialized: bool,
+    node_lp_raw: u64,
+    epoch_idx: u64,
+    done_mask: u16,
+    has_primals: bool,
+) -> Option<(usize, root_tasks::ConcurrentRootTask)> {
+    if node_lp_raw < ROOT_HEAVY_HEUR_THRESHOLD_RAW {
+        if worker_idx == 1 && !aux_initialized && (done_mask & 1) == 0 && has_primals {
+            return Some((0, root_tasks::ConcurrentRootTask::Rounding));
+        }
+        return None;
+    }
+
+    let slot_off = if aux_initialized {
+        worker_idx.saturating_sub(2)
+    } else {
+        worker_idx.saturating_sub(1)
+    };
+    let initial: &[(bool, root_tasks::ConcurrentRootTask)] = match slot_off % 3 {
+        0 => &[
+            (true, root_tasks::ConcurrentRootTask::Rounding),
+            (
+                false,
+                root_tasks::ConcurrentRootTask::SetCover {
+                    seed_salt: 0x5E7C_0701,
+                },
+            ),
+        ],
+        1 => &[
+            (
+                false,
+                root_tasks::ConcurrentRootTask::RapidClique {
+                    mode: rapid_clique::RapidCliqueMode::Fast,
+                },
+            ),
+            (
+                false,
+                root_tasks::ConcurrentRootTask::ShiftPropagate {
+                    start_set: types::RapidStartSet::Standard,
+                },
+            ),
+        ],
+        _ => &[
+            (
+                false,
+                root_tasks::ConcurrentRootTask::DepGraph {
+                    restarts: 6,
+                    seed_salt: 0x4445_5002,
+                },
+            ),
+            (
+                false,
+                root_tasks::ConcurrentRootTask::FeasibilityJump {
+                    seed_salt: 0x4A55_4D03,
+                },
+            ),
+        ],
+    };
+
+    for (idx, &(req_primals, task)) in initial.iter().enumerate() {
+        let bit = idx.saturating_add(1);
+        if bit < 16 && (done_mask & (1_u16 << bit)) == 0 && (!req_primals || has_primals) {
+            return Some((bit, task));
+        }
+    }
+
+    if epoch_idx >= ROOT_HEUR_REFRESH_EPOCHS && epoch_idx.is_multiple_of(ROOT_HEUR_REFRESH_EPOCHS) {
+        let round = epoch_idx / ROOT_HEUR_REFRESH_EPOCHS;
+        let salt =
+            round.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::try_from(worker_idx).unwrap_or(0);
+        let task = match (slot_off.wrapping_add(usize::try_from(round).unwrap_or(0))) % 4 {
+            0 if has_primals => root_tasks::ConcurrentRootTask::Rounding,
+            0 => root_tasks::ConcurrentRootTask::SetCover { seed_salt: salt },
+            1 => root_tasks::ConcurrentRootTask::RapidClique {
+                mode: rapid_clique::RapidCliqueMode::Fast,
+            },
+            2 => root_tasks::ConcurrentRootTask::ShiftPropagate {
+                start_set: types::RapidStartSet::Extended,
+            },
+            _ => root_tasks::ConcurrentRootTask::FeasibilityJump { seed_salt: salt },
+        };
+        return Some((15, task));
+    }
+
+    None
 }
 
 pub(crate) fn handle_optimal_root_lp(
@@ -1015,5 +1953,186 @@ fn polish_root_runner_exact_dual(
         Some(lb)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::number;
+    use milp_lp::node as lp_node;
+
+    use crate::solve::root_tasks;
+
+    #[test]
+    fn select_root_heuristic_task_respects_light_and_heavy_thresholds() {
+        // Below heavy threshold: only worker 1 runs Rounding once when primals are available.
+        assert_eq!(
+            super::select_root_heuristic_task(
+                1,
+                false,
+                super::ROOT_PARALLEL_THRESHOLD_RAW,
+                0,
+                0,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            super::select_root_heuristic_task(
+                1,
+                false,
+                super::ROOT_PARALLEL_THRESHOLD_RAW,
+                0,
+                0,
+                true
+            ),
+            Some((0, root_tasks::ConcurrentRootTask::Rounding))
+        );
+        assert_eq!(
+            super::select_root_heuristic_task(
+                2,
+                false,
+                super::ROOT_PARALLEL_THRESHOLD_RAW,
+                0,
+                0,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            super::select_root_heuristic_task(
+                1,
+                false,
+                super::ROOT_PARALLEL_THRESHOLD_RAW,
+                1,
+                1,
+                true
+            ),
+            None
+        );
+
+        // Above heavy threshold: distinct roles across workers and deterministic refresh every 32 epochs.
+        let t1 = super::select_root_heuristic_task(
+            1,
+            false,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+        );
+        let t2 = super::select_root_heuristic_task(
+            2,
+            false,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+        );
+        let t3 = super::select_root_heuristic_task(
+            3,
+            false,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+        );
+        assert!(t1.is_some() && t2.is_some() && t3.is_some());
+        assert_ne!(t1, t2);
+        assert_ne!(t2, t3);
+
+        // When aux LP owns worker 1, worker 2 inherits slot offset 0.
+        let t2_shifted = super::select_root_heuristic_task(
+            2,
+            true,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            0,
+            0,
+            true,
+        );
+        assert_eq!(t2_shifted, t1);
+
+        let all_initial_done = (1_u16 << 1) | (1_u16 << 2);
+        assert_eq!(
+            super::select_root_heuristic_task(
+                2,
+                true,
+                super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+                1,
+                all_initial_done,
+                true
+            ),
+            None
+        );
+        let refresh = super::select_root_heuristic_task(
+            2,
+            true,
+            super::ROOT_HEAVY_HEUR_THRESHOLD_RAW,
+            super::ROOT_HEUR_REFRESH_EPOCHS,
+            all_initial_done,
+            true,
+        );
+        assert!(matches!(refresh, Some((15, _))));
+    }
+
+    #[test]
+    fn merge_and_upgrade_safe_bound_keeps_tightest_exact_bound() {
+        let mut best = None;
+        super::merge_best_safe_bound(&mut best, Some((number::Rational::from(10), None)));
+        super::merge_best_safe_bound(&mut best, Some((number::Rational::from(7), None)));
+        super::merge_best_safe_bound(&mut best, Some((number::Rational::from(15), None)));
+        assert_eq!(
+            best.as_ref().map(|(r, _)| r.clone()),
+            Some(number::Rational::from(15))
+        );
+
+        let weaker = lp_node::NodeOutcome::Unsolved {
+            cause: lp_node::NodeUnsolvedCause::Budget,
+            safe_bound: Some(number::Rational::from(11)),
+            safe_value: None,
+        };
+        let upgraded = super::upgrade_unsolved_safe_bound(weaker, best.as_ref());
+        assert!(matches!(
+            upgraded,
+            lp_node::NodeOutcome::Unsolved {
+                safe_bound: Some(ref sb),
+                ..
+            } if *sb == number::Rational::from(15)
+        ));
+
+        let paired_opt = lp_node::NodeOutcome::Optimal {
+            objective_approx: 12.0,
+            safe_bound: Some(number::Rational::from(12)),
+            safe_value: None,
+            primals_approx: vec![1.0],
+            reduced_costs: vec![lp_node::SafeReducedCost::new(
+                super::column::Id::new(0),
+                number::Rational::from(3),
+            )],
+        };
+        let preserved = super::upgrade_unsolved_safe_bound(paired_opt, best.as_ref());
+        assert!(matches!(
+            preserved,
+            lp_node::NodeOutcome::Optimal {
+                safe_bound: Some(ref sb),
+                ref reduced_costs,
+                ..
+            } if *sb == number::Rational::from(12) && reduced_costs.len() == 1
+        ));
+
+        let opt_no_rc = lp_node::NodeOutcome::Optimal {
+            objective_approx: 12.0,
+            safe_bound: Some(number::Rational::from(12)),
+            safe_value: None,
+            primals_approx: vec![1.0],
+            reduced_costs: Vec::new(),
+        };
+        let upgraded_opt = super::upgrade_unsolved_safe_bound(opt_no_rc, best.as_ref());
+        assert!(matches!(
+            upgraded_opt,
+            lp_node::NodeOutcome::Optimal {
+                safe_bound: Some(ref sb),
+                ..
+            } if *sb == number::Rational::from(15)
+        ));
     }
 }

@@ -27,7 +27,13 @@ pub(crate) fn run_pending_strong_branch(
     let num_workers = runner.num_workers();
     let mut buckets: Vec<Vec<branch::BranchCandidate>> = vec![Vec::new(); num_workers];
     for (idx, cand) in pending.batch.candidates.iter().enumerate() {
-        let w_idx = idx % num_workers;
+        let round = idx / num_workers;
+        let lane = idx % num_workers;
+        let w_idx = if round.is_multiple_of(2) {
+            lane
+        } else {
+            num_workers.saturating_sub(1).saturating_sub(lane)
+        };
         if let Some(bucket) = buckets.get_mut(w_idx) {
             bucket.push(*cand);
         }
@@ -242,6 +248,7 @@ pub(crate) fn commit_worker_results_scoped(
         .iter()
         .any(|r| !r.output.learning.pseudocosts.is_empty());
 
+    let mut delta_clauses = Vec::new();
     for res in results {
         if let Some(primals) = res.side.last_node_primals {
             st.root.last_node_primals = Some(primals);
@@ -260,6 +267,9 @@ pub(crate) fn commit_worker_results_scoped(
                 .dive_bandit
                 .record(rec.strategy, rec.elapsed_raw, rec.outcome);
         }
+        if had_clauses && !res.output.learning.cuts.learned_clauses.is_empty() {
+            delta_clauses.extend(res.output.learning.cuts.learned_clauses.iter().cloned());
+        }
         heur_deltas.push(res.heuristics.heur_delta);
         outputs.push(res.output);
     }
@@ -276,21 +286,27 @@ pub(crate) fn commit_worker_results_scoped(
 
     let new_inc = st.shared.state.incumbent_objective().cloned();
     let new_lb = st.shared.state.metrics.dual_bound().cloned();
-    if had_cuts || summary.pool_merge.active_set_changed {
+    st.shared.cache.refresh_cuts_with_merge(
+        &st.shared.state,
+        st.shared.ctx.objective.active_level,
+        had_cuts,
+        summary.pool_merge.active_set_changed,
+        summary.pool_merge.metadata_changed,
+    );
+    if had_clauses {
         st.shared
             .cache
-            .refresh_cuts(&st.shared.state, st.shared.ctx.objective.active_level);
-    } else if summary.pool_merge.metadata_changed {
-        st.shared.cache.refresh_pool_metadata(&st.shared.state);
-    }
-    if had_clauses {
-        st.shared.cache.refresh_clauses(&st.shared.state);
+            .push_clause_delta(&st.shared.state, delta_clauses);
     }
     if had_pseudocosts && cache_sync == CacheSyncScope::Full {
         st.shared.cache.refresh_pseudocosts(&st.shared.state);
     }
     if had_fixings {
-        st.shared.cache.refresh_fixings(&st.shared.state);
+        st.shared.cache.refresh_fixings_with_problem(
+            &st.shared.state,
+            &st.shared.ctx.problems.problem,
+            st.shared.ctx.objective.active_level,
+        );
     }
     if new_inc != prev_inc {
         st.scheduler

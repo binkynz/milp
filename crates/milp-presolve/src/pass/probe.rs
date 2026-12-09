@@ -1072,8 +1072,8 @@ fn collect_candidates(
 ) -> Option<Vec<ProbeCandidate>> {
     let num_cols = working.columns.boxes.len();
     let mut priority = vec![0_u8; num_cols];
-    let mut trial_boxes = working.columns.boxes.clone();
-    let mut trial_opens = working.columns.opens.clone();
+    let mut trial_boxes: Vec<domain::Bounds> = Vec::new();
+    let mut trial_opens: Vec<working_row::Open> = Vec::new();
 
     for (row_idx, listed) in working.matrix.rows.iter().enumerate() {
         if (row_idx & 63) == 0 && scheduler::PresolveScheduler::flag_cancelled(cancel) {
@@ -1101,15 +1101,17 @@ fn collect_candidates(
         {
             continue;
         }
-        mark_row_switch_priorities(
-            row_slot,
-            listed,
-            working,
-            ind_index,
-            &mut trial_boxes,
-            &mut trial_opens,
-            &mut priority,
-        );
+        if ind_index.live_count > 0 {
+            mark_row_switch_priorities(
+                row_slot,
+                listed,
+                working,
+                ind_index,
+                &mut trial_boxes,
+                &mut trial_opens,
+                &mut priority,
+            );
+        }
     }
 
     if ind_index.live_count > 0 && ind_index.live_count <= MAX_INDICATOR_PRIORITY_COUNT {
@@ -1246,8 +1248,8 @@ fn mark_row_switch_priorities(
     listed: &working_row::Row,
     working: &working::Working,
     ind_index: &IndicatorIndex,
-    trial_boxes: &mut [domain::Bounds],
-    trial_opens: &mut [working_row::Open],
+    trial_boxes: &mut Vec<domain::Bounds>,
+    trial_opens: &mut Vec<working_row::Open>,
     priority: &mut [u8],
 ) {
     let mut forced_cols: Vec<u32> = Vec::new();
@@ -1283,6 +1285,10 @@ fn mark_row_switch_priorities(
     }
 
     if !forced_cols.is_empty() && unfixed_bin_count >= 2 {
+        if trial_boxes.is_empty() {
+            trial_boxes.clone_from(&working.columns.boxes);
+            trial_opens.clone_from(&working.columns.opens);
+        }
         let mut changed_forced = false;
         for &f_slot in &forced_cols {
             if let Ok(fi) = usize::try_from(f_slot)
@@ -3199,6 +3205,27 @@ fn merge_hi(base: Option<i128>, tighter: Option<i128>) -> Option<i128> {
 }
 
 fn has_duplicate_slots(terms: &[(u32, i64)]) -> bool {
+    let mut prev: Option<u32> = None;
+    let mut sorted = true;
+    for &(slot, a) in terms {
+        if a == 0 {
+            continue;
+        }
+        if let Some(p) = prev {
+            if p == slot {
+                return true;
+            }
+            if p > slot {
+                sorted = false;
+                break;
+            }
+        }
+        prev = Some(slot);
+    }
+    if sorted {
+        return false;
+    }
+
     let mut seen: Vec<u32> = terms
         .iter()
         .filter(|&&(_, a)| a != 0)

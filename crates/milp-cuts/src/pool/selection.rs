@@ -10,8 +10,6 @@
 //! - Giuseppe Andreello, Alberto Caprara, Matteo Fischetti (2007). Embedding {0,1/2}-cuts in a
 //!   branch-and-cut framework: a computational study. INFORMS Journal on Computing 19(2):229-238.
 
-use std::collections::BTreeSet;
-
 use milp_core::model::{column as model_col, level as model_level, problem};
 use milp_core::row_origin;
 use milp_lp::node::view as lp_view;
@@ -77,8 +75,8 @@ pub(crate) fn select_candidates(
         filtered.push((cand_count.saturating_add(idx), eff, cut.clone()));
     }
 
-    let obj_vec = if matches!(ctx.config.score, settings::ScoreRule::Weighted(_)) {
-        build_objective_vector(ctx.problem, ctx.level)
+    let obj_state = if matches!(ctx.config.score, settings::ScoreRule::Weighted(_)) {
+        populate_objective_vector(ctx.problem, ctx.level, scratch)
     } else {
         None
     };
@@ -86,10 +84,15 @@ pub(crate) fn select_candidates(
     let mut ranked: Vec<(usize, f64, cut::Cut)> = filtered
         .into_iter()
         .map(|(idx, eff, cut)| {
-            let score = score_cut(&cut, eff, obj_vec.as_ref(), ctx);
+            let obj_par = obj_state.map(|obj_norm| objective_parallelism(&cut, scratch, obj_norm));
+            let score = score_cut(&cut, eff, obj_par, ctx);
             (idx, score, cut)
         })
         .collect();
+
+    if matches!(ctx.config.score, settings::ScoreRule::Weighted(_)) {
+        clear_objective_vector(ctx.problem, ctx.level, scratch);
+    }
 
     let cmp_ranked = |left: &(usize, f64, cut::Cut), right: &(usize, f64, cut::Cut)| {
         right
@@ -107,7 +110,7 @@ pub(crate) fn select_candidates(
     let active_cuts = pool_ref.active_cuts_for_parallel_check(ctx.point);
 
     let kept = if ctx.config.per_column == settings::PerColumnPolicy::On {
-        select_per_column(&ranked, ctx.problem, ctx.point, round_cap)
+        select_per_column(&ranked, ctx.problem, ctx.point, round_cap, scratch)
     } else {
         select_orthogonal(
             &ranked,
@@ -155,21 +158,20 @@ pub(crate) struct SelectionContext<'a> {
     pub(crate) overrides: pool::SelectionOverrides,
 }
 
-struct ObjectiveVector {
-    coeffs: Vec<f64>,
-    norm: f64,
-}
-
-fn build_objective_vector(
+fn populate_objective_vector(
     problem: &problem::MipProblem,
     level: model_level::Id,
-) -> Option<ObjectiveVector> {
+    scratch: &mut Vec<f64>,
+) -> Option<f64> {
     let lvl = problem.objectives().level(level)?;
     let obj = problem.objectives().objective(lvl.objective())?;
-    let mut coeffs = vec![0.0_f64; problem.columns().len()];
+    let ncols = problem.columns().len();
+    if scratch.len() < ncols {
+        scratch.resize(ncols, 0.0);
+    }
     let mut sq_sum = 0.0_f64;
     for &(col, coeff) in obj.terms() {
-        if let Some(slot) = coeffs.get_mut(col.slot()) {
+        if let Some(slot) = scratch.get_mut(col.slot()) {
             let val = coeff as f64;
             *slot += val;
             sq_sum += val * val;
@@ -180,7 +182,25 @@ fn build_objective_vector(
         return None;
     }
 
-    Some(ObjectiveVector { coeffs, norm })
+    Some(norm)
+}
+
+fn clear_objective_vector(
+    problem: &problem::MipProblem,
+    level: model_level::Id,
+    scratch: &mut [f64],
+) {
+    let Some(lvl) = problem.objectives().level(level) else {
+        return;
+    };
+    let Some(obj) = problem.objectives().objective(lvl.objective()) else {
+        return;
+    };
+    for &(col, _) in obj.terms() {
+        if let Some(slot) = scratch.get_mut(col.slot()) {
+            *slot = 0.0;
+        }
+    }
 }
 
 fn integer_support_ratio(cut: &cut::Cut, problem: &problem::MipProblem) -> f64 {
@@ -206,20 +226,20 @@ fn movable_norm_sq(cut: &cut::Cut, ctx: &SelectionContext<'_>) -> f64 {
         .sum()
 }
 
-fn objective_parallelism(cut: &cut::Cut, obj: &ObjectiveVector) -> f64 {
+fn objective_parallelism(cut: &cut::Cut, obj_coeffs: &[f64], obj_norm: f64) -> f64 {
     let dot: f64 = cut
         .terms()
         .iter()
-        .map(|&(col, coeff)| (coeff as f64) * obj.coeffs.get(col.slot()).copied().unwrap_or(0.0))
+        .map(|&(col, coeff)| (coeff as f64) * obj_coeffs.get(col.slot()).copied().unwrap_or(0.0))
         .sum();
 
-    (dot.abs() / (obj.norm * cut.norm())).clamp(0.0, 1.0)
+    (dot.abs() / (obj_norm * cut.norm())).clamp(0.0, 1.0)
 }
 
 fn score_cut(
     cut: &cut::Cut,
     efficacy: f64,
-    obj_vec: Option<&ObjectiveVector>,
+    obj_parallelism: Option<f64>,
     ctx: &SelectionContext<'_>,
 ) -> f64 {
     match ctx.config.score {
@@ -237,7 +257,7 @@ fn score_cut(
             }
         }
         settings::ScoreRule::Weighted(weights) => {
-            let obj_par = obj_vec.map_or(0.0, |obj| objective_parallelism(cut, obj));
+            let obj_par = obj_parallelism.unwrap_or(0.0);
             let int_ratio = integer_support_ratio(cut, ctx.problem);
             let mov_ratio = (movable_norm_sq(cut, ctx).sqrt() / cut.norm()).clamp(0.0, 1.0);
             let w_eff = f64::from(weights.efficacy_milli) / 1_000.0;
@@ -366,33 +386,50 @@ fn select_per_column(
     problem: &problem::MipProblem,
     point: &[f64],
     round_cap: usize,
+    scratch: &mut Vec<f64>,
 ) -> Vec<(usize, cut::Cut)> {
-    let fractional: BTreeSet<model_col::Id> = problem
-        .columns()
-        .iter()
-        .filter(|&(col, info)| {
-            if info.integrality() != model_col::Integrality::Integer {
-                return false;
-            }
-            let val = point.get(col.slot()).copied().unwrap_or(0.0);
-            let frac = val - val.floor();
-            frac > 1e-6 && frac < 1.0 - 1e-6
-        })
-        .map(|(col, _)| col)
-        .collect();
-    let mut claimed: BTreeSet<model_col::Id> = BTreeSet::new();
+    let ncols = problem.columns().len();
+    if scratch.len() < ncols {
+        scratch.resize(ncols, 0.0);
+    }
+    let mut frac_slots = Vec::new();
+    for (col, info) in problem.columns().iter() {
+        if info.integrality() != model_col::Integrality::Integer {
+            continue;
+        }
+        let slot_idx = col.slot();
+        let val = point.get(slot_idx).copied().unwrap_or(0.0);
+        let frac = val - val.floor();
+        if frac > 1e-6
+            && frac < 1.0 - 1e-6
+            && let Some(marker) = scratch.get_mut(slot_idx)
+        {
+            *marker = 1.0;
+            frac_slots.push(slot_idx);
+        }
+    }
     let mut kept = Vec::new();
     for (orig_idx, _, cut) in ranked {
         if kept.len() >= round_cap {
             break;
         }
-        let newly_claimed = cut
-            .terms()
-            .iter()
-            .filter(|&&(col, _)| fractional.contains(&col) && claimed.insert(col))
-            .count();
+        let mut newly_claimed = 0_usize;
+        for &(col, _) in cut.terms() {
+            if let Some(marker) = scratch.get_mut(col.slot())
+                && *marker > 0.5
+                && *marker < 1.5
+            {
+                *marker = 2.0;
+                newly_claimed += 1;
+            }
+        }
         if newly_claimed > 0 {
             kept.push((*orig_idx, cut.clone()));
+        }
+    }
+    for slot_idx in frac_slots {
+        if let Some(marker) = scratch.get_mut(slot_idx) {
+            *marker = 0.0;
         }
     }
 

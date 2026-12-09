@@ -11,7 +11,7 @@ use milp_cuts::{cut, pool};
 use milp_lp::node as lp_node;
 
 use crate::metrics;
-use crate::node::{self, branch, conflict, spawn, state, store};
+use crate::node::{self, branch, conflict, spawn, state, store, trail};
 use crate::schedule::{self};
 #[cfg(feature = "vipr")]
 use crate::solve::commit;
@@ -20,6 +20,7 @@ use crate::solve::{self, barrier, tree_heur};
 use crate::vipr::{self, leaf, stitch};
 
 const MAX_LOCAL_NODES_WITH_INC: usize = 12;
+const MAX_LOCAL_NODES_PRE_INC: usize = 5;
 
 struct SingleNodeOutcome {
     out_incumbent: Option<state::IncumbentState>,
@@ -45,19 +46,31 @@ type OptViprCtx<'a> = Option<(
     stitch::WorkerProofFragment,
 )>;
 
+#[cfg(test)]
 pub(crate) fn process_node_in_epoch(
+    slot: &mut barrier::WorkerSlot,
+    node: store::NodeRecord,
+    options: schedule::NodeTaskOptions,
+    view: &barrier::NodeEpochView<'_>,
+) -> Result<barrier::WorkerEpochResult, solve::SolveError> {
+    process_node_in_epoch_with_sync(slot, node, options, view, None)
+}
+
+pub(crate) fn process_node_in_epoch_with_sync(
     slot: &mut barrier::WorkerSlot,
     mut node: store::NodeRecord,
     options: schedule::NodeTaskOptions,
     view: &barrier::NodeEpochView<'_>,
+    sync: Option<&barrier::EpochDeltaSync>,
 ) -> Result<barrier::WorkerEpochResult, solve::SolveError> {
     let cancel_atomic = view.env.cancel.map(clock::CancelToken::as_atomic);
-    sync_worker_cuts(
+    sync_worker_cuts_with_sync(
         slot,
         view.env.ctx.objective.active_level,
         view.cuts.shared,
         view.cuts.rev,
         &node.tree.lineage,
+        sync,
     )?;
     slot.state
         .policies
@@ -81,13 +94,16 @@ pub(crate) fn process_node_in_epoch(
         return Ok(res);
     }
 
+    let has_inc = view.snapshot.incumbent_bound.is_some();
+    let allow_pre_inc_batch =
+        !has_inc && sync.is_some_and(|s| s.frontier_width >= s.effective_workers.max(1));
     let use_local_subtree = view.env.concurrency == barrier::EpochConcurrency::Parallel
         && !view.env.cfg.runtime.certified.is_on()
         && options.shallow_sb == schedule::ShallowSbDirective::Disabled
-        && view.snapshot.incumbent_bound.is_some();
+        && (has_inc || allow_pre_inc_batch);
 
     if use_local_subtree {
-        return process_parallel_local_subtree(slot, node, options, view, cancel_atomic);
+        return process_parallel_local_subtree(slot, node, options, view, sync, cancel_atomic);
     }
 
     #[cfg(feature = "vipr")]
@@ -103,9 +119,12 @@ pub(crate) fn process_node_in_epoch(
         None => None,
     };
 
-    let clauses_enabled = sync_worker_clauses(slot, view);
+    let clauses_enabled = sync_worker_clauses_with_sync(slot, view, sync);
     let mut local_clauses =
         clauses_enabled.then(|| std::mem::take(&mut slot.clauses.local_clauses));
+    let pre_clause_counts = local_clauses
+        .as_ref()
+        .map_or((0, 0), |c| (c.clause_count(), c.unit_count()));
     let need_cut_pool = options.tree_cuts == schedule::TreeCutDirective::Separate
         && view.env.cfg.relaxation.cuts.policy.enabled.is_on()
         && !view.env.cfg.runtime.certified.is_on();
@@ -124,15 +143,14 @@ pub(crate) fn process_node_in_epoch(
             &mut node,
             options,
             view,
+            sync,
             &mut tables,
             #[cfg(feature = "vipr")]
             &mut vipr_ctx,
         )
     };
     if let Some(clauses) = local_clauses {
-        if clauses.clause_count() != view.snapshot.conflict_clauses.clause_count()
-            || clauses.unit_count() != view.snapshot.conflict_clauses.unit_count()
-        {
+        if (clauses.clause_count(), clauses.unit_count()) != pre_clause_counts {
             slot.clauses.clauses_dirty = true;
         }
         slot.clauses.local_clauses = clauses;
@@ -174,11 +192,15 @@ fn process_parallel_local_subtree(
     root_node: store::NodeRecord,
     options: schedule::NodeTaskOptions,
     view: &barrier::NodeEpochView<'_>,
+    sync: Option<&barrier::EpochDeltaSync>,
     cancel_atomic: Option<&AtomicBool>,
 ) -> Result<barrier::WorkerEpochResult, solve::SolveError> {
-    let clauses_enabled = sync_worker_clauses(slot, view);
+    let clauses_enabled = sync_worker_clauses_with_sync(slot, view, sync);
     let mut local_clauses =
         clauses_enabled.then(|| std::mem::take(&mut slot.clauses.local_clauses));
+    let pre_clause_counts = local_clauses
+        .as_ref()
+        .map_or((0, 0), |c| (c.clause_count(), c.unit_count()));
     let cut_sched = &view.env.cfg.relaxation.cuts.schedule;
     let need_cut_pool = view.env.cfg.relaxation.cuts.policy.enabled.is_on()
         && !view.env.cfg.runtime.certified.is_on()
@@ -211,6 +233,11 @@ fn process_parallel_local_subtree(
     let mut last_node_primals = None;
     let mut root_paused: Option<(store::PausedTask, Option<store::NodeRecord>)> = None;
 
+    let max_local_nodes = if view.snapshot.incumbent_bound.is_some() {
+        MAX_LOCAL_NODES_WITH_INC
+    } else {
+        MAX_LOCAL_NODES_PRE_INC
+    };
     let mut loop_err: Option<solve::SolveError> = None;
     while let Some(mut cur_node) = local_queue.pop() {
         if local_nodes_run > 0 {
@@ -281,6 +308,7 @@ fn process_parallel_local_subtree(
                 &mut cur_node,
                 cur_options,
                 view,
+                sync,
                 &mut tables,
                 #[cfg(feature = "vipr")]
                 &mut no_vipr,
@@ -327,7 +355,7 @@ fn process_parallel_local_subtree(
             .iter()
             .fold(0_u64, |acc, n| acc.saturating_add(n.declared_bytes()));
         if out_incumbent.is_some()
-            || local_nodes_run >= MAX_LOCAL_NODES_WITH_INC
+            || local_nodes_run >= max_local_nodes
             || slot
                 .state
                 .runtime
@@ -348,9 +376,7 @@ fn process_parallel_local_subtree(
     }
 
     if let Some(clauses) = local_clauses {
-        if clauses.clause_count() != view.snapshot.conflict_clauses.clause_count()
-            || clauses.unit_count() != view.snapshot.conflict_clauses.unit_count()
-        {
+        if (clauses.clause_count(), clauses.unit_count()) != pre_clause_counts {
             slot.clauses.clauses_dirty = true;
         }
         slot.clauses.local_clauses = clauses;
@@ -392,6 +418,7 @@ fn execute_node_step_once(
     node: &mut store::NodeRecord,
     options: schedule::NodeTaskOptions,
     view: &barrier::NodeEpochView<'_>,
+    sync: Option<&barrier::EpochDeltaSync>,
     loop_tables: &mut NodeLoopTables<'_>,
     #[cfg(feature = "vipr")] vipr_ctx: &mut OptViprCtx<'_>,
 ) -> Result<SingleNodeOutcome, solve::SolveError> {
@@ -400,7 +427,9 @@ fn execute_node_step_once(
         ctx: view.env.ctx,
         cfg: view.env.cfg,
         shared: node::NodeSharedSlice {
-            global_fixings: view.snapshot.global_fixings,
+            global_fixings: sync.map_or(view.snapshot.global_fixings, |s| {
+                s.compacted_fixings.as_slice()
+            }),
             incumbent_bound: view.snapshot.incumbent_bound,
             topology: match view.env.concurrency {
                 barrier::EpochConcurrency::Parallel => node::ExecutionTopology::Parallel,
@@ -766,12 +795,24 @@ fn record_worker_overlay_pool_changes(
     delta
 }
 
+#[cfg(test)]
 pub(crate) fn sync_worker_cuts(
     slot: &mut barrier::WorkerSlot,
     active_level: level::Id,
     shared_cuts: &[(row_origin::RowRef, cut::Cut)],
     cuts_rev: u64,
     lineage: &space_node::Lineage,
+) -> Result<(), solve::SolveError> {
+    sync_worker_cuts_with_sync(slot, active_level, shared_cuts, cuts_rev, lineage, None)
+}
+
+pub(crate) fn sync_worker_cuts_with_sync(
+    slot: &mut barrier::WorkerSlot,
+    active_level: level::Id,
+    shared_cuts: &[(row_origin::RowRef, cut::Cut)],
+    cuts_rev: u64,
+    lineage: &space_node::Lineage,
+    sync: Option<&barrier::EpochDeltaSync>,
 ) -> Result<(), solve::SolveError> {
     if !slot.cuts.local_cut_refs.is_empty() {
         let local_refs: Vec<row_origin::RowRef> =
@@ -785,22 +826,26 @@ pub(crate) fn sync_worker_cuts(
         slot.cuts.local_cut_refs.clear();
     }
 
-    if cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev {
+    let has_branch_local = sync.map_or_else(
+        || {
+            slot.cuts.synced_has_branch_local
+                || shared_cuts
+                    .iter()
+                    .any(|(_, c)| c.validity().region() != validity::Region::Global)
+        },
+        |s| s.has_branch_local_pool_cuts || slot.cuts.synced_has_branch_local,
+    );
+
+    if cuts_rev != 0 && slot.cuts.synced_cuts_rev == cuts_rev && !has_branch_local {
         if !slot.cuts.locally_deactivated_globals.is_empty() {
-            let parked: BTreeSet<row_origin::RowRef> = slot
+            let to_deactivate: Vec<row_origin::RowRef> = slot
                 .cuts
                 .locally_deactivated_globals
                 .iter()
                 .copied()
-                .collect();
-            let to_deactivate: Vec<row_origin::RowRef> = slot
-                .state
-                .relaxation
-                .node_lp
-                .active_cuts_list()
-                .iter()
-                .filter(|ac| parked.contains(&ac.row_ref))
-                .map(|ac| ac.row_ref)
+                .filter(|rref| {
+                    slot.state.relaxation.node_lp.is_cut_deactivated(*rref) == Some(false)
+                })
                 .collect();
             if !to_deactivate.is_empty() {
                 let _ = slot
@@ -810,6 +855,107 @@ pub(crate) fn sync_worker_cuts(
                     .deactivate_cuts(&to_deactivate);
             }
         }
+        return Ok(());
+    }
+
+    if let Some(ds) = sync
+        && !ds.has_branch_local_pool_cuts
+        && !slot.cuts.synced_has_branch_local
+        && slot.cuts.synced_cuts_rev > 0
+        && slot.cuts.synced_cuts_rev < cuts_rev
+        && slot.cuts.synced_cuts_rev >= ds.cuts_base_rev
+        && cuts_rev == ds.cuts_rev
+    {
+        let mut net_removed: BTreeSet<row_origin::RowRef> = BTreeSet::new();
+        let mut net_added: BTreeMap<row_origin::RowRef, cut::Cut> = BTreeMap::new();
+        for delta in ds.cut_deltas.iter() {
+            if delta.rev <= slot.cuts.synced_cuts_rev || delta.rev > cuts_rev {
+                continue;
+            }
+            for &rref in &delta.removed_or_replaced {
+                net_added.remove(&rref);
+                net_removed.insert(rref);
+            }
+            for (rref, cut_entry) in &delta.added {
+                net_added.insert(*rref, cut_entry.clone());
+            }
+        }
+
+        slot.cuts
+            .locally_deactivated_globals
+            .retain(|rref| !net_removed.contains(rref));
+        let parked_globals: BTreeSet<row_origin::RowRef> = slot
+            .cuts
+            .locally_deactivated_globals
+            .iter()
+            .copied()
+            .collect();
+
+        let mut to_deactivate = Vec::new();
+        for &rref in &net_removed {
+            if slot.state.relaxation.node_lp.is_cut_deactivated(rref) == Some(false) {
+                to_deactivate.push(rref);
+            }
+        }
+        for &rref in &parked_globals {
+            if slot.state.relaxation.node_lp.is_cut_deactivated(rref) == Some(false) {
+                to_deactivate.push(rref);
+            }
+        }
+        if !to_deactivate.is_empty() {
+            let _ = slot
+                .state
+                .relaxation
+                .node_lp
+                .deactivate_cuts(&to_deactivate);
+        }
+        let to_forget: Vec<row_origin::RowRef> = net_removed
+            .iter()
+            .copied()
+            .filter(|rref| {
+                net_added.contains_key(rref)
+                    && slot.state.relaxation.node_lp.is_cut_deactivated(*rref) == Some(true)
+            })
+            .collect();
+        if !to_forget.is_empty() {
+            let _ = slot
+                .state
+                .relaxation
+                .node_lp
+                .forget_deactivated_cuts(&to_forget);
+        }
+
+        let mut to_reactivate = Vec::new();
+        for (rref, cut_entry) in &net_added {
+            if parked_globals.contains(rref)
+                || !cut_entry.validity().reach().holds_at(active_level)
+                || !cut_entry.validity().holds_along(lineage)
+            {
+                continue;
+            }
+            match slot.state.relaxation.node_lp.is_cut_deactivated(*rref) {
+                Some(true) => to_reactivate.push(*rref),
+                Some(false) => {}
+                None => {
+                    let _ = slot.state.relaxation.node_lp.append_cut(
+                        cut_entry.terms(),
+                        cut_entry.upper(),
+                        cut_entry.validity(),
+                        *rref,
+                    );
+                }
+            }
+        }
+        if !to_reactivate.is_empty() {
+            let _ = slot
+                .state
+                .relaxation
+                .node_lp
+                .reactivate_cuts(&to_reactivate);
+        }
+        slot.cuts.synced_cuts_rev = cuts_rev;
+        slot.cuts.synced_has_branch_local = false;
+
         return Ok(());
     }
 
@@ -874,6 +1020,9 @@ pub(crate) fn sync_worker_cuts(
             .reactivate_cuts(&to_reactivate);
     }
     slot.cuts.synced_cuts_rev = cuts_rev;
+    slot.cuts.synced_has_branch_local = shared_cuts
+        .iter()
+        .any(|(_, c)| c.validity().region() != validity::Region::Global);
 
     Ok(())
 }
@@ -912,10 +1061,50 @@ pub(super) fn sync_subtree_node_cuts(
     }
 }
 
-fn sync_worker_clauses(slot: &mut barrier::WorkerSlot, view: &barrier::NodeEpochView<'_>) -> bool {
-    let clauses_enabled = !view.snapshot.conflict_clauses.is_empty()
-        && view.env.cfg.search.conflict.switches.clauses.is_on()
+fn sync_worker_clauses_with_sync(
+    slot: &mut barrier::WorkerSlot,
+    view: &barrier::NodeEpochView<'_>,
+    sync: Option<&barrier::EpochDeltaSync>,
+) -> bool {
+    let switches_on = view.env.cfg.search.conflict.switches.clauses.is_on()
         && !view.env.cfg.runtime.certified.is_on();
+    if !switches_on {
+        return false;
+    }
+
+    if let Some(ds) = sync {
+        let clauses_enabled = !ds.clause_base.is_empty() || !ds.clause_deltas.is_empty();
+        if !clauses_enabled {
+            return false;
+        }
+        if slot.clauses.clauses_dirty
+            || slot.clauses.synced_clauses_rev < ds.clause_base_rev
+            || slot.clauses.synced_clauses_rev > ds.clauses_rev
+        {
+            slot.clauses.local_clauses = (*ds.clause_base).clone();
+            slot.clauses.synced_clauses_rev = ds.clause_base_rev;
+            slot.clauses.clauses_dirty = false;
+        }
+        let live_empty: BTreeSet<trail::ClauseId> = BTreeSet::new();
+        for delta in ds.clause_deltas.iter() {
+            if delta.rev <= slot.clauses.synced_clauses_rev || delta.rev > ds.clauses_rev {
+                continue;
+            }
+            for rec in delta.records.iter() {
+                let _ = slot.clauses.local_clauses.insert_with_lbd(
+                    rec.lits.clone(),
+                    rec.lbd,
+                    rec.validity,
+                    &live_empty,
+                );
+            }
+        }
+        slot.clauses.synced_clauses_rev = ds.clauses_rev;
+
+        return true;
+    }
+
+    let clauses_enabled = !view.snapshot.conflict_clauses.is_empty();
     if !clauses_enabled {
         return false;
     }

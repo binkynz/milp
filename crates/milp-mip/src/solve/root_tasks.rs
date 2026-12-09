@@ -9,14 +9,20 @@
 //! - Matteo Fischetti, Fred Glover, Andrea Lodi (2005). The feasibility pump. Mathematical
 //!   Programming 104(1):91-104.
 
+use std::sync::atomic::AtomicBool;
+
+use milp_core::model::column;
 use milp_core::{clock, domain};
 use milp_exact::number;
-use milp_lp::basis;
+use milp_lp::{basis, solver as lp_solver};
 
 use crate::config::types;
 use crate::metrics;
-use crate::node::{candidate, state};
-use crate::primal::{self, dive, neighborhood, pump, rounding, sprint, submip};
+use crate::node::{candidate, eval, spawn, state};
+use crate::primal::{
+    self, dep_graph, dive, jump, neighborhood, pump, rapid_clique, rounding, set_cover, shift,
+    sprint, submip,
+};
 use crate::schedule::{self, heuristics};
 use crate::solve::{self, barrier, tree_heur, walk_tasks};
 
@@ -740,4 +746,331 @@ pub(crate) const fn submip_kind_to_heur_id(kind: submip::SubMipKind) -> heuristi
         submip::SubMipKind::LocalBranching => heuristics::HeuristicId::LocalBranching,
         submip::SubMipKind::Proximity => heuristics::HeuristicId::Proximity,
     }
+}
+
+/// Borrowed immutable context shared across concurrent root heuristic worker tasks.
+pub(crate) struct ConcurrentRootHeurInput<'a> {
+    pub ctx: &'a state::LevelContext,
+    pub bounds: &'a [domain::Bounds],
+    pub generation: u64,
+    pub epoch_idx: u64,
+    pub incumbent_bound: Option<&'a number::Rational>,
+    pub seed_primals: Option<&'a [f64]>,
+    pub role_cap: u64,
+    pub eval_cap: u64,
+    pub eval_pivots: u32,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Concurrent root primal heuristic tasks scheduled across helper workers while the initial root
+/// relaxation runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConcurrentRootTask {
+    /// Multi-start implication DAG construction with propagation repair.
+    DepGraph { restarts: usize, seed_salt: u64 },
+    /// Iterative clique / set-partitioning / cover MRV DFS with sweep completion.
+    RapidClique { mode: rapid_clique::RapidCliqueMode },
+    /// Multi-start sorted-breakpoint shift-and-propagate constructive pass.
+    ShiftPropagate { start_set: types::RapidStartSet },
+    /// Balas-Carrera Lagrangian set-covering / set-partitioning constructive search.
+    SetCover { seed_salt: u64 },
+    /// Weighted-violation LP-free random-walk feasibility jump.
+    FeasibilityJump { seed_salt: u64 },
+    /// Lock-aware LP relaxation rounding with propagation repair.
+    Rounding,
+}
+
+/// Executes one bounded concurrent root heuristic task on `slot`, charging all search and exact
+/// candidate evaluation work deterministically via local [`clock::ClockFrame`] caps.
+pub(crate) fn run_concurrent_root_task(
+    slot: &mut barrier::WorkerSlot,
+    task: ConcurrentRootTask,
+    input: &ConcurrentRootHeurInput<'_>,
+) -> Option<state::IncumbentState> {
+    if input.role_cap == 0 || clock::CancelToken::flag_cancelled(input.cancel) {
+        return None;
+    }
+
+    match task {
+        ConcurrentRootTask::DepGraph {
+            restarts,
+            seed_salt,
+        } => run_concurrent_dep_graph(slot, input, restarts, seed_salt),
+        ConcurrentRootTask::RapidClique { mode } => run_concurrent_rapid_clique(slot, input, mode),
+        ConcurrentRootTask::ShiftPropagate { start_set } => {
+            run_concurrent_shift(slot, input, start_set)
+        }
+        ConcurrentRootTask::SetCover { seed_salt } => {
+            run_concurrent_set_cover(slot, input, seed_salt)
+        }
+        ConcurrentRootTask::FeasibilityJump { seed_salt } => {
+            run_concurrent_jump(slot, input, seed_salt)
+        }
+        ConcurrentRootTask::Rounding => run_concurrent_rounding(slot, input),
+    }
+}
+
+fn concurrent_rng(
+    input: &ConcurrentRootHeurInput<'_>,
+    worker: clock::WorkerId,
+    seed_salt: u64,
+) -> clock::DeterministicRng {
+    let epoch_u32 = u32::try_from(input.epoch_idx % u64::from(u32::MAX)).unwrap_or(0);
+
+    clock::DeterministicRng::new(input.generation ^ seed_salt, epoch_u32, 0, worker)
+}
+
+fn evaluate_concurrent_candidate(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    cand: candidate::CandidatePoint,
+) -> Option<state::IncumbentState> {
+    if clock::CancelToken::flag_cancelled(input.cancel) {
+        return None;
+    }
+    let eval_mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.eval_cap);
+    let piv_lim = lp_solver::PivotLimit::new(input.eval_pivots);
+    let eval_res = eval::evaluate_candidate_with_limit(
+        input.ctx,
+        input.incumbent_bound,
+        cand,
+        Some(piv_lim),
+        frame.clock_mut(),
+        input.cancel,
+    );
+    let _ = frame.finish();
+    let (eval_spent, eval_lp) = eval_mark.finish(&slot.state.runtime.clock);
+    if eval_spent > 0 || eval_lp > 0 {
+        slot.state.pending.metrics.record_heur_split(
+            metrics::Phase::RootHeuristics,
+            eval_spent,
+            eval_lp,
+        );
+    }
+
+    eval_res.incumbent
+}
+
+fn finish_concurrent_search_metrics(slot: &mut barrier::WorkerSlot, mark: metrics::HeurClockMark) {
+    let (spent, lp_spent) = mark.finish(&slot.state.runtime.clock);
+    if spent > 0 || lp_spent > 0 {
+        slot.state.pending.metrics.record_heur_split(
+            metrics::Phase::RootHeuristics,
+            spent,
+            lp_spent,
+        );
+    }
+}
+
+fn evaluate_concurrent_lp_free(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    out: primal::LpFreeOutcome,
+) -> Option<state::IncumbentState> {
+    let primal::LpFreeOutcome::Candidate(cand) = out else {
+        return None;
+    };
+
+    evaluate_concurrent_candidate(slot, input, cand)
+}
+
+fn run_concurrent_dep_graph(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    restarts: usize,
+    seed_salt: u64,
+) -> Option<state::IncumbentState> {
+    let mut req = dep_graph::DepGraphRequest::new(
+        &input.ctx.problems.problem,
+        &input.ctx.problems.structure,
+        input.ctx.objective.active_level,
+        input.bounds,
+    );
+    req.relaxed = input.seed_primals;
+    req.restarts = restarts;
+    req.cancel = input.cancel;
+
+    let mut rng = concurrent_rng(input, slot.heur_delta.worker, seed_salt);
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let out = dep_graph::DepGraphSearch::new().run(&req, &mut rng, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    evaluate_concurrent_lp_free(slot, input, out)
+}
+
+fn run_concurrent_rapid_clique(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    mode: rapid_clique::RapidCliqueMode,
+) -> Option<state::IncumbentState> {
+    let mut req = rapid_clique::RapidCliqueRequest::new(
+        &input.ctx.problems.problem,
+        &input.ctx.problems.structure,
+        input.ctx.objective.active_level,
+        input.bounds,
+    );
+    req.relaxed = input.seed_primals;
+    req.mode = mode;
+    req.cancel = input.cancel;
+
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let out = rapid_clique::RapidCliqueDfs::new().run(&req, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    evaluate_concurrent_lp_free(slot, input, out)
+}
+
+fn run_concurrent_shift(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    start_set: types::RapidStartSet,
+) -> Option<state::IncumbentState> {
+    let fallback_relaxed;
+    let relaxed = match input.seed_primals {
+        Some(p) => p,
+        None => {
+            fallback_relaxed = vec![0.0_f64; input.ctx.problems.problem.columns().len()];
+            &fallback_relaxed
+        }
+    };
+    let sreq = shift::ShiftRequest::new(
+        &input.ctx.problems.problem,
+        &input.ctx.problems.structure,
+        input.ctx.objective.active_level,
+        input.bounds,
+        relaxed,
+        start_set,
+    )
+    .with_cancel(input.cancel);
+
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let out = shift::ShiftPropagate::new().run(&sreq, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    evaluate_concurrent_lp_free(slot, input, out)
+}
+
+fn run_concurrent_set_cover(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    seed_salt: u64,
+) -> Option<state::IncumbentState> {
+    let sc_req = set_cover::SetCoverRequest::new(
+        &input.ctx.problems.problem,
+        &input.ctx.problems.structure,
+        input.ctx.objective.active_level,
+        input.bounds,
+    )
+    .with_guidance(input.seed_primals, None)
+    .with_cancel(input.cancel);
+
+    let mut rng = concurrent_rng(input, slot.heur_delta.worker, seed_salt);
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let sc_out = set_cover::SetCover::new().run_candidates(&sc_req, &mut rng, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    let set_cover::SetCoverOutcome::Candidates(cands) = sc_out else {
+        return None;
+    };
+    let mut best: Option<state::IncumbentState> = None;
+    for cand in cands.into_iter().take(2) {
+        if clock::CancelToken::flag_cancelled(input.cancel) {
+            break;
+        }
+        let inc_opt = evaluate_concurrent_candidate(slot, input, cand);
+        if let Some(inc) = inc_opt {
+            let better = best
+                .as_ref()
+                .is_none_or(|cur| inc.candidate.active_value < cur.candidate.active_value);
+            if better {
+                best = Some(inc);
+            }
+        }
+    }
+
+    best
+}
+
+fn run_concurrent_jump(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+    seed_salt: u64,
+) -> Option<state::IncumbentState> {
+    let seed_ints: Vec<i64> = input
+        .ctx
+        .problems
+        .problem
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, col_def))| {
+            let b = input
+                .bounds
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| col_def.bounds());
+            if col_def.integrality() != column::Integrality::Integer {
+                return 0_i64.clamp(b.lower(), b.upper());
+            }
+            let raw = input
+                .seed_primals
+                .and_then(|p| p.get(idx).copied())
+                .unwrap_or(0.0);
+            spawn::round_clamped_i64(raw).clamp(b.lower(), b.upper())
+        })
+        .collect();
+
+    let mut cfg = jump::JumpConfig::default();
+    if input.seed_primals.is_some() {
+        cfg.idle_limit = input.role_cap;
+    }
+    let jreq = jump::JumpRequest::new(
+        &input.ctx.problems.problem,
+        input.ctx.objective.active_level,
+        input.bounds,
+        &seed_ints,
+        cfg,
+    )
+    .with_cancel(input.cancel);
+
+    let mut rng = concurrent_rng(input, slot.heur_delta.worker, seed_salt);
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let out = jump::FeasibilityJump::new().run(&jreq, &mut rng, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    evaluate_concurrent_lp_free(slot, input, out)
+}
+
+fn run_concurrent_rounding(
+    slot: &mut barrier::WorkerSlot,
+    input: &ConcurrentRootHeurInput<'_>,
+) -> Option<state::IncumbentState> {
+    let relaxed = input.seed_primals?;
+    let rreq = rounding::RoundingRequest::new(
+        &input.ctx.problems.problem,
+        &input.ctx.problems.structure,
+        input.ctx.objective.active_level,
+        input.bounds,
+        relaxed,
+    )
+    .with_cancel(input.cancel);
+
+    let mark = metrics::HeurClockMark::start(&slot.state.runtime.clock);
+    let mut frame = slot.state.runtime.clock.push_frame(input.role_cap);
+    let out = rounding::Rounding::new().run(&rreq, &mut frame);
+    let _ = frame.finish();
+    finish_concurrent_search_metrics(slot, mark);
+
+    evaluate_concurrent_lp_free(slot, input, out)
 }

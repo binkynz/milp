@@ -754,17 +754,15 @@ impl ConflictAnalyzer {
             return trail::TightenOutcome::Unchanged;
         };
         let terms = obj.terms();
-        clock.record(
-            clock::CounterFamily::Propagation,
-            u64::try_from(terms.len()).unwrap_or(u64::MAX),
-        );
-
         let mut least = 0_i128;
+        let mut scanned = 0_u64;
         for &(col, coeff) in terms {
+            scanned = scanned.saturating_add(1);
             if coeff == 0 {
                 continue;
             }
             let Some(b) = trail.bounds(col) else {
+                clock.record(clock::CounterFamily::Propagation, scanned);
                 return trail::TightenOutcome::Unchanged;
             };
             let (bound_val, exact) = if coeff > 0 {
@@ -773,16 +771,23 @@ impl ConflictAnalyzer {
                 (b.upper(), trail.is_upper_exact(col))
             };
             if !exact {
+                clock.record(clock::CounterFamily::Propagation, scanned);
                 return trail::TightenOutcome::Unchanged;
             }
             let Some(c_val) = i128::from(coeff).checked_mul(i128::from(bound_val)) else {
+                clock.record(clock::CounterFamily::Propagation, scanned);
                 return trail::TightenOutcome::Unchanged;
             };
             let Some(next) = least.checked_add(c_val) else {
+                clock.record(clock::CounterFamily::Propagation, scanned);
                 return trail::TightenOutcome::Unchanged;
             };
             least = next;
         }
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(terms.len()).unwrap_or(u64::MAX),
+        );
 
         if least > linear_cutoff {
             return trail::TightenOutcome::Empty;
@@ -806,7 +811,10 @@ impl ConflictAnalyzer {
             } else {
                 i128::from(coeff).saturating_mul(i128::from(b.upper()))
             };
-            let Some(room) = linear_cutoff.checked_sub(least.saturating_sub(min_term)) else {
+            let Some(other_min) = least.checked_sub(min_term) else {
+                continue;
+            };
+            let Some(room) = linear_cutoff.checked_sub(other_min) else {
                 continue;
             };
             let is_int = col_def.integrality() == column::Integrality::Integer;
@@ -816,7 +824,10 @@ impl ConflictAnalyzer {
                 let new_ub = if is_int {
                     room.div_euclid(c128)
                 } else {
-                    (room + c128 - 1).div_euclid(c128)
+                    let Some(ub) = checked_ceil_div_pos(room, c128) else {
+                        continue;
+                    };
+                    ub
                 };
                 if let Ok(ub64) = i64::try_from(new_ub)
                     && domain::Bounds::admits(i128::from(ub64))
@@ -835,11 +846,22 @@ impl ConflictAnalyzer {
                     }
                 }
             } else {
-                let c128 = i128::from(coeff).abs();
+                let Some(c128) = i128::from(coeff).checked_abs() else {
+                    continue;
+                };
                 let new_lb = if is_int {
-                    -room.div_euclid(c128)
+                    let Some(lb) = room.div_euclid(c128).checked_neg() else {
+                        continue;
+                    };
+                    lb
                 } else {
-                    -(room + c128 - 1).div_euclid(c128)
+                    let Some(ceil_pos) = checked_ceil_div_pos(room, c128) else {
+                        continue;
+                    };
+                    let Some(lb) = ceil_pos.checked_neg() else {
+                        continue;
+                    };
+                    lb
                 };
                 if let Ok(lb64) = i64::try_from(new_lb)
                     && domain::Bounds::admits(i128::from(lb64))
@@ -968,4 +990,137 @@ where
     }
 
     Some(norm)
+}
+
+const fn checked_ceil_div_pos(num: i128, denom: i128) -> Option<i128> {
+    if denom <= 0 {
+        return None;
+    }
+    let q = num.div_euclid(denom);
+    let r = num.rem_euclid(denom);
+    if r > 0 { q.checked_add(1) } else { Some(q) }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level};
+
+    use crate::node::{learn, trail};
+
+    #[test]
+    fn objective_cutoff_propagation_handles_continuous_ceil_and_checked_subtraction() {
+        let mut b = builder::Builder::new();
+        let x_int = b
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x_cont = b
+            .add_column(column::Column::new(
+                domain::Bounds::new(0, 10).unwrap(),
+                column::Integrality::Continuous,
+            ))
+            .unwrap();
+        let y_bin = b
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let z_cont_neg = b
+            .add_column(column::Column::new(
+                domain::Bounds::new(-10, 0).unwrap(),
+                column::Integrality::Continuous,
+            ))
+            .unwrap();
+        // 2*x_int + 3*x_cont - 4*y_bin - 3*z_cont_neg <= 1
+        // min_term(y_bin) = -4 (from y_bin <= 1); min_term(z_cont_neg) = 0; -> least = -4.
+        // With cutoff = 1: room(x_int) = 5 -> floor(5/2) = 2; room(x_cont) = 5 -> ceil(5/3) = 2.
+        let obj = b
+            .objective(vec![(x_int, 2), (x_cont, 3), (y_bin, -4), (z_cont_neg, -3)])
+            .unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let problem = b.build();
+
+        let mut tr = trail::DomainTrail::from_problem(&problem);
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = learn::ConflictAnalyzer::propagate_objective_cutoff(
+            &problem,
+            level::Id::new(0),
+            1,
+            0,
+            &mut tr,
+            &mut clk,
+        );
+        assert_eq!(out, trail::TightenOutcome::Tightened);
+        assert_eq!(tr.bounds(x_int).unwrap().upper(), 2);
+        assert_eq!(tr.bounds(x_cont).unwrap().upper(), 2);
+
+        // Extreme negative cutoff must not overflow when subtracting negative terms.
+        let mut b2 = builder::Builder::new();
+        let w = b2
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let obj2 = b2.objective(vec![(w, i64::MAX / 2)]).unwrap();
+        b2.level(level::Level::new(
+            obj2,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let p2 = b2.build();
+        let mut tr2 = trail::DomainTrail::from_problem(&p2);
+        let out2 = learn::ConflictAnalyzer::propagate_objective_cutoff(
+            &p2,
+            level::Id::new(0),
+            i128::from(i64::MIN),
+            0,
+            &mut tr2,
+            &mut clk,
+        );
+        assert_eq!(out2, trail::TightenOutcome::Empty);
+    }
+
+    #[test]
+    fn objective_cutoff_propagation_negative_continuous_coeff_floors_lower_bound() {
+        let mut b = builder::Builder::new();
+        let x_cont = b
+            .add_column(column::Column::new(
+                domain::Bounds::new(-10, 10).unwrap(),
+                column::Integrality::Continuous,
+            ))
+            .unwrap();
+        // -3*x_cont <= -5 => x_cont >= 5/3 = 1.666..., so sound integer lower bound is floor(5/3) = 1.
+        let obj = b.objective(vec![(x_cont, -3)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let p = b.build();
+        let mut tr = trail::DomainTrail::from_problem(&p);
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let out = learn::ConflictAnalyzer::propagate_objective_cutoff(
+            &p,
+            level::Id::new(0),
+            -5,
+            0,
+            &mut tr,
+            &mut clk,
+        );
+        assert_eq!(out, trail::TightenOutcome::Tightened);
+        assert_eq!(tr.bounds(x_cont).unwrap().lower(), 1);
+    }
 }

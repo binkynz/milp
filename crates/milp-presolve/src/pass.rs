@@ -105,6 +105,8 @@ impl Clean {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
+        let mut orig_terms: Vec<(u32, i64)> = Vec::new();
+        let mut live_terms: Vec<(u32, i64)> = Vec::new();
         for &row_slot in sorted_rows {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
@@ -124,7 +126,8 @@ impl Clean {
             }
             let row_id = row::Id::new(row_slot);
             let row_guard = listed.guard();
-            let orig_terms = listed.terms().to_vec();
+            orig_terms.clear();
+            orig_terms.extend_from_slice(listed.terms());
             let orig_lower = listed.lower();
             let orig_upper = listed.upper();
             let term_work = u64::try_from(orig_terms.len() / 8 + 1).unwrap_or(1);
@@ -134,7 +137,7 @@ impl Clean {
             }
 
             let mut fixed_sum = 0_i128;
-            let mut live_terms: Vec<(u32, i64)> = Vec::with_capacity(orig_terms.len());
+            live_terms.clear();
             let mut any_fixed = false;
             for &(col_slot, a) in &orig_terms {
                 if a == 0 {
@@ -273,7 +276,7 @@ impl Clean {
                 let lo_ok = orig_lower.is_none() || adj_lo.is_some_and(strengthen::side_fits);
                 let hi_ok = orig_upper.is_none() || adj_hi.is_some_and(strengthen::side_fits);
                 if lo_ok && hi_ok {
-                    working.rewrite_row(row_id, live_terms, adj_lo, adj_hi);
+                    working.rewrite_row(row_id, std::mem::take(&mut live_terms), adj_lo, adj_hi);
                 }
             }
         }
@@ -293,6 +296,7 @@ impl Activity {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
+        let mut terms: Vec<(u32, i64)> = Vec::new();
         for &row_slot in sorted_rows {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
@@ -312,7 +316,8 @@ impl Activity {
             }
             let row_id = row::Id::new(row_slot);
             let row_guard = listed.guard();
-            let terms = listed.terms().to_vec();
+            terms.clear();
+            terms.extend_from_slice(listed.terms());
             let lower = listed.lower();
             let upper = listed.upper();
             let term_work = u64::try_from(terms.len() / 8 + 1).unwrap_or(1);
@@ -559,6 +564,7 @@ impl Gcd {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
+        let mut terms: Vec<(u32, i64)> = Vec::new();
         for row_idx in 0..working.matrix.rows.len() {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
@@ -621,7 +627,8 @@ impl Gcd {
                 continue;
             }
 
-            let terms = raw_terms.to_vec();
+            terms.clear();
+            terms.extend_from_slice(raw_terms);
             working.charge(entries);
             if !scheduler.record_work(term_work).is_running() {
                 return Ok(false);

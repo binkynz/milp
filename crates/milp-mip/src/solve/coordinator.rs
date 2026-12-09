@@ -378,7 +378,7 @@ fn run_epoch_loop(
                 worker_has_paused_submip: &submip_states,
                 local_primals: st.root.last_node_primals.as_deref(),
             };
-            let plan = epoch::plan_epoch(
+            let mut plan = epoch::plan_epoch(
                 &st.scheduler.policy,
                 &st.shared.state,
                 &st.shared.state.metrics,
@@ -388,6 +388,34 @@ fn run_epoch_loop(
                 avail,
             );
             st.scheduler.policy.heuristics.next_heur_idx = plan.next_heur_idx;
+            let mut heur_slot_used = false;
+            for slot in &mut plan.slots {
+                match slot {
+                    epoch::SlotPlan::StartSubMip { .. } => {
+                        if heur_slot_used {
+                            *slot = epoch::SlotPlan::PopFrontier {
+                                tree_heur: None,
+                                shallow_sb: plan.directives.allow_shallow_sb,
+                            };
+                        } else {
+                            heur_slot_used = true;
+                        }
+                    }
+                    epoch::SlotPlan::PopFrontier { tree_heur, .. } => {
+                        if tree_heur.is_some() {
+                            if heur_slot_used {
+                                *tree_heur = None;
+                            } else {
+                                heur_slot_used = true;
+                            }
+                        }
+                    }
+                    epoch::SlotPlan::ContinueSubMip { .. } => {
+                        heur_slot_used = true;
+                    }
+                    epoch::SlotPlan::ResumePaused { .. } | epoch::SlotPlan::Idle => {}
+                }
+            }
             (plan, None)
         };
         let effective_node_cuts = schedule::effective_cut_families(
@@ -426,6 +454,12 @@ fn run_epoch_loop(
                     .as_ref()
                     .map(|rec| rec.snapshot_for_nodes(&[Some(node.id)]))
                     .transpose()?;
+                st.shared.cache.ensure_synced_for_dispatch(
+                    &st.shared.state,
+                    &st.shared.ctx.problems.problem,
+                    st.shared.ctx.objective.active_level,
+                );
+                let delta_sync = st.shared.cache.delta_sync();
                 let view = barrier::NodeEpochView {
                     env: barrier::EpochEnvView {
                         ctx: &st.shared.ctx,
@@ -446,9 +480,9 @@ fn run_epoch_loop(
                             .as_deref()
                             .map(Vec::as_slice),
                         pseudocosts: &st.shared.state.tree.pseudocosts,
-                        conflict_clauses: &st.shared.state.cuts.conflict_clauses,
+                        conflict_clauses: &st.shared.cache.learning.conflict_clauses,
                         clauses_rev: st.shared.cache.learning.clauses_rev,
-                        global_fixings: &st.shared.state.tree.global_fixings,
+                        global_fixings: &st.shared.cache.learning.global_fixings,
                         root_primals: st.root.primals.as_deref(),
                     },
                     cuts: barrier::EpochCutView {
@@ -466,7 +500,8 @@ fn run_epoch_loop(
                         vipr_snapshot: vipr_snapshot.as_ref(),
                     },
                 };
-                let res = runner.run_inline_node(&view, node, options)?;
+                let res =
+                    runner.run_inline_node_with_sync(&view, node, options, Some(&delta_sync))?;
                 (vec![res], commit::CacheSyncScope::SkipPseudocost)
             }
             Some(single_task) => {

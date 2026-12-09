@@ -46,15 +46,82 @@ pub(crate) struct LearningArcSnapshot {
     pub pseudocosts: Arc<pseudocost::PseudocostTable>,
 }
 
+const MAX_SYNC_DELTA_WINDOW: usize = 128;
+
+#[derive(Clone)]
+struct CacheDeltaState {
+    cuts_base_rev: u64,
+    cut_deltas: Arc<Vec<barrier::CutRevDelta>>,
+    has_branch_local_pool_cuts: bool,
+    clause_base: Arc<conflict::ConflictClauseStore>,
+    clause_base_rev: u64,
+    clause_deltas: Arc<Vec<barrier::ClauseRevDelta>>,
+    last_clause_stats: (usize, usize),
+    bounds_initialized: bool,
+    best_lower: Vec<i64>,
+    best_upper: Vec<i64>,
+    best_lower_pos: Vec<Option<usize>>,
+    best_upper_pos: Vec<Option<usize>>,
+    compacted_entries: Vec<reduced_costs::GlobalFixing>,
+    extra_fixings: Vec<reduced_costs::GlobalFixing>,
+    processed_fixings: usize,
+}
+
+impl CacheDeltaState {
+    fn new(clauses: &Arc<conflict::ConflictClauseStore>) -> Self {
+        Self {
+            cuts_base_rev: 1,
+            cut_deltas: Arc::new(Vec::new()),
+            has_branch_local_pool_cuts: false,
+            clause_base: Arc::clone(clauses),
+            clause_base_rev: 1,
+            clause_deltas: Arc::new(Vec::new()),
+            last_clause_stats: (clauses.clause_count(), clauses.unit_count()),
+            bounds_initialized: false,
+            best_lower: Vec::new(),
+            best_upper: Vec::new(),
+            best_lower_pos: Vec::new(),
+            best_upper_pos: Vec::new(),
+            compacted_entries: Vec::new(),
+            extra_fixings: Vec::new(),
+            processed_fixings: 0,
+        }
+    }
+
+    fn reset_bounds_from_problem(&mut self, problem: &problem::MipProblem) {
+        let ncols = problem.columns().len();
+        self.best_lower = problem
+            .columns()
+            .iter()
+            .map(|(_, c)| c.bounds().lower())
+            .collect();
+        self.best_upper = problem
+            .columns()
+            .iter()
+            .map(|(_, c)| c.bounds().upper())
+            .collect();
+        self.best_lower_pos = vec![None; ncols];
+        self.best_upper_pos = vec![None; ncols];
+        self.compacted_entries.clear();
+        self.bounds_initialized = true;
+        self.extra_fixings.clear();
+        self.processed_fixings = 0;
+    }
+}
+
 pub(crate) struct SharedArcCache {
     pub root_primals: Option<Arc<Vec<f64>>>,
     pub incumbent: IncumbentArcSnapshot,
     pub cuts: CutArcSnapshot,
     pub learning: LearningArcSnapshot,
+    delta: CacheDeltaState,
 }
 
 impl SharedArcCache {
     pub(crate) fn new(shared: &state::SharedState) -> Self {
+        let conflict_clauses = Arc::new(shared.cuts.conflict_clauses.clone());
+        let delta = CacheDeltaState::new(&conflict_clauses);
+
         Self {
             root_primals: None,
             incumbent: IncumbentArcSnapshot::default(),
@@ -65,33 +132,153 @@ impl SharedArcCache {
             },
             learning: LearningArcSnapshot {
                 global_fixings: Arc::new(shared.tree.global_fixings.clone()),
-                conflict_clauses: Arc::new(shared.cuts.conflict_clauses.clone()),
+                conflict_clauses,
                 clauses_rev: 1,
                 pseudocosts: Arc::new(shared.tree.pseudocosts.clone()),
             },
+            delta,
         }
     }
 
     pub(crate) fn refresh_cuts(&mut self, shared: &state::SharedState, active_level: level::Id) {
-        let cuts: Vec<(row_origin::RowRef, cut::Cut)> = shared
+        self.refresh_cuts_with_merge(shared, active_level, true, true, true);
+    }
+
+    pub(crate) fn refresh_cuts_with_merge(
+        &mut self,
+        shared: &state::SharedState,
+        active_level: level::Id,
+        had_cuts: bool,
+        active_set_changed: bool,
+        metadata_changed: bool,
+    ) {
+        if !had_cuts && !active_set_changed {
+            if metadata_changed {
+                self.cuts.cut_pool = Arc::new(shared.cuts.cut_pool.clone());
+            }
+            return;
+        }
+
+        let mut cuts: Vec<(row_origin::RowRef, cut::Cut)> = shared
             .cuts
             .cut_pool
             .active_cuts_valid_at(active_level, None)
             .into_iter()
             .map(|(rref, c)| (rref, c.clone()))
             .collect();
+        cuts.sort_by_key(|(rref, _)| *rref);
+
+        let cuts_identical = cuts.len() == self.cuts.shared_cuts.len()
+            && cuts
+                .iter()
+                .zip(self.cuts.shared_cuts.iter())
+                .all(|((ra, ca), (rb, cb))| ra == rb && ca == cb);
+        if cuts_identical {
+            if metadata_changed || active_set_changed {
+                self.cuts.cut_pool = Arc::new(shared.cuts.cut_pool.clone());
+            }
+            return;
+        }
+
+        let mut removed_or_replaced = Vec::new();
+        let mut added = Vec::new();
+        let old = self.cuts.shared_cuts.as_slice();
+        let mut oi = 0_usize;
+        let mut ni = 0_usize;
+        while let (Some((ro, co)), Some((rn, cn))) = (old.get(oi), cuts.get(ni)) {
+            match ro.cmp(rn) {
+                std::cmp::Ordering::Less => {
+                    removed_or_replaced.push(*ro);
+                    oi += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    added.push((*rn, cn.clone()));
+                    ni += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if co != cn {
+                        removed_or_replaced.push(*ro);
+                        added.push((*rn, cn.clone()));
+                    }
+                    oi += 1;
+                    ni += 1;
+                }
+            }
+        }
+        while let Some((ro, _)) = old.get(oi) {
+            removed_or_replaced.push(*ro);
+            oi += 1;
+        }
+        while let Some((rn, cn)) = cuts.get(ni) {
+            added.push((*rn, cn.clone()));
+            ni += 1;
+        }
+
+        self.delta.has_branch_local_pool_cuts = cuts
+            .iter()
+            .any(|(_, c)| c.validity().region() != validity::Region::Global);
+        self.cuts.cuts_rev = self.cuts.cuts_rev.saturating_add(1);
+        let new_rev = self.cuts.cuts_rev;
         self.cuts.shared_cuts = Arc::new(cuts);
         self.cuts.cut_pool = Arc::new(shared.cuts.cut_pool.clone());
-        self.cuts.cuts_rev = self.cuts.cuts_rev.saturating_add(1);
+
+        let deltas = Arc::make_mut(&mut self.delta.cut_deltas);
+        deltas.push(barrier::CutRevDelta {
+            rev: new_rev,
+            removed_or_replaced,
+            added,
+        });
+        if deltas.len() > MAX_SYNC_DELTA_WINDOW {
+            let drop_n = deltas.len().saturating_sub(MAX_SYNC_DELTA_WINDOW);
+            deltas.drain(..drop_n);
+            if let Some(first) = deltas.first() {
+                self.delta.cuts_base_rev = first.rev.saturating_sub(1);
+            }
+        }
     }
 
-    pub(crate) fn refresh_pool_metadata(&mut self, shared: &state::SharedState) {
-        self.cuts.cut_pool = Arc::new(shared.cuts.cut_pool.clone());
+    pub(crate) fn push_clause_delta(
+        &mut self,
+        shared: &state::SharedState,
+        records: Vec<state::LearnedClauseRecord>,
+    ) {
+        let stats = (
+            shared.cuts.conflict_clauses.clause_count(),
+            shared.cuts.conflict_clauses.unit_count(),
+        );
+        if records.is_empty() {
+            if stats != self.delta.last_clause_stats {
+                self.refresh_clauses(shared);
+            }
+            return;
+        }
+
+        self.learning.clauses_rev = self.learning.clauses_rev.saturating_add(1);
+        let new_rev = self.learning.clauses_rev;
+        self.delta.last_clause_stats = stats;
+        let deltas = Arc::make_mut(&mut self.delta.clause_deltas);
+        deltas.push(barrier::ClauseRevDelta {
+            rev: new_rev,
+            records: Arc::new(records),
+        });
+        if deltas.len() >= MAX_SYNC_DELTA_WINDOW {
+            self.learning.conflict_clauses = Arc::new(shared.cuts.conflict_clauses.clone());
+            self.delta.clause_base = Arc::clone(&self.learning.conflict_clauses);
+            self.delta.clause_base_rev = new_rev;
+            deltas.clear();
+        }
     }
 
     pub(crate) fn refresh_clauses(&mut self, shared: &state::SharedState) {
         self.learning.conflict_clauses = Arc::new(shared.cuts.conflict_clauses.clone());
         self.learning.clauses_rev = self.learning.clauses_rev.saturating_add(1);
+        self.delta.clause_base = Arc::clone(&self.learning.conflict_clauses);
+        self.delta.clause_base_rev = self.learning.clauses_rev;
+        Arc::make_mut(&mut self.delta.clause_deltas).clear();
+        self.delta.last_clause_stats = (
+            shared.cuts.conflict_clauses.clause_count(),
+            shared.cuts.conflict_clauses.unit_count(),
+        );
     }
 
     pub(crate) fn refresh_pseudocosts(&mut self, shared: &state::SharedState) {
@@ -100,6 +287,134 @@ impl SharedArcCache {
 
     pub(crate) fn refresh_fixings(&mut self, shared: &state::SharedState) {
         self.learning.global_fixings = Arc::new(shared.tree.global_fixings.clone());
+        self.delta.bounds_initialized = false;
+        self.delta.best_lower.clear();
+        self.delta.best_upper.clear();
+        self.delta.best_lower_pos.clear();
+        self.delta.best_upper_pos.clear();
+        self.delta.compacted_entries.clear();
+        self.delta.extra_fixings.clear();
+        self.delta.processed_fixings = 0;
+    }
+
+    pub(crate) fn refresh_fixings_with_problem(
+        &mut self,
+        shared: &state::SharedState,
+        problem: &problem::MipProblem,
+        active_level: level::Id,
+    ) {
+        if !self.delta.bounds_initialized
+            || shared.tree.global_fixings.len() < self.delta.processed_fixings
+        {
+            self.delta.reset_bounds_from_problem(problem);
+        }
+
+        let start = self.delta.processed_fixings;
+        let slice = shared.tree.global_fixings.get(start..).unwrap_or(&[]);
+        let mut changed = start == 0 && !shared.tree.global_fixings.is_empty();
+
+        for fixing in slice {
+            if !fixing.validity.reach().holds_at(active_level) {
+                continue;
+            }
+            if fixing.validity.region() != validity::Region::Global {
+                self.delta.extra_fixings.push(*fixing);
+                changed = true;
+                continue;
+            }
+            let cidx = fixing.column.slot();
+            match fixing.side {
+                domain::Side::Lower => {
+                    let Some(cur_lo) = self.delta.best_lower.get_mut(cidx) else {
+                        continue;
+                    };
+                    if fixing.value > *cur_lo {
+                        *cur_lo = fixing.value;
+                        if let Some(pos_opt) = self.delta.best_lower_pos.get_mut(cidx) {
+                            if let Some(pos) = *pos_opt {
+                                if let Some(entry) = self.delta.compacted_entries.get_mut(pos) {
+                                    *entry = *fixing;
+                                }
+                            } else {
+                                *pos_opt = Some(self.delta.compacted_entries.len());
+                                self.delta.compacted_entries.push(*fixing);
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                domain::Side::Upper => {
+                    let Some(cur_hi) = self.delta.best_upper.get_mut(cidx) else {
+                        continue;
+                    };
+                    if fixing.value < *cur_hi {
+                        *cur_hi = fixing.value;
+                        if let Some(pos_opt) = self.delta.best_upper_pos.get_mut(cidx) {
+                            if let Some(pos) = *pos_opt {
+                                if let Some(entry) = self.delta.compacted_entries.get_mut(pos) {
+                                    *entry = *fixing;
+                                }
+                            } else {
+                                *pos_opt = Some(self.delta.compacted_entries.len());
+                                self.delta.compacted_entries.push(*fixing);
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.delta.processed_fixings = shared.tree.global_fixings.len();
+
+        if changed {
+            let mut compacted = self.delta.compacted_entries.clone();
+            compacted.extend(self.delta.extra_fixings.iter().copied());
+            self.learning.global_fixings = Arc::new(compacted);
+        }
+    }
+
+    pub(crate) fn ensure_synced_for_dispatch(
+        &mut self,
+        shared: &state::SharedState,
+        problem: &problem::MipProblem,
+        active_level: level::Id,
+    ) {
+        let stats = (
+            shared.cuts.conflict_clauses.clause_count(),
+            shared.cuts.conflict_clauses.unit_count(),
+        );
+        if stats != self.delta.last_clause_stats {
+            self.refresh_clauses(shared);
+        }
+        if !self.delta.bounds_initialized
+            || self.delta.processed_fixings != shared.tree.global_fixings.len()
+        {
+            self.refresh_fixings_with_problem(shared, problem, active_level);
+        }
+    }
+
+    pub(crate) fn delta_sync(&self) -> Arc<barrier::EpochDeltaSync> {
+        self.delta_sync_with_frontier(0, 1)
+    }
+
+    pub(crate) fn delta_sync_with_frontier(
+        &self,
+        frontier_width: usize,
+        effective_workers: usize,
+    ) -> Arc<barrier::EpochDeltaSync> {
+        Arc::new(barrier::EpochDeltaSync {
+            cuts_base_rev: self.delta.cuts_base_rev,
+            cuts_rev: self.cuts.cuts_rev,
+            cut_deltas: Arc::clone(&self.delta.cut_deltas),
+            has_branch_local_pool_cuts: self.delta.has_branch_local_pool_cuts,
+            clause_base: Arc::clone(&self.delta.clause_base),
+            clause_base_rev: self.delta.clause_base_rev,
+            clauses_rev: self.learning.clauses_rev,
+            clause_deltas: Arc::clone(&self.delta.clause_deltas),
+            compacted_fixings: Arc::clone(&self.learning.global_fixings),
+            frontier_width,
+            effective_workers,
+        })
     }
 
     pub(crate) fn clear_on_root_restart(
@@ -110,6 +425,11 @@ impl SharedArcCache {
         self.root_primals = None;
         self.incumbent = IncumbentArcSnapshot::default();
         self.refresh_fixings(shared);
+        self.cuts.cuts_rev = self.cuts.cuts_rev.saturating_add(1);
+        self.cuts.shared_cuts = Arc::new(Vec::new());
+        Arc::make_mut(&mut self.delta.cut_deltas).clear();
+        self.delta.cuts_base_rev = self.cuts.cuts_rev;
+        self.delta.has_branch_local_pool_cuts = false;
         self.refresh_cuts(shared, active_level);
         self.refresh_clauses(shared);
         self.refresh_pseudocosts(shared);
@@ -423,7 +743,11 @@ pub(crate) fn apply_root_reduced_cost_fixings(spec: &solve::LevelSpec, st: &mut 
     let new_fixings = table.derive_fixings(&inc_obj);
     if !new_fixings.is_empty() {
         st.shared.state.tree.global_fixings.extend(new_fixings);
-        st.shared.cache.refresh_fixings(&st.shared.state);
+        st.shared.cache.refresh_fixings_with_problem(
+            &st.shared.state,
+            &st.shared.ctx.problems.problem,
+            st.shared.ctx.objective.active_level,
+        );
     }
 }
 
@@ -1003,5 +1327,57 @@ pub(crate) fn emit_progress(
             bound: bound.clone(),
             work_units,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::model::{builder, column, level};
+
+    use crate::config;
+    use crate::node::{reduced_costs, state};
+
+    #[test]
+    fn refresh_fixings_with_problem_never_widens_bounds_on_crossing_fixings() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let obj = b.objective(vec![(x, 1)]).unwrap();
+        let lvl = level::Id::new(0);
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let prob = b.build();
+        let cfg = config::EngineConfig::default();
+        let mut shared = state::SharedState::new(prob.columns().len(), &cfg);
+        let mut cache = super::SharedArcCache::new(&shared);
+        let validity = prob.validity();
+
+        shared.tree.global_fixings = vec![
+            reduced_costs::GlobalFixing::new(x, domain::Side::Lower, 7, validity),
+            reduced_costs::GlobalFixing::new(x, domain::Side::Upper, 4, validity),
+            reduced_costs::GlobalFixing::new(x, domain::Side::Lower, 5, validity),
+            reduced_costs::GlobalFixing::new(x, domain::Side::Upper, 6, validity),
+        ];
+        cache.refresh_fixings_with_problem(&shared, &prob, lvl);
+
+        let compacted = &cache.learning.global_fixings;
+        assert_eq!(compacted.len(), 2);
+        assert_eq!(
+            compacted.first().map(|f| (f.side, f.value)),
+            Some((domain::Side::Lower, 7))
+        );
+        assert_eq!(
+            compacted.get(1).map(|f| (f.side, f.value)),
+            Some((domain::Side::Upper, 4))
+        );
     }
 }

@@ -2,7 +2,6 @@
 //! [`validity::Validity`].
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 
 use milp_core::domain;
 use milp_core::model::{column, problem, row};
@@ -62,12 +61,12 @@ pub(crate) fn extract(
         .iter()
         .map(|(_, c)| c.integrality())
         .collect();
-    let indicator_rows: BTreeSet<u32> = problem
-        .indicators()
-        .records()
-        .iter()
-        .map(|ind| ind.row().get())
-        .collect();
+    let mut indicator_rows = vec![false; problem.rows().len()];
+    for ind in problem.indicators().records() {
+        if let Some(slot) = indicator_rows.get_mut(ind.row().slot()) {
+            *slot = true;
+        }
+    }
 
     let owned_rows: Vec<OwnedRowSlice> = problem
         .rows()
@@ -77,9 +76,8 @@ pub(crate) fn extract(
                 listed.terms().iter().map(|&(c, a)| (c.get(), a)).collect();
             terms.sort_unstable_by_key(|&(c, _)| c);
             let (lo, hi) = listed.domain_range().bounds();
-            let placement = if !matches!(listed.origin(), row::Origin::Model(_))
-                || indicator_rows.contains(&r_id.get())
-            {
+            let is_ind_row = indicator_rows.get(r_id.slot()).copied().unwrap_or(false);
+            let placement = if !matches!(listed.origin(), row::Origin::Model(_)) || is_ind_row {
                 clique::RowPlacement::Aside
             } else {
                 clique::RowPlacement::Active
@@ -421,14 +419,21 @@ fn extract_gub_links(
             if bin_terms.len() < 2 {
                 None
             } else {
-                find_best_clique_for_terms(slice.id, *t_slot, &bin_terms, out, validity).map(
-                    |cid| GubTargetMatch {
-                        target_slot: *t_slot,
-                        target_coeff: *a_x,
-                        rest_slice: bin_terms.as_slice(),
-                        clique_idx: cid,
-                    },
+                let mut sorted_cols = Vec::new();
+                find_best_clique_for_terms(
+                    slice.id,
+                    *t_slot,
+                    &bin_terms,
+                    out,
+                    validity,
+                    &mut sorted_cols,
                 )
+                .map(|cid| GubTargetMatch {
+                    target_slot: *t_slot,
+                    target_coeff: *a_x,
+                    rest_slice: bin_terms.as_slice(),
+                    clique_idx: cid,
+                })
             }
         } else {
             let any_non_unit = bin_terms.iter().any(|&(_, a)| a.unsigned_abs() != 1);
@@ -502,14 +507,17 @@ fn select_all_binary_target<'a>(
     validity: validity::Validity,
 ) -> Option<GubTargetMatch<'a>> {
     let mut best: Option<(CliqueMatchRank, u64, u32, i64, usize)> = None;
+    let mut rest: Vec<(u32, i64)> = Vec::with_capacity(bin_terms.len().saturating_sub(1));
+    let mut sorted_cols: Vec<u32> = Vec::new();
     for (skip_idx, &(t_slot, a_x)) in bin_terms.iter().enumerate() {
-        let rest: Vec<(u32, i64)> = bin_terms
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != skip_idx)
-            .map(|(_, &pair)| pair)
-            .collect();
-        if let Some(cid) = find_best_clique_for_terms(row_id, t_slot, &rest, out, validity)
+        rest.clear();
+        for (i, &pair) in bin_terms.iter().enumerate() {
+            if i != skip_idx {
+                rest.push(pair);
+            }
+        }
+        if let Some(cid) =
+            find_best_clique_for_terms(row_id, t_slot, &rest, out, validity, &mut sorted_cols)
             && let Some(rec) = out.cliques.records().get(cid)
         {
             let rank = CliqueMatchRank {
@@ -547,6 +555,7 @@ fn find_best_clique_for_terms(
     rest_terms: &[(u32, i64)],
     out: &structure::Structure,
     validity: validity::Validity,
+    sorted_cols: &mut Vec<u32>,
 ) -> Option<usize> {
     if rest_terms.len() < 2 || rest_terms.len() > MAX_GUB_ROW_LEN {
         return None;
@@ -582,7 +591,7 @@ fn find_best_clique_for_terms(
         }
         let mut contains_target = false;
         let mut unique_cols = true;
-        let mut sorted_cols: Vec<u32> = Vec::with_capacity(rec.members.len());
+        sorted_cols.clear();
         for m in &rec.members {
             if m.column == target_col {
                 contains_target = true;

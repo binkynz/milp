@@ -327,6 +327,7 @@ pub struct WorkerProofFragment {
     pub steps: Vec<FragmentStep>,
     /// Ordered tree-branch and leaf-claim events recorded during the epoch.
     pub events: Vec<FragmentEvent>,
+    cached_basis: Option<basis::CachedLpBasis>,
 }
 
 impl WorkerProofFragment {
@@ -337,7 +338,16 @@ impl WorkerProofFragment {
             worker,
             steps: Vec::new(),
             events: Vec::new(),
+            cached_basis: None,
         }
+    }
+
+    pub(crate) const fn cached_basis(&self) -> Option<&basis::CachedLpBasis> {
+        self.cached_basis.as_ref()
+    }
+
+    pub(crate) fn set_cached_basis(&mut self, cached: basis::CachedLpBasis) {
+        self.cached_basis = Some(cached);
     }
 
     /// Returns `true` when neither steps nor events were recorded.

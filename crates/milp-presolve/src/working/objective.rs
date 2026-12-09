@@ -111,16 +111,19 @@ impl LexCostProfile {
 /// Prepared update to a working objective and its attached levels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObjectivePatch {
-    pub(crate) next_terms: BTreeMap<u32, i64>,
+    pub(crate) updates: Vec<(u32, Option<i64>)>,
+    pub(crate) next_fixed_cursor: usize,
     pub(crate) level_deltas: Vec<(usize, i128)>,
     pub(crate) constant_shift: i128,
     pub(crate) touched: Vec<u32>,
+    pub(crate) work_count: u64,
 }
 
 /// Working copy of one objective function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Objective {
     terms: BTreeMap<u32, i64>,
+    fixed_cursor: usize,
     guard: ObjectiveGuard,
 }
 
@@ -135,7 +138,11 @@ impl Objective {
         }
         terms.retain(|_, coeff| *coeff != 0);
 
-        Self { terms, guard }
+        Self {
+            terms,
+            fixed_cursor: 0,
+            guard,
+        }
     }
 
     pub(crate) fn terms(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
@@ -167,6 +174,7 @@ impl Objective {
         boxes: &[domain::Bounds],
         opens: &[row::Open],
         formula: &substitute::Formula,
+        newly_fixed: &[u32],
         level_indices: &[usize],
         existing_offsets: &[i128],
     ) -> Option<ObjectivePatch> {
@@ -181,28 +189,42 @@ impl Objective {
         }
         let c_target = target_i128 / denom;
         let shift = c_target.checked_mul(formula.rhs)?;
-        let mut accum: BTreeMap<u32, i128> = self
-            .terms
-            .iter()
-            .filter(|&(slot, _)| *slot != formula.column)
-            .map(|(&slot, &coeff)| (slot, i128::from(coeff)))
-            .collect();
+        // Accumulate updates strictly over touched keys (`O(|formula.terms| + |newly_fixed|)`)
+        // rather than cloning and rebuilding the full objective `BTreeMap`.
+        let mut delta_accum: BTreeMap<u32, i128> = BTreeMap::new();
         for &(slot, a_j) in &formula.terms {
-            if a_j == 0 {
+            if a_j == 0 || slot == formula.column {
                 continue;
             }
             let added = c_target.checked_mul(i128::from(a_j))?;
-            let entry = accum.entry(slot).or_insert(0_i128);
+            let entry = delta_accum
+                .entry(slot)
+                .or_insert_with(|| i128::from(self.terms.get(&slot).copied().unwrap_or(0)));
             *entry = entry.checked_add(added)?;
         }
+        let next_fixed_cursor = self.fixed_cursor.max(newly_fixed.len());
+        if let Some(pending) = newly_fixed.get(self.fixed_cursor..) {
+            for &slot in pending {
+                if slot == formula.column || delta_accum.contains_key(&slot) {
+                    continue;
+                }
+                if let Some(&coeff) = self.terms.get(&slot) {
+                    delta_accum.insert(slot, i128::from(coeff));
+                }
+            }
+        }
         let coeff_limit = domain::Coefficient::LIMIT.unsigned_abs();
-        let mut next_terms = BTreeMap::new();
+        let mut updates = Vec::with_capacity(delta_accum.len().saturating_add(1));
+        updates.push((formula.column, None));
         let mut extra_fixed = 0_i128;
-        let mut touched = Vec::with_capacity(formula.terms.len().saturating_add(1));
+        let mut touched = Vec::with_capacity(delta_accum.len().saturating_add(1));
         touched.push(formula.column);
-        for (slot, val) in accum {
+        let mut inserted_nonzero = 0_u64;
+        for (slot, val) in delta_accum {
+            let was_present = self.terms.contains_key(&slot);
             if val == 0 {
-                if self.terms.contains_key(&slot) {
+                if was_present {
+                    updates.push((slot, None));
                     touched.push(slot);
                 }
                 continue;
@@ -213,7 +235,8 @@ impl Objective {
             if open.both_bounded() && bounds.is_fixed() {
                 extra_fixed =
                     extra_fixed.checked_add(val.checked_mul(i128::from(bounds.lower()))?)?;
-                if self.terms.contains_key(&slot) {
+                if was_present {
+                    updates.push((slot, None));
                     touched.push(slot);
                 }
                 continue;
@@ -222,9 +245,15 @@ impl Objective {
             if coeff.unsigned_abs() > coeff_limit {
                 return None;
             }
-            next_terms.insert(slot, coeff);
+            if !was_present {
+                inserted_nonzero = inserted_nonzero.saturating_add(1);
+            }
+            updates.push((slot, Some(coeff)));
             touched.push(slot);
         }
+        let work_count = u64::try_from(self.terms.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(inserted_nonzero);
         let total_shift = shift.checked_add(extra_fixed)?;
         let mut level_deltas = Vec::with_capacity(level_indices.len());
         for &lvl_idx in level_indices {
@@ -234,15 +263,27 @@ impl Objective {
         }
 
         Some(ObjectivePatch {
-            next_terms,
+            updates,
+            next_fixed_cursor,
             level_deltas,
             constant_shift: total_shift,
             touched,
+            work_count,
         })
     }
 
     pub(crate) fn apply_patch(&mut self, patch: ObjectivePatch) -> Vec<u32> {
-        self.terms = patch.next_terms;
+        for (slot, coeff_opt) in patch.updates {
+            match coeff_opt {
+                Some(coeff) => {
+                    self.terms.insert(slot, coeff);
+                }
+                None => {
+                    self.terms.remove(&slot);
+                }
+            }
+        }
+        self.fixed_cursor = patch.next_fixed_cursor;
 
         patch.touched
     }

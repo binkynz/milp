@@ -425,6 +425,41 @@ impl SearchMetrics {
         clock::WorkTicks::from_raw(self.phase_raw(phase))
     }
 
+    /// Returns the deterministic work percentage share (`0.0..=100.0`) attributed to `phase`.
+    #[must_use]
+    pub fn phase_share_pct(&self, phase: Phase) -> f64 {
+        let total = self.total_raw();
+        if total == 0 {
+            return 0.0;
+        }
+
+        (100.0 * (self.phase_raw(phase) as f64) / (total as f64)).clamp(0.0, 100.0)
+    }
+
+    /// Returns cumulative raw deterministic work across all [`Phase::ALL`] entries in canonical
+    /// index order.
+    #[must_use]
+    pub const fn all_phase_raw(&self) -> [u64; Phase::COUNT] {
+        self.work.phase_raw
+    }
+
+    /// Returns deterministic work percentage shares (`0.0..=100.0`) across all [`Phase::ALL`]
+    /// entries in canonical index order.
+    #[must_use]
+    pub fn all_phase_shares_pct(&self) -> [f64; Phase::COUNT] {
+        let total = self.total_raw();
+        if total == 0 {
+            return [0.0; Phase::COUNT];
+        }
+        let denom = total as f64;
+        let mut shares = [0.0; Phase::COUNT];
+        for (dst, &raw) in shares.iter_mut().zip(self.work.phase_raw.iter()) {
+            *dst = (100.0 * (raw as f64) / denom).clamp(0.0, 100.0);
+        }
+
+        shares
+    }
+
     /// Returns raw work attributed to node/root LP relaxations.
     #[must_use]
     pub const fn node_lp_raw(&self) -> u64 {
@@ -866,5 +901,46 @@ mod tests {
         assert_eq!(tel.phase_raw(metrics::Phase::TreeHeuristics), 10_000);
         assert_eq!(tel.phase_raw(metrics::Phase::SubMip), 4_000);
         assert_eq!(tel.heur_lp_raw(), 6_500);
+    }
+
+    #[test]
+    fn all_phase_shares_pct_reports_zero_when_empty_and_canonical_shares_when_populated() {
+        let weights = clock::FamilyWeights::default();
+        let empty = metrics::SearchMetrics::new(weights, 1_000);
+        assert_eq!(empty.all_phase_raw(), [0; metrics::Phase::COUNT]);
+        assert_eq!(empty.all_phase_shares_pct(), [0.0; metrics::Phase::COUNT]);
+        assert!((empty.phase_share_pct(metrics::Phase::Presolve) - 0.0).abs() <= f64::EPSILON);
+
+        let mut clk = clock::WorkClock::new(clock::WorkerId::MAIN, weights);
+        clk.record(clock::CounterFamily::Engine, 100);
+        let expected_total = clk.spent_raw();
+
+        let mut d = metrics::MetricsDelta::new(clock::WorkerId::MAIN);
+        d.record_phase(metrics::Phase::Presolve, expected_total / 4);
+        d.record_phase(metrics::Phase::RootLp, expected_total / 2);
+        d.work.clock_delta = Some(clk.take_delta());
+
+        let mut m = metrics::SearchMetrics::new(weights, 1_000);
+        m.merge_delta(d);
+        let raw = m.all_phase_raw();
+        let shares = m.all_phase_shares_pct();
+        assert_eq!(
+            raw.get(metrics::Phase::Presolve.index()).copied(),
+            Some(expected_total / 4)
+        );
+        assert_eq!(
+            raw.get(metrics::Phase::RootLp.index()).copied(),
+            Some(expected_total / 2)
+        );
+        assert!(
+            (m.phase_share_pct(metrics::Phase::RootLp)
+                - shares
+                    .get(metrics::Phase::RootLp.index())
+                    .copied()
+                    .unwrap_or(0.0))
+            .abs()
+                <= 1e-12
+        );
+        assert!((m.phase_share_pct(metrics::Phase::RootLp) - 50.0).abs() <= 0.1);
     }
 }

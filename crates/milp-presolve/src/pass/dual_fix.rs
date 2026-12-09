@@ -127,6 +127,7 @@ fn run_marginal_singletons(
 ) -> Result<bool, outcome::Contradiction> {
     let live_degrees = count_live_degrees(working);
     let row_count = working.matrix.rows.len();
+    let mut terms: Vec<(u32, i64)> = Vec::new();
     for row_idx in 0..row_count {
         if scheduler::PresolveScheduler::flag_cancelled(cancel)
             || !scheduler.record_work(1).is_running()
@@ -164,7 +165,8 @@ fn run_marginal_singletons(
             continue;
         }
 
-        let terms = listed.terms().to_vec();
+        terms.clear();
+        terms.extend_from_slice(listed.terms());
         let upper = listed.upper();
         let lower = listed.lower();
 

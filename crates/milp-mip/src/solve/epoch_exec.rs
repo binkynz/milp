@@ -238,6 +238,28 @@ pub(crate) fn run_epoch_dispatch(
     if runner.num_workers() > 1 {
         runner.ensure_helper_slots(&st.shared.ctx, st.scheduler.generation, &spec.execution.cfg)?;
     }
+    st.shared.cache.ensure_synced_for_dispatch(
+        &st.shared.state,
+        &st.shared.ctx.problems.problem,
+        st.shared.ctx.objective.active_level,
+    );
+    let dispatched_nodes = dispatch_plan
+        .tasks
+        .iter()
+        .filter(|t| matches!(t, schedule::EpochTask::ProcessNode { .. }))
+        .count();
+    let frontier_width = st
+        .shared
+        .state
+        .tree
+        .node_store
+        .frontier_len()
+        .saturating_add(st.scheduler.paused_nodes.len())
+        .saturating_add(dispatched_nodes);
+    let delta_sync = st
+        .shared
+        .cache
+        .delta_sync_with_frontier(frontier_width, runner.num_workers());
     let root_point = if st.root.primals.is_some() {
         heuristics::RootPointStatus::Available
     } else {
@@ -319,5 +341,5 @@ pub(crate) fn run_epoch_dispatch(
         plan: dispatch_plan,
     });
 
-    runner.run_epoch(epoch_input)
+    runner.run_epoch_with_sync(epoch_input, Some(delta_sync))
 }

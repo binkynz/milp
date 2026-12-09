@@ -41,6 +41,7 @@ pub(crate) struct Matrix {
     pub(crate) by_column: Vec<Vec<(u32, i64)>>,
     pub(crate) objectives: Vec<objective::Objective>,
     pub(crate) indicators: Vec<WorkingIndicator>,
+    indicator_col_counts: Vec<u32>,
     pub(crate) substitutions: Vec<map::Substitution>,
 }
 
@@ -139,9 +140,52 @@ pub(crate) struct RecordLog {
 #[derive(Clone, Debug)]
 pub(crate) struct MergeLog {
     pub(crate) runs: Vec<MergeRun>,
+    head_flags: Vec<bool>,
     pub(crate) merged_into: Vec<Option<(u32, i64)>>,
     pub(crate) joined_rows: Vec<Option<u32>>,
     pub(crate) fixed_reasons: Vec<Option<record::Fixing>>,
+}
+
+impl MergeLog {
+    pub(crate) fn push_run(&mut self, run: MergeRun) {
+        if let Ok(idx) = usize::try_from(run.head)
+            && let Some(flag) = self.head_flags.get_mut(idx)
+        {
+            *flag = true;
+        }
+        self.runs.push(run);
+    }
+
+    pub(crate) fn remove_run_by_head(&mut self, head_slot: u32) -> Option<Vec<map::RunMember>> {
+        let pos = self.runs.iter().position(|r| r.head == head_slot)?;
+        if let Ok(idx) = usize::try_from(head_slot)
+            && let Some(flag) = self.head_flags.get_mut(idx)
+        {
+            *flag = false;
+        }
+
+        Some(self.runs.remove(pos).members)
+    }
+
+    pub(crate) fn append_members_unsorted(
+        &mut self,
+        head_slot: u32,
+        added_members: &[map::RunMember],
+    ) -> bool {
+        let Some(run) = self.runs.iter_mut().find(|r| r.head == head_slot) else {
+            return false;
+        };
+        run.members.extend_from_slice(added_members);
+
+        true
+    }
+
+    pub(crate) fn sort_run_members(&mut self, head_slot: u32) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.head == head_slot) {
+            run.members
+                .sort_by_key(|m| (m.tie.map(|(coord, _)| coord), m.column));
+        }
+    }
 }
 
 /// Whether binary-variable domains or binary-row structure changed since the last clique or
@@ -160,6 +204,7 @@ pub(crate) struct DirtyQueue {
     row_queue: Vec<u32>,
     col_bits: Vec<u64>,
     col_queue: Vec<u32>,
+    fixed_obj_queue: Vec<u32>,
     pub(crate) binary_dirty: BinaryDirty,
 }
 
@@ -173,6 +218,7 @@ impl DirtyQueue {
             row_queue: Vec::with_capacity(num_rows),
             col_bits: vec![0; col_words],
             col_queue: Vec::with_capacity(num_cols),
+            fixed_obj_queue: Vec::new(),
             binary_dirty: BinaryDirty::Dirty,
         };
         for idx in 0..num_rows {
@@ -226,6 +272,14 @@ impl DirtyQueue {
     pub(crate) fn push_rewritten(&mut self, row_slot: u32) {
         self.rewritten.push(row_slot);
         self.push_row(row_slot);
+    }
+
+    pub(crate) fn push_fixed_for_obj(&mut self, col_slot: u32) {
+        self.fixed_obj_queue.push(col_slot);
+    }
+
+    pub(crate) fn fixed_for_obj(&self) -> &[u32] {
+        &self.fixed_obj_queue
     }
 
     pub(crate) fn is_rows_empty(&self) -> bool {
@@ -330,6 +384,10 @@ impl Working {
             rows.push(w_row);
         }
         let indicators = build_indicators_from_problem(problem);
+        let mut indicator_col_counts = vec![0_u32; num_cols];
+        for &ind in &indicators {
+            add_indicator_counts(&mut indicator_col_counts, ind);
+        }
 
         let meta = objective::objective_metadata(problem);
         let objectives: Vec<objective::Objective> = problem
@@ -348,7 +406,16 @@ impl Working {
             .collect();
         let costs = objective::column_costs(num_cols, &objectives);
 
-        let dirty = DirtyQueue::new(rows.len(), num_cols);
+        let mut dirty = DirtyQueue::new(rows.len(), num_cols);
+        for (idx, ((&b, &o), &cost)) in boxes.iter().zip(&opens).zip(&costs).enumerate() {
+            if !cost.is_zero()
+                && o.both_bounded()
+                && b.is_fixed()
+                && let Ok(slot) = u32::try_from(idx)
+            {
+                dirty.push_fixed_for_obj(slot);
+            }
+        }
 
         let mut working = Self {
             matrix: Matrix {
@@ -356,6 +423,7 @@ impl Working {
                 by_column,
                 objectives,
                 indicators,
+                indicator_col_counts,
                 substitutions: Vec::new(),
             },
             columns: Columns {
@@ -380,6 +448,7 @@ impl Working {
                 },
                 merges: MergeLog {
                     runs: Vec::new(),
+                    head_flags: vec![false; num_cols],
                     merged_into: vec![None; num_cols],
                     joined_rows: vec![None; num_rows],
                     fixed_reasons: vec![None; num_cols],
@@ -411,7 +480,11 @@ impl Working {
     }
 
     pub(crate) fn is_merged_head(&self, col_slot: u32) -> bool {
-        self.journal.merges.runs.iter().any(|r| r.head == col_slot)
+        usize::try_from(col_slot)
+            .ok()
+            .and_then(|idx| self.journal.merges.head_flags.get(idx))
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_eliminated(&self, col_slot: u32) -> bool {
@@ -497,22 +570,37 @@ impl Working {
     }
 
     pub(crate) fn has_live_indicator_column(&self, col_slot: u32) -> bool {
-        self.matrix.indicators.iter().any(|ind| {
-            ind.liveness == row::Liveness::Live
-                && (ind.literal == col_slot || ind.forced == col_slot)
-        })
+        usize::try_from(col_slot)
+            .ok()
+            .and_then(|idx| self.matrix.indicator_col_counts.get(idx))
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     pub(crate) fn retire_indicators_for_row(&mut self, row_slot: u32) {
-        retire_indicators_for_row_in(&mut self.matrix.indicators, row_slot);
+        retire_indicators_for_row_with_counts(
+            &mut self.matrix.indicators,
+            &mut self.matrix.indicator_col_counts,
+            row_slot,
+        );
     }
 
     pub(crate) fn retire_indicators_for_column(&mut self, col_slot: u32) {
-        retire_indicators_for_column_in(&mut self.matrix.indicators, col_slot);
+        retire_indicators_for_column_with_counts(
+            &mut self.matrix.indicators,
+            &mut self.matrix.indicator_col_counts,
+            col_slot,
+        );
     }
 
     pub(crate) fn sync_indicators_for_row(&mut self, row_slot: u32) {
-        sync_indicators_for_row_in(&mut self.matrix.indicators, &self.matrix.rows, row_slot);
+        sync_indicators_for_row_with_counts(
+            &mut self.matrix.indicators,
+            &mut self.matrix.indicator_col_counts,
+            &self.matrix.rows,
+            row_slot,
+        );
     }
 
     pub(crate) fn record_contradiction(&mut self, contradiction: outcome::Contradiction) {
@@ -575,6 +663,99 @@ pub(crate) fn build_indicators_from_problem(
             liveness: row::Liveness::Live,
         })
         .collect()
+}
+
+fn add_indicator_counts(counts: &mut [u32], ind: WorkingIndicator) {
+    if ind.liveness != row::Liveness::Live {
+        return;
+    }
+    if let Ok(lit_idx) = usize::try_from(ind.literal)
+        && let Some(c) = counts.get_mut(lit_idx)
+    {
+        *c = c.saturating_add(1);
+    }
+    if let Ok(forced_idx) = usize::try_from(ind.forced)
+        && let Some(c) = counts.get_mut(forced_idx)
+    {
+        *c = c.saturating_add(1);
+    }
+}
+
+fn sub_indicator_counts(counts: &mut [u32], ind: WorkingIndicator) {
+    if let Ok(lit_idx) = usize::try_from(ind.literal)
+        && let Some(c) = counts.get_mut(lit_idx)
+    {
+        *c = c.saturating_sub(1);
+    }
+    if let Ok(forced_idx) = usize::try_from(ind.forced)
+        && let Some(c) = counts.get_mut(forced_idx)
+    {
+        *c = c.saturating_sub(1);
+    }
+}
+
+fn retire_indicators_for_row_with_counts(
+    indicators: &mut [WorkingIndicator],
+    counts: &mut [u32],
+    row_slot: u32,
+) {
+    for ind in indicators {
+        if ind.row == row_slot && ind.liveness == row::Liveness::Live {
+            ind.liveness = row::Liveness::Removed;
+            sub_indicator_counts(counts, *ind);
+        }
+    }
+}
+
+fn retire_indicators_for_column_with_counts(
+    indicators: &mut [WorkingIndicator],
+    counts: &mut [u32],
+    col_slot: u32,
+) {
+    for ind in indicators {
+        if ind.liveness == row::Liveness::Live
+            && (ind.literal == col_slot || ind.forced == col_slot)
+        {
+            ind.liveness = row::Liveness::Removed;
+            sub_indicator_counts(counts, *ind);
+        }
+    }
+}
+
+fn sync_indicators_for_row_with_counts(
+    indicators: &mut [WorkingIndicator],
+    counts: &mut [u32],
+    rows: &[row::Row],
+    row_slot: u32,
+) {
+    if indicators.is_empty() {
+        return;
+    }
+    let Ok(r_idx) = usize::try_from(row_slot) else {
+        return;
+    };
+    let Some(listed) = rows.get(r_idx) else {
+        return;
+    };
+    let is_live_row = listed.liveness() == row::Liveness::Live;
+    let is_at_most = listed.lower().is_none() && listed.upper().is_some();
+    for ind in indicators {
+        if ind.row != row_slot || ind.liveness != row::Liveness::Live {
+            continue;
+        }
+        let has_both = listed
+            .terms()
+            .iter()
+            .any(|&(c, a)| c == ind.literal && a != 0)
+            && listed
+                .terms()
+                .iter()
+                .any(|&(c, a)| c == ind.forced && a != 0);
+        if !is_live_row || !is_at_most || !has_both {
+            ind.liveness = row::Liveness::Removed;
+            sub_indicator_counts(counts, *ind);
+        }
+    }
 }
 
 pub(crate) fn retire_indicators_for_row_in(indicators: &mut [WorkingIndicator], row_slot: u32) {

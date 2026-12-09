@@ -159,16 +159,20 @@ impl working::Working {
         if let Some(entry) = record_entry {
             self.journal.log.records.push(entry);
         }
-        if next_bounds.is_fixed()
-            && self
+        if next_bounds.is_fixed() {
+            if !(open.both_bounded() && cur.is_fixed()) {
+                self.journal.dirty.push_fixed_for_obj(col_slot);
+            }
+            if self
                 .journal
                 .merges
                 .fixed_reasons
                 .get(idx)
                 .is_some_and(Option::is_none)
-            && let Some(reason_slot) = self.journal.merges.fixed_reasons.get_mut(idx)
-        {
-            *reason_slot = Some(record::Fixing::Forced);
+                && let Some(reason_slot) = self.journal.merges.fixed_reasons.get_mut(idx)
+            {
+                *reason_slot = Some(record::Fixing::Forced);
+            }
         }
         self.mark_column_dirty(col_slot);
 
@@ -224,6 +228,9 @@ impl working::Working {
         }
         if let Some(slot) = self.journal.merges.fixed_reasons.get_mut(idx) {
             *slot = Some(fixing);
+        }
+        if !(open.both_bounded() && cur.is_fixed()) {
+            self.journal.dirty.push_fixed_for_obj(col_slot);
         }
         self.journal.log.records.push(record::Record::Fixed {
             column: column::Id::new(col_slot),
@@ -377,6 +384,53 @@ impl working::Working {
         }
     }
 
+    pub(crate) fn remove_col_from_row_keep_sides(&mut self, row_id: row::Id, col_slot: u32) {
+        let Some(old_len) = self
+            .matrix
+            .rows
+            .get(row_id.slot())
+            .map(|listed| listed.terms().len())
+        else {
+            return;
+        };
+        if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+            && self.row_has_binary_term(row_id.get())
+        {
+            self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+        }
+        let removed_from_row = self
+            .matrix
+            .rows
+            .get_mut(row_id.slot())
+            .is_some_and(|listed| listed.remove_term_col(col_slot));
+        let new_len = self
+            .matrix
+            .rows
+            .get(row_id.slot())
+            .map_or(0, |listed| listed.terms().len());
+        let mut work = u64::try_from(old_len)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(new_len).unwrap_or(u64::MAX));
+        if let Ok(idx) = usize::try_from(col_slot)
+            && let Some(entries) = self.matrix.by_column.get_mut(idx)
+            && let Ok(pos) = entries.binary_search_by_key(&row_id.get(), |&(r, _)| r)
+        {
+            work = work.saturating_add(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+            entries.remove(pos);
+        }
+        self.charge(work);
+        if removed_from_row {
+            self.journal.dirty.push_col(col_slot);
+            self.sync_indicators_for_row(row_id.get());
+            self.journal.dirty.push_row(row_id.get());
+            if self.journal.dirty.binary_dirty == working::BinaryDirty::Clean
+                && self.row_has_binary_term(row_id.get())
+            {
+                self.journal.dirty.binary_dirty = working::BinaryDirty::Dirty;
+            }
+        }
+    }
+
     pub(crate) fn upgrade_implied_integer(&mut self, col_id: column::Id, row_id: row::Id) -> bool {
         let Some(kind) = self.columns.kinds.get_mut(col_id.slot()) else {
             return false;
@@ -500,6 +554,7 @@ impl working::Working {
                 &self.columns.boxes,
                 &self.columns.opens,
                 &formula,
+                self.journal.dirty.fixed_for_obj(),
                 level_indices,
                 &self.guards.level_offsets,
             ) else {
@@ -522,12 +577,12 @@ impl working::Working {
                     *off = off.saturating_add(delta);
                 }
             }
+            obj_write = obj_write.saturating_add(patch.work_count);
             let touched = if let Some(obj) = self.matrix.objectives.get_mut(obj_idx) {
                 obj.apply_patch(patch)
             } else {
                 Vec::new()
             };
-            obj_write = obj_write.saturating_add(u64::try_from(touched.len()).unwrap_or(u64::MAX));
             touched_cols.extend(touched);
         }
         touched_cols.sort_unstable();
@@ -564,7 +619,9 @@ impl working::Working {
     pub(crate) fn expand_formula_terms(&self, terms: &[(u32, i64)]) -> Vec<(column::Id, i64)> {
         let mut sub_terms: Vec<(column::Id, i64)> = Vec::with_capacity(terms.len());
         for &(slot, coeff) in terms {
-            if let Some(run) = self.journal.merges.runs.iter().find(|r| r.head == slot) {
+            if self.is_merged_head(slot)
+                && let Some(run) = self.journal.merges.runs.iter().find(|r| r.head == slot)
+            {
                 for member in &run.members {
                     sub_terms.push((member.column, coeff));
                 }

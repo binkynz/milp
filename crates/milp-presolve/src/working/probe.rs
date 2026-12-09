@@ -387,16 +387,35 @@ pub(crate) fn common_branch_tightenings(
     base_boxes: &[domain::Bounds],
     base_opens: &[working_row::Open],
 ) -> Vec<(u32, domain::Bounds, working_row::Open)> {
-    let mut map0: BTreeMap<u32, (domain::Bounds, working_row::Open)> = b0
-        .iter()
-        .map(|&(slot, bounds, open)| (slot, (bounds, open)))
-        .collect();
+    // Fast two-pointer intersect on sorted branch deltas; falls back to linear lookup only if unordered.
+    let b0_sorted = b0.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0));
+    let b1_sorted = b1.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0));
+    let mut map0: BTreeMap<u32, (domain::Bounds, working_row::Open)> = if b0_sorted && b1_sorted {
+        BTreeMap::new()
+    } else {
+        b0.iter()
+            .map(|&(slot, bounds, open)| (slot, (bounds, open)))
+            .collect()
+    };
     let mut out = Vec::new();
+    let mut i0 = 0_usize;
     for &(slot, bounds1, open1) in b1 {
         if slot == probe_col {
             continue;
         }
-        let Some((bounds0, open0)) = map0.remove(&slot) else {
+        let Some((bounds0, open0)) = (if b0_sorted && b1_sorted {
+            while let Some(&(s0, _, _)) = b0.get(i0) {
+                if s0 >= slot {
+                    break;
+                }
+                i0 += 1;
+            }
+            b0.get(i0)
+                .filter(|&&(s0, _, _)| s0 == slot)
+                .map(|&(_, b, o)| (b, o))
+        } else {
+            map0.remove(&slot)
+        }) else {
             continue;
         };
         let Ok(idx) = usize::try_from(slot) else {

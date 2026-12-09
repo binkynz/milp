@@ -42,6 +42,39 @@ pub struct WorkerCutSync {
     pub locally_deactivated_globals: Vec<row_origin::RowRef>,
     /// Last synchronized [`EpochCutSnapshot::cuts_rev`] applied to `node_lp`.
     pub synced_cuts_rev: u64,
+    /// Whether the last synchronized cut state included any branch-local (`Region::Below`) pool cuts.
+    pub(crate) synced_has_branch_local: bool,
+}
+
+/// Epoch-indexed active LP cut delta between consecutive `cuts_rev` revisions.
+#[derive(Clone, Debug)]
+pub(crate) struct CutRevDelta {
+    pub rev: u64,
+    pub removed_or_replaced: Vec<row_origin::RowRef>,
+    pub added: Vec<(row_origin::RowRef, cut::Cut)>,
+}
+
+/// Epoch-indexed conflict-clause batch appended at a single coordinator commit revision.
+#[derive(Clone, Debug)]
+pub(crate) struct ClauseRevDelta {
+    pub rev: u64,
+    pub records: Arc<Vec<state::LearnedClauseRecord>>,
+}
+
+/// Coordinator-built incremental delta snapshot shared read-only with workers for an epoch.
+#[derive(Clone)]
+pub(crate) struct EpochDeltaSync {
+    pub cuts_base_rev: u64,
+    pub cuts_rev: u64,
+    pub cut_deltas: Arc<Vec<CutRevDelta>>,
+    pub has_branch_local_pool_cuts: bool,
+    pub clause_base: Arc<conflict::ConflictClauseStore>,
+    pub clause_base_rev: u64,
+    pub clauses_rev: u64,
+    pub clause_deltas: Arc<Vec<ClauseRevDelta>>,
+    pub compacted_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
+    pub frontier_width: usize,
+    pub effective_workers: usize,
 }
 
 /// Per-worker conflict-clause cache synchronization bookkeeping paired inside [`WorkerSlot`].
@@ -559,19 +592,39 @@ impl BarrierRunner {
         &self,
         input: Arc<EpochInput>,
     ) -> Result<Vec<WorkerEpochResult>, solve::SolveError> {
+        self.run_epoch_with_sync(input, None)
+    }
+
+    /// Executes one barrier epoch with an optional incremental [`EpochDeltaSync`] snapshot.
+    pub(crate) fn run_epoch_with_sync(
+        &self,
+        input: Arc<EpochInput>,
+        sync: Option<Arc<EpochDeltaSync>>,
+    ) -> Result<Vec<WorkerEpochResult>, solve::SolveError> {
         if self.effective_execution.workers().get() == 1 {
-            let res = execute_worker_task(clock::WorkerId::MAIN, &input, &self.slots)?;
+            let res = execute_worker_task_with_sync(
+                clock::WorkerId::MAIN,
+                &input,
+                &self.slots,
+                sync.as_deref(),
+            )?;
             return Ok(vec![res]);
         }
 
         let slots_arc = Arc::new(self.slots.clone());
         let input_clone = Arc::clone(&input);
         let slots_clone = Arc::clone(&slots_arc);
+        let sync_clone = sync;
         let cancel_ref = input.env.runtime.cancel.as_ref();
         let raw_results =
             self.effective_execution
                 .execute_epoch(self.solve_id, cancel_ref, move |wid| {
-                    execute_worker_task(wid, &input_clone, &slots_clone)
+                    execute_worker_task_with_sync(
+                        wid,
+                        &input_clone,
+                        &slots_clone,
+                        sync_clone.as_deref(),
+                    )
                 });
 
         match raw_results {
@@ -581,6 +634,7 @@ impl BarrierRunner {
         }
     }
 
+    #[cfg(test)]
     /// Executes a single node inline on main worker `slot 0` using a borrowed [`NodeEpochView`]
     /// without allocating or cloning an `Arc<EpochInput>` barrier snapshot.
     pub(crate) fn run_inline_node(
@@ -588,6 +642,17 @@ impl BarrierRunner {
         view: &NodeEpochView<'_>,
         node: store::NodeRecord,
         options: schedule::NodeTaskOptions,
+    ) -> Result<WorkerEpochResult, solve::SolveError> {
+        self.run_inline_node_with_sync(view, node, options, None)
+    }
+
+    /// Executes a single node inline on main worker `slot 0` with optional [`EpochDeltaSync`].
+    pub(crate) fn run_inline_node_with_sync(
+        &self,
+        view: &NodeEpochView<'_>,
+        node: store::NodeRecord,
+        options: schedule::NodeTaskOptions,
+        sync: Option<&EpochDeltaSync>,
     ) -> Result<WorkerEpochResult, solve::SolveError> {
         let slot_arc = self.slots.first().ok_or_else(|| {
             solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::barrier::slot"))
@@ -597,7 +662,7 @@ impl BarrierRunner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot.heur_delta = heuristics::HeuristicDelta::new(slot.state.runtime.worker_id);
 
-        node_tasks::process_node_in_epoch(&mut slot, node, options, view)
+        node_tasks::process_node_in_epoch_with_sync(&mut slot, node, options, view, sync)
     }
 }
 
@@ -606,6 +671,15 @@ pub fn execute_worker_task(
     worker_id: clock::WorkerId,
     input: &EpochInput,
     slots: &[Arc<Mutex<WorkerSlot>>],
+) -> Result<WorkerEpochResult, solve::SolveError> {
+    execute_worker_task_with_sync(worker_id, input, slots, None)
+}
+
+pub(crate) fn execute_worker_task_with_sync(
+    worker_id: clock::WorkerId,
+    input: &EpochInput,
+    slots: &[Arc<Mutex<WorkerSlot>>],
+    sync: Option<&EpochDeltaSync>,
 ) -> Result<WorkerEpochResult, solve::SolveError> {
     let slot_arc = slots.get(worker_id.index()).ok_or_else(|| {
         solve::SolveError::Invariant(invariant::Error::new(&"milp_mip::solve::barrier::slot"))
@@ -620,7 +694,7 @@ pub fn execute_worker_task(
         .cloned()
         .unwrap_or(schedule::EpochTask::Idle);
 
-    run_task_on_slot(&mut slot, task, input)
+    run_task_on_slot(&mut slot, task, input, sync)
 }
 
 fn build_main_worker_slot(
@@ -637,6 +711,7 @@ fn run_task_on_slot(
     slot: &mut WorkerSlot,
     task: schedule::EpochTask,
     input: &EpochInput,
+    sync: Option<&EpochDeltaSync>,
 ) -> Result<WorkerEpochResult, solve::SolveError> {
     slot.heur_delta = heuristics::HeuristicDelta::new(slot.state.runtime.worker_id);
 
@@ -649,8 +724,24 @@ fn run_task_on_slot(
             context,
             candidates,
             budget,
-        } => run_strong_branch_probe_task(slot, input, context, candidates, budget),
-        schedule::EpochTask::RootHeuristic { role, context } => {
+        } => run_strong_branch_probe_task(slot, input, context, candidates, budget, sync),
+        schedule::EpochTask::RootHeuristic { role, mut context } => {
+            if input.env.effective_workers > 1 {
+                let active_root_workers = input
+                    .plan
+                    .tasks
+                    .iter()
+                    .filter(|t| matches!(t, schedule::EpochTask::RootHeuristic { .. }))
+                    .count();
+                if active_root_workers >= 3 {
+                    let grain = input.env.cfg.control.work.slice.grain.get();
+                    if let Some(ref mut pb) = context.phase_budget {
+                        let denom = u64::try_from(active_root_workers).unwrap_or(1).max(1);
+                        let share = (pb.saturating_mul(2) / denom).max(grain);
+                        *pb = (*pb).min(share);
+                    }
+                }
+            }
             root_tasks::run_root_heuristic_task(slot, input, role, context)
         }
         schedule::EpochTask::SubMipChunk { spec, cutoff } => {
@@ -658,7 +749,7 @@ fn run_task_on_slot(
         }
         schedule::EpochTask::ProcessNode { node, options } => {
             let view = NodeEpochView::from_epoch_input(input);
-            node_tasks::process_node_in_epoch(slot, node, options, &view)
+            node_tasks::process_node_in_epoch_with_sync(slot, node, options, &view, sync)
         }
     }
 }
@@ -669,6 +760,7 @@ fn run_strong_branch_probe_task(
     context: schedule::ProbeTaskContext,
     candidates: Vec<branch::BranchCandidate>,
     budget: branch::BranchBudget,
+    sync: Option<&EpochDeltaSync>,
 ) -> Result<WorkerEpochResult, solve::SolveError> {
     let cancel_atomic = input
         .env
@@ -676,12 +768,13 @@ fn run_strong_branch_probe_task(
         .cancel
         .as_ref()
         .map(clock::CancelToken::as_atomic);
-    node_tasks::sync_worker_cuts(
+    node_tasks::sync_worker_cuts_with_sync(
         slot,
         input.env.ctx.objective.active_level,
         &input.snapshot.cuts.shared_cuts,
         input.snapshot.cuts.cuts_rev,
         &context.lineage,
+        sync,
     )?;
     let lp_mark = slot.state.relaxation.node_lp.mark();
     let trail_mark = slot.state.relaxation.trail.mark();
@@ -689,7 +782,10 @@ fn run_strong_branch_probe_task(
         .relaxation
         .node_lp
         .set_lineage(context.lineage.clone());
-    for fixing in input.snapshot.tables.global_fixings.iter() {
+    let fixings = sync.map_or(input.snapshot.tables.global_fixings.as_slice(), |s| {
+        s.compacted_fixings.as_slice()
+    });
+    for fixing in fixings.iter() {
         if !fixing
             .validity
             .reach()
@@ -746,6 +842,7 @@ fn run_strong_branch_probe_task(
         .as_ref()
         .and_then(|inc| input.env.ctx.objective.cutoff_config.safe_lp_cutoff(inc));
 
+    let _ = sync;
     let mut results = Vec::with_capacity(candidates.len());
     if tighten_ok && !candidates.is_empty() {
         let max_clause_len = (!input.env.cfg.runtime.certified.is_on()

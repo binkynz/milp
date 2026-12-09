@@ -84,6 +84,7 @@ pub(crate) struct ImplicationGraph {
     edges: Vec<Vec<(clique::Literal, Witness)>>,
     bounds: Vec<Vec<ImpliedBound>>,
     edge_count: usize,
+    bound_count: usize,
     edge_limit: usize,
 }
 
@@ -95,12 +96,13 @@ impl ImplicationGraph {
             edges: vec![Vec::new(); num_lits],
             bounds: vec![Vec::new(); num_lits],
             edge_count: 0,
+            bound_count: 0,
             edge_limit: DEFAULT_EDGE_LIMIT,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.edge_count == 0 && self.bounds.iter().all(Vec::is_empty)
+        self.edge_count == 0 && self.bound_count == 0
     }
 
     pub(crate) fn edges_of(&self, lit: clique::Literal) -> &[(clique::Literal, Witness)] {
@@ -184,6 +186,7 @@ impl ImplicationGraph {
                 }
         }) {
             bucket.push(bound);
+            self.bound_count = self.bound_count.saturating_add(1);
         }
     }
 
@@ -451,6 +454,7 @@ impl ImplicationGraph {
         const MAX_TRANSITIVE_STEPS: usize = 250_000;
         let num_cols = n / 2;
         let mut reach_stamp = vec![0_u32; n];
+        let mut reach_stack: Vec<usize> = Vec::new();
         let mut stamp_id = 0_u32;
         let mut total_steps = 0_usize;
         for col_idx in 0..num_cols {
@@ -468,22 +472,46 @@ impl ImplicationGraph {
             ) else {
                 continue;
             };
-            stamp_id = stamp_id.saturating_add(1);
-            let pos_reaches_neg = self.reaches_stamped(
-                pos_lit,
-                neg_lit,
-                &mut reach_stamp,
-                stamp_id,
-                &mut total_steps,
-            );
-            stamp_id = stamp_id.saturating_add(1);
-            let neg_reaches_pos = self.reaches_stamped(
-                neg_lit,
-                pos_lit,
-                &mut reach_stamp,
-                stamp_id,
-                &mut total_steps,
-            );
+            let pos_reaches_neg = if pos_lit
+                .index()
+                .is_some_and(|i| self.edges.get(i).is_some_and(|e| !e.is_empty()))
+            {
+                stamp_id = stamp_id.wrapping_add(1);
+                if stamp_id == 0 {
+                    reach_stamp.fill(0);
+                    stamp_id = 1;
+                }
+                self.reaches_stamped(
+                    pos_lit,
+                    neg_lit,
+                    &mut reach_stamp,
+                    &mut reach_stack,
+                    stamp_id,
+                    &mut total_steps,
+                )
+            } else {
+                false
+            };
+            let neg_reaches_pos = if neg_lit
+                .index()
+                .is_some_and(|i| self.edges.get(i).is_some_and(|e| !e.is_empty()))
+            {
+                stamp_id = stamp_id.wrapping_add(1);
+                if stamp_id == 0 {
+                    reach_stamp.fill(0);
+                    stamp_id = 1;
+                }
+                self.reaches_stamped(
+                    neg_lit,
+                    pos_lit,
+                    &mut reach_stamp,
+                    &mut reach_stack,
+                    stamp_id,
+                    &mut total_steps,
+                )
+            } else {
+                false
+            };
             if pos_reaches_neg && neg_reaches_pos {
                 analysis.conflict_col = Some(col_u32);
                 return Some(analysis);
@@ -506,6 +534,7 @@ impl ImplicationGraph {
         start: clique::Literal,
         target: clique::Literal,
         reach_stamp: &mut [u32],
+        stack: &mut Vec<usize>,
         stamp: u32,
         total_steps: &mut usize,
     ) -> bool {
@@ -519,7 +548,8 @@ impl ImplicationGraph {
         if self.edges.get(start_idx).is_none_or(Vec::is_empty) {
             return false;
         }
-        let mut stack = vec![start_idx];
+        stack.clear();
+        stack.push(start_idx);
         let mut local_steps = 0_usize;
         while let Some(u) = stack.pop() {
             if u == target_idx {

@@ -88,10 +88,16 @@ pub(crate) fn run(
     }
     runs_to_merge.sort();
 
+    let mut modified_heads: Vec<u32> = Vec::new();
     for run_cols in runs_to_merge {
         if scheduler::PresolveScheduler::flag_cancelled(cancel)
             || !scheduler.record_work(1).is_running()
         {
+            modified_heads.sort_unstable();
+            modified_heads.dedup();
+            for head_slot in modified_heads {
+                working.journal.merges.sort_run_members(head_slot);
+            }
             return Ok(false);
         }
         let Some((&head_slot, partners)) = run_cols.split_first() else {
@@ -114,9 +120,15 @@ pub(crate) fn run(
                 continue;
             }
             if commit_pair(working, &tie_entries, col_slot, head_slot) {
+                modified_heads.push(head_slot);
                 scheduler.record_yield(scheduler::ReductionYield::Fix, 1);
             }
         }
+    }
+    modified_heads.sort_unstable();
+    modified_heads.dedup();
+    for head_slot in modified_heads {
+        working.journal.merges.sort_run_members(head_slot);
     }
 
     Ok(true)
@@ -126,6 +138,9 @@ fn collect_tie_map(
     working: &working::Working,
     problem: &problem::MipProblem,
 ) -> Vec<Vec<(u32, i64)>> {
+    if problem.tie().entries().is_empty() {
+        return Vec::new();
+    }
     let mut map = vec![Vec::new(); working.columns.boxes.len()];
     for entry in problem.tie().entries() {
         if let Some(bucket) = map.get_mut(entry.column().slot()) {
@@ -156,7 +171,11 @@ fn eligible_column(
     if !matches!(guard, protected::Guard::Open | protected::Guard::Ranked) {
         return false;
     }
-    let ties_len = tie_entries.get(col_idx).map_or(usize::MAX, Vec::len);
+    let ties_len = if tie_entries.is_empty() {
+        0
+    } else {
+        tie_entries.get(col_idx).map_or(usize::MAX, Vec::len)
+    };
     if ties_len > 1 {
         return false;
     }
@@ -187,6 +206,9 @@ fn is_unconstrained_run_head(
     col_slot: u32,
     bounds: domain::Bounds,
 ) -> bool {
+    if !working.is_merged_head(col_slot) {
+        return true;
+    }
     let Some(run) = working
         .journal
         .merges
@@ -284,22 +306,20 @@ fn columns_match(
     else {
         return false;
     };
-    let live_terms = |inc: &[(u32, i64)]| -> Vec<(u32, i64)> {
-        inc.iter()
-            .filter(|&&(r, a)| {
-                a != 0
-                    && usize::try_from(r)
-                        .ok()
-                        .and_then(|ri| working.matrix.rows.get(ri))
-                        .is_some_and(|listed| listed.liveness() == working_row::Liveness::Live)
-            })
-            .copied()
-            .collect()
-    };
-    let t_h = live_terms(inc_h);
-    let t_c = live_terms(inc_c);
+    live_col_terms(working, inc_h).eq(live_col_terms(working, inc_c))
+}
 
-    t_h == t_c
+fn live_col_terms<'a>(
+    working: &'a working::Working,
+    inc: &'a [(u32, i64)],
+) -> impl Iterator<Item = (u32, i64)> + 'a {
+    inc.iter().copied().filter(|&(r, a)| {
+        a != 0
+            && usize::try_from(r)
+                .ok()
+                .and_then(|ri| working.matrix.rows.get(ri))
+                .is_some_and(|listed| listed.liveness() == working_row::Liveness::Live)
+    })
 }
 
 fn placed(
@@ -307,6 +327,9 @@ fn placed(
     tie_entries: &[Vec<(u32, i64)>],
 ) -> BTreeMap<u32, (u32, bool)> {
     let mut placed: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+    if tie_entries.is_empty() {
+        return placed;
+    }
     for (col_idx, (&bounds, &open)) in working
         .columns
         .boxes
@@ -431,21 +454,15 @@ fn commit_pair(
         let Ok(r_idx) = usize::try_from(row_slot) else {
             continue;
         };
-        let Some(listed) = working.matrix.rows.get(r_idx) else {
-            continue;
-        };
-        if listed.liveness() != working_row::Liveness::Live {
+        if working
+            .matrix
+            .rows
+            .get(r_idx)
+            .is_none_or(|listed| listed.liveness() != working_row::Liveness::Live)
+        {
             continue;
         }
-        let terms: Vec<(u32, i64)> = listed
-            .terms()
-            .iter()
-            .copied()
-            .filter(|&(c, _)| c != col_slot)
-            .collect();
-        let lo = listed.lower();
-        let hi = listed.upper();
-        working.rewrite_row(row::Id::new(row_slot), terms, lo, hi);
+        working.remove_col_from_row_keep_sides(row::Id::new(row_slot), col_slot);
     }
     for obj in &mut working.matrix.objectives {
         obj.remove_col(col_slot);
@@ -457,13 +474,7 @@ fn commit_pair(
     let col_id = column::Id::new(col_slot);
 
     // If `col_slot` was itself a prior run head, absorb its entire run into `head_slot`.
-    let prior_members = working
-        .journal
-        .merges
-        .runs
-        .iter()
-        .position(|r| r.head == col_slot)
-        .map(|pos| working.journal.merges.runs.remove(pos).members);
+    let prior_members = working.journal.merges.remove_run_by_head(col_slot);
 
     let added_members: Vec<map::RunMember> = match prior_members {
         Some(members) => {
@@ -491,17 +502,11 @@ fn commit_pair(
         }
     };
 
-    if let Some(run) = working
+    if !working
         .journal
         .merges
-        .runs
-        .iter_mut()
-        .find(|r| r.head == head_slot)
+        .append_members_unsorted(head_slot, &added_members)
     {
-        run.members.extend(added_members);
-        run.members
-            .sort_by_key(|m| (m.tie.map(|(coord, _)| coord), m.column));
-    } else {
         let mut members = Vec::with_capacity(1 + added_members.len());
         members.push(map::RunMember {
             column: head_id,
@@ -509,8 +514,7 @@ fn commit_pair(
             tie: head_tie,
         });
         members.extend(added_members);
-        members.sort_by_key(|m| (m.tie.map(|(coord, _)| coord), m.column));
-        working.journal.merges.runs.push(working::MergeRun {
+        working.journal.merges.push_run(working::MergeRun {
             head: head_slot,
             members,
         });

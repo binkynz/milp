@@ -796,6 +796,27 @@ fn extract_side_knapsack(
 }
 
 fn has_duplicate_slots(terms: &[(u32, i64)]) -> bool {
+    let mut prev: Option<u32> = None;
+    let mut sorted = true;
+    for &(slot, a) in terms {
+        if a == 0 {
+            continue;
+        }
+        if let Some(p) = prev {
+            if p == slot {
+                return true;
+            }
+            if p > slot {
+                sorted = false;
+                break;
+            }
+        }
+        prev = Some(slot);
+    }
+    if sorted {
+        return false;
+    }
+
     let mut seen: Vec<u32> = terms
         .iter()
         .filter_map(|&(slot, a)| (a != 0).then_some(slot))

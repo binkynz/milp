@@ -15,7 +15,7 @@ use milp_lp::{node as lp_node, propagation, solver, structure, symmetry as lp_sy
 
 use crate::config;
 use crate::metrics;
-use crate::node::{branch, explain, pseudocost, reduced_costs, state, store, trail};
+use crate::node::{branch, explain, learn, pseudocost, reduced_costs, state, store, trail};
 
 /// Worker identity, monotonic work clock, deterministic PRNG, and node-ID allocator.
 #[non_exhaustive]
@@ -309,6 +309,44 @@ impl WorkerState {
         self.relaxation.activity_prop.undo(prop_mark);
 
         verdict
+    }
+
+    /// Runs a single pass of objective-cutoff domain propagation against `cutoff`, returning
+    /// [`propagation::activity::PropagationVerdict::Empty`] when `c^T x <= cutoff` becomes
+    /// domain-infeasible on the worker trail.
+    pub(crate) fn propagate_objective_cutoff(
+        &mut self,
+        ctx: &state::LevelContext,
+        cfg: &config::EngineConfig,
+        cutoff: i64,
+        depth: u32,
+    ) -> propagation::activity::PropagationVerdict {
+        if !cfg.search.conflict.switches.objective_prop.is_on() || cutoff == i64::MAX {
+            return propagation::activity::PropagationVerdict::Holds;
+        }
+        let Some(cutoff_rhs) =
+            i128::from(cutoff).checked_add(ctx.objective.cutoff_config.objective_offset)
+        else {
+            return propagation::activity::PropagationVerdict::Holds;
+        };
+        let before = self.runtime.clock.spent_raw();
+        let outcome = learn::ConflictAnalyzer::propagate_objective_cutoff(
+            &ctx.problems.problem,
+            ctx.objective.active_level,
+            cutoff_rhs,
+            depth,
+            &mut self.relaxation.trail,
+            &mut self.runtime.clock,
+        );
+        let spent = self.runtime.clock.spent_raw().saturating_sub(before);
+        self.pending
+            .metrics
+            .record_phase(metrics::Phase::PropagationConflict, spent);
+        if outcome == trail::TightenOutcome::Empty {
+            propagation::activity::PropagationVerdict::Empty
+        } else {
+            propagation::activity::PropagationVerdict::Holds
+        }
     }
 
     fn propagated_event_depth(
@@ -627,4 +665,78 @@ pub(crate) fn compute_tie_vector(
     acc.into_iter()
         .map(|v| i64::try_from(v.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::model::{builder, column, level};
+    use milp_core::{clock, domain};
+    use milp_lp::{propagation, structure};
+    use milp_presolve::postsolve;
+
+    use crate::config::{self, types};
+    use crate::node::{state, worker};
+
+    #[test]
+    fn propagate_objective_cutoff_respects_switch_and_detects_empty() {
+        let mut b = builder::Builder::new();
+        let x = b
+            .add_column(column::Column::bounded(2, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let y = b
+            .add_column(column::Column::bounded(1, 5, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let obj = b.objective(vec![(x, 3), (y, 2)]).unwrap();
+        b.level(level::Level::new(
+            obj,
+            0,
+            None,
+            level::Rule::Exact,
+            None,
+            level::Position::Last,
+        ))
+        .unwrap();
+        let prob = Arc::new(b.build());
+        let ps = Arc::new(postsolve::Postsolve::identity());
+        let raw_struct = structure::Structure::new();
+        let ctx = Arc::new(state::LevelContext::new(
+            Arc::clone(&prob),
+            prob,
+            ps,
+            &raw_struct,
+            level::Id::new(0),
+            Vec::new(),
+        ));
+
+        let mut cfg_off = config::EngineConfig::default();
+        cfg_off.search.conflict.switches.objective_prop = types::FeatureSwitch::Off;
+        let mut w_off = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg_off).unwrap();
+        assert_eq!(
+            w_off.propagate_objective_cutoff(&ctx, &cfg_off, 5, 0),
+            propagation::activity::PropagationVerdict::Holds
+        );
+
+        let cfg_on = config::EngineConfig::default();
+        let mut w_on = worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg_on).unwrap();
+        // Minimum possible 3x + 2y = 3*2 + 2*1 = 8 > 5 -> Empty.
+        assert_eq!(
+            w_on.propagate_objective_cutoff(&ctx, &cfg_on, 5, 0),
+            propagation::activity::PropagationVerdict::Empty
+        );
+        // Cutoff 10 allows x <= floor((10 - 2)/3) = 2, y <= floor((10 - 6)/2) = 2.
+        let mut w_tight =
+            worker::WorkerState::new(&ctx, clock::WorkerId::MAIN, 0, &cfg_on).unwrap();
+        assert_eq!(
+            w_tight.propagate_objective_cutoff(&ctx, &cfg_on, 10, 0),
+            propagation::activity::PropagationVerdict::Holds
+        );
+        assert_eq!(w_tight.relaxation.trail.bounds(x).unwrap().upper(), 2);
+        assert_eq!(w_tight.relaxation.trail.bounds(y).unwrap().upper(), 2);
+        assert_eq!(
+            w_tight.relaxation.trail.bounds(x).unwrap(),
+            domain::Bounds::new(2, 2).unwrap()
+        );
+    }
 }

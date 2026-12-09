@@ -24,6 +24,7 @@ pub(crate) fn run(
     scheduler: &mut scheduler::PresolveScheduler<'_>,
     cancel: Option<&AtomicBool>,
 ) -> Result<bool, outcome::Contradiction> {
+    let mut terms: Vec<(u32, i64)> = Vec::new();
     for row_idx in 0..working.matrix.rows.len() {
         if scheduler::PresolveScheduler::flag_cancelled(cancel)
             || !scheduler.record_work(1).is_running()
@@ -50,7 +51,8 @@ pub(crate) fn run(
             if !matches!((cur_lo, cur_hi), (None, Some(_)) | (Some(_), None)) {
                 break;
             }
-            let mut terms = listed.terms().to_vec();
+            terms.clear();
+            terms.extend_from_slice(listed.terms());
             working.charge(u64::try_from(terms.len()).unwrap_or(u64::MAX));
             let Some(span) =
                 working_row::Span::over(&terms, &working.columns.boxes, &working.columns.opens)

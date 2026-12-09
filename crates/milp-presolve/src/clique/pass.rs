@@ -8,7 +8,6 @@
 //!   programming problems. ORSA Journal on Computing 6(4):445-454.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::domain;
@@ -45,6 +44,18 @@ impl CliquePass {
         scheduler: &mut scheduler::PresolveScheduler<'_>,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, outcome::Contradiction> {
+        if cliques.cliques().is_empty() {
+            for listed in &working.matrix.rows {
+                if listed.liveness() == working_row::Liveness::Live
+                    && listed.guard() == working_row::Guard::Open
+                    && (scheduler::PresolveScheduler::flag_cancelled(cancel)
+                        || !scheduler.record_work(1).is_running())
+                {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         let mut candidates: Vec<(usize, u32)> = Vec::new();
         for (row_idx, listed) in working.matrix.rows.iter().enumerate() {
             if scheduler::PresolveScheduler::flag_cancelled(cancel) {
@@ -61,19 +72,19 @@ impl CliquePass {
         }
         candidates.sort_unstable();
 
-        let mut retired_rows: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut retired_rows = vec![false; working.matrix.rows.len()];
         for (_, row_slot) in candidates {
             if scheduler::PresolveScheduler::flag_cancelled(cancel)
                 || !scheduler.record_work(1).is_running()
             {
                 return Ok(false);
             }
-            if retired_rows.contains_key(&row_slot) {
-                continue;
-            }
             let Ok(row_idx) = usize::try_from(row_slot) else {
                 continue;
             };
+            if retired_rows.get(row_idx).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(listed) = working.matrix.rows.get(row_idx) else {
                 continue;
             };
@@ -101,7 +112,7 @@ impl CliquePass {
                     .filter_map(|&c_idx| cliques.get(c_idx))
                     .find(|c| {
                         c.row.get() != row_slot
-                            && !retired_rows.contains_key(&c.row.get())
+                            && !retired_rows.get(c.row.slot()).copied().unwrap_or(false)
                             && (c.literals.len() > lits.len()
                                 || (c.literals.len() == lits.len() && c.row.get() < row_slot))
                             && working
@@ -119,7 +130,9 @@ impl CliquePass {
                     target,
                     record::Record::CliqueSubsumedRemoved { row: target, by },
                 ) {
-                    retired_rows.insert(row_slot, true);
+                    if let Some(slot) = retired_rows.get_mut(row_idx) {
+                        *slot = true;
+                    }
                     scheduler.record_yield(scheduler::ReductionYield::RowElim, 1);
                 }
             }
@@ -173,6 +186,7 @@ impl CliquePass {
         ordered_rows.sort_unstable();
         let mut clique_work = 0_u64;
         let mut workspace = bounds::RowCliqueWorkspace::new(cliques.cliques().len());
+        let mut terms: Vec<(u32, i64)> = Vec::new();
 
         for (_, _, row_idx) in ordered_rows {
             if clique_work >= MAX_CLIQUE_TIGHTEN_WORK {
@@ -194,7 +208,8 @@ impl CliquePass {
             {
                 continue;
             }
-            let terms = listed.terms().to_vec();
+            terms.clear();
+            terms.extend_from_slice(listed.terms());
             let lower = listed.lower();
             let upper = listed.upper();
             let entries = listed.entries();
@@ -430,6 +445,7 @@ impl CliquePass {
         cancel: Option<&AtomicBool>,
     ) {
         let TightenRowTarget { row_id, max_sweeps } = target;
+        let mut terms: Vec<(u32, i64)> = Vec::new();
         for _sweep in 0..max_sweeps.max(1) {
             if *clique_work >= MAX_CLIQUE_TIGHTEN_WORK
                 || scheduler::PresolveScheduler::flag_cancelled(cancel)
@@ -450,7 +466,8 @@ impl CliquePass {
                 (Some(_), None) => bounds::NeedBound::LeastOnly,
                 _ => return,
             };
-            let mut terms = cur.terms().to_vec();
+            terms.clear();
+            terms.extend_from_slice(cur.terms());
             let mut applied = false;
             let row_w = u64::try_from(terms.len()).unwrap_or(1).max(1);
             for pos in 0..terms.len() {
