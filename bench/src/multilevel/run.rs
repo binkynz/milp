@@ -121,6 +121,8 @@ pub(super) fn run_instance(
         .count();
     let rel_gap = compute_multilevel_rel_gap(status, &out, levels_done, total_levels);
     let stats = out.stats();
+    let phases = crate::BenchPhases::from_stats(stats);
+    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(stats.work_units);
 
     crate::BenchRow {
         id: crate::BenchIdentity {
@@ -148,10 +150,11 @@ pub(super) fn run_instance(
         anytime: crate::BenchAnytime {
             levels_done,
             has_incumbent: out.solution().is_some(),
-            root_heur_pct: None,
-            root_lp_pct: None,
+            root_heur_pct,
+            root_lp_pct,
             rel_gap,
         },
+        phases: Some(phases),
     }
 }
 
@@ -390,6 +393,7 @@ fn error_row(
             wall_ms: started.elapsed().as_millis(),
         },
         anytime: crate::BenchAnytime::default(),
+        phases: None,
     }
 }
 

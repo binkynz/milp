@@ -381,6 +381,8 @@ fn evaluate_miplib_outcome(
     };
 
     let stats = out.stats();
+    let phases = crate::BenchPhases::from_stats(stats);
+    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(stats.work_units);
     crate::BenchRow {
         id: crate::BenchIdentity {
             suite: "miplib".to_owned(),
@@ -407,10 +409,11 @@ fn evaluate_miplib_outcome(
         anytime: crate::BenchAnytime {
             levels_done,
             has_incumbent: solution_vals.is_some(),
-            root_heur_pct: None,
-            root_lp_pct: None,
+            root_heur_pct,
+            root_lp_pct,
             rel_gap,
         },
+        phases: Some(phases),
     }
 }
 
@@ -502,6 +505,7 @@ fn judge_trivial_infeasible(
             root_lp_pct: None,
             rel_gap: None,
         },
+        phases: None,
     }
 }
 
@@ -538,5 +542,6 @@ fn error_row(
             wall_ms: started.elapsed().as_millis(),
         },
         anytime: crate::BenchAnytime::default(),
+        phases: None,
     }
 }

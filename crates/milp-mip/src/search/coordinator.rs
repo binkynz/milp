@@ -245,6 +245,7 @@ pub(crate) fn solve_single_level(
             &mut pre_clk,
         )?;
         let sd = pre_clk.take_delta();
+        global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
         global_clock.merge_deltas([sd]);
         if !sym_det.propagator.is_empty() {
             level_ctx.symmetry = Some(Arc::new(sym_det.propagator));
@@ -453,7 +454,7 @@ pub(crate) fn solve_single_level(
                 mip_policy,
                 current_incumbent: Some(incumbent),
                 best_dual: Some(&dual_bound),
-                global_metrics: &global_metrics,
+                global_metrics: &mut global_metrics,
                 solutions_found: 1,
                 global_clock: &mut global_clock,
                 heur_ledger: &mut heur_ledger,
@@ -530,7 +531,7 @@ pub(crate) fn solve_single_level(
                 mip_policy,
                 current_incumbent: merged_inc,
                 best_dual: best_dual_bound.as_ref(),
-                global_metrics: &global_metrics,
+                global_metrics: &mut global_metrics,
                 solutions_found: sol_count,
                 global_clock: &mut global_clock,
                 heur_ledger: &mut heur_ledger,
@@ -762,6 +763,7 @@ pub(crate) fn solve_single_level(
                 &mut sym_clk,
             )?;
             let sd = sym_clk.take_delta();
+            global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
             global_clock.merge_deltas([sd]);
             if !sym_det.propagator.is_empty() {
                 let mut cloned_ctx = (*ctx_arc).clone();

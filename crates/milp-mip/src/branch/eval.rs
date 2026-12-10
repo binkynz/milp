@@ -234,7 +234,7 @@ pub fn run_node_cut_round(
         cut_pool,
         clock,
     );
-    metrics_delta.record_phase_elapsed(metrics::Phase::Separation, sep_before, clock);
+    metrics_delta.record_phase_elapsed(metrics::Phase::TreeCuts, sep_before, clock);
 
     for sref in &round_out.pool_hits {
         if let Some(entry) = cut_pool.entry(sref.row_ref) {
@@ -318,7 +318,9 @@ pub fn run_node_cut_round(
         let next_outcome = lp
             .solve(lp_req, req.cancel, clock)
             .map_err(branch::BranchError::Session)?;
-        metrics_delta.record_phase_elapsed(metrics::Phase::TreeLp, lp_before, clock);
+        let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
+        metrics_delta.add_phase_sub_ticks(metrics::Phase::NodeLp, lp_delta);
+        metrics_delta.node_lp_sub_ticks = metrics_delta.node_lp_sub_ticks.saturating_add(lp_delta);
         out.resolved_lp = Some(next_outcome);
     }
 
@@ -639,9 +641,11 @@ pub fn solve_relaxation_with_optional_cuts(
     let mut lp_outcome = lp
         .solve(lp_req, req.cancel, clock)
         .map_err(branch::BranchError::Session)?;
+    let lp_delta = clock.spent_sub_ticks().saturating_sub(lp_before);
     targets
         .metrics
-        .record_phase_elapsed(metrics::Phase::TreeLp, lp_before, clock);
+        .add_phase_sub_ticks(metrics::Phase::NodeLp, lp_delta);
+    targets.metrics.node_lp_sub_ticks = targets.metrics.node_lp_sub_ticks.saturating_add(lp_delta);
 
     if req.tree_cuts_enabled.is_on()
         && req.mip.cuts.enabled.is_on()

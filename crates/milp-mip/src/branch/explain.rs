@@ -488,7 +488,7 @@ pub fn propagate_remaining_fixpoints(
     st.trail
         .sync_propagated_entries_from(entries_before_prop, trail::BoxOrigin::Exact);
     st.metrics
-        .record_phase_elapsed(metrics::Phase::ConflictProp, prop_before, clock);
+        .record_phase_elapsed(metrics::Phase::PropagationConflict, prop_before, clock);
 
     if let propagation::PropagateOutcome::Conflict { constraint } = outcome {
         if let Some(clauses) = st.clauses.as_deref_mut()
@@ -543,7 +543,7 @@ pub fn propagate_remaining_fixpoints(
             true,
         );
         st.metrics
-            .record_phase_elapsed(metrics::Phase::Symmetry, sym_before, clock);
+            .record_phase_elapsed(metrics::Phase::PropagationConflict, sym_before, clock);
         if matches!(sym_out, sym_prop::PropagationOutcome::Infeasible)
             || !trail::sync_trail_entries_to_lp(
                 st.trail,
@@ -575,7 +575,7 @@ pub fn propagate_remaining_fixpoints(
         st.trail
             .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
         st.metrics
-            .record_phase_elapsed(metrics::Phase::ConflictProp, clause_before, clock);
+            .record_phase_elapsed(metrics::Phase::PropagationConflict, clause_before, clock);
 
         match c_out {
             conflict::ConflictPropOutcome::Conflict { literals, .. } => {

@@ -7,28 +7,28 @@ use milp_core::clock;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
-    /// Primal presolve and structural graph extraction.
+    /// Initial presolve reductions, probing, and structural graph extraction.
     Presolve,
-    /// Model initialization, lowering, and scaling setup.
-    Init,
-    /// Root relaxation solve and dual settling.
+    /// Root relaxation LP solving and held-row switching.
     RootLp,
-    /// Cutting-plane generation, pool admission, and cut selection.
-    Separation,
-    /// Strong branching and reduced-cost/binary probing.
-    Probing,
+    /// Root cutting-plane separation, selection, and bound fixing.
+    RootCuts,
+    /// Root-stage primal heuristics, pre-LP race, and feasibility pump.
+    RootHeuristics,
     /// Search-tree node LP relaxations and settlement solves.
-    TreeLp,
-    /// Primal heuristics (rounding, diving, pump, local search).
-    PrimalHeur,
-    /// Branching score evaluation and candidate selection.
-    Branching,
-    /// Activity, indicator, cardinality, and conflict clause propagation.
-    ConflictProp,
-    /// Symmetry detection and orbital/orbitopal tightening.
-    Symmetry,
-    /// Barrier synchronization, delta merging, and restarts.
-    Synchronization,
+    NodeLp,
+    /// Strong-branching probes, pseudocost scoring, and candidate selection.
+    StrongBranching,
+    /// Tree-node cutting-plane separation and pool maintenance.
+    TreeCuts,
+    /// Domain propagation, symmetry propagation, and 1-UIP conflict learning.
+    PropagationConflict,
+    /// Tree-stage LP-free and LP-guided diving / repair heuristics.
+    TreeHeuristics,
+    /// Bounded inline large-neighborhood search and polishing sub-MIP solves.
+    SubMip,
+    /// Search-tree restarts, barrier delta sync, and lexicographic level handoffs.
+    RestartLexHandoff,
 }
 
 impl Phase {
@@ -38,16 +38,16 @@ impl Phase {
     /// All phases in canonical deterministic index order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Presolve,
-        Self::Init,
         Self::RootLp,
-        Self::Separation,
-        Self::Probing,
-        Self::TreeLp,
-        Self::PrimalHeur,
-        Self::Branching,
-        Self::ConflictProp,
-        Self::Symmetry,
-        Self::Synchronization,
+        Self::RootCuts,
+        Self::RootHeuristics,
+        Self::NodeLp,
+        Self::StrongBranching,
+        Self::TreeCuts,
+        Self::PropagationConflict,
+        Self::TreeHeuristics,
+        Self::SubMip,
+        Self::RestartLexHandoff,
     ];
 
     /// Dense array index `0..11`.
@@ -55,16 +55,16 @@ impl Phase {
     pub const fn index(self) -> usize {
         match self {
             Self::Presolve => 0,
-            Self::Init => 1,
-            Self::RootLp => 2,
-            Self::Separation => 3,
-            Self::Probing => 4,
-            Self::TreeLp => 5,
-            Self::PrimalHeur => 6,
-            Self::Branching => 7,
-            Self::ConflictProp => 8,
-            Self::Symmetry => 9,
-            Self::Synchronization => 10,
+            Self::RootLp => 1,
+            Self::RootCuts => 2,
+            Self::RootHeuristics => 3,
+            Self::NodeLp => 4,
+            Self::StrongBranching => 5,
+            Self::TreeCuts => 6,
+            Self::PropagationConflict => 7,
+            Self::TreeHeuristics => 8,
+            Self::SubMip => 9,
+            Self::RestartLexHandoff => 10,
         }
     }
 
@@ -73,16 +73,16 @@ impl Phase {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Presolve => "presolve",
-            Self::Init => "init",
             Self::RootLp => "root_lp",
-            Self::Separation => "separation",
-            Self::Probing => "probing",
-            Self::TreeLp => "tree_lp",
-            Self::PrimalHeur => "primal_heur",
-            Self::Branching => "branching",
-            Self::ConflictProp => "conflict_prop",
-            Self::Symmetry => "symmetry",
-            Self::Synchronization => "synchronization",
+            Self::RootCuts => "root_cuts",
+            Self::RootHeuristics => "root_heuristics",
+            Self::NodeLp => "node_lp",
+            Self::StrongBranching => "strong_branching",
+            Self::TreeCuts => "tree_cuts",
+            Self::PropagationConflict => "propagation_conflict",
+            Self::TreeHeuristics => "tree_heuristics",
+            Self::SubMip => "sub_mip",
+            Self::RestartLexHandoff => "restart_lex_handoff",
         }
     }
 }
@@ -93,6 +93,10 @@ impl Phase {
 pub struct MetricsDelta {
     /// Sub-ticks attributed per phase.
     pub phase_sub_ticks: [u64; Phase::COUNT],
+    /// Sub-ticks spent inside primal heuristic LP solves (pump, diving, LNS sub-MIPs).
+    pub heur_lp_sub_ticks: u64,
+    /// Sub-ticks spent inside node and root relaxation LP solves.
+    pub node_lp_sub_ticks: u64,
     /// Processed branch-and-bound nodes.
     pub nodes_processed: u64,
     /// Dual simplex LP relaxations invoked.
@@ -140,6 +144,8 @@ impl MetricsDelta {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metrics {
     phase_sub_ticks: [u64; Phase::COUNT],
+    heur_lp_sub_ticks: u64,
+    node_lp_sub_ticks: u64,
     nodes_processed: u64,
     lp_solves: u64,
     simplex_pivots: u64,
@@ -165,6 +171,12 @@ impl Metrics {
         {
             *dst = dst.saturating_add(src);
         }
+        self.heur_lp_sub_ticks = self
+            .heur_lp_sub_ticks
+            .saturating_add(delta.heur_lp_sub_ticks);
+        self.node_lp_sub_ticks = self
+            .node_lp_sub_ticks
+            .saturating_add(delta.node_lp_sub_ticks);
         self.nodes_processed = self.nodes_processed.saturating_add(delta.nodes_processed);
         self.lp_solves = self.lp_solves.saturating_add(delta.lp_solves);
         self.simplex_pivots = self.simplex_pivots.saturating_add(delta.simplex_pivots);
@@ -181,6 +193,16 @@ impl Metrics {
         }
     }
 
+    /// Directly accumulates `sub_ticks` onto heuristic LP work.
+    pub fn record_heur_lp(&mut self, sub_ticks: u64) {
+        self.heur_lp_sub_ticks = self.heur_lp_sub_ticks.saturating_add(sub_ticks);
+    }
+
+    /// Directly accumulates `sub_ticks` onto node/root relaxation LP work.
+    pub fn record_node_lp(&mut self, sub_ticks: u64) {
+        self.node_lp_sub_ticks = self.node_lp_sub_ticks.saturating_add(sub_ticks);
+    }
+
     /// Raw sub-ticks attributed to `phase`.
     #[must_use]
     pub fn phase_sub_ticks(&self, phase: Phase) -> u64 {
@@ -188,6 +210,18 @@ impl Metrics {
             .get(phase.index())
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Sub-ticks attributed to heuristic LP solves.
+    #[must_use]
+    pub const fn heur_lp_sub_ticks(&self) -> u64 {
+        self.heur_lp_sub_ticks
+    }
+
+    /// Sub-ticks attributed to node/root relaxation LP solves.
+    #[must_use]
+    pub const fn node_lp_sub_ticks(&self) -> u64 {
+        self.node_lp_sub_ticks
     }
 
     /// All 11 raw per-phase sub-tick totals.

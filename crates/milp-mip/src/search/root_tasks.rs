@@ -89,7 +89,9 @@ pub(crate) fn run_root_worker_task(
             );
             let out = lp.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
-            delta.record_phase_elapsed(metrics::Phase::RootLp, t_lp, &clk);
+            let lp_delta = clk.spent_sub_ticks().saturating_sub(t_lp);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
 
             let rc_bundle = lp.take_reduced_costs();
             let bas = Some(lp.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
@@ -151,7 +153,7 @@ pub(crate) fn run_root_worker_task(
                             separated_cuts.push(entry.cut.clone());
                         }
                     }
-                    delta.record_phase_elapsed(metrics::Phase::Separation, t_cut, &clk);
+                    delta.record_phase_elapsed(metrics::Phase::RootCuts, t_cut, &clk);
                 }
             }
 
@@ -192,7 +194,9 @@ pub(crate) fn run_root_worker_task(
             let total_spent = clk.spent_sub_ticks();
             let aux_rc = aux.take_reduced_costs();
             let settlement = aux.build_aux_settlement(&out, total_spent);
-            delta.record_phase_elapsed(metrics::Phase::RootLp, t_setup, &clk);
+            let lp_delta = clk.spent_sub_ticks().saturating_sub(t_setup);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
             let primals = if let session::LpOutcome::Optimal { primal: ref p, .. } = out {
                 Some(p.clone())
             } else {
@@ -263,7 +267,9 @@ pub(crate) fn run_root_worker_task(
             let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
             let _ = frame.finish();
             let spent = clk.spent_sub_ticks().saturating_sub(t_heur);
-            delta.add_phase_sub_ticks(metrics::Phase::PrimalHeur, spent);
+            let sw = suite_driver.last_stage_work();
+            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent);
+            delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
             let mut ledger = suite_driver.ledger;
             let outcome = if candidates.is_empty() {
                 heur::SlotOutcome::NoSolution

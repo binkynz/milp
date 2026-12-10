@@ -180,7 +180,9 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
     let req = session::LpRequest::from_policy(&pol.lp_bridge);
     let t1 = clk.spent_sub_ticks();
     let aux_out = aux.solve(req, None, &mut clk).unwrap();
-    delta.record_phase_elapsed(metrics::Phase::RootLp, t1, &clk);
+    let lp_delta = clk.spent_sub_ticks().saturating_sub(t1);
+    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
 
     let aux_settlement = aux
         .build_aux_settlement(&aux_out, clk.spent_sub_ticks())

@@ -646,7 +646,16 @@ pub(crate) fn run_root_stage(
             let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
             let _ = h_frame.finish();
             let spent_h = main_clk.spent_sub_ticks().saturating_sub(t_h);
-            global_metrics.record_phase(metrics::Phase::PrimalHeur, spent_h);
+            let sw = suite_driver.last_stage_work();
+            let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent_h);
+            let root_heur_ticks = spent_h.saturating_sub(sub_mip_ticks);
+            global_metrics.record_phase(metrics::Phase::RootHeuristics, root_heur_ticks);
+            if sub_mip_ticks > 0 {
+                global_metrics.record_phase(metrics::Phase::SubMip, sub_mip_ticks);
+            }
+            if sw.heur_lp_sub_ticks > 0 {
+                global_metrics.record_heur_lp(sw.heur_lp_sub_ticks);
+            }
             let h_clk = main_clk.take_delta();
             global_clock.merge_deltas([h_clk]);
 

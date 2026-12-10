@@ -365,6 +365,55 @@ pub struct BenchAnytime {
     pub rel_gap: Option<f64>,
 }
 
+/// Optional 11-phase deterministic work-unit telemetry captured for `--phases-out`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BenchPhases {
+    /// Raw deterministic work units per canonical phase matching [`runner::phases::PHASE_NAMES`].
+    pub phases: [u64; 11],
+    /// Deterministic work units spent in heuristic LP solves.
+    pub heur_lp_raw: u64,
+    /// Deterministic work units spent in root and node LP relaxation solves.
+    pub node_lp_raw: u64,
+}
+
+impl BenchPhases {
+    /// Extracts phase telemetry from [`milp::outcome::Stats`].
+    #[must_use]
+    pub const fn from_stats(stats: &milp::outcome::Stats) -> Self {
+        let p = &stats.phases;
+        Self {
+            phases: [
+                p.presolve,
+                p.root_lp,
+                p.root_cuts,
+                p.root_heuristics,
+                p.node_lp,
+                p.strong_branching,
+                p.tree_cuts,
+                p.propagation_conflict,
+                p.tree_heuristics,
+                p.sub_mip,
+                p.restart_lex_handoff,
+            ],
+            heur_lp_raw: p.heur_lp_work_units,
+            node_lp_raw: p.node_lp_work_units,
+        }
+    }
+
+    /// Computes `(root_heur_pct, root_lp_pct)` relative to `total_work`.
+    #[must_use]
+    pub fn root_shares_pct(&self, total_work: u64) -> (Option<f64>, Option<f64>) {
+        if total_work == 0 {
+            return (None, None);
+        }
+        let denom = total_work as f64;
+        let root_heur = (100.0 * (self.phases[3] as f64) / denom).clamp(0.0, 100.0);
+        let root_lp = (100.0 * (self.phases[1] as f64) / denom).clamp(0.0, 100.0);
+
+        (Some(root_heur), Some(root_lp))
+    }
+}
+
 /// Unified benchmark result row shared identically across Netlib, MIPLIB, Multilevel, and Canary runs.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -381,6 +430,9 @@ pub struct BenchRow {
     /// Anytime level progress, incumbent flag, root phase percentages, and optimality gap.
     #[serde(flatten)]
     pub anytime: BenchAnytime,
+    /// Optional per-phase work breakdown for `--phases-out` (omitted from 21-column TSV/JSON).
+    #[serde(skip)]
+    pub phases: Option<BenchPhases>,
 }
 
 impl BenchRow {
@@ -616,6 +668,7 @@ impl BenchRow {
                 wall_ms: parse_u128(wall_ms, "wall_ms")?,
             },
             anytime,
+            phases: None,
         })
     }
 

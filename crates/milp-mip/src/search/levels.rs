@@ -262,6 +262,8 @@ pub(crate) fn solve_all_levels(
                 cumulative_stats = res.cumulative_stats;
                 let delta = metrics::MetricsDelta {
                     phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
+                    heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
+                    node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
                     nodes_processed: res.metrics.nodes_processed(),
                     lp_solves: res.metrics.lp_solves(),
                     simplex_pivots: res.metrics.simplex_pivots(),
@@ -564,7 +566,7 @@ pub(crate) fn solve_all_levels(
                     trans_clk.take_delta(),
                 );
                 if trans_sub > 0 {
-                    total_metrics.record_phase(metrics::Phase::Presolve, trans_sub);
+                    total_metrics.record_phase(metrics::Phase::RestartLexHandoff, trans_sub);
                     level_work = level_work.saturating_add(trans_sub);
                 }
             }

@@ -632,7 +632,7 @@ fn handle_optimal_node(
         Err(err) => return Err(err),
     };
     worker.pending.metrics.record_phase_elapsed(
-        metrics::Phase::Branching,
+        metrics::Phase::StrongBranching,
         br_before,
         &worker.runtime.clock,
     );
