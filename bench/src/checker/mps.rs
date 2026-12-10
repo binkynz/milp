@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::raw;
+use milp_exact::{decimal, rational};
 use milp_format::mps;
 
 use crate::checker;
@@ -74,6 +75,21 @@ impl RowSides {
         }
         if let Some(upper) = &self.upper
             && activity > upper
+        {
+            return Err(format!("above upper side {upper}"));
+        }
+
+        Ok(())
+    }
+
+    fn holds_scaled(&self, sum: &BigInt, den: &BigInt) -> Result<(), String> {
+        if let Some(lower) = &self.lower
+            && sum * lower.denom() < lower.numer() * den
+        {
+            return Err(format!("below lower side {lower}"));
+        }
+        if let Some(upper) = &self.upper
+            && sum * upper.denom() > upper.numer() * den
         {
             return Err(format!("above upper side {upper}"));
         }
@@ -156,8 +172,44 @@ impl<'m> MpsChecker<'m> {
                 })?;
         }
 
-        let activities = self.activities(values);
         let sides = RowSides::of(self.file);
+        if let Some((sums, row_shifts, common_den)) = self.activities_scaled_bigint(values) {
+            for (((row, sum), &shift), side) in self
+                .file
+                .rows()
+                .iter()
+                .zip(&sums)
+                .zip(&row_shifts)
+                .zip(&sides)
+            {
+                let row_den = scaled_denom(&common_den, shift);
+                side.holds_scaled(sum, row_den.as_ref()).map_err(|reason| {
+                    let activity = BigRational::new(sum.clone(), row_den.into_owned());
+                    checker::Rejection::Row {
+                        row: row.name.clone(),
+                        activity: activity.to_string(),
+                        reason,
+                    }
+                })?;
+            }
+
+            let obj_act = self
+                .file
+                .rows()
+                .iter()
+                .position(|row| row.kind == mps::Kind::Free)
+                .and_then(|idx| {
+                    let sum = sums.get(idx)?;
+                    let shift = *row_shifts.get(idx)?;
+                    let row_den = scaled_denom(&common_den, shift);
+
+                    Some(BigRational::new(sum.clone(), row_den.into_owned()))
+                });
+
+            return Ok(self.objective_from_single_activity(obj_act.as_ref()));
+        }
+
+        let activities = self.activities(values);
         for ((row, activity), side) in self.file.rows().iter().zip(&activities).zip(&sides) {
             side.holds(activity)
                 .map_err(|reason| checker::Rejection::Row {
@@ -278,6 +330,18 @@ impl<'m> MpsChecker<'m> {
             return fast;
         }
 
+        if let Some((sums, row_shifts, common_den)) = self.activities_scaled_bigint(values) {
+            return sums
+                .into_iter()
+                .zip(row_shifts)
+                .map(|(sum, shift)| {
+                    let row_den = scaled_denom(&common_den, shift);
+
+                    BigRational::new(sum, row_den.into_owned())
+                })
+                .collect();
+        }
+
         let mut sums: Vec<BigRational> = vec![BigRational::zero(); self.file.rows().len()];
         for (column, value) in self.file.columns().iter().zip(values) {
             if value.is_zero() {
@@ -314,7 +378,96 @@ impl<'m> MpsChecker<'m> {
         )
     }
 
+    fn activities_scaled_bigint(
+        &self,
+        values: &[BigRational],
+    ) -> Option<(Vec<BigInt>, Vec<u32>, BigInt)> {
+        let mut common_den = BigInt::one();
+        for v in values {
+            if v.is_zero() || v.is_integer() {
+                continue;
+            }
+            let d = v.denom();
+            if !(&common_den % d).is_zero() {
+                common_den = rational::Rational::lcm(&common_den, d);
+            }
+        }
+
+        let scaled_values: Vec<BigInt> = values
+            .iter()
+            .map(|v| {
+                if v.is_zero() {
+                    BigInt::zero()
+                } else if v.is_integer() {
+                    v.numer() * &common_den
+                } else {
+                    (&common_den / v.denom()) * v.numer()
+                }
+            })
+            .collect();
+
+        let n_rows = self.file.rows().len();
+        let mut min_exps = vec![0_i32; n_rows];
+        for (column, sx) in self.file.columns().iter().zip(&scaled_values) {
+            if sx.is_zero() {
+                continue;
+            }
+            for entry in &column.entries {
+                if entry.value.is_zero() {
+                    continue;
+                }
+                if let Some(slot) = min_exps.get_mut(entry.row) {
+                    *slot = (*slot).min(entry.value.exponent());
+                }
+            }
+        }
+
+        let mut row_shifts = Vec::with_capacity(n_rows);
+        for exp in min_exps {
+            let shift = u32::try_from((-exp).max(0)).ok()?;
+            if shift > 64 {
+                return None;
+            }
+            row_shifts.push(shift);
+        }
+
+        let mut sums = vec![BigInt::zero(); n_rows];
+        for (column, sx) in self.file.columns().iter().zip(&scaled_values) {
+            if sx.is_zero() {
+                continue;
+            }
+            for entry in &column.entries {
+                if entry.value.is_zero() {
+                    continue;
+                }
+                let shift = *row_shifts.get(entry.row)?;
+                let scaled_c = decimal_scaled_pow10(&entry.value, shift)?;
+                let slot = sums.get_mut(entry.row)?;
+                if let Some(c_i64) = scaled_c.to_i64() {
+                    *slot += sx * c_i64;
+                } else {
+                    *slot += sx * scaled_c;
+                }
+            }
+        }
+
+        Some((sums, row_shifts, common_den))
+    }
+
     fn objective_from_activities(&self, activities: &[BigRational]) -> BigRational {
+        let Some(objective) = self
+            .file
+            .rows()
+            .iter()
+            .position(|row| row.kind == mps::Kind::Free)
+        else {
+            return BigRational::zero();
+        };
+
+        self.objective_from_single_activity(activities.get(objective))
+    }
+
+    fn objective_from_single_activity(&self, activity: Option<&BigRational>) -> BigRational {
         let Some(objective) = self
             .file
             .rows()
@@ -331,10 +484,39 @@ impl<'m> MpsChecker<'m> {
             .find(|entry| entry.row == objective)
             .map_or_else(BigRational::zero, |entry| entry.value.rational());
 
-        activities
-            .get(objective)
-            .map_or_else(BigRational::zero, |activity| activity - constant)
+        activity.map_or_else(BigRational::zero, |act| act - constant)
     }
+}
+
+fn decimal_scaled_pow10(dec: &decimal::Decimal, shift: u32) -> Option<BigInt> {
+    if dec.is_zero() {
+        return Some(BigInt::zero());
+    }
+    let shift_i32 = i32::try_from(shift).ok()?;
+    let total_exp = dec.exponent().checked_add(shift_i32)?;
+    let exp_u32 = u32::try_from(total_exp).ok()?;
+    if exp_u32 <= 18
+        && let Some(m) = dec.mantissa_i128()
+        && let Some(pow) = 10_i128.checked_pow(exp_u32)
+        && let Some(prod) = m.checked_mul(pow)
+    {
+        return Some(BigInt::from(prod));
+    }
+
+    Some(dec.mantissa() * BigInt::from(10_u32).pow(exp_u32))
+}
+
+fn scaled_denom(common_den: &BigInt, shift: u32) -> std::borrow::Cow<'_, BigInt> {
+    if shift == 0 {
+        return std::borrow::Cow::Borrowed(common_den);
+    }
+    if shift <= 19
+        && let Some(pow) = 10_u64.checked_pow(shift)
+    {
+        return std::borrow::Cow::Owned(common_den * pow);
+    }
+
+    std::borrow::Cow::Owned(common_den * BigInt::from(10_u32).pow(shift))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

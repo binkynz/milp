@@ -207,6 +207,7 @@ fn build_from_parts(
     let num_vars = vars.len();
     let mut col_scales = Vec::with_capacity(num_vars);
     let mut prime_bounds = Vec::with_capacity(num_vars);
+    let mut all_unit_col_scales = true;
 
     for v in &vars {
         if let (Some(l), Some(h)) = (&v.lower, &v.upper)
@@ -214,6 +215,12 @@ fn build_from_parts(
         {
             return Err(lp::LpError::Build(model::BuildError::EmptyBounds));
         }
+        if let Some((lo_i64, hi_i64)) = try_integer_bounds(v.lower.as_ref(), v.upper.as_ref()) {
+            col_scales.push(number::Rational::one());
+            prime_bounds.push((lo_i64, hi_i64));
+            continue;
+        }
+        all_unit_col_scales = false;
         let lo_big = v.lower.as_ref().map(exact::Rational::to_big);
         let hi_big = v.upper.as_ref().map(exact::Rational::to_big);
         let lcm = exact_rational::Rational::common_denom(lo_big.iter().chain(hi_big.iter()));
@@ -230,8 +237,15 @@ fn build_from_parts(
     }
 
     let mut mirror_rows = Vec::with_capacity(rows.len());
-    let mut empty_row_ok = true;
     for r in rows {
+        if all_unit_col_scales
+            && let Some(fast_row) =
+                try_fast_integer_row(&r.terms, r.lower.as_ref(), r.upper.as_ref(), num_vars)?
+        {
+            mirror_rows.push(fast_row);
+            continue;
+        }
+        let mut empty_row_ok = true;
         let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
         for (v, c) in r.terms {
             if v.index() >= num_vars {
@@ -328,6 +342,12 @@ fn scale_lp_objective(
     col_scales: &[number::Rational],
     num_vars: usize,
 ) -> Result<lp::session::MirrorObjective, lp::LpError> {
+    if col_scales.iter().all(|cs| cs.as_i128() == Some(1))
+        && let Some(fast_obj) = try_fast_integer_objective(obj, num_vars)?
+    {
+        return Ok(fast_obj);
+    }
+
     let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
     for &(v, ref c) in &obj.terms {
         if v.index() >= num_vars {
@@ -602,4 +622,221 @@ fn big_to_domain_bound(val: &BigInt) -> Result<i64, lp::LpError> {
     }
 
     i64::try_from(v128).map_err(|_| lp::LpError::Overflow)
+}
+
+type OptI64Pair = (Option<i64>, Option<i64>);
+
+fn try_integer_bounds(
+    lower: Option<&exact::Rational>,
+    upper: Option<&exact::Rational>,
+) -> Option<OptI64Pair> {
+    let to_bound = |opt: Option<&exact::Rational>| -> Option<Option<i64>> {
+        match opt {
+            None => Some(None),
+            Some(r) => {
+                let v = r.as_i128()?;
+                if !domain::Bounds::admits(v) {
+                    return None;
+                }
+                Some(i64::try_from(v).ok())
+            }
+        }
+    };
+
+    Some((to_bound(lower)?, to_bound(upper)?))
+}
+
+fn combine_integer_terms(raw_terms: &mut [(usize, i128)]) -> Option<(Vec<(usize, i128)>, u128)> {
+    raw_terms.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut combined: Vec<(usize, i128)> = Vec::with_capacity(raw_terms.len());
+    for &(idx, c128) in raw_terms.iter() {
+        if let Some((prev_idx, prev_val)) = combined.last_mut()
+            && *prev_idx == idx
+        {
+            *prev_val = prev_val.checked_add(c128)?;
+            continue;
+        }
+        combined.push((idx, c128));
+    }
+    combined.retain(|&(_, c128)| c128 != 0);
+
+    let mut gcd = 0_u128;
+    for &(_, val) in &combined {
+        gcd = integer::gcd_u128(gcd, val.unsigned_abs());
+    }
+
+    Some((combined, gcd))
+}
+
+fn reduce_integer_terms(combined: Vec<(usize, i128)>, divisor: i128) -> Option<Vec<(usize, i64)>> {
+    let mut out_terms = Vec::with_capacity(combined.len());
+    for (idx, val) in combined {
+        let reduced = if divisor > 1 { val / divisor } else { val };
+        if !domain::Coefficient::admits(reduced) {
+            return None;
+        }
+        let coeff = i64::try_from(reduced).ok()?;
+        if coeff != 0 {
+            out_terms.push((idx, coeff));
+        }
+    }
+
+    Some(out_terms)
+}
+
+fn try_fast_integer_row(
+    terms: &[(lp::Var, exact::Rational)],
+    lower: Option<&exact::Rational>,
+    upper: Option<&exact::Rational>,
+    num_vars: usize,
+) -> Result<Option<lp::session::MirrorRow>, lp::LpError> {
+    let Some((lo_i64, hi_i64)) = try_integer_bounds(lower, upper) else {
+        return Ok(None);
+    };
+
+    let mut raw_terms = Vec::with_capacity(terms.len());
+    for (v, c) in terms {
+        if v.index() >= num_vars {
+            return Err(lp::LpError::UnknownVar(*v));
+        }
+        if c.is_zero() {
+            continue;
+        }
+        let Some(c128) = c.as_i128() else {
+            return Ok(None);
+        };
+        raw_terms.push((v.index(), c128));
+    }
+
+    let Some((combined, mut gcd)) = combine_integer_terms(&mut raw_terms) else {
+        return Ok(None);
+    };
+    if combined.is_empty() {
+        if lo_i64.is_some_and(|v| v > 0) || hi_i64.is_some_and(|v| v < 0) {
+            return Err(lp::LpError::Build(model::BuildError::UnreachableRow));
+        }
+        return Ok(Some(lp::session::MirrorRow {
+            terms: Vec::new(),
+            range: None,
+            scale: number::Rational::one(),
+        }));
+    }
+
+    if let Some(lo) = lo_i64 {
+        gcd = integer::gcd_u128(gcd, u128::from(lo.unsigned_abs()));
+    }
+    if let Some(hi) = hi_i64 {
+        gcd = integer::gcd_u128(gcd, u128::from(hi.unsigned_abs()));
+    }
+    let divisor_i128 = if gcd <= 1 {
+        1_i128
+    } else {
+        let Ok(d) = i128::try_from(gcd) else {
+            return Ok(None);
+        };
+        d
+    };
+
+    let Some(out_terms) = reduce_integer_terms(combined, divisor_i128) else {
+        return Ok(None);
+    };
+    if out_terms.is_empty() {
+        return Ok(None);
+    }
+
+    let reduce_bound = |opt: Option<i64>| -> Option<Option<i64>> {
+        match opt {
+            None => Some(None),
+            Some(v) => {
+                let reduced = i128::from(v) / divisor_i128;
+                if !domain::Bounds::admits(reduced) {
+                    return None;
+                }
+                Some(i64::try_from(reduced).ok())
+            }
+        }
+    };
+    let Some(scaled_lo) = reduce_bound(lo_i64) else {
+        return Ok(None);
+    };
+    let Some(scaled_hi) = reduce_bound(hi_i64) else {
+        return Ok(None);
+    };
+    let range = opt_bounds_to_domain_range(scaled_lo, scaled_hi)?;
+    let scale = if divisor_i128 <= 1 {
+        number::Rational::one()
+    } else {
+        let Ok(r) = number::Rational::new(1, divisor_i128) else {
+            return Ok(None);
+        };
+        r
+    };
+
+    Ok(Some(lp::session::MirrorRow {
+        terms: out_terms,
+        range: Some(range),
+        scale,
+    }))
+}
+
+fn try_fast_integer_objective(
+    obj: &PendingLpObj,
+    num_vars: usize,
+) -> Result<Option<lp::session::MirrorObjective>, lp::LpError> {
+    let mut raw_terms = Vec::with_capacity(obj.terms.len());
+    for (v, c) in &obj.terms {
+        if v.index() >= num_vars {
+            return Err(lp::LpError::UnknownVar(*v));
+        }
+        if c.is_zero() {
+            continue;
+        }
+        let Some(mut c128) = c.as_i128() else {
+            return Ok(None);
+        };
+        if obj.sense == model::Sense::Maximize {
+            let Some(neg) = c128.checked_neg() else {
+                return Ok(None);
+            };
+            c128 = neg;
+        }
+        raw_terms.push((v.index(), c128));
+    }
+
+    let Some((combined, gcd)) = combine_integer_terms(&mut raw_terms) else {
+        return Ok(None);
+    };
+    let divisor_i128 = if gcd <= 1 {
+        1_i128
+    } else {
+        let Ok(d) = i128::try_from(gcd) else {
+            return Ok(None);
+        };
+        d
+    };
+
+    let Some(out_terms) = reduce_integer_terms(combined, divisor_i128) else {
+        return Ok(None);
+    };
+
+    let sigma = if divisor_i128 <= 1 {
+        number::Rational::one()
+    } else {
+        let Ok(r) = number::Rational::new(1, divisor_i128) else {
+            return Ok(None);
+        };
+        r
+    };
+    let raw_sense = match obj.sense {
+        model::Sense::Minimize => milp_core::raw::RawSense::Minimize,
+        model::Sense::Maximize => milp_core::raw::RawSense::Maximize,
+    };
+    let obj_rescale =
+        scale::ObjectiveRescale::new(raw_sense, sigma, obj.constant.clone().into_number());
+
+    Ok(Some(lp::session::MirrorObjective {
+        sense: obj.sense,
+        terms: out_terms,
+        rescale: obj_rescale,
+    }))
 }
