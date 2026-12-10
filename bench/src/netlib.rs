@@ -238,6 +238,7 @@ pub fn run_instance(
                 wall_ms: started.elapsed().as_millis(),
             },
             anytime: crate::BenchAnytime::default(),
+            phases: None,
         },
         lp::Status::Infeasible => {
             let check_str = match sol.farkas() {
@@ -346,6 +347,7 @@ pub fn run_instance(
                     wall_ms: started.elapsed().as_millis(),
                 },
                 anytime: crate::BenchAnytime::default(),
+                phases: None,
             }
         }
     }
@@ -565,6 +567,7 @@ fn evaluate_optimal(
                 wall_ms: started.elapsed().as_millis(),
             },
             anytime: crate::BenchAnytime::default(),
+            phases: None,
         };
     }
 
@@ -640,6 +643,7 @@ fn evaluate_optimal(
             root_lp_pct: None,
             rel_gap: if is_exact { Some(0.0) } else { None },
         },
+        phases: None,
     }
 }
 
@@ -725,6 +729,7 @@ fn evaluate_unbounded(
             root_lp_pct: None,
             rel_gap: None,
         },
+        phases: None,
     }
 }
 
@@ -784,6 +789,7 @@ fn infeasible_row(
             root_lp_pct: None,
             rel_gap: None,
         },
+        phases: None,
     }
 }
 
@@ -820,6 +826,7 @@ fn wrong_row(
             wall_ms: started.elapsed().as_millis(),
         },
         anytime: crate::BenchAnytime::default(),
+        phases: None,
     }
 }
 
@@ -855,5 +862,6 @@ fn make_row(
             wall_ms: started.elapsed().as_millis(),
         },
         anytime: crate::BenchAnytime::default(),
+        phases: None,
     }
 }

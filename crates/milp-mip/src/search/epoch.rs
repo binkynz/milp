@@ -201,7 +201,7 @@ fn select_due_tree_slot(
             stage: heur::ExecutionStage::Tree,
             gap,
             total_node_work_sub_ticks: metrics.total_phase_sub_ticks(),
-            cumulative_lp_work_sub_ticks: metrics.phase_sub_ticks(metrics::Phase::TreeLp),
+            cumulative_lp_work_sub_ticks: metrics.phase_sub_ticks(metrics::Phase::NodeLp),
             tree_nodes_explored: metrics.nodes_processed(),
             integer_density_per_mille: policy::PerMille::default(),
             dual_stagnated: heur::DualStagnationState::Nominal,

@@ -165,7 +165,7 @@ impl BeforeLpGate {
                 frame.clock_mut(),
             );
             let _ = frame.finish();
-            delta.record_phase_elapsed(metrics::Phase::ConflictProp, t0, &main_clk);
+            delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
             out
         };
 
@@ -227,7 +227,7 @@ impl BeforeLpGate {
                 cancel,
             )?;
             global_clock.merge_deltas([worker_out.clock_delta]);
-            delta.add_phase_sub_ticks(metrics::Phase::PrimalHeur, worker_out.spent_sub_ticks);
+            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, worker_out.spent_sub_ticks);
             ledger.merge_barrier_delta(&worker_out.ledger);
             for cand in worker_out.candidates {
                 insert_into_ring(&mut ring, cand, ring_capacity);
@@ -279,7 +279,7 @@ impl BeforeLpGate {
             let mut clk_deltas = Vec::with_capacity(sorted.len());
             for w in sorted {
                 clk_deltas.push(w.clock_delta);
-                delta.add_phase_sub_ticks(metrics::Phase::PrimalHeur, w.spent_sub_ticks);
+                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, w.spent_sub_ticks);
                 ledger.merge_barrier_delta(&w.ledger);
                 for cand in w.candidates {
                     insert_into_ring(&mut ring, cand, ring_capacity);

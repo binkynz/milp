@@ -362,6 +362,18 @@ impl<'a> SuiteStageRequest<'a> {
     }
 }
 
+/// Sub-tick work attribution summary captured by the most recent [`HeurSuite::run_stage`] call.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageWorkSummary {
+    /// Total sub-ticks spent across all rules in the stage.
+    pub total_sub_ticks: u64,
+    /// Sub-ticks spent in LNS / polishing sub-MIP rules.
+    pub sub_mip_sub_ticks: u64,
+    /// Sub-ticks spent in LP-backed heuristic rules (pump, diving, LNS sub-MIPs).
+    pub heur_lp_sub_ticks: u64,
+}
+
 /// Stateful heuristic portfolio orchestrator combining the 49-slot ROI ledger,
 /// sliding-window [`ledger::DiveBandit`], and ranked [`ledger::CandidatePool`].
 #[derive(Clone, Debug)]
@@ -378,6 +390,7 @@ pub struct HeurSuite {
     pub lp_policy: policy::LpBridgePolicy,
     warm_basis: Option<basis::BasisState>,
     lns_cursor: usize,
+    last_stage_work: StageWorkSummary,
 }
 
 impl HeurSuite {
@@ -392,7 +405,14 @@ impl HeurSuite {
             lp_policy,
             warm_basis: None,
             lns_cursor: 0,
+            last_stage_work: StageWorkSummary::default(),
         }
+    }
+
+    /// Returns the work breakdown recorded by the most recent [`HeurSuite::run_stage`] call.
+    #[must_use]
+    pub const fn last_stage_work(&self) -> StageWorkSummary {
+        self.last_stage_work
     }
 
     /// Attaches an optional pre-cut warm LP basis used to initialize simplex dives and pumps.
@@ -414,6 +434,7 @@ impl HeurSuite {
         req: SuiteStageRequest<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
+        self.last_stage_work = StageWorkSummary::default();
         if self.heur_policy.enabled == policy::Switch::Off
             || clock.is_frame_expired()
             || clock::CancelToken::any_cancelled(req.cancel)
@@ -473,7 +494,7 @@ impl HeurSuite {
                     cumulative_lp_work_sub_ticks: req
                         .metrics
                         .phase_sub_ticks(metrics::Phase::RootLp)
-                        .saturating_add(req.metrics.phase_sub_ticks(metrics::Phase::TreeLp)),
+                        .saturating_add(req.metrics.phase_sub_ticks(metrics::Phase::NodeLp)),
                     tree_nodes_explored: req.tree_nodes_explored,
                     integer_density_per_mille: int_density,
                     dual_stagnated: req.dual_stagnated,
@@ -548,6 +569,22 @@ impl HeurSuite {
             )?;
             let spent = frame.finish();
             stage_spent = stage_spent.saturating_add(spent);
+            self.last_stage_work.total_sub_ticks =
+                self.last_stage_work.total_sub_ticks.saturating_add(spent);
+            let is_sub_mip = rule.lns_class() == heur::LnsClass::Lns;
+            if is_sub_mip {
+                self.last_stage_work.sub_mip_sub_ticks =
+                    self.last_stage_work.sub_mip_sub_ticks.saturating_add(spent);
+            }
+            if is_sub_mip
+                || matches!(
+                    rule,
+                    ledger::RuleFamily::FeasibilityPump | ledger::RuleFamily::Dive(_)
+                )
+            {
+                self.last_stage_work.heur_lp_sub_ticks =
+                    self.last_stage_work.heur_lp_sub_ticks.saturating_add(spent);
+            }
 
             let outcome = if let Some(c) = cand {
                 let inserted = self.pool.insert(req.model, c.clone());

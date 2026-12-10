@@ -5,7 +5,7 @@ use milp_core::{clock, problem, proof, scale};
 use milp_exact::number;
 #[cfg(feature = "vipr")]
 use milp_mip::cert as mip_cert;
-use milp_mip::search as mip_search;
+use milp_mip::{kernel::metrics as mip_metrics, search as mip_search};
 
 use crate::{certificate, exact, model, outcome};
 
@@ -373,6 +373,10 @@ fn translate_ray(
 }
 
 fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
+    let phase_wu = |p: mip_metrics::Phase| {
+        clock::DetClock::sub_ticks_to_work_units(out.metrics.phase_sub_ticks(p))
+    };
+
     outcome::Stats {
         nodes: out.metrics.nodes_processed(),
         lp_solves: out.metrics.lp_solves(),
@@ -382,6 +386,25 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
         tightenings: out.metrics.tightenings(),
         restarts: out.metrics.restarts(),
         work_units: clock::DetClock::sub_ticks_to_work_units(out.metrics.total_phase_sub_ticks()),
+        phases: outcome::PhaseWork {
+            presolve: phase_wu(mip_metrics::Phase::Presolve),
+            root_lp: phase_wu(mip_metrics::Phase::RootLp),
+            root_cuts: phase_wu(mip_metrics::Phase::RootCuts),
+            root_heuristics: phase_wu(mip_metrics::Phase::RootHeuristics),
+            node_lp: phase_wu(mip_metrics::Phase::NodeLp),
+            strong_branching: phase_wu(mip_metrics::Phase::StrongBranching),
+            tree_cuts: phase_wu(mip_metrics::Phase::TreeCuts),
+            propagation_conflict: phase_wu(mip_metrics::Phase::PropagationConflict),
+            tree_heuristics: phase_wu(mip_metrics::Phase::TreeHeuristics),
+            sub_mip: phase_wu(mip_metrics::Phase::SubMip),
+            restart_lex_handoff: phase_wu(mip_metrics::Phase::RestartLexHandoff),
+            heur_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
+                out.metrics.heur_lp_sub_ticks(),
+            ),
+            node_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
+                out.metrics.node_lp_sub_ticks(),
+            ),
+        },
     }
 }
 

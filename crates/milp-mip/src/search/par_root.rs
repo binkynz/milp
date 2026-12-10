@@ -123,7 +123,9 @@ pub(crate) fn run_par_root(
             };
         let req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), initial_cap);
         let out = primary_lp.solve(req, cancel_atomic, det_clock)?;
-        delta.record_phase_elapsed(metrics::Phase::RootLp, t0, det_clock);
+        let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t0);
+        delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
         let lp_clk = det_clock.take_delta();
         global_clock.merge_deltas([lp_clk]);
         best_basis = Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
@@ -235,7 +237,9 @@ pub(crate) fn run_par_root(
                     let req2 =
                         root_cuts::root_lp_request(mip_policy, prob.constraints().len(), rem_after);
                     let out2 = primary_lp.solve(req2, cancel_atomic, det_clock)?;
-                    delta.record_phase_elapsed(metrics::Phase::RootLp, t1, det_clock);
+                    let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t1);
+                    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+                    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
                     let lp_clk2 = det_clock.take_delta();
                     global_clock.merge_deltas([lp_clk2]);
                     best_basis =
@@ -758,7 +762,10 @@ fn run_single_thread_steering_heuristics(
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();
-        delta.record_phase_elapsed(metrics::Phase::PrimalHeur, t_h, det_clock);
+        let spent_h = det_clock.spent_sub_ticks().saturating_sub(t_h);
+        let sw = suite_driver.last_stage_work();
+        delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
+        delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
         let h_clk = det_clock.take_delta();
         global_clock.merge_deltas([h_clk]);
         for cand in cands {
@@ -842,6 +849,8 @@ fn add_metrics_delta(dst: &mut metrics::MetricsDelta, src: &metrics::MetricsDelt
     {
         *d = d.saturating_add(s);
     }
+    dst.heur_lp_sub_ticks = dst.heur_lp_sub_ticks.saturating_add(src.heur_lp_sub_ticks);
+    dst.node_lp_sub_ticks = dst.node_lp_sub_ticks.saturating_add(src.node_lp_sub_ticks);
     dst.nodes_processed = dst.nodes_processed.saturating_add(src.nodes_processed);
     dst.lp_solves = dst.lp_solves.saturating_add(src.lp_solves);
     dst.simplex_pivots = dst.simplex_pivots.saturating_add(src.simplex_pivots);

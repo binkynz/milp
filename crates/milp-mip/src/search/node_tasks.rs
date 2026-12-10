@@ -347,10 +347,27 @@ fn run_tree_heur_pass(
         .clock
         .spent_sub_ticks()
         .saturating_sub(t0);
+    let sw = slot.heur_suite.last_stage_work();
+    let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent);
+    let tree_heur_ticks = spent.saturating_sub(sub_mip_ticks);
     slot.state
         .pending
         .metrics
-        .add_phase_sub_ticks(metrics::Phase::PrimalHeur, spent);
+        .add_phase_sub_ticks(metrics::Phase::TreeHeuristics, tree_heur_ticks);
+    if sub_mip_ticks > 0 {
+        slot.state
+            .pending
+            .metrics
+            .add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip_ticks);
+    }
+    if sw.heur_lp_sub_ticks > 0 {
+        slot.state.pending.metrics.heur_lp_sub_ticks = slot
+            .state
+            .pending
+            .metrics
+            .heur_lp_sub_ticks
+            .saturating_add(sw.heur_lp_sub_ticks);
+    }
 
     let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
     for cand in cands {
@@ -554,7 +571,7 @@ pub(crate) fn sync_worker_pool_cuts(
     slot.state
         .pending
         .metrics
-        .add_phase_sub_ticks(metrics::Phase::Synchronization, sync_ticks);
+        .add_phase_sub_ticks(metrics::Phase::RestartLexHandoff, sync_ticks);
     slot.synced_cuts_rev = view.pool_rev;
 
     Ok(())

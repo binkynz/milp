@@ -176,7 +176,9 @@ pub(crate) fn run_root_cut_loop(
                 search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
             let req = root_lp_request(mip_policy, prob.constraints().len(), rem_init);
             let out = lp.solve(req, cancel_atomic, det_clock)?;
-            delta.record_phase_elapsed(metrics::Phase::RootLp, t_init, det_clock);
+            let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_init);
+            delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+            delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
             let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
             match out {
                 session::LpOutcome::Infeasible { .. } => return Ok(RootCutLoopOutcome::Infeasible),
@@ -323,7 +325,7 @@ pub(crate) fn run_root_cut_loop(
                     det_clock,
                 )
             };
-        delta.record_phase_elapsed(metrics::Phase::Separation, t_cut, det_clock);
+        delta.record_phase_elapsed(metrics::Phase::RootCuts, t_cut, det_clock);
         if let clock::CheckOutcome::Stop(reason) =
             flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
         {
@@ -397,7 +399,7 @@ pub(crate) fn run_root_cut_loop(
                     &relaxed_orig,
                     det_clock,
                 );
-                delta.record_phase_elapsed(metrics::Phase::Separation, t_lazy, det_clock);
+                delta.record_phase_elapsed(metrics::Phase::RootCuts, t_lazy, det_clock);
                 if !lazy_sep.rows.is_empty() {
                     match candidate_lazy::apply_lazy_rows_to_lp(
                         &lazy_sep.rows,
@@ -471,7 +473,8 @@ pub(crate) fn run_root_cut_loop(
         let lp_req = root_lp_request(mip_policy, prob.constraints().len(), rem_reopt);
         let lp_res = lp.solve(lp_req, cancel_atomic, det_clock)?;
         let lp_work = det_clock.spent_sub_ticks().saturating_sub(t_lp);
-        delta.record_phase_elapsed(metrics::Phase::RootLp, t_lp, det_clock);
+        delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_work);
+        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_work);
         let post_lp_check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
 
         match lp_res {
@@ -756,7 +759,9 @@ fn resolve_after_purge(
         search::remaining_work_sub_ticks(mip_policy, global_clock),
     );
     let outcome = lp.solve(req, cancel_atomic, det_clock)?;
-    delta.record_phase_elapsed(metrics::Phase::RootLp, t_before, det_clock);
+    let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_before);
+    delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
+    delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
     let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
 
     match outcome {

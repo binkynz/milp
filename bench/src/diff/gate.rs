@@ -211,6 +211,7 @@ mod tests {
                 root_lp_pct: None,
                 rel_gap: None,
             },
+            phases: None,
         }
     }
 
@@ -291,6 +292,7 @@ mod tests {
                 root_lp_pct: Some(25.0),
                 rel_gap: None,
             },
+            phases: None,
         }
     }
 
@@ -625,6 +627,7 @@ mod tests {
                 root_lp_pct: Some(20.0),
                 rel_gap,
             },
+            phases: None,
         }
     }
 

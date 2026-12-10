@@ -297,7 +297,7 @@ pub(crate) struct PolishCallContext<'a> {
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) current_incumbent: Option<search::IncumbentRecord>,
     pub(crate) best_dual: Option<&'a number::Rational>,
-    pub(crate) global_metrics: &'a metrics::Metrics,
+    pub(crate) global_metrics: &'a mut metrics::Metrics,
     pub(crate) solutions_found: u32,
     pub(crate) global_clock: &'a mut clock::GlobalClock,
     pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
@@ -420,6 +420,9 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     let spent = clk.spent_sub_ticks().saturating_sub(t0);
     let cd = clk.take_delta();
     call.global_clock.merge_deltas([cd]);
+    call.global_metrics
+        .record_phase(metrics::Phase::SubMip, spent);
+    call.global_metrics.record_heur_lp(spent);
 
     let mut current = call.current_incumbent;
     let mut outcome = heur::SlotOutcome::NoSolution;

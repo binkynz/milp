@@ -136,6 +136,7 @@ pub(crate) fn solve_pure_lp(
     let _ = t_before;
     global_clock.merge_deltas([delta]);
     global_metrics.record_phase(metrics::Phase::RootLp, lp_spent);
+    global_metrics.record_node_lp(lp_spent);
 
     let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
     let raw_rc = lp.take_reduced_costs();

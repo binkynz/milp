@@ -660,6 +660,38 @@ pub struct LevelOutcome {
     pub work_units: u64,
 }
 
+/// Per-phase deterministic work-unit breakdown reported on [`Stats::phases`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhaseWork {
+    /// Initial presolve reductions, probing, and structural analysis.
+    pub presolve: u64,
+    /// Root relaxation LP solving and held-row switching.
+    pub root_lp: u64,
+    /// Root cutting-plane separation, selection, and bound fixing.
+    pub root_cuts: u64,
+    /// Root-stage primal heuristics, pre-LP race, and feasibility pump.
+    pub root_heuristics: u64,
+    /// Search-tree node LP relaxations and settlement solves.
+    pub node_lp: u64,
+    /// Strong-branching probes, pseudocost scoring, and candidate selection.
+    pub strong_branching: u64,
+    /// Tree-node cutting-plane separation and pool maintenance.
+    pub tree_cuts: u64,
+    /// Domain, symmetry, and conflict clause propagation.
+    pub propagation_conflict: u64,
+    /// Tree-stage primal heuristics.
+    pub tree_heuristics: u64,
+    /// Inline large-neighborhood search and polishing sub-MIP solves.
+    pub sub_mip: u64,
+    /// Search-tree restarts, delta sync, and lexicographic handoffs.
+    pub restart_lex_handoff: u64,
+    /// Deterministic work units spent inside heuristic LP solves.
+    pub heur_lp_work_units: u64,
+    /// Deterministic work units spent inside root and tree relaxation LP solves.
+    pub node_lp_work_units: u64,
+}
+
 /// Aggregate deterministic search metrics reported on every [`Outcome`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -681,6 +713,8 @@ pub struct Stats {
     /// Total deterministic work units expended (`1` work unit = `1,024` sub-ticks;
     /// `1,024` work units = `1` coarse tick).
     pub work_units: u64,
+    /// Per-phase deterministic work-unit breakdown across all 11 canonical search phases.
+    pub phases: PhaseWork,
 }
 
 /// Caller-supplied exact variable assignment seeded into search for feasibility checking.

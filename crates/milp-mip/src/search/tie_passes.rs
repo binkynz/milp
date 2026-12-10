@@ -124,6 +124,8 @@ pub(crate) fn resolve_optimal_face_ties(
             *req.cumulative_stats = res.cumulative_stats;
             let delta = metrics::MetricsDelta {
                 phase_sub_ticks: *res.metrics.all_phase_sub_ticks(),
+                heur_lp_sub_ticks: res.metrics.heur_lp_sub_ticks(),
+                node_lp_sub_ticks: res.metrics.node_lp_sub_ticks(),
                 nodes_processed: res.metrics.nodes_processed(),
                 lp_solves: res.metrics.lp_solves(),
                 simplex_pivots: res.metrics.simplex_pivots(),

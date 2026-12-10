@@ -59,10 +59,29 @@ impl PhaseRow {
     pub fn from_row(row: &crate::BenchRow) -> Self {
         let mut phase_pct = BTreeMap::new();
         let mut phase_raw = BTreeMap::new();
-        for name in PHASE_NAMES {
-            phase_raw.insert(name, 0);
-            phase_pct.insert(name, 0.0);
-        }
+        let (heur_lp_raw, node_lp_raw, phase_sum) = match row.phases {
+            Some(ref p) => {
+                let sum: u64 = p.phases.iter().copied().fold(0_u64, u64::saturating_add);
+                let denom = row.stats.work.max(sum);
+                for (name, &raw) in PHASE_NAMES.iter().zip(p.phases.iter()) {
+                    phase_raw.insert(*name, raw);
+                    let pct = if denom == 0 {
+                        0.0
+                    } else {
+                        (100.0 * (raw as f64) / (denom as f64)).clamp(0.0, 100.0)
+                    };
+                    phase_pct.insert(*name, pct);
+                }
+                (p.heur_lp_raw, p.node_lp_raw, sum)
+            }
+            None => {
+                for name in PHASE_NAMES {
+                    phase_raw.insert(name, 0);
+                    phase_pct.insert(name, 0.0);
+                }
+                (0, 0, 0)
+            }
+        };
 
         Self {
             suite: row.id.suite.clone(),
@@ -73,9 +92,9 @@ impl PhaseRow {
             work: row.stats.work,
             nodes: row.stats.nodes,
             wall_ms: row.stats.wall_ms,
-            heur_lp_raw: 0,
-            node_lp_raw: 0,
-            other_raw: row.stats.work,
+            heur_lp_raw,
+            node_lp_raw,
+            other_raw: row.stats.work.saturating_sub(phase_sum),
             phase_pct,
             phase_raw,
         }
