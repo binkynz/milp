@@ -1,0 +1,95 @@
+error[E0080]: evaluation panicked: work_units! requires a value in WorkUnits::MIN..=WorkUnits::MAX
+  --> $DIR/literal_macros_out_of_range.rs:3:32
+   |
+ 3 | const _A: options::WorkUnits = milp::work_units!(0);
+   |                                ^^^^^^^^^^^^^^^^^^^^ evaluation of `_A` failed inside this call
+   |
+note: inside `milp::__private::work_units`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:17:16
+   |
+   = note: in this macro invocation
+
+error[E0080]: evaluation panicked: time_limit! requires a duration in 1 ms ..= 24 h
+  --> $DIR/literal_macros_out_of_range.rs:4:32
+   |
+ 4 | const _B: options::TimeLimit = milp::time_limit!(0 ms);
+   |                                ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_B` failed inside this call
+   |
+note: inside `milp::__private::time_limit_millis`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:25:16
+   |
+   = note: in this macro invocation
+
+error[E0080]: evaluation panicked: time_limit! requires a duration in 1 ms ..= 24 h
+  --> $DIR/literal_macros_out_of_range.rs:5:32
+   |
+ 5 | const _C: options::TimeLimit = milp::time_limit!(25 h);
+   |                                ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_C` failed inside this call
+   |
+note: inside `milp::__private::time_limit_hours`
+  --> crates/milp/src/__private.rs:48:22
+note: inside `milp::__private::time_limit_secs`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:33:16
+   |
+   = note: in this macro invocation
+
+error[E0080]: evaluation panicked: proof_memory! requires a limit in 1 MiB ..= 64 GiB
+  --> $DIR/literal_macros_out_of_range.rs:6:39
+   |
+ 6 | const _D: options::ProofMemoryLimit = milp::proof_memory!(0 MiB);
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_D` failed inside this call
+   |
+note: inside `milp::__private::proof_memory_mib`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:57:16
+   |
+   = note: in this macro invocation
+
+error[E0080]: evaluation panicked: tree_memory! requires a limit in 16 MiB ..= 256 GiB
+  --> $DIR/literal_macros_out_of_range.rs:7:38
+   |
+ 7 | const _E: options::TreeMemoryLimit = milp::tree_memory!(8 MiB);
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_E` failed inside this call
+   |
+note: inside `milp::__private::tree_memory_mib`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:73:16
+   |
+   = note: in this macro invocation
+
+error[E0080]: evaluation panicked: tolerance_ratio! requires 0 <= numerator <= denominator and denominator > 0
+  --> $DIR/literal_macros_out_of_range.rs:8:37
+   |
+ 8 | const _F: options::ToleranceRatio = milp::tolerance_ratio!(3 / 2);
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_F` failed inside this call
+   |
+note: inside `milp::__private::tolerance_ratio`
+  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+   |
+62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  --> crates/milp/src/__private.rs:90:12
+   |
+   = note: in this macro invocation
+
+error: aborting due to 6 previous errors
+
+For more information about this error, try `rustc --explain E0080`.

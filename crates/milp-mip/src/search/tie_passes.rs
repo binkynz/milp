@@ -15,6 +15,7 @@ use crate::search::{coordinator, holds};
 pub(crate) struct TiePassRequest<'a> {
     pub(crate) base_problem: &'a problem::Problem,
     pub(crate) exact_holds: &'a [(problem::objective::LevelId, number::Rational)],
+    pub(crate) face_fixings: &'a [(problem::column::Id, domain::Side, i64)],
     pub(crate) current_incumbent: search::IncumbentRecord,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) execution: &'a exec::Execution,
@@ -64,7 +65,25 @@ pub(crate) fn resolve_optimal_face_ties(
     }
 
     let mut held_prob_clone = holds::LexWorkingClone::new(req.base_problem.clone(), req.mip_policy);
-    held_prob_clone.tighten_holds(&face_holds, lex_pol)?;
+    let mut tie_clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        req.mip_policy.execution.family_weights(),
+    );
+    let tie_lvl = req
+        .base_problem
+        .objectives()
+        .levels()
+        .last()
+        .map_or_else(|| problem::objective::LevelId::new(0), |(id, _)| id);
+    if !held_prob_clone.tighten_holds_with_fixings(
+        &face_holds,
+        req.face_fixings,
+        tie_lvl,
+        lex_pol,
+        &mut tie_clk,
+    )? {
+        return Ok((working_face, None));
+    }
     let mut face_problem = held_prob_clone.current_problem;
     let mut best_rank = working_rank;
 

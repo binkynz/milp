@@ -1,0 +1,75 @@
+error[E0603]: tuple struct constructor `Var` is private
+ --> $DIR/opaque_handles_locked.rs:4:21
+  |
+4 |     let _v = model::Var(0);
+  |                     ^^^ private tuple struct constructor
+  |
+ --> crates/milp/src/model.rs:35:15
+  |
+  = note: a constructor is private if any of the fields is private
+note: the tuple struct constructor `Var` is defined here
+ --> crates/milp/src/model.rs:35:0
+
+error[E0603]: tuple struct constructor `Constraint` is private
+ --> $DIR/opaque_handles_locked.rs:5:21
+  |
+5 |     let _c = model::Constraint(0);
+  |                     ^^^^^^^^^^ private tuple struct constructor
+  |
+ --> crates/milp/src/model.rs:71:22
+  |
+  = note: a constructor is private if any of the fields is private
+note: the tuple struct constructor `Constraint` is defined here
+ --> crates/milp/src/model.rs:71:0
+
+error[E0603]: tuple struct constructor `LevelId` is private
+ --> $DIR/opaque_handles_locked.rs:6:21
+  |
+6 |     let _l = model::LevelId(0);
+  |                     ^^^^^^^ private tuple struct constructor
+  |
+ --> crates/milp/src/model.rs:87:19
+  |
+  = note: a constructor is private if any of the fields is private
+note: the tuple struct constructor `LevelId` is defined here
+ --> crates/milp/src/model.rs:87:0
+
+error[E0603]: tuple struct constructor `Var` is private
+ --> $DIR/opaque_handles_locked.rs:7:19
+  |
+7 |     let _lv = lp::Var(0);
+  |                   ^^^ private tuple struct constructor
+  |
+ --> crates/milp/src/lp.rs:28:15
+  |
+  = note: a constructor is private if any of the fields is private
+note: the tuple struct constructor `Var` is defined here
+ --> crates/milp/src/lp.rs:28:0
+
+error[E0603]: tuple struct constructor `Row` is private
+ --> $DIR/opaque_handles_locked.rs:8:19
+  |
+8 |     let _lr = lp::Row(0);
+  |                   ^^^ private tuple struct constructor
+  |
+ --> crates/milp/src/lp.rs:44:15
+  |
+  = note: a constructor is private if any of the fields is private
+note: the tuple struct constructor `Row` is defined here
+ --> crates/milp/src/lp.rs:44:0
+
+error[E0616]: field `at` of struct `InvariantError` is private
+  --> $DIR/opaque_handles_locked.rs:12:15
+   |
+12 |     let _ = e.at;
+   |               ^^ private field
+   |
+help: a method `at` also exists, call it with parentheses
+   |
+12 |     let _ = e.at();
+   |                 ++
+
+error: aborting due to 6 previous errors
+
+Some errors have detailed explanations: E0603, E0616.
+For more information about an error, try `rustc --explain E0603`.

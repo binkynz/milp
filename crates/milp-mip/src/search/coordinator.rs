@@ -12,7 +12,7 @@ use crate::heur;
 use crate::kernel::{conflict, metrics};
 use crate::lp_bridge::basis;
 use crate::policy;
-use crate::presolve::record as presolve_record;
+use crate::presolve::{postsolve, record as presolve_record};
 use crate::search;
 use crate::search::{barrier, commit, epoch, holds, pure_lp, restart, root};
 use crate::symmetry::{self, graph as sym_graph};
@@ -46,6 +46,8 @@ pub(crate) struct SingleLevelResult {
     pub(crate) vipr_status: cert::ViprStatus,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_proof: Option<cert::EmittedProof>,
+    pub(crate) root_postsolve: Option<Arc<postsolve::Postsolve>>,
+    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
 }
 
 /// Runs presolve, pure-LP fast path, Node 0 root stage, epoch B&C loop, restarts, and optional
@@ -125,6 +127,8 @@ pub(crate) fn solve_single_level(
             vipr_status: cert::ViprStatus::NotRequested,
             #[cfg(feature = "vipr")]
             vipr_proof: None,
+            root_postsolve: Some(Arc::new(postsolve::Postsolve::identity())),
+            root_reduced_costs: lp_res.reduced_costs,
         });
     }
 
@@ -193,6 +197,8 @@ pub(crate) fn solve_single_level(
                 vipr_status,
                 #[cfg(feature = "vipr")]
                 vipr_proof,
+                root_postsolve: None,
+                root_reduced_costs: None,
             });
         }
         presolve_record::Outcome::Reduced(reduced) => restart::build_level_ctx(
@@ -245,9 +251,35 @@ pub(crate) fn solve_single_level(
         }
     }
 
+    let initial_postsolve = Arc::clone(&level_ctx.problems.postsolve);
     let mut ctx_arc = Arc::new(level_ctx);
     let mut fixings_table = reduced_costs::GlobalFixingTable::new();
-    let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
+    if ctx_arc.problems.postsolve.is_identity() {
+        let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
+    } else {
+        input.clone_state.carried_cuts = pool::CutPool::with_capacity(
+            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+        );
+        input.clone_state.carried_basis = None;
+        if let Some(fates) = ctx_arc.problems.postsolve.column_fates() {
+            let mapped: Vec<_> = input
+                .clone_state
+                .carried_fixings
+                .iter()
+                .filter_map(|fix| {
+                    let &postsolve::Fate::Kept(red_col) = fates.get(fix.column.slot())? else {
+                        return None;
+                    };
+                    (ctx_arc.problems.postsolve.unmerged_original_column(red_col)
+                        == Some(fix.column))
+                    .then(|| {
+                        reduced_costs::GlobalFixing::new(red_col, fix.side, fix.value, fix.validity)
+                    })
+                })
+                .collect();
+            let _ = fixings_table.merge_fixings(&mapped);
+        }
+    }
 
     let initial_incumbent = commit::verify_carried_or_warm_incumbent(
         &ctx_arc,
@@ -310,6 +342,8 @@ pub(crate) fn solve_single_level(
             },
             #[cfg(feature = "vipr")]
             vipr_proof: None,
+            root_postsolve: Some(Arc::clone(&initial_postsolve)),
+            root_reduced_costs: None,
         });
     }
 
@@ -339,6 +373,7 @@ pub(crate) fn solve_single_level(
         root_primals,
         root_lb,
         root_inc,
+        root_reduced_costs,
         should_restart_root,
         zero_root_flags,
     ) = match root_out {
@@ -404,11 +439,14 @@ pub(crate) fn solve_single_level(
                 },
                 #[cfg(feature = "vipr")]
                 vipr_proof: None,
+                root_postsolve: None,
+                root_reduced_costs: None,
             });
         }
         root::RootStageOutcome::Optimal {
             incumbent,
             dual_bound,
+            root_reduced_costs,
         } => {
             let final_inc = commit::maybe_run_polish(commit::PolishCallContext {
                 ctx: &ctx_arc,
@@ -475,12 +513,15 @@ pub(crate) fn solve_single_level(
                 vipr_status,
                 #[cfg(feature = "vipr")]
                 vipr_proof,
+                root_postsolve: Some(initial_postsolve),
+                root_reduced_costs,
             });
         }
         root::RootStageOutcome::Stopped {
             reason,
             best_dual_bound,
             incumbent,
+            root_reduced_costs,
         } => {
             let merged_inc = commit::merge_inc(initial_incumbent, incumbent);
             let sol_count = u32::from(merged_inc.is_some());
@@ -583,6 +624,8 @@ pub(crate) fn solve_single_level(
                 vipr_status,
                 #[cfg(feature = "vipr")]
                 vipr_proof,
+                root_postsolve: gap_closed.then_some(initial_postsolve),
+                root_reduced_costs: if gap_closed { root_reduced_costs } else { None },
             });
         }
         root::RootStageOutcome::ReadyForTree(ready) => (
@@ -591,6 +634,7 @@ pub(crate) fn solve_single_level(
             ready.root_primals,
             ready.best_dual_bound,
             ready.incumbent,
+            ready.root_reduced_costs,
             ready.should_restart_root,
             ready.zero_root_flags,
         ),
@@ -818,6 +862,8 @@ pub(crate) fn solve_single_level(
             active_level,
             mip_policy,
             root_basis,
+            root_postsolve: Some(initial_postsolve),
+            root_reduced_costs,
             proved_infeasible: proved_infeasible_during_search,
             stop_reason: stop_reason_opt,
             #[cfg(not(feature = "vipr"))]

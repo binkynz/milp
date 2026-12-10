@@ -182,6 +182,7 @@ pub fn run_instance(
     let cancel = exec::CancelToken::new();
     let lp_opts = lp::LpOptions::new()
         .with_pivot_limit(NETLIB_PIVOT_BUDGET)
+        .with_presolve(lp::LpPresolve::Auto)
         .with_cancel(cancel.clone());
 
     let timed = runner::run_with_timeout(timeout, &cancel, || solver.solve_with(&lp_opts));

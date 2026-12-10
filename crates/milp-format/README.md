@@ -2,13 +2,11 @@
 
 Internal workspace crate of `milp`; depend on `milp` directly.
 
-Provides an exact decimal-preserving MPS reader, writer, deterministic `PermuteSeed` permutation,
-`milp_core::raw::RawModel` conversion, and direct `milp_core::problem::Problem` IR lowering
-(preserving `INDICATORS` as native `Indicator` and binary `SOS` `S1` sets as `Cardinality`)
-(`mps`), exact rational `.sol`, `.sol.gz`, and `.json` primal solution codecs (`sol`), and
-optional VIPR 1.0 certificate formatting, `milp_core::proof::vipr::ProofDag` export, SHA-256
-hashing, and exact verification behind the `vipr` feature (`vipr`). Independent of `milp-simplex`,
-`milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
+Provides an exact decimal-preserving `.mps` / `.mps.gz` reader, writer, deterministic `PermuteSeed`
+permuter, `RawModel` converter, and direct `Problem` IR lowering (`mps`, preserving `INDICATORS` as
+native `Indicator` and binary `SOS` `S1` sets as `Cardinality`), exact rational `.sol`/`.json`
+codecs (`sol`), and optional VIPR 1.0 certificate formatting, `ProofDag` export, SHA-256 hashing,
+and exact verification (`vipr` feature). Independent of `milp-simplex` and `milp-mip`.
 
 ## Example
 
@@ -29,10 +27,6 @@ RHS
 ENDATA
 ";
     let parsed = mps::Mps::parse(text)?;
-    let raw_model = mps::to_raw(&parsed)?;
-    assert_eq!(raw_model.columns.len(), 1);
-    assert_eq!(raw_model.rows.len(), 1);
-
     let problem = mps::to_problem(&parsed)?;
     assert_eq!(problem.columns().len(), 1);
     assert_eq!(problem.constraints().linear_count(), 1);

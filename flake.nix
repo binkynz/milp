@@ -112,7 +112,7 @@
           doInstallCargoArtifacts = false;
           nativeBuildInputs = [ pkgs.cargo-nextest ];
           buildPhaseCargoCommand = ''
-            for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+            for crate in milp-exact milp-core milp-simplex milp-format milp-mip milp; do
               cargo nextest run --profile ci --cargo-profile ci -p "$crate" --locked
             done
           '';
@@ -127,16 +127,15 @@
             test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
             ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-testkit)\b'
             ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-testkit)\b'
-            ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-presolve|milp-cuts|milp-mip|milp-testkit)\b'
-            ! cargo tree -p milp-presolve -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
+            ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-mip|milp-testkit)\b'
             ! cargo tree -p milp-mip -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
             ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
             ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
             ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-            ! cargo tree --workspace --locked | grep -Eq '\bmilp-search\b'
+            ! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
             ! cargo tree \
-              -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp \
-              -p milp-presolve -p milp-cuts -p milp-mip -p milp \
+              -p milp-exact -p milp-core -p milp-simplex -p milp-format \
+              -p milp-mip -p milp \
               -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
           '';
         });

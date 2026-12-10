@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{domain, problem, space};
+use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
 use crate::branch::{pseudocost, reduced_costs};
@@ -11,6 +11,7 @@ use crate::kernel::conflict;
 use crate::lp_bridge::basis;
 use crate::policy;
 use crate::search;
+use crate::search::holds_apply;
 
 /// Internal enforcement status recorded for one completed lexicographic level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -165,6 +166,12 @@ impl HoldTable {
         });
     }
 
+    /// Returns `true` if any lexicographic hold was dropped due to unsettled stop.
+    #[must_use]
+    pub(crate) const fn has_dropped(&self) -> bool {
+        self.first_dropped_slot.is_some()
+    }
+
     /// Returns whether a derivation tagged with `validity` remains valid at `active_level`
     /// without relying on any dropped hold.
     pub(crate) fn is_validity_active_at(
@@ -194,27 +201,6 @@ impl HoldTable {
                         .is_none_or(|drop_idx| held_lvl.slot() < drop_idx)
             }
         }
-    }
-
-    /// Collects all active `space::hold::Hold` caps for component `comp_idx` strictly before `up_to`.
-    pub(crate) fn active_holds_for_component(
-        &self,
-        comp_idx: usize,
-        up_to: usize,
-    ) -> Vec<space::hold::Hold> {
-        let mut out = Vec::new();
-        for entry in self.entries.iter().take(up_to) {
-            if matches!(entry.kind, HoldKind::Exact | HoldKind::Relative)
-                && let Some(lim) = entry.limits.get(comp_idx)
-            {
-                out.push(space::hold::Hold::new(
-                    entry.level,
-                    rational_to_core_value(lim),
-                ));
-            }
-        }
-
-        out
     }
 
     /// Collects exact rational hold pairs `(LevelId, Rational)` for `comp_idx`.
@@ -285,26 +271,37 @@ impl LexWorkingClone {
         }
     }
 
-    /// Applies settled exact/relative `holds` cleanly onto the persistent working formulation
-    /// when `lex_policy.persistent_working_clone` is enabled, or rebuilds cleanly from
-    /// `base_problem`.
-    pub(crate) fn tighten_holds(
+    /// Applies settled exact/relative `holds` and optional optimal-face `fixings` cleanly onto
+    /// the persistent working formulation when `lex_policy.persistent_working_clone` is enabled,
+    /// or rebuilds cleanly from `base_problem`.
+    ///
+    /// Returns `Ok(true)` when consistent or `Ok(false)` if holds/fixings prove infeasibility.
+    pub(crate) fn tighten_holds_with_fixings(
         &mut self,
         holds: &[(problem::objective::LevelId, number::Rational)],
+        face_fixings: &[(problem::column::Id, domain::Side, i64)],
+        active_level: problem::objective::LevelId,
         lex_policy: &policy::LexHoldPolicy,
-    ) -> Result<(), search::SearchError> {
+        clock: &mut clock::DetClock,
+    ) -> Result<bool, search::SearchError> {
         let source = if lex_policy.persistent_working_clone.is_on() {
             &self.current_problem
         } else {
             &self.base_problem
         };
-        let mut rebuilt = rebuild_with_held_rows(source, holds)?;
-        if lex_policy.persistent_working_clone.is_on() {
-            let _ = &mut rebuilt;
+        match holds_apply::apply_exact_holds_and_face_fixings(
+            source,
+            holds,
+            face_fixings,
+            active_level,
+            clock,
+        )? {
+            holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
+                self.current_problem = *rebuilt;
+                Ok(true)
+            }
+            holds_apply::HoldApplyOutcome::Infeasible => Ok(false),
         }
-        self.current_problem = rebuilt;
-
-        Ok(())
     }
 
     /// Filters and carries valid basis, cuts, clauses, pseudocosts, fixings, and incumbent across a
@@ -449,82 +446,6 @@ fn ceil_rational_to_i128(r: &number::Rational) -> Option<i128> {
         return Some(w);
     }
     r.ceil_bigint().to_string().parse::<i128>().ok()
-}
-
-fn rebuild_with_held_rows(
-    source: &problem::Problem,
-    holds: &[(problem::objective::LevelId, number::Rational)],
-) -> Result<problem::Problem, search::SearchError> {
-    if holds.is_empty() {
-        return Ok(source.clone());
-    }
-    let cols = source.columns().iter().map(|(_, c)| *c).collect();
-    let mut constraints: Vec<problem::constraint::Constraint> = source
-        .constraints()
-        .iter()
-        .map(|(_, c)| c.clone())
-        .collect();
-
-    for &(lvl_id, ref limit) in holds {
-        let Some(listed) = source.objectives().level(lvl_id) else {
-            continue;
-        };
-        let Some(obj) = source.objectives().objective(listed.objective()) else {
-            continue;
-        };
-        let ceil_val = ceil_rational_to_i128(limit).ok_or_else(|| search::SearchError::Model {
-            detail: "held level limit exceeds i128 range".to_owned(),
-        })?;
-        let rhs =
-            ceil_val
-                .checked_sub(listed.offset())
-                .ok_or_else(|| search::SearchError::Model {
-                    detail: "held level offset overflow".to_owned(),
-                })?;
-        let rhs_i64 = i64::try_from(rhs).map_err(|_| search::SearchError::Model {
-            detail: "held level RHS exceeds i64 range".to_owned(),
-        })?;
-        let terms = obj.terms().to_vec();
-        if terms.is_empty() {
-            if rhs_i64 < 0 {
-                return Err(search::SearchError::Verify {
-                    detail: "empty held objective violated".to_owned(),
-                });
-            }
-            continue;
-        }
-        let lin = problem::constraint::LinearConstraint::new(terms, domain::Range::AtMost(rhs_i64));
-        constraints.push(problem::constraint::Constraint::linear(
-            lin,
-            problem::constraint::Origin::Level(lvl_id),
-        ));
-    }
-
-    let base = problem::Problem::new(
-        problem::column::Columns::new(cols),
-        problem::constraint::Constraints::new(constraints),
-        source.objectives().clone(),
-        source.tie().clone(),
-        source.priorities().clone(),
-        source.annotations().clone(),
-    );
-    let keyed = base
-        .keyed(source.keys().clone())
-        .map_err(|err| search::SearchError::Model {
-            detail: err.to_string(),
-        })?;
-    let with_fam = keyed
-        .with_families(source.families().clone())
-        .map_err(|err| search::SearchError::Model {
-            detail: err.to_string(),
-        })?;
-    let built = if let Some(rescale) = source.rescale() {
-        with_fam.with_rescale(rescale.clone())
-    } else {
-        with_fam
-    };
-
-    Ok(built)
 }
 
 #[cfg(test)]

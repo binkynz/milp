@@ -280,7 +280,7 @@ fn solve_lp_mps(
         Err(err) => return Err(crate::CliError::Solve(err.to_string())),
     };
 
-    let mut lp_opts = lp::LpOptions::new();
+    let mut lp_opts = lp::LpOptions::new().with_presolve(lp::LpPresolve::Auto);
     lp_opts.seed = args.seed;
     if let options::Budget::Work(units) = facade_opts.budget {
         lp_opts = lp_opts.with_work_limit(units);

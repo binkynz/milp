@@ -381,11 +381,11 @@ fn select_pivot_formula(
         // Column `slot` is implied free iff bounds derived from THIS equality row over the
         // other terms fit INSIDE `[lo_slot, hi_slot]`! Wait: for free or wide-bounded columns
         // where substituting never relaxes box constraints!
-        if !pivot_implied_free(ws, slot, a_k, rhs_eq, terms) {
+        if !pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int) {
             continue;
         }
 
-        let Some(formula) = build_formula(slot, a_k, rhs_eq, terms, is_int) else {
+        let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int) else {
             continue;
         };
         let scaled = formula.denom > 1;
@@ -407,6 +407,7 @@ fn pivot_implied_free(
     a_k: i64,
     rhs_eq: i128,
     terms: &[(u32, i64)],
+    pivot_is_int: bool,
 ) -> bool {
     let idx = slot as usize;
     let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
@@ -425,52 +426,98 @@ fn pivot_implied_free(
 
     let (num_min, num_max, open_min, open_max) = if a > 0 {
         (
-            rhs_eq.saturating_sub(rest_span.most),
-            rhs_eq.saturating_sub(rest_span.least),
+            rhs_eq.checked_sub(rest_span.most),
+            rhs_eq.checked_sub(rest_span.least),
             rest_span.open_most > 0,
             rest_span.open_least > 0,
         )
     } else {
         (
-            rhs_eq.saturating_sub(rest_span.least),
-            rhs_eq.saturating_sub(rest_span.most),
+            rhs_eq.checked_sub(rest_span.least),
+            rhs_eq.checked_sub(rest_span.most),
             rest_span.open_least > 0,
             rest_span.open_most > 0,
         )
     };
+    let (Some(num_min), Some(num_max)) = (num_min, num_max) else {
+        return false;
+    };
+
+    let rest_all_int = rest.iter().all(|&(s, c)| {
+        c == 0
+            || ws
+                .kinds
+                .get(s as usize)
+                .copied()
+                .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
+    });
 
     let lo_ok = if o.lower_open {
         true
     } else if open_min {
         false
-    } else {
+    } else if pivot_is_int && rest_all_int {
         let Some(imp_lo) = math::RowMath::ceil_div(num_min, a) else {
             return false;
         };
         imp_lo >= i128::from(b.lower())
+    } else {
+        // For continuous pivots (or mixed integer/continuous rows), `num / a >= b.lower()` must
+        // hold without integer rounding (`ceil_div` would falsely accept e.g. `-0.5 >= 0`).
+        let Some(prod_lo) = a.checked_mul(i128::from(b.lower())) else {
+            return false;
+        };
+        if a > 0 {
+            num_min >= prod_lo
+        } else {
+            num_min <= prod_lo
+        }
     };
 
     let hi_ok = if o.upper_open {
         true
     } else if open_max {
         false
-    } else {
+    } else if pivot_is_int && rest_all_int {
         let Some(imp_hi) = math::RowMath::floor_div(num_max, a) else {
             return false;
         };
         imp_hi <= i128::from(b.upper())
+    } else {
+        let Some(prod_hi) = a.checked_mul(i128::from(b.upper())) else {
+            return false;
+        };
+        if a > 0 {
+            num_max <= prod_hi
+        } else {
+            num_max >= prod_hi
+        }
     };
 
     lo_ok && hi_ok
 }
 
 fn build_formula(
+    ws: &working::Working,
     pivot: u32,
     a_k: i64,
     rhs_eq: i128,
     terms: &[(u32, i64)],
     pivot_is_int: bool,
 ) -> Option<working::Formula> {
+    if pivot_is_int
+        && terms.iter().any(|&(s, c)| {
+            s != pivot
+                && c != 0
+                && ws
+                    .kinds
+                    .get(s as usize)
+                    .copied()
+                    .is_some_and(|k| !matches!(k, problem::column::Integrality::Integer))
+        })
+    {
+        return None;
+    }
     let a = i128::from(a_k);
     let (denom_abs, rhs_num, negate_others) = if a > 0 {
         (a.unsigned_abs(), rhs_eq, true)
@@ -716,6 +763,8 @@ fn apply_formula_substitution(
             });
         }
     }
+    ws.transforms
+        .push(working::Transform::Substitute(formula.clone()));
     ws.substitutions.push(formula);
 
     Ok(true)
@@ -851,11 +900,13 @@ pub fn merge_parallel_cols(
                 *elim = true;
                 ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
             }
-            ws.merges.push(working::ParallelMerge {
+            let merge = working::ParallelMerge {
                 absorbed,
                 rep,
                 upper,
-            });
+            };
+            ws.merges.push(merge);
+            ws.transforms.push(working::Transform::Merge(merge));
             ws.records.push(record::Record::ColumnsMerged {
                 into: problem::column::Id::new(rep),
                 absorbed: problem::column::Id::new(absorbed),

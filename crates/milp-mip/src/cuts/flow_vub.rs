@@ -45,19 +45,198 @@ impl VarBoundsIndex {
     ) -> Option<Self> {
         let mut raw: BTreeMap<(column::Id, structure::BinaryLiteral), VarBoundLink> =
             BTreeMap::new();
-        *work = work.saturating_add(u64::try_from(bases.len()).unwrap_or(0));
+        let build_budget = u64::try_from(u128::from(env.control.budget) * 3 / 5)
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let active_vubs = &env.model.structure.vubs;
+        let has_struct_vubs = separate::iter_all_vubs(env.model.problem, active_vubs)
+            .next()
+            .is_some();
+        let has_struct_imps = !env.model.structure.implications.edges().is_empty();
+        let base_vub_budget = if !has_struct_vubs && !has_struct_imps {
+            build_budget
+        } else {
+            u64::try_from(u128::from(build_budget) * 3 / 5)
+                .unwrap_or(u64::MAX)
+                .max(1)
+        };
+        let vub_budget = if !has_struct_imps {
+            build_budget
+        } else {
+            u64::try_from(u128::from(build_budget) * 4 / 5)
+                .unwrap_or(u64::MAX)
+                .max(base_vub_budget)
+        };
+        let imp_budget = build_budget;
         let base_lookup =
             separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
 
-        // 1. Structure VUB entries (`var <= factor * bin + offset`).
-        for vub in separate::iter_all_vubs(env.model.problem, &env.model.structure.vubs) {
+        // 1. Prioritized two-variable base rows (`a_x * x + a_b * b <= rhs`) first so tight
+        //    VUB/VLB premises are indexed even inside small tree-node separation budgets.
+        let mut non_pair_skipped = 0_usize;
+        let mut pair_seen = 0_usize;
+        for base in bases {
             if env.is_cancelled() {
                 return None;
             }
-            if *work >= env.control.budget {
+            if *work >= base_vub_budget {
                 break;
             }
-            *work = work.saturating_add(2);
+            if base.derivation.len() != 2 {
+                non_pair_skipped = non_pair_skipped.saturating_add(1);
+                if non_pair_skipped.is_multiple_of(32) {
+                    *work = work.saturating_add(1);
+                }
+                continue;
+            }
+            pair_seen = pair_seen.saturating_add(1);
+            if pair_seen % 8 == 1 {
+                *work = work.saturating_add(1);
+            }
+            let mut it = base.derivation.terms();
+            let (Some((c0, a0)), Some((c1, a1))) = (it.next(), it.next()) else {
+                continue;
+            };
+            let b0 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
+            let b1 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
+            let pairs = match (b0, b1) {
+                (true, false) => [(c0, a0, c1, a1)].into_iter().take(1).collect::<Vec<_>>(),
+                (false, true) => [(c1, a1, c0, a0)].into_iter().take(1).collect::<Vec<_>>(),
+                (true, true) => vec![(c0, a0, c1, a1), (c1, a1, c0, a0)],
+                (false, false) => continue,
+            };
+            let rhs = base.derivation.upper();
+            for (bin, a_bin, var, a_var) in pairs {
+                if a_var == 0 || a_bin == 0 {
+                    continue;
+                }
+                let Some(scale_i128) = a_var.checked_abs() else {
+                    continue;
+                };
+                let Some(rows) = separate::scale_vub_rows(&base.rows, scale_i128) else {
+                    continue;
+                };
+                let mut scope = base.validity;
+                let mut cols = Vec::new();
+                if !separate::is_global_binary_column(env.model.problem, bin) {
+                    let Some(joined) =
+                        separate::join_validity(scope, env.scope.validity, env.scope.lineage)
+                    else {
+                        continue;
+                    };
+                    scope = joined;
+                    separate::push_local_binary_premises(
+                        env.model.problem,
+                        bin,
+                        false,
+                        1,
+                        &mut cols,
+                    );
+                }
+                if a_var > 0 && rhs % a_var == 0 && a_bin % a_var == 0 {
+                    if let (Some(factor), Some(offset)) = (
+                        a_bin.checked_neg().and_then(|n| n.checked_div(a_var)),
+                        rhs.checked_div(a_var),
+                    ) {
+                        if factor > 0
+                            && let Some(u1) = offset.checked_add(factor)
+                        {
+                            let lit =
+                                structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One);
+                            record_vub(
+                                &mut raw,
+                                env,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: offset,
+                                    hi: u1,
+                                    scope,
+                                    rows: rows.clone(),
+                                    cols: cols.clone(),
+                                },
+                            );
+                        } else if factor < 0
+                            && let Some(u0) = offset.checked_add(factor)
+                        {
+                            let lit =
+                                structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero);
+                            record_vub(
+                                &mut raw,
+                                env,
+                                BoundRecord {
+                                    col: var,
+                                    lit,
+                                    lo: u0,
+                                    hi: offset,
+                                    scope,
+                                    rows: rows.clone(),
+                                    cols: cols.clone(),
+                                },
+                            );
+                        }
+                    }
+                } else if a_var < 0
+                    && let Some(abs_var) = a_var.checked_neg()
+                    && rhs % abs_var == 0
+                    && a_bin % abs_var == 0
+                    && let (Some(factor), Some(offset)) = (
+                        a_bin.checked_div(abs_var),
+                        rhs.checked_div(abs_var).and_then(i128::checked_neg),
+                    )
+                {
+                    if factor > 0
+                        && let Some(l1) = offset.checked_add(factor)
+                    {
+                        let lit =
+                            structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One);
+                        record_vlb(
+                            &mut raw,
+                            env,
+                            BoundRecord {
+                                col: var,
+                                lit,
+                                lo: offset,
+                                hi: l1,
+                                scope,
+                                rows,
+                                cols,
+                            },
+                        );
+                    } else if factor < 0
+                        && let Some(l0) = offset.checked_add(factor)
+                    {
+                        let lit =
+                            structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero);
+                        record_vlb(
+                            &mut raw,
+                            env,
+                            BoundRecord {
+                                col: var,
+                                lit,
+                                lo: l0,
+                                hi: offset,
+                                scope,
+                                rows,
+                                cols,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Structure VUB entries (`var <= factor * bin + offset`).
+        for (idx, vub) in separate::iter_all_vubs(env.model.problem, active_vubs).enumerate() {
+            if env.is_cancelled() {
+                return None;
+            }
+            if *work >= vub_budget {
+                break;
+            }
+            if idx % 4 == 0 {
+                *work = work.saturating_add(1);
+            }
             if !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
                 || !separate::is_binary_column(
                     env.model.problem,
@@ -131,15 +310,17 @@ impl VarBoundsIndex {
             }
         }
 
-        // 2. Structure binary-to-bound implications.
-        for edge in env.model.structure.implications.edges() {
+        // 3. Structure binary-to-bound implications.
+        for (idx, edge) in env.model.structure.implications.edges().iter().enumerate() {
             if env.is_cancelled() {
                 return None;
             }
-            if *work >= env.control.budget {
+            if *work >= imp_budget {
                 break;
             }
-            *work = work.saturating_add(2);
+            if idx % 4 == 0 {
+                *work = work.saturating_add(1);
+            }
             if edge.trigger.column == edge.implied.column
                 || !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
                 || !separate::is_binary_column(
@@ -280,151 +461,6 @@ impl VarBoundsIndex {
                                 },
                             );
                         }
-                    }
-                }
-            }
-        }
-
-        // 3. Two-variable base rows (`a_x * x + a_b * b <= rhs`) for exact VUBs and VLBs.
-        for base in bases {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= env.control.budget {
-                break;
-            }
-            *work = work.saturating_add(1);
-            if base.derivation.len() != 2 {
-                continue;
-            }
-            let mut it = base.derivation.terms();
-            let (Some((c0, a0)), Some((c1, a1))) = (it.next(), it.next()) else {
-                continue;
-            };
-            let b0 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
-            let b1 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
-            let pairs = match (b0, b1) {
-                (true, false) => [(c0, a0, c1, a1)].into_iter().take(1).collect::<Vec<_>>(),
-                (false, true) => [(c1, a1, c0, a0)].into_iter().take(1).collect::<Vec<_>>(),
-                (true, true) => vec![(c0, a0, c1, a1), (c1, a1, c0, a0)],
-                (false, false) => continue,
-            };
-            let rhs = base.derivation.upper();
-            for (bin, a_bin, var, a_var) in pairs {
-                if a_var == 0 || a_bin == 0 {
-                    continue;
-                }
-                let Some(scale_i128) = a_var.checked_abs() else {
-                    continue;
-                };
-                let Some(rows) = separate::scale_vub_rows(&base.rows, scale_i128) else {
-                    continue;
-                };
-                let mut scope = base.validity;
-                let mut cols = Vec::new();
-                if !separate::is_global_binary_column(env.model.problem, bin) {
-                    let Some(joined) =
-                        separate::join_validity(scope, env.scope.validity, env.scope.lineage)
-                    else {
-                        continue;
-                    };
-                    scope = joined;
-                    separate::push_local_binary_premises(
-                        env.model.problem,
-                        bin,
-                        false,
-                        1,
-                        &mut cols,
-                    );
-                }
-                if a_var > 0 && rhs % a_var == 0 && a_bin % a_var == 0 {
-                    if let (Some(factor), Some(offset)) = (
-                        a_bin.checked_neg().and_then(|n| n.checked_div(a_var)),
-                        rhs.checked_div(a_var),
-                    ) {
-                        if factor > 0
-                            && let Some(u1) = offset.checked_add(factor)
-                        {
-                            let lit =
-                                structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One);
-                            record_vub(
-                                &mut raw,
-                                env,
-                                BoundRecord {
-                                    col: var,
-                                    lit,
-                                    lo: offset,
-                                    hi: u1,
-                                    scope,
-                                    rows: rows.clone(),
-                                    cols: cols.clone(),
-                                },
-                            );
-                        } else if factor < 0
-                            && let Some(u0) = offset.checked_add(factor)
-                        {
-                            let lit =
-                                structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero);
-                            record_vub(
-                                &mut raw,
-                                env,
-                                BoundRecord {
-                                    col: var,
-                                    lit,
-                                    lo: u0,
-                                    hi: offset,
-                                    scope,
-                                    rows: rows.clone(),
-                                    cols: cols.clone(),
-                                },
-                            );
-                        }
-                    }
-                } else if a_var < 0
-                    && let Some(abs_var) = a_var.checked_neg()
-                    && rhs % abs_var == 0
-                    && a_bin % abs_var == 0
-                    && let (Some(factor), Some(offset)) = (
-                        a_bin.checked_div(abs_var),
-                        rhs.checked_div(abs_var).and_then(i128::checked_neg),
-                    )
-                {
-                    if factor > 0
-                        && let Some(l1) = offset.checked_add(factor)
-                    {
-                        let lit =
-                            structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One);
-                        record_vlb(
-                            &mut raw,
-                            env,
-                            BoundRecord {
-                                col: var,
-                                lit,
-                                lo: offset,
-                                hi: l1,
-                                scope,
-                                rows,
-                                cols,
-                            },
-                        );
-                    } else if factor < 0
-                        && let Some(l0) = offset.checked_add(factor)
-                    {
-                        let lit =
-                            structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero);
-                        record_vlb(
-                            &mut raw,
-                            env,
-                            BoundRecord {
-                                col: var,
-                                lit,
-                                lo: l0,
-                                hi: offset,
-                                scope,
-                                rows,
-                                cols,
-                            },
-                        );
                     }
                 }
             }

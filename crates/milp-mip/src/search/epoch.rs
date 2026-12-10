@@ -49,6 +49,13 @@ pub(crate) struct EpochPlanInput<'a> {
 /// `Metrics`, `HeuristicLedger`, `MipPolicy`), assigning at most one task per worker slot in
 /// canonical `WorkerId` order.
 pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
+    input
+        .frontier
+        .set_incumbent_present(if input.best_incumbent.is_some() {
+            policy::Switch::On
+        } else {
+            policy::Switch::Off
+        });
     let workers = input.num_workers.max(1);
     let mut assignments = Vec::with_capacity(workers);
     let epoch_budget = input

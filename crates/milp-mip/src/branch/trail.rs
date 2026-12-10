@@ -324,12 +324,22 @@ impl BranchTrail {
 
     /// Synchronizes metadata for newly pushed entries on `self.inner` (e.g., after kernel propagation).
     pub fn sync_propagated_entries_from(&mut self, start_entry_idx: usize, origin: BoxOrigin) {
+        self.sync_propagated_entries_with_taint(start_entry_idx, origin, false);
+    }
+
+    /// Synchronizes metadata and symmetry-taint tracking for newly pushed entries on `self.inner`.
+    pub fn sync_propagated_entries_with_taint(
+        &mut self,
+        start_entry_idx: usize,
+        origin: BoxOrigin,
+        sym_taint: bool,
+    ) {
         let entries_len = self.inner.len();
         for idx in start_entry_idx..entries_len {
             let Some(entry) = self.inner.entries().get(idx).copied() else {
                 continue;
             };
-            self.record_side_meta(entry.column, entry.side, origin, false);
+            self.record_side_meta(entry.column, entry.side, origin, sym_taint);
         }
     }
 

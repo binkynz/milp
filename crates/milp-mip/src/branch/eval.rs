@@ -238,24 +238,35 @@ pub fn run_node_cut_round(
 
     for sref in &round_out.pool_hits {
         if let Some(entry) = cut_pool.entry(sref.row_ref) {
-            lp.append_integer_row(entry.cut.terms(), domain::Range::AtMost(entry.cut.upper()))
-                .map_err(branch::BranchError::Session)?;
-            cut_pool.mark_active(sref.row_ref);
-            out.applied_cut_refs.push(sref.row_ref);
-            round_applied_any = true;
+            match lp.append_integer_row(entry.cut.terms(), domain::Range::AtMost(entry.cut.upper()))
+            {
+                Ok(_) => {
+                    cut_pool.mark_active(sref.row_ref);
+                    out.applied_cut_refs.push(sref.row_ref);
+                    round_applied_any = true;
+                }
+                Err(session::SessionError::CutRejected) => {}
+                Err(err) => return Err(branch::BranchError::Session(err)),
+            }
         }
     }
+    let mut newly_applied = 0_u64;
     for (sref, acut) in round_out.pool_refs.iter().zip(round_out.accepted.iter()) {
-        lp.append_integer_row(acut.terms(), domain::Range::AtMost(acut.upper()))
-            .map_err(branch::BranchError::Session)?;
-        cut_pool.mark_active(sref.row_ref);
-        out.applied_cut_refs.push(sref.row_ref);
-        round_applied_any = true;
-        if acut.validity().region() == validity::Region::Global {
-            out.emitted_cuts.push(acut.clone());
+        match lp.append_integer_row(acut.terms(), domain::Range::AtMost(acut.upper())) {
+            Ok(_) => {
+                cut_pool.mark_active(sref.row_ref);
+                out.applied_cut_refs.push(sref.row_ref);
+                round_applied_any = true;
+                newly_applied = newly_applied.saturating_add(1);
+                if acut.validity().region() == validity::Region::Global {
+                    out.emitted_cuts.push(acut.clone());
+                }
+            }
+            Err(session::SessionError::CutRejected) => {}
+            Err(err) => return Err(branch::BranchError::Session(err)),
         }
     }
-    out.cuts_applied_count = u64::try_from(round_out.accepted.len()).unwrap_or(u64::MAX);
+    out.cuts_applied_count = newly_applied;
 
     if candidate_lazy::LazyEvaluator::has_fractional_families(&req.ctx.problems.original_problem) {
         let relaxed_orig = req

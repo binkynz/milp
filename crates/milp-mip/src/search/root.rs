@@ -10,7 +10,7 @@ use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::cuts::pool;
 use crate::heur::{self, suite};
 use crate::kernel::metrics;
-use crate::lp_bridge::{basis, direct, session};
+use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
 use crate::search::{before_lp, node_tasks, par_root, root_cuts};
@@ -22,6 +22,7 @@ pub(crate) struct RootReadyState {
     pub(crate) root_primals: Option<Vec<f64>>,
     pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) should_restart_root: bool,
     pub(crate) zero_root_flags: bool,
 }
@@ -32,6 +33,7 @@ pub(crate) enum RootStageOutcome {
     Optimal {
         incumbent: search::IncumbentRecord,
         dual_bound: number::Rational,
+        root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     },
     /// Root relaxation or cuts proved exact infeasibility.
     Infeasible,
@@ -42,6 +44,7 @@ pub(crate) enum RootStageOutcome {
         reason: clock::StopReason,
         best_dual_bound: Option<number::Rational>,
         incumbent: Option<search::IncumbentRecord>,
+        root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     },
     /// Node 0 finished and prepared initial frontier node(s) cleanly for EpochTreeSearch.
     ReadyForTree(Box<RootReadyState>),
@@ -94,8 +97,20 @@ pub(crate) fn run_root_stage(
     let st = &ctx.problems.structure;
     let active_level = ctx.objective.active_level;
 
+    if let clock::CheckOutcome::Stop(reason) =
+        search::check_budget(mip_policy, global_clock, cancel)
+    {
+        return Ok(RootStageOutcome::Stopped {
+            reason,
+            best_dual_bound: None,
+            incumbent: best_incumbent,
+            root_reduced_costs: None,
+        });
+    }
+
     let remaining_cap = search::remaining_work_sub_ticks(mip_policy, global_clock);
 
+    let mut before_lp_fixings: Vec<(problem::column::Id, bool, i64)> = Vec::new();
     // Stage 1: BeforeLpGate (fast propagation + bounded ring race, skipped when incumbent carried).
     let gate_decision = before_lp::BeforeLpGate::decide(
         &mip_policy.search.before_lp_gate,
@@ -121,26 +136,7 @@ pub(crate) fn run_root_stage(
         )?;
         global_metrics.merge_delta(&gate_out.delta);
         heur_ledger.merge_barrier_delta(&gate_out.suite_ledger);
-        if !gate_out.implied_fixings.is_empty() {
-            let promoted: Vec<reduced_costs::GlobalFixing> = gate_out
-                .implied_fixings
-                .into_iter()
-                .map(|(column, is_lower, value)| {
-                    let side = if is_lower {
-                        domain::Side::Lower
-                    } else {
-                        domain::Side::Upper
-                    };
-                    reduced_costs::GlobalFixing::new(
-                        column,
-                        side,
-                        value,
-                        ctx.objective.base_validity,
-                    )
-                })
-                .collect();
-            let _ = fixings.merge_fixings(&promoted);
-        }
+        before_lp_fixings = gate_out.implied_fixings;
         if gate_out.proved_infeasible {
             return Ok(RootStageOutcome::Infeasible);
         }
@@ -166,6 +162,7 @@ pub(crate) fn run_root_stage(
             reason,
             best_dual_bound: None,
             incumbent: best_incumbent,
+            root_reduced_costs: None,
         });
     }
 
@@ -178,6 +175,20 @@ pub(crate) fn run_root_stage(
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let mut root_delta = metrics::MetricsDelta::new();
     let mut root_trail = trail::BranchTrail::from_model(km, ctx.objective.base_validity);
+    for &(column, is_lower, value) in &before_lp_fixings {
+        let side = if is_lower {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        let _ = root_trail
+            .kernel_mut()
+            .push_decision(crate::kernel::trail::Literal {
+                column,
+                side,
+                value,
+            });
+    }
     let mut node_allocator = store::NodeAllocator::new(0, 1);
 
     let lowered = direct::lower_kernel_model(km)?;
@@ -212,7 +223,14 @@ pub(crate) fn run_root_stage(
     global_clock.merge_deltas([clk_delta]);
     global_metrics.merge_delta(&root_delta);
 
-    let (lp_primals, mut root_basis, mut root_lb, should_restart_root) = match par_out {
+    let (
+        lp_primals,
+        steering_primals,
+        mut root_basis,
+        mut root_lb,
+        mut root_rc_raw,
+        should_restart_root,
+    ) = match par_out {
         par_root::ParRootOutcome::Infeasible => return Ok(RootStageOutcome::Infeasible),
         par_root::ParRootOutcome::Unbounded { ray } => {
             return Ok(RootStageOutcome::Unbounded { ray });
@@ -227,14 +245,17 @@ pub(crate) fn run_root_stage(
                 reason,
                 best_dual_bound,
                 incumbent: merged_inc,
+                root_reduced_costs: None,
             });
         }
         par_root::ParRootOutcome::ContinueToCuts(cont) => {
             best_incumbent = merge_best_incumbent(best_incumbent, cont.incumbent);
             (
                 cont.primals,
+                cont.steering_primals,
                 cont.basis,
                 cont.safe_bound,
+                cont.reduced_costs,
                 cont.should_restart_root,
             )
         }
@@ -301,6 +322,12 @@ pub(crate) fn run_root_stage(
                         return Ok(RootStageOutcome::Optimal {
                             dual_bound: inc_fin.point.objective.clone(),
                             incumbent: inc_fin.clone(),
+                            root_reduced_costs: build_safe_reduced_cost_table(
+                                ctx,
+                                root_rc_raw.as_ref(),
+                                fixings,
+                                &before_lp_fixings,
+                            ),
                         });
                     }
                 }
@@ -308,6 +335,7 @@ pub(crate) fn run_root_stage(
         }
     }
 
+    let warm_heur_basis = root_basis.clone();
     // Stage 3: Coordinated Root Cutting Planes.
     let mut cut_delta = metrics::MetricsDelta::new();
     let cuts_out = root_cuts::run_root_cut_loop(
@@ -340,7 +368,11 @@ pub(crate) fn run_root_stage(
         root_cuts::RootCutLoopOutcome::Optimal {
             incumbent,
             dual_bound,
+            reduced_costs,
         } => {
+            if let Some(rc_box) = reduced_costs {
+                root_rc_raw = Some(*rc_box);
+            }
             observer.on_event(&search::SearchEvent::IncumbentAccepted {
                 level: active_level,
                 objective: incumbent.point.objective.clone(),
@@ -349,6 +381,12 @@ pub(crate) fn run_root_stage(
             return Ok(RootStageOutcome::Optimal {
                 incumbent,
                 dual_bound,
+                root_reduced_costs: build_safe_reduced_cost_table(
+                    ctx,
+                    root_rc_raw.as_ref(),
+                    fixings,
+                    &before_lp_fixings,
+                ),
             });
         }
         root_cuts::RootCutLoopOutcome::Stopped {
@@ -359,9 +397,18 @@ pub(crate) fn run_root_stage(
                 reason,
                 best_dual_bound: best_dual_bound.or(root_lb),
                 incumbent: best_incumbent,
+                root_reduced_costs: build_safe_reduced_cost_table(
+                    ctx,
+                    root_rc_raw.as_ref(),
+                    fixings,
+                    &before_lp_fixings,
+                ),
             });
         }
         root_cuts::RootCutLoopOutcome::ReadyForBranch(branch_ready) => {
+            if branch_ready.reduced_costs.is_some() {
+                root_rc_raw = branch_ready.reduced_costs;
+            }
             let zero_flags = branch_ready.zero_root_flags_on_branch_entry;
             if branch_ready.cuts_applied > 0 {
                 let cut_metric = metrics::MetricsDelta {
@@ -380,16 +427,20 @@ pub(crate) fn run_root_stage(
             }
             (
                 branch_ready.root_node,
-                branch_ready.primals.or(lp_primals),
+                branch_ready.primals.or(lp_primals).or(steering_primals),
                 zero_flags,
             )
         }
     };
 
-    // Stage 4: Root Primal Heuristic Suite (always retains existing best_incumbent on miss/wide gap!).
-    if mip_policy.heur.enabled.is_on()
-        && let Some(ref prims) = final_primals
-    {
+    let has_frac_lazy = orig_prob
+        .families()
+        .iter()
+        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
+
+    // Stage 4: Root Primal Heuristic Suite (focused deterministic passes avoiding 10-way starvation
+    // while keeping tight work reserves and preserving wide-gap incumbents cleanly).
+    if mip_policy.heur.enabled.is_on() {
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, global_clock, cancel)
         {
@@ -397,78 +448,233 @@ pub(crate) fn run_root_stage(
                 reason,
                 best_dual_bound: root_lb,
                 incumbent: best_incumbent,
+                root_reduced_costs: build_safe_reduced_cost_table(
+                    ctx,
+                    root_rc_raw.as_ref(),
+                    fixings,
+                    &before_lp_fixings,
+                ),
             });
         }
         let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
-        let relaxed = space::Relaxed::new(prims.clone());
-        let default_root_heur = if best_incumbent.is_none() {
-            policy::DetBudget::from_ticks(256).sub_ticks()
+        suite_driver.set_warm_basis(warm_heur_basis);
+        if let Some(ref inc) = best_incumbent {
+            suite_driver.pool.insert(km, inc.point.clone());
+        }
+        let relaxed_opt = final_primals
+            .as_ref()
+            .map(|prims| space::Relaxed::new(prims.clone()));
+        let has_lp = relaxed_opt.is_some();
+        let no_inc_rules: &[heur::ledger::RuleFamily] = if has_lp {
+            &[
+                heur::ledger::RuleFamily::Rounding,
+                heur::ledger::RuleFamily::LockFixing,
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::SetCover,
+                heur::ledger::RuleFamily::Rens,
+            ]
         } else {
-            policy::DetBudget::from_ticks(64).sub_ticks()
+            &[
+                heur::ledger::RuleFamily::LockFixing,
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::SetCover,
+            ]
         };
-        let stage_cap = mip_policy
-            .search
-            .budgets
-            .root_stage_cap
-            .map_or(default_root_heur, policy::DetBudget::sub_ticks)
-            .max(1);
-        let cap = search::remaining_work_sub_ticks(mip_policy, global_clock)
-            .map_or(stage_cap, |rem| stage_cap.min(rem));
-        let t_h = main_clk.spent_sub_ticks();
-        let mut h_frame = main_clk.push_frame_sub_ticks(cap);
-        let gap = match &best_incumbent {
-            Some(_) if root_lb.is_some() => heur::GapStatus::Nominal,
-            Some(_) => heur::GapStatus::Wide,
-            None => heur::GapStatus::NoIncumbent,
+        let inc_rules: &[heur::ledger::RuleFamily] = if has_lp {
+            &[
+                heur::ledger::RuleFamily::Rounding,
+                heur::ledger::RuleFamily::Rins,
+                heur::ledger::RuleFamily::Crossover,
+                heur::ledger::RuleFamily::Rens,
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::CutoffJump,
+            ]
+        } else {
+            &[
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::CutoffJump,
+            ]
         };
-        let req = suite::SuiteStageRequest {
-            stage: heur::ExecutionStage::Root,
-            model: km,
-            relaxation: Some(&relaxed),
-            structure: Some(st),
-            gap,
-            dual_stagnated: heur::DualStagnationState::Nominal,
-            tree_nodes_explored: 0,
-            metrics: global_metrics,
-            stage_budget_sub_ticks: Some(stage_cap),
-            cancel,
-            selected_rules: None,
-        };
-        let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
-        let _ = h_frame.finish();
-        let spent_h = main_clk.spent_sub_ticks().saturating_sub(t_h);
-        global_metrics.record_phase(metrics::Phase::PrimalHeur, spent_h);
-        let h_clk = main_clk.take_delta();
-        global_clock.merge_deltas([h_clk]);
-        heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+        let jump_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
+        let pump_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityPump];
+        let dive_frac_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Fractional,
+        )];
+        let dive_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Linesearch,
+        )];
+        let dive_alt_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Coefficient,
+        )];
 
-        for cand in cands {
-            if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
-                node_tasks::HeurEvalInput {
-                    ctx,
-                    mip_policy,
-                    incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
-                    held_limits: &[],
-                    found_at_node: 0,
-                    found_work_sub_ticks: global_clock.level_sub_ticks(),
-                    cancel,
+        let rins_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rins];
+
+        enum PassGate {
+            Always,
+            WideOrNoInc,
+            OnlyNoInc,
+            WideWithInc,
+        }
+
+        let initial_inc_obj = best_incumbent.as_ref().map(|i| i.point.objective.clone());
+        let pass_plan: [(PassGate, bool, u64, &[heur::ledger::RuleFamily]); 7] = [
+            (
+                PassGate::Always,
+                false,
+                policy::DetBudget::from_ticks(if best_incumbent.is_none() { 256 } else { 160 })
+                    .sub_ticks(),
+                if best_incumbent.is_none() {
+                    no_inc_rules
+                } else {
+                    inc_rules
                 },
-                cand,
-                &mut main_clk,
+            ),
+            (
+                PassGate::WideWithInc,
+                true,
+                policy::DetBudget::from_ticks(96).sub_ticks(),
+                rins_rule,
+            ),
+            (
+                PassGate::OnlyNoInc,
+                false,
+                policy::DetBudget::from_ticks(384).sub_ticks(),
+                jump_rule,
+            ),
+            (
+                PassGate::Always,
+                true,
+                policy::DetBudget::from_ticks(if best_incumbent.is_none() { 256 } else { 96 })
+                    .sub_ticks(),
+                pump_rule,
+            ),
+            (
+                PassGate::WideOrNoInc,
+                true,
+                policy::DetBudget::from_ticks(if best_incumbent.is_none() { 256 } else { 128 })
+                    .sub_ticks(),
+                dive_rule,
+            ),
+            (
+                PassGate::OnlyNoInc,
+                true,
+                policy::DetBudget::from_ticks(256).sub_ticks(),
+                dive_frac_rule,
+            ),
+            (
+                PassGate::OnlyNoInc,
+                true,
+                policy::DetBudget::from_ticks(192).sub_ticks(),
+                dive_alt_rule,
+            ),
+        ];
+
+        let _ = &initial_inc_obj;
+        for (pass_idx, (gate, needs_lp, base_default, selected_rules)) in
+            pass_plan.into_iter().enumerate()
+        {
+            if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
+                && *lb >= inc.point.objective
+                && !has_frac_lazy
+            {
+                return Ok(RootStageOutcome::Optimal {
+                    dual_bound: inc.point.objective.clone(),
+                    incumbent: inc.clone(),
+                    root_reduced_costs: build_safe_reduced_cost_table(
+                        ctx,
+                        root_rc_raw.as_ref(),
+                        fixings,
+                        &before_lp_fixings,
+                    ),
+                });
+            }
+            let wide_gap = is_wide_gap(root_lb.as_ref(), best_incumbent.as_ref());
+            let gate_ok = match gate {
+                PassGate::Always => true,
+                PassGate::WideOrNoInc => wide_gap,
+                PassGate::OnlyNoInc => best_incumbent.is_none(),
+                PassGate::WideWithInc => {
+                    pass_idx == 1
+                        && wide_gap
+                        && best_incumbent.as_ref().is_some_and(|inc| {
+                            initial_inc_obj
+                                .as_ref()
+                                .is_none_or(|old| inc.point.objective < *old)
+                        })
+                }
+            };
+            if !gate_ok || (needs_lp && !has_lp) {
+                continue;
+            }
+            if matches!(
+                search::check_budget(mip_policy, global_clock, cancel),
+                clock::CheckOutcome::Stop(_)
             ) {
-                let eval_clk = main_clk.take_delta();
-                global_clock.merge_deltas([eval_clk]);
-                let prev_best = best_incumbent.clone();
-                best_incumbent = merge_best_incumbent(prev_best, Some(rec));
+                break;
+            }
+            let pass_stage_cap = mip_policy
+                .search
+                .budgets
+                .root_stage_cap
+                .map_or(base_default, policy::DetBudget::sub_ticks)
+                .max(1);
+            let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
+            if rem_opt == Some(0) {
+                break;
+            }
+            let pass_cap = rem_opt.map_or(pass_stage_cap, |rem| pass_stage_cap.min(rem));
+            let t_h = main_clk.spent_sub_ticks();
+            let mut h_frame = main_clk.push_frame_sub_ticks(pass_cap);
+            let gap = match &best_incumbent {
+                Some(_) if !wide_gap => heur::GapStatus::Nominal,
+                Some(_) => heur::GapStatus::Wide,
+                None => heur::GapStatus::NoIncumbent,
+            };
+            let req = suite::SuiteStageRequest {
+                stage: heur::ExecutionStage::Root,
+                model: km,
+                relaxation: relaxed_opt.as_ref(),
+                structure: Some(st),
+                gap,
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                tree_nodes_explored: 0,
+                metrics: global_metrics,
+                stage_budget_sub_ticks: Some(pass_stage_cap),
+                cancel,
+                selected_rules: Some(selected_rules),
+            };
+            let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
+            let _ = h_frame.finish();
+            let spent_h = main_clk.spent_sub_ticks().saturating_sub(t_h);
+            global_metrics.record_phase(metrics::Phase::PrimalHeur, spent_h);
+            let h_clk = main_clk.take_delta();
+            global_clock.merge_deltas([h_clk]);
+
+            for cand in cands {
+                if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
+                    node_tasks::HeurEvalInput {
+                        ctx,
+                        mip_policy,
+                        incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
+                        held_limits: &[],
+                        found_at_node: 0,
+                        found_work_sub_ticks: global_clock.level_sub_ticks(),
+                        cancel,
+                    },
+                    cand,
+                    &mut main_clk,
+                ) {
+                    let eval_clk = main_clk.take_delta();
+                    global_clock.merge_deltas([eval_clk]);
+                    let prev_best = best_incumbent.clone();
+                    best_incumbent = merge_best_incumbent(prev_best, Some(rec));
+                }
             }
         }
+        heur_ledger.merge_barrier_delta(&suite_driver.ledger);
     }
 
     // Check root gap closure after root heuristics without clearing wide-gap carried incumbents.
-    let has_frac_lazy = orig_prob
-        .families()
-        .iter()
-        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
     if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
         && *lb >= inc.point.objective
         && !has_frac_lazy
@@ -476,13 +682,57 @@ pub(crate) fn run_root_stage(
         return Ok(RootStageOutcome::Optimal {
             dual_bound: inc.point.objective.clone(),
             incumbent: inc.clone(),
+            root_reduced_costs: build_safe_reduced_cost_table(
+                ctx,
+                root_rc_raw.as_ref(),
+                fixings,
+                &before_lp_fixings,
+            ),
         });
     }
 
+    let safe_rc_table =
+        build_safe_reduced_cost_table(ctx, root_rc_raw.as_ref(), fixings, &before_lp_fixings);
+
     final_root_node.bound.lower = root_lb.clone();
     final_root_node.payload.basis = root_basis.clone();
+    for &(column, is_lower, value) in &before_lp_fixings {
+        let side = if is_lower {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        final_root_node
+            .payload
+            .deltas
+            .push(trail::PendingBoundDelta::new(
+                column,
+                side,
+                value,
+                trail::BoxOrigin::Exact,
+            ));
+    }
+    if cut_pool.is_empty() && !before_lp_fixings.is_empty() {
+        let promoted: Vec<reduced_costs::GlobalFixing> = before_lp_fixings
+            .into_iter()
+            .map(|(column, is_lower, value)| {
+                let side = if is_lower {
+                    domain::Side::Lower
+                } else {
+                    domain::Side::Upper
+                };
+                reduced_costs::GlobalFixing::new(column, side, value, ctx.objective.base_validity)
+            })
+            .collect();
+        let _ = fixings.merge_fixings(&promoted);
+    }
 
     let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+    frontier.set_incumbent_present(if best_incumbent.is_some() {
+        policy::Switch::On
+    } else {
+        policy::Switch::Off
+    });
     frontier.push(final_root_node);
 
     Ok(RootStageOutcome::ReadyForTree(Box::new(RootReadyState {
@@ -491,9 +741,59 @@ pub(crate) fn run_root_stage(
         root_primals: final_primals,
         best_dual_bound: root_lb,
         incumbent: best_incumbent,
-        should_restart_root,
+        root_reduced_costs: safe_rc_table,
+        should_restart_root: should_restart_root && cut_pool.is_empty(),
         zero_root_flags,
     })))
+}
+
+fn build_safe_reduced_cost_table(
+    ctx: &state::LevelContext,
+    raw: Option<&verify::RawReducedCostBundle>,
+    fixings: &reduced_costs::GlobalFixingTable,
+    before_lp_fixings: &[(problem::column::Id, bool, i64)],
+) -> Option<reduced_costs::SafeReducedCostTable> {
+    let bundle = raw?;
+    let mut existing = fixings.active_slice(ctx.objective.active_level, None);
+    for &(column, is_lower, value) in before_lp_fixings {
+        let side = if is_lower {
+            domain::Side::Lower
+        } else {
+            domain::Side::Upper
+        };
+        existing.push(reduced_costs::GlobalFixing::new(
+            column,
+            side,
+            value,
+            ctx.objective.base_validity,
+        ));
+    }
+
+    reduced_costs::SafeReducedCostTable::from_root_outcome(
+        ctx.objective.active_level,
+        ctx.objective.base_validity,
+        ctx.objective.offset,
+        &ctx.problems.problem,
+        bundle,
+        &existing,
+    )
+}
+
+fn is_wide_gap(lb: Option<&number::Rational>, inc: Option<&search::IncumbentRecord>) -> bool {
+    let Some(inc_rec) = inc else {
+        return true;
+    };
+    let Some(lb_val) = lb else {
+        return true;
+    };
+    let ub_f = inc_rec.point.objective.to_f64_lossy();
+    let lb_f = lb_val.to_f64_lossy();
+    if !ub_f.is_finite() || !lb_f.is_finite() {
+        return true;
+    }
+    let scale = ub_f.abs().max(lb_f.abs()).max(1.0);
+
+    (ub_f - lb_f) / scale > 0.15
 }
 
 fn merge_best_incumbent(

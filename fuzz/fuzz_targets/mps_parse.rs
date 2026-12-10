@@ -2,10 +2,10 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use milp_testkit::fuzz;
+use milp_fuzz::harness;
 
 fuzz_target!(|data: &[u8]| {
-    if let Err(err) = fuzz::check_mps_parse(data) {
+    if let Err(err) = harness::check_mps_parse(data) {
         panic!("{err}");
     }
 });

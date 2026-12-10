@@ -32,7 +32,10 @@ pub(crate) fn evaluate_restart(
     restarts_done: u32,
     initial_dual: Option<&number::Rational>,
 ) -> RestartDecision {
-    if mip_policy.cert.mode == policy::CertifiedMode::Vipr || coord.frontier.is_empty() {
+    if mip_policy.execution.restart_rule == policy::RestartRule::Off
+        || mip_policy.cert.mode == policy::CertifiedMode::Vipr
+        || coord.frontier.is_empty()
+    {
         return RestartDecision::None;
     }
     if restarts_done >= mip_policy.search.epoch.restarts_max.get() {
@@ -405,6 +408,11 @@ pub(crate) fn apply_root_restart(
             *ctx_arc = new_ctx;
             let mut restarted_frontier =
                 store::FrontierQueue::new(mip_policy.branch.node_selection);
+            restarted_frontier.set_incumbent_present(if coord.incumbent.is_some() {
+                policy::Switch::On
+            } else {
+                policy::Switch::Off
+            });
             let mut r_node =
                 store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
             r_node.bound.lower = coord.best_dual_bound.clone();
@@ -484,6 +492,8 @@ pub(crate) fn finalize_early_result(
         },
         #[cfg(feature = "vipr")]
         vipr_proof: None,
+        root_postsolve: None,
+        root_reduced_costs: None,
     }
 }
 
@@ -572,6 +582,8 @@ pub(crate) struct TreeFinalizeInput<'a> {
     pub(crate) active_level: problem::objective::LevelId,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) root_basis: Option<basis::BasisState>,
+    pub(crate) root_postsolve: Option<Arc<postsolve::Postsolve>>,
+    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) proved_infeasible: bool,
     pub(crate) stop_reason: Option<clock::StopReason>,
     #[cfg(not(feature = "vipr"))]
@@ -695,5 +707,7 @@ pub(crate) fn finalize_tree_search(
         vipr_status,
         #[cfg(feature = "vipr")]
         vipr_proof,
+        root_postsolve: input.root_postsolve,
+        root_reduced_costs: input.root_reduced_costs,
     })
 }

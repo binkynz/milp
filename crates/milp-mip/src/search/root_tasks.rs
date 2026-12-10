@@ -6,10 +6,10 @@ use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
-use crate::cuts::{cut, pool, round, scheduler, separate, settings};
+use crate::cuts::{cut, gomory, pool, round, scheduler, separate, settings};
 use crate::heur::{self, suite};
 use crate::kernel::metrics;
-use crate::lp_bridge::{basis, direct, session};
+use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
 
@@ -27,6 +27,7 @@ pub(crate) struct RootTaskOutput {
     pub(crate) clock_delta: clock::ClockDelta,
     pub(crate) primals: Option<Vec<f64>>,
     pub(crate) basis: Option<basis::BasisState>,
+    pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
 }
 
 /// Shared read-only environment passed to all parallel root workers (`Send + Sync`).
@@ -37,7 +38,6 @@ pub(crate) struct ParRootEnv {
     pub(crate) initial_basis: Option<basis::BasisState>,
     pub(crate) root_primals: Option<Vec<f64>>,
     pub(crate) incumbent_bound: Option<number::Rational>,
-    pub(crate) sync_cut_pool: Arc<pool::CutPool>,
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
     pub(crate) global_rem_sub_ticks: Option<u64>,
@@ -91,6 +91,7 @@ pub(crate) fn run_root_worker_task(
             let _ = frame.finish();
             delta.record_phase_elapsed(metrics::Phase::RootLp, t_lp, &clk);
 
+            let rc_bundle = lp.take_reduced_costs();
             let bas = Some(lp.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
             let mut primals = lp.primal_iterate();
             let mut separated_cuts = Vec::new();
@@ -124,6 +125,11 @@ pub(crate) fn run_root_worker_task(
                     );
                     let round_driver = round::CutRound::new(env.mip_policy.cuts);
                     let rem_cut_cap = frame_cap.saturating_sub(t_cut);
+                    let mapping = gomory::TableauRowMapping::empty();
+                    let tableau = round::TableauInput {
+                        session: &mut lp,
+                        mapping: &mapping,
+                    };
                     let mut cut_frame = clk.push_frame_sub_ticks(rem_cut_cap);
                     let _c_out = round_driver.run(
                         round::CutRoundInput::new(
@@ -135,7 +141,7 @@ pub(crate) fn run_root_worker_task(
                         )
                         .with_cancel(cancel),
                         &[],
-                        None,
+                        Some(tableau),
                         &mut local_pool,
                         cut_frame.clock_mut(),
                     );
@@ -163,6 +169,7 @@ pub(crate) fn run_root_worker_task(
                 clock_delta: clk_delta,
                 primals,
                 basis: bas,
+                reduced_costs: rc_bundle,
             })
         }
         search::RootTaskRole::AuxLp => {
@@ -176,12 +183,14 @@ pub(crate) fn run_root_worker_task(
             if active_level.slot() > 0 {
                 aux.activate_objective(active_level.slot())?;
             }
-            let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge);
+            let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge)
+                .with_reduced_costs(policy::Switch::On);
             let cap = clock::QuantizedCap::from_sub_ticks(env.worker_stage_budget_sub_ticks);
             req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
             let out = aux.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
             let total_spent = clk.spent_sub_ticks();
+            let aux_rc = aux.take_reduced_costs();
             let settlement = aux.build_aux_settlement(&out, total_spent);
             delta.record_phase_elapsed(metrics::Phase::RootLp, t_setup, &clk);
             let primals = if let session::LpOutcome::Optimal { primal: ref p, .. } = out {
@@ -205,22 +214,20 @@ pub(crate) fn run_root_worker_task(
                 clock_delta: clk_delta,
                 primals,
                 basis: bas,
+                reduced_costs: aux_rc,
             })
         }
         search::RootTaskRole::DiveWorker => {
             let t_heur = clk.spent_sub_ticks();
+            let heur_cap_ticks = if env.incumbent_bound.is_none() {
+                512
+            } else {
+                256
+            };
             let heur_cap = env
                 .effective_frame_cap()
-                .min(policy::DetBudget::from_ticks(256).sub_ticks());
+                .min(policy::DetBudget::from_ticks(heur_cap_ticks).sub_ticks());
             let mut frame = clk.push_frame_sub_ticks(heur_cap.max(1));
-            let nnz = env.ctx.problems.kernel_model.total_nnz();
-            if nnz <= env.mip_policy.search.par_root.dive_full_pool_nnz.get() as usize {
-                let mut touched = 0_u64;
-                for entry in env.sync_cut_pool.iter() {
-                    touched = touched.saturating_add(entry.cut.terms().len() as u64);
-                }
-                let _ = touched;
-            }
             let mut suite_driver =
                 suite::HeurSuite::new(env.mip_policy.heur, env.mip_policy.lp_bridge);
             let relaxed = env
@@ -284,6 +291,7 @@ pub(crate) fn run_root_worker_task(
                 clock_delta: clk_delta,
                 primals: None,
                 basis: None,
+                reduced_costs: None,
             })
         }
     }
@@ -319,8 +327,9 @@ fn root_worker_rule_slice(
     has_incumbent: bool,
     has_lp: bool,
 ) -> &'static [heur::ledger::RuleFamily] {
-    let constructive_slot = (worker_id.index().saturating_add(round_index as usize)) % 4;
     if round_index.is_multiple_of(2) || !has_lp {
+        let idx_adj = worker_id.index().saturating_sub(1);
+        let constructive_slot = idx_adj.saturating_add(round_index as usize) % 3;
         return match constructive_slot {
             0 => {
                 if has_lp {
@@ -328,24 +337,22 @@ fn root_worker_rule_slice(
                         heur::ledger::RuleFamily::Rounding,
                         heur::ledger::RuleFamily::SetCover,
                         heur::ledger::RuleFamily::LockFixing,
+                        heur::ledger::RuleFamily::Shift,
                     ]
                 } else {
                     &[
                         heur::ledger::RuleFamily::SetCover,
                         heur::ledger::RuleFamily::LockFixing,
+                        heur::ledger::RuleFamily::Shift,
                     ]
                 }
             }
-            1 => &[
-                heur::ledger::RuleFamily::Shift,
-                heur::ledger::RuleFamily::DepGraph,
-                heur::ledger::RuleFamily::RapidClique,
-            ],
-            2 => {
+            1 => {
                 if has_incumbent {
                     &[
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
+                        heur::ledger::RuleFamily::CutoffJump,
+                        heur::ledger::RuleFamily::Rins,
+                        heur::ledger::RuleFamily::Dins,
                     ]
                 } else {
                     &[heur::ledger::RuleFamily::FeasibilityJump]
@@ -354,20 +361,23 @@ fn root_worker_rule_slice(
             _ => {
                 if has_incumbent {
                     &[
-                        heur::ledger::RuleFamily::CutoffJump,
-                        heur::ledger::RuleFamily::Rins,
-                        heur::ledger::RuleFamily::Dins,
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
                     ]
                 } else if has_lp {
                     &[
                         heur::ledger::RuleFamily::FeasibilityPump,
                         heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Coefficient),
                         heur::ledger::RuleFamily::Rens,
+                        heur::ledger::RuleFamily::DepGraph,
+                        heur::ledger::RuleFamily::RapidClique,
                     ]
                 } else {
                     &[
                         heur::ledger::RuleFamily::FeasibilityPump,
                         heur::ledger::RuleFamily::IntervalSweep,
+                        heur::ledger::RuleFamily::DepGraph,
+                        heur::ledger::RuleFamily::RapidClique,
                     ]
                 }
             }

@@ -71,7 +71,7 @@ fn clamp_binary_start(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{domain, exec, problem};
+    use milp_core::{clock, domain, exec, problem};
     use milp_exact::number;
 
     use crate::policy;
@@ -143,5 +143,35 @@ mod tests {
         assert_eq!(out.status, search::SolveStatus::Optimal);
         let inc = out.incumbent.expect("incumbent");
         assert_eq!(inc.point.objective, number::Rational::from(2_i64));
+    }
+
+    #[test]
+    fn pre_cancelled_token_performs_zero_heuristics_or_lp_work() {
+        let prob = tiny_binary_problem();
+        let pol = policy::MipPolicy::default();
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+
+        let mut driver = search::KernelSearchDriver::new();
+        let mut obs = search::NullObserver;
+        let out = driver
+            .solve(
+                search::SearchRequest::new(&prob, &pol, exec::Execution::Inline)
+                    .with_cancel(Some(&cancel)),
+                &mut obs,
+            )
+            .expect("cancelled solve returns Outcome");
+
+        assert_eq!(
+            out.status,
+            search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::Cancelled,
+            }
+        );
+        assert!(out.incumbent.is_none());
+        assert_eq!(out.metrics.nodes_processed(), 0);
+        assert_eq!(out.metrics.lp_solves(), 0);
+        assert_eq!(out.levels.len(), 1);
+        assert_eq!(out.levels.first().map(|l| l.work_spent_sub_ticks), Some(0));
     }
 }

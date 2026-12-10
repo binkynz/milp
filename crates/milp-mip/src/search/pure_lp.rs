@@ -10,7 +10,7 @@ use milp_core::{check, clock, domain, problem, proof, space};
 use milp_exact::number;
 use milp_simplex::{session as simplex_session, solve as simplex_solve};
 
-use crate::branch::{candidate, state};
+use crate::branch::{candidate, reduced_costs, state};
 use crate::heur;
 use crate::kernel::metrics;
 use crate::lp_bridge::{basis, direct, session};
@@ -24,6 +24,7 @@ pub(crate) struct PureLpResult {
     pub(crate) ray: Option<proof::Ray>,
     pub(crate) optimality: Option<proof::Optimality>,
     pub(crate) basis: Option<basis::BasisState>,
+    pub(crate) reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
 }
 
 /// Returns `true` when `problem` has at least one objective level, no indicators, cardinalities,
@@ -118,7 +119,8 @@ pub(crate) fn solve_pure_lp(
         ));
     }
 
-    let mut req = session::LpRequest::from_policy(&mip_policy.lp_bridge);
+    let mut req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
+        .with_reduced_costs(policy::Switch::On);
     if req.bound_mode == policy::BoundEvalMode::SteeringOnly {
         req.bound_mode = policy::BoundEvalMode::Direct;
     }
@@ -136,6 +138,7 @@ pub(crate) fn solve_pure_lp(
     global_metrics.record_phase(metrics::Phase::RootLp, lp_spent);
 
     let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
+    let raw_rc = lp.take_reduced_costs();
 
     match lp_outcome {
         session::LpOutcome::Optimal {
@@ -184,6 +187,7 @@ pub(crate) fn solve_pure_lp(
                     ray: Some(ray),
                     optimality: None,
                     basis: saved_basis,
+                    reduced_costs: None,
                 });
             }
 
@@ -246,6 +250,16 @@ pub(crate) fn solve_pure_lp(
                     active_level,
                     &exact_obj,
                 );
+                let rc_table = raw_rc.as_ref().and_then(|raw| {
+                    reduced_costs::SafeReducedCostTable::from_root_outcome(
+                        active_level,
+                        ctx.objective.base_validity,
+                        ctx.objective.offset,
+                        problem,
+                        raw,
+                        &[],
+                    )
+                });
                 return Ok(PureLpResult {
                     outcome: search::LevelOutcome {
                         level: active_level,
@@ -260,6 +274,7 @@ pub(crate) fn solve_pure_lp(
                     ray: None,
                     optimality: opt_witness,
                     basis: saved_basis,
+                    reduced_costs: rc_table,
                 });
             }
 
@@ -278,6 +293,7 @@ pub(crate) fn solve_pure_lp(
                 ray: None,
                 optimality: None,
                 basis: saved_basis,
+                reduced_costs: None,
             })
         }
         session::LpOutcome::Infeasible { .. } => Ok(PureLpResult {
@@ -294,6 +310,7 @@ pub(crate) fn solve_pure_lp(
             ray: None,
             optimality: None,
             basis: saved_basis,
+            reduced_costs: None,
         }),
         session::LpOutcome::Cutoff { safe_bound } => {
             let dual = exact_bound_to_rational(problem, active_level, safe_bound);
@@ -416,6 +433,7 @@ fn stopped_result(
         ray: None,
         optimality: None,
         basis: basis_state,
+        reduced_costs: None,
     }
 }
 

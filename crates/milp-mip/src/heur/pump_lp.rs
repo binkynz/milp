@@ -12,7 +12,7 @@ use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
 use crate::heur::verify;
 use crate::kernel::model;
-use crate::lp_bridge::direct;
+use crate::lp_bridge::{basis, direct};
 use crate::{heur, policy};
 
 /// Scale factor multiplying fractional projection coefficients into `i64`
@@ -45,6 +45,11 @@ impl ProjectionLp {
         })
     }
 
+    /// Attempts to install `state` onto the underlying projection simplex session.
+    pub fn load_basis(&mut self, state: &basis::BasisState) {
+        let _ = state.apply(&mut self.simplex);
+    }
+
     /// Captures a reversible simplex trail mark before fixing Stage-A columns.
     pub fn mark(&self) -> simplex_session::trail::Mark {
         self.simplex.mark()
@@ -71,8 +76,12 @@ impl ProjectionLp {
         clock: &mut clock::DetClock,
     ) -> Result<Option<Vec<f64>>, heur::HeurError> {
         let req = solve::Request::new(
-            solve::Budget::new(solve::Pivots::new(max_pivots.max(1)))
-                .with_work(self.lp_policy.node_work_cap.as_cap()),
+            solve::Budget::new(solve::Pivots::new(max_pivots.max(1))).with_work(
+                self.lp_policy
+                    .node_work_cap
+                    .as_cap()
+                    .max(clock::QuantizedCap::from_sub_ticks(1_073_741_824)),
+            ),
         )
         .with_bound(solve::Bound::SteeringOnly);
 
@@ -149,8 +158,12 @@ impl ProjectionLp {
         }
 
         let req = solve::Request::new(
-            solve::Budget::new(solve::Pivots::new(max_pivots.max(1)))
-                .with_work(self.lp_policy.node_work_cap.as_cap()),
+            solve::Budget::new(solve::Pivots::new(max_pivots.max(1))).with_work(
+                self.lp_policy
+                    .node_work_cap
+                    .as_cap()
+                    .max(clock::QuantizedCap::from_sub_ticks(1_073_741_824)),
+            ),
         )
         .with_bound(solve::Bound::SteeringOnly);
 

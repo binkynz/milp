@@ -536,7 +536,7 @@ pub(crate) fn rebuild_simplex_session(
 
     let obj_terms = simplex_terms(&obj.terms, &col_ids)?;
     let (mut ob, _) = pb
-        .objective(obj_terms)
+        .lp_objective(obj_terms)
         .map_err(|rej| lp::map_simplex_build_err(rej.error()))?;
 
     let mut row_ids = Vec::with_capacity(rows.len());

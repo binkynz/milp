@@ -17,7 +17,7 @@ use milp_core::{clock, domain, problem, space};
 
 use crate::heur::{interval_sweep, ledger, row_eval, verify};
 use crate::kernel::{model, propagation, structure, trail};
-use crate::lp_bridge::session;
+use crate::lp_bridge::{basis, session};
 use crate::{heur, policy};
 
 /// Tuning parameters controlling [`run_dive`] depth, backtracks, and tail repair.
@@ -53,6 +53,8 @@ pub struct DiveRequest<'a> {
     pub heur_policy: &'a policy::HeurPolicy,
     /// LP bridge policy controlling simplex tolerances and budgets.
     pub lp_policy: &'a policy::LpBridgePolicy,
+    /// Optional warm LP basis matching `km` to accelerate dive re-optimization.
+    pub warm_basis: Option<&'a basis::BasisState>,
     /// Backtrack and batch configuration.
     pub cfg: DiveConfig,
 }
@@ -96,18 +98,26 @@ pub fn run_dive(
     }
 
     let mut lp = session::LpSession::from_kernel_model(km, *lp_policy)?;
+    if let Some(basis_state) = req.warm_basis {
+        let _ = lp.load_basis(basis_state);
+    }
     let pivots_cap = lp_policy.max_node_pivots.get().min(
         u32::try_from(ncols)
             .unwrap_or(u32::MAX)
             .saturating_mul(2)
             .max(64),
     );
+    let dive_work_cap = if lp_policy.node_work_cap.sub_ticks() < 134_217_728 {
+        policy::DetBudget::from_ticks(2_048)
+    } else {
+        lp_policy.node_work_cap
+    };
     let req_template = session::LpRequest::from_policy(lp_policy)
         .with_bound_mode(heur_policy.dive_and_pump.dive_lp_bound_mode)
         .with_budget(
             policy::PositiveCount::new(pivots_cap, "dive_pivots")
                 .unwrap_or(lp_policy.max_node_pivots),
-            lp_policy.node_work_cap,
+            dive_work_cap,
         );
 
     let obj_coeffs = verify::objective_coeffs_f64(km);
@@ -120,10 +130,20 @@ pub fn run_dive(
         .first()
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
+    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
+        .unwrap_or(512)
+        .saturating_mul(2_048);
+    let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+    let init_out = prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
+    let _ = pframe.finish();
+    match init_out {
         propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            cur_trail = trail::Trail::from_model(km);
+        }
+        propagation::PropagateOutcome::Conflict { .. } => {
+            return Ok(None);
+        }
     }
 
     let mut synced_lp_len = 0_usize;
@@ -224,7 +244,6 @@ pub fn run_dive(
                     propagation::PropagateOutcome::Consistent { .. }
                 )
             {
-                // Sync all propagated domain tightenings onto the LP session cleanly!
                 verify::sync_trail_into_lp(&cur_trail, &mut synced_lp_len, &mut lp)?;
                 match lp.solve(
                     req_template,
@@ -509,6 +528,7 @@ mod tests {
                     incumbent_f64: None,
                     heur_policy: &heur_pol,
                     lp_policy: &lp_pol,
+                    warm_basis: None,
                     cfg: super::DiveConfig::default(),
                 },
                 None,

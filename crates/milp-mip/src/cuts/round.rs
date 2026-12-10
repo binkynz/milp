@@ -5,15 +5,15 @@
 //!
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, TU Berlin.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::clock;
-use milp_core::problem::objective;
-use milp_core::space::node as space_node;
+use milp_core::problem::{self, column, objective};
+use milp_core::space::{node as space_node, validity};
 use milp_exact::number;
 
 use crate::cuts::{
-    cglp, clique, cut, flow, gomory, implied, knapsack, mir, pool, pool_select, scheduler,
+    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, pool, pool_select, scheduler,
     separate, settings, strong_cg, zerohalf,
 };
 use crate::lp_bridge::session;
@@ -21,16 +21,18 @@ use crate::policy;
 
 /// Canonical execution order across all nine cutting-plane families.
 pub const SEPARATION_ORDER: [cut::SeparatorSlot; 9] = [
+    cut::SeparatorSlot::Gomory,
     cut::SeparatorSlot::Knapsack,
     cut::SeparatorSlot::Mir,
     cut::SeparatorSlot::Clique,
     cut::SeparatorSlot::ZeroHalf,
     cut::SeparatorSlot::Flow,
     cut::SeparatorSlot::StrongCg,
-    cut::SeparatorSlot::Gomory,
     cut::SeparatorSlot::Implied,
     cut::SeparatorSlot::Cglp,
 ];
+
+const MAX_FACILITY_INPUT_LEN: usize = 128;
 
 /// Separation pass result detailing accepted cuts, pooled handles, deterministic work, and
 /// per-family diagnostic counts.
@@ -128,7 +130,7 @@ impl CutRound {
         self.policy
     }
 
-    /// Runs active families in [`SEPARATION_ORDER`] with deterministic family floor budgets,
+    /// Runs active families in [`SEPARATION_ORDER`] using an ad-hoc controller,
     /// rejects any rank-1 candidate cut-bases missing proofs, filters via [`pool_select`],
     /// inserts accepted cuts into `cut_pool`, and records work onto `clock`.
     pub fn run(
@@ -137,6 +139,48 @@ impl CutRound {
         active_cuts: &[separate::ActiveCutSnapshot<'_>],
         tableau: Option<TableauInput<'_, '_>>,
         cut_pool: &mut pool::CutPool,
+        clock: &mut clock::DetClock,
+    ) -> CutRoundOutcome {
+        let context_mode = match input.scope.lineage {
+            Some(lin) => scheduler::ContextMode::TreeNode {
+                depth: u32::try_from(lin.len().saturating_sub(1)).unwrap_or(u32::MAX),
+            },
+            None => scheduler::ContextMode::Root,
+        };
+        let mut controller = scheduler::CutLoopController::new(
+            self.policy,
+            context_mode,
+            input.model.problem.constraints().linear_count().max(1),
+            input.model.problem.columns().len().max(1),
+            input.budget.work_remaining,
+            None,
+        );
+        if matches!(context_mode, scheduler::ContextMode::TreeNode { .. })
+            && input.budget.work_remaining <= 150_000
+            && cut_pool.total_accepted() > 0
+        {
+            controller.seed_from_pool_history(cut_pool.accepted_by_slot());
+        }
+
+        self.run_with_controller(
+            input,
+            active_cuts,
+            tableau,
+            cut_pool,
+            &mut controller,
+            clock,
+        )
+    }
+
+    /// Runs active families in [`SEPARATION_ORDER`] with persistent cross-round `controller` yields
+    /// and updates `controller` with per-family observations from the round.
+    pub fn run_with_controller(
+        &self,
+        input: CutRoundInput<'_>,
+        active_cuts: &[separate::ActiveCutSnapshot<'_>],
+        tableau: Option<TableauInput<'_, '_>>,
+        cut_pool: &mut pool::CutPool,
+        controller: &mut scheduler::CutLoopController,
         clock: &mut clock::DetClock,
     ) -> CutRoundOutcome {
         let min_pool_viol = input.settings.structural.min_violation.approximate();
@@ -173,32 +217,49 @@ impl CutRound {
             };
         }
 
-        let context_mode = match input.scope.lineage {
-            Some(lin) => scheduler::ContextMode::TreeNode {
-                depth: u32::try_from(lin.len().saturating_sub(1)).unwrap_or(u32::MAX),
-            },
-            None => scheduler::ContextMode::Root,
-        };
         let mut bases = separate::collect_base_inequalities(
             input.model.problem,
             input.relaxation.row_sides,
             input.model.problem.validity(),
         );
+        let cut_rate = u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1);
+        let proj_op_limit = (input.budget.work_remaining / cut_rate / 4).max(64);
+        if input
+            .settings
+            .families
+            .contains(cut::SeparatorSlot::Knapsack)
+            || input.settings.families.contains(cut::SeparatorSlot::Mir)
+            || input.settings.families.contains(cut::SeparatorSlot::Flow)
+        {
+            let projected = project_facility_bases(
+                input.model.problem,
+                input.relaxation.col_sides,
+                &bases,
+                input.scope,
+                proj_op_limit,
+                input.cancel,
+            );
+            bases.extend(projected);
+        }
         // Only proven rank-1 active cuts enter multi-row base separation; `None` proofs are rejected.
         let cut_bases = separate::collect_cut_bases(active_cuts, input.scope);
         bases.extend(cut_bases);
-
-        let controller = scheduler::CutLoopController::new(
-            self.policy,
-            context_mode,
-            input.model.problem.constraints().linear_count().max(1),
-            input.model.problem.columns().len().max(1),
-            input.budget.work_remaining,
-            None,
-        );
-        let budgets = controller
-            .allocate_family_budgets(input.settings.families, input.budget.work_remaining);
-        let cut_rate = u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1);
+        prioritize_bases_by_slack(&mut bases, input.relaxation.point);
+        let derived_vubs =
+            if separate::iter_all_vubs(input.model.problem, &input.model.structure.vubs)
+                .next()
+                .is_none()
+            {
+                Some(separate::DerivedVubIndex::from_bases(
+                    input.model.problem,
+                    input.relaxation.col_sides,
+                    input.scope.validity,
+                    input.scope.lineage,
+                    &bases,
+                ))
+            } else {
+                None
+            };
 
         let mut raw_candidates = Vec::new();
         let mut generated_by_family: BTreeMap<cut::SeparatorSlot, usize> = BTreeMap::new();
@@ -206,6 +267,31 @@ impl CutRound {
         let mut work_spent = 0_u64;
         let mut status = separate::SeparationStatus::Completed;
         let mut tableau_opt = tableau;
+        let eff_families = if tableau_opt.is_some() {
+            input.settings.families
+        } else {
+            input.settings.families.without(cut::SeparatorSlot::Gomory)
+        };
+        let total_cols = input.model.problem.columns().len();
+        let int_cols = input
+            .model
+            .problem
+            .columns()
+            .iter()
+            .filter(|(_, col)| col.integrality() == problem::column::Integrality::Integer)
+            .count();
+        let int_ratio_ppm = int_cols
+            .saturating_mul(1_000_000)
+            .checked_div(total_cols)
+            .and_then(|v| u64::try_from(v).ok())
+            .map_or(0, |v| v.min(1_000_000));
+        let initial_budgets = controller.allocate_family_budgets_in_round(
+            eff_families,
+            eff_families,
+            input.budget.work_remaining,
+            int_ratio_ppm,
+        );
+        let mut remaining_families = eff_families;
 
         for slot in SEPARATION_ORDER {
             if clock::CancelToken::any_cancelled(input.cancel) {
@@ -215,24 +301,37 @@ impl CutRound {
             if clock.is_frame_expired() {
                 break;
             }
-            if !input.settings.families.contains(slot) {
+            if !eff_families.contains(slot) {
                 continue;
             }
             let remaining_global = input.budget.work_remaining.saturating_sub(work_spent);
             if remaining_global == 0 {
                 break;
             }
+            let budgets = controller.allocate_family_budgets_in_round(
+                remaining_families,
+                eff_families,
+                remaining_global,
+                int_ratio_ppm,
+            );
+            remaining_families = remaining_families.without(slot);
+            let initial_share = initial_budgets.get(&slot).copied().unwrap_or(0);
+            let redist_cap = match slot {
+                cut::SeparatorSlot::Cglp | cut::SeparatorSlot::Implied => initial_share,
+                _ => initial_share.saturating_mul(2),
+            };
             let fam_sub_budget = budgets
                 .get(&slot)
                 .copied()
-                .unwrap_or(scheduler::MIN_FAMILY_FLOOR_WORK)
+                .unwrap_or(0)
+                .min(redist_cap)
                 .min(remaining_global);
             if fam_sub_budget == 0 {
                 continue;
             }
             let fam_budget = if fam_sub_budget >= cut_rate {
                 fam_sub_budget / cut_rate
-            } else if work_spent == 0 {
+            } else if remaining_global >= cut_rate {
                 1
             } else {
                 0
@@ -240,12 +339,15 @@ impl CutRound {
             if fam_budget == 0 {
                 continue;
             }
-            let env = separate::SeparationEnv::new(input.model, input.relaxation, input.scope)
+            let mut env = separate::SeparationEnv::new(input.model, input.relaxation, input.scope)
                 .with_control(separate::PassControl::new(
                     input.settings,
                     fam_budget,
                     input.cancel,
                 ));
+            if let Some(ref derived) = derived_vubs {
+                env = env.with_derived_vubs(derived);
+            }
 
             let res = match slot {
                 cut::SeparatorSlot::Knapsack => knapsack::separate(&env, &bases),
@@ -290,6 +392,8 @@ impl CutRound {
             ),
             raw_candidates,
         );
+
+        controller.observe_round_families(&generated_by_family, &selected.accepted);
 
         let mut pool_refs = Vec::with_capacity(selected.accepted.len());
         for c in &selected.accepted {
@@ -336,7 +440,7 @@ pub fn advance_loop(
 }
 
 /// Reconciles active worker LP cut handles against global `cut_pool` validity at `(level, lineage)`
-/// using P0-safe generation verification.
+/// using generation-verified validity checking.
 #[must_use]
 pub fn sync_worker_pool_cuts(
     cut_pool: &pool::CutPool,
@@ -347,6 +451,354 @@ pub fn sync_worker_pool_cuts(
     let desired = cut_pool.valid_stamped_refs(level, lineage);
 
     cut_pool.sync_worker_delta(worker_cuts, &desired)
+}
+
+#[derive(Clone, Copy)]
+struct FacilityVarSub {
+    bin: column::Id,
+    var_is_binary: bool,
+    a_var: i128,
+    a_bin: i128,
+    rhs: i128,
+    row: cut::RowPremise,
+    mult: i128,
+    validity: validity::Validity,
+}
+
+fn is_unfixed_binary(
+    prob: &problem::Problem,
+    col_sides: &[exact::BoundSides],
+    col: column::Id,
+) -> bool {
+    separate::is_binary_column(prob, col_sides, col)
+}
+
+fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], point: &[f64]) {
+    const TIGHT_SLACK_TOL: f64 = 1e-3;
+    const NEAR_SLACK_TOL: f64 = 0.25;
+
+    let mut ranked: Vec<(u8, bool, f64, usize, usize)> = bases
+        .iter()
+        .enumerate()
+        .map(|(idx, base)| {
+            let mut act = 0.0_f64;
+            for (col, coeff) in base.derivation.terms() {
+                let x = point.get(col.slot()).copied().unwrap_or(0.0);
+                act += (coeff as f64) * x;
+            }
+            let upper = base.derivation.upper() as f64;
+            let slack = (upper - act).max(0.0);
+            let tier = if !slack.is_finite() {
+                3_u8
+            } else if slack <= TIGHT_SLACK_TOL {
+                0_u8
+            } else if slack <= NEAR_SLACK_TOL {
+                1_u8
+            } else {
+                2_u8
+            };
+            let defer_two_var = base.derivation.len() <= 2;
+            (tier, defer_two_var, slack, base.derivation.len(), idx)
+        })
+        .collect();
+
+    ranked.sort_by(|l, r| {
+        l.0.cmp(&r.0)
+            .then_with(|| l.1.cmp(&r.1))
+            .then_with(|| l.2.total_cmp(&r.2))
+            .then_with(|| l.3.cmp(&r.3))
+            .then_with(|| l.4.cmp(&r.4))
+    });
+
+    let perm: Vec<usize> = ranked.into_iter().map(|entry| entry.4).collect();
+    let mut visited = vec![false; bases.len()];
+    for start in 0..perm.len() {
+        if visited.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            if let Some(slot) = visited.get_mut(cur) {
+                *slot = true;
+            }
+            let next = perm.get(cur).copied().unwrap_or(cur);
+            if next == start {
+                break;
+            }
+            bases.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
+fn project_facility_bases(
+    prob: &problem::Problem,
+    col_sides: &[exact::BoundSides],
+    bases: &[separate::BaseInequality],
+    scope: separate::SeparationScope<'_>,
+    op_limit: u64,
+    cancel: Option<&clock::CancelToken>,
+) -> Vec<separate::BaseInequality> {
+    let mut subs_by_var: BTreeMap<column::Id, Vec<FacilityVarSub>> = BTreeMap::new();
+    let mut hub_degree: BTreeMap<column::Id, usize> = BTreeMap::new();
+    let mut ops = 0_u64;
+
+    for base in bases {
+        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
+            break;
+        }
+        ops = ops.saturating_add(1);
+        if base.derivation.len() != 2 {
+            continue;
+        }
+        let [(premise, mult)] = base.rows.as_slice() else {
+            continue;
+        };
+        if *mult <= 0 {
+            continue;
+        }
+        let Some(sub_validity) =
+            separate::join_validity(base.validity, scope.validity, scope.lineage)
+        else {
+            continue;
+        };
+        let mut terms = base.derivation.terms();
+        let (Some((c0, a0)), Some((c1, a1)), None) = (terms.next(), terms.next(), terms.next())
+        else {
+            continue;
+        };
+        if a0 == 0 || a1 == 0 {
+            continue;
+        }
+        let b0 = is_unfixed_binary(prob, col_sides, c0);
+        let b1 = is_unfixed_binary(prob, col_sides, c1);
+        let rhs = base.derivation.upper();
+
+        if b0 != b1 {
+            let (var, a_var, bin, a_bin) = if b1 {
+                (c0, a0, c1, a1)
+            } else {
+                (c1, a1, c0, a0)
+            };
+            subs_by_var.entry(var).or_default().push(FacilityVarSub {
+                bin,
+                var_is_binary: false,
+                a_var,
+                a_bin,
+                rhs,
+                row: *premise,
+                mult: *mult,
+                validity: sub_validity,
+            });
+        } else if b0 && b1 && rhs == 0 {
+            if a0 > 0 && a1 < 0 {
+                *hub_degree.entry(c1).or_insert(0) += 1;
+                subs_by_var.entry(c0).or_default().push(FacilityVarSub {
+                    bin: c1,
+                    var_is_binary: true,
+                    a_var: a0,
+                    a_bin: a1,
+                    rhs,
+                    row: *premise,
+                    mult: *mult,
+                    validity: sub_validity,
+                });
+            } else if a1 > 0 && a0 < 0 {
+                *hub_degree.entry(c0).or_insert(0) += 1;
+                subs_by_var.entry(c1).or_default().push(FacilityVarSub {
+                    bin: c0,
+                    var_is_binary: true,
+                    a_var: a1,
+                    a_bin: a0,
+                    rhs,
+                    row: *premise,
+                    mult: *mult,
+                    validity: sub_validity,
+                });
+            }
+        }
+    }
+
+    if subs_by_var.is_empty() || ops >= op_limit {
+        return Vec::new();
+    }
+
+    subs_by_var.retain(|var, list| {
+        let var_deg = hub_degree.get(var).copied().unwrap_or(0);
+        list.retain(|sub| {
+            !sub.var_is_binary
+                || (var_deg == 0 && hub_degree.get(&sub.bin).copied().unwrap_or(0) >= 2)
+        });
+        !list.is_empty()
+    });
+    if subs_by_var.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_keys: BTreeSet<(Vec<(column::Id, i128)>, i128)> = BTreeSet::new();
+    for base in bases {
+        if base.derivation.len() >= 2
+            && base.derivation.len() <= MAX_FACILITY_INPUT_LEN
+            && base
+                .derivation
+                .terms()
+                .all(|(c, _)| is_unfixed_binary(prob, col_sides, c))
+        {
+            let terms: Vec<(column::Id, i128)> = base.derivation.terms().collect();
+            seen_keys.insert((terms, base.derivation.upper()));
+        }
+    }
+
+    let mut projected = Vec::new();
+    for base in bases {
+        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
+            break;
+        }
+        let len = base.derivation.len();
+        if !(2..=MAX_FACILITY_INPUT_LEN).contains(&len) {
+            continue;
+        }
+        ops = ops.saturating_add(u64::try_from(len).unwrap_or(1));
+        let Some(mut cur_validity) =
+            separate::join_validity(base.validity, scope.validity, scope.lineage)
+        else {
+            continue;
+        };
+
+        let mut net_terms: BTreeMap<column::Id, i128> = BTreeMap::new();
+        let mut upper = base.derivation.upper();
+        let mut rows = base.rows.clone();
+        let mut substituted = 0_usize;
+        let mut eliminated_non_binary = 0_usize;
+        let mut failed = false;
+
+        for (col, coeff) in base.derivation.terms() {
+            let col_is_bin = is_unfixed_binary(prob, col_sides, col);
+            let mut best_sub: Option<(bool, u128, i128, FacilityVarSub)> = None;
+            if let Some(cands) = subs_by_var.get(&col) {
+                for &sub in cands {
+                    let sign_matches = (coeff < 0 && sub.a_var > 0) || (coeff > 0 && sub.a_var < 0);
+                    if !sign_matches || (col_is_bin && coeff > 0) {
+                        continue;
+                    }
+                    let (Some(abs_coeff), Some(abs_var)) =
+                        (coeff.checked_abs(), sub.a_var.checked_abs())
+                    else {
+                        continue;
+                    };
+                    if abs_var == 0 || abs_coeff % abs_var != 0 {
+                        continue;
+                    }
+                    let Some(scale) = abs_coeff.checked_div(abs_var) else {
+                        continue;
+                    };
+                    let Some(scaled_bin) = scale.checked_mul(sub.a_bin) else {
+                        continue;
+                    };
+                    let prefer_unit_scale = scale == 1;
+                    let mag = scaled_bin.unsigned_abs();
+                    let better = best_sub.as_ref().is_none_or(|(b_unit, b_mag, _, b_sub)| {
+                        (prefer_unit_scale, *b_mag) > (*b_unit, mag)
+                            || (prefer_unit_scale == *b_unit
+                                && *b_mag == mag
+                                && sub.bin < b_sub.bin)
+                    });
+                    if better {
+                        best_sub = Some((prefer_unit_scale, mag, scale, sub));
+                    }
+                }
+            }
+
+            if let Some((_, _, scale, sub)) = best_sub {
+                let Some(next_val) =
+                    separate::join_validity(cur_validity, sub.validity, scope.lineage)
+                else {
+                    failed = true;
+                    break;
+                };
+                let Some(delta_bin) = scale.checked_mul(sub.a_bin) else {
+                    failed = true;
+                    break;
+                };
+                let Some(delta_rhs) = scale.checked_mul(sub.rhs) else {
+                    failed = true;
+                    break;
+                };
+                let Some(next_upper) = upper.checked_add(delta_rhs) else {
+                    failed = true;
+                    break;
+                };
+                let Some(row_mult) = scale.checked_mul(sub.mult) else {
+                    failed = true;
+                    break;
+                };
+                let Some(next_bin_coeff) = net_terms
+                    .get(&sub.bin)
+                    .copied()
+                    .unwrap_or(0)
+                    .checked_add(delta_bin)
+                else {
+                    failed = true;
+                    break;
+                };
+                cur_validity = next_val;
+                upper = next_upper;
+                rows.push((sub.row, row_mult));
+                net_terms.insert(sub.bin, next_bin_coeff);
+                substituted = substituted.saturating_add(1);
+                if !col_is_bin {
+                    eliminated_non_binary = eliminated_non_binary.saturating_add(1);
+                }
+                continue;
+            }
+
+            let is_fixed_int = prob
+                .columns()
+                .get(col)
+                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                && col_sides
+                    .get(col.slot())
+                    .and_then(|s| s.exact_lower().zip(s.exact_upper()))
+                    .is_some_and(|(lo, hi)| lo == hi);
+
+            if col_is_bin || is_fixed_int {
+                let Some(next_coeff) = net_terms.get(&col).copied().unwrap_or(0).checked_add(coeff)
+                else {
+                    failed = true;
+                    break;
+                };
+                net_terms.insert(col, next_coeff);
+            } else {
+                failed = true;
+                break;
+            }
+        }
+
+        if failed || (substituted < 2 && eliminated_non_binary == 0) || substituted == 0 {
+            continue;
+        }
+        let terms: Vec<(column::Id, i128)> =
+            net_terms.into_iter().filter(|&(_, v)| v != 0).collect();
+        let active_bin_terms = terms
+            .iter()
+            .filter(|&&(c, _)| is_unfixed_binary(prob, col_sides, c))
+            .count();
+        if !(2..=MAX_FACILITY_INPUT_LEN).contains(&terms.len())
+            || active_bin_terms < 2
+            || upper >= 0
+            || !terms.iter().all(|&(_, v)| v < 0)
+        {
+            continue;
+        }
+        if !seen_keys.insert((terms.clone(), upper)) {
+            continue;
+        }
+        if let Some(deriv) = exact::Derivation::new(terms, upper) {
+            projected.push(separate::BaseInequality::new(deriv, rows, cur_validity));
+        }
+    }
+
+    projected
 }
 
 #[cfg(test)]
@@ -420,5 +872,49 @@ mod tests {
             clock_spent <= sub_tick_cap.saturating_add(cut_rate.saturating_mul(64)),
             "sub-tick overrun: spent={clock_spent}, cap={sub_tick_cap}, rate={cut_rate}"
         );
+    }
+
+    #[test]
+    fn prioritize_bases_defers_two_var_rows_behind_tight_multi_var_constraints() {
+        let mut b = builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let x3 = b.add_binary().expect("x3");
+        // Two-var tight row (len == 2, slack == 0)
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("pair");
+        // Multi-var tight row (len == 4, slack == 0)
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            domain::Range::AtMost(2),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("quad");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let mut bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let point = vec![0.5_f64; 4];
+
+        super::prioritize_bases_by_slack(&mut bases, &point);
+        assert_eq!(bases.len(), 2);
+        assert_eq!(bases.first().map(|base| base.derivation.len()), Some(4));
+        assert_eq!(bases.get(1).map(|base| base.derivation.len()), Some(2));
     }
 }

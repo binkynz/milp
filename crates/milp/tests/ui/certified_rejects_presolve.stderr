@@ -1,0 +1,11 @@
+error[E0609]: no field `presolve` on type `CertifiedOptions`
+ --> $DIR/certified_rejects_presolve.rs:6:10
+  |
+6 |     cert.presolve = options::Effort::Standard;
+  |          ^^^^^^^^ unknown field
+  |
+  = note: available fields are: `proof_memory`, `tree_memory`, `budget`, `time_limit`, `parallelism` ... and 3 others
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0609`.

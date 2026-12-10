@@ -1,12 +1,16 @@
 //! Clock-isolated exact dual, Farkas, primal-dual, and rational candidate
 //! verification helpers enforcing `SteeringOnly` vs. `safe_direct()` contracts.
 
+use num_rational::BigRational;
+use num_traits::Zero as _;
 use thiserror::Error;
 
 use milp_core::clock;
+use milp_core::domain;
 use milp_core::problem::column;
-use milp_exact::number;
-use milp_simplex::{bound, cert, session as simplex_session, solve};
+use milp_exact::{number, value};
+use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::{bound, cert, model as simplex_model, session as simplex_session, solve};
 
 use crate::kernel::model;
 use crate::policy;
@@ -44,6 +48,99 @@ pub struct VerifiedBounds {
     pub safe_bound: Option<bound::Safe>,
     /// Extracted owned primal-dual certificate awaiting session confirmation, if requested.
     pub primal_dual: Option<cert::PrimalDual>,
+}
+
+/// Exact anchored reduced cost extracted from an optimal simplex solve.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawReducedCost {
+    /// Canonical MIP column slot.
+    pub column: column::Id,
+    /// Nonbasic anchored domain side (`Lower` when `rc > 0`, `Upper` when `rc < 0`).
+    pub anchor_side: domain::Side,
+    /// Active simplex session lower bound at optimum.
+    pub session_lower: i64,
+    /// Active simplex session upper bound at optimum.
+    pub session_upper: i64,
+    /// Exact positive reduced-cost magnitude `|rc|`.
+    pub abs_rc: number::Rational,
+}
+
+/// Exact safe LP lower bound paired with nonzero nonbasic reduced costs from one dual proof.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawReducedCostBundle {
+    /// Exact safe dual lower bound produced by the same dual proof object as `entries`.
+    pub lp_bound: value::Value,
+    /// Nonzero anchored nonbasic reduced costs.
+    pub entries: Vec<RawReducedCost>,
+}
+
+/// Extracts exact safe lower bounds paired with nonbasic reduced costs inside a
+/// [`clock::DummyClockGuard`], returning `Ok(None)` under [`policy::BoundEvalMode::SteeringOnly`]
+/// or whenever exact reduced-cost certification cannot certify without free-column correction.
+///
+/// Caller populates `session_lower`/`session_upper` on each returned entry from the session's
+/// active box bounds.
+pub fn extract_safe_reduced_costs(
+    view: &solve::solution::View<'_>,
+    col_map: &[simplex_model::column::Id],
+    eval_mode: policy::BoundEvalMode,
+    clock: &mut clock::DetClock,
+) -> Result<Option<RawReducedCostBundle>, VerifyError> {
+    if eval_mode == policy::BoundEvalMode::SteeringOnly {
+        return Ok(None);
+    }
+
+    let guard = clock.enter_dummy();
+    let res = (|| -> Result<Option<RawReducedCostBundle>, VerifyError> {
+        let Some(lp_bound) = view.safe().map_err(|_| VerifyError::SimplexInvariant)? else {
+            return Ok(None);
+        };
+        let zero = BigRational::zero();
+        let mut entries = Vec::new();
+        for (slot, &sid) in col_map.iter().enumerate() {
+            let expected_side = match view.status(sid) {
+                Some(simplex_basis::Status::Lower) => domain::Side::Lower,
+                Some(simplex_basis::Status::Upper) => domain::Side::Upper,
+                None | Some(simplex_basis::Status::Basic) => continue,
+            };
+            let Some(rc) = view
+                .safe_reduced_cost(sid)
+                .map_err(|_| VerifyError::SimplexInvariant)?
+            else {
+                continue;
+            };
+            let rc_rat = number::Rational::from_value(rc.value());
+            let rc_br = rc_rat.to_big_rational();
+            let abs_rc = match expected_side {
+                domain::Side::Lower if rc_br > zero => rc_rat,
+                domain::Side::Upper if rc_br < zero => number::Rational::from_big(-rc_br),
+                _ => continue,
+            };
+            let Ok(slot_u32) = u32::try_from(slot) else {
+                continue;
+            };
+            entries.push(RawReducedCost {
+                column: column::Id::new(slot_u32),
+                anchor_side: expected_side,
+                session_lower: 0,
+                session_upper: 0,
+                abs_rc,
+            });
+        }
+        if entries.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(RawReducedCostBundle {
+                lp_bound: lp_bound.value(),
+                entries,
+            }))
+        }
+    })();
+    let _ = guard.finish();
+
+    res
 }
 
 /// Extracts exact safe lower bounds from `view` honoring [`policy::BoundEvalMode`]:

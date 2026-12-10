@@ -14,7 +14,7 @@ use milp_core::{clock, problem, space};
 
 use super::{component, record, working};
 
-const TINY_BLOCK_MAX_COLS: usize = 4;
+pub(super) const TINY_BLOCK_MAX_COLS: usize = 4;
 const TINY_BLOCK_MAX_ENUM_POINTS: usize = 256;
 
 /// Attempts to solve all eligible trivial disconnected components in `ws` directly

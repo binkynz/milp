@@ -2,19 +2,15 @@
 
 Internal workspace crate of `milp`; depend on `milp` directly.
 
-Under zero-`bigint` default features (`default = []`, zero `num-bigint`, `milp-simplex`, or
-`milp-format` dependencies), `milp-core` provides pure backend-free domain bounds (`domain`), dense
-typed-key tables (`index`), invariant errors (`invariant`), lightweight row origin identifiers
-(`row_origin`), worker-local deterministic work clocks (`clock`: `DetClock`, `QuantizedCap`,
-`ClockView`, `ClockFrame`, `DummyClockGuard`, `GlobalClock`), and bounded caller-owned
-execution pools (`exec`: `Execution`, `EpochExecutor`, `ThreadPool`, `WorkerCount`,
-`SolveId`).
+Under zero-`bigint` defaults (`default = []`, zero `num-bigint`/`milp-simplex`/`milp-format`),
+`milp-core` provides domain bounds (`domain`), dense typed-key tables (`index`), invariant errors
+(`invariant`), row origins (`row_origin`), deterministic work clocks (`clock`: `DetClock` at
+`2^20` sub-ticks per coarse tick and `1 WorkUnit = 1,024` sub-ticks, `QuantizedCap`, `ClockFrame`,
+`DummyClockGuard`, `GlobalClock`), and bounded execution pools (`exec::ThreadPool`).
 
-Enabling the optional `bigint` feature adds unscaled exact-decimal intermediate representation
-(`raw`), exact rational scaling and lossless rescaling (`scale`), canonical exact immutable
-`Problem` IR (`problem`, with native linear, indicator, and cardinality constraints), coordinate
-spaces and validity regions (`space`), exact dual/Farkas/VIPR proof verification (`proof`), and
-independent rational feasibility checking (`check`).
+Enabling `bigint` adds unscaled decimal IR (`raw`), exact rational scaling (`scale`), canonical
+immutable `Problem` IR (`problem` with native linear, `Indicator`, and `Cardinality` rows),
+coordinate spaces (`space`), exact proofs (`proof`), and independent checking (`check`).
 
 ## Example
 
@@ -29,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut local = clock::DetClock::new(worker, weights);
         let mut frame = local.push_frame(clock::QuantizedCap::from_ticks(1_000));
         frame.record(clock::CounterFamily::Engine, 16);
-        let _spent = frame.finish();
+        let _ = frame.finish();
         local.spent_sub_ticks()
     })?;
     assert_eq!(totals, vec![16 * 1_024, 16 * 1_024]);
@@ -37,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run the canonical problem and deterministic clock example with `bigint` enabled:
+Run the problem IR and clock example with `bigint`:
 
 ```sh
 cargo run -p milp-core --features bigint --example problem_and_clock

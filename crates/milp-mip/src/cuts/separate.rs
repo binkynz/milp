@@ -140,6 +140,8 @@ pub struct SeparationEnv<'a> {
     pub scope: SeparationScope<'a>,
     /// Per-separator budget, settings, and cancellation control.
     pub control: PassControl<'a>,
+    /// Optional derived VUB table + exact premise index populated from base inequalities.
+    derived_vubs: Option<&'a DerivedVubIndex>,
 }
 
 impl<'a> SeparationEnv<'a> {
@@ -155,6 +157,7 @@ impl<'a> SeparationEnv<'a> {
             relaxation,
             scope,
             control: PassControl::new(settings::CutSettings::default(), u64::MAX, None),
+            derived_vubs: None,
         }
     }
 
@@ -163,6 +166,33 @@ impl<'a> SeparationEnv<'a> {
     pub const fn with_control(mut self, control: PassControl<'a>) -> Self {
         self.control = control;
         self
+    }
+
+    /// Attaches dynamically extracted two-variable VUBs and exact row premises for O(log V) lookup.
+    #[must_use]
+    pub const fn with_derived_vubs(mut self, derived_vubs: &'a DerivedVubIndex) -> Self {
+        self.derived_vubs = Some(derived_vubs);
+        self
+    }
+
+    /// Returns the active [`structure::VubTable`] (derived base-row fallback when present, else `model.structure.vubs`).
+    #[must_use]
+    pub const fn vubs(&self) -> &'a structure::VubTable {
+        match self.derived_vubs {
+            Some(derived) => &derived.table,
+            None => &self.model.structure.vubs,
+        }
+    }
+
+    /// Looks up exact support premises from `derived_vubs` when populated from base inequalities.
+    #[must_use]
+    pub fn derived_vub_premise(
+        &self,
+        vub: structure::VubEntry,
+    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+        self.derived_vubs
+            .and_then(|derived| derived.lookup(vub))
+            .map(|(rows, val)| (rows.to_vec(), val))
     }
 
     /// Returns `true` when cooperative cancellation has been signaled.
@@ -622,6 +652,100 @@ pub fn iter_all_vubs<'a>(
         .flat_map(move |(col, _)| vubs.entries_of(col).iter())
 }
 
+type DerivedVubKey = (column::Id, column::Id, i128, i128);
+type DerivedVubPremise = (Vec<(cut::RowPremise, i128)>, validity::Validity);
+type DerivedVubMap = BTreeMap<DerivedVubKey, DerivedVubPremise>;
+
+/// Dynamically derived two-variable VUB table paired with exact support row premises.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct DerivedVubIndex {
+    /// Extracted VUB entries indexed by target variable column.
+    pub table: structure::VubTable,
+    premises: DerivedVubMap,
+}
+
+impl DerivedVubIndex {
+    /// Extracts valid `var <= factor * bin + offset` entries from two-variable base inequalities.
+    #[must_use]
+    pub fn from_bases(
+        problem: &problem::Problem,
+        col_sides: &[exact::BoundSides],
+        scope_validity: validity::Validity,
+        lineage: Option<&space_node::Lineage>,
+        bases: &[BaseInequality],
+    ) -> Self {
+        let mut table = structure::VubTable::new();
+        let mut premises: DerivedVubMap = BTreeMap::new();
+
+        for base in bases {
+            if base.derivation.len() != 2 {
+                continue;
+            }
+            let mut it = base.derivation.terms();
+            let (Some((c0, a0)), Some((c1, a1)), None) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if a0 == 0 || a1 == 0 {
+                continue;
+            }
+            let b0 = is_binary_column(problem, col_sides, c0);
+            let b1 = is_binary_column(problem, col_sides, c1);
+            if b0 == b1 {
+                continue;
+            }
+            let (bin, a_bin, var, a_var) = if b0 {
+                (c0, a0, c1, a1)
+            } else {
+                (c1, a1, c0, a0)
+            };
+            let upper = base.derivation.upper();
+            if a_var <= 0 || upper % a_var != 0 || a_bin % a_var != 0 {
+                continue;
+            }
+            let Some(factor) = a_bin.checked_neg().and_then(|n| n.checked_div(a_var)) else {
+                continue;
+            };
+            let Some(offset) = upper.checked_div(a_var) else {
+                continue;
+            };
+            let Some(scaled_rows) = scale_vub_rows(&base.rows, a_var) else {
+                continue;
+            };
+            let Some(validity) = (if is_global_binary_column(problem, bin) {
+                Some(base.validity)
+            } else {
+                join_validity(base.validity, scope_validity, lineage)
+            }) else {
+                continue;
+            };
+            let key = (var, bin, factor, offset);
+            if premises.contains_key(&key) {
+                continue;
+            }
+            table.insert(structure::VubEntry {
+                variable: var,
+                binary: bin,
+                factor,
+                offset,
+                validity,
+            });
+            premises.insert(key, (scaled_rows, base.validity));
+        }
+
+        Self { table, premises }
+    }
+
+    fn lookup(
+        &self,
+        vub: structure::VubEntry,
+    ) -> Option<(&[(cut::RowPremise, i128)], validity::Validity)> {
+        self.premises
+            .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
+            .map(|(rows, val)| (rows.as_slice(), *val))
+    }
+}
+
 /// Searches `bases` for an exact single-row support inequality proving `x <= factor * b + offset`.
 #[must_use]
 pub fn find_vub_row_premise(
@@ -629,6 +753,9 @@ pub fn find_vub_row_premise(
     bases: &[BaseInequality],
     vub: structure::VubEntry,
 ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+    if let Some(found) = env.derived_vub_premise(vub) {
+        return Some(found);
+    }
     for base in bases {
         if base.derivation.len() != 2 {
             continue;
@@ -797,3 +924,69 @@ pub fn edge_implied_binary_trigger(
 
 /// Records row-ref generation helper paired with `BTreeMap` determinism check.
 pub type RowValidityMap = BTreeMap<row_origin::RowRef, validity::Validity>;
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, separate};
+    use crate::kernel::{model, structure};
+
+    #[test]
+    fn derived_vub_index_extracts_and_resolves_row_premises() {
+        let mut b = builder::Builder::new();
+        let bin = b.add_binary().expect("bin");
+        let cont = b.add_continuous(0, 100).expect("cont");
+        // 2*cont - 10*bin <= 20  =>  cont <= 5*bin + 10
+        b.add_linear_domain(
+            vec![(cont, 2), (bin, -10)],
+            domain::Range::AtMost(20),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("vub_row");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let derived =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let point = vec![0.4_f64, 5.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+
+        let entries: Vec<_> = separate::iter_all_vubs(&prob, env.vubs()).collect();
+        assert_eq!(entries.len(), 1);
+        let entry = *entries.first().expect("entry");
+        assert_eq!(entry.variable, cont);
+        assert_eq!(entry.binary, bin);
+        assert_eq!(entry.factor, 5);
+        assert_eq!(entry.offset, 10);
+
+        let (premises, _) = separate::find_vub_row_premise(&env, &[], *entry).expect("premise");
+        assert_eq!(premises.len(), 1);
+    }
+}

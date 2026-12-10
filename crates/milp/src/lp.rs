@@ -7,7 +7,9 @@
 //! rational primals, duals, reduced costs, Farkas proofs, and recession rays.
 
 mod build;
+mod presolve;
 mod session;
+mod verify;
 
 use std::collections::BTreeMap;
 use std::ops::{Add, Index, Mul, Neg, Sub};
@@ -179,6 +181,20 @@ impl LpRay {
     }
 }
 
+/// Exact `i128` LP presolve policy during clean [`LpSolver::solve_with`] calls.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LpPresolve {
+    /// Run exact `i128` LP presolve, exact postsolve reconstruction, and unpresolved fallback on
+    /// clean solves without active incremental bounds or cutoffs (note: postsolved optima omit
+    /// dual multipliers, reduced costs, and basis statuses when reductions are applied).
+    Auto,
+    /// Solve directly on the active simplex session, preserving dual multipliers, reduced costs,
+    /// and basis statuses.
+    #[default]
+    Off,
+}
+
 /// Optional deterministic controls passed to [`LpSolver::solve_with`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
@@ -191,6 +207,8 @@ pub struct LpOptions {
     pub cutoff: Option<exact::Rational>,
     /// Optional cooperative cancellation signal.
     pub cancel: Option<exec::CancelToken>,
+    /// Exact `i128` LP presolve mode on clean solves.
+    pub presolve: LpPresolve,
     /// Perturbation seed override.
     pub seed: u64,
 }
@@ -227,6 +245,13 @@ impl LpOptions {
     #[must_use]
     pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
         self.cancel = Some(token);
+        self
+    }
+
+    /// Configures exact `i128` LP presolve for clean initial solves.
+    #[must_use]
+    pub const fn with_presolve(mut self, presolve: LpPresolve) -> Self {
+        self.presolve = presolve;
         self
     }
 }
@@ -326,6 +351,67 @@ impl LpSolution {
     #[must_use]
     pub const fn work_units(&self) -> u64 {
         self.work_units
+    }
+
+    pub(crate) fn optimal_primals_only(
+        objective: exact::Rational,
+        primals: Vec<exact::Rational>,
+        pivots: u64,
+        work_units: u64,
+    ) -> Self {
+        Self {
+            status: Status::Optimal,
+            stop_reason: Some(outcome::StopReason::Completed),
+            safe_dual_bound: Some(objective.clone()),
+            objective: Some(objective),
+            primals,
+            duals: Vec::new(),
+            reduced_costs: Vec::new(),
+            basis: Vec::new(),
+            farkas: None,
+            ray: None,
+            pivots,
+            work_units,
+        }
+    }
+
+    pub(crate) fn infeasible_without_farkas(pivots: u64, work_units: u64) -> Self {
+        Self {
+            status: Status::Infeasible,
+            stop_reason: Some(outcome::StopReason::Completed),
+            objective: None,
+            safe_dual_bound: None,
+            primals: Vec::new(),
+            duals: Vec::new(),
+            reduced_costs: Vec::new(),
+            basis: Vec::new(),
+            farkas: None,
+            ray: None,
+            pivots,
+            work_units,
+        }
+    }
+
+    pub(crate) fn unsolved_with_stop(
+        stop_reason: outcome::StopReason,
+        safe_dual_bound: Option<exact::Rational>,
+        pivots: u64,
+        work_units: u64,
+    ) -> Self {
+        Self {
+            status: Status::Unsolved,
+            stop_reason: Some(stop_reason),
+            objective: None,
+            safe_dual_bound,
+            primals: Vec::new(),
+            duals: Vec::new(),
+            reduced_costs: Vec::new(),
+            basis: Vec::new(),
+            farkas: None,
+            ray: None,
+            pivots,
+            work_units,
+        }
     }
 }
 

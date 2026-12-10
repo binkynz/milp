@@ -523,16 +523,88 @@ impl Trail {
         Ok(())
     }
 
-    /// `O(1)` decision depth at which `(column, side)` reached at least `threshold`.
+    /// Decision depth at which `(column, side)` first reached at least `threshold`.
     #[must_use]
-    pub fn premise_depth(&self, column: column::Id, side: domain::Side, _threshold: i64) -> u32 {
+    pub fn premise_depth(&self, column: column::Id, side: domain::Side, threshold: i64) -> u32 {
         let Some(cm) = self.meta.get(column.slot()) else {
             return 0;
         };
-        match side {
+        let side_depth = match side {
             domain::Side::Lower => cm.lower.depth,
             domain::Side::Upper => cm.upper.depth,
+        };
+        if side_depth == 0 {
+            return 0;
         }
+        let satisfied_by_value = |v: i64| match side {
+            domain::Side::Lower => v >= threshold,
+            domain::Side::Upper => v <= threshold,
+        };
+        let satisfied_by_ep = |ep: domain::Endpoint| ep.finite().is_some_and(satisfied_by_value);
+
+        let mut matching = self
+            .entries
+            .iter()
+            .filter(|e| e.column == column && e.side == side);
+        let Some(first) = matching.next() else {
+            return side_depth;
+        };
+        if satisfied_by_ep(first.previous) {
+            return 0;
+        }
+        if satisfied_by_value(first.applied) {
+            return first.depth;
+        }
+        for entry in matching {
+            if satisfied_by_value(entry.applied) {
+                return entry.depth;
+            }
+        }
+
+        side_depth
+    }
+
+    /// Decision depth at which the active trail box first strictly falsified `lit`
+    /// (`upper < value` for `Lower`, `lower > value` for `Upper`).
+    #[must_use]
+    pub fn falsified_depth(&self, lit: Literal) -> u32 {
+        let opp_side = lit.side.other();
+        let Some(cm) = self.meta.get(lit.column.slot()) else {
+            return 0;
+        };
+        let side_depth = match opp_side {
+            domain::Side::Lower => cm.lower.depth,
+            domain::Side::Upper => cm.upper.depth,
+        };
+        if side_depth == 0 {
+            return 0;
+        }
+        let falsified_by_value = |v: i64| match lit.side {
+            domain::Side::Lower => v < lit.value,
+            domain::Side::Upper => v > lit.value,
+        };
+        let falsified_by_ep = |ep: domain::Endpoint| ep.finite().is_some_and(falsified_by_value);
+
+        let mut matching = self
+            .entries
+            .iter()
+            .filter(|e| e.column == lit.column && e.side == opp_side);
+        let Some(first) = matching.next() else {
+            return side_depth;
+        };
+        if falsified_by_ep(first.previous) {
+            return 0;
+        }
+        if falsified_by_value(first.applied) {
+            return first.depth;
+        }
+        for entry in matching {
+            if falsified_by_value(entry.applied) {
+                return entry.depth;
+            }
+        }
+
+        side_depth
     }
 
     /// Current explaining [`TrailReason`] for `(column, side)`.
@@ -610,6 +682,16 @@ mod tests {
             trail::TightenOutcome::Tightened
         );
         assert_eq!(tr.premise_depth(x1, domain::Side::Upper, 3), 1);
+
+        // Deeper tightenings report the earliest depth reaching each threshold.
+        assert_eq!(
+            tr.push_decision(trail::Literal::lower(x0, 7)).unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        assert_eq!(tr.premise_depth(x0, domain::Side::Lower, 0), 0);
+        assert_eq!(tr.premise_depth(x0, domain::Side::Lower, 4), 1);
+        assert_eq!(tr.premise_depth(x0, domain::Side::Lower, 6), 2);
+        assert_eq!(tr.premise_depth(x0, domain::Side::Lower, 7), 2);
 
         // Contradictory bound returns Conflict without mutating x1.
         assert_eq!(

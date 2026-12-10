@@ -330,16 +330,21 @@ impl Presolve {
         // 5. O(N+M+nnz) connected-component decomposition + LP-free trivial block solving.
         let decomp = if stopped_reason.is_none() {
             let d = component::decompose(&ws, clock);
-            match trivial::solve_trivial_components(&mut ws, problem, &d, acceptance, cancel, clock)
-            {
-                Ok(rep) => {
-                    if rep.solved_trivial > 0 {
-                        any_modification = true;
+            if policy.trivial_block_solve.is_on() {
+                match trivial::solve_trivial_components(
+                    &mut ws, problem, &d, acceptance, cancel, clock,
+                ) {
+                    Ok(rep) => {
+                        if rep.solved_trivial > 0 {
+                            any_modification = true;
+                        }
                     }
+                    Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
                 }
-                Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
+                component::decompose(&ws, clock)
+            } else {
+                d
             }
-            component::decompose(&ws, clock)
         } else {
             component::decompose(&ws, clock)
         };
@@ -527,5 +532,280 @@ mod tests {
             .map(|&v| number::Rational::from(v))
             .collect();
         check::check_problem(&prob, &rats, check::CheckMode::Integral).unwrap();
+    }
+
+    #[test]
+    fn parallel_merge_then_substituted_or_fixed_rep_postsolve_and_replay_exact() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // 1. Degenerate tied instance: x0+x1+x2+x3 == 2, x0+x1 >= 1, x2+x3 <= 1, min 3*(x0+x1+x2+x3).
+        let mut b1 = problem::builder::Builder::new();
+        let x0 = b1.add_binary().unwrap();
+        let x1 = b1.add_binary().unwrap();
+        let x2 = b1.add_binary().unwrap();
+        let x3 = b1.add_binary().unwrap();
+        b1.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            domain::Range::Equal(2),
+            tag(0),
+        )
+        .unwrap();
+        b1.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtLeast(1), tag(1))
+            .unwrap();
+        b1.add_linear_domain(vec![(x2, 1), (x3, 1)], domain::Range::AtMost(1), tag(2))
+            .unwrap();
+        b1.objective(vec![(x0, 3), (x1, 3), (x2, 3), (x3, 3)])
+            .unwrap();
+        let p1 = b1.build().unwrap();
+
+        let mut clk1 = test_clock();
+        let out1 = super::Presolve::run(
+            &p1,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk1,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red1) = out1 else {
+            panic!("expected Reduced for degenerate tied instance");
+        };
+        let mut rclk1 = test_clock();
+        super::replay::verify_replay(&p1, &red1.records, None, &mut rclk1).unwrap();
+        let red_pt1 = space::Point::new(vec![0; red1.problem.columns().len()]);
+        let orig_pt1 = red1.postsolve.try_uncrush(&red_pt1).unwrap();
+        let rats1: Vec<number::Rational> = orig_pt1
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        let lvls1 = check::check_problem(&p1, &rats1, check::CheckMode::Integral).unwrap();
+        let off1 = red1
+            .postsolve
+            .objective_offsets()
+            .unwrap()
+            .first()
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(off1, 6);
+        assert_eq!(lvls1.first(), Some(&number::Rational::from(6_i64)));
+
+        // Also check `uncrush_rational`, `uncrush_relaxed`, and `crush` stay consistent.
+        let red_rats1: Vec<number::Rational> = red_pt1
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        let orig_rats1 = red1.postsolve.uncrush_rational(&red_rats1).unwrap();
+        assert_eq!(orig_rats1, rats1);
+        let orig_rel1 = red1
+            .postsolve
+            .uncrush_relaxed(&space::Relaxed::new(vec![
+                0.0;
+                red1.problem.columns().len()
+            ]))
+            .unwrap();
+        assert_eq!(orig_rel1.width(), 4);
+        assert_eq!(red1.postsolve.crush(&orig_pt1).unwrap(), red_pt1);
+
+        // 2. Merged rep fixed at combined sum `2` splits `(1, 1)` cleanly within `[0, 1]^2`.
+        let mut b2 = problem::builder::Builder::new();
+        let y0 = b2.add_binary().unwrap();
+        let y1 = b2.add_binary().unwrap();
+        let y2 = b2.add_binary().unwrap();
+        let y3 = b2.add_binary().unwrap();
+        b2.add_linear_domain(
+            vec![(y0, 1), (y1, 1), (y2, 1), (y3, 1)],
+            domain::Range::AtLeast(2),
+            tag(0),
+        )
+        .unwrap();
+        b2.add_linear_domain(
+            vec![(y0, 2), (y1, 2), (y2, 3), (y3, 3)],
+            domain::Range::AtMost(5),
+            tag(1),
+        )
+        .unwrap();
+        b2.objective(vec![(y0, 2), (y1, 2), (y2, 3), (y3, 3)])
+            .unwrap();
+        let p2 = b2.build().unwrap();
+
+        let mut clk2 = test_clock();
+        let out2 = super::Presolve::run(
+            &p2,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk2,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red2) = out2 else {
+            panic!("expected Reduced for merged fixed/substituted instance");
+        };
+        let mut rclk2 = test_clock();
+        super::replay::verify_replay(&p2, &red2.records, None, &mut rclk2).unwrap();
+        let red_pt2 = space::Point::new(vec![0; red2.problem.columns().len()]);
+        let orig_pt2 = red2.postsolve.try_uncrush(&red_pt2).unwrap();
+        assert_eq!(orig_pt2.values(), &[1, 1, 0, 0]);
+        let rats2: Vec<number::Rational> = orig_pt2
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        let lvls2 = check::check_problem(&p2, &rats2, check::CheckMode::Integral).unwrap();
+        assert_eq!(lvls2.first(), Some(&number::Rational::from(4_i64)));
+    }
+
+    #[test]
+    fn trivial_block_solve_off_preserves_tiny_component_until_enabled() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_binary().unwrap();
+        b.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(3),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        b.objective(vec![(x0, 3), (x1, 4), (x2, 5)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let off_pol = policy::PresolvePolicy {
+            trivial_block_solve: policy::Switch::Off,
+            ..Default::default()
+        };
+        let mut clk_off = test_clock();
+        let out_off = super::Presolve::run(
+            &prob,
+            off_pol,
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk_off,
+        )
+        .unwrap();
+        let off_counts = match out_off {
+            record::Outcome::Reduced(red) => red.counts,
+            record::Outcome::Unchanged { counts, .. } => counts,
+            other => panic!("unexpected presolve outcome when trivial_block_solve=Off: {other:?}"),
+        };
+        assert_eq!(off_counts.trivial_blocks_solved, 0);
+
+        let mut clk_on = test_clock();
+        let out_on = super::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk_on,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red_on) = out_on else {
+            panic!("expected Reduced when trivial_block_solve=On");
+        };
+        assert_eq!(red_on.counts.trivial_blocks_solved, 1);
+        assert!(red_on.problem.columns().is_empty());
+    }
+
+    #[test]
+    fn free_column_retains_open_sides_across_working_and_emitted_problem() {
+        let mut b = problem::builder::Builder::new();
+        let x_free = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x_bin = b.add_binary().unwrap();
+        let y_fix = b.add_integer(1, 1).unwrap();
+        let tag = problem::constraint::Tag::new(0);
+        // Tie x_free to x_bin so x_free is active, while y_fix triggers presolve reduction.
+        b.add_linear_domain(
+            vec![(x_free, 1), (x_bin, -2)],
+            domain::Range::AtLeast(-5),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(x_free, -1), (x_bin, 2)],
+            domain::Range::AtLeast(-5),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(x_bin, 1), (y_fix, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.objective(vec![(x_free, 0), (x_bin, 1), (y_fix, 3)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(
+            ws.opens
+                .first()
+                .is_some_and(|o| o.lower_open && o.upper_open)
+        );
+
+        let out = super::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let red = match out {
+            record::Outcome::Reduced(r) => r,
+            other => panic!("expected Reduced outcome, got {other:?}"),
+        };
+        let free_cols: Vec<_> = red
+            .problem
+            .columns()
+            .iter()
+            .filter(|(_, c)| {
+                matches!(c.lower(), problem::column::Side::Free)
+                    && matches!(c.upper(), problem::column::Side::Free)
+            })
+            .collect();
+        assert_eq!(free_cols.len(), 1);
+    }
+
+    #[test]
+    fn continuous_pivot_fractional_bound_excursion_blocks_implied_free_elimination() {
+        // 2 * x_cont - y_bin == 0 with x_cont <= 0 forbids y_bin = 1 (`x_cont = 0.5 > 0`).
+        // Integer floor_div(1, 2) = 0 <= 0 would wrongly deem x_cont implied-free.
+        let mut b = problem::builder::Builder::new();
+        let x_cont = b.add_continuous(-10, 0).unwrap();
+        let y_bin = b.add_binary().unwrap();
+        let tag = problem::constraint::Tag::new(0);
+        b.add_linear_domain(
+            vec![(x_cont, 2), (y_bin, -1)],
+            domain::Range::Equal(0),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.objective(vec![(y_bin, -10)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let sub =
+            super::reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
+                .unwrap();
+        assert!(!sub);
+        assert!(ws.rows.iter().any(|r| r.live));
     }
 }

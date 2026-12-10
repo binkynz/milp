@@ -26,7 +26,7 @@ use crate::cuts::{cut, exact, gomory_tableau, separate, settings};
 use crate::kernel::structure;
 use crate::lp_bridge::{basis, session};
 
-const BOUND_MAGNITUDE_LIMIT: i64 = 1_000_000_000;
+const BOUND_MAGNITUDE_LIMIT: i64 = 1_000_000_000_000_000;
 
 /// Smooth row-count taper for extra Gomory cut support allowance above `max_support`.
 struct SupportBudgetPolicy {
@@ -149,10 +149,22 @@ pub fn separate_session(
         }
 
         let header = tab.header();
-        work = u64::try_from(header.len()).unwrap_or(0);
+        let header_budget = env
+            .control
+            .budget
+            .checked_div(3)
+            .unwrap_or(env.control.budget)
+            .max(env.control.budget.min(64));
+        work = 0;
         let mut positions = Vec::new();
 
-        for (pos, basic) in header {
+        for (scan_idx, (pos, basic)) in header.into_iter().enumerate() {
+            if scan_idx % 8 == 0 {
+                work = work.saturating_add(1);
+                if work >= header_budget || env.is_cancelled() {
+                    break;
+                }
+            }
             let pos_slot = pos.slot();
             positions.push((pos_slot, pos));
             let Some(basic_var) = basic else {
@@ -234,10 +246,17 @@ pub fn separate_session(
         });
         candidates.truncate(max_cand);
 
+        let inv_budget = env
+            .control
+            .budget
+            .saturating_mul(3)
+            .checked_div(5)
+            .unwrap_or(env.control.budget)
+            .max(env.control.budget.min(128));
         let pos_map: BTreeMap<u32, session::LpTableauPosition<'_>> =
             positions.into_iter().collect();
         for cand in &candidates {
-            if env.is_cancelled() || work >= env.control.budget {
+            if env.is_cancelled() || work >= inv_budget {
                 break;
             }
             let Some(pos_ref) = pos_map.get(&cand.position_slot) else {
@@ -299,11 +318,14 @@ pub fn separate_session(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if work >= env.control.budget {
+        if work >= env.control.budget && !cuts.is_empty() {
             break;
         }
         if let Some(c) = derive_gmi_cut(&ctx, cand, &raw_rho, &mut work) {
             cuts.push(c);
+        }
+        if work >= env.control.budget {
+            break;
         }
     }
 
@@ -381,8 +403,26 @@ fn derive_gmi_cut(
     if max_abs_rho <= 1e-12 || !max_abs_rho.is_finite() {
         return None;
     }
-    let min_share = cfg.min_weight.approximate();
-    let target_scale = (1_u64 << cfg.multiplier_bits.min(30)) as f64 / max_abs_rho;
+    let range_inv = 1.0 / (cfg.weight_range.max(1) as f64);
+    let min_share = cfg.min_weight.approximate().min(range_inv);
+    let mut min_sig_rho = max_abs_rho;
+    for &(_, val) in raw_rho {
+        let abs_v = val.abs();
+        if abs_v.is_finite() && abs_v >= min_share * max_abs_rho && abs_v < min_sig_rho {
+            min_sig_rho = abs_v;
+        }
+    }
+    let ratio = max_abs_rho / min_sig_rho.max(1e-18);
+    let needed_bits = if ratio > 1.0 {
+        ratio.log2().ceil().max(0.0) as u32
+    } else {
+        0
+    };
+    let eff_bits = cfg
+        .multiplier_bits
+        .max(needed_bits.saturating_add(4))
+        .min(30);
+    let target_scale = (1_u64 << eff_bits) as f64 / max_abs_rho;
 
     let mut multipliers: Vec<(gomory_tableau::TableauRowOrigin, i64)> = Vec::new();
     let mut min_int_mult = u64::MAX;
@@ -776,8 +816,8 @@ fn derive_gmi_cut(
         let proof = cut::CutProof::combined(
             joined_validity,
             cut::CombinedProof::new(
-                local_row_premises,
-                col_premises,
+                local_row_premises.clone(),
+                col_premises.clone(),
                 divisor,
                 cut::RoundMode::Exact,
             ),
@@ -798,16 +838,53 @@ fn derive_gmi_cut(
         let bound_sides = level_sides
             .as_deref()
             .unwrap_or(ctx.env.relaxation.col_sides);
-        let Some(cut) = deriv.into_cut(
+        let mut cut_opt = deriv.into_cut(
             cut::SeparatorSlot::Gomory,
             ctx.env.model.problem,
             bound_sides,
-            proof,
-        ) else {
+            proof.clone(),
+        );
+        if cut_opt
+            .as_ref()
+            .is_some_and(|c| c.dynamism().is_none_or(|d| d > ctx.limits.max_range))
+            && let Some((repaired_deriv, extra_cols)) =
+                deriv.relax_tiny_terms(bound_sides, ctx.limits.max_range)
+        {
+            let mut repaired_col_premises = col_premises;
+            repaired_col_premises.extend(extra_cols);
+            let repaired_proof = cut::CutProof::combined(
+                joined_validity,
+                cut::CombinedProof::new(
+                    local_row_premises,
+                    repaired_col_premises,
+                    divisor,
+                    cut::RoundMode::Exact,
+                ),
+            );
+            cut_opt = repaired_deriv.into_cut(
+                cut::SeparatorSlot::Gomory,
+                ctx.env.model.problem,
+                bound_sides,
+                repaired_proof,
+            );
+        }
+        if cut_opt
+            .as_ref()
+            .is_none_or(|c| c.dynamism().is_none_or(|d| d > ctx.limits.max_range))
+        {
+            cut_opt = deriv.into_cut_bounded_dynamism(
+                cut::SeparatorSlot::Gomory,
+                ctx.env.model.problem,
+                bound_sides,
+                proof,
+                ctx.limits.max_range,
+            );
+        }
+        let Some(cut) = cut_opt else {
             continue;
         };
         if cut.support() > ctx.limits.max_support
-            || !cut.dynamism().is_some_and(|d| d <= ctx.limits.max_range)
+            || cut.dynamism().is_none_or(|d| d > ctx.limits.max_range)
         {
             continue;
         }

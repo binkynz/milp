@@ -201,7 +201,9 @@ pub fn separate(
     } else {
         None
     };
-    work = work.saturating_add(u64::try_from(bases.len()).unwrap_or(0));
+    if work >= env.control.budget {
+        return separate::SeparationResult::completed(cuts, work);
+    }
     let mut base_lookup =
         separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
 
@@ -453,12 +455,8 @@ fn select_var_bound(
     }
 
     if sense == BoundSense::Upper
-        && let Some(&vub) = separate::vub_of_col(
-            &env.model.structure.vubs,
-            col,
-            env.scope.level,
-            env.scope.lineage,
-        )
+        && let Some(&vub) =
+            separate::vub_of_col(env.vubs(), col, env.scope.level, env.scope.lineage)
         && vub.variable != col
         && vub.factor != 0
         && separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)

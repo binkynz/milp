@@ -871,3 +871,122 @@ fn strict_prefix_determinism_under_doubled_work_limit() {
         }));
     }
 }
+
+#[test]
+fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
+    let mut b = problem::builder::Builder::new();
+    let mut block_a = Vec::new();
+    let mut block_b = Vec::new();
+    for _ in 0..18 {
+        block_a.push(b.add_integer(0, 7).unwrap());
+    }
+    for _ in 0..18 {
+        block_b.push(b.add_integer(0, 7).unwrap());
+    }
+    for (block, tag_base) in [(&block_a, 0_u32), (&block_b, 10_u32)] {
+        for r in 0..6_u32 {
+            let terms: Vec<_> = block
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    (
+                        c,
+                        i64::try_from(3 + ((i * 7 + r as usize * 5) % 13)).unwrap(),
+                    )
+                })
+                .collect();
+            let rhs = 65 + i64::from(r) * 7;
+            b.add_linear_domain(terms, domain::Range::AtLeast(rhs), origin(tag_base + r))
+                .unwrap();
+        }
+        let upper_terms: Vec<_> = block
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(2 + ((i * 5) % 9)).unwrap()))
+            .collect();
+        b.add_linear_domain(
+            upper_terms,
+            domain::Range::AtMost(115),
+            origin(tag_base + 9),
+        )
+        .unwrap();
+    }
+    let obj_terms: Vec<_> = block_a
+        .iter()
+        .chain(block_b.iter())
+        .enumerate()
+        .map(|(i, &c)| (c, i64::try_from(11 + ((i * 7) % 19)).unwrap()))
+        .collect();
+    b.add_level(
+        problem::objective::Sense::Minimize,
+        obj_terms,
+        0_i64,
+        problem::objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = b.build().unwrap();
+
+    // Sequential multi-block: test small budgets spanning BeforeLpGate, RootCuts, Stage 4, and
+    // block quantum boundaries (including > 64 ticks = 67_108_864 sub-ticks).
+    let mut base_pol = policy::MipPolicy::default();
+    base_pol.search.before_lp_gate.enabled = policy::Switch::On;
+
+    for small_cap in [2_000_000_u64, 15_000_000_u64, 70_000_000_u64] {
+        let mut pol_l = base_pol;
+        pol_l.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(small_cap));
+        let mut pol_2l = base_pol;
+        pol_2l.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(small_cap * 2));
+
+        let (out_l, ev_l) = solve_prob(&prob, &pol_l, exec::Execution::Inline, &[], None);
+        let (out_2l, ev_2l) = solve_prob(&prob, &pol_2l, exec::Execution::Inline, &[], None);
+        assert!(
+            matches!(
+                out_l.status,
+                search::SolveStatus::FeasibleStopped {
+                    reason: clock::StopReason::WorkLimit
+                } | search::SolveStatus::UnsettledStopped {
+                    reason: clock::StopReason::WorkLimit
+                }
+            ),
+            "expected WorkLimit stop at L={small_cap}, got {:?}",
+            out_l.status
+        );
+        let common_prefix = ev_l.len().saturating_sub(1);
+        assert_eq!(
+            ev_l.get(..common_prefix),
+            ev_2l.get(..common_prefix),
+            "multi-block prefix diverged between L={small_cap} and 2*L"
+        );
+        assert!(out_2l.incumbent.as_ref().is_none_or(|i| {
+            check::check_problem(&prob, &i.point.values, check::CheckMode::Integral).is_ok()
+        }));
+    }
+
+    // Parallel ParRoot prefix check (`Workers(2)`): L vs 2*L must preserve exact prefix.
+    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(
+        exec::WorkerCount::new(2).unwrap(),
+    ))
+    .expect("pool");
+    let par_exec = exec::Execution::Pool {
+        pool,
+        workers: exec::WorkerCount::new(2).unwrap(),
+    };
+    let mut par_base = base_pol;
+    par_base.execution.workers = policy::WorkerCount::const_clamped(2);
+    par_base.search.par_root.enabled = policy::Switch::On;
+
+    let mut pol_p1 = par_base;
+    pol_p1.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(4_000_000));
+    let mut pol_p2 = par_base;
+    pol_p2.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(8_000_000));
+    let (out_p1, ev_p1) = solve_prob(&prob, &pol_p1, par_exec.clone(), &[], None);
+    let (out_p2, ev_p2) = solve_prob(&prob, &pol_p2, par_exec, &[], None);
+    assert!(!out_p1.is_optimal(), "parallel L should hit WorkLimit");
+    let p_prefix = ev_p1.len().saturating_sub(1);
+    assert_eq!(
+        ev_p1.get(..p_prefix),
+        ev_p2.get(..p_prefix),
+        "parallel root prefix diverged between L and 2*L"
+    );
+    let _ = (out_p1, out_p2);
+}

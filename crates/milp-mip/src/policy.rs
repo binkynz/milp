@@ -998,6 +998,8 @@ pub struct PresolvePolicy {
     pub indicator: IndicatorPresolveMode,
     /// Numeric Big-M conditioning cap permitting optional linear shadow rows.
     pub big_m_numeric_limit: PositiveU64,
+    /// Solve disconnected trivial component blocks directly in exact arithmetic during presolve.
+    pub trivial_block_solve: Switch,
     /// Retain partial reductions cleanly without destructive rollbacks.
     pub partial_crush_no_rollback: Switch,
 }
@@ -1014,6 +1016,7 @@ impl Default for PresolvePolicy {
             structure: Switch::On,
             indicator: IndicatorPresolveMode::SixPhase,
             big_m_numeric_limit: PositiveU64::const_new(1_000_000),
+            trivial_block_solve: Switch::On,
             partial_crush_no_rollback: Switch::On,
         }
     }
@@ -1148,10 +1151,6 @@ pub struct LpBridgePolicy {
     pub crash: CrashMode,
     /// LU basis refactorization cadence strategy.
     pub refactor: RefactorMode,
-    /// Fixed update limit when [`RefactorMode::UpdateLimit`] is selected.
-    pub refactor_update_limit: PositiveCount,
-    /// Enable root LP presolve inside the dual simplex solver.
-    pub simplex_presolve: Switch,
     /// Enable sparse/hypersparse linear-algebra solves.
     pub hypersparsity: Switch,
     /// Default exactness contract for primary relaxation bound reconstruction.
@@ -1223,8 +1222,6 @@ impl Default for LpBridgePolicy {
             scaling: ScalingMode::Equilibrated,
             crash: CrashMode::Off,
             refactor: RefactorMode::Amortised,
-            refactor_update_limit: PositiveCount::const_new(128),
-            simplex_presolve: Switch::On,
             hypersparsity: Switch::On,
             bound_evaluation: BoundEvalMode::Direct,
             pivot_factor: PositiveCount::const_new(10),
@@ -1259,33 +1256,18 @@ pub struct CertPolicy {
 pub struct KernelPolicy {
     /// Enable 1-UIP learned conflict clauses and watched literal propagation.
     pub conflict_clauses: Switch,
-    /// Enable exact objective-cutoff bound propagation across linear rows.
-    pub objective_prop: Switch,
     /// Maximum stored learned clauses (including active global unit clauses).
     pub max_clauses: PositiveCount,
     /// Maximum literals permitted in a newly learned non-unit conflict clause.
     pub max_clause_width: PositiveCount,
-    /// Deterministic work cap per conflict proof extraction pass.
-    pub analysis_work_cap: DetBudget,
-    /// Deterministic work cap per conflict propagation sweep.
-    pub sweep_work_cap: DetBudget,
-    /// Variable selection hybrid scoring rule.
-    pub branching_mode: HybridBranchMode,
-    /// Minimum observations on both child branches before reliability threshold triggers.
-    pub branch_reliability: PositiveCount,
 }
 
 impl Default for KernelPolicy {
     fn default() -> Self {
         Self {
             conflict_clauses: Switch::On,
-            objective_prop: Switch::On,
             max_clauses: PositiveCount::const_new(4_096),
             max_clause_width: PositiveCount::const_new(64),
-            analysis_work_cap: DetBudget::from_ticks(256),
-            sweep_work_cap: DetBudget::from_ticks(64),
-            branching_mode: HybridBranchMode::ReliabilityConflictInference,
-            branch_reliability: PositiveCount::const_new(4),
         }
     }
 }
@@ -1301,14 +1283,6 @@ pub struct ExecutionPolicy {
     pub workers: WorkerCount,
     /// Optional global [`clock::DetClock`] work limit across all workers.
     pub work_limit: Option<DetBudget>,
-    /// Target epoch synchronization slice per worker.
-    pub epoch_slice: DetBudget,
-    /// Minimum LP-work stabilization floor for adaptive ROI heuristic pacing.
-    pub heur_roi_floor: DetBudget,
-    /// Zero-success LP share threshold (per mille) triggering smooth heuristic throttle.
-    pub heur_fail_share_per_mille: PerMille,
-    /// Maximum exponential miss-backoff shift for heuristic throttling.
-    pub heur_backoff_max_shift: ShiftCap,
     /// Global restart decision rule.
     pub restart_rule: RestartRule,
     /// Dense [`clock::DetClock`] sub-tick rates indexed by [`clock::CounterFamily::ALL`].
@@ -1324,12 +1298,6 @@ impl ExecutionPolicy {
 
     /// Validates execution and deterministic work parameters.
     pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.epoch_slice.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "execution.epoch_slice",
-            });
-        }
-
         if let Some(limit) = self.work_limit
             && limit.sub_ticks() == 0
         {
@@ -1348,10 +1316,6 @@ impl Default for ExecutionPolicy {
             seed: 0x9E37_79B9_7F4A_7C15,
             workers: WorkerCount::ONE,
             work_limit: None,
-            epoch_slice: DetBudget::from_ticks(8),
-            heur_roi_floor: DetBudget::from_ticks(16),
-            heur_fail_share_per_mille: PerMille::const_clamped(50),
-            heur_backoff_max_shift: ShiftCap::const_clamped(5),
             restart_rule: RestartRule::WorkAndFixings,
             sub_ticks_per_op: clock::FamilyWeights::default().sub_ticks_per_op(),
         }
@@ -1367,37 +1331,17 @@ pub struct BranchProbePolicy {
     /// Exactness level requested during strong-branching probes (defaults to
     /// [`BoundEvalMode::SteeringOnly`] because closed leaves still run full checks).
     pub bound_mode: BoundEvalMode,
-    /// Minimum pivot budget allocated per strong-branching probe (`min <= base <= max`).
-    pub min_pivots: PositiveCount,
     /// Baseline pivot budget allocated per strong-branching probe.
     pub base_pivots: PositiveCount,
     /// Maximum pivot budget allocated per strong-branching probe.
     pub max_pivots: PositiveCount,
-    /// Smooth early-stop plateau threshold relative to best candidate score.
-    pub sb_plateau_per_mille: PerMille,
-    /// Maximum unimproved candidates examined during one lookahead sweep.
+    /// Maximum unimproved candidates examined during one strong-branching sweep.
     pub lookahead_cap: PositiveCount,
-    /// Tree depth half-life controlling smooth lookahead budget decay.
-    pub depth_half_life: PositiveCount,
-    /// Inclusive tree depth below which strong-branching probes may run in parallel.
-    pub parallel_sb_max_depth: BoundCount,
-    /// Minimum depth before cross-candidate work-share early abort activates.
-    pub share_abort_min_depth: BoundCount,
-    /// Relative probe cost multiplier triggering shared-work abort.
-    pub share_abort_factor: PositiveCount,
 }
 
 impl BranchProbePolicy {
-    /// Validates pivot ordering invariants (`min_pivots <= base_pivots <= max_pivots`).
+    /// Validates pivot ordering invariants (`base_pivots <= max_pivots`).
     pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.min_pivots.get() > self.base_pivots.get() {
-            return Err(PolicyError::InconsistentRange {
-                field: "branch.probe min_pivots..=base_pivots",
-                min: self.min_pivots.get() as u64,
-                max: self.base_pivots.get() as u64,
-            });
-        }
-
         if self.base_pivots.get() > self.max_pivots.get() {
             return Err(PolicyError::InconsistentRange {
                 field: "branch.probe base_pivots..=max_pivots",
@@ -1414,15 +1358,9 @@ impl Default for BranchProbePolicy {
     fn default() -> Self {
         Self {
             bound_mode: BoundEvalMode::SteeringOnly,
-            min_pivots: PositiveCount::const_new(8),
             base_pivots: PositiveCount::const_new(32),
             max_pivots: PositiveCount::const_new(96),
-            sb_plateau_per_mille: PerMille::const_clamped(900),
             lookahead_cap: PositiveCount::const_new(8),
-            depth_half_life: PositiveCount::const_new(8),
-            parallel_sb_max_depth: BoundCount::const_new(4),
-            share_abort_min_depth: BoundCount::const_new(2),
-            share_abort_factor: PositiveCount::const_new(3),
         }
     }
 }
@@ -1472,8 +1410,6 @@ pub struct BranchScoringPolicy {
     pub inference_weight_per_mille: PerMille,
     /// Honor model-supplied variable branching priority classes.
     pub honor_priority_orders: Switch,
-    /// Elevate indicator trigger variables ahead of implied continuous variables.
-    pub indicator_priority: Switch,
 }
 
 impl Default for BranchScoringPolicy {
@@ -1485,7 +1421,6 @@ impl Default for BranchScoringPolicy {
             conflict_weight_per_mille: PerMille::const_clamped(250),
             inference_weight_per_mille: PerMille::const_clamped(150),
             honor_priority_orders: Switch::On,
-            indicator_priority: Switch::On,
         }
     }
 }
@@ -1502,8 +1437,6 @@ pub struct NodeSelectionPolicy {
     pub pre_incumbent_plunge_limit: PositiveCount,
     /// Maximum consecutive depth-first plunge steps after an incumbent exists.
     pub post_incumbent_plunge_limit: PositiveCount,
-    /// Weight assigned to integral estimate versus pure dual bound during selection.
-    pub estimate_weight_per_mille: PerMille,
 }
 
 impl Default for NodeSelectionPolicy {
@@ -1512,7 +1445,6 @@ impl Default for NodeSelectionPolicy {
             mode: NodeSelectionMode::HybridPlungeEstimate,
             pre_incumbent_plunge_limit: PositiveCount::const_new(5),
             post_incumbent_plunge_limit: PositiveCount::const_new(12),
-            estimate_weight_per_mille: PerMille::default(),
         }
     }
 }
@@ -1840,8 +1772,6 @@ pub struct CutLoopPolicy {
     pub regime_int_ratio_per_mille: PerMille,
     /// Multiplier for low-fractionality / sparse cut regimes.
     pub regime_nonfrac_mult: PositiveCount,
-    /// Permit one fallback probing pass when initial separation stagnates.
-    pub stagnation_fallback_pass: Switch,
     /// Reset root tail-off flags upon entering tree branching so local cut control stays unbiased.
     pub zero_root_flags_on_branch_entry: Switch,
     /// Defer age-based cut pool purging until after the next LP re-optimization confirms activity.
@@ -1864,7 +1794,6 @@ impl Default for CutLoopPolicy {
             regime_eq_ratio_per_mille: PerMille::const_clamped(900),
             regime_int_ratio_per_mille: PerMille::const_clamped(300),
             regime_nonfrac_mult: PositiveCount::const_new(10),
-            stagnation_fallback_pass: Switch::On,
             zero_root_flags_on_branch_entry: Switch::On,
             defer_purge_to_next_round: Switch::On,
             lazy_cut_root_rounds_cap: PositiveCount::const_new(64),
@@ -1889,8 +1818,6 @@ pub struct ParRootPolicy {
     pub max_rounds: PositiveCount,
     /// Maximum concurrent diving workers spawned during root search.
     pub dive_max_workers: WorkerCount,
-    /// Model nonzero count threshold below which root dive workers copy the full cut pool.
-    pub dive_full_pool_nnz: PositiveCount,
     /// Enable parallel auxiliary primal/barrier LP relaxation lanes during root epochs.
     pub aux_lp_enabled: Switch,
     /// Merge parallel root worker deltas strictly in canonical worker-ordinal order.
@@ -1914,7 +1841,6 @@ impl Default for ParRootPolicy {
             initial_lp_before_spawn: Switch::On,
             max_rounds: PositiveCount::const_new(10),
             dive_max_workers: WorkerCount::const_clamped(4),
-            dive_full_pool_nnz: PositiveCount::const_new(10_000),
             aux_lp_enabled: Switch::On,
             canonical_ordinal_merge: Switch::On,
             restart_fixing_ratio_per_mille: PerMille::const_clamped(250),
@@ -1934,8 +1860,6 @@ impl Default for ParRootPolicy {
 pub struct EpochCoordinatorPolicy {
     /// Decompose independent connected constraint components prior to tree search.
     pub component_decomposition: Switch,
-    /// Solve trivial independent component blocks directly in exact arithmetic.
-    pub trivial_block_solve: Switch,
     /// Tighten implied binary bounds cleanly during coordinator updates.
     pub binary_bound_clamp: Switch,
     /// Soft byte limit on stored tree nodes and active pool buffers.
@@ -1999,7 +1923,6 @@ impl Default for EpochCoordinatorPolicy {
     fn default() -> Self {
         Self {
             component_decomposition: Switch::On,
-            trivial_block_solve: Switch::On,
             binary_bound_clamp: Switch::On,
             tree_memory_limit: TreeMemoryBytes::DEFAULT_4_GIB,
             epoch_work_budget: DetBudget::from_ticks(8),
@@ -2220,7 +2143,7 @@ mod tests {
         ));
 
         let exec = policy::ExecutionPolicy {
-            epoch_slice: policy::DetBudget::ZERO,
+            work_limit: Some(policy::DetBudget::ZERO),
             ..Default::default()
         };
         assert!(matches!(
@@ -2270,12 +2193,11 @@ mod tests {
 
     #[test]
     fn branch_heur_and_search_policies_validate_invariants() {
-        let mut mip = policy::MipPolicy::default();
+        let mip = policy::MipPolicy::default();
         assert_eq!(
             mip.branch.probe.bound_mode,
             policy::BoundEvalMode::SteeringOnly
         );
-        assert!(mip.branch.probe.min_pivots.get() < mip.branch.probe.base_pivots.get());
         assert!(mip.branch.probe.base_pivots.get() < mip.branch.probe.max_pivots.get());
         assert!(mip.heur.pre_lp_skip_when_incumbent_present.is_on());
         assert!(mip.heur.submip.lns_dual_reset_exempt.is_on());
@@ -2283,13 +2205,7 @@ mod tests {
         assert!(mip.search.epoch.delta_sync_cuts_and_clauses.is_on());
         assert!(mip.search.lex_hold.fail_closed_cancel_reassembly.is_on());
 
-        mip.branch.probe.min_pivots = policy::PositiveCount::const_new(64);
-        assert!(matches!(
-            mip.validate(),
-            Err(policy::PolicyError::InconsistentRange { .. })
-        ));
-
-        mip = policy::MipPolicy::default();
+        let mut mip = mip;
         mip.branch.probe.base_pivots = policy::PositiveCount::const_new(128);
         assert!(matches!(
             mip.validate(),

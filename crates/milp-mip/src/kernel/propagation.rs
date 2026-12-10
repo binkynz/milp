@@ -870,7 +870,7 @@ fn derive_bound_literal(
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::lower(term.column, val);
-                if !lit.holds_in(cbox) {
+                if accept_candidate_bound(lit, cbox) {
                     return Some(lit);
                 }
             }
@@ -884,7 +884,7 @@ fn derive_bound_literal(
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::upper(term.column, val);
-                if !lit.holds_in(cbox) {
+                if accept_candidate_bound(lit, cbox) {
                     return Some(lit);
                 }
             }
@@ -904,7 +904,7 @@ fn derive_bound_literal(
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::upper(term.column, val);
-                if !lit.holds_in(cbox) {
+                if accept_candidate_bound(lit, cbox) {
                     return Some(lit);
                 }
             }
@@ -918,7 +918,7 @@ fn derive_bound_literal(
             };
             if let Ok(val) = i64::try_from(raw) {
                 let lit = trail::Literal::lower(term.column, val);
-                if !lit.holds_in(cbox) {
+                if accept_candidate_bound(lit, cbox) {
                     return Some(lit);
                 }
             }
@@ -926,6 +926,53 @@ fn derive_bound_literal(
     }
 
     None
+}
+
+fn accept_candidate_bound(lit: trail::Literal, cbox: trail::ColBox) -> bool {
+    if lit.holds_in(cbox) {
+        return false;
+    }
+    if cbox.integrality == column::Integrality::Integer {
+        return true;
+    }
+
+    // Continuous FBBT requires meaningful relative domain reduction to avoid slow linear cycling
+    // across wide continuous bounds, while always preserving initial finite bounds, fixings, and
+    // immediate conflicts.
+    match lit.side {
+        domain::Side::Lower => {
+            if let Some(hi) = cbox.upper.finite()
+                && lit.value >= hi
+            {
+                return true;
+            }
+            let Some(cur_lo) = cbox.lower.finite() else {
+                return true;
+            };
+            let gain = i128::from(lit.value).saturating_sub(i128::from(cur_lo));
+            let scale = match cbox.upper.finite() {
+                Some(hi) => i128::from(hi).saturating_sub(i128::from(cur_lo)),
+                None => i128::from(cur_lo).abs(),
+            };
+            gain.saturating_mul(1_024) >= scale.max(1_024)
+        }
+        domain::Side::Upper => {
+            if let Some(lo) = cbox.lower.finite()
+                && lit.value <= lo
+            {
+                return true;
+            }
+            let Some(cur_hi) = cbox.upper.finite() else {
+                return true;
+            };
+            let gain = i128::from(cur_hi).saturating_sub(i128::from(lit.value));
+            let scale = match cbox.lower.finite() {
+                Some(lo) => i128::from(cur_hi).saturating_sub(i128::from(lo)),
+                None => i128::from(cur_hi).abs(),
+            };
+            gain.saturating_mul(1_024) >= scale.max(1_024)
+        }
+    }
 }
 
 fn div_floor_i128(num: i128, den: i128) -> Option<i128> {
@@ -1039,5 +1086,57 @@ mod tests {
         tr.undo_decision().unwrap();
         assert_eq!(tr.box_of(sw).unwrap().fixed_value(), None);
         assert_eq!(tr.box_of(b1).unwrap().fixed_value(), None);
+    }
+
+    #[test]
+    fn continuous_fbbt_cycle_converges_without_trail_explosion() {
+        let mut mb = builder::Builder::new();
+        let hi_bound = 1_000_000_000_i64;
+        let c0 = mb
+            .add_column(
+                column::Column::bounded(0, hi_bound, column::Integrality::Continuous).unwrap(),
+            )
+            .unwrap();
+        let c1 = mb
+            .add_column(
+                column::Column::bounded(0, hi_bound, column::Integrality::Continuous).unwrap(),
+            )
+            .unwrap();
+        let tag = constraint::Tag::new(0);
+        // Slow contraction cycle: c0 <= c1 - 1 and c1 <= c0 (takes 10^9 unit decrements without
+        // relative progress hysteresis).
+        mb.add_linear_domain(
+            vec![(c0, 1), (c1, -1)],
+            domain::Range::AtMost(-1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(c1, 1), (c0, -1)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(c0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+
+        let out = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            out,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        assert!(tr.len() < 16, "unexpected trail growth: {}", tr.len());
     }
 }

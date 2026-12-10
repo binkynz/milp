@@ -143,6 +143,7 @@ pub(crate) fn commit_barrier_epoch(
                         source: cand.point.source,
                     });
                 coord.incumbent = Some(cand);
+                coord.frontier.set_incumbent_present(policy::Switch::On);
             }
         }
 
@@ -198,9 +199,11 @@ pub(crate) fn commit_barrier_epoch(
     if new_cuts {
         let max_age = mip_policy.cuts.stagnation_rounds.get().saturating_mul(4);
         let _purged = coord.cut_pool.age_and_purge(max_age, |_| true);
-        let _trimmed = coord
+        let excess = coord
             .cut_pool
-            .purge_oldest(mip_policy.cuts.pool_capacity.get() as usize);
+            .len()
+            .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
+        let _trimmed = coord.cut_pool.purge_oldest(excess);
         coord.pool_rev = coord.pool_rev.saturating_add(1);
     }
 

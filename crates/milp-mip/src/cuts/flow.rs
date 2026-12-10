@@ -124,6 +124,7 @@ pub fn separate(
 
     let max_base_len = env.control.settings.flow.max_base_len.as_usize();
     let mut cuts = Vec::new();
+    let mut short_skipped = 0_usize;
     for base in bases {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -131,10 +132,45 @@ pub fn separate(
         if work >= env.control.budget {
             break;
         }
-        if base.derivation.len() > max_base_len {
+        let len = base.derivation.len();
+        if len < 2 || len > max_base_len {
+            short_skipped = short_skipped.saturating_add(1);
+            if short_skipped.is_multiple_of(32) {
+                work = work.saturating_add(1);
+            }
             continue;
         }
-        work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
+        if len == 2 {
+            let mut it = base.derivation.terms();
+            if let (Some((c0, _)), Some((c1, _))) = (it.next(), it.next()) {
+                let b0 =
+                    separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
+                let b1 =
+                    separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
+                let is_self_vub_only = match (b0, b1) {
+                    (true, false) => bounds_index
+                        .links(c1)
+                        .iter()
+                        .all(|link| link.literal.column == c0),
+                    (false, true) => bounds_index
+                        .links(c0)
+                        .iter()
+                        .all(|link| link.literal.column == c1),
+                    (true, true) => {
+                        bounds_index.links(c0).is_empty() && bounds_index.links(c1).is_empty()
+                    }
+                    (false, false) => false,
+                };
+                if is_self_vub_only {
+                    short_skipped = short_skipped.saturating_add(1);
+                    if short_skipped.is_multiple_of(32) {
+                        work = work.saturating_add(1);
+                    }
+                    continue;
+                }
+            }
+        }
+        work = work.saturating_add(u64::try_from(len).unwrap_or(0));
         if let Some(cut) = separate_base(env, base, &bounds_index) {
             work = work.saturating_add(
                 u64::try_from(base.derivation.len())
@@ -551,4 +587,80 @@ fn build_cover(
         c_minus,
         lambda,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, flow, separate, settings};
+    use crate::kernel::{model, structure};
+
+    #[test]
+    fn two_var_continuous_flow_constraint_generates_cut_while_self_vub_is_skipped() {
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let x0 = b.add_continuous(0, 10).expect("x0");
+        let x1 = b.add_continuous(0, 10).expect("x1");
+        // Self-VUB rows: x0 <= 4*y0, x1 <= 4*y1 (len == 2, skipped by flow separator itself)
+        b.add_linear_domain(
+            vec![(x0, 1), (y0, -4)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("vub0");
+        b.add_linear_domain(
+            vec![(x1, 1), (y1, -4)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("vub1");
+        // Two-arc continuous flow capacity: x0 + x1 <= 5 (len == 2 with both continuous!)
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(5),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .expect("cap");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y0, 1), (y1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        // Fractional point: y0=0.75, y1=0.5, x0=3.0, x1=2.0 violates x0 + x1 <= 3 + y0 + y1 (5 > 4.25).
+        let point = vec![0.75_f64, 0.5_f64, 3.0_f64, 2.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let cfg = settings::CutSettings::default();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 10_000, None));
+
+        let res = flow::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "2-arc continuous flow constraint x0+x1<=5 must emit lifted flow cover cut"
+        );
+    }
 }

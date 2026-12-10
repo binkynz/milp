@@ -344,10 +344,18 @@ pub fn run_shift(
         .first()
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match prop.propagate(&mut base_trail, st, level_id, None, clock) {
+    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
+        .unwrap_or(512)
+        .saturating_mul(2_048);
+    let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+    let init_out = prop.propagate(&mut base_trail, st, level_id, None, pframe.clock_mut());
+    let _ = pframe.finish();
+    match init_out {
         propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            base_trail = trail::Trail::from_model(km);
+        }
+        propagation::PropagateOutcome::Conflict { .. } => return Ok(None),
     }
 
     let lin_weights = vec![1_u64; km.num_linear()];

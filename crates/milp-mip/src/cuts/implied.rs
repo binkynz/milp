@@ -53,11 +53,13 @@ pub fn separate(
         .min_violation
         .approximate()
         .max(MIN_VIOL);
-    let mut work = u64::try_from(bases.len()).unwrap_or(0);
+    let mut work = 0_u64;
     let mut cuts = Vec::new();
     let lookup = separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
+    let build_budget = (env.control.budget / 2).max(1);
 
-    let (vubs_by_var, vlbs_by_var) = collect_relations(env, bases, &lookup, &mut work);
+    let (vubs_by_var, vlbs_by_var) =
+        collect_relations(env, bases, &lookup, build_budget, &mut work);
     if env.is_cancelled() {
         return separate::SeparationResult::cancelled(cuts, work);
     }
@@ -114,16 +116,17 @@ fn collect_relations(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
     lookup: &separate::SupportBaseLookup<'_>,
+    build_budget: u64,
     work: &mut u64,
 ) -> (RelationMap, RelationMap) {
     let mut vubs: RelationMap = BTreeMap::new();
     let mut vlbs: RelationMap = BTreeMap::new();
 
     for vub in separate::iter_all_vubs(env.model.problem, &env.model.structure.vubs) {
-        if env.is_cancelled() || *work >= env.control.budget {
+        if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
         }
-        *work = work.saturating_add(2);
+        *work = work.saturating_add(1);
         if vub.variable == vub.binary || vub.factor == 0 {
             continue;
         }
@@ -174,10 +177,10 @@ fn collect_relations(
     }
 
     for edge in env.model.structure.implications.edges() {
-        if env.is_cancelled() || *work >= env.control.budget {
+        if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
         }
-        *work = work.saturating_add(2);
+        *work = work.saturating_add(1);
         if edge.trigger.column == edge.implied.column {
             continue;
         }
@@ -259,7 +262,7 @@ fn collect_relations(
 
     // Harvest 2-variable linear VUB/VLB rows from `bases`.
     for base in bases {
-        if env.is_cancelled() || *work >= env.control.budget {
+        if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
         }
         *work = work.saturating_add(1);

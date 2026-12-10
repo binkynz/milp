@@ -480,7 +480,7 @@ pub fn run_cardinality_covering_refutations(
             return Ok(progress);
         }
         let k = group.literals.len();
-        let budget = group.budget_k as usize;
+        let mut budget = group.budget_k as usize;
         if k < 2 || budget == 0 || budget >= k {
             continue;
         }
@@ -522,6 +522,15 @@ pub fn run_cardinality_covering_refutations(
                     disjunctive::BranchOutcome::Infeasible { witness },
                     disjunctive::BranchOutcome::Feasible { .. },
                 ) => {
+                    if budget == 0 {
+                        let c = record::Contradiction::Column {
+                            column: problem::column::Id::new(col),
+                            row: witness.or(group.source),
+                        };
+                        ws.record_contradiction(c.clone());
+                        return Err(c);
+                    }
+                    budget -= 1;
                     match ws.fix_column(col, trig, record::Fixing::Probed, witness) {
                         working::BoundUpdate::Infeasible => {
                             return Err(ws.contradiction.clone().unwrap_or(
@@ -585,7 +594,7 @@ pub fn run_cardinality_covering_refutations(
             }
         }
 
-        if active_switches.len() <= budget {
+        if budget == 0 || active_switches.len() <= budget {
             continue;
         }
 
@@ -741,14 +750,16 @@ fn compute_cover_margins(
             }
         } else if tight_off_list.len() > budget_k {
             // Since AT MOST `K` switches equal `1`, AT LEAST `len - K >= 1` switches in
-            // `tight_off_list` MUST be `0`. Sorting weakest-to-strongest, the `(len - K)`-th
-            // tightest (equivalently `(K + 1)`-th loosest) inactive bound holds unconditionally!
+            // `tight_off_list` MUST be `0`. Sorting weakest-to-strongest, the adversary sets the
+            // `K` strongest switches (`len - K .. len`) to `1`, so the `(len - K)`-th weakest
+            // bound (index `len - 1 - K`) holds unconditionally!
             let mut offs: Vec<i128> = tight_off_list.iter().map(|&(_, off_v, _)| off_v).collect();
             match goal {
                 SideGoal::AtLeast(_) => offs.sort_unstable_by(|x, y| y.cmp(x)),
                 SideGoal::AtMost(_) => offs.sort_unstable(),
             }
-            let kth_safe = offs.get(budget_k).copied().unwrap_or(global_extreme);
+            let safe_idx = offs.len().saturating_sub(1).saturating_sub(budget_k);
+            let kth_safe = offs.get(safe_idx).copied().unwrap_or(global_extreme);
             base_bound = base_bound.saturating_add(kth_safe);
         } else {
             base_bound = base_bound.saturating_add(global_extreme);
@@ -966,5 +977,96 @@ const fn is_violated(bound: i128, goal: SideGoal) -> bool {
     match goal {
         SideGoal::AtLeast(lo) => bound < lo,
         SideGoal::AtMost(hi) => bound > hi,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::presolve::{cover, working};
+
+    #[test]
+    fn compute_cover_margins_uses_weakest_len_minus_k_bound_not_kth() {
+        // Reproduce the 4-switch K=3 case for `x_95 - x_43 <= -1` (SideGoal::AtMost(-1)):
+        // When `y_s == 0`, switches 0..2 enforce (x_43 <= 17, x_95 >= 5) and switches 2..4 enforce
+        // (x_43 <= 6, x_95 >= 10). Since at most K=3 switches equal 1, at least 1 switch MUST
+        // equal 0; the adversary sets switches 1,2,3 to 1 and only switch 0 to 0, giving
+        // min(x_95) = 5 and max(x_43) = 17 -> reachable min(x_95 - x_43) = -12 <= -1 (FEASIBLE).
+        let mut mb = builder::Builder::new();
+        let x43 = mb.add_integer(0, 17).unwrap();
+        let x95 = mb.add_integer(0, 20).unwrap();
+        let tag = constraint::Tag::new(0);
+        mb.add_linear_domain(
+            vec![(x43, -1), (x95, 1)],
+            domain::Range::AtMost(-1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x43, 1), (x95, -1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x43, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+
+        let active_switches = vec![(0, 10, 0), (1, 11, 0), (2, 12, 0), (3, 13, 0)];
+        let make_map = |x43_hi: i64, x95_lo: i64| -> BTreeMap<u32, (i64, i64)> {
+            let mut mp = BTreeMap::new();
+            mp.insert(0, (0, x43_hi));
+            mp.insert(1, (x95_lo, 20));
+            mp
+        };
+        let off_maps = vec![
+            make_map(17, 5),
+            make_map(17, 5),
+            make_map(6, 10),
+            make_map(6, 10),
+        ];
+        let on_maps = vec![BTreeMap::new(); 4];
+        let table = cover::CoverSwitchTable {
+            budget_k: 3,
+            active_switches: &active_switches,
+            off_maps: &off_maps,
+            on_maps: &on_maps,
+            cover_source: None,
+        };
+
+        let at_most = cover::compute_cover_margins(
+            &ws,
+            ws.rows.first().unwrap(),
+            &table,
+            None,
+            cover::SideGoal::AtMost(-1),
+        )
+        .expect("summary");
+        assert_eq!(at_most.overall_reachable, -12);
+        assert!(at_most.overall_reachable <= -1);
+
+        // Symmetric AtLeast case: `-x_95 + x_43 >= 1`: adversary makes x_95 - x_43 >= -12 <=>
+        // -x_95 + x_43 <= 12 >= 1 (also FEASIBLE, NOT refuted!).
+        let at_least = cover::compute_cover_margins(
+            &ws,
+            ws.rows.get(1).unwrap(),
+            &table,
+            None,
+            cover::SideGoal::AtLeast(1),
+        )
+        .expect("rev summary");
+        assert_eq!(at_least.overall_reachable, 12);
+        assert!(at_least.overall_reachable >= 1);
     }
 }

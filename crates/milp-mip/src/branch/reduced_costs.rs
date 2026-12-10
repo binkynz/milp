@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use num_bigint::BigInt;
+use num_traits::Zero as _;
+
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{self, column, objective};
@@ -11,6 +14,7 @@ use milp_exact::number;
 
 use crate::branch::trail;
 use crate::kernel::structure;
+use crate::lp_bridge::verify;
 
 const REDUCED_COST_ZERO_TOL: f64 = 1e-7;
 const GAP_SAFETY_FRACTION: f64 = 1.0 - 1e-6;
@@ -128,6 +132,196 @@ impl GlobalFixingTable {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SafeReducedCostEntry {
+    column: column::Id,
+    anchor_side: domain::Side,
+    anchor_value: i64,
+    opposite_bound: Option<i64>,
+    is_integer: bool,
+    abs_rc: number::Rational,
+}
+
+/// Exact root-LP reduced-cost table proving bound fixings across the optimal face once settled.
+///
+/// Stores nonbasic structural columns anchored at a finite non-steering bound paired with an
+/// exact positive reduced-cost magnitude `|rc|` and unrounded `raw_lp_lb = lp_bound + offset`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafeReducedCostTable {
+    raw_lp_lb: number::Rational,
+    validity: validity::Validity,
+    entries: Vec<SafeReducedCostEntry>,
+}
+
+impl SafeReducedCostTable {
+    /// Captures exact anchored reduced costs from an optimal root LP proof bundle.
+    #[must_use]
+    pub fn from_root_outcome(
+        active_level: objective::LevelId,
+        validity: validity::Validity,
+        objective_offset: i128,
+        prob: &problem::Problem,
+        raw: &verify::RawReducedCostBundle,
+        existing_fixings: &[GlobalFixing],
+    ) -> Option<Self> {
+        if raw.entries.is_empty() {
+            return None;
+        }
+        let n_cols = prob.columns().len();
+        let mut cur_lo: Vec<Option<i64>> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| c.lower().finite())
+            .collect();
+        let mut cur_hi: Vec<Option<i64>> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| c.upper().finite())
+            .collect();
+        for fx in existing_fixings {
+            if !fx.validity.reach().holds_at(active_level)
+                || fx.validity.region() != validity::Region::Global
+            {
+                continue;
+            }
+            let idx = fx.column.slot();
+            if idx < n_cols {
+                match fx.side {
+                    domain::Side::Lower => {
+                        if let Some(slot) = cur_lo.get_mut(idx) {
+                            *slot = Some(slot.map_or(fx.value, |v| v.max(fx.value)));
+                        }
+                    }
+                    domain::Side::Upper => {
+                        if let Some(slot) = cur_hi.get_mut(idx) {
+                            *slot = Some(slot.map_or(fx.value, |v| v.min(fx.value)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(raw.entries.len());
+        for src in &raw.entries {
+            let Some(col) = prob.columns().get(src.column) else {
+                continue;
+            };
+            let idx = src.column.slot();
+            let lo = cur_lo.get(idx).copied().flatten();
+            let hi = cur_hi.get(idx).copied().flatten();
+            let is_integer = col.integrality() == column::Integrality::Integer;
+            match src.anchor_side {
+                domain::Side::Lower => {
+                    let Some(prob_lo) = lo else {
+                        continue;
+                    };
+                    let anchor_val = prob_lo.max(src.session_lower);
+                    if hi.is_some_and(|u| anchor_val >= u) {
+                        continue;
+                    }
+                    entries.push(SafeReducedCostEntry {
+                        column: src.column,
+                        anchor_side: domain::Side::Lower,
+                        anchor_value: anchor_val,
+                        opposite_bound: hi,
+                        is_integer,
+                        abs_rc: src.abs_rc.clone(),
+                    });
+                }
+                domain::Side::Upper => {
+                    let Some(prob_hi) = hi else {
+                        continue;
+                    };
+                    let anchor_val = prob_hi.min(src.session_upper);
+                    if lo.is_some_and(|l| anchor_val <= l) {
+                        continue;
+                    }
+                    entries.push(SafeReducedCostEntry {
+                        column: src.column,
+                        anchor_side: domain::Side::Upper,
+                        anchor_value: anchor_val,
+                        opposite_bound: lo,
+                        is_integer,
+                        abs_rc: src.abs_rc.clone(),
+                    });
+                }
+            }
+        }
+
+        if entries.is_empty() {
+            return None;
+        }
+        let raw_lp_lb =
+            number::Rational::from_value(raw.lp_bound) + number::Rational::from(objective_offset);
+
+        Some(Self {
+            raw_lp_lb,
+            validity,
+            entries,
+        })
+    }
+
+    /// Returns the unrounded exact root LP dual lower bound (including objective offset).
+    #[must_use]
+    pub const fn raw_lp_lb(&self) -> &number::Rational {
+        &self.raw_lp_lb
+    }
+
+    /// Validity scope of this reduced-cost table.
+    #[must_use]
+    pub const fn validity(&self) -> validity::Validity {
+        self.validity
+    }
+
+    /// Extracts exact `(column, side, value)` domain fixings proven across every point whose
+    /// level objective is `<= incumbent`.
+    #[must_use]
+    pub fn exact_optimal_face_fixings(
+        &self,
+        incumbent: &number::Rational,
+    ) -> Vec<(column::Id, domain::Side, i64)> {
+        let gap = incumbent.to_big_rational() - self.raw_lp_lb.to_big_rational();
+        let zero = num_rational::BigRational::zero();
+        let mut out = Vec::new();
+
+        for entry in &self.entries {
+            if gap <= zero {
+                out.push((entry.column, entry.anchor_side.other(), entry.anchor_value));
+                continue;
+            }
+            if !entry.is_integer {
+                continue;
+            }
+            let rc_br = entry.abs_rc.to_big_rational();
+            if rc_br <= zero {
+                continue;
+            }
+            let k_max = (gap.clone() / rc_br).floor().to_integer();
+            match entry.anchor_side {
+                domain::Side::Lower => {
+                    let target = BigInt::from(entry.anchor_value) + k_max;
+                    if let Ok(hi) = i64::try_from(&target)
+                        && entry.opposite_bound.is_none_or(|opp| hi < opp)
+                    {
+                        out.push((entry.column, domain::Side::Upper, hi));
+                    }
+                }
+                domain::Side::Upper => {
+                    let target = BigInt::from(entry.anchor_value) - k_max;
+                    if let Ok(lo) = i64::try_from(&target)
+                        && entry.opposite_bound.is_none_or(|opp| lo > opp)
+                    {
+                        out.push((entry.column, domain::Side::Lower, lo));
+                    }
+                }
+            }
+        }
+
+        out
     }
 }
 

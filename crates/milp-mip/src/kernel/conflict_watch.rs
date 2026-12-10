@@ -140,6 +140,16 @@ impl WatchArena {
         self.lits.get(start..end).unwrap_or(&[]).to_vec()
     }
 
+    pub(super) fn clause_validity(&self, id: trail::ClauseId) -> Option<validity::Validity> {
+        let slot = self.slot_of_id(id)?;
+        let hdr = self.headers.get(slot)?;
+        if hdr.state == ClauseState::Tombstone {
+            return None;
+        }
+
+        Some(hdr.validity)
+    }
+
     pub(super) fn bump_duplicate(
         &mut self,
         norm: &[trail::Literal],

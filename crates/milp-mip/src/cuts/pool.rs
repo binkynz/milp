@@ -113,6 +113,7 @@ pub struct CutPool {
     next_generation: u64,
     capacity: usize,
     active_count: usize,
+    accepted_by_slot: [u64; cut::SeparatorSlot::ALL.len()],
 }
 
 impl CutPool {
@@ -126,6 +127,7 @@ impl CutPool {
             next_generation: 1,
             capacity: capacity.max(1),
             active_count: 0,
+            accepted_by_slot: [0; cut::SeparatorSlot::ALL.len()],
         }
     }
 
@@ -151,6 +153,18 @@ impl CutPool {
     #[must_use]
     pub const fn current_generation(&self) -> u64 {
         self.next_generation
+    }
+
+    /// Returns cumulative counts of unique cuts accepted into the pool per separator slot.
+    #[must_use]
+    pub const fn accepted_by_slot(&self) -> &[u64; cut::SeparatorSlot::ALL.len()] {
+        &self.accepted_by_slot
+    }
+
+    /// Returns cumulative count of unique cuts accepted into the pool across all families.
+    #[must_use]
+    pub fn total_accepted(&self) -> u64 {
+        self.accepted_by_slot.iter().copied().sum()
     }
 
     /// Inserts `new_cut` into the pool, deduplicating identical cuts and bumping the slot
@@ -193,6 +207,10 @@ impl CutPool {
         };
         let slot_usize = usize::try_from(slot_u32).ok()?;
         let row_ref = exact::pool_row_ref(slot_u32);
+        let cut_slot_idx = usize::try_from(new_cut.slot().bit()).unwrap_or(usize::MAX);
+        if let Some(cell) = self.accepted_by_slot.get_mut(cut_slot_idx) {
+            *cell = cell.saturating_add(1);
+        }
         {
             let slot_ref = self.slots.get_mut(slot_usize)?;
             slot_ref.generation = slot_gen;
@@ -467,5 +485,60 @@ impl CutPool {
         let g = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1).max(1);
         g
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{column, constraint};
+    use milp_core::space::{node, validity};
+
+    use crate::cuts::{cut, pool};
+
+    fn dummy_cut(slot: cut::SeparatorSlot, col: column::Id, upper: i64) -> cut::Cut {
+        let proof = cut::CutProof::combined(
+            validity::Validity::below(node::NodeId::new(0, 0)),
+            cut::CombinedProof::new(
+                vec![(
+                    cut::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 1),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+        cut::Cut::new(slot, vec![(col, 1)], upper, proof).expect("cut")
+    }
+
+    #[test]
+    fn accepted_by_slot_tracks_unique_insertions_without_counting_duplicates() {
+        let mut cut_pool = pool::CutPool::with_capacity(8);
+        let x0 = column::Id::new(0);
+        let x1 = column::Id::new(1);
+
+        let first = dummy_cut(cut::SeparatorSlot::Mir, x0, 1);
+        let dup = dummy_cut(cut::SeparatorSlot::Mir, x0, 1);
+        let flow = dummy_cut(cut::SeparatorSlot::Flow, x1, 2);
+
+        assert!(cut_pool.insert(first).is_some());
+        assert!(cut_pool.insert(dup).is_some());
+        assert!(cut_pool.insert(flow).is_some());
+
+        let counts = cut_pool.accepted_by_slot();
+        assert_eq!(
+            counts
+                .get(usize::try_from(cut::SeparatorSlot::Mir.bit()).unwrap_or(0))
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(
+            counts
+                .get(usize::try_from(cut::SeparatorSlot::Flow.bit()).unwrap_or(0))
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(cut_pool.total_accepted(), 2);
     }
 }

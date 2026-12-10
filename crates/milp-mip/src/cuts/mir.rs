@@ -188,32 +188,30 @@ impl MirTransformed {
             let sides = env.relaxation.col_sides.get(col.slot())?;
             let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
 
-            let vub_opt = separate::vub_of_col(
-                &env.model.structure.vubs,
-                col,
-                env.scope.level,
-                env.scope.lineage,
-            )
-            .filter(|vub| {
-                separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
-                    && vub.factor > 0
-                    && {
-                        let y_val = env
-                            .relaxation
-                            .point
-                            .get(vub.binary.slot())
-                            .copied()
-                            .unwrap_or(0.0);
-                        let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
-                        let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
-                            (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
-                            (Some(lo), None) => val - (lo as f64),
-                            (None, Some(hi)) => (hi as f64) - val,
-                            (None, None) => f64::INFINITY,
-                        };
-                        room >= -1e-6 && room < bound_room
-                    }
-            });
+            let vub_opt = separate::vub_of_col(env.vubs(), col, env.scope.level, env.scope.lineage)
+                .filter(|vub| {
+                    separate::is_binary_column(
+                        env.model.problem,
+                        env.relaxation.col_sides,
+                        vub.binary,
+                    ) && vub.factor > 0
+                        && {
+                            let y_val = env
+                                .relaxation
+                                .point
+                                .get(vub.binary.slot())
+                                .copied()
+                                .unwrap_or(0.0);
+                            let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
+                            let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
+                                (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
+                                (Some(lo), None) => val - (lo as f64),
+                                (None, Some(hi)) => (hi as f64) - val,
+                                (None, None) => f64::INFINITY,
+                            };
+                            room >= -1e-6 && room < bound_room
+                        }
+                });
 
             let vub_resolved = vub_opt.and_then(|vub| {
                 let next_val = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
@@ -619,30 +617,41 @@ pub fn separate(
     let mut work = 0_u64;
     let mut cuts = Vec::new();
 
+    let aggr_on = env.control.settings.mir.aggregation.is_on() && env.control.budget > 256;
+    // Reserve budget for continuous-variable aggregation when enabled so dense pure-continuous
+    // constraint prefixes never starve aggregated c-MIR generation.
+    let direct_budget = if aggr_on {
+        env.control
+            .budget
+            .saturating_mul(3)
+            .checked_div(5)
+            .unwrap_or(env.control.budget)
+            .max(1)
+    } else {
+        env.control.budget
+    };
+
     for base in bases {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if !cuts.is_empty() && work >= env.control.budget {
+        if work >= direct_budget {
             break;
         }
-        work = work.saturating_add(
-            u64::try_from(base.derivation.len())
-                .unwrap_or(0)
-                .saturating_mul(6),
-        );
-        if let Some(cut) = separate_base(env, bases, base) {
-            cuts.push(cut);
+        let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
+        work = work.saturating_add(base_len);
+        if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
+            work = work.saturating_add(base_len.saturating_mul(5));
+            if let Some(cut) = separate_transformed(env, bases, &transformed) {
+                cuts.push(cut);
+            }
         }
-        if work >= env.control.budget {
+        if work >= direct_budget {
             break;
         }
     }
 
-    if env.control.settings.mir.aggregation.is_on()
-        && work < env.control.budget
-        && !env.is_cancelled()
-    {
+    if aggr_on && work < env.control.budget && !env.is_cancelled() {
         let aggregated = mir_aggr::collect_aggregated_bases(env, bases, &mut work);
         for base in &aggregated {
             if env.is_cancelled() {
@@ -651,13 +660,13 @@ pub fn separate(
             if work >= env.control.budget {
                 break;
             }
-            work = work.saturating_add(
-                u64::try_from(base.derivation.len())
-                    .unwrap_or(0)
-                    .saturating_mul(6),
-            );
-            if let Some(cut) = separate_base(env, bases, base) {
-                cuts.push(cut);
+            let base_len = u64::try_from(base.derivation.len()).unwrap_or(0).max(1);
+            work = work.saturating_add(base_len);
+            if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
+                work = work.saturating_add(base_len.saturating_mul(5));
+                if let Some(cut) = separate_transformed(env, bases, &transformed) {
+                    cuts.push(cut);
+                }
             }
         }
     }
@@ -795,13 +804,20 @@ pub(super) fn select_divisor_steering(
     scored
 }
 
-fn separate_base(
+fn separate_transformed(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
-    base: &separate::BaseInequality,
+    transformed: &MirTransformed,
 ) -> Option<cut::Cut> {
-    let transformed = MirTransformed::from_base(env, bases, base)?;
-    let mut steering = MirSteering::from_transformed(&transformed, env.relaxation.point)?;
+    let mut steering = MirSteering::from_transformed(transformed, env.relaxation.point)?;
+    if transformed.slacks.is_empty()
+        && let [only] = steering.ints.as_slice()
+        && let Some(abs_c) = only.s_coeff.checked_abs()
+        && abs_c > 0
+        && steering.b_tilde.rem_euclid(abs_c) == 0
+    {
+        return None;
+    }
     let denom = STEERING_HALF_INT_LEN.saturating_add(steering.ints.len());
     let max_divs = MAX_STEERING_DIVISORS
         .saturating_mul(STEERING_HALF_INT_LEN)
@@ -809,7 +825,7 @@ fn separate_base(
         .unwrap_or(MIN_STEERING_DIVISORS)
         .clamp(MIN_STEERING_DIVISORS, MAX_STEERING_DIVISORS);
 
-    let candidates = select_divisor_steering(&transformed, &steering, max_divs, &DIVISOR_SCALES);
+    let candidates = select_divisor_steering(transformed, &steering, max_divs, &DIVISOR_SCALES);
     let &(mut best_eff_sq, best_divisor, best_rescue) = candidates.first()?;
 
     let mut flipped_cols: BTreeSet<column::Id> = BTreeSet::new();
@@ -882,4 +898,118 @@ fn separate_base(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, mir, separate, settings};
+    use crate::kernel::{model, structure};
+
+    #[test]
+    fn mir_skips_single_int_zero_slack_exact_divisor_row() {
+        let mut b = builder::Builder::new();
+        let x = b.add_integer(0, 10).expect("x");
+        b.add_linear_domain(
+            vec![(x, 2)],
+            domain::Range::AtMost(4),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("bound_row");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let point = vec![2.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let cfg = settings::CutSettings::default();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 5_000, None));
+
+        let res = mir::separate(&env, &bases);
+        assert!(res.cuts.is_empty());
+    }
+
+    #[test]
+    fn mir_uses_derived_vub_index_when_structure_vubs_is_empty() {
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().expect("y0");
+        let x0 = b.add_continuous(0, 10).expect("x0");
+        // x0 <= 4*y0 => derived VUB
+        b.add_linear_domain(
+            vec![(x0, 1), (y0, -4)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("vub");
+        // x0 + 2*y0 >= 3 => -x0 - 2*y0 <= -3; eliminating x0 gives -6*y0 <= -3 => y0 >= 1
+        b.add_linear_domain(
+            vec![(x0, 1), (y0, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("main");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y0, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let point = vec![0.5_f64, 2.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let derived =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let cfg = settings::CutSettings::default();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 10_000, None))
+        .with_derived_vubs(&derived);
+
+        let res = mir::separate(&env, &bases);
+        assert!(
+            !res.cuts.is_empty(),
+            "MIR must separate violated inequality via DerivedVubIndex even when Structure::vubs is empty"
+        );
+    }
 }

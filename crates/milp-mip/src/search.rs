@@ -26,6 +26,7 @@ mod coordinator;
 mod driver;
 mod epoch;
 mod holds;
+mod holds_apply;
 mod levels;
 mod node_tasks;
 mod par_root;

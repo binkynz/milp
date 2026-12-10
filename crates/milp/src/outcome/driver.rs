@@ -141,6 +141,17 @@ fn run_solve(
     }
 
     let internal_cancel = clock::CancelToken::new();
+    // Propagate pre-cancelled caller tokens synchronously before spawning WatchdogGuard
+    // so the solver never executes pre-LP heuristics or LP work before the background poll wakes.
+    if input
+        .cancel_param
+        .is_some_and(exec::CancelToken::is_cancelled)
+        || input
+            .cancel_opt
+            .is_some_and(exec::CancelToken::is_cancelled)
+    {
+        internal_cancel.cancel();
+    }
     let fault = Arc::new(Mutex::new(None::<String>));
 
     let problem_owned = if input.built.lazy_callbacks().is_empty() {

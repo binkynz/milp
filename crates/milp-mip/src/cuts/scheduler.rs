@@ -21,7 +21,7 @@ use crate::policy;
 
 /// Minimum deterministic work floor reserved for each active auxiliary cutting-plane family so
 /// downstream generators are never starved by earlier expensive passes.
-pub const MIN_FAMILY_FLOOR_WORK: u64 = 128;
+pub const MIN_FAMILY_FLOOR_WORK: u64 = 320;
 
 const SMOOTH_ROI_PIVOT_ROWS: u128 = 2_000;
 const MIN_ROI_PPM: u64 = 250_000; // 0.25 floor in parts per million
@@ -177,6 +177,10 @@ pub struct CutSchedulerState {
     pub total_nnz_applied: usize,
     /// Total deterministic separation work spent so far.
     pub total_work_spent: u64,
+    /// Per-family consecutive rounds returning zero generated and applied cuts.
+    pub family_zero_streak: [u32; cut::SeparatorSlot::ALL.len()],
+    /// Cumulative accepted cuts observed per family across rounds.
+    pub family_applied: [u64; cut::SeparatorSlot::ALL.len()],
     /// Latest exact or rationalized dual bound recorded after resolving LP.
     pub last_bound: Option<number::Rational>,
     /// Flag cleared to `false` when transitioning to branching.
@@ -195,6 +199,8 @@ impl CutSchedulerState {
             total_cuts_applied: 0,
             total_nnz_applied: 0,
             total_work_spent: 0,
+            family_zero_streak: [0; cut::SeparatorSlot::ALL.len()],
+            family_applied: [0; cut::SeparatorSlot::ALL.len()],
             last_bound: None,
             cuts_active: true,
         }
@@ -211,6 +217,7 @@ pub struct CutLoopController {
     col_count: usize,
     root_lp_work: u64,
     remaining_total_work: u64,
+    max_rounds_override: Option<u32>,
     state: CutSchedulerState,
     roi_factor_ppm: u64,
 }
@@ -245,9 +252,17 @@ impl CutLoopController {
             col_count,
             root_lp_work,
             remaining_total_work,
+            max_rounds_override: None,
             state,
             roi_factor_ppm,
         }
+    }
+
+    /// Overrides the configured round limit for this context (clamped to at least 1).
+    #[must_use]
+    pub fn with_max_rounds(mut self, max_rounds: u32) -> Self {
+        self.max_rounds_override = Some(max_rounds.max(1));
+        self
     }
 
     /// Returns whether cutting planes should execute at all under `(policy, mode)`.
@@ -274,15 +289,59 @@ impl CutLoopController {
     #[must_use]
     pub fn effective_max_rounds(&self) -> u32 {
         let base = match self.mode {
-            ContextMode::Root => self.cfg.policy.root_rounds.get(),
-            ContextMode::TreeNode { .. } => self.cfg.policy.node_rounds.get(),
+            ContextMode::Root => self
+                .max_rounds_override
+                .unwrap_or_else(|| self.cfg.policy.root_rounds.get()),
+            ContextMode::TreeNode { .. } => self
+                .max_rounds_override
+                .unwrap_or_else(|| self.cfg.policy.node_rounds.get()),
         };
         if base == 0 {
             return 0;
         }
-        let scaled = u64::from(base).saturating_mul(self.roi_factor_ppm) / 1_000_000;
+        // Keep full configured root rounds on inexpensive relaxations; smoothly blend toward
+        // ROI-tapered limits once opening LP work grows substantial.
+        let lp_floor = 64_000_000_u64;
+        let lp_span = 448_000_000_u64;
+        let damp_weight_ppm = if self.root_lp_work <= lp_floor {
+            0_u64
+        } else {
+            self.root_lp_work
+                .saturating_sub(lp_floor)
+                .saturating_mul(1_000_000)
+                .checked_div(lp_span)
+                .unwrap_or(1_000_000)
+                .min(1_000_000)
+        };
+        let roi_blend_ppm = 2_000_000_u64.saturating_add(self.roi_factor_ppm) / 3;
+        let blend_ppm = (1_000_000_u64
+            .saturating_sub(damp_weight_ppm)
+            .saturating_mul(1_000_000)
+            .saturating_add(damp_weight_ppm.saturating_mul(roi_blend_ppm)))
+            / 1_000_000;
+        let scaled = u64::from(base).saturating_mul(blend_ppm) / 1_000_000;
 
         u32::try_from(scaled).unwrap_or(base).max(1)
+    }
+
+    /// Seeds family streak/yield priors from cumulative [`crate::cuts::pool::CutPool`] accepted cut counts so
+    /// tight per-node separation rounds prioritize families already proven productive on this model.
+    pub fn seed_from_pool_history(
+        &mut self,
+        accepted_by_slot: &[u64; cut::SeparatorSlot::ALL.len()],
+    ) {
+        let total: u64 = accepted_by_slot.iter().copied().sum();
+        if total == 0 {
+            return;
+        }
+        for (idx, &acc) in accepted_by_slot.iter().enumerate() {
+            if let Some(cell) = self.state.family_applied.get_mut(idx) {
+                *cell = acc;
+            }
+            if let Some(streak) = self.state.family_zero_streak.get_mut(idx) {
+                *streak = if acc == 0 { 2 } else { 0 };
+            }
+        }
     }
 
     /// Returns the current round [`RoundBudget`] combining smooth ROI scaling, cut cap, and
@@ -316,35 +375,113 @@ impl CutLoopController {
         RoundBudget::new(cuts_scaled, nnz_cap.max(1), per_round_work)
     }
 
+    /// Records per-family yields observed during a round so unproductive separators decay
+    /// smoothly while productive families receive proportional headroom.
+    pub fn observe_round_families(
+        &mut self,
+        generated: &BTreeMap<cut::SeparatorSlot, usize>,
+        accepted: &[cut::Cut],
+    ) {
+        let mut acc_by_slot = [0_u64; cut::SeparatorSlot::ALL.len()];
+        for c in accepted {
+            let idx = c.slot().bit() as usize;
+            if let Some(slot_ref) = acc_by_slot.get_mut(idx) {
+                *slot_ref = slot_ref.saturating_add(1);
+            }
+        }
+        for slot in cut::SeparatorSlot::ALL {
+            let idx = slot.bit() as usize;
+            let gen_cnt = generated.get(&slot).copied().unwrap_or(0);
+            let acc_cnt = acc_by_slot.get(idx).copied().unwrap_or(0);
+            if gen_cnt > 0 || acc_cnt > 0 {
+                if let Some(streak) = self.state.family_zero_streak.get_mut(idx) {
+                    *streak = 0;
+                }
+                if let Some(app) = self.state.family_applied.get_mut(idx) {
+                    *app = app.saturating_add(acc_cnt.max(1));
+                }
+            } else if generated.contains_key(&slot)
+                && let Some(streak) = self.state.family_zero_streak.get_mut(idx)
+            {
+                *streak = streak.saturating_add(1);
+            }
+        }
+    }
+
     /// Allocates deterministic per-family work budgets across active separators in `families`,
-    /// reserving at least `MIN_FAMILY_FLOOR_WORK` per active family (while tapering primary
-    /// knapsack/MIR/clique consumers proportionally) so downstream families (`Flow`, `StrongCg`,
-    /// `Implied`, `Cglp`) never suffer budget starvation.
+    /// reserving at least `MIN_FAMILY_FLOOR_WORK` per productive active family and smoothly
+    /// tapering consecutive zero-yield families so productive generators are never starved.
     #[must_use]
     pub fn allocate_family_budgets(
         &self,
         families: settings::FamilyMask,
         total_round_work: u64,
     ) -> BTreeMap<cut::SeparatorSlot, u64> {
+        self.allocate_family_budgets_in_round(families, families, total_round_work, 1_000_000)
+    }
+
+    /// Allocates deterministic per-family work budgets for `remaining` families while evaluating
+    /// productivity across `active_in_round` (avoiding end-of-round floor resets on decayed trailing
+    /// separators) and smoothly scaling pure-integer families by `int_ratio_ppm`.
+    #[must_use]
+    pub fn allocate_family_budgets_in_round(
+        &self,
+        remaining: settings::FamilyMask,
+        active_in_round: settings::FamilyMask,
+        total_round_work: u64,
+        int_ratio_ppm: u64,
+    ) -> BTreeMap<cut::SeparatorSlot, u64> {
         let active: Vec<cut::SeparatorSlot> = cut::SeparatorSlot::ALL
             .into_iter()
-            .filter(|&slot| families.contains(slot))
+            .filter(|&slot| remaining.contains(slot))
             .collect();
         let mut alloc = BTreeMap::new();
         if active.is_empty() || total_round_work == 0 {
             return alloc;
         }
-        let n = u64::try_from(active.len()).unwrap_or(1);
-        let per_floor = (total_round_work / n).min(MIN_FAMILY_FLOOR_WORK);
-        let reserved = per_floor.saturating_mul(n);
-        let rem = total_round_work.saturating_sub(reserved);
+        let any_productive = cut::SeparatorSlot::ALL.into_iter().any(|slot| {
+            active_in_round.contains(slot)
+                && self
+                    .state
+                    .family_zero_streak
+                    .get(slot.bit() as usize)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+        });
+        let int_ratio_clamped = int_ratio_ppm.min(1_000_000);
+        let int_scale_pm = int_ratio_clamped.saturating_mul(int_ratio_clamped) / 1_000_000_000;
+        let funded_count = u64::try_from(
+            active
+                .iter()
+                .filter(|slot| {
+                    let streak = self
+                        .state
+                        .family_zero_streak
+                        .get(slot.bit() as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    let pure_int_empty = matches!(
+                        slot,
+                        cut::SeparatorSlot::Clique
+                            | cut::SeparatorSlot::ZeroHalf
+                            | cut::SeparatorSlot::StrongCg
+                    ) && int_ratio_clamped == 0;
+                    !pure_int_empty && (!any_productive || streak < 2)
+                })
+                .count(),
+        )
+        .unwrap_or(1)
+        .max(1);
+        let per_floor = (total_round_work / funded_count).min(MIN_FAMILY_FLOOR_WORK);
 
-        // Smooth distribution: divide surplus proportionally with modest weighting toward
-        // earlier/core separation families while keeping every active family funded.
+        // Smooth distribution: divide surplus proportionally by base weight + yield while smoothly
+        // tapering families with consecutive zero-cut rounds when productive families exist.
         let mut weights: Vec<u64> = Vec::with_capacity(active.len());
+        let mut floors: Vec<u64> = Vec::with_capacity(active.len());
         let mut weight_sum = 0_u64;
         for &slot in &active {
-            let w = match slot {
+            let base_w = match slot {
                 cut::SeparatorSlot::Mir
                 | cut::SeparatorSlot::Knapsack
                 | cut::SeparatorSlot::Gomory => PRIMARY_FAMILY_SHARE_NUM.max(1),
@@ -355,20 +492,68 @@ impl CutLoopController {
                 | cut::SeparatorSlot::ZeroHalf
                 | cut::SeparatorSlot::Implied => PRIMARY_FAMILY_SHARE_DEN / 5,
             };
-            weights.push(w);
-            weight_sum = weight_sum.saturating_add(w);
+            let is_pure_int = matches!(
+                slot,
+                cut::SeparatorSlot::Clique
+                    | cut::SeparatorSlot::ZeroHalf
+                    | cut::SeparatorSlot::StrongCg
+            );
+            let idx = slot.bit() as usize;
+            let streak = u64::from(self.state.family_zero_streak.get(idx).copied().unwrap_or(0));
+            let applied = self.state.family_applied.get(idx).copied().unwrap_or(0);
+            let (raw_w, raw_floor) =
+                if (self.state.rounds_completed == 0 && streak < 2) || streak == 0 {
+                    let bonus_cap = match self.mode {
+                        ContextMode::Root => 16_u64,
+                        ContextMode::TreeNode { .. } => 128_u64,
+                    };
+                    let bonus = applied.min(bonus_cap).saturating_mul(25);
+                    (base_w.saturating_mul(100).saturating_add(bonus), per_floor)
+                } else if any_productive {
+                    if streak >= 2 {
+                        (0, 0)
+                    } else {
+                        let decay =
+                            1_u64.saturating_add(streak.saturating_mul(streak).saturating_mul(8));
+                        (base_w.saturating_mul(100) / decay, per_floor)
+                    }
+                } else {
+                    (base_w.saturating_mul(50), per_floor)
+                };
+            let (w_eff, fam_floor) = if is_pure_int {
+                (
+                    raw_w.saturating_mul(int_scale_pm) / 1_000,
+                    raw_floor.saturating_mul(int_scale_pm) / 1_000,
+                )
+            } else {
+                (raw_w, raw_floor)
+            };
+            weights.push(w_eff);
+            floors.push(fam_floor);
+            weight_sum = weight_sum.saturating_add(w_eff);
         }
 
+        let reserved: u64 = floors.iter().copied().fold(0_u64, u64::saturating_add);
+        let last_positive = weights.iter().rposition(|&w| w > 0);
+        let rem = if last_positive.is_some() {
+            total_round_work.saturating_sub(reserved)
+        } else {
+            0
+        };
+
         let mut distributed = 0_u64;
-        for (idx, (&slot, &w)) in active.iter().zip(&weights).enumerate() {
-            let extra = if idx + 1 == active.len() {
+        for (idx, ((&slot, &w), &fam_floor)) in active.iter().zip(&weights).zip(&floors).enumerate()
+        {
+            let extra = if Some(idx) == last_positive {
                 rem.saturating_sub(distributed)
+            } else if weight_sum == 0 || w == 0 {
+                0
             } else {
-                let share = rem.saturating_mul(w) / weight_sum.max(1);
+                let share = rem.saturating_mul(w) / weight_sum;
                 distributed = distributed.saturating_add(share);
                 share
             };
-            alloc.insert(slot, per_floor.saturating_add(extra));
+            alloc.insert(slot, fam_floor.saturating_add(extra));
         }
 
         alloc
@@ -385,6 +570,28 @@ impl CutLoopController {
         incumbent_bound: Option<&number::Rational>,
         cancelled: bool,
     ) -> CutLoopDecision {
+        self.record_round_with_roi_work(
+            cuts_applied,
+            nnz_applied,
+            (work_spent, work_spent),
+            new_bound,
+            incumbent_bound,
+            cancelled,
+        )
+    }
+
+    /// Separation and full ROI work accounted on a single cutting-plane round.
+    #[must_use]
+    pub fn record_round_with_roi_work(
+        &mut self,
+        cuts_applied: usize,
+        nnz_applied: usize,
+        work: (u64, u64),
+        new_bound: Option<&number::Rational>,
+        incumbent_bound: Option<&number::Rational>,
+        cancelled: bool,
+    ) -> CutLoopDecision {
+        let (sep_work, roi_work) = work;
         if cancelled {
             return CutLoopDecision::Stop(self.finish(StopReason::Cancelled));
         }
@@ -395,16 +602,26 @@ impl CutLoopController {
         self.state.rounds_completed = self.state.rounds_completed.saturating_add(1);
         self.state.total_cuts_applied = self.state.total_cuts_applied.saturating_add(cuts_applied);
         self.state.total_nnz_applied = self.state.total_nnz_applied.saturating_add(nnz_applied);
-        self.state.total_work_spent = self.state.total_work_spent.saturating_add(work_spent);
-        self.remaining_total_work = self.remaining_total_work.saturating_sub(work_spent);
+        self.state.total_work_spent = self.state.total_work_spent.saturating_add(sep_work);
 
         if cuts_applied == 0 {
+            self.remaining_total_work = self.remaining_total_work.saturating_sub(roi_work);
             self.state.zero_rounds = self.state.zero_rounds.saturating_add(1);
             return CutLoopDecision::Stop(self.finish(StopReason::NoCutsFound));
         }
         self.state.zero_rounds = 0;
 
-        let tail_off = self.evaluate_tail_off(work_spent, new_bound, incumbent_bound);
+        let zero_or_negative_gain = match (&self.state.last_bound, new_bound) {
+            (Some(prev), Some(curr)) => curr <= prev,
+            _ => false,
+        };
+        let tail_off = self.evaluate_tail_off(roi_work, new_bound, incumbent_bound);
+        let budget_charge = if zero_or_negative_gain {
+            roi_work
+        } else {
+            sep_work
+        };
+        self.remaining_total_work = self.remaining_total_work.saturating_sub(budget_charge);
         if let Some(b) = new_bound {
             self.state.last_bound = Some(b.clone());
         }
@@ -415,6 +632,12 @@ impl CutLoopController {
                 return CutLoopDecision::Stop(self.finish(StopReason::TailOff));
             }
             self.state.strategy = escalate_strategy(self.state.strategy);
+            // Relax cooldowns only for families that have produced cuts before so dead separators stay quiet.
+            for (idx, streak) in self.state.family_zero_streak.iter_mut().enumerate() {
+                if self.state.family_applied.get(idx).copied().unwrap_or(0) > 0 || *streak <= 1 {
+                    *streak /= 2;
+                }
+            }
         } else {
             self.state.stagnant_rounds = 0;
         }
@@ -486,14 +709,20 @@ impl CutLoopController {
         if !gain.is_finite() || gain <= 0.0 {
             return true;
         }
-        let denom = match incumbent_bound {
-            Some(inc) => (inc.to_f64_lossy() - prev.to_f64_lossy())
-                .abs()
-                .max(prev.to_f64_lossy().abs())
-                .max(1.0),
-            None => prev.to_f64_lossy().abs().max(1.0),
+        let prev_scale = prev.to_f64_lossy().abs().max(1.0);
+        let base_rel = gain / prev_scale;
+        let rel_gain = match incumbent_bound {
+            Some(inc) => {
+                let inc_f = inc.to_f64_lossy();
+                let gap = (inc_f - prev.to_f64_lossy()).abs();
+                if gap > 1e-9 && inc_f > prev.to_f64_lossy() {
+                    base_rel.max(gain / gap)
+                } else {
+                    base_rel
+                }
+            }
+            None => base_rel,
         };
-        let rel_gain = gain / denom;
         let base_req = f64::from(self.cfg.policy.tail_off_rel_ppm.get()) * 1e-6;
         let work_ratio = if self.root_lp_work > 0 {
             ((work_spent as f64) / (self.root_lp_work as f64)).clamp(0.25, 4.0)
@@ -548,7 +777,9 @@ const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy 
 
 #[cfg(test)]
 mod tests {
-    use crate::cuts::scheduler;
+    use milp_exact::number;
+
+    use crate::cuts::{cut, scheduler};
     use crate::policy;
 
     #[test]
@@ -590,5 +821,83 @@ mod tests {
         assert_eq!(state.zero_rounds, 1);
         assert_eq!(state.rounds_completed, 1);
         assert_eq!(state.total_work_spent, 300);
+    }
+
+    #[test]
+    fn with_max_rounds_and_lp_work_damping_taper_smoothly() {
+        let pol = policy::CutsPolicy::default();
+        let low_lp = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            500,
+            500,
+            1_000_000,
+            None,
+        )
+        .with_max_rounds(20);
+        let high_lp = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            5_000,
+            5_000,
+            600_000_000,
+            None,
+        )
+        .with_max_rounds(20);
+
+        assert_eq!(low_lp.effective_max_rounds(), 20);
+        assert!(high_lp.effective_max_rounds() < 20);
+        assert!(high_lp.effective_max_rounds() >= 1);
+    }
+
+    #[test]
+    fn seed_from_pool_history_sets_productive_and_idle_streaks() {
+        let mut ctrl = scheduler::CutLoopController::new(
+            policy::CutsPolicy::default(),
+            scheduler::ContextMode::TreeNode { depth: 1 },
+            100,
+            100,
+            50_000,
+            None,
+        );
+        let mut counts = [0_u64; cut::SeparatorSlot::ALL.len()];
+        let flow_idx = usize::try_from(cut::SeparatorSlot::Flow.bit()).unwrap_or(0);
+        let knap_idx = usize::try_from(cut::SeparatorSlot::Knapsack.bit()).unwrap_or(0);
+        if let Some(cell) = counts.get_mut(flow_idx) {
+            *cell = 12;
+        }
+        ctrl.seed_from_pool_history(&counts);
+
+        assert_eq!(ctrl.state().family_applied.get(flow_idx).copied(), Some(12));
+        assert_eq!(
+            ctrl.state().family_zero_streak.get(flow_idx).copied(),
+            Some(0)
+        );
+        assert_eq!(
+            ctrl.state().family_zero_streak.get(knap_idx).copied(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn loose_primal_incumbent_does_not_trigger_premature_tail_off() {
+        let mut ctrl = scheduler::CutLoopController::new(
+            policy::CutsPolicy::default(),
+            scheduler::ContextMode::Root,
+            200,
+            200,
+            100_000,
+            Some(number::Rational::from(10_i64)),
+        )
+        .with_max_rounds(10);
+        let inc = number::Rational::from(10_000_000_i64);
+        let b1 = number::Rational::from(11_i64);
+        let dec1 = ctrl.record_round(2, 10, 50_000, Some(&b1), Some(&inc), false);
+        assert!(matches!(dec1, scheduler::CutLoopDecision::Continue { .. }));
+
+        // Gain of 1 from 11 -> 12 has ~9% base relative gain even though gap to `inc` is ~1e7.
+        let b2 = number::Rational::from(12_i64);
+        let dec2 = ctrl.record_round(2, 10, 50_000, Some(&b2), Some(&inc), false);
+        assert!(matches!(dec2, scheduler::CutLoopDecision::Continue { .. }));
     }
 }

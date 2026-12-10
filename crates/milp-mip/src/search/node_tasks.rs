@@ -6,7 +6,7 @@ use std::sync::Arc;
 use milp_core::{check, clock, domain, space};
 use milp_exact::number;
 
-use crate::branch::{candidate, reduced_costs, state, store, worker};
+use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool, round};
@@ -147,7 +147,38 @@ pub(crate) fn execute_worker_assignment(
                 };
 
                 let step_res =
-                    worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables)?;
+                    match worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables) {
+                        Ok(res) => res,
+                        Err(branch::BranchError::Stopped { .. }) => {
+                            paused_task = Some(epoch::PausedNodeRecord {
+                                task: store::PausedTask::new(
+                                    worker_id,
+                                    node.id,
+                                    node.bound.lower.clone(),
+                                    node.tree.depth,
+                                    node.tree.generation,
+                                    store::PausedTaskKind::NodeLp,
+                                ),
+                                node,
+                            });
+                            let epoch_delta = slot.state.flush_epoch_output();
+                            let clock_delta = slot.state.runtime.clock.take_delta();
+                            return Ok(WorkerTaskResult {
+                                worker_id,
+                                epoch_delta,
+                                spawned,
+                                paused_task,
+                                candidates,
+                                separated_cuts,
+                                heur_ledger,
+                                last_primals,
+                                clock_delta,
+                                #[cfg(feature = "vipr")]
+                                vipr_fragment: vipr_frag.map(stitch::FragmentBuilder::finish),
+                            });
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
                 let is_branched = matches!(step_res.kind, worker::NodeStepKind::Branched { .. });
 
                 if !step_res.emitted_cuts.is_empty() {

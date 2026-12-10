@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use milp_core::clock;
-use milp_core::domain;
 use milp_core::problem::{self, column, objective};
 use milp_core::space::{node as space_node, validity};
 
@@ -157,15 +156,8 @@ impl ConflictAnalyzer {
             initial_conflict,
             km,
             branch_trail.kernel(),
-            |col, side, reason| {
-                let lit = match side {
-                    domain::Side::Lower => {
-                        kernel_trail::Literal::lower(col, branch_trail.box_of(col)?.lower.finite()?)
-                    }
-                    domain::Side::Upper => {
-                        kernel_trail::Literal::upper(col, branch_trail.box_of(col)?.upper.finite()?)
-                    }
-                };
+            |col, side, applied, reason| {
+                let lit = kernel_trail::Literal::new(col, side, applied);
                 match explain::explain_trail_bound(km, st, branch_trail, lit, reason) {
                     explain::ExplainOutcome::Antecedent { literals, tainted } => {
                         any_taint |= tainted;
@@ -253,19 +245,26 @@ impl ConflictAnalyzer {
         let mut any_taint = false;
 
         for entry in branch_trail.kernel().entries() {
-            if !matches!(entry.reason, kernel_trail::TrailReason::Decision) {
-                continue;
-            }
-            let Some(col_spec) = prob.columns().get(entry.column) else {
-                continue;
-            };
-            if col_spec.integrality() != column::Integrality::Integer {
-                continue;
-            }
             if branch_trail.origin_of(entry.column, entry.side) == trail::BoxOrigin::Steered {
                 return LearnSummary::default();
             }
             any_taint |= branch_trail.is_sym_tainted(entry.column, entry.side);
+            if let kernel_trail::TrailReason::Clause { id } = entry.reason
+                && store
+                    .clause_validity(id)
+                    .is_none_or(|v| v.region() != validity::Region::Global)
+            {
+                any_taint = true;
+            }
+            if !matches!(entry.reason, kernel_trail::TrailReason::Decision) {
+                continue;
+            }
+            let Some(col_spec) = prob.columns().get(entry.column) else {
+                return LearnSummary::default();
+            };
+            if col_spec.integrality() != column::Integrality::Integer {
+                return LearnSummary::default();
+            }
             let decision_lit = kernel_trail::Literal::new(entry.column, entry.side, entry.applied);
             if let Some(neg) = decision_lit.negated_integer(ctx.kernel_model.columns()) {
                 lits.push(neg);

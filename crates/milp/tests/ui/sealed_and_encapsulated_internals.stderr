@@ -1,0 +1,88 @@
+error[E0433]: cannot find `core` in `milp`
+  --> $DIR/sealed_and_encapsulated_internals.rs:11:19
+   |
+11 |     let _ = milp::core::Problem::new();
+   |                   ^^^^ could not find `core` in `milp`
+
+error[E0425]: cannot find value `ZERO_RATIONAL` in `exact::scale`
+  --> $DIR/sealed_and_encapsulated_internals.rs:10:27
+   |
+10 |     let _ = exact::scale::ZERO_RATIONAL;
+   |                           ^^^^^^^^^^^^^ not found in `exact::scale`
+
+error[E0423]: expected function, tuple struct or tuple variant, found struct `model::LinearExpr`
+  --> $DIR/sealed_and_encapsulated_internals.rs:12:13
+   |
+12 |     let _ = model::LinearExpr(Vec::new());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+  --> crates/milp/src/model/expr.rs:267:0
+   |
+   = note: `model::LinearExpr` defined here
+help: you might have meant to use an associated function to build this type
+   |
+12 -     let _ = model::LinearExpr(Vec::new());
+12 +     let _ = model::LinearExpr::zero();
+   |
+12 -     let _ = model::LinearExpr(Vec::new());
+12 +     let _ = model::LinearExpr::constant(_);
+   |
+12 -     let _ = model::LinearExpr(Vec::new());
+12 +     let _ = model::LinearExpr::term(_, _);
+   |
+12 -     let _ = model::LinearExpr(Vec::new());
+12 +     let _ = model::LinearExpr::sum(_);
+   |
+   = and 1 other candidate
+
+error[E0603]: function `derive_policies` is private
+ --> $DIR/sealed_and_encapsulated_internals.rs:9:22
+  |
+9 |     let _ = options::derive_policies(opts, None);
+  |                      ^^^^^^^^^^^^^^^ private function
+  |
+note: the function `derive_policies` is defined here
+ --> crates/milp/src/options.rs:887:0
+
+error[E0603]: module `scale` is private
+  --> $DIR/sealed_and_encapsulated_internals.rs:10:20
+   |
+10 |     let _ = exact::scale::ZERO_RATIONAL;
+   |                    ^^^^^ private module
+   |
+note: the module `scale` is defined here
+  --> crates/milp/src/exact.rs:8:0
+
+error[E0277]: the trait bound `ForeignScalar: exact::sealed::Sealed` is not satisfied
+ --> $DIR/sealed_and_encapsulated_internals.rs:6:24
+  |
+6 | impl exact::Scalar for ForeignScalar {}
+  |                        ^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `exact::sealed::Sealed` is not implemented for `ForeignScalar`
+ --> $DIR/sealed_and_encapsulated_internals.rs:4:1
+  |
+4 | struct ForeignScalar;
+  | ^^^^^^^^^^^^^^^^^^^^
+help: the following other types implement trait `exact::sealed::Sealed`
+ --> crates/milp/src/exact.rs:626:4
+  |
+  = note: `i64`
+ ::: crates/milp/src/exact.rs:640:4
+  |
+  = note: `Rational`
+ ::: crates/milp/src/exact.rs:654:4
+  |
+  = note: `Decimal`
+note: required by a bound in `Scalar`
+ --> crates/milp/src/exact.rs:673:0
+  = note: `Scalar` is a "sealed trait", because to implement it you also need to implement `milp::exact::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+  = help: the following types implement the trait:
+            i64
+            milp::exact::Rational
+            milp::exact::Decimal
+
+error: aborting due to 6 previous errors
+
+Some errors have detailed explanations: E0277, E0423, E0425, E0433, E0603.
+For more information about an error, try `rustc --explain E0277`.
