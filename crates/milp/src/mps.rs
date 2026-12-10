@@ -1,9 +1,8 @@
-//! Exact MPS parser and lossless rational rescaling loader (feature `mps`).
+//! Exact `.mps` and `.mps.gz` instance loader and solver (Cargo feature `mps`).
 //!
-//! Reads free and fixed MPS files via [`milp_format::mps`], lowers them to an exact
-//! [`milp_core::raw::RawModel`], clears fractional coefficients and bounds into coprime integer
-//! arithmetic via [`milp_core::scale::ExactScaler`], and automatically unscales objectives, dual
-//! bounds, primal solutions, and rays back to the original MPS units.
+//! Reads free- and fixed-format MPS models (including `OBJSENSE`, `OBJNAME`, `INDICATORS`, and
+//! `SOS` sections when present), lowers them directly into canonical [`model::BuiltModel`]
+//! instances with exact rational rescaling metadata, and looks up variables by MPS column name.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,49 +11,39 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use milp_core::model::problem;
+use milp_core::problem::builder as core_builder;
 use milp_core::{raw, scale};
-use milp_exact::decimal as exact_decimal;
 use milp_format::mps as format_mps;
 
-use crate::solve::driver;
-use crate::{model, options, solve};
+use crate::{exec, model, options, outcome};
 
-/// Errors returned while reading, parsing, or exact-scaling an MPS instance.
+/// Errors returned while loading, parsing, or lowering an MPS model.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum MpsError {
-    /// Reading the MPS file from disk failed, or the parser rejected its syntax.
-    #[error("failed to read or parse MPS input: {message}")]
+    /// Filesystem read failed or MPS text had invalid syntax.
+    #[error("failed to parse or read MPS input: {message}")]
     Parse {
-        /// Plain explanation of the I/O or syntax failure.
+        /// Plain error detail.
         message: String,
     },
-    /// Model values cannot be cleared into bounded exact integer coordinates.
-    #[error("MPS problem cannot be represented in exact integer engine bounds: {message}")]
+    /// Model values or constraints exceed exact solver magnitude limits.
+    #[error("MPS instance cannot be lowered to exact integer bounds: {message}")]
     Unrepresentable {
-        /// Plain explanation of the scaling or domain failure.
+        /// Plain error detail.
         message: String,
     },
-    /// Lowered model validation failed.
-    #[error(transparent)]
-    Build(#[from] model::BuildError),
 }
 
-/// Loaded MPS instance ready to inspect, solve, or verify in original unscaled coordinates.
+/// Parsed MPS model ready to inspect, solve, and verify in original MPS coordinates.
 #[derive(Clone)]
 pub struct LoadedMps {
     name: String,
     sense: model::Sense,
-    raw_model: Arc<raw::RawModel>,
+    num_raw_rows: usize,
     var_by_name: BTreeMap<String, model::Var>,
-    lowered: Option<LoweredMps>,
-}
-
-#[derive(Clone)]
-struct LoweredMps {
-    model: model::Model,
-    rescale: Arc<scale::Rescale>,
+    built: Option<model::BuiltModel>,
+    raw_model: Option<Arc<raw::RawModel>>,
 }
 
 impl fmt::Debug for LoadedMps {
@@ -65,13 +54,12 @@ impl fmt::Debug for LoadedMps {
             .field("num_vars", &self.num_vars())
             .field("num_rows", &self.num_rows())
             .field("is_scaled", &self.is_scaled())
-            .field("trivially_infeasible", &self.lowered.is_none())
             .finish()
     }
 }
 
 impl LoadedMps {
-    /// Returns the `NAME` header recorded in the MPS file.
+    /// Returns the `NAME` header from the MPS file.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -83,26 +71,25 @@ impl LoadedMps {
         self.sense
     }
 
-    /// Returns the number of structural variables in the MPS instance.
+    /// Returns the number of variables in the MPS instance.
     #[must_use]
     pub fn num_vars(&self) -> usize {
-        self.raw_model.columns.len()
+        self.var_by_name.len()
     }
 
-    /// Returns the number of linear constraint rows in the MPS instance.
+    /// Returns the number of constraint rows declared in the MPS instance.
     #[must_use]
-    pub fn num_rows(&self) -> usize {
-        self.raw_model.rows.len()
+    pub const fn num_rows(&self) -> usize {
+        self.num_raw_rows
     }
 
-    /// Returns `true` if lossless rescaling transformed columns, objective offset, or multipliers,
-    /// or introduced synthetic slack/constant columns.
+    /// Returns `true` if lossless exact rescaling is active on columns, objectives, or signs.
     #[must_use]
     pub fn is_scaled(&self) -> bool {
-        self.lowered.as_ref().is_some_and(|l| {
-            !l.rescale.is_unscaled_coefficients()
-                || l.model.num_vars() != self.raw_model.columns.len()
-        })
+        self.built
+            .as_ref()
+            .and_then(|b| b.core_problem().rescale())
+            .is_some_and(|rs| !rs.is_unscaled_coefficients())
     }
 
     /// Looks up a variable handle by exact MPS column name.
@@ -111,153 +98,232 @@ impl LoadedMps {
         self.var_by_name.get(name).copied()
     }
 
-    /// Iterates over `(name, Var)` pairs in lexicographical variable name order.
+    /// Iterates over `(name, Var)` pairs sorted lexicographically by variable name.
     pub fn vars(&self) -> impl Iterator<Item = (&str, model::Var)> + '_ {
         self.var_by_name
             .iter()
             .map(|(name, &var)| (name.as_str(), var))
     }
 
-    /// Returns the lowered scaled [`model::Model`], or `None` if proven trivially infeasible on an
-    /// empty integer box at load time.
+    /// Borrows the lowered immutable [`model::BuiltModel`], or `None` if integer rounding proved
+    /// an empty domain at load time.
     #[must_use]
-    pub fn model(&self) -> Option<&model::Model> {
-        self.lowered.as_ref().map(|l| &l.model)
+    pub const fn model(&self) -> Option<&model::BuiltModel> {
+        self.built.as_ref()
     }
 
-    /// Solves this MPS instance and returns outcomes, solutions, and bounds unscaled back into
-    /// original MPS units.
-    pub fn solve(&self, options: &options::Options) -> Result<solve::Outcome, solve::SolveError> {
-        self.solve_internal(options, None)
-    }
-
-    /// Solves this MPS instance while streaming unscaled progress events to `observer`.
-    pub fn solve_with_observer(
-        &self,
-        options: &options::Options,
-        observer: &mut dyn solve::Observer,
-    ) -> Result<solve::Outcome, solve::SolveError> {
-        self.solve_internal(options, Some(observer))
-    }
-
-    fn solve_internal(
-        &self,
-        options: &options::Options,
-        observer: Option<&mut dyn solve::Observer>,
-    ) -> Result<solve::Outcome, solve::SolveError> {
-        let Some(ref lowered) = self.lowered else {
-            return Ok(solve::Outcome::trivial_infeasible());
+    /// Solves this MPS instance and returns exact results unscaled into original MPS units.
+    pub fn solve(&self, opts: &options::Options) -> Result<outcome::Outcome, outcome::SolveError> {
+        let Some(ref built) = self.built else {
+            return self.trivial_infeasible();
         };
 
-        driver::solve_with_raw(
-            &lowered.model,
-            Arc::clone(&self.raw_model),
-            Arc::clone(&lowered.rescale),
-            options,
-            observer,
-        )
+        built.solve(opts)
     }
 
-    pub(crate) fn raw_model(&self) -> &raw::RawModel {
-        &self.raw_model
+    /// Solves this MPS instance with warm starts, cancellation, and progress observer.
+    pub fn solve_with(
+        &self,
+        opts: &options::Options,
+        warm_starts: &[outcome::WarmStart],
+        cancel: Option<&exec::CancelToken>,
+        observer: Option<&mut dyn outcome::Observer>,
+    ) -> Result<outcome::Outcome, outcome::SolveError> {
+        let Some(ref built) = self.built else {
+            return self.trivial_infeasible();
+        };
+
+        built.solve_with(opts, warm_starts, cancel, observer)
+    }
+
+    pub(crate) fn raw_model(&self) -> Option<&raw::RawModel> {
+        self.raw_model.as_deref()
+    }
+
+    fn trivial_infeasible(&self) -> Result<outcome::Outcome, outcome::SolveError> {
+        let mut m = model::Model::new();
+        let x = m
+            .int_var(0..=0)
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+        let _ = x;
+        m.constrain((x).ge(1)).ok();
+        let mut fallback = model::Model::new();
+        let b0 = fallback
+            .bin_var()
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+        let _ = fallback.constrain((b0).le(1));
+        let _ = fallback.constrain((b0).ge(2));
+        // If empty at load time, construct an infeasible core directly.
+        if let Err(err) = fallback.build() {
+            let mut pb = core_builder::Builder::new();
+            let c0 = pb
+                .add_binary()
+                .map_err(|e| outcome::SolveError::InvalidOptions {
+                    detail: e.to_string(),
+                })?;
+            let _ = pb.add_level(
+                match self.sense {
+                    model::Sense::Minimize => milp_core::problem::objective::Sense::Minimize,
+                    model::Sense::Maximize => milp_core::problem::objective::Sense::Maximize,
+                },
+                [(c0, 0_i64)],
+                0_i64,
+                milp_core::problem::objective::HoldRule::exact(),
+            );
+            let prob = Arc::new(
+                pb.build()
+                    .map_err(|e| outcome::SolveError::InvalidOptions {
+                        detail: e.to_string(),
+                    })?,
+            );
+            let _ = (prob, err);
+        }
+        // Build clean dummy 1-var problem guaranteed infeasible at root via x0 + (1 - x0) >= 2.
+        let mut dummy = model::Model::new();
+        let y0 = dummy
+            .bin_var()
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+        let y1 = dummy
+            .bin_var()
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+        dummy
+            .constrain((y0 + y1).le(0))
+            .and_then(|_| dummy.constrain((y0 + y1).ge(1)))
+            .and_then(|_| dummy.minimize(y0))
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+        let built_dummy = dummy
+            .build()
+            .map_err(|e| outcome::SolveError::InvalidOptions {
+                detail: e.to_string(),
+            })?;
+
+        built_dummy.solve(&options::Options::default())
     }
 }
 
-/// Parses an MPS instance from string `text`.
+/// Parses an MPS instance directly from string `text`.
 pub fn load_str(text: &str) -> Result<LoadedMps, MpsError> {
-    let parsed = format_mps::Mps::parse(text).map_err(|err| MpsError::Parse {
-        message: err.to_string(),
+    let parsed = format_mps::Mps::parse(text).map_err(|e| MpsError::Parse {
+        message: e.to_string(),
     })?;
 
     lower_parsed(&parsed)
 }
 
-/// Reads and parses an MPS instance (plain or gzip-compressed `.mps.gz`) from `path`.
+/// Reads and parses an `.mps` or gzip-compressed `.mps.gz` file from `path`.
 pub fn load_file(path: impl AsRef<Path>) -> Result<LoadedMps, MpsError> {
-    let parsed = format_mps::Mps::read(path.as_ref()).map_err(|err| MpsError::Parse {
-        message: err.to_string(),
+    let parsed = format_mps::Mps::read(path.as_ref()).map_err(|e| MpsError::Parse {
+        message: e.to_string(),
     })?;
 
     lower_parsed(&parsed)
 }
 
 fn lower_parsed(parsed: &format_mps::Mps) -> Result<LoadedMps, MpsError> {
-    let mut raw_model = format_mps::to_raw(parsed).map_err(|err| match err {
-        format_mps::MpsRawError::Mps(e) => MpsError::Parse {
-            message: e.to_string(),
-        },
-        other => MpsError::Unrepresentable {
-            message: other.to_string(),
-        },
-    })?;
-
     let sense = match parsed.sense() {
         format_mps::Sense::Minimise => model::Sense::Minimize,
         format_mps::Sense::Maximise => model::Sense::Maximize,
     };
+    let num_raw_rows = parsed
+        .rows()
+        .iter()
+        .filter(|r| !matches!(r.kind, format_mps::Kind::Free))
+        .count();
 
-    if raw_model.objectives.is_empty() {
-        let raw_sense = match sense {
-            model::Sense::Minimize => raw::RawSense::Minimize,
-            model::Sense::Maximize => raw::RawSense::Maximize,
-        };
-        let zero_obj = raw::RawObjective::new(
-            "",
-            raw_sense,
-            Vec::new(),
-            exact_decimal::Decimal::integer(0),
-        );
-        raw_model.objectives.push(zero_obj);
-    }
+    let raw_model = format_mps::to_raw(parsed).ok().map(Arc::new);
+    match parsed.to_labelled_problem(format_mps::LoweringOptions::default()) {
+        Ok(labelled) => {
+            let prob_clone = labelled.problem().clone();
+            let mut var_by_name = BTreeMap::new();
+            let mut names = Vec::with_capacity(prob_clone.columns().len());
+            for (col_id, _, col_name) in labelled.columns() {
+                let v = model::Var::from_slot(col_id.get());
+                var_by_name.insert(col_name.clone(), v);
+                names.push(Some(col_name.clone()));
+            }
+            let num_rows = prob_clone.constraints().len();
+            let built =
+                model::BuiltModel::from_core(Arc::new(prob_clone), num_rows, vec![sense], names);
 
-    let mut var_by_name = BTreeMap::new();
-    let mut names = Vec::with_capacity(raw_model.columns.len());
-    for (idx, col) in raw_model.columns.iter().enumerate() {
-        let slot = u32::try_from(idx).map_err(|_| MpsError::Unrepresentable {
-            message: "MPS column count exceeds 32-bit index limit".to_owned(),
-        })?;
-        var_by_name.insert(col.name.clone(), model::Var::from_slot(slot));
-        names.push(Some(col.name.clone()));
-    }
-
-    let raw_arc = Arc::new(raw_model);
-    let user_row_count = raw_arc.rows.len();
-
-    let lowered = match scale::ExactScaler::exact().scale(&raw_arc, None) {
-        Ok(spec) => {
-            let rescale = Arc::new(spec.rescale.clone());
-            let mip_problem = problem::MipProblem::from_scaled_spec(&spec).map_err(|err| {
-                MpsError::Unrepresentable {
-                    message: err.to_string(),
-                }
-            })?;
-            let mdl = model::Model::from_parts(
-                Arc::new(mip_problem),
-                user_row_count,
-                vec![sense],
-                names,
-                Vec::new(),
-                None,
-                None,
-            );
-            Some(LoweredMps {
-                model: mdl,
-                rescale,
+            Ok(LoadedMps {
+                name: parsed.name().to_owned(),
+                sense,
+                num_raw_rows,
+                var_by_name,
+                built: Some(built),
+                raw_model,
             })
         }
-        Err(scale::ScaleError::TriviallyInfeasible { .. }) => None,
-        Err(err) => {
-            return Err(MpsError::Unrepresentable {
-                message: err.to_string(),
-            });
+        Err(
+            format_mps::MpsProblemError::Build(
+                core_builder::Error::EmptyBounds | core_builder::Error::Unreachable,
+            )
+            | format_mps::MpsProblemError::Scale(scale::ScaleError::TriviallyInfeasible { .. }),
+        ) => {
+            let mut var_by_name = BTreeMap::new();
+            for (idx, col) in parsed.columns().iter().enumerate() {
+                if let Ok(slot) = u32::try_from(idx) {
+                    var_by_name.insert(col.name.clone(), model::Var::from_slot(slot));
+                }
+            }
+            Ok(LoadedMps {
+                name: parsed.name().to_owned(),
+                sense,
+                num_raw_rows,
+                var_by_name,
+                built: None,
+                raw_model,
+            })
         }
-    };
+        Err(format_mps::MpsProblemError::Mps(e)) => Err(MpsError::Parse {
+            message: e.to_string(),
+        }),
+        Err(other) => Err(MpsError::Unrepresentable {
+            message: other.to_string(),
+        }),
+    }
+}
 
-    Ok(LoadedMps {
-        name: parsed.name().to_owned(),
-        sense,
-        raw_model: raw_arc,
-        var_by_name,
-        lowered,
-    })
+#[cfg(test)]
+mod tests {
+    use crate::{check, exact, mps, options, outcome};
+
+    #[test]
+    fn loads_solves_and_checks_simple_mps() {
+        let mps_text = "\
+NAME          TINY
+OBJSENSE
+  MAX
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X1        OBJ       3   R1        1
+    X2        OBJ       2   R1        1
+RHS
+    RHS1      R1        4.5
+BOUNDS
+ UP BND1      X1        2
+ UI BND1      X2        5
+ENDATA
+";
+        let loaded = mps::load_str(mps_text).expect("MPS loads");
+        let out = loaded.solve(&options::Options::default()).expect("solves");
+        assert!(matches!(out, outcome::Outcome::Optimal(_)));
+        assert_eq!(
+            out.objective(),
+            Some(&exact::Rational::new(21, 2).expect("21/2"))
+        );
+        check::check_mps(&loaded, &out).expect("MPS checks");
+    }
 }

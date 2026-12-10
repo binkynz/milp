@@ -198,6 +198,7 @@ impl CutRound {
         );
         let budgets = controller
             .allocate_family_budgets(input.settings.families, input.budget.work_remaining);
+        let cut_rate = u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1);
 
         let mut raw_candidates = Vec::new();
         let mut generated_by_family: BTreeMap<cut::SeparatorSlot, usize> = BTreeMap::new();
@@ -211,6 +212,9 @@ impl CutRound {
                 status = separate::SeparationStatus::Cancelled;
                 break;
             }
+            if clock.is_frame_expired() {
+                break;
+            }
             if !input.settings.families.contains(slot) {
                 continue;
             }
@@ -218,11 +222,21 @@ impl CutRound {
             if remaining_global == 0 {
                 break;
             }
-            let fam_budget = budgets
+            let fam_sub_budget = budgets
                 .get(&slot)
                 .copied()
                 .unwrap_or(scheduler::MIN_FAMILY_FLOOR_WORK)
                 .min(remaining_global);
+            if fam_sub_budget == 0 {
+                continue;
+            }
+            let fam_budget = if fam_sub_budget >= cut_rate {
+                fam_sub_budget / cut_rate
+            } else if work_spent == 0 {
+                1
+            } else {
+                0
+            };
             if fam_budget == 0 {
                 continue;
             }
@@ -253,8 +267,9 @@ impl CutRound {
 
             let w = res.work;
             clock.record(clock::CounterFamily::Cut, w);
-            work_spent = work_spent.saturating_add(w);
-            work_by_family.insert(slot, w);
+            let w_sub = clock.weights().charge_for(clock::CounterFamily::Cut, w);
+            work_spent = work_spent.saturating_add(w_sub);
+            work_by_family.insert(slot, w_sub);
             generated_by_family.insert(slot, res.cuts.len());
             raw_candidates.extend(res.cuts);
             if res.status == separate::SeparationStatus::Cancelled {
@@ -332,4 +347,78 @@ pub fn sync_worker_pool_cuts(
     let desired = cut_pool.valid_stamped_refs(level, lineage);
 
     cut_pool.sync_worker_delta(worker_cuts, &desired)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, pool, round, scheduler, separate, settings};
+    use crate::kernel::{model, structure};
+    use crate::policy;
+
+    #[test]
+    fn cut_round_converts_sub_tick_budget_to_raw_cut_units() {
+        let mut b = builder::Builder::new();
+        let xs: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
+        b.add_linear_domain(
+            xs.iter().map(|&c| (c, 3)).collect(),
+            domain::Range::AtLeast(7),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("lin");
+        b.add_level(
+            objective::Sense::Minimize,
+            xs.iter().map(|&c| (c, 2)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let km = model::Model::from_problem(&prob).expect("km");
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let point = vec![0.45_f64; xs.len()];
+        let cuts_pol = policy::CutsPolicy::default();
+        let cut_settings = settings::CutSettings::from_policy(cuts_pol);
+        let mut cut_pool = pool::CutPool::with_capacity(64);
+
+        let sub_tick_cap = 320_000_u64;
+        let t0 = det.spent_sub_ticks();
+        let out = round::CutRound::new(cuts_pol).run(
+            round::CutRoundInput::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+                scheduler::RoundBudget::new(16, 512, sub_tick_cap),
+                cut_settings,
+            ),
+            &[],
+            None,
+            &mut cut_pool,
+            &mut det,
+        );
+        let clock_spent = det.spent_sub_ticks().saturating_sub(t0);
+        assert_eq!(clock_spent, out.work_spent);
+        let sum_fam: u64 = out.work_by_family.values().sum();
+        assert_eq!(sum_fam, out.work_spent);
+        let cut_rate = u64::from(det.weights().rate(clock::CounterFamily::Cut));
+        // Each family checks budget inside `separate`; sub-tick overrun must stay small relative to raw cap.
+        assert!(
+            clock_spent <= sub_tick_cap.saturating_add(cut_rate.saturating_mul(64)),
+            "sub-tick overrun: spent={clock_spent}, cap={sub_tick_cap}, rate={cut_rate}"
+        );
+    }
 }

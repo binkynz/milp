@@ -166,13 +166,28 @@ pub enum LpOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DynamicCutScope {
+    Global,
+    NodeLocal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DynamicCutRow {
+    row: simplex_model::row::Id,
+    active: bool,
+    scope: DynamicCutScope,
+    terms: Vec<(problem::column::Id, i64)>,
+    range: domain::Range,
+}
+
 /// Stateful incremental dual simplex relaxation session for branch-and-bound nodes.
 #[non_exhaustive]
 pub struct LpSession {
     lowered: Arc<direct::LoweredModel>,
     simplex: simplex_session::Session,
     policy: policy::LpBridgePolicy,
-    dynamic_cuts: Vec<simplex_model::row::Id>,
+    dynamic_cuts: Vec<DynamicCutRow>,
 }
 
 impl LpSession {
@@ -339,11 +354,30 @@ impl LpSession {
         Ok(tightened)
     }
 
-    /// Appends an already integer-validated row into the active relaxation.
+    /// Appends an already integer-validated branch-local row into the active relaxation.
     pub fn append_integer_row(
         &mut self,
         terms: &[(problem::column::Id, i64)],
         range: domain::Range,
+    ) -> Result<basis::DynamicRowId, SessionError> {
+        self.append_scoped_integer_row(terms, range, DynamicCutScope::NodeLocal)
+    }
+
+    /// Appends a globally valid integer row (e.g. a lazy constraint) that persists across
+    /// node-local dynamic cut unwinds.
+    pub fn append_global_integer_row(
+        &mut self,
+        terms: &[(problem::column::Id, i64)],
+        range: domain::Range,
+    ) -> Result<basis::DynamicRowId, SessionError> {
+        self.append_scoped_integer_row(terms, range, DynamicCutScope::Global)
+    }
+
+    fn append_scoped_integer_row(
+        &mut self,
+        terms: &[(problem::column::Id, i64)],
+        range: domain::Range,
+        scope: DynamicCutScope,
     ) -> Result<basis::DynamicRowId, SessionError> {
         let mapped = terms
             .iter()
@@ -363,7 +397,13 @@ impl LpSession {
             .simplex
             .append_row(simplex_terms, range)
             .map_err(|_| SessionError::CutRejected)?;
-        self.dynamic_cuts.push(rid);
+        self.dynamic_cuts.push(DynamicCutRow {
+            row: rid,
+            active: true,
+            scope,
+            terms: terms.to_vec(),
+            range,
+        });
 
         Ok(basis::DynamicRowId::from_simplex(rid))
     }
@@ -440,7 +480,11 @@ impl LpSession {
                 _ => {}
             }
         }
-        for &sr in &self.dynamic_cuts {
+        for entry in &self.dynamic_cuts {
+            if !entry.active {
+                continue;
+            }
+            let sr = entry.row;
             if let Some(dst) =
                 s_row_to_origin.get_mut(usize::try_from(sr.get()).unwrap_or(usize::MAX))
             {
@@ -550,10 +594,74 @@ impl LpSession {
         ))
     }
 
-    /// Number of dynamic cutting planes appended to this session.
+    /// Returns a checkpoint mark over dynamic cutting planes appended to this session.
+    #[must_use]
+    pub fn dynamic_cut_mark(&self) -> usize {
+        self.dynamic_cuts.len()
+    }
+
+    /// Deactivates every node-local dynamic cutting plane appended at or after `mark` (preserving
+    /// globally valid lazy cuts), compacting inactive dynamic rows once they reach a proportional
+    /// fraction of base model rows.
+    ///
+    /// Unwind any outer `undo(mark)` box marks pushed after row additions first, since compaction
+    /// rebuilds the underlying simplex session from lowered problem bounds.
+    pub fn deactivate_dynamic_cuts_since(&mut self, mark: usize) -> Result<(), SessionError> {
+        let Some(slice) = self.dynamic_cuts.get_mut(mark..) else {
+            return Ok(());
+        };
+        let to_deactivate: Vec<simplex_model::row::Id> = slice
+            .iter()
+            .filter(|entry| entry.active && entry.scope == DynamicCutScope::NodeLocal)
+            .map(|entry| entry.row)
+            .collect();
+        if !to_deactivate.is_empty() {
+            let _ = self
+                .simplex
+                .deactivate(&to_deactivate)
+                .map_err(|_| SessionError::CutRejected)?;
+            for entry in slice {
+                if entry.scope == DynamicCutScope::NodeLocal {
+                    entry.active = false;
+                }
+            }
+        }
+
+        let inactive_count = self
+            .dynamic_cuts
+            .iter()
+            .filter(|entry| !entry.active)
+            .count();
+        let compact_threshold = usize::try_from(self.lowered.simplex_model.rows())
+            .unwrap_or(0)
+            .div_ceil(4)
+            .max(16);
+        if inactive_count >= compact_threshold {
+            let active_obj = self.simplex.active_objective();
+            let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+            fresh
+                .simplex
+                .activate(active_obj)
+                .map_err(|_| SessionError::CutRejected)?;
+            for entry in &self.dynamic_cuts {
+                if entry.active {
+                    let _ =
+                        fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
+                }
+            }
+            *self = fresh;
+        }
+
+        Ok(())
+    }
+
+    /// Number of active dynamic cutting planes appended to this session.
     #[must_use]
     pub fn dynamic_cut_count(&self) -> usize {
-        self.dynamic_cuts.len()
+        self.dynamic_cuts
+            .iter()
+            .filter(|entry| entry.active)
+            .count()
     }
 }
 
@@ -754,6 +862,66 @@ mod tests {
                 assert_eq!(safe_bound.unwrap().value().floor(), Some(3));
             }
             other => panic!("expected restored Optimal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deactivate_dynamic_cuts_since_unwinds_branch_local_rows_and_compacts() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 4)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        // Repeat dynamic append + unwind past compaction threshold (`max(rows/4, 16) = 16`)
+        // to ensure both deactivation and compaction restore baseline bound = 2 cleanly.
+        for _ in 0..20 {
+            let box_mark = lp.mark();
+            let dyn_mark = lp.dynamic_cut_mark();
+            let _ = lp
+                .append_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(4))
+                .unwrap();
+            assert_eq!(lp.dynamic_cut_count(), 1);
+            let cut_res = lp.solve(req, None, &mut clk).unwrap();
+            match cut_res {
+                session::LpOutcome::Optimal { safe_bound, .. } => {
+                    assert_eq!(safe_bound.unwrap().value().floor(), Some(4));
+                }
+                other => panic!("expected cut Optimal, got {other:?}"),
+            }
+
+            lp.undo(box_mark).unwrap();
+            lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+            assert_eq!(lp.dynamic_cut_count(), 0);
+
+            let restored = lp.solve(req, None, &mut clk).unwrap();
+            match restored {
+                session::LpOutcome::Optimal { safe_bound, .. } => {
+                    assert_eq!(safe_bound.unwrap().value().floor(), Some(2));
+                }
+                other => panic!("expected restored Optimal, got {other:?}"),
+            }
         }
     }
 }

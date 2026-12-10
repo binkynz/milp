@@ -1,0 +1,788 @@
+//! 49-slot heuristic ROI ledger, sliding-window diving bandit, uniform LNS
+//! dual-improvement exemptions, and ranked candidate pool management.
+//!
+//! Sliding-window UCB diving rule selection and non-blocking deterministic work
+//! budgeting follow Achterberg (2007), *Constraint Integer Programming* (PhD
+//! thesis, TU Berlin) and Hendel (2022), *Adaptive Large Neighborhood Search
+//! for Mixed Integer Programming*, Mathematical Programming Computation 14:185-221.
+
+use std::collections::VecDeque;
+
+use milp_exact::number;
+
+use crate::kernel::model;
+use crate::{heur, policy};
+
+/// Number of concrete solver heuristic rules tracked in [`RULE_DESCRIPTORS`].
+pub const RULE_DESCRIPTOR_COUNT: usize = 25;
+
+/// Canonical heuristic rule identifiers mapped onto slots `1..=48`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleFamily {
+    /// Lock- and activity-guided LP solution rounding.
+    Rounding,
+    /// Multi-order lock/cost propagation fixing.
+    LockFixing,
+    /// Sparse multi-start shift-and-propagate constructor.
+    Shift,
+    /// Sparse binary implication and clique DAG constructor.
+    DepGraph,
+    /// Sparse partition/cover/packing implication DFS.
+    RapidClique,
+    /// Exact 1-opt coordinate interval sweep.
+    IntervalSweep,
+    /// Balas-Carrera Lagrangian set-covering surrogate heuristic.
+    SetCover,
+    /// Weighted-violation feasibility WalkSAT jump search.
+    FeasibilityJump,
+    /// Objective-aware cutoff WalkSAT jump search.
+    CutoffJump,
+    /// Two-stage linear feasibility pump.
+    FeasibilityPump,
+    /// Eight-arm LP-guided diving rule.
+    Dive(DiveArm),
+    /// Relaxation-enforced neighborhood search prior to incumbents.
+    Rens,
+    /// Relaxation-induced neighborhood search.
+    Rins,
+    /// Multi-incumbent crossover neighborhood search.
+    Crossover,
+    /// Distance-induced neighborhood search.
+    Dins,
+    /// Asymmetric Hamming local branching.
+    LocalBranching,
+    /// Proximity search minimizing Hamming distance subject to cutoff.
+    Proximity,
+    /// End-of-search bounded solution polishing sub-MIP.
+    Polish,
+}
+
+/// Canonical eight-arm LP diving rule catalogue.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiveArm {
+    /// Branches closest to half-integrality toward the nearest integer.
+    Fractional,
+    /// Branches preferring small objective degradation weighted by lock counts.
+    Coefficient,
+    /// Prefers shortest column matrix support weighted by objective sensitivity.
+    VectorLength,
+    /// Projects along the incumbent-to-LP ray to round fractional targets.
+    Linesearch,
+    /// Rounds fractional columns toward the active incumbent coordinate.
+    Guided,
+    /// Prefers slack/nonbasic margin before diving deeper into fixed variables.
+    BasisRoom,
+    /// Prioritizes columns most active in recent conflict clauses.
+    Conflict,
+    /// Orders fractional columns by deterministic pseudocost score estimates.
+    Pseudocost,
+}
+
+impl DiveArm {
+    /// Canonical fixed order of all eight diving arms.
+    pub const ALL: [Self; 8] = [
+        Self::Fractional,
+        Self::Coefficient,
+        Self::VectorLength,
+        Self::Linesearch,
+        Self::Guided,
+        Self::BasisRoom,
+        Self::Conflict,
+        Self::Pseudocost,
+    ];
+
+    /// Canonical `0..=7` index matching [`DiveArm::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fractional => 0,
+            Self::Coefficient => 1,
+            Self::VectorLength => 2,
+            Self::Linesearch => 3,
+            Self::Guided => 4,
+            Self::BasisRoom => 5,
+            Self::Conflict => 6,
+            Self::Pseudocost => 7,
+        }
+    }
+
+    /// Returns the human-readable rule tag for diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fractional => "dive_fractional",
+            Self::Coefficient => "dive_coefficient",
+            Self::VectorLength => "dive_vector_length",
+            Self::Linesearch => "dive_linesearch",
+            Self::Guided => "dive_guided",
+            Self::BasisRoom => "dive_basis_room",
+            Self::Conflict => "dive_conflict",
+            Self::Pseudocost => "dive_pseudocost",
+        }
+    }
+}
+
+impl RuleFamily {
+    /// Canonical heuristic ledger slot index in `1..=48`.
+    #[must_use]
+    pub const fn slot(self) -> policy::HeuristicSlot {
+        let idx = match self {
+            Self::Rounding => 1,
+            Self::LockFixing => 2,
+            Self::Shift => 3,
+            Self::DepGraph => 4,
+            Self::RapidClique => 5,
+            Self::IntervalSweep => 6,
+            Self::SetCover => 7,
+            Self::FeasibilityJump => 8,
+            Self::CutoffJump => 9,
+            Self::FeasibilityPump => 10,
+            Self::Dive(DiveArm::Fractional) => 11,
+            Self::Dive(DiveArm::Coefficient) => 12,
+            Self::Dive(DiveArm::VectorLength) => 13,
+            Self::Dive(DiveArm::Linesearch) => 14,
+            Self::Dive(DiveArm::Guided) => 15,
+            Self::Dive(DiveArm::BasisRoom) => 16,
+            Self::Dive(DiveArm::Conflict) => 17,
+            Self::Dive(DiveArm::Pseudocost) => 18,
+            Self::Rens => 19,
+            Self::Rins => 20,
+            Self::Crossover => 21,
+            Self::Dins => 22,
+            Self::LocalBranching => 23,
+            Self::Proximity => 24,
+            Self::Polish => 25,
+        };
+
+        policy::HeuristicSlot::const_clamped(idx)
+    }
+
+    /// Maps this rule uniformly to its [`heur::CandidateSource`].
+    #[must_use]
+    pub const fn source(self) -> heur::CandidateSource {
+        match self {
+            Self::Rounding
+            | Self::LockFixing
+            | Self::Shift
+            | Self::DepGraph
+            | Self::RapidClique
+            | Self::IntervalSweep
+            | Self::SetCover
+            | Self::FeasibilityJump
+            | Self::CutoffJump => heur::CandidateSource::Rounding,
+            Self::FeasibilityPump => heur::CandidateSource::FeasibilityPump,
+            Self::Dive(_) => heur::CandidateSource::Diving,
+            Self::Rens => heur::CandidateSource::Rens,
+            Self::Rins => heur::CandidateSource::Rins,
+            Self::Crossover => heur::CandidateSource::Crossover,
+            Self::Dins => heur::CandidateSource::Dins,
+            Self::LocalBranching | Self::Proximity => heur::CandidateSource::LocalBranching,
+            Self::Polish => heur::CandidateSource::Polish,
+        }
+    }
+
+    /// Maps every LNS family uniformly to [`heur::LnsClass::Lns`].
+    #[must_use]
+    pub const fn lns_class(self) -> heur::LnsClass {
+        match self {
+            Self::Rens
+            | Self::Rins
+            | Self::Crossover
+            | Self::Dins
+            | Self::LocalBranching
+            | Self::Proximity
+            | Self::Polish => heur::LnsClass::Lns,
+            Self::Rounding
+            | Self::LockFixing
+            | Self::Shift
+            | Self::DepGraph
+            | Self::RapidClique
+            | Self::IntervalSweep
+            | Self::SetCover
+            | Self::FeasibilityJump
+            | Self::CutoffJump
+            | Self::FeasibilityPump
+            | Self::Dive(_) => heur::LnsClass::Standard,
+        }
+    }
+}
+
+/// Static slot metadata record used for uniform LNS classification and
+/// dual-improvement reset exemption across all 49 ledger slots.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotDescriptor {
+    /// Canonical rule family owning this slot.
+    pub rule: RuleFamily,
+    /// Checked slot index `1..=48`.
+    pub slot: policy::HeuristicSlot,
+    /// Standard vs. LNS sub-MIP classification.
+    pub lns_class: heur::LnsClass,
+    /// Reported candidate source tag.
+    pub source: heur::CandidateSource,
+}
+
+const fn describe(rule: RuleFamily) -> SlotDescriptor {
+    SlotDescriptor {
+        rule,
+        slot: rule.slot(),
+        lns_class: rule.lns_class(),
+        source: rule.source(),
+    }
+}
+
+/// Canonical table mapping rule slots `1..=25` uniformly.
+pub const RULE_DESCRIPTORS: [SlotDescriptor; RULE_DESCRIPTOR_COUNT] = [
+    describe(RuleFamily::Rounding),
+    describe(RuleFamily::LockFixing),
+    describe(RuleFamily::Shift),
+    describe(RuleFamily::DepGraph),
+    describe(RuleFamily::RapidClique),
+    describe(RuleFamily::IntervalSweep),
+    describe(RuleFamily::SetCover),
+    describe(RuleFamily::FeasibilityJump),
+    describe(RuleFamily::CutoffJump),
+    describe(RuleFamily::FeasibilityPump),
+    describe(RuleFamily::Dive(DiveArm::Fractional)),
+    describe(RuleFamily::Dive(DiveArm::Coefficient)),
+    describe(RuleFamily::Dive(DiveArm::VectorLength)),
+    describe(RuleFamily::Dive(DiveArm::Linesearch)),
+    describe(RuleFamily::Dive(DiveArm::Guided)),
+    describe(RuleFamily::Dive(DiveArm::BasisRoom)),
+    describe(RuleFamily::Dive(DiveArm::Conflict)),
+    describe(RuleFamily::Dive(DiveArm::Pseudocost)),
+    describe(RuleFamily::Rens),
+    describe(RuleFamily::Rins),
+    describe(RuleFamily::Crossover),
+    describe(RuleFamily::Dins),
+    describe(RuleFamily::LocalBranching),
+    describe(RuleFamily::Proximity),
+    describe(RuleFamily::Polish),
+];
+
+/// Looks up the uniform [`heur::LnsClass`] of `slot` without per-rule special cases.
+#[must_use]
+pub fn slot_lns_class(slot: policy::HeuristicSlot) -> heur::LnsClass {
+    let idx = usize::from(slot.get());
+    if idx == 0 {
+        return heur::LnsClass::Standard;
+    }
+
+    RULE_DESCRIPTORS
+        .get(idx.saturating_sub(1))
+        .map_or(heur::LnsClass::Standard, |desc| desc.lns_class)
+}
+
+/// Applies a global dual-bound improvement event across all 49 ledger slots.
+///
+/// Standard lightweight heuristics receive smooth consecutive-miss halving so
+/// new LP bounds trigger renewed attempts, whereas **all** LNS families (`Rens`,
+/// `Rins`, `Crossover`, `Dins`, `LocalBranching`, `Proximity`, `Polish`) are
+/// uniformly skipped when `lns_dual_reset_exempt == Switch::On`.
+pub fn apply_dual_bound_improved(
+    slots: &mut [heur::SlotStats; policy::HEURISTIC_SLOT_COUNT],
+    submip: &policy::SubMipPolicy,
+) {
+    let exempt_lns = submip.lns_dual_reset_exempt == policy::Switch::On;
+
+    for (raw_idx, stat) in slots.iter_mut().enumerate().skip(1) {
+        let Some(slot) = u8::try_from(raw_idx)
+            .ok()
+            .and_then(|v| policy::HeuristicSlot::new(v).ok())
+        else {
+            continue;
+        };
+        if exempt_lns && slot_lns_class(slot) == heur::LnsClass::Lns {
+            continue;
+        }
+        stat.consecutive_misses /= 2;
+    }
+}
+
+/// Stage-aware ROI allowance computation over the 49-slot heuristic ledger.
+///
+/// Separates `PreLp` (work-free constructive seeding), `Root` (undecayed node
+/// zero allowance), `Tree` (smooth node-decay ROI capped by global and LP work
+/// shares), and `Polish` (bounded end-of-search allowance), honoring uniform LNS
+/// stagnation exemption and `.max()` worker miss backoff.
+#[must_use]
+pub fn compute_stage_allowance(
+    slots: &[heur::SlotStats; policy::HEURISTIC_SLOT_COUNT],
+    req: heur::AllowanceRequest,
+    cfg: &policy::LedgerPolicy,
+    submip: &policy::SubMipPolicy,
+) -> u64 {
+    if req.gap == heur::GapStatus::ClosedOrOverSatisfied {
+        return 0;
+    }
+
+    let slot_idx = req.slot.index();
+    let global = slots.first().copied().unwrap_or_default();
+    let stat = slots.get(slot_idx).copied().unwrap_or_default();
+
+    let inv_cap = req
+        .cumulative_lp_work_sub_ticks
+        .saturating_mul(u64::from(cfg.invocation_share_per_mille.get()))
+        / 1_000;
+
+    let stage_base = match req.stage {
+        heur::ExecutionStage::PreLp => cfg.root_base_budget.sub_ticks().max(1_024),
+        heur::ExecutionStage::Root => {
+            let root_share = req
+                .cumulative_lp_work_sub_ticks
+                .saturating_mul(u64::from(cfg.global_share_per_mille.get()))
+                / 1_000;
+
+            cfg.root_base_budget.sub_ticks().max(root_share)
+        }
+        heur::ExecutionStage::Tree => {
+            let global_cap = req
+                .total_node_work_sub_ticks
+                .saturating_mul(u64::from(cfg.global_share_per_mille.get()))
+                / 1_000;
+            let remaining_global = global_cap.saturating_sub(global.work_spent_sub_ticks);
+            let decay_num = u128::from(cfg.root_decay_nodes.get());
+            let decay_den = decay_num.saturating_add(u128::from(req.tree_nodes_explored));
+            let base = if stat.calls == 0 {
+                cfg.first_call_min_surplus.sub_ticks()
+            } else {
+                stat.average_work_sub_ticks()
+                    .saturating_mul(u64::from(cfg.repeat_avg_mult.get()))
+                    / 1_000
+            };
+            let decayed = u128::from(base)
+                .saturating_mul(decay_num)
+                .checked_div(decay_den.max(1))
+                .unwrap_or(0);
+            let decayed_u64 = u64::try_from(decayed).unwrap_or(u64::MAX);
+            let unboosted = decayed_u64.max(cfg.root_base_budget.sub_ticks() / 4);
+
+            unboosted.min(remaining_global.max(cfg.first_call_min_surplus.sub_ticks()))
+        }
+        heur::ExecutionStage::Polish => cfg
+            .root_base_budget
+            .sub_ticks()
+            .max(cfg.first_call_min_surplus.sub_ticks()),
+    };
+
+    let density_boosted =
+        if req.integer_density_per_mille.get() >= cfg.heavy_int_density_per_mille.get() {
+            let extra = req
+                .integer_density_per_mille
+                .get()
+                .saturating_sub(cfg.heavy_int_density_per_mille.get());
+            let denom = 1_000_u32
+                .saturating_sub(cfg.heavy_int_density_per_mille.get())
+                .max(1);
+            let boost_ppm =
+                1_000_u64.saturating_add(u64::from(extra).saturating_mul(500) / u64::from(denom));
+
+            stage_base.saturating_mul(boost_ppm) / 1_000
+        } else {
+            stage_base
+        };
+
+    let gap_mult = u64::from(req.gap.multiplier(cfg).get());
+    let mut scaled = density_boosted.saturating_mul(gap_mult) / 1_000;
+
+    if cfg.priority_boost_slots.contains(req.slot) {
+        scaled = scaled.saturating_mul(u64::from(cfg.priority_boost_mult.get())) / 1_000;
+    }
+
+    let lns_exempt =
+        req.lns_class == heur::LnsClass::Lns && submip.lns_dual_reset_exempt == policy::Switch::On;
+    if req.dual_stagnated == heur::DualStagnationState::Stagnated && lns_exempt {
+        scaled = scaled.saturating_mul(3) / 2;
+    } else if req.dual_stagnated == heur::DualStagnationState::Stagnated {
+        scaled = scaled.saturating_mul(3) / 4;
+    }
+
+    let capped = if inv_cap > 0 && req.stage == heur::ExecutionStage::Tree {
+        scaled.min(inv_cap.max(cfg.first_call_min_surplus.sub_ticks()))
+    } else {
+        scaled
+    };
+
+    let shift = stat
+        .consecutive_misses
+        .min(u32::from(cfg.miss_backoff_max_shift.get()));
+
+    (capped >> shift).max(u64::from(stat.calls == 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArmObservation {
+    reward_ppm: u64,
+    work_sub_ticks: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ArmWindowState {
+    window: VecDeque<ArmObservation>,
+    total_calls: u64,
+    total_successes: u64,
+}
+
+/// Sliding-window UCB1 / round-robin bandit choosing among the eight diving
+/// arms without permanent `core_found == 0` lockouts.
+#[derive(Clone, Debug)]
+pub struct DiveBandit {
+    mode: policy::DiveBanditMode,
+    window_cap: usize,
+    exploration_per_mille: u32,
+    round_robin_cursor: usize,
+    total_pulls: u64,
+    arms: [ArmWindowState; 8],
+}
+
+impl DiveBandit {
+    /// Constructs a diving bandit initialized from `policy`.
+    #[must_use]
+    pub fn from_policy(cfg: &policy::DiveAndPumpPolicy) -> Self {
+        Self {
+            mode: cfg.bandit_mode,
+            window_cap: usize::try_from(cfg.bandit_window.get())
+                .unwrap_or(32)
+                .max(1),
+            exploration_per_mille: cfg.bandit_exploration_per_mille.get(),
+            round_robin_cursor: 0,
+            total_pulls: 0,
+            arms: Default::default(),
+        }
+    }
+
+    /// Returns total recorded arm pulls across the sliding bandit history.
+    #[must_use]
+    pub const fn total_pulls(&self) -> u64 {
+        self.total_pulls
+    }
+
+    /// Selects the next enabled [`DiveArm`] given `enabled_mask` bitset (`bit i`
+    /// controls [`DiveArm::ALL`]`[i]`), ensuring failed early probes naturally
+    /// recover once evicted from the sliding window.
+    #[must_use]
+    pub fn select_arm(&mut self, enabled_mask: u8) -> Option<DiveArm> {
+        if enabled_mask == 0 {
+            return None;
+        }
+
+        if self.mode == policy::DiveBanditMode::RoundRobin {
+            for step in 0..8 {
+                let idx = (self.round_robin_cursor + step) % 8;
+                if (enabled_mask & (1_u8 << idx)) != 0 {
+                    self.round_robin_cursor = (idx + 1) % 8;
+
+                    return DiveArm::ALL.get(idx).copied();
+                }
+            }
+
+            return None;
+        }
+
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            if self.arms.get(idx).is_some_and(|st| st.total_calls == 0) {
+                return Some(arm);
+            }
+        }
+
+        let ln_total = ((self.total_pulls.max(1) as f64) + 1.0).ln().max(0.0);
+        let c_explore = f64::from(self.exploration_per_mille) / 1_000.0;
+
+        let mut best_arm: Option<DiveArm> = None;
+        let mut best_score = f64::NEG_INFINITY;
+
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            let Some(state) = self.arms.get(idx) else {
+                continue;
+            };
+            let n_win = state.window.len();
+            let score = if n_win == 0 {
+                f64::INFINITY
+            } else {
+                let sum_reward: u128 = state
+                    .window
+                    .iter()
+                    .map(|obs| u128::from(obs.reward_ppm))
+                    .sum();
+                let sum_work: u128 = state
+                    .window
+                    .iter()
+                    .map(|obs| u128::from(obs.work_sub_ticks.max(1)))
+                    .sum();
+                let mean_reward = (sum_reward as f64) / ((n_win as f64) * 1_000_000.0);
+                let mean_work = ((sum_work as f64) / (n_win as f64)).max(1.0);
+                let efficiency = mean_reward / mean_work.log2().max(1.0);
+                let ucb = c_explore * (ln_total / (n_win as f64)).sqrt();
+
+                efficiency + ucb
+            };
+
+            if best_arm.is_none() || score.total_cmp(&best_score).is_gt() {
+                best_score = score;
+                best_arm = Some(arm);
+            }
+        }
+
+        best_arm
+    }
+
+    /// Records an outcome (`reward_ppm` normalized to `0..=1_000_000`) into `arm`'s
+    /// bounded sliding window, evicting oldest entries rather than locking out `arm`.
+    pub fn record_outcome(&mut self, arm: DiveArm, reward_ppm: u64, work_sub_ticks: u64) {
+        self.total_pulls = self.total_pulls.saturating_add(1);
+        let Some(state) = self.arms.get_mut(arm.index()) else {
+            return;
+        };
+        state.total_calls = state.total_calls.saturating_add(1);
+        if reward_ppm > 0 {
+            state.total_successes = state.total_successes.saturating_add(1);
+        }
+        if state.window.len() >= self.window_cap {
+            let _ = state.window.pop_front();
+        }
+        state.window.push_back(ArmObservation {
+            reward_ppm,
+            work_sub_ticks: work_sub_ticks.max(1),
+        });
+    }
+
+    /// Returns cumulative `(calls, successes)` observed for `arm`.
+    #[must_use]
+    pub fn arm_totals(&self, arm: DiveArm) -> (u64, u64) {
+        self.arms
+            .get(arm.index())
+            .map_or((0, 0), |st| (st.total_calls, st.total_successes))
+    }
+
+    /// Returns active sliding-window sample count for `arm`.
+    #[must_use]
+    pub fn arm_window_len(&self, arm: DiveArm) -> usize {
+        self.arms.get(arm.index()).map_or(0, |st| st.window.len())
+    }
+}
+
+/// Entry stored in [`CandidatePool`] pairing exact values and lexicographic rank.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolEntry {
+    /// Exact primal candidate values and primary objective.
+    pub candidate: heur::PrimalCandidate,
+    /// Full lexicographic objective vector across all active model levels.
+    pub rank_objectives: Vec<number::Rational>,
+    /// Monotonic deterministic sequence number at insertion.
+    pub sequence: u64,
+}
+
+/// Deterministic bounded pool of verified primal solutions supporting `Crossover`,
+/// `Dins`, `LocalBranching`, `Proximity`, and `Polish`.
+#[derive(Clone, Debug)]
+pub struct CandidatePool {
+    max_entries: usize,
+    next_sequence: u64,
+    entries: Vec<PoolEntry>,
+}
+
+impl CandidatePool {
+    /// Creates an empty candidate pool retaining up to `max_entries` sorted entries.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            next_sequence: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Inserts `candidate` with full lexicographic evaluation against `km`,
+    /// deduplicating identical solutions deterministically. Returns `true` when
+    /// retained as a new or strictly better pool entry.
+    pub fn insert(&mut self, km: &model::Model, candidate: heur::PrimalCandidate) -> bool {
+        if self
+            .entries
+            .iter()
+            .any(|existing| existing.candidate.values == candidate.values)
+        {
+            return false;
+        }
+
+        let rank_objectives = crate::heur::verify::evaluate_all_objectives(km, &candidate.values);
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+
+        self.entries.push(PoolEntry {
+            candidate,
+            rank_objectives,
+            sequence,
+        });
+        self.entries.sort_by(|a, b| {
+            a.rank_objectives
+                .cmp(&b.rank_objectives)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+        });
+
+        if self.entries.len() > self.max_entries {
+            let trimmed_seq = self.entries.get(self.max_entries).map(|e| e.sequence);
+            self.entries.truncate(self.max_entries);
+
+            trimmed_seq != Some(sequence)
+        } else {
+            true
+        }
+    }
+
+    /// Returns the lexicographically best pool entry, if present.
+    #[must_use]
+    pub fn best(&self) -> Option<&PoolEntry> {
+        self.entries.first()
+    }
+
+    /// Returns all retained pool entries in canonical sorted order.
+    #[must_use]
+    pub fn entries(&self) -> &[PoolEntry] {
+        &self.entries
+    }
+
+    /// Selects a deterministic diverse partner differing from `best` on maximum
+    /// integer coordinate positions for `Crossover` and `Dins`.
+    #[must_use]
+    pub fn diverse_partner(&self, km: &model::Model) -> Option<&PoolEntry> {
+        let best = self.entries.first()?;
+        let mut chosen: Option<&PoolEntry> = None;
+        let mut best_hamming = 0_usize;
+
+        for entry in self.entries.iter().skip(1) {
+            let mut hamming = 0_usize;
+            for (idx, spec) in km.columns().iter().enumerate() {
+                if spec.integrality == milp_core::problem::column::Integrality::Integer
+                    && entry.candidate.values.get(idx) != best.candidate.values.get(idx)
+                {
+                    hamming = hamming.saturating_add(1);
+                }
+            }
+            if chosen.is_none() || hamming > best_hamming {
+                best_hamming = hamming;
+                chosen = Some(entry);
+            }
+        }
+
+        chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::number;
+
+    use crate::{heur, policy};
+
+    #[test]
+    fn uniform_lns_dual_bound_improved_skips_all_lns_and_halves_standard() {
+        let mut slots = [heur::SlotStats::default(); policy::HEURISTIC_SLOT_COUNT];
+        for desc in super::RULE_DESCRIPTORS {
+            if let Some(entry) = slots.get_mut(desc.slot.index()) {
+                entry.calls = 4;
+                entry.consecutive_misses = 8;
+            }
+        }
+
+        let submip = policy::SubMipPolicy::default();
+        super::apply_dual_bound_improved(&mut slots, &submip);
+
+        for desc in super::RULE_DESCRIPTORS {
+            let misses = slots
+                .get(desc.slot.index())
+                .map_or(0, |s| s.consecutive_misses);
+            if desc.lns_class == heur::LnsClass::Lns {
+                assert_eq!(misses, 8, "LNS rule {:?} must stay exempt", desc.rule);
+            } else {
+                assert_eq!(misses, 4, "standard rule {:?} must halve misses", desc.rule);
+            }
+        }
+
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Rins.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Rens.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Crossover.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Dins.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::LocalBranching.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Proximity.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Polish.slot()),
+            heur::LnsClass::Lns
+        );
+        assert_eq!(
+            super::slot_lns_class(super::RuleFamily::Dive(super::DiveArm::BasisRoom).slot()),
+            heur::LnsClass::Standard
+        );
+    }
+
+    #[test]
+    fn sliding_window_ucb_recovers_after_zero_reward_failures_without_lockout() {
+        let cfg = policy::DiveAndPumpPolicy {
+            bandit_window: policy::PositiveCount::const_new(4),
+            ..Default::default()
+        };
+        let mut bandit = super::DiveBandit::from_policy(&cfg);
+        let mask = 0b1111_1111_u8;
+
+        for expected in super::DiveArm::ALL {
+            let picked = bandit.select_arm(mask);
+            assert_eq!(picked, Some(expected));
+            bandit.record_outcome(expected, 0, 100);
+        }
+
+        bandit.record_outcome(super::DiveArm::BasisRoom, 900_000, 32);
+        assert_eq!(bandit.arm_window_len(super::DiveArm::BasisRoom), 2);
+
+        for _ in 0..24 {
+            let arm = bandit
+                .select_arm(mask)
+                .expect("an arm must remain selectable");
+            let reward = if arm == super::DiveArm::Pseudocost {
+                850_000
+            } else {
+                0
+            };
+            bandit.record_outcome(arm, reward, 16);
+        }
+
+        for arm in super::DiveArm::ALL {
+            assert!(
+                bandit.arm_window_len(arm) <= 4,
+                "window cap must evict old zero-reward entries"
+            );
+            assert!(
+                bandit.arm_totals(arm).0 >= 1,
+                "every arm must stay active without permanent lockout"
+            );
+        }
+        let _ = number::Rational::zero();
+    }
+}

@@ -54,7 +54,7 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
             .filter(|&&s| ws.is_binary(s))
             .map(|&s| (s, 1_i64))
             .collect();
-        if literals.len() >= 2 && literals.len() > card.rhs as usize {
+        if literals.len() >= 3 && literals.len() > card.rhs as usize {
             groups.push(CoveringGroup {
                 literals,
                 budget_k: card.rhs,
@@ -64,43 +64,389 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
     }
 
     for row in &ws.rows {
-        if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
-            continue;
-        }
-        if !row
-            .terms
-            .iter()
-            .all(|&(s, a)| ws.is_binary(s) && a.unsigned_abs() == 1)
+        if let Some(group) = extract_linear_covering_group(ws, row, None)
+            && group.literals.len() >= 3
         {
-            continue;
+            groups.push(group);
         }
-        let Some(u) = row.upper else {
-            continue;
-        };
-        let neg_count =
-            i128::try_from(row.terms.iter().filter(|&&(_, a)| a < 0).count()).unwrap_or(i128::MAX);
-        let Some(rhs_i128) = u.checked_add(neg_count) else {
-            continue;
-        };
-        let Ok(budget_k) = u32::try_from(rhs_i128) else {
-            continue;
-        };
-        if budget_k == 0 || row.terms.len() <= budget_k as usize {
-            continue;
-        }
-        let literals: Vec<(u32, i64)> = row
-            .terms
-            .iter()
-            .map(|&(s, a)| (s, if a > 0 { 1 } else { 0 }))
-            .collect();
-        groups.push(CoveringGroup {
-            literals,
-            budget_k,
-            source: row.orig_id,
-        });
     }
 
     groups
+}
+
+/// Probe branch state inspected against conditional cardinality covering groups.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeRefutationContext<'a> {
+    /// Probed binary column slot.
+    pub probe_col: u32,
+    /// Fixed binary value tested in the probe branch (`0` or `1`).
+    pub probe_val: i64,
+    /// Bound tightenings discovered while probing `probe_col = probe_val`.
+    pub changes: &'a [disjunctive::BranchChange],
+}
+
+/// Evaluates whether a feasible probe branch (`probe_ctx.probe_col = probe_ctx.probe_val`) refutes a
+/// conditional covering group (`sum y_s <= K`, `K >= 1`) revealed by tightened bounds in `changes`.
+///
+/// Returns `Ok(Some(witness))` if refuted (never mutating `ws`), or `Ok(None)` otherwise.
+pub fn check_conditional_covering_refutation(
+    ws: &working::Working,
+    engine: &mut disjunctive::SparseBranchEngine,
+    implications: &kernel::structure::ImplicationTable,
+    probe_ctx: ProbeRefutationContext<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<Option<problem::constraint::Id>>, record::Contradiction> {
+    let probe_col = probe_ctx.probe_col;
+    let probe_val = probe_ctx.probe_val;
+    let changes = probe_ctx.changes;
+    let mut overrides: BTreeMap<u32, (i64, i64)> = BTreeMap::new();
+    overrides.insert(probe_col, (probe_val, probe_val));
+    let mut candidate_rows = Vec::new();
+
+    for ch in changes {
+        overrides.insert(ch.col, (ch.lower, ch.upper));
+        if ch.col == probe_col {
+            continue;
+        }
+        let col_idx = ch.col as usize;
+        let already_fixed = ws
+            .boxes
+            .get(col_idx)
+            .zip(ws.opens.get(col_idx))
+            .is_some_and(|(b, o)| o.both_bounded() && b.is_fixed());
+        if !already_fixed
+            && ch.lower == ch.upper
+            && let Some(r_inc) = ws.row_inc.get(col_idx)
+        {
+            candidate_rows.extend_from_slice(r_inc);
+        }
+    }
+    if candidate_rows.is_empty() {
+        return Ok(None);
+    }
+    candidate_rows.sort_unstable();
+    candidate_rows.dedup();
+
+    for r_idx in candidate_rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(None);
+        }
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if extract_linear_covering_group(ws, row, None).is_some() {
+            continue;
+        }
+        let Some(group) = extract_linear_covering_group(ws, row, Some(&overrides)) else {
+            continue;
+        };
+        match evaluate_covering_group_conditional(
+            ws,
+            engine,
+            implications,
+            &group,
+            &overrides,
+            cancel,
+            clock,
+        ) {
+            GroupEvalOutcome::Refuted(wit) => return Ok(Some(wit)),
+            GroupEvalOutcome::NoRefutation => {}
+        }
+    }
+
+    Ok(None)
+}
+
+fn extract_linear_covering_group(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
+) -> Option<CoveringGroup> {
+    if !row.live || row.terms.len() < 2 || row.shadow_of_indicator.is_some() {
+        return None;
+    }
+    let u = row.upper?;
+    let mut rhs_adj = u;
+    let mut neg_count = 0_i128;
+    let mut literals = Vec::new();
+    let mut has_new_fixing = overrides.is_none();
+
+    for &(s, a) in &row.terms {
+        if a == 0 {
+            continue;
+        }
+        let idx = s as usize;
+        let b = ws.boxes.get(idx)?;
+        let o = ws.opens.get(idx)?;
+        let ov_b = overrides.and_then(|mp| mp.get(&s)).copied();
+        let (eff_lo, eff_hi, closed) = match ov_b {
+            Some((ol, oh)) => {
+                let lo = if o.lower_open { ol } else { b.lower().max(ol) };
+                let hi = if o.upper_open { oh } else { b.upper().min(oh) };
+                (lo, hi, true)
+            }
+            None => (b.lower(), b.upper(), o.both_bounded()),
+        };
+        if closed && eff_lo == eff_hi && overrides.is_some() {
+            if !(o.both_bounded() && b.is_fixed()) {
+                has_new_fixing = true;
+            }
+            rhs_adj = rhs_adj.checked_sub(i128::from(a).checked_mul(i128::from(eff_lo))?)?;
+            continue;
+        }
+        if !ws.is_binary(s) || a.unsigned_abs() != 1 {
+            return None;
+        }
+        if a < 0 {
+            neg_count = neg_count.checked_add(1)?;
+        }
+        literals.push((s, if a > 0 { 1 } else { 0 }));
+    }
+    if !has_new_fixing {
+        return None;
+    }
+
+    let rhs_i128 = rhs_adj.checked_add(neg_count)?;
+    let budget_k = u32::try_from(rhs_i128).ok()?;
+    if budget_k == 0 || literals.len() <= budget_k as usize {
+        return None;
+    }
+
+    Some(CoveringGroup {
+        literals,
+        budget_k,
+        source: row.orig_id,
+    })
+}
+
+enum GroupEvalOutcome {
+    Refuted(Option<problem::constraint::Id>),
+    NoRefutation,
+}
+
+fn evaluate_covering_group_conditional(
+    ws: &working::Working,
+    engine: &mut disjunctive::SparseBranchEngine,
+    implications: &kernel::structure::ImplicationTable,
+    group: &CoveringGroup,
+    overrides: &BTreeMap<u32, (i64, i64)>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> GroupEvalOutcome {
+    let k = group.literals.len();
+    let mut budget = group.budget_k as usize;
+    if k < 2 || budget == 0 || budget >= k {
+        return GroupEvalOutcome::NoRefutation;
+    }
+
+    let mut off_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
+    let mut on_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
+    let mut active_switches = Vec::with_capacity(k);
+
+    for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return GroupEvalOutcome::NoRefutation;
+        }
+        if !ws.is_binary(col) {
+            continue;
+        }
+        let off_val = 1 - trig;
+        let off_res = engine.probe_branch(ws, implications, col, off_val, cancel, clock);
+        let on_res = engine.probe_branch(ws, implications, col, trig, cancel, clock);
+
+        match (off_res, on_res) {
+            (disjunctive::BranchOutcome::Interrupted, _)
+            | (_, disjunctive::BranchOutcome::Interrupted) => {
+                return GroupEvalOutcome::NoRefutation;
+            }
+            (
+                disjunctive::BranchOutcome::Infeasible { witness },
+                disjunctive::BranchOutcome::Infeasible { .. },
+            ) => return GroupEvalOutcome::Refuted(witness.or(group.source)),
+            (
+                disjunctive::BranchOutcome::Infeasible { witness },
+                disjunctive::BranchOutcome::Feasible { .. },
+            ) => {
+                if budget == 0 {
+                    return GroupEvalOutcome::Refuted(witness.or(group.source));
+                }
+                budget -= 1;
+            }
+            (
+                disjunctive::BranchOutcome::Feasible { .. },
+                disjunctive::BranchOutcome::Infeasible { .. },
+            ) => {}
+            (
+                disjunctive::BranchOutcome::Feasible { changes: c_off },
+                disjunctive::BranchOutcome::Feasible { changes: c_on },
+            ) => {
+                let mut map_off = BTreeMap::new();
+                for ch in c_off {
+                    map_off.insert(ch.col, (ch.lower, ch.upper));
+                }
+                let mut map_on = BTreeMap::new();
+                for ch in c_on {
+                    map_on.insert(ch.col, (ch.lower, ch.upper));
+                }
+                if let Some(dst) = off_maps.get_mut(s_idx) {
+                    *dst = map_off;
+                }
+                if let Some(dst) = on_maps.get_mut(s_idx) {
+                    *dst = map_on;
+                }
+                active_switches.push((s_idx, col, trig));
+            }
+        }
+    }
+
+    if active_switches.is_empty() || active_switches.len() <= budget {
+        return GroupEvalOutcome::NoRefutation;
+    }
+
+    let mut local_overrides = overrides.clone();
+    let mut surviving = active_switches;
+    let mut budget_rem = budget;
+    let mut candidate_rows = collect_candidate_rows(ws, &surviving, &off_maps, &on_maps);
+
+    loop {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return GroupEvalOutcome::NoRefutation;
+        }
+        let switch_table = CoverSwitchTable {
+            budget_k: budget_rem,
+            active_switches: &surviving,
+            off_maps: &off_maps,
+            on_maps: &on_maps,
+            cover_source: group.source,
+        };
+        let mut force_on = vec![false; surviving.len()];
+        let mut force_off = vec![false; surviving.len()];
+
+        for &r_idx in &candidate_rows {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return GroupEvalOutcome::NoRefutation;
+            }
+            let Some(row) = ws.rows.get(r_idx) else {
+                continue;
+            };
+            if !row.live {
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Propagation,
+                u64::try_from(row.terms.len().saturating_add(surviving.len())).unwrap_or(u64::MAX),
+            );
+            for goal_opt in [
+                row.lower.map(SideGoal::AtLeast),
+                row.upper.map(SideGoal::AtMost),
+            ] {
+                let Some(goal) = goal_opt else {
+                    continue;
+                };
+                let Some(summary) =
+                    compute_cover_margins(ws, row, &switch_table, Some(&local_overrides), goal)
+                else {
+                    continue;
+                };
+                if is_violated(summary.overall_reachable, goal) {
+                    return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
+                }
+                let rank_of_pos = build_rank_of_pos(&summary.ranked, surviving.len());
+                for pos in 0..surviving.len() {
+                    let (need_on, need_off) =
+                        check_switch_forcing_bounds(&summary, pos, &rank_of_pos, budget_rem, goal);
+                    if need_on && let Some(slot) = force_on.get_mut(pos) {
+                        *slot = true;
+                    }
+                    if need_off && let Some(slot) = force_off.get_mut(pos) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+
+        let any_forced = force_on.iter().any(|&b| b) || force_off.iter().any(|&b| b);
+        if !any_forced {
+            return GroupEvalOutcome::NoRefutation;
+        }
+
+        let mut next_surviving = Vec::with_capacity(surviving.len());
+        for (pos, &(s_idx, col, trig)) in surviving.iter().enumerate() {
+            let f_on = force_on.get(pos).copied().unwrap_or(false);
+            let f_off = force_off.get(pos).copied().unwrap_or(false);
+            if f_on && f_off {
+                return GroupEvalOutcome::Refuted(group.source);
+            }
+            if f_on {
+                if budget_rem == 0 {
+                    return GroupEvalOutcome::Refuted(group.source);
+                }
+                budget_rem -= 1;
+                if !merge_override(&mut local_overrides, col, trig, trig) {
+                    return GroupEvalOutcome::Refuted(group.source);
+                }
+                if let Some(mp) = on_maps.get(s_idx) {
+                    for (&m_col, &(m_lo, m_hi)) in mp {
+                        if !merge_override(&mut local_overrides, m_col, m_lo, m_hi) {
+                            return GroupEvalOutcome::Refuted(group.source);
+                        }
+                        if let Some(r_inc) = ws.row_inc.get(m_col as usize) {
+                            candidate_rows.extend_from_slice(r_inc);
+                        }
+                    }
+                }
+            } else if f_off {
+                let off_val = 1 - trig;
+                if !merge_override(&mut local_overrides, col, off_val, off_val) {
+                    return GroupEvalOutcome::Refuted(group.source);
+                }
+                if let Some(mp) = off_maps.get(s_idx) {
+                    for (&m_col, &(m_lo, m_hi)) in mp {
+                        if !merge_override(&mut local_overrides, m_col, m_lo, m_hi) {
+                            return GroupEvalOutcome::Refuted(group.source);
+                        }
+                        if let Some(r_inc) = ws.row_inc.get(m_col as usize) {
+                            candidate_rows.extend_from_slice(r_inc);
+                        }
+                    }
+                }
+            } else {
+                next_surviving.push((s_idx, col, trig));
+            }
+        }
+        candidate_rows.sort_unstable();
+        candidate_rows.dedup();
+        surviving = next_surviving;
+    }
+}
+
+fn collect_candidate_rows(
+    ws: &working::Working,
+    active_switches: &[(usize, u32, i64)],
+    off_maps: &[BTreeMap<u32, (i64, i64)>],
+    on_maps: &[BTreeMap<u32, (i64, i64)>],
+) -> Vec<usize> {
+    let mut candidate_rows = Vec::new();
+    for &(s_idx, _, _) in active_switches {
+        if let Some(off_m) = off_maps.get(s_idx) {
+            for &col in off_m.keys() {
+                if let Some(r_inc) = ws.row_inc.get(col as usize) {
+                    candidate_rows.extend_from_slice(r_inc);
+                }
+            }
+        }
+        if let Some(on_m) = on_maps.get(s_idx) {
+            for &col in on_m.keys() {
+                if let Some(r_inc) = ws.row_inc.get(col as usize) {
+                    candidate_rows.extend_from_slice(r_inc);
+                }
+            }
+        }
+    }
+    candidate_rows.sort_unstable();
+    candidate_rows.dedup();
+    candidate_rows
 }
 
 /// Evaluates generalized conditional cardinality covering refutations (`sum y_s <= K`, `K >= 1`)
@@ -237,25 +583,7 @@ pub fn run_cardinality_covering_refutations(
         }
 
         // Collect all candidate linear rows touching ANY column affected by these switches.
-        let mut candidate_rows = Vec::new();
-        for &(s_idx, _, _) in &active_switches {
-            if let Some(off_m) = off_maps.get(s_idx) {
-                for &col in off_m.keys() {
-                    if let Some(r_inc) = ws.row_inc.get(col as usize) {
-                        candidate_rows.extend_from_slice(r_inc);
-                    }
-                }
-            }
-            if let Some(on_m) = on_maps.get(s_idx) {
-                for &col in on_m.keys() {
-                    if let Some(r_inc) = ws.row_inc.get(col as usize) {
-                        candidate_rows.extend_from_slice(r_inc);
-                    }
-                }
-            }
-        }
-        candidate_rows.sort_unstable();
-        candidate_rows.dedup();
+        let candidate_rows = collect_candidate_rows(ws, &active_switches, &off_maps, &on_maps);
 
         let switch_table = CoverSwitchTable {
             budget_k: budget,
@@ -314,20 +642,29 @@ struct CoverSwitchTable<'a> {
     cover_source: Option<problem::constraint::Id>,
 }
 
-fn evaluate_cover_side(
-    ws: &mut working::Working,
+struct CoverMarginSummary {
+    base_bound: i128,
+    switch_deltas: Vec<i128>,
+    ranked: Vec<(i128, usize)>,
+    top_k_sum: i128,
+    top_k_minus_1: i128,
+    k1th_delta: i128,
+    overall_reachable: i128,
+}
+
+fn compute_cover_margins(
+    ws: &working::Working,
     row: &working::WorkingRow,
     table: &CoverSwitchTable<'_>,
+    overrides: Option<&BTreeMap<u32, (i64, i64)>>,
     goal: SideGoal,
-) -> Result<bool, record::Contradiction> {
+) -> Option<CoverMarginSummary> {
     let budget_k = table.budget_k;
     let active_switches = table.active_switches;
     let off_maps = table.off_maps;
     let on_maps = table.on_maps;
-    let cover_source = table.cover_source;
     let m = active_switches.len();
     let mut base_bound = 0_i128;
-    let mut open_terms = 0_usize;
     let mut switch_deltas = vec![0_i128; m];
 
     for &(col, a) in &row.terms {
@@ -338,16 +675,24 @@ fn evaluate_cover_side(
         let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
             continue;
         };
+        let ov_b = overrides.and_then(|mp| mp.get(&col)).copied();
+        let (eff_lo, eff_hi, lo_open, hi_open) = match ov_b {
+            Some((ol, oh)) => (
+                if o.lower_open { ol } else { b.lower().max(ol) },
+                if o.upper_open { oh } else { b.upper().min(oh) },
+                false,
+                false,
+            ),
+            None => (b.lower(), b.upper(), o.lower_open, o.upper_open),
+        };
         let is_open_side = match (goal, a > 0) {
-            (SideGoal::AtLeast(_), true) | (SideGoal::AtMost(_), false) => o.upper_open,
-            (SideGoal::AtLeast(_), false) | (SideGoal::AtMost(_), true) => o.lower_open,
+            (SideGoal::AtLeast(_), true) | (SideGoal::AtMost(_), false) => hi_open,
+            (SideGoal::AtLeast(_), false) | (SideGoal::AtMost(_), true) => lo_open,
         };
-        let global_extreme = if is_open_side {
-            open_terms = open_terms.saturating_add(1);
-            continue;
-        } else {
-            term_bound(a, (b.lower(), b.upper()), goal)
-        };
+        if is_open_side {
+            return None;
+        }
+        let global_extreme = term_bound(a, (eff_lo, eff_hi), goal);
 
         // Check how each active switch's `y_s == 0` (off) and `y_s == 1` (on) bounds column `col`:
         let mut tight_off_list: Vec<(usize, i128, i128)> = Vec::new();
@@ -356,12 +701,14 @@ fn evaluate_cover_side(
                 .get(s_idx)
                 .and_then(|mp| mp.get(&col))
                 .copied()
-                .unwrap_or((b.lower(), b.upper()));
+                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
+                .unwrap_or((eff_lo, eff_hi));
             let on_b = on_maps
                 .get(s_idx)
                 .and_then(|mp| mp.get(&col))
                 .copied()
-                .unwrap_or((b.lower(), b.upper()));
+                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
+                .unwrap_or((eff_lo, eff_hi));
 
             let off_val = term_bound(a, off_b, goal);
             let on_val = term_bound(a, on_b, goal);
@@ -395,11 +742,6 @@ fn evaluate_cover_side(
         }
     }
 
-    if open_terms > 0 {
-        return Ok(false);
-    }
-
-    // Sort `(delta_s, pos)` descending in `O(m log m)` (`m = |S|`).
     let mut ranked: Vec<(i128, usize)> = switch_deltas
         .iter()
         .copied()
@@ -420,20 +762,19 @@ fn evaluate_cover_side(
         SideGoal::AtLeast(_) => base_bound.saturating_add(top_k_sum),
         SideGoal::AtMost(_) => base_bound.saturating_sub(top_k_sum),
     };
-    if is_violated(overall_reachable, goal) {
-        let c = record::Contradiction::DisjunctiveCover {
-            row: row
-                .orig_id
-                .or(cover_source)
-                .unwrap_or_else(|| problem::constraint::Id::new(0)),
-            budget_k: u32::try_from(budget_k).unwrap_or(u32::MAX),
-            reachable_bound: overall_reachable,
-        };
-        ws.record_contradiction(c.clone());
-        return Err(c);
-    }
 
-    let mut progress = false;
+    Some(CoverMarginSummary {
+        base_bound,
+        switch_deltas,
+        ranked,
+        top_k_sum,
+        top_k_minus_1,
+        k1th_delta,
+        overall_reachable,
+    })
+}
+
+fn build_rank_of_pos(ranked: &[(i128, usize)], m: usize) -> Vec<usize> {
     let mut rank_of_pos = vec![0_usize; m];
     for (rk, &(_, pos)) in ranked.iter().enumerate() {
         if let Some(slot) = rank_of_pos.get_mut(pos) {
@@ -441,24 +782,97 @@ fn evaluate_cover_side(
         }
     }
 
+    rank_of_pos
+}
+
+fn check_switch_forcing_bounds(
+    summary: &CoverMarginSummary,
+    pos: usize,
+    rank_of_pos: &[usize],
+    budget_k: usize,
+    goal: SideGoal,
+) -> (bool, bool) {
+    let my_delta = summary.switch_deltas.get(pos).copied().unwrap_or(0).max(0);
+    let my_rank = rank_of_pos.get(pos).copied().unwrap_or(usize::MAX);
+
+    let max_without_t = if my_rank < budget_k {
+        summary
+            .top_k_sum
+            .saturating_sub(my_delta)
+            .saturating_add(summary.k1th_delta)
+    } else {
+        summary.top_k_sum
+    };
+    let reach_off = match goal {
+        SideGoal::AtLeast(_) => summary.base_bound.saturating_add(max_without_t),
+        SideGoal::AtMost(_) => summary.base_bound.saturating_sub(max_without_t),
+    };
+
+    let max_with_t = if my_rank < budget_k.saturating_sub(1) {
+        summary.top_k_sum
+    } else {
+        summary.top_k_minus_1.saturating_add(my_delta)
+    };
+    let reach_on = match goal {
+        SideGoal::AtLeast(_) => summary.base_bound.saturating_add(max_with_t),
+        SideGoal::AtMost(_) => summary.base_bound.saturating_sub(max_with_t),
+    };
+
+    (is_violated(reach_off, goal), is_violated(reach_on, goal))
+}
+
+fn merge_override(map: &mut BTreeMap<u32, (i64, i64)>, col: u32, lo: i64, hi: i64) -> bool {
+    if lo > hi {
+        return false;
+    }
+    match map.get_mut(&col) {
+        Some((cur_lo, cur_hi)) => {
+            *cur_lo = (*cur_lo).max(lo);
+            *cur_hi = (*cur_hi).min(hi);
+            *cur_lo <= *cur_hi
+        }
+        None => {
+            map.insert(col, (lo, hi));
+            true
+        }
+    }
+}
+
+fn evaluate_cover_side(
+    ws: &mut working::Working,
+    row: &working::WorkingRow,
+    table: &CoverSwitchTable<'_>,
+    goal: SideGoal,
+) -> Result<bool, record::Contradiction> {
+    let budget_k = table.budget_k;
+    let active_switches = table.active_switches;
+    let cover_source = table.cover_source;
+    let m = active_switches.len();
+    let Some(summary) = compute_cover_margins(ws, row, table, None, goal) else {
+        return Ok(false);
+    };
+
+    if is_violated(summary.overall_reachable, goal) {
+        let c = record::Contradiction::DisjunctiveCover {
+            row: row
+                .orig_id
+                .or(cover_source)
+                .unwrap_or_else(|| problem::constraint::Id::new(0)),
+            budget_k: u32::try_from(budget_k).unwrap_or(u32::MAX),
+            reachable_bound: summary.overall_reachable,
+        };
+        ws.record_contradiction(c.clone());
+        return Err(c);
+    }
+
+    let mut progress = false;
+    let rank_of_pos = build_rank_of_pos(&summary.ranked, m);
+
     // Check individual switch forcing (`y_t = 1` or `y_t = 0`) from sorted top-K margins!
     for (pos, &(_, col, trig)) in active_switches.iter().enumerate() {
-        let my_delta = switch_deltas.get(pos).copied().unwrap_or(0).max(0);
-        let my_rank = rank_of_pos.get(pos).copied().unwrap_or(usize::MAX);
-
-        // If `y_t = 0` is forced, max remaining gain among `S \ {t}`:
-        let max_without_t = if my_rank < budget_k {
-            top_k_sum
-                .saturating_sub(my_delta)
-                .saturating_add(k1th_delta)
-        } else {
-            top_k_sum
-        };
-        let reach_off = match goal {
-            SideGoal::AtLeast(_) => base_bound.saturating_add(max_without_t),
-            SideGoal::AtMost(_) => base_bound.saturating_sub(max_without_t),
-        };
-        if is_violated(reach_off, goal) {
+        let (force_on, force_off) =
+            check_switch_forcing_bounds(&summary, pos, &rank_of_pos, budget_k, goal);
+        if force_on {
             match ws.fix_column(
                 col,
                 trig,
@@ -482,17 +896,7 @@ fn evaluate_cover_side(
             continue;
         }
 
-        // If `y_t = 1` is forced, budget remaining for all other `S \ {t}` drops to `budget_k - 1`:
-        let max_with_t = if my_rank < budget_k.saturating_sub(1) {
-            top_k_sum
-        } else {
-            top_k_minus_1.saturating_add(my_delta)
-        };
-        let reach_on = match goal {
-            SideGoal::AtLeast(_) => base_bound.saturating_add(max_with_t),
-            SideGoal::AtMost(_) => base_bound.saturating_sub(max_with_t),
-        };
-        if is_violated(reach_on, goal) {
+        if force_off {
             let off_val = 1 - trig;
             match ws.fix_column(
                 col,

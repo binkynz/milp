@@ -1,0 +1,748 @@
+//! Suite and panel regression gate evaluation for `milp-bench diff`.
+
+use super::eval;
+
+pub(super) fn evaluate_gate(
+    gate: super::Gate,
+    acc: &eval::PairAccumulator<'_>,
+    base_counts: &super::SummaryCounts,
+    cand_counts: &super::SummaryCounts,
+    gap: &super::GapComparison,
+    anytime: &super::AnytimeComparison,
+    (all_cand_wrong, all_cand_timeout): (usize, usize),
+) -> Vec<String> {
+    let mut gate_failures = Vec::new();
+    for flip in &acc.flips {
+        if gate != super::Gate::None {
+            gate_failures.push(format!("status/objective flip detected: {}", flip.trim()));
+        }
+    }
+
+    match gate {
+        super::Gate::None => {}
+        super::Gate::Netlib => {
+            if all_cand_wrong > 0 {
+                gate_failures.push(format!(
+                    "netlib gate: candidate has {all_cand_wrong} wrong/error rows"
+                ));
+            }
+            if cand_counts.exact < base_counts.exact {
+                gate_failures.push(format!(
+                    "netlib gate: exact count regressed {} -> {}",
+                    base_counts.exact, cand_counts.exact
+                ));
+            }
+            for (b, c) in acc.paired_base.iter().zip(&acc.paired_cand) {
+                if b.outcome.verdict == "exact" && c.outcome.verdict != "exact" {
+                    gate_failures.push(format!(
+                        "netlib gate: {}/{} lost exact verdict ({} -> {})",
+                        b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
+                    ));
+                } else if !matches!(b.outcome.verdict.as_str(), "unsolved" | "unrepresentable")
+                    && c.outcome.verdict == "unsolved"
+                {
+                    gate_failures.push(format!(
+                        "netlib gate: {}/{} regressed to unsolved ({} -> {})",
+                        b.id.suite, b.id.instance, b.outcome.verdict, c.outcome.verdict
+                    ));
+                }
+            }
+        }
+        super::Gate::Miplib => check_miplib_counts(
+            &mut gate_failures,
+            "miplib gate",
+            all_cand_wrong,
+            base_counts,
+            cand_counts,
+            0,
+        ),
+        super::Gate::MiplibWithIncDrop { max_inc_drop } => check_miplib_counts(
+            &mut gate_failures,
+            "miplib gate",
+            all_cand_wrong,
+            base_counts,
+            cand_counts,
+            max_inc_drop,
+        ),
+        super::Gate::Panel { max_inc_drop } => {
+            check_miplib_counts(
+                &mut gate_failures,
+                "panel gate",
+                all_cand_wrong,
+                base_counts,
+                cand_counts,
+                max_inc_drop,
+            );
+            let inc_drop = base_counts.inc.saturating_sub(cand_counts.inc);
+            if inc_drop > 0 && inc_drop <= max_inc_drop {
+                let proven_increased = cand_counts.proven > base_counts.proven;
+                let dual_and_gap_improved =
+                    acc.dual_wl.wins > acc.dual_wl.losses && gap.geomean_gap_ratio < 0.99;
+                if !proven_increased && !dual_and_gap_improved {
+                    gate_failures.push(format!(
+                        "panel gate: incumbent count dropped {} -> {} without compensating improvement (proven {} -> {}, Dual W/L={}/{}, geomean_gap_ratio={:.4}x)",
+                        base_counts.inc,
+                        cand_counts.inc,
+                        base_counts.proven,
+                        cand_counts.proven,
+                        acc.dual_wl.wins,
+                        acc.dual_wl.losses,
+                        gap.geomean_gap_ratio,
+                    ));
+                }
+            }
+        }
+        super::Gate::LowBudget => {
+            if all_cand_wrong > 0 {
+                gate_failures.push(format!(
+                    "low-budget gate: candidate has {all_cand_wrong} wrong/error rows"
+                ));
+            }
+            if all_cand_timeout > 0 {
+                gate_failures.push(format!(
+                    "low-budget gate: candidate has {all_cand_timeout} timeout rows"
+                ));
+            }
+            if cand_counts.inc < base_counts.inc {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate has_incumbent dropped {} -> {}",
+                    base_counts.inc, cand_counts.inc
+                ));
+            }
+            if cand_counts.levels_done < base_counts.levels_done {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate levels_done dropped {} -> {}",
+                    base_counts.levels_done, cand_counts.levels_done
+                ));
+            }
+            if anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio > 1.01 {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate optimality gap regressed (level_adjusted_gap_ratio={:.4}x > 1.01x)",
+                    anytime.level_adjusted_gap_ratio
+                ));
+            }
+            let improved_progress = cand_counts.levels_done > base_counts.levels_done
+                || (anytime.level_gap_common > 0 && anytime.level_adjusted_gap_ratio < 0.99);
+            if anytime.geomean_work_ratio > 1.02 && !improved_progress {
+                gate_failures.push(format!(
+                    "low-budget gate: aggregate deterministic work regressed (geomean_work_ratio={:.4}x > 1.02x)",
+                    anytime.geomean_work_ratio
+                ));
+            }
+        }
+    }
+
+    gate_failures
+}
+
+fn check_miplib_counts(
+    gate_failures: &mut Vec<String>,
+    label: &str,
+    all_cand_wrong: usize,
+    base_counts: &super::SummaryCounts,
+    cand_counts: &super::SummaryCounts,
+    max_inc_drop: usize,
+) {
+    if all_cand_wrong > 0 {
+        gate_failures.push(format!(
+            "{label}: candidate has {all_cand_wrong} wrong/error rows"
+        ));
+    }
+    if cand_counts.proven < base_counts.proven {
+        gate_failures.push(format!(
+            "{label}: proven count regressed {} -> {}",
+            base_counts.proven, cand_counts.proven
+        ));
+    }
+    let inc_drop = base_counts.inc.saturating_sub(cand_counts.inc);
+    if inc_drop > max_inc_drop {
+        if max_inc_drop == 0 {
+            gate_failures.push(format!(
+                "{label}: incumbent count regressed {} -> {}",
+                base_counts.inc, cand_counts.inc
+            ));
+        } else {
+            gate_failures.push(format!(
+                "{label}: incumbent count regressed {} -> {} (drop {inc_drop} > max {max_inc_drop})",
+                base_counts.inc, cand_counts.inc
+            ));
+        }
+    }
+    if cand_counts.bnd < base_counts.bnd {
+        gate_failures.push(format!(
+            "{label}: bounded count regressed {} -> {}",
+            base_counts.bnd, cand_counts.bnd
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::diff;
+
+    fn row(name: &str, status: &str, verdict: &str, wall_ms: u128) -> crate::BenchRow {
+        crate::BenchRow {
+            id: crate::BenchIdentity {
+                suite: "netlib".to_owned(),
+                instance: name.to_owned(),
+                group: "netlib".to_owned(),
+                rows: 10,
+                cols: 10,
+            },
+            outcome: crate::BenchOutcome {
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: "-".to_owned(),
+                bound: "-".to_owned(),
+                published: "-".to_owned(),
+                check: "none".to_owned(),
+                detail: "-".to_owned(),
+            },
+            stats: crate::BenchStats {
+                work: 0,
+                nodes: 0,
+                pivots: 0,
+                wall_ms,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: false,
+                root_heur_pct: None,
+                root_lp_pct: None,
+                rel_gap: None,
+            },
+        }
+    }
+
+    #[test]
+    fn netlib_gate_tracks_common_exact_and_allows_unrepresentable_to_unsolved() {
+        let base = vec![
+            row("afiro", "optimal", "exact", 100),
+            row("ken-18", "unrepresentable", "unrepresentable", 500),
+        ];
+        let cand = vec![
+            row("afiro", "optimal", "exact", 50),
+            row("ken-18", "unsolved", "unsolved", 2000),
+        ];
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::Netlib).unwrap();
+        assert_eq!(summary.common_exact.count, 1);
+        assert_eq!(summary.common_exact.base_ms, 100);
+        assert_eq!(summary.common_exact.cand_ms, 50);
+        assert!(summary.findings.gate_failures.is_empty());
+    }
+
+    #[test]
+    fn netlib_gate_rejects_lost_exact_wrong_and_objective_flips() {
+        let mut opt = row("afiro", "optimal", "exact", 10);
+        opt.outcome.objective = "-464.753".to_owned();
+        let base = vec![opt];
+        let cand_lost = vec![row("afiro", "unsolved", "unsolved", 10)];
+        let summary_lost = diff::evaluate_diff(&base, &cand_lost, diff::Gate::Netlib).unwrap();
+        assert!(!summary_lost.findings.gate_failures.is_empty());
+
+        let cand_wrong = vec![row("afiro", "optimal", "wrong", 10)];
+        let summary_wrong = diff::evaluate_diff(&base, &cand_wrong, diff::Gate::Netlib).unwrap();
+        assert!(!summary_wrong.findings.gate_failures.is_empty());
+
+        let mut flip = row("afiro", "optimal", "exact", 10);
+        flip.outcome.objective = "-460.0".to_owned();
+        let cand_flip = vec![flip];
+        let summary_flip = diff::evaluate_diff(&base, &cand_flip, diff::Gate::Netlib).unwrap();
+        assert_eq!(summary_flip.findings.flips.len(), 1);
+        assert!(!summary_flip.findings.gate_failures.is_empty());
+    }
+
+    fn miplib_row(
+        name: &str,
+        status: &str,
+        verdict: &str,
+        obj: &str,
+        bnd: &str,
+        published: &str,
+        wall_ms: u128,
+    ) -> crate::BenchRow {
+        crate::BenchRow {
+            id: crate::BenchIdentity {
+                suite: "miplib".to_owned(),
+                instance: name.to_owned(),
+                group: "mixed".to_owned(),
+                rows: 100,
+                cols: 200,
+            },
+            outcome: crate::BenchOutcome {
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: obj.to_owned(),
+                bound: bnd.to_owned(),
+                published: published.to_owned(),
+                check: if obj == "-" { "none" } else { "met" }.to_owned(),
+                detail: "-".to_owned(),
+            },
+            stats: crate::BenchStats {
+                work: 1000,
+                nodes: 10,
+                pivots: 0,
+                wall_ms,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done: usize::from(matches!(status, "optimal" | "infeasible" | "unbounded")),
+                has_incumbent: obj != "-",
+                root_heur_pct: Some(10.0),
+                root_lp_pct: Some(25.0),
+                rel_gap: None,
+            },
+        }
+    }
+
+    #[test]
+    fn dual_primal_wl_and_gap_handle_minimise_maximise_and_tolerances() {
+        let base = vec![
+            // Minimise rational/sci: obj=100, bnd=80 -> gap = 0.2
+            miplib_row(
+                "m1",
+                "feasible",
+                "open",
+                "10000/100",
+                "8.0e1",
+                "opt:90",
+                100,
+            ),
+            // Minimise within tol (1e-6 * 100 = 1e-4): tie on both dual and primal
+            miplib_row("m2", "feasible", "open", "100", "90", "opt:95", 100),
+            // Minimise regression on dual & primal
+            miplib_row("m3", "feasible", "open", "100", "80", "opt:90", 100),
+            // Maximise (bnd > obj): obj=90, bnd=110 -> gap = 20/90 = 2/9
+            miplib_row("max1", "feasible", "open", "90", "110", "opt:100", 100),
+            // Maximise bound-only using published=opt:100 (bnd=120 > 100 => Maximise)
+            miplib_row("max2", "unknown", "open", "-", "120", "opt:100", 100),
+        ];
+        let cand = vec![
+            // m1: obj=95 (primal win), bnd=85 (dual win) -> gap = 10/95
+            miplib_row("m1", "feasible", "open", "95", "85", "opt:90", 90),
+            // m2: within 1e-6 tolerance -> tie
+            miplib_row(
+                "m2",
+                "feasible",
+                "open",
+                "100.00005",
+                "89.99995",
+                "opt:95",
+                100,
+            ),
+            // m3: obj=105 (primal loss), bnd=75 (dual loss) -> gap = 30/105
+            miplib_row("m3", "feasible", "open", "105", "75", "opt:90", 110),
+            // max1: obj=95 (primal win in max), bnd=105 (dual win in max) -> gap = 10/95
+            miplib_row("max1", "feasible", "open", "95", "105", "opt:100", 80),
+            // max2: bnd=115 < 120 (dual win in max)
+            miplib_row("max2", "unknown", "open", "-", "115", "opt:100", 80),
+        ];
+
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::None).unwrap();
+        assert_eq!(summary.dual_wl.common, 5);
+        assert_eq!(summary.dual_wl.wins, 3);
+        assert_eq!(summary.dual_wl.losses, 1);
+        assert_eq!(summary.dual_wl.ties(), 1);
+
+        assert_eq!(summary.primal_wl.common, 4);
+        assert_eq!(summary.primal_wl.wins, 2);
+        assert_eq!(summary.primal_wl.losses, 1);
+        assert_eq!(summary.primal_wl.ties(), 1);
+
+        assert_eq!(summary.gap.common, 4);
+        let base_gaps = [0.2_f64, 0.1, 0.2, 20.0 / 90.0];
+        let cand_gaps = [
+            10.0 / 95.0,
+            (100.00005 - 89.99995) / 100.00005,
+            30.0 / 105.0,
+            10.0 / 95.0,
+        ];
+        let expected_mean_base: f64 = base_gaps.iter().sum::<f64>() / 4.0;
+        let expected_mean_cand: f64 = cand_gaps.iter().sum::<f64>() / 4.0;
+        let expected_geo = (base_gaps
+            .iter()
+            .zip(cand_gaps.iter())
+            .map(|(b, c)| ((c + 0.01) / (b + 0.01)).ln())
+            .sum::<f64>()
+            / 4.0)
+            .exp();
+        assert!((summary.gap.mean_base_gap - expected_mean_base).abs() < 1e-12);
+        assert!((summary.gap.mean_cand_gap - expected_mean_cand).abs() < 1e-12);
+        assert!((summary.gap.geomean_gap_ratio - expected_geo).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multi_permutation_aggregation_handles_suffixes_and_duplicate_rows() {
+        let base = vec![
+            miplib_row(
+                "binkar10_1#p0",
+                "feasible",
+                "open",
+                "120",
+                "80",
+                "opt:100",
+                100,
+            ),
+            miplib_row(
+                "binkar10_1#p1",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                200,
+            ),
+            miplib_row("air05", "feasible", "open", "200", "150", "opt:180", 300),
+            miplib_row("air05", "unknown", "open", "-", "140", "opt:180", 500),
+        ];
+        let cand = vec![
+            miplib_row(
+                "binkar10_1#p0",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                80,
+            ),
+            miplib_row(
+                "binkar10_1#p1",
+                "optimal",
+                "pass",
+                "100",
+                "100",
+                "opt:100",
+                120,
+            ),
+            miplib_row("air05", "optimal", "pass", "180", "180", "opt:180", 200),
+            miplib_row("air05", "feasible", "open", "190", "160", "opt:180", 400),
+        ];
+
+        let summary = diff::evaluate_diff(&base, &cand, diff::Gate::None).unwrap();
+        assert_eq!(summary.paired, 4);
+        assert_eq!(summary.permutation_summary.len(), 2);
+
+        let air = summary.permutation_summary.first().unwrap();
+        assert_eq!(air.instance, "air05");
+        assert_eq!(air.count, 2);
+        assert_eq!(air.base_proven, 0);
+        assert_eq!(air.cand_proven, 1);
+        assert_eq!(air.base_inc, 1);
+        assert_eq!(air.cand_inc, 2);
+        assert_eq!(air.base_bnd, 2);
+        assert_eq!(air.cand_bnd, 2);
+        assert!((air.base_mean_wall_ms - 400.0).abs() < 1e-9);
+        assert!((air.cand_mean_wall_ms - 300.0).abs() < 1e-9);
+        assert!((air.base_mean_gap.unwrap() - 0.25).abs() < 1e-9);
+        assert!((air.cand_mean_gap.unwrap() - (30.0 / 190.0) / 2.0).abs() < 1e-9);
+
+        let bink = summary.permutation_summary.get(1).unwrap();
+        assert_eq!(bink.instance, "binkar10_1");
+        assert_eq!(bink.count, 2);
+        assert_eq!(bink.base_proven, 1);
+        assert_eq!(bink.cand_proven, 2);
+        assert!((bink.base_mean_wall_ms - 150.0).abs() < 1e-9);
+        assert!((bink.cand_mean_wall_ms - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn miplib_gate_respects_max_inc_drop_and_backwards_compatibility() {
+        let base = vec![
+            miplib_row("a", "feasible", "open", "110", "90", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "110", "90", "opt:100", 100),
+        ];
+        let cand_drop_1 = vec![
+            miplib_row("a", "unknown", "open", "-", "90", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "110", "90", "opt:100", 100),
+        ];
+        let cand_drop_2 = vec![
+            miplib_row("a", "unknown", "open", "-", "90", "opt:100", 100),
+            miplib_row("b", "unknown", "open", "-", "90", "opt:100", 100),
+        ];
+
+        assert!(
+            !diff::evaluate_diff(&base, &cand_drop_1, diff::Gate::Miplib)
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+        assert!(
+            diff::evaluate_diff(
+                &base,
+                &cand_drop_1,
+                diff::Gate::MiplibWithIncDrop { max_inc_drop: 1 },
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
+        assert!(
+            !diff::evaluate_diff(
+                &base,
+                &cand_drop_2,
+                diff::Gate::MiplibWithIncDrop { max_inc_drop: 1 },
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn panel_gate_enforces_hard_checks_and_compensating_criteria() {
+        let base = vec![
+            miplib_row("a", "feasible", "open", "120", "80", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "120", "80", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "120", "80", "opt:100", 100),
+        ];
+
+        // Case 1: 1 inc dropped, proven strictly increased (0 -> 1) => PASS
+        let cand_proven_up = vec![
+            miplib_row("a", "unknown", "open", "-", "80", "opt:100", 100),
+            miplib_row("b", "optimal", "pass", "100", "100", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "120", "80", "opt:100", 100),
+        ];
+        assert!(
+            diff::evaluate_diff(
+                &base,
+                &cand_proven_up,
+                diff::Gate::Panel { max_inc_drop: 1 }
+            )
+            .unwrap()
+            .findings
+            .gate_failures
+            .is_empty()
+        );
+
+        // Case 2: 1 inc dropped, proven unchanged, dual_wl wins > losses AND geomean_gap_ratio < 0.99 => PASS
+        let cand_dual_gap = vec![
+            miplib_row("a", "unknown", "open", "-", "85", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "110", "95", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "110", "95", "opt:100", 100),
+        ];
+        let res_ok =
+            diff::evaluate_diff(&base, &cand_dual_gap, diff::Gate::Panel { max_inc_drop: 1 })
+                .unwrap();
+        assert!(res_ok.dual_wl.wins > res_ok.dual_wl.losses);
+        assert!(res_ok.gap.geomean_gap_ratio < 0.99);
+        assert!(res_ok.findings.gate_failures.is_empty());
+
+        // Case 3: 1 inc dropped, proven unchanged, geomean_gap_ratio < 0.99, but dual_wl ties (wins == losses) => FAIL
+        let cand_no_dual = vec![
+            miplib_row("a", "unknown", "open", "-", "80", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "105", "80", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "105", "80", "opt:100", 100),
+        ];
+        assert!(
+            !diff::evaluate_diff(&base, &cand_no_dual, diff::Gate::Panel { max_inc_drop: 1 })
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+
+        // Case 4: 1 inc dropped, dual_wl wins > losses, but geomean_gap_ratio >= 0.99 => FAIL
+        let cand_no_gap = vec![
+            miplib_row("a", "unknown", "open", "-", "81", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "120", "80", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "120", "80", "opt:100", 100),
+        ];
+        assert!(
+            !diff::evaluate_diff(&base, &cand_no_gap, diff::Gate::Panel { max_inc_drop: 1 })
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+
+        // Case 5: bnd dropped even with proven increased => FAIL
+        let cand_bnd_drop = vec![
+            miplib_row("a", "unknown", "open", "-", "-", "opt:100", 100),
+            miplib_row("b", "optimal", "pass", "100", "100", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "120", "80", "opt:100", 100),
+        ];
+        assert!(
+            !diff::evaluate_diff(&base, &cand_bnd_drop, diff::Gate::Panel { max_inc_drop: 1 })
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+
+        // Case 6: wrong > 0 => FAIL
+        let cand_wrong = vec![
+            miplib_row("a", "optimal", "wrong", "100", "100", "opt:100", 100),
+            miplib_row("b", "feasible", "open", "120", "80", "opt:100", 100),
+            miplib_row("c", "feasible", "open", "120", "80", "opt:100", 100),
+        ];
+        assert!(
+            !diff::evaluate_diff(&base, &cand_wrong, diff::Gate::Panel { max_inc_drop: 1 })
+                .unwrap()
+                .findings
+                .gate_failures
+                .is_empty()
+        );
+    }
+
+    fn low_budget_row(
+        name: &str,
+        status: &str,
+        verdict: &str,
+        work: u64,
+        levels_done: usize,
+        has_incumbent: bool,
+        rel_gap: Option<f64>,
+    ) -> crate::BenchRow {
+        crate::BenchRow {
+            id: crate::BenchIdentity {
+                suite: "multilevel".to_owned(),
+                instance: name.to_owned(),
+                group: "block_assign_part".to_owned(),
+                rows: 200,
+                cols: 500,
+            },
+            outcome: crate::BenchOutcome {
+                status: status.to_owned(),
+                verdict: verdict.to_owned(),
+                objective: if has_incumbent { "100" } else { "-" }.to_owned(),
+                bound: if rel_gap.is_some() { "80" } else { "-" }.to_owned(),
+                published: "levels:3".to_owned(),
+                check: if has_incumbent { "met" } else { "none" }.to_owned(),
+                detail: format!("levels={levels_done}/3"),
+            },
+            stats: crate::BenchStats {
+                work,
+                nodes: 12,
+                pivots: 0,
+                wall_ms: 40,
+            },
+            anytime: crate::BenchAnytime {
+                levels_done,
+                has_incumbent,
+                root_heur_pct: Some(12.0),
+                root_lp_pct: Some(20.0),
+                rel_gap,
+            },
+        }
+    }
+
+    #[test]
+    fn low_budget_gate_aggregates_across_permutations_and_rejects_regressions() {
+        let base = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+
+        // Single-seed incumbent flip compensated by another permutation/instance => PASS.
+        let cand_smooth = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 1, true, Some(0.18)),
+            low_budget_row(
+                "instA#p1",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.22),
+            ),
+            low_budget_row("instB#p0", "feasible", "open", 500_000, 2, true, Some(0.10)),
+        ];
+        let ok = diff::evaluate_diff(&base, &cand_smooth, diff::Gate::LowBudget).unwrap();
+        assert!(ok.findings.gate_failures.is_empty());
+
+        // Aggregate drop in levels_done => FAIL.
+        let cand_lvl_drop = vec![
+            low_budget_row("instA#p0", "feasible", "open", 500_000, 0, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let lvl_fail = diff::evaluate_diff(&base, &cand_lvl_drop, diff::Gate::LowBudget).unwrap();
+        assert!(!lvl_fail.findings.gate_failures.is_empty());
+
+        // Aggregate drop in has_incumbent => FAIL.
+        let cand_inc_drop = vec![
+            low_budget_row(
+                "instA#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.20),
+            ),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let inc_fail = diff::evaluate_diff(&base, &cand_inc_drop, diff::Gate::LowBudget).unwrap();
+        assert!(!inc_fail.findings.gate_failures.is_empty());
+
+        // Timeout => FAIL.
+        let cand_timeout = vec![
+            low_budget_row(
+                "instA#p0",
+                "timeout",
+                "timeout",
+                500_000,
+                1,
+                true,
+                Some(0.20),
+            ),
+            low_budget_row("instA#p1", "feasible", "open", 500_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                500_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let to_fail = diff::evaluate_diff(&base, &cand_timeout, diff::Gate::LowBudget).unwrap();
+        assert!(!to_fail.findings.gate_failures.is_empty());
+
+        // Aggregate work regression without compensating progress => FAIL.
+        let cand_slow = vec![
+            low_budget_row("instA#p0", "feasible", "open", 650_000, 1, true, Some(0.20)),
+            low_budget_row("instA#p1", "feasible", "open", 650_000, 1, true, Some(0.20)),
+            low_budget_row(
+                "instB#p0",
+                "feasible",
+                "open",
+                650_000,
+                1,
+                false,
+                Some(0.30),
+            ),
+        ];
+        let slow_fail = diff::evaluate_diff(&base, &cand_slow, diff::Gate::LowBudget).unwrap();
+        assert!(!slow_fail.findings.gate_failures.is_empty());
+    }
+}

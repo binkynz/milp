@@ -236,12 +236,15 @@ fn solve_check_and_verify_roundtrip_on_plain_and_gzipped_mps() {
     ]);
     assert!(!ver_bad.status.success());
 
-    // 7. Solve MILP in relaxed `--mode lp`
+    // 7. Solve MILP in relaxed `--mode lp` and check with `--relaxed` vs integral check
+    let rel_sol_path = dir.join("relaxed.sol");
     let relaxed = run_milp(&[
         "solve",
         mip_gz_path.to_str().unwrap(),
         "--mode",
         "lp",
+        "--solution",
+        rel_sol_path.to_str().unwrap(),
         "--json",
     ]);
     assert!(relaxed.status.success());
@@ -250,6 +253,29 @@ fn solve_check_and_verify_roundtrip_on_plain_and_gzipped_mps() {
     assert_eq!(rel_val.get("mode"), Some(&serde_json::json!("lp")));
     assert_eq!(rel_val.get("status"), Some(&serde_json::json!("optimal")));
     assert_eq!(rel_val.get("objective"), Some(&serde_json::json!("28/3")));
+
+    let chk_rel_strict = run_milp(&[
+        "check",
+        mip_gz_path.to_str().unwrap(),
+        rel_sol_path.to_str().unwrap(),
+    ]);
+    assert!(!chk_rel_strict.status.success());
+
+    let chk_rel_ok = run_milp(&[
+        "check",
+        mip_gz_path.to_str().unwrap(),
+        rel_sol_path.to_str().unwrap(),
+        "--relaxed",
+        "--json",
+    ]);
+    assert!(chk_rel_ok.status.success());
+    let chk_rel_val: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(chk_rel_ok.stdout).unwrap()).unwrap();
+    assert_eq!(chk_rel_val.get("valid"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        chk_rel_val.get("objective"),
+        Some(&serde_json::json!("28/3"))
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -402,6 +428,105 @@ ENDATA
     assert_eq!(milp_json.get("mode"), Some(&serde_json::json!("milp")));
     assert_eq!(milp_json.get("status"), Some(&serde_json::json!("optimal")));
     assert_eq!(milp_json.get("objective"), Some(&serde_json::json!("8")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn solve_reports_infeasible_unbounded_and_check_rejects_mismatches() {
+    let dir = temp_dir("outcomes_and_check_errors");
+
+    let inf_mps = "\
+NAME          INFEAS
+ROWS
+ N  OBJ
+ G  R1
+ L  R2
+COLUMNS
+    X         OBJ       1
+    X         R1        1
+    X         R2        1
+RHS
+    RHS1      R1        5
+    RHS1      R2        2
+BOUNDS
+ LO BND       X         0
+ UP BND       X         10
+ENDATA
+";
+    let inf_path = dir.join("inf.mps");
+    fs::write(&inf_path, inf_mps).unwrap();
+    let inf_out = run_milp(&["solve", inf_path.to_str().unwrap(), "--json"]);
+    assert!(inf_out.status.success());
+    let inf_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(inf_out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        inf_json.get("status"),
+        Some(&serde_json::json!("infeasible"))
+    );
+
+    let unb_mps = "\
+NAME          UNBND
+OBJSENSE
+ MAX
+ROWS
+ N  OBJ
+ G  R1
+COLUMNS
+    X         OBJ       1
+    X         R1        1
+RHS
+    RHS1      R1        1
+BOUNDS
+ LO BND       X         0
+ PL BND       X
+ENDATA
+";
+    let unb_path = dir.join("unb.mps");
+    fs::write(&unb_path, unb_mps).unwrap();
+    let unb_out = run_milp(&["solve", unb_path.to_str().unwrap(), "--json"]);
+    assert!(unb_out.status.success());
+    let unb_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(unb_out.stdout).unwrap()).unwrap();
+    assert_eq!(
+        unb_json.get("status"),
+        Some(&serde_json::json!("unbounded"))
+    );
+
+    // Check rejects unknown nonzero variable and mismatched claimed objective.
+    let lp_path = dir.join("lp.mps");
+    fs::write(&lp_path, SAMPLE_LP_MPS).unwrap();
+    let unknown_var_sol = dir.join("unknown_var.sol");
+    fs::write(&unknown_var_sol, "=obj= 8\nX 0\nY 4\nZ 1\n").unwrap();
+    let chk_unknown = run_milp(&[
+        "check",
+        lp_path.to_str().unwrap(),
+        unknown_var_sol.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!chk_unknown.status.success());
+    let chk_unknown_val: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(chk_unknown.stdout).unwrap()).unwrap();
+    assert_eq!(
+        chk_unknown_val.get("valid"),
+        Some(&serde_json::json!(false))
+    );
+
+    let wrong_obj_sol = dir.join("wrong_obj.sol");
+    fs::write(&wrong_obj_sol, "=obj= 99\nX 0\nY 4\n").unwrap();
+    let chk_wrong_obj = run_milp(&[
+        "check",
+        lp_path.to_str().unwrap(),
+        wrong_obj_sol.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!chk_wrong_obj.status.success());
+    let chk_wrong_obj_val: serde_json::Value =
+        serde_json::from_str(&String::from_utf8(chk_wrong_obj.stdout).unwrap()).unwrap();
+    assert_eq!(
+        chk_wrong_obj_val.get("valid"),
+        Some(&serde_json::json!(false))
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

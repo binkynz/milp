@@ -1,67 +1,69 @@
-//! Validated integer variable bounds, constraint ranges, and indicator linear ranges.
+//! Range and interval adapters mapping idiomatic Rust ranges onto exact model bounds.
 
-use thiserror::Error;
+use std::ops::{Bound, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
 
-use milp_core::domain;
+use milp_core::problem::scalar as core_scalar;
+use milp_exact::number;
 
-use crate::exact;
+use crate::{exact, model};
 
-/// Error returned when constructing invalid [`Bounds`] or [`Range`] values.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum BoundsError {
-    /// Lower bound exceeded upper bound.
-    #[error("invalid bounds: lower {lower} exceeds upper {upper}")]
-    Crossed {
-        /// Lower bound.
-        lower: i64,
-        /// Upper bound.
-        upper: i64,
-    },
-    /// Fractional lower bound exceeded upper bound.
-    #[error("invalid bounds: lower bound exceeds upper bound")]
-    CrossedRange,
-    /// Finite bound exceeded `Bounds::MIN..=Bounds::MAX`.
-    #[error("bound {bound} exceeds the exact engine limit")]
-    LimitExceeded {
-        /// Out-of-range bound value.
-        bound: i64,
-    },
+/// Exact finite or unbounded endpoints extracted from a variable domain specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawVarBounds {
+    pub(crate) lower: Option<exact::Rational>,
+    pub(crate) upper: Option<exact::Rational>,
 }
 
-/// Validated finite or half-infinite variable bounds over any [`exact::Scalar`] (`i64`,
-/// [`exact::Rational`], or [`exact::Decimal`]).
+impl RawVarBounds {
+    pub(crate) fn from_pair(
+        (lower, upper): (Option<exact::Rational>, Option<exact::Rational>),
+    ) -> Self {
+        Self { lower, upper }
+    }
+}
+
+/// Validated variable interval `(lower, upper)` over an exact numeric boundary type `T`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Bounds<T = i64> {
     lower: Option<T>,
     upper: Option<T>,
 }
 
-impl Bounds<i64> {
-    /// Minimum representable finite integer variable bound.
-    pub const MIN: i64 = -domain::BOUND_LIMIT;
-    /// Maximum representable finite integer variable bound.
-    pub const MAX: i64 = domain::BOUND_LIMIT;
+impl<T> Bounds<T> {
+    /// Constructs a validated interval `[lower, upper]` (`None` encodes free/unbounded).
+    pub fn new(lower: Option<T>, upper: Option<T>) -> Result<Self, model::BuildError>
+    where
+        T: PartialOrd,
+    {
+        if let (Some(lo), Some(hi)) = (&lower, &upper)
+            && lo > hi
+        {
+            return Err(model::BuildError::EmptyBounds);
+        }
 
-    /// Binary variable bounds `[0, 1]`.
-    #[must_use]
-    pub const fn binary() -> Self {
+        Ok(Self { lower, upper })
+    }
+
+    /// Bounded interval `[lower, upper]`.
+    pub fn between(lower: T, upper: T) -> Result<Self, model::BuildError>
+    where
+        T: PartialOrd,
+    {
+        Self::new(Some(lower), Some(upper))
+    }
+
+    /// Fixed singleton `[value, value]`.
+    pub fn fixed(value: T) -> Self
+    where
+        T: Clone,
+    {
         Self {
-            lower: Some(0),
-            upper: Some(1),
+            lower: Some(value.clone()),
+            upper: Some(value),
         }
     }
 
-    /// Non-negative bounds `[0, +infinity)`.
-    #[must_use]
-    pub const fn nonnegative() -> Self {
-        Self {
-            lower: Some(0),
-            upper: None,
-        }
-    }
-
-    /// Unbounded free variable `(-infinity, +infinity)`.
+    /// Unbounded interval `(-∞, +∞)`.
     #[must_use]
     pub const fn free() -> Self {
         Self {
@@ -69,238 +71,502 @@ impl Bounds<i64> {
             upper: None,
         }
     }
-}
 
-impl<T: exact::Scalar> Bounds<T> {
-    /// Constructs validated bounds from optional lower and upper endpoints.
-    ///
-    /// Fails if an `i64` endpoint lies outside `Bounds::MIN..=Bounds::MAX`, or if `lower > upper`.
-    pub fn new(lower: Option<T>, upper: Option<T>) -> Result<Self, BoundsError> {
-        let lo_val = lower.clone().map(exact::into_scalar_value);
-        let hi_val = upper.clone().map(exact::into_scalar_value);
-        match (lo_val, hi_val) {
-            (None, None) => {}
-            (Some(exact::ScalarValue::Int(lo)), None) => {
-                if !(Bounds::MIN..=Bounds::MAX).contains(&lo) {
-                    return Err(BoundsError::LimitExceeded { bound: lo });
-                }
-            }
-            (None, Some(exact::ScalarValue::Int(hi))) => {
-                if !(Bounds::MIN..=Bounds::MAX).contains(&hi) {
-                    return Err(BoundsError::LimitExceeded { bound: hi });
-                }
-            }
-            (Some(exact::ScalarValue::Int(lo)), Some(exact::ScalarValue::Int(hi))) => {
-                if !(Bounds::MIN..=Bounds::MAX).contains(&lo) {
-                    return Err(BoundsError::LimitExceeded { bound: lo });
-                }
-                if !(Bounds::MIN..=Bounds::MAX).contains(&hi) {
-                    return Err(BoundsError::LimitExceeded { bound: hi });
-                }
-                if lo > hi {
-                    return Err(BoundsError::Crossed {
-                        lower: lo,
-                        upper: hi,
-                    });
-                }
-            }
-            (Some(lo), Some(hi)) => {
-                if lo.into_rational() > hi.into_rational() {
-                    return Err(BoundsError::CrossedRange);
-                }
-            }
-            _ => {}
+    /// Lower-bounded interval `[lower, +∞)`.
+    #[must_use]
+    pub const fn at_least(lower: T) -> Self {
+        Self {
+            lower: Some(lower),
+            upper: None,
         }
-
-        Ok(Self { lower, upper })
     }
 
-    /// Constructs closed finite bounds `[lower, upper]`.
-    pub fn between(lower: T, upper: T) -> Result<Self, BoundsError> {
-        Self::new(Some(lower), Some(upper))
-    }
-
-    /// Constructs lower-bounded `[lower, +infinity)`.
-    pub fn at_least(lower: T) -> Result<Self, BoundsError> {
-        Self::new(Some(lower), None)
-    }
-
-    /// Constructs upper-bounded `(-infinity, upper]`.
-    pub fn at_most(upper: T) -> Result<Self, BoundsError> {
-        Self::new(None, Some(upper))
-    }
-
-    /// Constructs fixed bounds `[value, value]`.
-    pub fn fixed(value: T) -> Result<Self, BoundsError> {
-        Self::new(Some(value.clone()), Some(value))
-    }
-}
-
-impl<T: Clone> Bounds<T> {
-    /// Returns the finite lower bound, if any.
+    /// Upper-bounded interval `(-∞, upper]`.
     #[must_use]
-    pub fn lower(&self) -> Option<T> {
-        self.lower.clone()
+    pub const fn at_most(upper: T) -> Self {
+        Self {
+            lower: None,
+            upper: Some(upper),
+        }
     }
 
-    /// Returns the finite upper bound, if any.
+    /// Non-negative interval `[0, +∞)`.
     #[must_use]
-    pub fn upper(&self) -> Option<T> {
-        self.upper.clone()
+    pub fn nonnegative() -> Self
+    where
+        T: exact::Scalar,
+    {
+        Self {
+            lower: Some(exact::zero_scalar()),
+            upper: None,
+        }
     }
-}
 
-impl<T> Bounds<T> {
-    /// Returns a reference to the finite lower bound, if any.
+    /// Returns a reference to the inclusive lower bound, if any.
     #[must_use]
     pub const fn lower_ref(&self) -> Option<&T> {
         self.lower.as_ref()
     }
 
-    /// Returns a reference to the finite upper bound, if any.
+    /// Returns a reference to the inclusive upper bound, if any.
     #[must_use]
     pub const fn upper_ref(&self) -> Option<&T> {
         self.upper.as_ref()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum RangeKind {
-    AtMost(i64),
-    AtLeast(i64),
-    Equal(i64),
-    Between { lower: i64, upper: i64 },
-}
+impl Bounds<i64> {
+    /// Binary domain `[0, 1]`.
+    pub const BINARY: Self = Self {
+        lower: Some(0),
+        upper: Some(1),
+    };
 
-/// Validated exact integer row range (`lower <= upper`, with at least one finite side).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Range {
-    kind: RangeKind,
-}
-
-impl Range {
-    /// Upper-bounded range `(-infinity, upper]`.
-    #[must_use]
-    pub const fn at_most(upper: i64) -> Self {
-        Self {
-            kind: RangeKind::AtMost(upper),
-        }
-    }
-
-    /// Lower-bounded range `[lower, +infinity)`.
-    #[must_use]
-    pub const fn at_least(lower: i64) -> Self {
-        Self {
-            kind: RangeKind::AtLeast(lower),
-        }
-    }
-
-    /// Equality range `[value, value]`.
-    #[must_use]
-    pub const fn equal(value: i64) -> Self {
-        Self {
-            kind: RangeKind::Equal(value),
-        }
-    }
-
-    /// Two-sided range `[lower, upper]`. Fails with [`BoundsError::Crossed`] if `lower > upper`.
-    pub const fn between(lower: i64, upper: i64) -> Result<Self, BoundsError> {
-        if lower > upper {
-            return Err(BoundsError::Crossed { lower, upper });
-        }
-        if lower == upper {
-            return Ok(Self::equal(lower));
-        }
-
-        Ok(Self {
-            kind: RangeKind::Between { lower, upper },
-        })
-    }
-
-    /// Returns the finite lower bound of the range, if any.
+    /// Returns the inclusive `i64` lower bound, if bounded below.
     #[must_use]
     pub const fn lower(self) -> Option<i64> {
-        match self.kind {
-            RangeKind::AtMost(_) => None,
-            RangeKind::AtLeast(lo)
-            | RangeKind::Equal(lo)
-            | RangeKind::Between { lower: lo, .. } => Some(lo),
-        }
+        self.lower
     }
 
-    /// Returns the finite upper bound of the range, if any.
+    /// Returns the inclusive `i64` upper bound, if bounded above.
     #[must_use]
     pub const fn upper(self) -> Option<i64> {
-        match self.kind {
-            RangeKind::AtLeast(_) => None,
-            RangeKind::AtMost(hi) | RangeKind::Equal(hi) | RangeKind::Between { upper: hi, .. } => {
-                Some(hi)
+        self.upper
+    }
+}
+
+/// Sealed trait accepted by [`model::Model::int_var`] (`0..=10`, `0..10`, `0..`, `..=10`, `..`, [`Bounds<i64>`]).
+pub trait IntBounds: sealed_int::Sealed {}
+
+mod sealed_int {
+    use std::ops::{Bound, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
+
+    use crate::{exact, model};
+
+    pub type RawPair = (Option<exact::Rational>, Option<exact::Rational>);
+
+    pub trait Sealed {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError>;
+    }
+
+    fn int_range_pair(start: Bound<&i64>, end: Bound<&i64>) -> Result<RawPair, model::BuildError> {
+        let lower = match start {
+            Bound::Included(&v) => Some(exact::Rational::from_i64(v)),
+            Bound::Excluded(&v) => {
+                let next = v.checked_add(1).ok_or(model::BuildError::Overflow)?;
+                Some(exact::Rational::from_i64(next))
             }
+            Bound::Unbounded => None,
+        };
+        let upper = match end {
+            Bound::Included(&v) => Some(exact::Rational::from_i64(v)),
+            Bound::Excluded(&v) => {
+                let prev = v.checked_sub(1).ok_or(model::BuildError::Overflow)?;
+                Some(exact::Rational::from_i64(prev))
+            }
+            Bound::Unbounded => None,
+        };
+        if let (Some(lo), Some(hi)) = (&lower, &upper)
+            && lo > hi
+        {
+            return Err(model::BuildError::EmptyBounds);
+        }
+
+        Ok((lower, upper))
+    }
+
+    impl Sealed for RangeFull {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, None))
         }
     }
 
-    pub(crate) const fn to_domain(self) -> Option<domain::Range> {
-        match self.kind {
-            RangeKind::AtMost(hi) => Some(domain::Range::AtMost(hi)),
-            RangeKind::AtLeast(lo) => Some(domain::Range::AtLeast(lo)),
-            RangeKind::Equal(v) => Some(domain::Range::Equal(v)),
-            RangeKind::Between { lower, upper } => match domain::Range::between(lower, upper) {
-                Ok(r) => Some(r),
-                Err(_) => None,
-            },
+    impl Sealed for RangeInclusive<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(Bound::Included(self.start()), Bound::Included(self.end()))
+        }
+    }
+
+    impl Sealed for Range<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(Bound::Included(&self.start), Bound::Excluded(&self.end))
+        }
+    }
+
+    impl Sealed for RangeFrom<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(Bound::Included(&self.start), Bound::Unbounded)
+        }
+    }
+
+    impl Sealed for RangeToInclusive<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(Bound::Unbounded, Bound::Included(&self.end))
+        }
+    }
+
+    impl Sealed for RangeTo<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(Bound::Unbounded, Bound::Excluded(&self.end))
+        }
+    }
+
+    impl Sealed for (Bound<i64>, Bound<i64>) {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            int_range_pair(self.0.as_ref(), self.1.as_ref())
+        }
+    }
+
+    impl Sealed for super::Bounds<i64> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((
+                self.lower.map(exact::Rational::from_i64),
+                self.upper.map(exact::Rational::from_i64),
+            ))
+        }
+    }
+
+    impl Sealed for super::Bounds<exact::Rational> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((self.lower, self.upper))
+        }
+    }
+
+    impl Sealed for super::Bounds<exact::Decimal> {
+        fn into_raw_int_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((
+                self.lower.as_ref().map(exact::Rational::from_decimal),
+                self.upper.as_ref().map(exact::Rational::from_decimal),
+            ))
         }
     }
 }
 
-/// Relational constraint kind and right-hand side(s) passed to [`crate::model::Builder::add_indicator`]
-/// over any [`exact::Scalar`] (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum LinearRange<T> {
-    /// Upper-bounded inequality `sum(a_i * x_i) <= rhs`.
-    Le(T),
-    /// Lower-bounded inequality `sum(a_i * x_i) >= rhs`.
-    Ge(T),
-    /// Equality constraint `sum(a_i * x_i) == rhs`.
-    Eq(T),
-    /// Two-sided range `lower <= sum(a_i * x_i) <= upper`.
-    Range {
-        /// Inclusive lower bound.
-        lower: T,
-        /// Inclusive upper bound.
-        upper: T,
-    },
+impl IntBounds for RangeFull {}
+impl IntBounds for RangeInclusive<i64> {}
+impl IntBounds for Range<i64> {}
+impl IntBounds for RangeFrom<i64> {}
+impl IntBounds for RangeToInclusive<i64> {}
+impl IntBounds for RangeTo<i64> {}
+impl IntBounds for (Bound<i64>, Bound<i64>) {}
+impl IntBounds for Bounds<i64> {}
+impl IntBounds for Bounds<exact::Rational> {}
+impl IntBounds for Bounds<exact::Decimal> {}
+
+/// Sealed trait accepted by [`model::Model::real_var`] (`0.0..=10.0`, `0.0..`, `0..=10`, `..`,
+/// exact [`exact::Rational`] / [`exact::Decimal`] ranges, or [`Bounds`]).
+pub trait RealBounds: sealed_real::Sealed {}
+
+mod sealed_real {
+    use std::ops::{Bound, RangeFrom, RangeFull, RangeInclusive, RangeToInclusive};
+
+    use crate::{exact, model};
+
+    pub type RawPair = (Option<exact::Rational>, Option<exact::Rational>);
+
+    pub trait Sealed {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError>;
+    }
+
+    fn checked_order(
+        lower: Option<exact::Rational>,
+        upper: Option<exact::Rational>,
+    ) -> Result<RawPair, model::BuildError> {
+        if let (Some(lo), Some(hi)) = (&lower, &upper)
+            && lo > hi
+        {
+            return Err(model::BuildError::EmptyBounds);
+        }
+
+        Ok((lower, upper))
+    }
+
+    fn f64_to_rat(value: f64) -> Result<exact::Rational, model::BuildError> {
+        exact::Rational::from_f64_literal(value).map_err(|_| model::BuildError::NonFiniteFloat)
+    }
+
+    impl Sealed for RangeFull {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, None))
+        }
+    }
+
+    impl Sealed for RangeInclusive<i64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            checked_order(
+                Some(exact::Rational::from_i64(*self.start())),
+                Some(exact::Rational::from_i64(*self.end())),
+            )
+        }
+    }
+
+    impl Sealed for RangeFrom<i64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(exact::Rational::from_i64(self.start)), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<i64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(exact::Rational::from_i64(self.end))))
+        }
+    }
+
+    impl Sealed for RangeInclusive<f64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            checked_order(
+                Some(f64_to_rat(*self.start())?),
+                Some(f64_to_rat(*self.end())?),
+            )
+        }
+    }
+
+    impl Sealed for RangeFrom<f64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(f64_to_rat(self.start)?), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<f64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(f64_to_rat(self.end)?)))
+        }
+    }
+
+    impl Sealed for RangeInclusive<exact::Rational> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            let (start, end) = self.into_inner();
+            checked_order(Some(start), Some(end))
+        }
+    }
+
+    impl Sealed for RangeFrom<exact::Rational> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(self.start), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<exact::Rational> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(self.end)))
+        }
+    }
+
+    impl Sealed for RangeInclusive<exact::Decimal> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            let (start, end) = self.into_inner();
+            checked_order(Some(start.to_rational()), Some(end.to_rational()))
+        }
+    }
+
+    impl Sealed for RangeFrom<exact::Decimal> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(self.start.to_rational()), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<exact::Decimal> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(self.end.to_rational())))
+        }
+    }
+
+    impl Sealed for (Bound<f64>, Bound<f64>) {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            let lower = match self.0 {
+                Bound::Included(v) => Some(f64_to_rat(v)?),
+                Bound::Excluded(_) => return Err(model::BuildError::OpenContinuousBound),
+                Bound::Unbounded => None,
+            };
+            let upper = match self.1 {
+                Bound::Included(v) => Some(f64_to_rat(v)?),
+                Bound::Excluded(_) => return Err(model::BuildError::OpenContinuousBound),
+                Bound::Unbounded => None,
+            };
+
+            checked_order(lower, upper)
+        }
+    }
+
+    impl Sealed for super::Bounds<i64> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((
+                self.lower.map(exact::Rational::from_i64),
+                self.upper.map(exact::Rational::from_i64),
+            ))
+        }
+    }
+
+    impl Sealed for super::Bounds<exact::Rational> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((self.lower, self.upper))
+        }
+    }
+
+    impl Sealed for super::Bounds<exact::Decimal> {
+        fn into_raw_real_bounds(self) -> Result<RawPair, model::BuildError> {
+            Ok((
+                self.lower.as_ref().map(exact::Rational::from_decimal),
+                self.upper.as_ref().map(exact::Rational::from_decimal),
+            ))
+        }
+    }
 }
 
-impl<T> LinearRange<T> {
-    /// Constructs an upper-bounded inequality `sum(a_i * x_i) <= upper`.
-    #[must_use]
-    pub const fn le(upper: T) -> Self {
-        Self::Le(upper)
+impl RealBounds for RangeFull {}
+impl RealBounds for RangeInclusive<i64> {}
+impl RealBounds for RangeFrom<i64> {}
+impl RealBounds for RangeToInclusive<i64> {}
+impl RealBounds for RangeInclusive<f64> {}
+impl RealBounds for RangeFrom<f64> {}
+impl RealBounds for RangeToInclusive<f64> {}
+impl RealBounds for RangeInclusive<exact::Rational> {}
+impl RealBounds for RangeFrom<exact::Rational> {}
+impl RealBounds for RangeToInclusive<exact::Rational> {}
+impl RealBounds for RangeInclusive<exact::Decimal> {}
+impl RealBounds for RangeFrom<exact::Decimal> {}
+impl RealBounds for RangeToInclusive<exact::Decimal> {}
+impl RealBounds for (Bound<f64>, Bound<f64>) {}
+impl RealBounds for Bounds<i64> {}
+impl RealBounds for Bounds<exact::Rational> {}
+impl RealBounds for Bounds<exact::Decimal> {}
+
+/// Sealed trait accepted by [`model::LinearExpr::between`] / [`model::range`] (`0..=10`, `0.0..=5.0`,
+/// `..=14`, `3..`, etc.).
+pub trait ConstraintRange: sealed_range::Sealed {}
+
+mod sealed_range {
+    use std::ops::{RangeFrom, RangeInclusive, RangeToInclusive};
+
+    use crate::{exact, model};
+
+    pub type RawPair = (Option<exact::Rational>, Option<exact::Rational>);
+
+    pub trait Sealed {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError>;
     }
 
-    /// Constructs a lower-bounded inequality `sum(a_i * x_i) >= lower`.
-    #[must_use]
-    pub const fn ge(lower: T) -> Self {
-        Self::Ge(lower)
+    fn checked_order(
+        lower: Option<exact::Rational>,
+        upper: Option<exact::Rational>,
+    ) -> Result<RawPair, model::BuildError> {
+        if let (Some(lo), Some(hi)) = (&lower, &upper)
+            && lo > hi
+        {
+            return Err(model::BuildError::EmptyBounds);
+        }
+
+        Ok((lower, upper))
     }
 
-    /// Constructs an equality constraint `sum(a_i * x_i) == value`.
-    #[must_use]
-    pub const fn eq(value: T) -> Self {
-        Self::Eq(value)
+    fn f64_to_rat(value: f64) -> Result<exact::Rational, model::BuildError> {
+        exact::Rational::from_f64_literal(value).map_err(|_| model::BuildError::NonFiniteFloat)
     }
 
-    /// Constructs a two-sided range `lower <= sum(a_i * x_i) <= upper`, rejecting `lower > upper`
-    /// with [`exact::ScalingError::CrossedRange`].
-    pub fn between(lower: T, upper: T) -> Result<Self, exact::ScalingError>
-    where
-        T: PartialOrd,
+    impl Sealed for RangeInclusive<i64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            checked_order(
+                Some(exact::Rational::from_i64(*self.start())),
+                Some(exact::Rational::from_i64(*self.end())),
+            )
+        }
+    }
+
+    impl Sealed for RangeFrom<i64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(exact::Rational::from_i64(self.start)), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<i64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(exact::Rational::from_i64(self.end))))
+        }
+    }
+
+    impl Sealed for RangeInclusive<f64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            checked_order(
+                Some(f64_to_rat(*self.start())?),
+                Some(f64_to_rat(*self.end())?),
+            )
+        }
+    }
+
+    impl Sealed for RangeFrom<f64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(f64_to_rat(self.start)?), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<f64> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(f64_to_rat(self.end)?)))
+        }
+    }
+
+    impl Sealed for RangeInclusive<exact::Rational> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            let (start, end) = self.into_inner();
+            checked_order(Some(start), Some(end))
+        }
+    }
+
+    impl Sealed for RangeFrom<exact::Rational> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(self.start), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<exact::Rational> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(self.end)))
+        }
+    }
+
+    impl Sealed for RangeInclusive<exact::Decimal> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            let (start, end) = self.into_inner();
+            checked_order(Some(start.to_rational()), Some(end.to_rational()))
+        }
+    }
+
+    impl Sealed for RangeFrom<exact::Decimal> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((Some(self.start.to_rational()), None))
+        }
+    }
+
+    impl Sealed for RangeToInclusive<exact::Decimal> {
+        fn into_raw_linear_range(self) -> Result<RawPair, model::BuildError> {
+            Ok((None, Some(self.end.to_rational())))
+        }
+    }
+}
+
+impl ConstraintRange for RangeInclusive<i64> {}
+impl ConstraintRange for RangeFrom<i64> {}
+impl ConstraintRange for RangeToInclusive<i64> {}
+impl ConstraintRange for RangeInclusive<f64> {}
+impl ConstraintRange for RangeFrom<f64> {}
+impl ConstraintRange for RangeToInclusive<f64> {}
+impl ConstraintRange for RangeInclusive<exact::Rational> {}
+impl ConstraintRange for RangeFrom<exact::Rational> {}
+impl ConstraintRange for RangeToInclusive<exact::Rational> {}
+impl ConstraintRange for RangeInclusive<exact::Decimal> {}
+impl ConstraintRange for RangeFrom<exact::Decimal> {}
+impl ConstraintRange for RangeToInclusive<exact::Decimal> {}
+
+pub(crate) fn raw_bounds_to_core(
+    bounds: RawVarBounds,
+) -> Result<core_scalar::Bounds<number::Rational>, model::BuildError> {
+    let lo = bounds.lower.map(exact::Rational::into_number);
+    let hi = bounds.upper.map(exact::Rational::into_number);
+    if let (Some(l), Some(h)) = (&lo, &hi)
+        && l > h
     {
-        if lower > upper {
-            return Err(exact::ScalingError::CrossedRange);
-        }
-
-        Ok(Self::Range { lower, upper })
+        return Err(model::BuildError::EmptyBounds);
     }
+
+    core_scalar::Bounds::new(lo, hi).map_err(|_| model::BuildError::BoundOutOfRange)
 }

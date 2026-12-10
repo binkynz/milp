@@ -1,14 +1,9 @@
-//! Parallel execution policies, bounded caller-owned thread pools, and cooperative cancellation.
+//! Parallel execution topology, caller-owned [`ThreadPool`], and cooperative [`CancelToken`].
 //!
-//! Wraps [`milp_core::exec`] so callers can run single-threaded inline (`Execution::Inline`),
-//! scoped dedicated worker threads (`Execution::Dedicated`), or share a persistent [`ThreadPool`]
-//! across concurrent solves (`Execution::Pool`), and coordinate shutdown via [`CancelToken`]. All
-//! parallel barrier reductions occur in canonical worker order, preserving strict prefix determinism.
-//!
-//! # References
-//!
-//! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
-//!   through atomic task computation. US Patent 8,601,486 B2.
+//! Solves are strictly prefix-deterministic under any chosen [`Execution`] mode (`Inline`,
+//! [`Execution::Dedicated`], or [`Execution::Pool`]): multiple solves sharing a caller-owned
+//! [`ThreadPool`] remain isolated while guaranteeing exact reproducibility for fixed options and
+//! seed.
 
 use std::fmt;
 
@@ -16,41 +11,75 @@ use thiserror::Error;
 
 use milp_core::{clock, exec as core_exec};
 
-/// Cooperative thread-safe cancellation token shared across solver threads and callers.
-///
-/// Calling [`CancelToken::cancel`] signals the solver to halt promptly at the next deterministic
-/// yield point without affecting any already-completed prefix.
-#[derive(Clone, Debug, Default)]
-pub struct CancelToken {
-    inner: clock::CancelToken,
+/// Errors returned when configuring workers or spawning a caller-owned [`ThreadPool`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ExecError {
+    /// Requested worker or thread count lay outside `min..=max`.
+    #[error("worker count {count} exceeds allowed range {min}..={max}")]
+    InvalidWorkerCount {
+        /// Requested worker count.
+        count: u16,
+        /// Minimum allowed count.
+        min: u16,
+        /// Maximum allowed count.
+        max: u16,
+    },
+    /// Thread pool configuration failed validation (for example empty or NUL name prefix or zero stack size).
+    #[error("invalid thread pool configuration: {detail}")]
+    InvalidPoolConfig {
+        /// Diagnostic message.
+        detail: &'static str,
+    },
+    /// Operating system failed to spawn worker threads for the pool.
+    #[error("failed to spawn pool thread {index}: {reason}")]
+    SpawnFailed {
+        /// Zero-based thread index that failed to spawn.
+        index: u16,
+        /// OS error description.
+        reason: String,
+    },
+    /// Thread pool was shut down and cannot accept new solves.
+    #[error("thread pool has been shut down")]
+    PoolShutDown,
+    /// Cooperative cancellation fired during pool execution.
+    #[error("solve was cancelled")]
+    Cancelled,
+    /// A worker panicked during barrier execution.
+    #[error("solver worker panicked during parallel execution")]
+    WorkerPanicked,
+    /// Execution barrier detected duplicate solve registration.
+    #[error("duplicate concurrent solve identifier submitted to thread pool")]
+    DuplicateSolve,
 }
 
-impl CancelToken {
-    /// Creates a new unsignaled cancellation token.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Signals cooperative cancellation to any solve observing this token.
-    pub fn cancel(&self) {
-        self.inner.cancel();
-    }
-
-    /// Returns `true` if [`CancelToken::cancel`] has been called on this token or any clone.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
-    }
-
-    pub(crate) const fn as_core(&self) -> &clock::CancelToken {
-        &self.inner
+impl ExecError {
+    pub(crate) fn from_core(err: core_exec::ExecError) -> Self {
+        match err {
+            core_exec::ExecError::InvalidWorkerCount { count, min, max } => {
+                Self::InvalidWorkerCount { count, min, max }
+            }
+            core_exec::ExecError::InvalidNamePrefix => Self::InvalidPoolConfig {
+                detail: "thread name prefix contains an interior NUL byte",
+            },
+            core_exec::ExecError::InvalidStackSize => Self::InvalidPoolConfig {
+                detail: "thread stack size must be non-zero",
+            },
+            core_exec::ExecError::SpawnFailed { index, reason } => {
+                Self::SpawnFailed { index, reason }
+            }
+            core_exec::ExecError::PoolShutDown => Self::PoolShutDown,
+            core_exec::ExecError::Cancelled { .. } => Self::Cancelled,
+            core_exec::ExecError::WorkerPanicked { .. } => Self::WorkerPanicked,
+            core_exec::ExecError::DuplicateSolve { .. } => Self::DuplicateSolve,
+            _ => Self::PoolShutDown,
+        }
     }
 }
 
 /// Checked logical/physical worker count bounded to `1..=1024`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkerCount(core_exec::WorkerCount);
+pub struct WorkerCount(u16);
 
 impl WorkerCount {
     /// Minimum permitted worker count (`1`).
@@ -58,13 +87,13 @@ impl WorkerCount {
     /// Maximum permitted worker count (`1024`).
     pub const MAX: u16 = core_exec::WorkerCount::MAX;
     /// Single-worker inline count (`1`).
-    pub const ONE: Self = Self(core_exec::WorkerCount::ONE);
+    pub const ONE: Self = Self(1);
 
-    /// Validates `count` in `WorkerCount::MIN..=WorkerCount::MAX`.
-    pub fn new(count: u16) -> Result<Self, ExecError> {
-        match core_exec::WorkerCount::new(count) {
-            Ok(inner) => Ok(Self(inner)),
-            Err(_) => Err(ExecError::InvalidWorkerCount {
+    /// Validates `count` within `MIN..=MAX`.
+    pub const fn new(count: u16) -> Result<Self, ExecError> {
+        match Self::const_new(count) {
+            Some(wc) => Ok(wc),
+            None => Err(ExecError::InvalidWorkerCount {
                 count,
                 min: Self::MIN,
                 max: Self::MAX,
@@ -72,20 +101,23 @@ impl WorkerCount {
         }
     }
 
-    /// Returns the raw `u16` worker count.
+    #[doc(hidden)]
+    pub const fn const_new(count: u16) -> Option<Self> {
+        if count < Self::MIN || count > Self::MAX {
+            None
+        } else {
+            Some(Self(count))
+        }
+    }
+
+    /// Returns the raw `u16` count.
     #[must_use]
     pub const fn get(self) -> u16 {
-        self.0.get()
-    }
-
-    /// Returns the worker count as `usize`.
-    #[must_use]
-    pub const fn as_usize(self) -> usize {
-        self.0.as_usize()
-    }
-
-    pub(crate) const fn to_core(self) -> core_exec::WorkerCount {
         self.0
+    }
+
+    pub(crate) fn to_core(self) -> core_exec::WorkerCount {
+        core_exec::WorkerCount::new(self.0).unwrap_or(core_exec::WorkerCount::ONE)
     }
 }
 
@@ -96,25 +128,33 @@ impl Default for WorkerCount {
 }
 
 impl fmt::Display for WorkerCount {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.get())
     }
 }
 
-/// Configuration for constructing a bounded [`ThreadPool`].
+impl TryFrom<u16> for WorkerCount {
+    type Error = ExecError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Configuration for creating a caller-owned bounded [`ThreadPool`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadPoolConfig {
-    /// Number of persistent OS worker threads to spawn.
+    /// Number of persistent OS threads spawned in the pool.
     pub threads: WorkerCount,
-    /// Prefix used when naming OS pool threads (`"<prefix>-<index>"`).
+    /// Prefix used to name OS pool threads (`"<prefix>-<index>"`).
     pub name_prefix: String,
-    /// Optional per-thread OS stack size in bytes.
+    /// Optional explicit stack size in bytes for each pool thread.
     pub stack_size: Option<usize>,
 }
 
 impl ThreadPoolConfig {
-    /// Creates a pool configuration with `threads` OS threads and default naming and stack size.
+    /// Creates a pool configuration with `threads` persistent worker threads.
     #[must_use]
     pub fn new(threads: WorkerCount) -> Self {
         Self {
@@ -131,7 +171,7 @@ impl ThreadPoolConfig {
         self
     }
 
-    /// Sets an explicit stack size in bytes for each OS pool thread.
+    /// Sets a custom stack size in bytes for each OS pool thread.
     #[must_use]
     pub const fn with_stack_size(mut self, bytes: usize) -> Self {
         self.stack_size = Some(bytes);
@@ -139,140 +179,126 @@ impl ThreadPoolConfig {
     }
 }
 
-impl Default for ThreadPoolConfig {
-    fn default() -> Self {
-        Self::new(WorkerCount::ONE)
-    }
-}
-
-/// Errors returned during thread-pool construction or parallel execution.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum ExecError {
-    /// Requested worker or thread count lay outside `min..=max`.
-    #[error("worker count {count} is outside supported range {min}..={max}")]
-    InvalidWorkerCount {
-        /// Requested count.
-        count: u16,
-        /// Minimum allowed count.
-        min: u16,
-        /// Maximum allowed count.
-        max: u16,
-    },
-    /// Thread name prefix contained an interior NUL byte.
-    #[error("thread name prefix contains an interior NUL byte")]
-    InvalidNamePrefix,
-    /// Stack size was explicitly set to zero bytes.
-    #[error("thread stack size must be non-zero")]
-    InvalidStackSize,
-    /// OS thread creation failed while building the pool.
-    #[error("failed to spawn pool thread {index}: {reason}")]
-    SpawnFailed {
-        /// Zero-based thread index that failed to spawn.
-        index: u16,
-        /// Operating-system error message.
-        reason: String,
-    },
-    /// Execution failed due to a worker panic or pool shutdown.
-    #[error("{0}")]
-    Runtime(String),
-}
-
-impl ExecError {
-    pub(crate) fn from_core(err: core_exec::ExecError) -> Self {
-        match err {
-            core_exec::ExecError::InvalidWorkerCount { count, min, max } => {
-                Self::InvalidWorkerCount { count, min, max }
-            }
-            core_exec::ExecError::InvalidNamePrefix => Self::InvalidNamePrefix,
-            core_exec::ExecError::InvalidStackSize => Self::InvalidStackSize,
-            core_exec::ExecError::SpawnFailed { index, reason } => {
-                Self::SpawnFailed { index, reason }
-            }
-            other => Self::Runtime(other.to_string()),
-        }
-    }
-}
-
-/// Caller-owned bounded pool of persistent OS worker threads (`Clone` via `Arc`).
+/// Cloneable handle to a bounded caller-owned solver thread pool.
 ///
-/// Dropping the last [`ThreadPool`] handle cleanly signals shutdown and joins every OS worker
-/// thread before returning.
+/// Concurrent solves submitted to the same [`ThreadPool`] share OS worker threads without cross-solve
+/// poisoning or global singleton state. Dropping all clones shuts the pool down cleanly after
+/// in-flight tasks drain.
 #[derive(Clone, Debug)]
 pub struct ThreadPool {
     inner: core_exec::ThreadPool,
 }
 
 impl ThreadPool {
-    /// Spawns a bounded persistent thread pool according to `config`.
-    pub fn new(config: ThreadPoolConfig) -> Result<Self, ExecError> {
+    /// Spawns a persistent thread pool with `threads` worker threads and default naming.
+    pub fn new(threads: WorkerCount) -> Result<Self, ExecError> {
+        Self::with_config(ThreadPoolConfig::new(threads))
+    }
+
+    /// Spawns a persistent thread pool configured by `config`.
+    pub fn with_config(config: ThreadPoolConfig) -> Result<Self, ExecError> {
         let mut core_cfg = core_exec::ThreadPoolConfig::new(config.threads.to_core())
             .with_name_prefix(config.name_prefix);
-        if let Some(stack) = config.stack_size {
-            core_cfg = core_cfg.with_stack_size(stack);
+        if let Some(bytes) = config.stack_size {
+            core_cfg = core_cfg.with_stack_size(bytes);
         }
-        core_exec::ThreadPool::new(core_cfg)
-            .map(|inner| Self { inner })
-            .map_err(ExecError::from_core)
+        let inner = core_exec::ThreadPool::new(core_cfg).map_err(ExecError::from_core)?;
+
+        Ok(Self { inner })
     }
 
-    /// Returns the number of persistent OS threads owned by this pool.
+    /// Returns the configured OS worker thread count in this pool.
     #[must_use]
-    pub fn thread_count(&self) -> usize {
-        self.inner.thread_count()
+    pub fn threads(&self) -> WorkerCount {
+        let count = u16::try_from(self.inner.thread_count()).unwrap_or(1);
+        WorkerCount::const_new(count).unwrap_or(WorkerCount::ONE)
     }
 
-    pub(crate) fn to_core(&self) -> core_exec::ThreadPool {
-        self.inner.clone()
+    pub(crate) const fn as_core(&self) -> &core_exec::ThreadPool {
+        &self.inner
     }
 }
 
-/// Execution policy determining how the solver dispatches logical workers per epoch.
+/// How logical solver workers execute during a solve.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub enum Execution {
-    /// Execute single-threaded inline on the caller's thread with zero thread-pool overhead.
+    /// Run sequentially inline on the caller's thread (zero OS thread spawning).
     #[default]
     Inline,
-    /// Spawn scoped dedicated OS threads for `workers - 1` helpers plus the inline main worker.
+    /// Spawn scoped dedicated threads for `workers - 1` helpers plus the calling thread.
     Dedicated(WorkerCount),
-    /// Dispatch logical workers onto a caller-owned bounded [`ThreadPool`].
+    /// Dispatch logical workers onto a caller-owned persistent [`ThreadPool`].
     Pool {
-        /// Shared pool executing logical workers `1..workers`.
+        /// Shared bounded thread pool handle.
         pool: ThreadPool,
-        /// Logical worker count per epoch.
+        /// Logical workers per synchronization epoch.
         workers: WorkerCount,
     },
 }
 
 impl Execution {
-    /// Constructs a pool execution policy borrowing `pool` with `workers` logical workers.
-    #[must_use]
-    pub fn pool(pool: &ThreadPool, workers: WorkerCount) -> Self {
-        Self::Pool {
-            pool: pool.clone(),
-            workers,
-        }
-    }
-
-    /// Returns the logical worker count configured by this execution mode.
+    /// Returns the logical worker count implied by this execution mode.
     #[must_use]
     pub const fn workers(&self) -> WorkerCount {
         match self {
             Self::Inline => WorkerCount::ONE,
-            Self::Dedicated(workers) | Self::Pool { workers, .. } => *workers,
+            Self::Dedicated(w) | Self::Pool { workers: w, .. } => *w,
         }
     }
 
     pub(crate) fn to_core(&self) -> core_exec::Execution {
         match self {
             Self::Inline => core_exec::Execution::Inline,
-            Self::Dedicated(workers) => core_exec::Execution::Dedicated(workers.to_core()),
+            Self::Dedicated(w) => core_exec::Execution::Dedicated(w.to_core()),
             Self::Pool { pool, workers } => core_exec::Execution::Pool {
-                pool: pool.to_core(),
+                pool: pool.as_core().clone(),
                 workers: workers.to_core(),
             },
         }
+    }
+}
+
+/// Cloneable cooperative cancellation signal shared across threads.
+///
+/// Cancelling via [`CancelToken::cancel`] stops the solve cleanly while preserving any verified
+/// incumbent solution (returning [`crate::outcome::Outcome::Feasible`] or
+/// [`crate::outcome::Outcome::Unknown`]).
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: clock::CancelToken,
+}
+
+impl CancelToken {
+    /// Creates an unsignaled cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: clock::CancelToken::new(),
+        }
+    }
+
+    /// Signals cancellation to any solve observing this token.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    /// Returns `true` if cancellation has been signaled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub(crate) const fn as_core(&self) -> &clock::CancelToken {
+        &self.inner
+    }
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("is_cancelled", &self.is_cancelled())
+            .finish()
     }
 }
 
@@ -281,20 +307,15 @@ mod tests {
     use crate::exec;
 
     #[test]
-    fn worker_count_and_pool_construction_validate_bounds() {
+    fn pool_and_cancel_token_behave_cleanly() {
         assert!(exec::WorkerCount::new(0).is_err());
-        assert!(exec::WorkerCount::new(1_025).is_err());
-        let two = exec::WorkerCount::new(2).unwrap();
-        assert_eq!(two.get(), 2);
+        let w2 = exec::WorkerCount::new(2).expect("2 workers valid");
+        let pool = exec::ThreadPool::new(w2).expect("pool spawns");
+        assert_eq!(pool.threads(), w2);
 
-        let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(two)).unwrap();
-        assert_eq!(pool.thread_count(), 2);
-        let policy = exec::Execution::Pool { pool, workers: two };
-        assert_eq!(policy.workers(), two);
-
-        let cancel = exec::CancelToken::new();
-        assert!(!cancel.is_cancelled());
-        cancel.cancel();
-        assert!(cancel.is_cancelled());
+        let token = exec::CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
     }
 }

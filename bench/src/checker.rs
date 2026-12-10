@@ -1,0 +1,463 @@
+//! Independent exact verification for MPS, MILP, and scaled LP solutions and certificates.
+
+pub mod mps;
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
+use thiserror::Error;
+
+use milp::lp;
+use milp_core::problem::{column as core_column, constraint as core_constraint};
+use milp_core::{domain, problem, raw, scale};
+
+/// Whether integrality restrictions on variables are enforced or relaxed when checking an MPS model.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Integrality {
+    /// Check variable values and recession rays against integrality markers (`INTORG`/`BV`/`LI`/`UI`).
+    Kept,
+    /// Ignore integrality markers and check linear constraints and bounds only.
+    Relaxed,
+}
+
+/// Reason why a candidate solution, bound, or certificate failed exact verification.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum Rejection {
+    /// Solution vector length did not match the model's column count.
+    #[error("{values} values provided for {columns} columns")]
+    Count { columns: usize, values: usize },
+    /// A column violated its lower/upper bound or integrality requirement.
+    #[error("column {column} at {value}: {reason}")]
+    Column {
+        column: String,
+        value: String,
+        reason: String,
+    },
+    /// A constraint row activity fell outside its lower/upper side.
+    #[error("row {row} at {activity}: {reason}")]
+    Row {
+        row: String,
+        activity: String,
+        reason: String,
+    },
+    /// Claimed objective value disagreed with the exact recomputed value.
+    #[error("claimed objective {claimed} differs from recomputed {recomputed}")]
+    Value { claimed: String, recomputed: String },
+    /// Claimed dual bound contradicted an exact feasible primal objective.
+    #[error("claimed dual bound {bound} exceeds primal objective {objective} (sense {sense})")]
+    Duality {
+        bound: String,
+        objective: String,
+        sense: &'static str,
+    },
+    /// An unboundedness ray or infeasibility certificate failed exact verification.
+    #[error("certificate {certificate}: {reason}")]
+    Certificate { certificate: String, reason: String },
+}
+
+/// Independent exact checker for lowered [`problem::Problem`] and [`raw::RawModel`] MILP
+/// models.
+///
+/// Uses checked `i128` accumulation with [`BigInt`]/[`BigRational`] overflow fallback for row
+/// activities and objective evaluation.
+pub struct MilpChecker;
+
+impl MilpChecker {
+    /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
+    /// [`problem::Problem`] for rational solution `values` (in canonical column order).
+    pub fn check_problem(
+        prob: &problem::Problem,
+        values: &[BigRational],
+        claimed_objective: Option<&BigRational>,
+        proven_bound: Option<&BigRational>,
+    ) -> Result<BigRational, Rejection> {
+        let n = prob.columns().len();
+        if values.len() != n {
+            return Err(Rejection::Count {
+                columns: n,
+                values: values.len(),
+            });
+        }
+
+        for ((id, col), value) in prob.columns().iter().zip(values) {
+            if let Some(lower) = col.lower().finite() {
+                let lo = BigRational::from_integer(BigInt::from(lower));
+                if *value < lo {
+                    return Err(Rejection::Column {
+                        column: format!("c{}", id.slot()),
+                        value: value.to_string(),
+                        reason: format!("below lower bound {lo}"),
+                    });
+                }
+            }
+            if let Some(upper) = col.upper().finite() {
+                let hi = BigRational::from_integer(BigInt::from(upper));
+                if *value > hi {
+                    return Err(Rejection::Column {
+                        column: format!("c{}", id.slot()),
+                        value: value.to_string(),
+                        reason: format!("above upper bound {hi}"),
+                    });
+                }
+            }
+            if col.integrality() == core_column::Integrality::Integer && !value.is_integer() {
+                return Err(Rejection::Column {
+                    column: format!("c{}", id.slot()),
+                    value: value.to_string(),
+                    reason: "not whole on an integer column".to_owned(),
+                });
+            }
+        }
+
+        for (id, constraint) in prob.constraints().iter() {
+            match constraint.kind() {
+                core_constraint::ConstraintKind::Linear(row) => {
+                    let activity = eval_linear_terms(
+                        row.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
+                        values,
+                    );
+                    check_domain_range(id.slot(), activity, row.range())?;
+                }
+                core_constraint::ConstraintKind::Cardinality(card) => {
+                    let activity = eval_linear_terms(
+                        card.columns().iter().map(|&col| (col.slot(), 1_i64)),
+                        values,
+                    );
+                    check_domain_range(id.slot(), activity, card.range())?;
+                }
+                core_constraint::ConstraintKind::Indicator(ind) => {
+                    let lit_val = values
+                        .get(ind.literal().slot())
+                        .cloned()
+                        .unwrap_or_else(BigRational::zero);
+                    let target = BigRational::from_integer(BigInt::from(ind.active_on().value()));
+                    let lit_active = lit_val == target;
+                    let activity = eval_linear_terms(
+                        ind.terms().iter().map(|&(col, coeff)| (col.slot(), coeff)),
+                        values,
+                    );
+                    let in_range = check_domain_range(id.slot(), activity, ind.range());
+                    if ind.mode().includes_if() && lit_active {
+                        in_range?;
+                    } else if ind.mode().includes_only_if() && in_range.is_ok() && !lit_active {
+                        return Err(Rejection::Row {
+                            row: format!("r{}", id.slot()),
+                            activity: lit_val.to_string(),
+                            reason: "indicator reverse implication violated".to_owned(),
+                        });
+                    }
+                }
+                &_ => {
+                    return Err(Rejection::Certificate {
+                        certificate: format!("constraint r{}", id.slot()),
+                        reason: "unsupported constraint kind".to_owned(),
+                    });
+                }
+            }
+        }
+
+        let level = prob.objectives().levels().next().map(|(_, lvl)| lvl);
+        let offset = level.map_or(0_i128, |lvl| lvl.offset());
+        let terms = level
+            .and_then(|lvl| prob.objectives().objective(lvl.objective()))
+            .map_or(&[][..], |obj| obj.terms());
+        let obj = eval_linear_terms(
+            terms.iter().map(|&(col, coeff)| (col.slot(), coeff)),
+            values,
+        ) + BigRational::from_integer(BigInt::from(offset));
+
+        if let Some(claimed) = claimed_objective
+            && obj != *claimed
+        {
+            return Err(Rejection::Value {
+                claimed: claimed.to_string(),
+                recomputed: obj.to_string(),
+            });
+        }
+        if let Some(bound) = proven_bound
+            && *bound > obj
+        {
+            return Err(Rejection::Duality {
+                bound: bound.to_string(),
+                objective: obj.to_string(),
+                sense: "min",
+            });
+        }
+
+        Ok(obj)
+    }
+
+    /// Verifies exact feasibility, integrality, objective value, and optional dual bound on a
+    /// [`raw::RawModel`] for rational solution `values` (primary objective `0`).
+    pub fn check_raw_model(
+        model: &raw::RawModel,
+        values: &[BigRational],
+        claimed_objective: Option<&BigRational>,
+        proven_bound: Option<&BigRational>,
+    ) -> Result<BigRational, Rejection> {
+        let n = model.columns.len();
+        if values.len() != n {
+            return Err(Rejection::Count {
+                columns: n,
+                values: values.len(),
+            });
+        }
+
+        for (col, value) in model.columns.iter().zip(values) {
+            if let Some(lower) = col.bounds.lower() {
+                let lo = lower.rational();
+                if *value < lo {
+                    return Err(Rejection::Column {
+                        column: col.name.clone(),
+                        value: value.to_string(),
+                        reason: format!("below lower bound {lo}"),
+                    });
+                }
+            }
+            if let Some(upper) = col.bounds.upper() {
+                let hi = upper.rational();
+                if *value > hi {
+                    return Err(Rejection::Column {
+                        column: col.name.clone(),
+                        value: value.to_string(),
+                        reason: format!("above upper bound {hi}"),
+                    });
+                }
+            }
+            if col.kind == raw::RawVarKind::Integer && !value.is_integer() {
+                return Err(Rejection::Column {
+                    column: col.name.clone(),
+                    value: value.to_string(),
+                    reason: "not whole on an integer column".to_owned(),
+                });
+            }
+        }
+
+        for row in &model.rows {
+            let activity =
+                eval_rational_terms(row.terms.iter().map(|(c, d)| (*c, d.rational())), values);
+            if let Some(lower) = &row.lower {
+                let lower_rat = lower.rational();
+                if activity < lower_rat {
+                    return Err(Rejection::Row {
+                        row: row.name.clone(),
+                        activity: activity.to_string(),
+                        reason: format!("below lower side {lower_rat}"),
+                    });
+                }
+            }
+            if let Some(upper) = &row.upper {
+                let upper_rat = upper.rational();
+                if activity > upper_rat {
+                    return Err(Rejection::Row {
+                        row: row.name.clone(),
+                        activity: activity.to_string(),
+                        reason: format!("above upper side {upper_rat}"),
+                    });
+                }
+            }
+        }
+
+        let obj_def = model.objectives.first();
+        let obj = match obj_def {
+            Some(o) => {
+                eval_rational_terms(o.terms.iter().map(|(c, d)| (*c, d.rational())), values)
+                    + o.constant.rational()
+            }
+            None => BigRational::zero(),
+        };
+
+        if let Some(claimed) = claimed_objective
+            && obj != *claimed
+        {
+            return Err(Rejection::Value {
+                claimed: claimed.to_string(),
+                recomputed: obj.to_string(),
+            });
+        }
+        if let Some(bound) = proven_bound {
+            let sense = obj_def.map_or(raw::RawSense::Minimize, |o| o.sense);
+            let violated = match sense {
+                raw::RawSense::Minimize => *bound > obj,
+                raw::RawSense::Maximize => *bound < obj,
+            };
+            if violated {
+                return Err(Rejection::Duality {
+                    bound: bound.to_string(),
+                    objective: obj.to_string(),
+                    sense: match sense {
+                        raw::RawSense::Minimize => "min",
+                        raw::RawSense::Maximize => "max",
+                    },
+                });
+            }
+        }
+
+        Ok(obj)
+    }
+
+    /// Independently verifies an exact LP Farkas proof against the scaled linear rows and bounds
+    /// of [`scale::ScaledSpec`].
+    pub fn check_farkas_scaled(
+        spec: &scale::ScaledSpec,
+        farkas: &lp::FarkasProof,
+    ) -> Result<(), Rejection> {
+        if check_farkas_orientation(spec, farkas, false)
+            || check_farkas_orientation(spec, farkas, true)
+        {
+            return Ok(());
+        }
+
+        Err(Rejection::Certificate {
+            certificate: "farkas".to_owned(),
+            reason: "Farkas multipliers do not prove empty feasible region".to_owned(),
+        })
+    }
+}
+
+fn check_domain_range(
+    slot: usize,
+    activity: BigRational,
+    range: domain::Range,
+) -> Result<(), Rejection> {
+    let (lo, hi) = range.bounds();
+    if let Some(lower) = lo {
+        let lower_rat = BigRational::from_integer(BigInt::from(lower));
+        if activity < lower_rat {
+            return Err(Rejection::Row {
+                row: format!("r{slot}"),
+                activity: activity.to_string(),
+                reason: format!("below lower side {lower_rat}"),
+            });
+        }
+    }
+    if let Some(upper) = hi {
+        let upper_rat = BigRational::from_integer(BigInt::from(upper));
+        if activity > upper_rat {
+            return Err(Rejection::Row {
+                row: format!("r{slot}"),
+                activity: activity.to_string(),
+                reason: format!("above upper side {upper_rat}"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn check_farkas_orientation(
+    spec: &scale::ScaledSpec,
+    farkas: &lp::FarkasProof,
+    negate: bool,
+) -> bool {
+    let mut rhs_sup = BigRational::zero();
+    let mut col_coeff = vec![BigRational::zero(); spec.columns.len()];
+
+    for (row, weight) in farkas.multipliers() {
+        let Some(row_spec) = spec.rows.get(row.index()) else {
+            return false;
+        };
+        let raw_y = weight.to_big();
+        let y = if negate { -raw_y } else { raw_y };
+        if y.is_zero() {
+            continue;
+        }
+        let (lo, hi) = row_spec.range.bounds();
+        let side = if y.is_positive() { hi } else { lo };
+        let Some(bound) = side else {
+            return false;
+        };
+        rhs_sup += &y * BigRational::from_integer(BigInt::from(bound));
+        for &(col_idx, coeff) in &row_spec.terms {
+            let Some(acc) = col_coeff.get_mut(col_idx) else {
+                return false;
+            };
+            *acc += &y * BigRational::from_integer(BigInt::from(coeff.get()));
+        }
+    }
+
+    let mut box_sup = BigRational::zero();
+    for (col_spec, coeff) in spec.columns.iter().zip(&col_coeff) {
+        if coeff.is_zero() {
+            continue;
+        }
+        let neg_z = -coeff;
+        let bound = if neg_z.is_positive() {
+            col_spec.upper_side.finite()
+        } else {
+            col_spec.lower_side.finite()
+        };
+        let Some(limit) = bound else {
+            return false;
+        };
+        box_sup += neg_z * BigRational::from_integer(BigInt::from(limit));
+    }
+
+    (rhs_sup + box_sup).is_negative()
+}
+
+fn eval_rational_terms(
+    terms: impl Iterator<Item = (usize, BigRational)>,
+    values: &[BigRational],
+) -> BigRational {
+    let mut total = BigRational::zero();
+    for (slot, coeff) in terms {
+        if coeff.is_zero() {
+            continue;
+        }
+        if let Some(val) = values.get(slot)
+            && !val.is_zero()
+        {
+            total += coeff * val;
+        }
+    }
+
+    total
+}
+
+/// Evaluates `sum_k coeff_k * values[col_k]` using a fast checked `i128` path for integral
+/// coordinates with exact `BigRational` fallback on fractional values or `i128` overflow.
+fn eval_linear_terms(
+    terms: impl Iterator<Item = (usize, i64)> + Clone,
+    values: &[BigRational],
+) -> BigRational {
+    let mut small = 0_i128;
+    let mut exact = true;
+    for (slot, coeff) in terms.clone() {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(val) = values.get(slot) else {
+            continue;
+        };
+        if val.is_integer()
+            && let Some(v_i64) = val.numer().to_i64()
+            && let Some(prod) = i128::from(coeff).checked_mul(i128::from(v_i64))
+            && let Some(next) = small.checked_add(prod)
+        {
+            small = next;
+        } else {
+            exact = false;
+            break;
+        }
+    }
+    if exact {
+        return BigRational::from_integer(BigInt::from(small));
+    }
+
+    let mut total = BigRational::zero();
+    for (slot, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        if let Some(val) = values.get(slot)
+            && !val.is_zero()
+        {
+            total += BigRational::from_integer(BigInt::from(coeff)) * val;
+        }
+    }
+
+    total
+}

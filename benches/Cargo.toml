@@ -14,12 +14,11 @@ workspace = true
 
 [dependencies]
 criterion.workspace = true
+milp.workspace = true
 milp-core = { workspace = true, features = ["bigint"] }
-milp-cuts.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
-milp-lp.workspace = true
+milp-mip.workspace = true
 milp-simplex.workspace = true
-milp-testkit.workspace = true
 num-bigint.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
