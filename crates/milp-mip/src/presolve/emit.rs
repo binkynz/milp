@@ -1,0 +1,662 @@
+//! Canonical reduced problem emission, metadata remapping, and structural extraction.
+//!
+//! Emits a validated reduced [`problem::Problem`], bidirectional
+//! [`postsolve::Postsolve`] map, synchronized [`kernel::structure::Structure`], and
+//! remapped probe observations without losing partial reductions on `WorkLimit`.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
+//!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
+//!   Journal on Computing 32(2):473-506.
+
+use std::collections::BTreeMap;
+
+use milp_core::{clock, domain, problem};
+
+use super::{math, postsolve, record, working};
+use crate::kernel;
+
+/// Output bundle returned by compiling a finalized [`working::Working`] state.
+pub struct EmittedReduction {
+    /// Validated reduced problem containing surviving linear, indicator, cardinality,
+    /// and synchronized Big-M LP shadow rows.
+    pub problem: problem::Problem,
+    /// Bidirectional postsolve reconstruction map.
+    pub postsolve: postsolve::Postsolve,
+    /// Root clique, GUB, implication, VUB, and global lock structural tables.
+    pub structure: kernel::structure::Structure,
+    /// Probe observations remapped cleanly onto original/reduced context.
+    pub probe_observations: Vec<record::ProbeObservation>,
+}
+
+/// Emits a validated reduced [`problem::Problem`], [`postsolve::Postsolve`], and
+/// [`kernel::structure::Structure`] from `ws`.
+pub fn emit_reduced(
+    ws: &working::Working,
+    orig: &problem::Problem,
+    clique_structure: Option<&super::clique::CliqueAnalysis>,
+    clock: &mut clock::DetClock,
+) -> Result<EmittedReduction, record::PresolveError> {
+    let n = ws.num_orig_cols;
+
+    // 1. Identify which original columns MUST survive in the reduced problem.
+    // Any column referenced by a live row, indicator (trigger or payload), cardinality,
+    // protected level row, or tie order CANNOT be dropped even if fixed on partial crush!
+    let mut referenced = vec![false; n];
+    for row in &ws.rows {
+        if row.live {
+            for &(s, a) in &row.terms {
+                if a != 0
+                    && let Some(f) = referenced.get_mut(s as usize)
+                {
+                    *f = true;
+                }
+            }
+        }
+    }
+    for ind in &ws.indicators {
+        if ind.live {
+            if let Some(f) = referenced.get_mut(ind.literal as usize) {
+                *f = true;
+            }
+            for &(s, a) in &ind.terms {
+                if a != 0
+                    && let Some(f) = referenced.get_mut(s as usize)
+                {
+                    *f = true;
+                }
+            }
+        }
+    }
+    for card in &ws.cardinalities {
+        if card.live {
+            for &s in &card.columns {
+                if let Some(f) = referenced.get_mut(s as usize) {
+                    *f = true;
+                }
+            }
+        }
+    }
+
+    let mut is_subst = vec![false; n];
+    for f in &ws.substitutions {
+        if let Some(flag) = is_subst.get_mut(f.column as usize) {
+            *flag = true;
+        }
+    }
+    let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
+    for m in &ws.merges {
+        if let Some(slot) = merged_info.get_mut(m.absorbed as usize) {
+            *slot = Some((m.rep, m.upper));
+        }
+    }
+
+    let mut kept_orig_slots: Vec<usize> = Vec::new();
+    let mut orig_to_red: Vec<Option<problem::column::Id>> = vec![None; n];
+
+    for slot in 0..n {
+        if is_subst.get(slot).copied().unwrap_or(false)
+            || merged_info.get(slot).copied().flatten().is_some()
+        {
+            continue;
+        }
+        let elim = ws.eliminated.get(slot).copied().unwrap_or(false);
+        let is_fixed_open = ws
+            .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
+            .is_some()
+            && !referenced.get(slot).copied().unwrap_or(false)
+            && ws.col_guards.get(slot).copied() == Some(working::Guard::Open)
+            && !ws.level_cols.get(slot).copied().unwrap_or(false);
+
+        if elim || is_fixed_open {
+            continue;
+        }
+        let red_id = problem::column::Id::new(
+            u32::try_from(kept_orig_slots.len())
+                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+        );
+        if let Some(m) = orig_to_red.get_mut(slot) {
+            *m = Some(red_id);
+        }
+        kept_orig_slots.push(slot);
+    }
+
+    // Build reduced columns and objective offsets for fixed-eliminated columns.
+    let mut red_columns = Vec::with_capacity(kept_orig_slots.len());
+    let mut col_fates = vec![
+        postsolve::Fate::Fixed {
+            value: 0,
+            fixing: record::Fixing::FixedInitially
+        };
+        n
+    ];
+    let mut obj_offsets: Vec<i128> = ws.objectives.iter().map(|o| o.constant).collect();
+
+    for (red_idx, &orig_slot) in kept_orig_slots.iter().enumerate() {
+        let (Some(&b), Some(&o), Some(&k)) = (
+            ws.boxes.get(orig_slot),
+            ws.opens.get(orig_slot),
+            ws.kinds.get(orig_slot),
+        ) else {
+            continue;
+        };
+        let lo_side = if o.lower_open {
+            problem::column::Side::Free
+        } else {
+            problem::column::Side::Finite(b.lower())
+        };
+        let hi_side = if o.upper_open {
+            problem::column::Side::Free
+        } else {
+            problem::column::Side::Finite(b.upper())
+        };
+        let col = problem::column::Column::sided(lo_side, hi_side, k)
+            .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+        red_columns.push(col);
+        let red_id = problem::column::Id::new(
+            u32::try_from(red_idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+        );
+        if let Some(f) = col_fates.get_mut(orig_slot) {
+            *f = postsolve::Fate::Kept(red_id);
+        }
+    }
+
+    for slot in 0..n {
+        if orig_to_red.get(slot).copied().flatten().is_some() {
+            continue;
+        }
+        if let Some((orig_rep, upper)) = merged_info.get(slot).copied().flatten()
+            && let Some(red_rep) = orig_to_red.get(orig_rep as usize).copied().flatten()
+        {
+            if let Some(f) = col_fates.get_mut(slot) {
+                *f = postsolve::Fate::Merged {
+                    into: red_rep,
+                    upper,
+                };
+            }
+            continue;
+        }
+        if let Some(sub_idx) = ws
+            .substitutions
+            .iter()
+            .position(|f| f.column as usize == slot)
+        {
+            if let Some(f) = col_fates.get_mut(slot) {
+                *f = postsolve::Fate::Substituted(
+                    u32::try_from(sub_idx)
+                        .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+                );
+            }
+            continue;
+        }
+        let val = ws
+            .fixed_value(u32::try_from(slot).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        let fixing = ws
+            .col_fixings
+            .get(slot)
+            .and_then(|f| *f)
+            .unwrap_or(record::Fixing::Dual);
+        if let Some(f) = col_fates.get_mut(slot) {
+            *f = postsolve::Fate::Fixed { value: val, fixing };
+        }
+        let slot_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
+        for (obj_i, obj) in ws.objectives.iter().enumerate() {
+            if let Some(&c) = obj.terms.get(&slot_u32)
+                && let Some(off) = obj_offsets.get_mut(obj_i)
+            {
+                let add = c
+                    .checked_mul(i128::from(val))
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?;
+                *off = (*off)
+                    .checked_add(add)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?;
+            }
+        }
+    }
+
+    // Build merged runs map grouped by representative column.
+    let mut runs_map: BTreeMap<u32, Vec<(problem::column::Id, i64)>> = BTreeMap::new();
+    for m in &ws.merges {
+        runs_map
+            .entry(m.rep)
+            .or_default()
+            .push((problem::column::Id::new(m.absorbed), m.upper));
+    }
+    let mut runs = Vec::new();
+    for (rep_slot, mut members) in runs_map {
+        if let Some(red_rep) = orig_to_red.get(rep_slot as usize).copied().flatten() {
+            members.sort_unstable_by_key(|&(id, _)| id);
+            runs.push(postsolve::RunSplit {
+                reduced_rep: red_rep,
+                orig_rep: problem::column::Id::new(rep_slot),
+                members,
+            });
+        }
+    }
+
+    // 2. Emit live constraints: linear rows (including synchronized Big-M shadows),
+    // surviving native indicators, and surviving native cardinalities.
+    let mut red_constraints = Vec::new();
+    let mut row_fates = vec![postsolve::RowFate::Removed; ws.num_orig_constraints];
+    let mut orig_cid_to_red: BTreeMap<usize, problem::constraint::Id> = BTreeMap::new();
+
+    for row in &ws.rows {
+        if !row.live {
+            continue;
+        }
+        let (terms, constant_shift) = remap_and_fold_terms(&row.terms, &orig_to_red, ws)?;
+        let rem_lo = match row.lower {
+            Some(l) => Some(
+                l.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        let rem_hi = match row.upper {
+            Some(u) => Some(
+                u.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        if terms.is_empty() {
+            continue;
+        }
+        let range = range_from_opt_i128(rem_lo, rem_hi)?;
+        let red_cid = problem::constraint::Id::new(
+            u32::try_from(red_constraints.len())
+                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+        );
+        red_constraints.push(problem::constraint::Constraint::linear(
+            problem::constraint::LinearConstraint::new(terms, range),
+            row.origin,
+        ));
+        if let Some(orig_cid) = row.orig_id {
+            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
+            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
+                *rf = postsolve::RowFate::Kept {
+                    constraint: red_cid,
+                    constant: constant_shift,
+                };
+            }
+        }
+    }
+
+    for ind in &ws.indicators {
+        if !ind.live {
+            continue;
+        }
+        let Some(red_lit) = orig_to_red.get(ind.literal as usize).copied().flatten() else {
+            continue;
+        };
+        let (terms, constant_shift) = remap_and_fold_terms(&ind.terms, &orig_to_red, ws)?;
+        let rem_lo = match ind.lower {
+            Some(l) => Some(
+                l.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        let rem_hi = match ind.upper {
+            Some(u) => Some(
+                u.checked_sub(constant_shift)
+                    .ok_or(record::PresolveError::ArithmeticOverflow)?,
+            ),
+            None => None,
+        };
+        let range = range_from_opt_i128(rem_lo, rem_hi)?;
+        let red_cid = problem::constraint::Id::new(
+            u32::try_from(red_constraints.len())
+                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+        );
+        red_constraints.push(problem::constraint::Constraint::indicator(
+            problem::constraint::IndicatorConstraint::with_mode(
+                red_lit,
+                ind.active_on,
+                ind.mode,
+                terms,
+                range,
+            ),
+            ind.origin,
+        ));
+        if let Some(orig_cid) = ind.orig_id {
+            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
+            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
+                *rf = postsolve::RowFate::Kept {
+                    constraint: red_cid,
+                    constant: constant_shift,
+                };
+            }
+        }
+    }
+
+    for card in &ws.cardinalities {
+        if !card.live {
+            continue;
+        }
+        let mut red_cols = Vec::with_capacity(card.columns.len());
+        let mut fixed_ones = 0_u32;
+        for &orig_col in &card.columns {
+            if let Some(rc) = orig_to_red.get(orig_col as usize).copied().flatten() {
+                red_cols.push(rc);
+            } else if ws.fixed_value(orig_col) == Some(1) {
+                fixed_ones = fixed_ones.saturating_add(1);
+            }
+        }
+        if red_cols.is_empty() {
+            continue;
+        }
+        let rem_rhs = card.rhs.saturating_sub(fixed_ones);
+        let red_cid = problem::constraint::Id::new(
+            u32::try_from(red_constraints.len())
+                .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
+        );
+        red_constraints.push(problem::constraint::Constraint::cardinality(
+            problem::constraint::CardinalityConstraint::new(red_cols, card.sense, rem_rhs),
+            card.origin,
+        ));
+        if let Some(orig_cid) = card.orig_id {
+            orig_cid_to_red.insert(orig_cid.slot(), red_cid);
+            if let Some(rf) = row_fates.get_mut(orig_cid.slot()) {
+                *rf = postsolve::RowFate::Kept {
+                    constraint: red_cid,
+                    constant: i128::from(fixed_ones),
+                };
+            }
+        }
+    }
+
+    // Record RowMerged records cleanly in row_fates as Joined { into }.
+    for rec in &ws.records {
+        if let record::Record::RowMerged { into, absorbed } = rec
+            && let (Some(&red_into), Some(rf)) = (
+                orig_cid_to_red.get(&into.slot()),
+                row_fates.get_mut(absorbed.slot()),
+            )
+        {
+            *rf = postsolve::RowFate::Joined { into: red_into };
+        }
+    }
+
+    // 3. Remap objectives, levels, tie order, priorities, annotations, and keys.
+    let mut red_objs = Vec::with_capacity(ws.objectives.len());
+    for obj in &ws.objectives {
+        let mut terms = Vec::new();
+        for (&orig_slot, &coeff_wide) in &obj.terms {
+            if let Some(red_id) = orig_to_red.get(orig_slot as usize).copied().flatten()
+                && coeff_wide != 0
+            {
+                let c64 = i64::try_from(coeff_wide)
+                    .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+                terms.push((red_id, c64));
+            }
+        }
+        red_objs.push(problem::objective::Objective::new(terms));
+    }
+
+    let mut red_levels = Vec::with_capacity(orig.objectives().levels().count());
+    for (_, lvl) in orig.objectives().levels() {
+        let obj_idx = lvl.objective().slot();
+        let shift = obj_offsets.get(obj_idx).copied().unwrap_or(0);
+        let new_offset = lvl
+            .offset()
+            .checked_add(shift)
+            .ok_or(record::PresolveError::ArithmeticOverflow)?;
+        let new_row = lvl
+            .row()
+            .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied());
+        red_levels.push(problem::objective::Level::new(
+            lvl.objective(),
+            new_offset,
+            lvl.grid(),
+            lvl.rule(),
+            new_row,
+            lvl.position(),
+        ));
+    }
+
+    let red_tie = remap_tie(orig.tie(), &orig_to_red);
+    let red_priorities = remap_priorities(orig.priorities(), &kept_orig_slots);
+    let red_annotations = remap_annotations(
+        orig.annotations(),
+        &kept_orig_slots,
+        red_constraints.len(),
+        &orig_cid_to_red,
+    );
+    let red_keys = remap_keys(
+        orig.keys(),
+        &kept_orig_slots,
+        red_constraints.len(),
+        &orig_cid_to_red,
+    );
+
+    let mut red_problem = problem::Problem::new(
+        problem::column::Columns::new(red_columns),
+        problem::constraint::Constraints::new(red_constraints),
+        problem::objective::Objectives::new(red_objs, red_levels),
+        red_tie,
+        red_priorities,
+        red_annotations,
+    );
+    if !red_keys.is_empty() {
+        red_problem = red_problem.keyed(red_keys)?;
+    }
+
+    // 4. Compile structural metadata for the reduced model + preserve clique/probe hints.
+    let km = kernel::model::Model::from_problem(&red_problem)
+        .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+    let mut structure = kernel::structure::Structure::extract_from_model(&km, clock);
+    if let Some(ca) = clique_structure {
+        let root_val = kernel::structure::global_validity();
+        for rec in ca.cliques.records() {
+            let mapped_members: Vec<_> = rec
+                .members
+                .iter()
+                .filter_map(|m| {
+                    let red_c = orig_to_red.get(m.column.slot()).copied().flatten()?;
+                    Some(kernel::structure::BinaryLiteral {
+                        column: red_c,
+                        polarity: m.polarity,
+                    })
+                })
+                .collect();
+            if mapped_members.len() >= 2 {
+                structure.cliques.insert(kernel::structure::CliqueRecord {
+                    members: mapped_members,
+                    sense: rec.sense,
+                    support: rec
+                        .support
+                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
+                    validity: root_val,
+                });
+            }
+        }
+    }
+
+    let reduced_to_orig: Vec<problem::column::Id> = kept_orig_slots
+        .iter()
+        .filter_map(|&s| u32::try_from(s).ok().map(problem::column::Id::new))
+        .collect();
+
+    let postsolve = postsolve::Postsolve::from_map(
+        postsolve::PostsolveMap {
+            orig_cols: n,
+            reduced_cols: kept_orig_slots.len(),
+            col_fates,
+            row_fates,
+            reduced_to_orig,
+            substitutions: ws.substitutions.clone(),
+            obj_offsets,
+            runs,
+        },
+        ws.records.clone(),
+    );
+
+    Ok(EmittedReduction {
+        problem: red_problem,
+        postsolve,
+        structure,
+        probe_observations: ws.probe_observations.clone(),
+    })
+}
+
+fn remap_and_fold_terms(
+    terms: &[(u32, i64)],
+    orig_to_red: &[Option<problem::column::Id>],
+    ws: &working::Working,
+) -> Result<(Vec<(problem::column::Id, i64)>, i128), record::PresolveError> {
+    let mut constant_shift = 0_i128;
+    let mut remapped = Vec::with_capacity(terms.len());
+    for &(orig_slot, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        if let Some(red_id) = orig_to_red.get(orig_slot as usize).copied().flatten() {
+            remapped.push((red_id, coeff));
+        } else {
+            let fixed_v = ws.fixed_value(orig_slot).unwrap_or(0);
+            let add = i128::from(coeff)
+                .checked_mul(i128::from(fixed_v))
+                .ok_or(record::PresolveError::ArithmeticOverflow)?;
+            constant_shift = constant_shift
+                .checked_add(add)
+                .ok_or(record::PresolveError::ArithmeticOverflow)?;
+        }
+    }
+
+    Ok((remapped, constant_shift))
+}
+
+fn range_from_opt_i128(
+    lower: Option<i128>,
+    upper: Option<i128>,
+) -> Result<domain::Range, record::PresolveError> {
+    match (lower, upper) {
+        (Some(lo), Some(hi)) => {
+            if !math::side_fits(lo) || !math::side_fits(hi) {
+                return Err(record::PresolveError::ArithmeticOverflow);
+            }
+            let l64 = i64::try_from(lo).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            let u64v = i64::try_from(hi).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            if l64 == u64v {
+                Ok(domain::Range::Equal(l64))
+            } else {
+                Ok(domain::Range::between(l64, u64v)?)
+            }
+        }
+        (Some(lo), None) => {
+            if !math::side_fits(lo) {
+                return Err(record::PresolveError::ArithmeticOverflow);
+            }
+            let l64 = i64::try_from(lo).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            Ok(domain::Range::AtLeast(l64))
+        }
+        (None, Some(hi)) => {
+            if !math::side_fits(hi) {
+                return Err(record::PresolveError::ArithmeticOverflow);
+            }
+            let u64v = i64::try_from(hi).map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+            Ok(domain::Range::AtMost(u64v))
+        }
+        (None, None) => Ok(domain::Range::AtLeast(0)),
+    }
+}
+
+fn remap_tie(
+    orig: &problem::metadata::TieOrder,
+    orig_to_red: &[Option<problem::column::Id>],
+) -> problem::metadata::TieOrder {
+    let entries: Vec<_> = orig
+        .entries()
+        .iter()
+        .filter_map(|e| {
+            let red_c = orig_to_red.get(e.column().slot()).copied().flatten()?;
+            Some(problem::metadata::TieEntry::new(
+                e.coordinate(),
+                red_c,
+                e.scale(),
+            ))
+        })
+        .collect();
+
+    problem::metadata::TieOrder::new(entries)
+}
+
+fn remap_priorities(
+    orig: &problem::metadata::PriorityOrder,
+    kept_orig_slots: &[usize],
+) -> problem::metadata::PriorityOrder {
+    if orig.classes().is_empty() && orig.indicators().is_none() {
+        return problem::metadata::PriorityOrder::default();
+    }
+    let classes: Vec<_> = kept_orig_slots
+        .iter()
+        .map(|&s| orig.classes().get(s).copied().flatten())
+        .collect();
+
+    problem::metadata::PriorityOrder::new(classes, orig.indicators())
+}
+
+fn remap_annotations(
+    orig: &problem::metadata::Annotations,
+    kept_orig_slots: &[usize],
+    num_red_cons: usize,
+    orig_cid_to_red: &BTreeMap<usize, problem::constraint::Id>,
+) -> problem::metadata::Annotations {
+    let mut entries = Vec::with_capacity(orig.entries().len());
+    for entry in orig.entries() {
+        match entry.target() {
+            problem::metadata::AnnotationTarget::Columns => {
+                let vals: Vec<_> = kept_orig_slots
+                    .iter()
+                    .map(|&s| entry.values().get(s).copied().flatten())
+                    .collect();
+                entries.push(problem::metadata::AnnotationEntry::new(
+                    entry.key(),
+                    entry.target(),
+                    vals,
+                ));
+            }
+            problem::metadata::AnnotationTarget::Constraints => {
+                let mut vals = vec![None; num_red_cons];
+                for (&orig_slot, &red_cid) in orig_cid_to_red {
+                    if let Some(dst) = vals.get_mut(red_cid.slot()) {
+                        *dst = entry.values().get(orig_slot).copied().flatten();
+                    }
+                }
+                entries.push(problem::metadata::AnnotationEntry::new(
+                    entry.key(),
+                    entry.target(),
+                    vals,
+                ));
+            }
+        }
+    }
+
+    problem::metadata::Annotations::new(entries)
+}
+
+fn remap_keys(
+    orig: &problem::metadata::Keys,
+    kept_orig_slots: &[usize],
+    num_red_cons: usize,
+    orig_cid_to_red: &BTreeMap<usize, problem::constraint::Id>,
+) -> problem::metadata::Keys {
+    if orig.is_empty() {
+        return problem::metadata::Keys::default();
+    }
+    let col_keys: Vec<_> = kept_orig_slots
+        .iter()
+        .map(|&s| orig.columns().get(s).copied().flatten())
+        .collect();
+    let mut con_keys = vec![None; num_red_cons];
+    for (&orig_slot, &red_cid) in orig_cid_to_red {
+        if let Some(dst) = con_keys.get_mut(red_cid.slot()) {
+            *dst = orig.constraints().get(orig_slot).copied().flatten();
+        }
+    }
+
+    problem::metadata::Keys::new(col_keys, con_keys)
+}

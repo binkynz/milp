@@ -6,6 +6,7 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
+import tomllib
 
 WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -19,12 +20,8 @@ WORKSPACE_CRATES = {
     "milp_core": "milp-core",
     "milp_simplex": "milp-simplex",
     "milp_format": "milp-format",
-    "milp_lp": "milp-lp",
-    "milp_presolve": "milp-presolve",
-    "milp_cuts": "milp-cuts",
     "milp_mip": "milp-mip",
     "milp_cli": "milp-cli",
-    "milp_testkit": "milp-testkit",
     "milp_bench": "milp-bench",
 }
 
@@ -382,6 +379,34 @@ def check_import_groups(
     return issues
 
 
+def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
+    """Return `(crate_dirs, include_benches, include_fuzz)` from `Cargo.toml`."""
+    manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text())
+    ws = manifest.get("workspace", {})
+    members = ws.get("members", ["crates/*", "benches"])
+    excludes = ws.get("exclude", ["fuzz"])
+
+    excluded: set[pathlib.Path] = set()
+    for pat in excludes:
+        for match in WORKSPACE_ROOT.glob(pat):
+            excluded.add(match.resolve())
+
+    included: set[pathlib.Path] = set()
+    for pat in members:
+        for match in WORKSPACE_ROOT.glob(pat):
+            if match.is_dir() and match.resolve() not in excluded:
+                included.add(match.resolve())
+
+    crates_root = (WORKSPACE_ROOT / "crates").resolve()
+    crate_dirs = sorted(
+        p for p in included if p.parent == crates_root and (p / "Cargo.toml").is_file()
+    )
+    include_benches = (WORKSPACE_ROOT / "benches").resolve() in included
+    fuzz_resolved = (WORKSPACE_ROOT / "fuzz").resolve()
+    include_fuzz = fuzz_resolved in included and fuzz_resolved not in excluded
+    return crate_dirs, include_benches, include_fuzz
+
+
 def build_workspace_trees() -> tuple[
     dict[str, dict[tuple[str, ...], set[str]]],
     dict[str, dict[tuple[str, ...], tuple[str, list[str]]]],
@@ -392,15 +417,13 @@ def build_workspace_trees() -> tuple[
     reexports: dict[str, dict[tuple[str, ...], tuple[str, list[str]]]] = {}
     wildcards: dict[str, list[tuple[tuple[str, ...], str]]] = {}
 
-    crates_dir = WORKSPACE_ROOT / "crates"
-    all_roots: list[tuple[str, pathlib.Path]] = [
-        (p.name, p) for p in sorted(crates_dir.iterdir()) if p.is_dir()
-    ]
+    crate_dirs, include_benches, include_fuzz = active_workspace_paths()
+    all_roots: list[tuple[str, pathlib.Path]] = [(p.name, p) for p in crate_dirs]
     benches_dir = WORKSPACE_ROOT / "benches"
-    if benches_dir.is_dir():
+    if include_benches and benches_dir.is_dir():
         all_roots.append(("milp-benches", benches_dir))
     fuzz_dir = WORKSPACE_ROOT / "fuzz"
-    if (fuzz_dir / "fuzz_targets").is_dir():
+    if include_fuzz and (fuzz_dir / "fuzz_targets").is_dir():
         all_roots.append(("milp-fuzz", fuzz_dir))
 
     for crate_key, crate_dir in all_roots:
@@ -510,10 +533,8 @@ def main() -> int:
     trees, reexports, wildcards = build_workspace_trees()
 
     files_to_check: list[tuple[str, list[str], pathlib.Path]] = []
-    crates_dir = WORKSPACE_ROOT / "crates"
-    for crate_dir in sorted(crates_dir.iterdir()):
-        if not crate_dir.is_dir():
-            continue
+    crate_dirs, include_benches, include_fuzz = active_workspace_paths()
+    for crate_dir in crate_dirs:
         src_dir = crate_dir / "src"
         if src_dir.is_dir():
             for rs_file in sorted(src_dir.rglob("*.rs")):
@@ -526,12 +547,12 @@ def main() -> int:
                     files_to_check.append((tkey, mod_path, rs_file))
 
     benches_dir = WORKSPACE_ROOT / "benches"
-    if benches_dir.is_dir():
+    if include_benches and benches_dir.is_dir():
         for rs_file in sorted(benches_dir.glob("*.rs")):
             files_to_check.append((f"milp-benches::{rs_file.stem}", [], rs_file))
 
     fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
-    if fuzz_targets_dir.is_dir():
+    if include_fuzz and fuzz_targets_dir.is_dir():
         for rs_file in sorted(fuzz_targets_dir.glob("*.rs")):
             files_to_check.append((f"milp-fuzz::{rs_file.stem}", [], rs_file))
 

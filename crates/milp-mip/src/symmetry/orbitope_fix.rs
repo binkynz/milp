@@ -1,0 +1,256 @@
+//! Orbitopal staircase and adjacent-column lexicographic box tightenings.
+
+use super::{orbitope, propagate};
+
+pub(super) fn propagate_packing_staircase(
+    spec: &orbitope::OrbitopalSpec,
+    bounds: &mut [(i64, i64)],
+    fixings: &mut Vec<propagate::SymmetryFixing>,
+    changed: &mut bool,
+) -> bool {
+    let m = spec.rows;
+    let k = spec.cols;
+    let is_partitioning = matches!(spec.kind, orbitope::OrbitopeKind::Partitioning);
+
+    // 1. Row-level packing (`<= 1`) and partitioning (`== 1`) propagation.
+    for row in &spec.matrix {
+        let mut fixed_ones = 0_usize;
+        let mut free_col: Option<u32> = None;
+        let mut cand_count = 0_usize;
+        for &col in row {
+            let Some(&(lo, hi)) = bounds.get(col as usize) else {
+                continue;
+            };
+            if lo > hi {
+                return false;
+            }
+            if lo == 1 {
+                fixed_ones = fixed_ones.saturating_add(1);
+            }
+            if hi == 1 {
+                cand_count = cand_count.saturating_add(1);
+                free_col = Some(col);
+            }
+        }
+        if fixed_ones > 1 || (is_partitioning && cand_count == 0) {
+            return false;
+        }
+        if fixed_ones == 1 {
+            for &col in row {
+                if let Some(&(lo, hi)) = bounds.get(col as usize)
+                    && lo == 0
+                    && hi == 1
+                    && !propagate::fix_bound(
+                        col,
+                        0,
+                        0,
+                        propagate::FixingOrigin::Orbitopal,
+                        bounds,
+                        fixings,
+                        changed,
+                    )
+                {
+                    return false;
+                }
+            }
+        } else if is_partitioning
+            && cand_count == 1
+            && let Some(c) = free_col
+            && !propagate::fix_bound(
+                c,
+                1,
+                1,
+                propagate::FixingOrigin::Orbitopal,
+                bounds,
+                fixings,
+                changed,
+            )
+        {
+            return false;
+        }
+    }
+
+    // 2. Earliest active row recurrence: in a lexicographically descending
+    // packing/partitioning orbitope, column `c` cannot hold `1` at `r <= earliest_one[c - 1]`.
+    let mut earliest: Vec<Option<usize>> = vec![None; k];
+    let mut prev_min_row: Option<usize> = None;
+    for c in 0..k {
+        let start_r = match (c, prev_min_row) {
+            (0, _) => 0_usize,
+            (_, Some(pr)) => pr.saturating_add(1),
+            (_, None) => m,
+        };
+        let mut found: Option<usize> = None;
+        for r in start_r..m {
+            let Some(col) = spec.matrix.get(r).and_then(|row| row.get(c)).copied() else {
+                continue;
+            };
+            if let Some(&(_, hi)) = bounds.get(col as usize)
+                && hi >= 1
+            {
+                found = Some(r);
+                break;
+            }
+        }
+        if let Some(slot) = earliest.get_mut(c) {
+            *slot = found;
+        }
+        prev_min_row = found;
+    }
+
+    for (r, row) in spec.matrix.iter().enumerate() {
+        for (c, &col) in row.iter().enumerate() {
+            let allowed_from = if c == 0 {
+                0_usize
+            } else {
+                earliest
+                    .get(c.saturating_sub(1))
+                    .copied()
+                    .flatten()
+                    .map_or(m, |er| er.saturating_add(1))
+            };
+            if r < allowed_from
+                && !propagate::fix_bound(
+                    col,
+                    0,
+                    0,
+                    propagate::FixingOrigin::Orbitopal,
+                    bounds,
+                    fixings,
+                    changed,
+                )
+            {
+                return false;
+            }
+        }
+    }
+
+    // 3. Backward forcing: if column `c >= 1` is fixed to `1` at row `r`,
+    // check whether column `c - 1` has a UNIQUE admissible row in `[earliest[c-1]..r)`.
+    for c in 1..k {
+        let Some(first_c_one) = (0..m).find(|&r| {
+            spec.matrix
+                .get(r)
+                .and_then(|row| row.get(c))
+                .and_then(|&col| bounds.get(col as usize))
+                .is_some_and(|&(lo, _)| lo == 1)
+        }) else {
+            continue;
+        };
+        let min_prev = earliest
+            .get(c.saturating_sub(1))
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        if min_prev >= first_c_one {
+            return false;
+        }
+        let mut prev_candidates = Vec::new();
+        let mut prev_already_one = false;
+        for r in min_prev..first_c_one {
+            if let Some(&col) = spec
+                .matrix
+                .get(r)
+                .and_then(|row| row.get(c.saturating_sub(1)))
+                && let Some(&(lo, hi)) = bounds.get(col as usize)
+            {
+                if lo == 1 {
+                    prev_already_one = true;
+                    break;
+                }
+                if hi == 1 {
+                    prev_candidates.push(col);
+                }
+            }
+        }
+        if !prev_already_one {
+            if prev_candidates.is_empty() {
+                return false;
+            }
+            if prev_candidates.len() == 1
+                && let Some(&only_col) = prev_candidates.first()
+                && !propagate::fix_bound(
+                    only_col,
+                    1,
+                    1,
+                    propagate::FixingOrigin::Orbitopal,
+                    bounds,
+                    fixings,
+                    changed,
+                )
+            {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+pub(super) fn propagate_adjacent_columns_lex(
+    spec: &orbitope::OrbitopalSpec,
+    bounds: &mut [(i64, i64)],
+    fixings: &mut Vec<propagate::SymmetryFixing>,
+    changed: &mut bool,
+) -> bool {
+    for c in 0..spec.cols.saturating_sub(1) {
+        let mut r = 0_usize;
+        while r < spec.rows {
+            let Some(row) = spec.matrix.get(r) else {
+                break;
+            };
+            let (Some(&col_a), Some(&col_b)) = (row.get(c), row.get(c.saturating_add(1))) else {
+                break;
+            };
+            let (Some(&(lo_a, hi_a)), Some(&(lo_b, hi_b))) =
+                (bounds.get(col_a as usize), bounds.get(col_b as usize))
+            else {
+                break;
+            };
+            if lo_a > hi_a || lo_b > hi_b {
+                return false;
+            }
+            if hi_a < lo_b {
+                return false;
+            }
+            if lo_b > lo_a
+                && !propagate::fix_bound(
+                    col_a,
+                    lo_b,
+                    hi_a,
+                    propagate::FixingOrigin::Orbitopal,
+                    bounds,
+                    fixings,
+                    changed,
+                )
+            {
+                return false;
+            }
+            if hi_a < hi_b
+                && !propagate::fix_bound(
+                    col_b,
+                    lo_b,
+                    hi_a,
+                    propagate::FixingOrigin::Orbitopal,
+                    bounds,
+                    fixings,
+                    changed,
+                )
+            {
+                return false;
+            }
+            let (Some(&(n_lo_a, n_hi_a)), Some(&(n_lo_b, n_hi_b))) =
+                (bounds.get(col_a as usize), bounds.get(col_b as usize))
+            else {
+                break;
+            };
+            if n_lo_a == n_hi_a && n_lo_b == n_hi_b && n_lo_a == n_lo_b {
+                r = r.saturating_add(1);
+                continue;
+            }
+            break;
+        }
+    }
+
+    true
+}

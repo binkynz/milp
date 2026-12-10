@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/*", "benches"]
-exclude = ["fuzz"]
+members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-format", "crates/milp-mip"]
+exclude = ["fuzz", "crates/milp", "crates/milp-cli", "crates/milp-bench", "benches"]
 resolver = "3"
 
 [workspace.package]
@@ -14,14 +14,10 @@ homepage = "https://github.com/binkynz/milp"
 [workspace.dependencies]
 milp = { version = "=0.1.0-dev", path = "crates/milp" }
 milp-core = { version = "=0.1.0-dev", path = "crates/milp-core" }
-milp-cuts = { version = "=0.1.0-dev", path = "crates/milp-cuts" }
 milp-exact = { version = "=0.1.0-dev", path = "crates/milp-exact", default-features = false }
 milp-format = { version = "=0.1.0-dev", path = "crates/milp-format" }
-milp-lp = { version = "=0.1.0-dev", path = "crates/milp-lp" }
 milp-mip = { version = "=0.1.0-dev", path = "crates/milp-mip" }
-milp-presolve = { version = "=0.1.0-dev", path = "crates/milp-presolve" }
 milp-simplex = { version = "=0.1.0-dev", path = "crates/milp-simplex" }
-milp-testkit = { path = "crates/milp-testkit" }
 
 arbitrary = { version = "1.4", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }

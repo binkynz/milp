@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Exact deterministic mixed-integer programming search kernel, metrics, candidate verification, and unified primal heuristics"
+description = "Unified exact deterministic mixed-integer programming kernel, policy, LP bridge, presolve, symmetry, cuts, and certification"
 readme = "README.md"
 include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 keywords = ["milp", "mip", "branch-and-cut", "optimization", "exact-arithmetic"]
@@ -23,11 +23,9 @@ vipr = ["dep:milp-format"]
 
 [dependencies]
 milp-core = { workspace = true, features = ["bigint"] }
-milp-cuts.workspace = true
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, features = ["vipr"], optional = true }
-milp-lp.workspace = true
-milp-presolve.workspace = true
+milp-simplex.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true
 num-traits.workspace = true

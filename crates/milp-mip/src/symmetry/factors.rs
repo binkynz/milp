@@ -1,0 +1,399 @@
+//! Connected symmetry support factorization, Omega-lex indexing, and orbital CSR structures.
+//!
+//! Decomposes generating automorphisms into independent connected column
+//! factors, builds static `Omega`-lex rank vectors with tie directions, and
+//! compiles CSR stabilizer indices + constraint bias directions for dynamic
+//! orbital fixing without floating-point heuristics.
+//!
+//! # References
+//!
+//! - Francois Margot (2002). Pruning by isomorphism in branch-and-cut.
+//!   Mathematical Programming 94:71-90.
+//! - James Ostrowski, Jeff Linderoth, Fabrizio Rossi, and Stefano Smriglio (2011).
+//!   Orbital branching. Mathematical Programming 126:147-178.
+//! - Christopher Hojny and Marc E. Pfetsch (2019). Polytopes associated with symmetry
+//!   handling. Mathematical Programming 175:197-240.
+
+use std::collections::BTreeMap;
+
+use milp_core::{clock, problem};
+
+use super::verify;
+
+/// Column value preference inferred when breaking orbital ties dynamically.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OrbitalDirection {
+    /// Push lexicographic leaders toward upper bounds / `1` first.
+    Upper,
+    /// Push lexicographic leaders toward lower bounds / `0` first.
+    Lower,
+}
+
+/// Static lexicographic constraint component extracted from one independent symmetry factor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexFactor {
+    /// Independent generator subset belonging to this connected factor.
+    pub generators: Vec<verify::Permutation>,
+    /// Ordered column slots forming `Omega` (`0..k`) in canonical branching order.
+    pub omega: Vec<u32>,
+    /// Rank lookup (`omega_pos_of[col]` or `u32::MAX` if not in `omega`).
+    pub omega_rank: Vec<u32>,
+    /// Sign `tau` (`1` prefers larger values first, `-1` prefers smaller values first).
+    pub tau_sign: i8,
+}
+
+/// Dynamic orbital fixing CSR index allowing fast stabilizer orbit computation.
+#[derive(Clone, Debug)]
+pub struct OrbitalGroup {
+    /// Column preference chosen from global row/objective signs.
+    pub direction: OrbitalDirection,
+    /// Binary columns eligible for orbital fixing (`num_cols` flags).
+    pub binary_cols: Vec<bool>,
+    /// Generator list (`0..num_gens`) indexed by CSR lists.
+    pub generators: Vec<verify::Permutation>,
+    /// CSR offsets into `gen_moved_cols` (`num_gens + 1`).
+    pub gen_offsets: Vec<usize>,
+    /// Columns moved by each generator `(col, image)`.
+    pub gen_moved_cols: Vec<(u32, u32)>,
+    /// Column-to-generators CSR offsets (`num_cols + 1`) listing generators moving `col`.
+    pub col_gen_offsets: Vec<usize>,
+    /// Flattened generator indices touching each column.
+    pub col_gen_indices: Vec<usize>,
+}
+
+/// Complete compiled symmetry breaking plan derived from detected generators.
+#[derive(Clone, Debug)]
+pub struct SymmetryStructure {
+    /// Independent generator support factors for static `Omega`-lex breaking.
+    pub lex_factors: Vec<LexFactor>,
+    /// Dynamic orbital stabilizer CSR index across all generators.
+    pub orbital_group: Option<OrbitalGroup>,
+}
+
+/// Decomposes `generators` into connected factors and builds `Omega`-lex and CSR orbital data.
+#[must_use]
+pub fn compile_structure(
+    problem: &problem::Problem,
+    generators: &[verify::Permutation],
+    clock: &mut clock::DetClock,
+) -> SymmetryStructure {
+    let non_identity: Vec<verify::Permutation> = generators
+        .iter()
+        .filter(|g| !g.is_identity())
+        .cloned()
+        .collect();
+    if non_identity.is_empty() {
+        return SymmetryStructure {
+            lex_factors: Vec::new(),
+            orbital_group: None,
+        };
+    }
+
+    let num_cols = problem.columns().len();
+    let binary_cols = collect_binary_flags(problem);
+    let direction = choose_orbital_direction(problem, &non_identity, &binary_cols, clock);
+    let lex_factors = build_lex_factors(num_cols, &non_identity, direction, clock);
+    let orbital_group = build_orbital_group(num_cols, non_identity, binary_cols, direction, clock);
+
+    SymmetryStructure {
+        lex_factors,
+        orbital_group: Some(orbital_group),
+    }
+}
+
+fn collect_binary_flags(problem: &problem::Problem) -> Vec<bool> {
+    let bounds_vec = problem.steering_bounds();
+    problem
+        .columns()
+        .iter()
+        .map(|(cid, col)| {
+            let is_int = matches!(col.integrality(), problem::column::Integrality::Integer);
+            let (lo, hi) = match bounds_vec.get(cid.slot()) {
+                Some(Ok(b)) => (b.lower(), b.upper()),
+                _ => (col.bounds().lower(), col.bounds().upper()),
+            };
+            is_int && lo == 0 && hi == 1
+        })
+        .collect()
+}
+
+/// Determines whether symmetric binary columns tend to be upper-bounded (packing/indicator)
+/// or lower-bounded (covering), returning exact `OrbitalDirection`.
+#[must_use]
+pub fn choose_orbital_direction(
+    problem: &problem::Problem,
+    generators: &[verify::Permutation],
+    binary_cols: &[bool],
+    clock: &mut clock::DetClock,
+) -> OrbitalDirection {
+    let num_cols = problem.columns().len();
+    let mut in_sym = vec![false; num_cols];
+    for perm in generators {
+        for &(col, _) in &perm.support {
+            if let Some(flag) = in_sym.get_mut(col as usize) {
+                *flag = true;
+            }
+        }
+    }
+
+    let mut upper_bias = 0_i128;
+    let mut lower_bias = 0_i128;
+
+    for (_, con) in problem.constraints().iter() {
+        match con.kind() {
+            problem::constraint::ConstraintKind::Linear(row) => {
+                let (lo, hi) = row.range().bounds();
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(row.terms().len()).unwrap_or(u64::MAX),
+                );
+                for &(col, coeff) in row.terms() {
+                    let s = col.slot();
+                    if !in_sym.get(s).copied().unwrap_or(false)
+                        || !binary_cols.get(s).copied().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if hi.is_some() {
+                        if coeff > 0 {
+                            upper_bias = upper_bias.saturating_add(1);
+                        } else if coeff < 0 {
+                            lower_bias = lower_bias.saturating_add(1);
+                        }
+                    }
+                    if lo.is_some() {
+                        if coeff > 0 {
+                            lower_bias = lower_bias.saturating_add(1);
+                        } else if coeff < 0 {
+                            upper_bias = upper_bias.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            problem::constraint::ConstraintKind::Indicator(ind) => {
+                let lit_s = ind.literal().slot();
+                if in_sym.get(lit_s).copied().unwrap_or(false)
+                    && binary_cols.get(lit_s).copied().unwrap_or(false)
+                {
+                    match ind.active_on() {
+                        problem::constraint::ActiveOn::One => {
+                            upper_bias = upper_bias.saturating_add(1);
+                        }
+                        problem::constraint::ActiveOn::Zero => {
+                            lower_bias = lower_bias.saturating_add(1);
+                        }
+                    }
+                }
+                let (lo, hi) = ind.range().bounds();
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(ind.terms().len()).unwrap_or(u64::MAX),
+                );
+                for &(col, coeff) in ind.terms() {
+                    let s = col.slot();
+                    if !in_sym.get(s).copied().unwrap_or(false)
+                        || !binary_cols.get(s).copied().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if hi.is_some() {
+                        if coeff > 0 {
+                            upper_bias = upper_bias.saturating_add(1);
+                        } else if coeff < 0 {
+                            lower_bias = lower_bias.saturating_add(1);
+                        }
+                    }
+                    if lo.is_some() {
+                        if coeff > 0 {
+                            lower_bias = lower_bias.saturating_add(1);
+                        } else if coeff < 0 {
+                            upper_bias = upper_bias.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            problem::constraint::ConstraintKind::Cardinality(card) => {
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(card.columns().len()).unwrap_or(u64::MAX),
+                );
+                let sym_count = card
+                    .columns()
+                    .iter()
+                    .filter(|c| {
+                        let s = c.slot();
+                        in_sym.get(s).copied().unwrap_or(false)
+                            && binary_cols.get(s).copied().unwrap_or(false)
+                    })
+                    .count();
+                let weight = i128::try_from(sym_count).unwrap_or(i128::MAX);
+                match card.sense() {
+                    problem::constraint::CardinalitySense::AtMost => {
+                        upper_bias = upper_bias.saturating_add(weight);
+                    }
+                    problem::constraint::CardinalitySense::AtLeast => {
+                        lower_bias = lower_bias.saturating_add(weight);
+                    }
+                    problem::constraint::CardinalitySense::Equal => {
+                        upper_bias = upper_bias.saturating_add(weight);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if lower_bias > upper_bias {
+        OrbitalDirection::Lower
+    } else {
+        OrbitalDirection::Upper
+    }
+}
+
+fn build_lex_factors(
+    num_cols: usize,
+    generators: &[verify::Permutation],
+    direction: OrbitalDirection,
+    clock: &mut clock::DetClock,
+) -> Vec<LexFactor> {
+    let mut col_to_comp: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut parent: Vec<usize> = (0..generators.len()).collect();
+
+    for (gid, perm) in generators.iter().enumerate() {
+        for &(c, _) in &perm.support {
+            if let Some(&prev) = col_to_comp.get(&c) {
+                uf_union(&mut parent, gid, prev);
+            } else {
+                col_to_comp.insert(c, gid);
+            }
+        }
+    }
+
+    let mut comp_map: BTreeMap<usize, Vec<verify::Permutation>> = BTreeMap::new();
+    for (gid, perm) in generators.iter().enumerate() {
+        let root = uf_find(&mut parent, gid);
+        comp_map.entry(root).or_default().push(perm.clone());
+    }
+
+    let tau_sign = match direction {
+        OrbitalDirection::Upper => 1_i8,
+        OrbitalDirection::Lower => -1_i8,
+    };
+
+    let mut factors = Vec::with_capacity(comp_map.len());
+    for (_, comp_gens) in comp_map {
+        let mut support_cols: Vec<u32> = comp_gens
+            .iter()
+            .flat_map(|g| g.support.iter().map(|&(c, _)| c))
+            .collect();
+        support_cols.sort_unstable();
+        support_cols.dedup();
+
+        let mut omega_rank = vec![u32::MAX; num_cols];
+        for (rank_pos, &col) in support_cols.iter().enumerate() {
+            if let Some(slot) = omega_rank.get_mut(col as usize) {
+                *slot = u32::try_from(rank_pos).unwrap_or(u32::MAX);
+            }
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(support_cols.len()).unwrap_or(u64::MAX),
+        );
+
+        factors.push(LexFactor {
+            generators: comp_gens,
+            omega: support_cols,
+            omega_rank,
+            tau_sign,
+        });
+    }
+
+    factors
+}
+
+fn build_orbital_group(
+    num_cols: usize,
+    generators: Vec<verify::Permutation>,
+    binary_cols: Vec<bool>,
+    direction: OrbitalDirection,
+    clock: &mut clock::DetClock,
+) -> OrbitalGroup {
+    let num_gens = generators.len();
+    let mut gen_offsets = Vec::with_capacity(num_gens.saturating_add(1));
+    let mut gen_moved_cols = Vec::new();
+    let mut by_col: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
+
+    let mut cursor = 0_usize;
+    for (gid, perm) in generators.iter().enumerate() {
+        gen_offsets.push(cursor);
+        for &(col, img) in &perm.support {
+            gen_moved_cols.push((col, img));
+            if let Some(list) = by_col.get_mut(col as usize)
+                && list.last().copied() != Some(gid)
+            {
+                list.push(gid);
+            }
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    gen_offsets.push(cursor);
+
+    let mut col_gen_offsets = Vec::with_capacity(num_cols.saturating_add(1));
+    let mut col_gen_indices = Vec::new();
+    let mut c_cursor = 0_usize;
+    for list in by_col {
+        col_gen_offsets.push(c_cursor);
+        c_cursor = c_cursor.saturating_add(list.len());
+        col_gen_indices.extend(list);
+    }
+    col_gen_offsets.push(c_cursor);
+
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(gen_moved_cols.len()).unwrap_or(u64::MAX),
+    );
+
+    OrbitalGroup {
+        direction,
+        binary_cols,
+        generators,
+        gen_offsets,
+        gen_moved_cols,
+        col_gen_offsets,
+        col_gen_indices,
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    let mut root = x;
+    while let Some(&p) = parent.get(root) {
+        if p == root {
+            break;
+        }
+        root = p;
+    }
+    while x != root {
+        let Some(&next) = parent.get(x) else {
+            break;
+        };
+        if let Some(p) = parent.get_mut(x) {
+            *p = root;
+        }
+        x = next;
+    }
+
+    root
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        let lo = ra.min(rb);
+        let hi = ra.max(rb);
+        if let Some(p) = parent.get_mut(hi) {
+            *p = lo;
+        }
+    }
+}

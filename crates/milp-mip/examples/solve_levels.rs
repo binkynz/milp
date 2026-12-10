@@ -1,152 +1,73 @@
-//! End-to-end demonstration of single-worker inline solving, multi-worker shared
-//! `ThreadPool` solving, lexicographic multi-objective solving, and (with `--features vipr`)
-//! parallel certified VIPR 1.0 proof emission via `milp_mip`.
+//! Demonstrates lowering a mixed linear/indicator/cardinality problem into
+//! `milp_mip::kernel::model::Model`, running sparse propagation, solving the LP
+//! relaxation via `milp_mip::lp_bridge::session::LpSession`, and completing a
+//! discrete assignment cleanly.
 
 use std::error::Error;
 use std::sync::Arc;
 
-use milp_core::model::{builder, column, level, problem, row};
-use milp_core::{domain, exec};
-use milp_mip::config::types;
-use milp_mip::{config, solve};
-
-fn build_single_level_knapsack() -> Result<Arc<problem::MipProblem>, Box<dyn Error>> {
-    let mut mb = builder::Builder::new();
-    let weights = [3_i64, 4, 2, 5, 3, 6, 4, 2];
-    let profits = [-7_i64, -9, -4, -10, -6, -11, -8, -5];
-    let mut vars = Vec::with_capacity(weights.len());
-    for _ in weights {
-        vars.push(mb.column_domain(domain::Bounds::new(0, 1)?, column::Integrality::Integer)?);
-    }
-
-    let cap_terms: Vec<(column::Id, i64)> = vars.iter().copied().zip(weights).collect();
-    mb.row_domain(
-        cap_terms,
-        domain::Range::AtMost(13),
-        row::Origin::Model(row::Tag::new(0)),
-    )?;
-    for (idx, chunk) in vars.chunks_exact(2).enumerate() {
-        let pair = chunk.to_vec();
-        if let [a, b] = pair.as_slice() {
-            let tag = u32::try_from(idx + 1)?;
-            mb.row_domain(
-                vec![(*a, 1), (*b, 1)],
-                domain::Range::AtMost(1),
-                row::Origin::Model(row::Tag::new(tag)),
-            )?;
-        }
-    }
-
-    let obj_terms: Vec<(column::Id, i64)> = vars.into_iter().zip(profits).collect();
-    let obj = mb.objective(obj_terms)?;
-    mb.level(level::Level::new(
-        obj,
-        0,
-        Some(1),
-        level::Rule::Exact,
-        None,
-        level::Position::Last,
-    ))?;
-
-    Ok(Arc::new(mb.build()))
-}
-
-fn build_two_level_allocation() -> Result<Arc<problem::MipProblem>, Box<dyn Error>> {
-    let mut mb = builder::Builder::new();
-    let x0 = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
-    let x1 = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
-    let x2 = mb.column_domain(domain::Bounds::new(0, 4)?, column::Integrality::Integer)?;
-
-    mb.row_domain(
-        vec![(x0, 1), (x1, 1), (x2, 1)],
-        domain::Range::AtLeast(5),
-        row::Origin::Model(row::Tag::new(0)),
-    )?;
-    mb.row_domain(
-        vec![(x0, 2), (x1, 1)],
-        domain::Range::AtLeast(3),
-        row::Origin::Model(row::Tag::new(1)),
-    )?;
-
-    let obj0 = mb.objective(vec![(x0, 1), (x1, 1), (x2, 1)])?;
-    let obj1 = mb.objective(vec![(x0, 3), (x1, 1), (x2, 2)])?;
-    mb.level(level::Level::new(
-        obj0,
-        0,
-        Some(1),
-        level::Rule::Exact,
-        None,
-        level::Position::Earlier,
-    ))?;
-    mb.level(level::Level::new(
-        obj1,
-        0,
-        Some(1),
-        level::Rule::Exact,
-        None,
-        level::Position::Last,
-    ))?;
-
-    Ok(Arc::new(mb.build()))
-}
+use milp_core::clock;
+use milp_core::domain;
+use milp_core::problem::{builder, column, constraint, objective};
+use milp_mip::kernel::{model, propagation, structure, trail};
+use milp_mip::lp_bridge::{completion, session};
+use milp_mip::policy;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let knapsack = build_single_level_knapsack()?;
-
-    // 1. Single-thread solve using default configuration.
-    let single_cfg = config::EngineConfig::default();
-    let single_out = solve::solve(Arc::clone(&knapsack), &single_cfg)?;
-    println!(
-        "single-thread: verdict={:?} obj={:?} nodes={}",
-        single_out.verdict(),
-        single_out.levels.level_values,
-        single_out.metrics.nodes_processed()
-    );
-
-    // 2. Deterministic multi-worker solve on a caller-owned ThreadPool.
-    let workers = exec::WorkerCount::new(4)?;
-    let pool = exec::ThreadPool::new(exec::ThreadPoolConfig::new(workers))?;
-    let pool_exec = exec::Execution::Pool { pool, workers };
-    let pool_out = solve::solve_with(Arc::clone(&knapsack), &single_cfg, pool_exec.clone(), None)?;
-    println!(
-        "pool-4-worker: verdict={:?} obj={:?} work={}",
-        pool_out.verdict(),
-        pool_out.levels.level_values,
-        pool_out.metrics.total_ticks().get()
-    );
-
-    // 3. Multi-level lexicographic solve via LexOrchestrator.
-    let lex_problem = build_two_level_allocation()?;
-    let lex_out = solve::LexOrchestrator::new().solve(
-        lex_problem,
-        &single_cfg,
-        &solve::SolveOptions::new(),
+    let mut mb = builder::Builder::new();
+    let sw = mb.add_binary()?;
+    let x = mb.add_column(column::Column::bounded(
+        0,
+        10,
+        column::Integrality::Continuous,
+    )?)?;
+    mb.add_linear_domain(
+        vec![(sw, 1), (x, 2)],
+        domain::Range::AtLeast(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
     )?;
-    println!(
-        "lexicographic: verdict={:?} levels={:?}",
-        lex_out.verdict(),
-        lex_out.levels.level_values
-    );
+    mb.add_indicator_domain(
+        sw,
+        constraint::ActiveOn::One,
+        constraint::IndicatorMode::If,
+        vec![(x, 1)],
+        domain::Range::AtLeast(2),
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )?;
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(sw, 4), (x, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )?;
 
-    // 4. Parallel certified VIPR 1.0 proof emission (enabled with `--features vipr`).
-    #[cfg(feature = "vipr")]
-    {
-        let cert_cfg = config::EngineConfig::certified()
-            .with_execution(types::ExecutionMode::Dedicated(types::WorkerCount::new(4)?));
-        let cert_out = solve::solve_with(knapsack, &cert_cfg, pool_exec, None)?;
-        if let Some(bytes) = cert_out.witnesses.vipr_proof.as_deref() {
-            println!(
-                "certified-vipr-4-worker: verdict={:?} obj={:?} vipr_bytes={}",
-                cert_out.verdict(),
-                cert_out.levels.level_values,
-                bytes.len()
-            );
-        }
-    }
-    #[cfg(not(feature = "vipr"))]
-    {
-        let _ = (knapsack, pool_exec, types::FeatureSwitch::On);
-    }
+    let prob = mb.build()?;
+    let pol = policy::MipPolicy::default();
+    pol.validate()?;
+
+    let km = Arc::new(model::Model::from_problem(&prob)?);
+    let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, pol.execution.family_weights());
+
+    let st = structure::Structure::extract_from_model(&km, &mut clk);
+    let mut tr = trail::Trail::from_model(&km);
+    let mut prop = propagation::Propagation::new(Arc::clone(&km));
+    let prop_out = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+    println!("propagation: {prop_out:?}");
+
+    let mut lp = session::LpSession::from_kernel_model(&km, pol.lp_bridge)?;
+    let lp_out = lp.solve(
+        session::LpRequest::from_policy(&pol.lp_bridge),
+        None,
+        &mut clk,
+    )?;
+    println!("lp relaxation: {lp_out:?}");
+
+    let comp = completion::solve_exact_completion(
+        &completion::CompletionRequest::new(&km, &[(sw, 1)], &pol.lp_bridge),
+        None,
+        &mut clk,
+    );
+    println!("exact completion (sw=1): {comp:?}");
 
     Ok(())
 }

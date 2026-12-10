@@ -1,0 +1,1086 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Integration tests covering all 9 exact cutting-plane families, exact soundness regressions,
+//! generation-stamped `CutPool` delta synchronization, smooth `DetClock`/ROI adaptation across row
+//! counts, and parallel VIPR 1.0 proof DAG stitching + eviction independence.
+
+use std::sync::Arc;
+
+use milp_core::problem::{self, builder, column, constraint, objective};
+#[cfg(feature = "vipr")]
+use milp_core::space::node as space_node;
+use milp_core::{check, clock, domain, row_origin};
+use milp_exact::number;
+#[cfg(feature = "vipr")]
+use milp_format::vipr as format_vipr;
+#[cfg(feature = "vipr")]
+use milp_mip::cert::{self, dag, derive as cert_derive, leaf as cert_leaf};
+use milp_mip::cuts::{
+    cglp, clique, cut, exact, flow, gomory, implied, knapsack, mir, pool, round, scheduler,
+    separate, settings, strong_cg, zerohalf,
+};
+use milp_mip::kernel::{model as kernel_model, structure};
+use milp_mip::lp_bridge::{basis, session};
+use milp_mip::policy;
+
+fn make_clock() -> clock::DetClock {
+    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform())
+}
+
+fn problem_satisfied_exactly(prob: &problem::Problem, point_i64: &[i64]) -> bool {
+    let point_rat: Vec<number::Rational> = point_i64
+        .iter()
+        .map(|&v| number::Rational::new(i128::from(v), 1).unwrap())
+        .collect();
+    let mode = check::CheckMode::Integral;
+
+    check::check_problem(prob, &point_rat, mode).is_ok()
+}
+
+fn verify_cuts_exact(
+    family: &str,
+    prob: &problem::Problem,
+    cuts: &[cut::Cut],
+    lp_point: &[f64],
+    feasible_points: &[Vec<i64>],
+) {
+    assert!(
+        !cuts.is_empty(),
+        "{family}: expected at least one separated cut"
+    );
+    assert!(
+        !feasible_points.is_empty(),
+        "{family}: must supply feasible reference points"
+    );
+    for pt in feasible_points {
+        assert!(
+            problem_satisfied_exactly(prob, pt),
+            "test witness point {pt:?} must satisfy problem constraints exactly"
+        );
+    }
+
+    for cut_obj in cuts {
+        let meta = cut_obj.vipr_metadata();
+        assert_eq!(meta.terms, cut_obj.terms());
+        assert_eq!(meta.upper, cut_obj.upper());
+
+        let lhs_lp = cut_obj.activity(lp_point);
+        assert!(
+            lhs_lp > f64::from(i32::try_from(cut_obj.upper()).unwrap_or(0)) + 1e-6
+                || cut_obj.efficacy(lp_point) > 1e-6,
+            "emitted cut {:?} <= {} was not violated at {lp_point:?} (lhs={lhs_lp})",
+            cut_obj.terms(),
+            cut_obj.upper()
+        );
+
+        for pt in feasible_points {
+            let lhs: i128 = cut_obj
+                .terms()
+                .iter()
+                .map(|&(col, coeff)| {
+                    let x = i128::from(pt.get(col.slot()).copied().unwrap_or(0));
+                    i128::from(coeff) * x
+                })
+                .sum();
+            assert!(
+                lhs <= i128::from(cut_obj.upper()),
+                "cut {:?} <= {} violated feasible point {pt:?} with lhs={lhs}",
+                cut_obj.terms(),
+                cut_obj.upper()
+            );
+        }
+    }
+}
+
+fn build_bases_and_sides(
+    prob: &problem::Problem,
+) -> (
+    structure::Structure,
+    Vec<exact::BoundSides>,
+    Vec<exact::BoundSides>,
+    Vec<separate::BaseInequality>,
+) {
+    let km = Arc::new(kernel_model::Model::from_problem(prob).unwrap());
+    let mut clk = make_clock();
+    let st = structure::Structure::extract_from_model(&km, &mut clk);
+    let col_sides = exact::read_col_bound_sides(prob);
+    let row_sides = exact::read_row_bound_sides(prob);
+    let val = structure::global_validity();
+    let bases = separate::collect_base_inequalities(prob, &row_sides, val);
+    (st, col_sides, row_sides, bases)
+}
+
+#[test]
+fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
+    let mut dummy_clk = make_clock();
+    let _guard = dummy_clk.enter_dummy();
+    let lvl = objective::LevelId::new(0);
+    let val = structure::global_validity();
+    let scope = separate::SeparationScope::root(val, lvl);
+
+    // 1. Knapsack cover: 4 x0 + 4 x1 + 4 x2 <= 9 at x = (0.75, 0.75, 0.75).
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 4), (x1, 4), (x2, 4)],
+            domain::Range::AtMost(9),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.75, 0.75, 0.75];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = knapsack::separate(&env, &bases);
+        verify_cuts_exact(
+            "knapsack",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![1, 1, 0], vec![1, 0, 1], vec![0, 1, 1], vec![0, 0, 0]],
+        );
+        assert!(res.cuts.iter().all(|c| c.vipr_metadata().is_rank_one));
+    }
+
+    // 2. Complemented MIR: 5 x0 + 5 x1 <= 12 at x = (1.2, 1.2) -> x0 + x1 <= 2.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 5).unwrap();
+        let x1 = mb.add_integer(0, 5).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 5), (x1, 5)],
+            domain::Range::AtMost(12),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [1.2, 1.2];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = mir::separate(&env, &bases);
+        verify_cuts_exact(
+            "mir",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![2, 0], vec![1, 1], vec![0, 2]],
+        );
+    }
+
+    // 3. Clique: x0+x1 <= 1, x1+x2 <= 1, x0+x2 <= 1 at x = (0.5, 0.5, 0.5) -> x0+x1+x2 <= 1.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x1, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.5, 0.5, 0.5];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = clique::separate(&env, &bases);
+        verify_cuts_exact(
+            "clique",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1], vec![0, 0, 0]],
+        );
+    }
+
+    // 4. Zero-Half: x0+x1<=1, x1+x2<=1, x0+x2<=1 at x = (0.5, 0.5, 0.5) -> x0+x1+x2 <= 1.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x1, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x2, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.5, 0.5, 0.5];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = zerohalf::separate(&env, &bases);
+        verify_cuts_exact(
+            "zerohalf",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![1, 0, 0], vec![0, 1, 0], vec![0, 0, 1], vec![0, 0, 0]],
+        );
+    }
+
+    // 5. Simple generalized flow cover: y0 + y1 <= 5 with VUBs y0 <= 4 x0, y1 <= 4 x1.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let y0 = mb.add_integer(0, 4).unwrap();
+        let y1 = mb.add_integer(0, 4).unwrap();
+        mb.add_linear_domain(
+            vec![(y0, 1), (y1, 1)],
+            domain::Range::AtMost(5),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(y0, 1), (x0, -4)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(y1, 1), (x1, -4)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.75, 0.5, 3.0, 2.0];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = flow::separate(&env, &bases);
+        verify_cuts_exact(
+            "flow",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[
+                vec![1, 0, 4, 0],
+                vec![1, 1, 3, 2],
+                vec![0, 1, 0, 4],
+                vec![0, 0, 0, 0],
+            ],
+        );
+    }
+
+    // 6. Strong CG rank-1: 3 x0 + 3 x1 <= 7 at x = (7/6, 7/6).
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 4).unwrap();
+        let x1 = mb.add_integer(0, 4).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 3), (x1, 3)],
+            domain::Range::AtMost(7),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [7.0 / 6.0, 7.0 / 6.0];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = strong_cg::separate(&env, &bases);
+        verify_cuts_exact(
+            "strong_cg",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![2, 0], vec![1, 1], vec![0, 2]],
+        );
+    }
+
+    // 7. Gomory session + explicit tableau separation: min x0+x1 s.t. 2 x0 + 2 x1 >= 3.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 5).unwrap();
+        let x1 = mb.add_integer(0, 5).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, _) = build_bases_and_sides(&prob);
+        let km = kernel_model::Model::from_problem(&prob).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = make_clock();
+        let mut sess = session::LpSession::from_kernel_model(&km, lp_pol).unwrap();
+        let req = session::LpRequest::from_policy(&lp_pol)
+            .with_budget(
+                policy::PositiveCount::const_new(200),
+                policy::DetBudget::from_ticks(8),
+            )
+            .with_bound_mode(policy::BoundEvalMode::Direct);
+        let outcome = sess.solve(req, None, &mut clk).unwrap();
+        let lp = match outcome {
+            session::LpOutcome::Optimal { primal, .. } => primal,
+            other => panic!("expected LP optimum for Gomory test, got {other:?}"),
+        };
+        let mapping = gomory::TableauRowMapping::empty();
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = gomory::separate_session(&mut sess, &mapping, &env);
+        verify_cuts_exact(
+            "gomory",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![1, 1], vec![2, 0], vec![0, 2]],
+        );
+
+        // Explicit tableau path with manual fractional basic variable x0 + rho:
+        let cid0 = km.linear_rows().first().unwrap().id;
+        let row_origin = milp_mip::cuts::gomory_tableau::TableauRowOrigin::Problem(cid0);
+        let basic = milp_mip::cuts::gomory_tableau::TableauVar::Column(x0);
+        let explicit_cut = gomory::separate_explicit_row(
+            &env,
+            basic,
+            &[(row_origin, 0.5)],
+            &[
+                Some(basis::BasisStatus::Basic),
+                Some(basis::BasisStatus::Lower),
+            ],
+            &[Some(basis::BasisStatus::Lower)],
+            &[],
+        );
+        if let Some(ecut) = explicit_cut {
+            assert_eq!(ecut.slot(), cut::SeparatorSlot::Gomory);
+        }
+    }
+
+    // 8. GUB-clique implied bound: x0 + x1 <= 1, z + 7 x0 <= 10, z + 6 x1 <= 10 at (0.5, 0.5, 6.5).
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let z = mb.add_integer(0, 10).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(z, 1), (x0, 7)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(z, 1), (x1, 6)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.5, 0.5, 6.5];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = implied::separate(&env, &bases);
+        verify_cuts_exact(
+            "implied",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![0, 0, 10], vec![1, 0, 3], vec![0, 1, 4]],
+        );
+    }
+
+    // 9. Localized CGLP disjunctive split: 2 x0 + x1 >= 2 and -2 x0 + x1 >= 0 -> x1 >= 1.
+    {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_integer(0, 5).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, -2), (x1, 1)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp = [0.5, 1.0];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+            scope,
+        );
+        let res = cglp::separate(&env, &bases);
+        verify_cuts_exact(
+            "cglp",
+            &prob,
+            &res.cuts,
+            &lp,
+            &[vec![0, 2], vec![1, 2], vec![0, 5]],
+        );
+        assert!(res.cuts.iter().any(|c| matches!(
+            c.vipr_metadata().kind,
+            cut::ViprDerivationKind::DisjunctiveUnsplit { .. }
+        )));
+    }
+}
+
+#[test]
+fn zerohalf_overlapping_slacks_recompute_mod2_soundly() {
+    let lvl = objective::LevelId::new(0);
+    let val = structure::global_validity();
+    let scope = separate::SeparationScope::root(val, lvl);
+
+    // Build overlapping pairs sharing odd-coefficient variables whose naive sum would miscount mod-2 slacks.
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let x2 = mb.add_binary().unwrap();
+    let x3 = mb.add_binary().unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1), (x2, 2)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1), (x3, 2)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x2, 1), (x3, 1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(2)),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.5, 0.5, 0.0, 0.0];
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        scope,
+    );
+    let res = zerohalf::separate(&env, &bases);
+
+    let mut feasible = Vec::new();
+    for b0 in 0..=1_i64 {
+        for b1 in 0..=1_i64 {
+            for b2 in 0..=1_i64 {
+                for b3 in 0..=1_i64 {
+                    let pt = vec![b0, b1, b2, b3];
+                    if problem_satisfied_exactly(&prob, &pt) {
+                        feasible.push(pt);
+                    }
+                }
+            }
+        }
+    }
+
+    for cut_obj in &res.cuts {
+        for pt in &feasible {
+            let lhs: i128 = cut_obj
+                .terms()
+                .iter()
+                .map(|&(col, coeff)| {
+                    i128::from(coeff) * i128::from(pt.get(col.slot()).copied().unwrap_or(0))
+                })
+                .sum();
+            assert!(
+                lhs <= i128::from(cut_obj.upper()),
+                "overlapping zerohalf cut {:?} <= {} violated feasible point {pt:?}",
+                cut_obj.terms(),
+                cut_obj.upper()
+            );
+        }
+    }
+}
+
+#[test]
+fn flow_sign_aware_outflow_respects_upper_bounded_non_vub_vars() {
+    let lvl = objective::LevelId::new(0);
+    let val = structure::global_validity();
+    let scope = separate::SeparationScope::root(val, lvl);
+
+    // Outflow z has (None, Some(hi)) without a VUB (no lower bound 0, free down to -3, upper 2).
+    // Sign-aware flow must never treat z >= 0 as valid or underestimate z's outflow contribution.
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let y0 = mb.add_integer(0, 4).unwrap();
+    let z = mb.add_integer(-3, 2).unwrap();
+    mb.add_linear_domain(
+        vec![(y0, 1), (z, -1)],
+        domain::Range::AtMost(3),
+        constraint::Origin::Model(constraint::Tag::new(0)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(y0, 1), (x0, -4)],
+        domain::Range::AtMost(0),
+        constraint::Origin::Model(constraint::Tag::new(1)),
+    )
+    .unwrap();
+    mb.add_linear_domain(
+        vec![(x0, 1), (x1, 1)],
+        domain::Range::AtMost(1),
+        constraint::Origin::Model(constraint::Tag::new(2)),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.75, 0.25, 3.0, 0.0];
+    let env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        scope,
+    );
+    let res = flow::separate(&env, &bases);
+
+    let mut feasible = Vec::new();
+    for b0 in 0..=1_i64 {
+        for b1 in 0..=1_i64 {
+            for yv in 0..=4_i64 {
+                for zv in -3..=2_i64 {
+                    let pt = vec![b0, b1, yv, zv];
+                    if problem_satisfied_exactly(&prob, &pt) {
+                        feasible.push(pt);
+                    }
+                }
+            }
+        }
+    }
+
+    for cut_obj in &res.cuts {
+        for pt in &feasible {
+            let lhs: i128 = cut_obj
+                .terms()
+                .iter()
+                .map(|&(col, coeff)| {
+                    i128::from(coeff) * i128::from(pt.get(col.slot()).copied().unwrap_or(0))
+                })
+                .sum();
+            assert!(
+                lhs <= i128::from(cut_obj.upper()),
+                "flow cut {:?} <= {} violated feasible point {pt:?} (lhs={lhs})",
+                cut_obj.terms(),
+                cut_obj.upper()
+            );
+        }
+    }
+}
+
+#[test]
+fn mir_candidate_divisors_preserve_smallest_before_truncation() {
+    let coeffs = [900_000_i128, 700_000, -3, 120_000, 2, -50_000, 7, 1_000_000];
+    let divisors = mir::collect_candidate_divisors_from_coeffs(&coeffs, 4);
+    assert_eq!(divisors, vec![2, 3, 7, 50_000]);
+}
+
+#[test]
+fn collect_cut_bases_rejects_missing_proof_cuts_and_keeps_rank_one() {
+    let lvl = objective::LevelId::new(0);
+    let val = structure::global_validity();
+    let scope = separate::SeparationScope::root(val, lvl);
+
+    let cid = constraint::Id::new(0);
+    let c0 = column::Id::new(0);
+    let proof_rank1 = cut::CutProof::combined(
+        val,
+        cut::CombinedProof::new(
+            vec![(cut::RowPremise::problem(cid, domain::Side::Upper, 1, 2), 1)],
+            Vec::new(),
+            1,
+            cut::RoundMode::Exact,
+        ),
+    );
+    let cut_with_proof = cut::Cut::new(
+        cut::SeparatorSlot::Mir,
+        vec![(c0, 1)],
+        2,
+        proof_rank1.clone(),
+    )
+    .unwrap();
+    let cut_without_proof =
+        cut::Cut::new(cut::SeparatorSlot::Mir, vec![(c0, 2)], 3, proof_rank1).unwrap();
+
+    let rank2_proof = cut::CutProof::combined(
+        val,
+        cut::CombinedProof::new(
+            vec![(
+                cut::RowPremise::cut(row_origin::RowRef::Pool(row_origin::PoolRef::new(0)), 2),
+                1,
+            )],
+            Vec::new(),
+            1,
+            cut::RoundMode::Exact,
+        ),
+    );
+
+    let snaps = [
+        separate::ActiveCutSnapshot::new(
+            row_origin::RowRef::Pool(row_origin::PoolRef::new(0)),
+            Some(&cut_without_proof),
+            None,
+            val,
+        ),
+        separate::ActiveCutSnapshot::new(
+            row_origin::RowRef::Pool(row_origin::PoolRef::new(1)),
+            Some(&cut_with_proof),
+            Some(cut_with_proof.proof()),
+            val,
+        ),
+        separate::ActiveCutSnapshot::new(
+            row_origin::RowRef::Pool(row_origin::PoolRef::new(2)),
+            Some(&cut_with_proof),
+            Some(&rank2_proof),
+            val,
+        ),
+    ];
+
+    let collected = separate::collect_cut_bases(&snaps, scope);
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected.first().unwrap().derivation.upper(), 2);
+}
+
+#[test]
+fn cut_pool_delta_sync_forgets_deactivated_and_catches_generation_mismatch() {
+    let lvl = objective::LevelId::new(0);
+    let val = structure::global_validity();
+    let c0 = column::Id::new(0);
+    let c1 = column::Id::new(1);
+    let cid = constraint::Id::new(0);
+
+    let make_cut = |col: column::Id, rhs: i64| {
+        cut::Cut::new(
+            cut::SeparatorSlot::Knapsack,
+            vec![(col, 1)],
+            rhs,
+            cut::CutProof::combined(
+                val,
+                cut::CombinedProof::new(
+                    vec![(
+                        cut::RowPremise::problem(cid, domain::Side::Upper, 1, rhs),
+                        1,
+                    )],
+                    Vec::new(),
+                    1,
+                    cut::RoundMode::Exact,
+                ),
+            ),
+        )
+        .unwrap()
+    };
+
+    let mut cut_pool = pool::CutPool::with_capacity(8);
+    let r0 = cut_pool.insert(make_cut(c0, 5)).unwrap();
+    let r1 = cut_pool.insert(make_cut(c1, 7)).unwrap();
+    assert_eq!(r0.generation, 1);
+    assert_eq!(r1.generation, 2);
+
+    let mut worker_cuts = Vec::new();
+    let delta1 = round::sync_worker_pool_cuts(&cut_pool, &mut worker_cuts, lvl, None);
+    assert_eq!(delta1.added.len(), 2);
+    assert!(delta1.forgotten.is_empty());
+
+    // Mark r1 as deactivated in worker's local LP, then remove BOTH r0 and r1 from global pool.
+    *worker_cuts.get_mut(1).unwrap() = pool::WorkerCutRecord::inactive(r1);
+    assert!(cut_pool.remove(r0.row_ref).is_some());
+    assert!(cut_pool.remove(r1.row_ref).is_some());
+
+    let delta2 = round::sync_worker_pool_cuts(&cut_pool, &mut worker_cuts, lvl, None);
+    assert_eq!(delta2.forgotten.len(), 2);
+    assert!(
+        worker_cuts.is_empty(),
+        "both active and deactivated net_removed cuts must be forgotten on delta sync"
+    );
+
+    // Re-insert into freed slot -> free list is LIFO so r1's slot is reused with strictly newer generation.
+    let reused = cut_pool.insert(make_cut(c0, 4)).unwrap();
+    assert_eq!(reused.row_ref, r1.row_ref);
+    assert!(reused.generation > r1.generation);
+
+    // Stale worker record pointing to old generation on same slot forces generation mismatch.
+    let mut stale = vec![pool::WorkerCutRecord::active(r1)];
+    let desired = cut_pool.valid_stamped_refs(lvl, None);
+    let sync_delta = cut_pool.sync_worker_full(&mut stale, &desired);
+    assert!(sync_delta.generation_mismatch_detected);
+    assert_eq!(sync_delta.added.len(), 1);
+    assert_eq!(stale.first().unwrap().stamped, reused);
+
+    // Also verify update_in_place bumps generation and triggers mismatch against old handle.
+    let bumped = cut_pool
+        .update_in_place(reused.row_ref, make_cut(c0, 3))
+        .unwrap();
+    assert!(bumped.generation > reused.generation);
+    let desired2 = cut_pool.valid_stamped_refs(lvl, None);
+    let delta_after_update = cut_pool.sync_worker_delta(&mut stale, &desired2);
+    assert!(delta_after_update.generation_mismatch_detected);
+}
+
+#[test]
+fn smooth_roi_adaptation_and_single_increment_zero_rounds() {
+    let roi_500 = scheduler::smooth_row_roi_ppm(500);
+    let roi_1500 = scheduler::smooth_row_roi_ppm(1_500);
+    let roi_3000 = scheduler::smooth_row_roi_ppm(3_000);
+    assert!(roi_500 >= roi_1500 && roi_1500 >= roi_3000);
+
+    // Verify continuity across legacy cliff thresholds (zero abrupt step jumps at 1_850 or 2_500).
+    let diff_1850 = scheduler::smooth_row_roi_ppm(1_849) - scheduler::smooth_row_roi_ppm(1_851);
+    let diff_2500 = scheduler::smooth_row_roi_ppm(2_499) - scheduler::smooth_row_roi_ppm(2_501);
+    assert!(
+        diff_1850 < 1_000,
+        "cliff detected around 1_850: {diff_1850}"
+    );
+    assert!(
+        diff_2500 < 1_000,
+        "cliff detected around 2_500: {diff_2500}"
+    );
+
+    // Verify deterministic family floor allocation reserves budget for active downstream families.
+    let ctrl = scheduler::CutLoopController::new(
+        policy::CutsPolicy::default(),
+        scheduler::ContextMode::Root,
+        500,
+        10,
+        1_000,
+        None,
+    );
+    let mask = settings::FamilyMask::ALL;
+    let budgets = ctrl.allocate_family_budgets(mask, 20_000);
+    assert!(
+        budgets.len() >= 2,
+        "multiple families should be active at root"
+    );
+    for budget in budgets.values() {
+        assert!(*budget >= scheduler::MIN_FAMILY_FLOOR_WORK);
+    }
+
+    // Merging 4 simultaneous zero-cut worker epoch summaries increments zero_rounds once per epoch.
+    let zero_batch = vec![
+        scheduler::WorkerRoundSummary::new(0, 0, 10, 1),
+        scheduler::WorkerRoundSummary::new(0, 0, 15, 1),
+        scheduler::WorkerRoundSummary::new(0, 0, 12, 1),
+        scheduler::WorkerRoundSummary::new(0, 0, 8, 1),
+    ];
+    let mut shared_state = scheduler::CutSchedulerState::new(policy::CutStrategy::Balanced);
+    scheduler::CutLoopController::merge_workers(&mut shared_state, &zero_batch);
+    assert_eq!(shared_state.zero_rounds, 1);
+
+    // Across 500, 1_500, and 3_000 row counts, zero-improvement passes conclude smoothly in Stop.
+    for row_count in [500_usize, 1_500, 3_000] {
+        let mut loop_ctrl = scheduler::CutLoopController::new(
+            policy::CutsPolicy::default(),
+            scheduler::ContextMode::Root,
+            row_count,
+            10,
+            1_000,
+            None,
+        );
+        let initial_bound = number::Rational::new(10, 1).unwrap();
+        let mut stopped = None;
+        for _ in 0..32 {
+            let dec = loop_ctrl.record_round(1, 2, 10, None, Some(&initial_bound), false);
+            if let scheduler::CutLoopDecision::Stop(tr) = dec {
+                stopped = Some(tr);
+                break;
+            }
+        }
+        let transition = stopped.expect("controller should cleanly transition to branching");
+        assert!(!transition.cuts_active);
+    }
+}
+
+#[cfg(feature = "vipr")]
+#[test]
+fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
+    // Small pure-integer problem: min x0 + x1 s.t. 2 x0 + 2 x1 >= 3, x0,x1 in {0, 1}.
+    // LP bound = 3/2, integer optimum = 2 at (1, 1).
+    let mut mb = builder::Builder::new();
+    let x0 = mb.add_binary().unwrap();
+    let x1 = mb.add_binary().unwrap();
+    let row0 = mb
+        .add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+    mb.add_level(
+        objective::Sense::Minimize,
+        vec![(x0, 1), (x1, 1)],
+        0_i64,
+        objective::HoldRule::exact(),
+    )
+    .unwrap();
+    let prob = mb.build().unwrap();
+    let lvl = objective::LevelId::new(0);
+    let lp_pol = policy::LpBridgePolicy::default();
+    let mip_pol = policy::MipPolicy::default();
+    let mut clk = make_clock();
+
+    // Part A: Commit a MIR cut into the global VIPR DAG and verify eviction from CutPool does
+    // not invalidate root proof emission or Checker acceptance.
+    let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+    let lp = [0.75, 0.75];
+    let sep_env = separate::SeparationEnv::new(
+        separate::ModelContext::new(&prob, &st),
+        separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+        separate::SeparationScope::root(structure::global_validity(), lvl),
+    );
+    let mir_cuts = mir::separate(&sep_env, &bases).cuts;
+    assert!(!mir_cuts.is_empty());
+
+    let first_mir = mir_cuts.first().unwrap();
+    let mut pool_check = pool::CutPool::with_capacity(4);
+    let stamped = pool_check.insert(first_mir.clone()).unwrap();
+
+    let mut root_dag = dag::ProofDag::from_problem(&prob, lvl).unwrap();
+    let root_bounds = cert::basis::NodeActiveBounds::from_dag(&root_dag);
+    let _committed_cut_step = root_dag
+        .record_cut(first_mir, &root_bounds, dag::StepScope::Global)
+        .unwrap();
+
+    // Evict from CutPool completely before finalizing proof.
+    assert!(pool_check.remove(stamped.row_ref).is_some());
+    assert!(pool_check.is_empty());
+
+    // Prove integer optimum (objective >= 2) using strong CG / MIR / root branch in ViprRecorder.
+    let mut recorder = cert::ViprRecorder::new(&prob, lvl, &mip_pol, 1 << 20).unwrap();
+    let r_id = cert::root_node_id();
+    let n_lo = space_node::NodeId::new(0, 1);
+    let n_hi = space_node::NodeId::new(0, 2);
+
+    // Activate gridded incumbent U = 2 (cutoff c^T x <= 2 - 1 = 1) to test cutoff assumption & discharge!
+    let inc_val = number::Rational::new(2, 1).unwrap();
+    recorder.assume_gridded_cutoff(&inc_val).unwrap();
+
+    // Snapshot for 2 workers, provide worker fragments in reverse order [Worker 1, Worker 0],
+    // recording a MIR cut locally in Worker 1 before barrier stitch.
+    recorder.record_branch(r_id, x0, 0, n_lo, n_hi).unwrap();
+    let snapshot = recorder
+        .snapshot_for_nodes(&[
+            (clock::WorkerId::new(0), Some(n_lo)),
+            (clock::WorkerId::new(1), Some(n_hi)),
+        ])
+        .unwrap();
+
+    // Worker 1 (x0 >= 1): feasible optimum (1, 1) -> derive exact leaf dual bound >= 2!
+    let mut frag1 = snapshot.start_builder(clock::WorkerId::new(1), Some(n_hi));
+    let _cut_step1 = frag1.record_cut(n_hi, first_mir).unwrap();
+    let claim1 = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
+        &mut frag1, &prob, n_hi, lvl, &lp_pol, None, &mut clk,
+    )
+    .unwrap();
+    frag1.set_leaf_claim(n_hi, claim1).unwrap();
+
+    // Worker 0 (x0 <= 0): 2 x0 + 2 x1 >= 3 with x0 <= 0 and x1 <= 1 is infeasible via 1-row Farkas!
+    let mut frag0 = snapshot.start_builder(clock::WorkerId::new(0), Some(n_lo));
+    let claim0 = cert_leaf::derive_exact_leaf_with_hint_into_fragment(
+        &mut frag0,
+        &prob,
+        n_lo,
+        lvl,
+        &lp_pol,
+        Some(cert::basis::LeafHint::Farkas(&[(
+            row0,
+            number::Rational::one(),
+        )])),
+        &mut clk,
+    )
+    .unwrap();
+    frag0.set_leaf_claim(n_lo, claim0).unwrap();
+
+    // Stitch fragments submitted out of worker order [frag1, frag0] -> canonical 0..1 barrier merge.
+    recorder
+        .stitch_fragments(vec![frag1.finish(), frag0.finish()])
+        .unwrap();
+
+    let incumbent = [number::Rational::one(), number::Rational::one()];
+    let emitted = recorder
+        .finish_and_emit(Some(&incumbent), Some(&inc_val), None)
+        .unwrap();
+    let text = String::from_utf8(emitted.bytes).unwrap();
+    let verdict = format_vipr::checker::Checker::new(&text).check();
+    assert_eq!(
+        verdict,
+        format_vipr::checker::Verdict::Accepted,
+        "VIPR checker rejected certificate:\n{text}"
+    );
+
+    // Also verify stand-alone root claim derivation + CGLP DisjunctiveUnsplit cut emission passes Checker!
+    let mut cglp_mb = builder::Builder::new();
+    let cx0 = cglp_mb.add_binary().unwrap();
+    let cx1 = cglp_mb.add_integer(0, 5).unwrap();
+    cglp_mb
+        .add_linear_domain(
+            vec![(cx0, 2), (cx1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+    cglp_mb
+        .add_linear_domain(
+            vec![(cx0, -2), (cx1, 1)],
+            domain::Range::AtLeast(0),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+    cglp_mb
+        .add_level(
+            objective::Sense::Minimize,
+            vec![(cx1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+    let cglp_prob = cglp_mb.build().unwrap();
+    let (cst, ccol_sides, crow_sides, cbases) = build_bases_and_sides(&cglp_prob);
+    let col_lp = [0.5, 1.0];
+    let cenv = separate::SeparationEnv::new(
+        separate::ModelContext::new(&cglp_prob, &cst),
+        separate::RelaxationState::new(&ccol_sides, &crow_sides, &col_lp),
+        separate::SeparationScope::root(structure::global_validity(), lvl),
+    );
+    let cglp_cuts = cglp::separate(&cenv, &cbases).cuts;
+    let cglp_cut = cglp_cuts
+        .iter()
+        .find(|c| {
+            matches!(
+                c.vipr_metadata().kind,
+                cut::ViprDerivationKind::DisjunctiveUnsplit { .. }
+            )
+        })
+        .expect("expected CGLP DisjunctiveUnsplit cut");
+
+    let mut cglp_rec = cert::ViprRecorder::new(&cglp_prob, lvl, &mip_pol, 1 << 20).unwrap();
+    let c_active = cert::basis::NodeActiveBounds::from_dag(cglp_rec.dag());
+    let mut c_root_rec = cert::ViprRecorder::new(&cglp_prob, lvl, &mip_pol, 1 << 20).unwrap();
+    let _cglp_claim = cert_leaf::derive_exact_root_claim_into_dag(
+        c_root_rec.dag_mut(),
+        &cglp_prob,
+        lvl,
+        &lp_pol,
+        None,
+        &mut clk,
+    )
+    .unwrap();
+    let c_row0 = cglp_prob.constraints().iter().next().unwrap().0;
+    let (_dstep, _dbound) = cert_derive::derive_dual_bound_with(
+        &cglp_rec.dag().basis().clone(),
+        &cglp_prob,
+        &c_active,
+        &[(c_row0, number::Rational::one())],
+        c_root_rec.dag_mut(),
+    )
+    .unwrap();
+
+    // Verify full CGLP DisjunctiveUnsplit derivation proves min x1 >= 2 cleanly under VIPR Checker!
+    let cglp_neg_step = cglp_rec
+        .dag_mut()
+        .record_cut(cglp_cut, &c_active, dag::StepScope::Global)
+        .unwrap();
+    let cglp_node = cglp_rec.dag().get(cglp_neg_step).unwrap();
+    let x1_coeff = match &cglp_node.kind {
+        cert::basis::ProofNodeKind::Unsplit { constraint, .. } => constraint
+            .terms
+            .as_deref()
+            .and_then(|ts| ts.iter().find(|&&(col, _)| col == cx1.slot()))
+            .map(|(_, c)| c.clone())
+            .unwrap(),
+        other => panic!("expected Unsplit node from CGLP cut, got {other:?}"),
+    };
+    let scale = num_rational::BigRational::from_integer(1.into()) / &x1_coeff;
+    let obj_from_cglp = cert::basis::ProofSink::push_linear(
+        cglp_rec.dag_mut(),
+        cert::basis::ViprConstraintSpec::objective_at_least(
+            num_rational::BigRational::from_integer(2.into()),
+        ),
+        vec![(cglp_neg_step, scale)],
+    )
+    .unwrap();
+    let cglp_bytes = cert::emit::emit_vipr_bytes(
+        cglp_rec.dag(),
+        Some(&cert::basis::ProvedClaim::Bound {
+            step: obj_from_cglp,
+            bound: num_rational::BigRational::from_integer(2.into()),
+        }),
+        None,
+        1 << 20,
+    )
+    .unwrap();
+    let cglp_text = String::from_utf8(cglp_bytes).unwrap();
+    assert_eq!(
+        format_vipr::checker::Checker::new(&cglp_text).check(),
+        format_vipr::checker::Verdict::Accepted,
+        "VIPR checker rejected CGLP DisjunctiveUnsplit cut derivation:\n{cglp_text}"
+    );
+}

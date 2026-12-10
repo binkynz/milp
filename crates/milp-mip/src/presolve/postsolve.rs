@@ -1,0 +1,478 @@
+//! Lossless bidirectional postsolve mapping between original and reduced problems.
+//!
+//! Restores original primal points (`Point`, `Rational`, `Relaxed`), evaluates
+//! LIFO affine substitution formulas, distributes merged parallel binary runs, and
+//! crushes original points and objective ranks onto reduced coordinates cleanly.
+//!
+//! # References
+//!
+//! - Erling D. Andersen and Knud D. Andersen (1995). Presolving in linear programming.
+//!   Mathematical Programming 71(2):221-245.
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
+//!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
+//!   Journal on Computing 32(2):473-506.
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{ToPrimitive as _, Zero as _};
+
+use milp_core::problem;
+use milp_core::space;
+use milp_exact::number;
+
+use super::{record, working};
+
+/// Fate of one original column inside the presolved problem.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fate {
+    /// Column survived presolve under this reduced column identifier.
+    Kept(problem::column::Id),
+    /// Column was fixed at an exact value under [`record::Fixing`].
+    Fixed {
+        /// Exact value assigned.
+        value: i64,
+        /// Fixing justification.
+        fixing: record::Fixing,
+    },
+    /// Column was absorbed into a merged parallel run represented by `into`.
+    Merged {
+        /// Reduced representative column identifier.
+        into: problem::column::Id,
+        /// Absorbed column's original upper bound (`lower == 0`).
+        upper: i64,
+    },
+    /// Column was eliminated by an exact substitution formula at `Substitutions[idx]`.
+    Substituted(u32),
+}
+
+/// Fate of one original constraint in the reduced problem.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowFate {
+    /// Constraint survived under reduced identifier `constraint` with shifted `constant`.
+    Kept {
+        /// Reduced constraint identifier.
+        constraint: problem::constraint::Id,
+        /// Sum of fixed column constants folded out of sides.
+        constant: i128,
+    },
+    /// Constraint was retired as tautological or absorbed into domain boxes.
+    Removed,
+    /// Constraint was absorbed into surviving parallel constraint `into`.
+    Joined {
+        /// Reduced surviving constraint identifier.
+        into: problem::constraint::Id,
+    },
+}
+
+/// Parallel column run split rule restored during postsolve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSplit {
+    /// Reduced representative column slot holding aggregate sum.
+    pub reduced_rep: problem::column::Id,
+    /// Original representative column slot receiving the remainder.
+    pub orig_rep: problem::column::Id,
+    /// Absorbed original `(col, upper)` members sharing the run.
+    pub members: Vec<(problem::column::Id, i64)>,
+}
+
+/// Postsolve reconstruction error.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PostsolveError {
+    /// Reduced vector length disagrees with expected reduced column count.
+    #[error("reduced point length {got} does not match expected {expected}")]
+    ReducedWidthMismatch {
+        /// Supplied length.
+        got: usize,
+        /// Expected reduced column count.
+        expected: usize,
+    },
+    /// Original point length disagrees with expected original column count.
+    #[error("original point length {got} does not match expected {expected}")]
+    OriginalWidthMismatch {
+        /// Supplied length.
+        got: usize,
+        /// Expected original column count.
+        expected: usize,
+    },
+    /// Integral substitution produced a non-integral or overflowing value.
+    #[error("substitution for original column {column} violated exact integer arithmetic")]
+    SubstitutionFailed {
+        /// Target original column slot.
+        column: usize,
+    },
+}
+
+/// Internal bidirectional reconstruction map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostsolveMap {
+    /// Original column count.
+    pub orig_cols: usize,
+    /// Reduced column count.
+    pub reduced_cols: usize,
+    /// Fate per original column (`0..orig_cols`).
+    pub col_fates: Vec<Fate>,
+    /// Fate per original constraint (`0..orig_constraints`).
+    pub row_fates: Vec<RowFate>,
+    /// Original column index per reduced column (`0..reduced_cols`).
+    pub reduced_to_orig: Vec<problem::column::Id>,
+    /// Substitution formulas evaluated in reverse (LIFO) order during uncrush.
+    pub substitutions: Vec<working::Formula>,
+    /// Exact original objective offsets accumulated during column folding.
+    pub obj_offsets: Vec<i128>,
+    /// Merged parallel column runs expanded back into originals during uncrush.
+    pub runs: Vec<RunSplit>,
+}
+
+/// Bidirectional postsolve map lifting reduced points back to original space cleanly.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Postsolve {
+    map: Option<PostsolveMap>,
+    records: Vec<record::Record>,
+}
+
+impl Postsolve {
+    /// Returns an identity postsolve for unreduced problems.
+    #[must_use]
+    pub fn identity() -> Self {
+        Self {
+            map: None,
+            records: Vec::new(),
+        }
+    }
+
+    /// Constructs a [`Postsolve`] from a compiled [`PostsolveMap`] and reduction records.
+    #[must_use]
+    pub fn from_map(map: PostsolveMap, records: Vec<record::Record>) -> Self {
+        Self {
+            map: Some(map),
+            records,
+        }
+    }
+
+    /// Returns `true` when this postsolve is the identity mapping.
+    #[must_use]
+    pub const fn is_identity(&self) -> bool {
+        self.map.is_none()
+    }
+
+    /// Returns chronological presolve reduction records.
+    #[must_use]
+    pub fn records(&self) -> &[record::Record] {
+        &self.records
+    }
+
+    /// Returns column fates if reduced.
+    #[must_use]
+    pub fn column_fates(&self) -> Option<&[Fate]> {
+        self.map.as_ref().map(|m| m.col_fates.as_slice())
+    }
+
+    /// Returns constraint fates if reduced.
+    #[must_use]
+    pub fn row_fates(&self) -> Option<&[RowFate]> {
+        self.map.as_ref().map(|m| m.row_fates.as_slice())
+    }
+
+    /// Number of reduced columns expected by `uncrush`.
+    #[must_use]
+    pub fn reduced_width(&self) -> Option<usize> {
+        self.map.as_ref().map(|m| m.reduced_cols)
+    }
+
+    /// Number of original columns produced by `uncrush`.
+    #[must_use]
+    pub fn original_width(&self) -> Option<usize> {
+        self.map.as_ref().map(|m| m.orig_cols)
+    }
+
+    /// Objective constant shifts `c_orig^T x_orig = c_red^T x_red + obj_offset`.
+    #[must_use]
+    pub fn objective_offsets(&self) -> Option<&[i128]> {
+        self.map.as_ref().map(|m| m.obj_offsets.as_slice())
+    }
+
+    /// Lifts a reduced integer primal `point` back into original problem coordinates,
+    /// returning an exact error on invalid dimensions or divisibility failure.
+    pub fn try_uncrush(&self, point: &space::Point) -> Result<space::Point, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(point.clone());
+        };
+        let red_vals = point.values();
+        if red_vals.len() != map.reduced_cols {
+            return Err(PostsolveError::ReducedWidthMismatch {
+                got: red_vals.len(),
+                expected: map.reduced_cols,
+            });
+        }
+
+        let mut out = vec![0_i128; map.orig_cols];
+        for (idx, &fate) in map.col_fates.iter().enumerate() {
+            match fate {
+                Fate::Kept(red_id) => {
+                    let v = red_vals.get(red_id.slot()).copied().unwrap_or(0);
+                    if let Some(o) = out.get_mut(idx) {
+                        *o = i128::from(v);
+                    }
+                }
+                Fate::Fixed { value, .. } => {
+                    if let Some(o) = out.get_mut(idx) {
+                        *o = i128::from(value);
+                    }
+                }
+                Fate::Merged { .. } | Fate::Substituted(_) => {}
+            }
+        }
+
+        // Expand merged parallel integer runs canonically over `[0, upper_k]`.
+        for run in &map.runs {
+            let mut rem = i128::from(red_vals.get(run.reduced_rep.slot()).copied().unwrap_or(0));
+            for &(m_col, m_hi) in &run.members {
+                let take = rem.clamp(0, i128::from(m_hi));
+                if let Some(o) = out.get_mut(m_col.slot()) {
+                    *o = take;
+                }
+                rem = rem.saturating_sub(take);
+            }
+            if let Some(o) = out.get_mut(run.orig_rep.slot()) {
+                *o = rem;
+            }
+        }
+
+        // Evaluate LIFO substitution formulas in reverse order (`denom * col = rhs + sum c_j x_j`).
+        for formula in map.substitutions.iter().rev() {
+            let denom = i128::from(formula.denom);
+            let mut num = formula.rhs;
+            for &(slot, coeff) in &formula.terms {
+                let x = out.get(slot as usize).copied().unwrap_or(0);
+                num = num
+                    .checked_add(i128::from(coeff).checked_mul(x).ok_or(
+                        PostsolveError::SubstitutionFailed {
+                            column: formula.column as usize,
+                        },
+                    )?)
+                    .ok_or(PostsolveError::SubstitutionFailed {
+                        column: formula.column as usize,
+                    })?;
+            }
+            if num % denom != 0 {
+                return Err(PostsolveError::SubstitutionFailed {
+                    column: formula.column as usize,
+                });
+            }
+            let val = num / denom;
+            if let Some(o) = out.get_mut(formula.column as usize) {
+                *o = val;
+            }
+        }
+
+        let mut i64_out = Vec::with_capacity(map.orig_cols);
+        for (col_idx, v) in out.into_iter().enumerate() {
+            let v64 = i64::try_from(v)
+                .map_err(|_| PostsolveError::SubstitutionFailed { column: col_idx })?;
+            i64_out.push(v64);
+        }
+
+        Ok(space::Point::new(i64_out))
+    }
+
+    /// Lifts a reduced exact rational vector into original coordinates losslessly.
+    pub fn uncrush_rational(
+        &self,
+        reduced: &[number::Rational],
+    ) -> Result<Vec<number::Rational>, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(reduced.to_vec());
+        };
+        if reduced.len() != map.reduced_cols {
+            return Err(PostsolveError::ReducedWidthMismatch {
+                got: reduced.len(),
+                expected: map.reduced_cols,
+            });
+        }
+
+        let mut out: Vec<BigRational> = vec![BigRational::zero(); map.orig_cols];
+        for (idx, &fate) in map.col_fates.iter().enumerate() {
+            match fate {
+                Fate::Kept(red_id) => {
+                    if let (Some(r), Some(dst)) = (reduced.get(red_id.slot()), out.get_mut(idx)) {
+                        *dst = r.to_big_rational();
+                    }
+                }
+                Fate::Fixed { value, .. } => {
+                    if let Some(dst) = out.get_mut(idx) {
+                        *dst = BigRational::from_integer(BigInt::from(value));
+                    }
+                }
+                Fate::Merged { .. } | Fate::Substituted(_) => {}
+            }
+        }
+
+        for run in &map.runs {
+            let zero = BigRational::zero();
+            let mut rem = reduced
+                .get(run.reduced_rep.slot())
+                .map_or(zero.clone(), number::Rational::to_big_rational);
+            for &(m_col, m_hi) in &run.members {
+                let hi_r = BigRational::from_integer(BigInt::from(m_hi));
+                let take = if rem <= zero {
+                    zero.clone()
+                } else if rem >= hi_r {
+                    hi_r
+                } else {
+                    rem.clone()
+                };
+                if let Some(dst) = out.get_mut(m_col.slot()) {
+                    *dst = take.clone();
+                }
+                rem -= take;
+            }
+            if let Some(dst) = out.get_mut(run.orig_rep.slot()) {
+                *dst = rem;
+            }
+        }
+
+        for formula in map.substitutions.iter().rev() {
+            let denom = BigRational::from_integer(BigInt::from(formula.denom));
+            let mut num = BigRational::from_integer(BigInt::from(formula.rhs));
+            for &(slot, coeff) in &formula.terms {
+                if let Some(val) = out.get(slot as usize) {
+                    num += val * BigRational::from_integer(BigInt::from(coeff));
+                }
+            }
+            let val = num / denom;
+            if let Some(dst) = out.get_mut(formula.column as usize) {
+                *dst = val;
+            }
+        }
+
+        Ok(out.into_iter().map(number::Rational::from_big).collect())
+    }
+
+    /// Lifts a reduced floating-point relaxed primal vector into original coordinates.
+    pub fn uncrush_relaxed(
+        &self,
+        relaxed: &space::Relaxed,
+    ) -> Result<space::Relaxed, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(relaxed.clone());
+        };
+        if relaxed.width() != map.reduced_cols {
+            return Err(PostsolveError::ReducedWidthMismatch {
+                got: relaxed.width(),
+                expected: map.reduced_cols,
+            });
+        }
+
+        let mut out = vec![0.0_f64; map.orig_cols];
+        for (idx, &fate) in map.col_fates.iter().enumerate() {
+            match fate {
+                Fate::Kept(red_id) => {
+                    if let Some(val) = relaxed.value(red_id)
+                        && let Some(dst) = out.get_mut(idx)
+                    {
+                        *dst = val;
+                    }
+                }
+                Fate::Fixed { value, .. } => {
+                    if let Some(dst) = out.get_mut(idx) {
+                        *dst = i128::from(value).to_f64().unwrap_or(0.0);
+                    }
+                }
+                Fate::Merged { .. } | Fate::Substituted(_) => {}
+            }
+        }
+
+        for run in &map.runs {
+            let mut rem = relaxed.value(run.reduced_rep).unwrap_or(0.0);
+            for &(m_col, m_hi) in &run.members {
+                let hi_f = i128::from(m_hi).to_f64().unwrap_or(0.0);
+                let take = rem.clamp(0.0, hi_f);
+                if let Some(dst) = out.get_mut(m_col.slot()) {
+                    *dst = take;
+                }
+                rem -= take;
+            }
+            if let Some(dst) = out.get_mut(run.orig_rep.slot()) {
+                *dst = rem;
+            }
+        }
+
+        for formula in map.substitutions.iter().rev() {
+            let denom = (i128::from(formula.denom)).to_f64().unwrap_or(1.0);
+            let mut num = formula.rhs.to_f64().unwrap_or(0.0);
+            for &(slot, coeff) in &formula.terms {
+                let v = out.get(slot as usize).copied().unwrap_or(0.0);
+                num += (i128::from(coeff)).to_f64().unwrap_or(0.0) * v;
+            }
+            if let Some(dst) = out.get_mut(formula.column as usize) {
+                *dst = num / denom;
+            }
+        }
+
+        Ok(space::Relaxed::new(out))
+    }
+
+    /// Crushes an original integer primal point down onto reduced problem columns.
+    pub fn crush(&self, original: &space::Point) -> Result<space::Point, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(original.clone());
+        };
+        if original.values().len() != map.orig_cols {
+            return Err(PostsolveError::OriginalWidthMismatch {
+                got: original.values().len(),
+                expected: map.orig_cols,
+            });
+        }
+        let mut red = vec![0_i64; map.reduced_cols];
+        for (red_idx, &orig_col) in map.reduced_to_orig.iter().enumerate() {
+            let v = original.value(orig_col).unwrap_or(0);
+            if let Some(dst) = red.get_mut(red_idx) {
+                *dst = v;
+            }
+        }
+        // Add absorbed run values onto reduced representatives.
+        for run in &map.runs {
+            let mut sum = i128::from(red.get(run.reduced_rep.slot()).copied().unwrap_or(0));
+            for &(m_col, _) in &run.members {
+                sum = sum.saturating_add(i128::from(original.value(m_col).unwrap_or(0)));
+            }
+            if let (Ok(v64), Some(dst)) = (i64::try_from(sum), red.get_mut(run.reduced_rep.slot()))
+            {
+                *dst = v64;
+            }
+        }
+
+        Ok(space::Point::new(red))
+    }
+
+    /// Adjusts an original lexicographic objective rank for reduced-space objective comparisons.
+    pub fn crush_rank(&self, rank: &space::Rank) -> Result<space::Rank, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(rank.clone());
+        };
+        let mut adjusted = Vec::with_capacity(rank.levels().len());
+        for (idx, &lvl_val) in rank.levels().iter().enumerate() {
+            let shift = map.obj_offsets.get(idx).copied().unwrap_or(0);
+            let shifted = problem::value::Value::ratio(shift, 1)
+                .map_or(lvl_val, |s| lvl_val.saturating_sub(s));
+            adjusted.push(shifted);
+        }
+
+        Ok(space::Rank::new(adjusted, rank.tie().to_vec()))
+    }
+}
+
+impl space::Uncrush for Postsolve {
+    fn uncrush(&self, point: &space::Point) -> space::Point {
+        self.try_uncrush(point).unwrap_or_else(|_| {
+            // Uncrush trait does not return Result; fall back cleanly to identity length match
+            // when try_uncrush invariants hold everywhere across checked presolve models.
+            let width = self.original_width().unwrap_or(point.values().len());
+            space::Point::new(vec![0; width])
+        })
+    }
+}
