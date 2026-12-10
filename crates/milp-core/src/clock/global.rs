@@ -77,20 +77,29 @@ impl DeterministicRng {
 pub struct ClockDelta {
     worker: clock::WorkerId,
     stats: clock::UnweightedStats,
-    raw_units: u64,
+    sub_ticks: u64,
 }
 
 impl ClockDelta {
-    /// Creates a clock delta for `worker` carrying incremental `stats` and `raw_units`.
+    /// Creates a clock delta for `worker` carrying incremental `stats` and `sub_ticks`.
     pub const fn new(
         worker: clock::WorkerId,
         stats: clock::UnweightedStats,
-        raw_units: u64,
+        sub_ticks: u64,
     ) -> ClockDelta {
         ClockDelta {
             worker,
             stats,
-            raw_units,
+            sub_ticks,
+        }
+    }
+
+    /// Creates a zero-work clock delta for `worker`.
+    pub const fn zero(worker: clock::WorkerId) -> ClockDelta {
+        ClockDelta {
+            worker,
+            stats: clock::UnweightedStats::new([0; clock::CounterFamily::COUNT]),
+            sub_ticks: 0,
         }
     }
 
@@ -104,20 +113,23 @@ impl ClockDelta {
         &self.stats
     }
 
-    /// Returns the incremental priced raw work units.
-    pub const fn raw_units(&self) -> u64 {
-        self.raw_units
+    /// Returns the incremental priced deterministic sub-ticks (`2^20` sub-ticks per unit work).
+    pub const fn sub_ticks(&self) -> u64 {
+        self.sub_ticks
     }
 }
 
-/// Coordinator-owned deterministic clock aggregating worker [`ClockDelta`]s at epoch barriers.
+/// Coordinator-owned deterministic clock aggregating worker [`ClockDelta`]s at epoch barriers and
+/// preserving historical work across restarts and lexicographic levels.
 #[derive(Clone, Debug)]
 pub struct GlobalClock {
     weights: clock::FamilyWeights,
-    worker_raw: BTreeMap<clock::WorkerId, u64>,
+    worker_sub_ticks: BTreeMap<clock::WorkerId, u64>,
     worker_stats: BTreeMap<clock::WorkerId, clock::UnweightedStats>,
-    total_raw: u64,
-    total_stats: clock::UnweightedStats,
+    level_sub_ticks: u64,
+    level_stats: clock::UnweightedStats,
+    historical_sub_ticks: u64,
+    historical_stats: clock::UnweightedStats,
     epoch: u64,
 }
 
@@ -126,10 +138,31 @@ impl GlobalClock {
     pub fn new(weights: clock::FamilyWeights) -> GlobalClock {
         GlobalClock {
             weights,
-            worker_raw: BTreeMap::new(),
+            worker_sub_ticks: BTreeMap::new(),
             worker_stats: BTreeMap::new(),
-            total_raw: 0,
-            total_stats: clock::UnweightedStats::default(),
+            level_sub_ticks: 0,
+            level_stats: clock::UnweightedStats::default(),
+            historical_sub_ticks: 0,
+            historical_stats: clock::UnweightedStats::default(),
+            epoch: 0,
+        }
+    }
+
+    /// Creates a global clock seeded with historical work carried over from earlier passes or
+    /// levels.
+    pub fn with_historical(
+        weights: clock::FamilyWeights,
+        historical_sub_ticks: u64,
+        historical_stats: clock::UnweightedStats,
+    ) -> GlobalClock {
+        GlobalClock {
+            weights,
+            worker_sub_ticks: BTreeMap::new(),
+            worker_stats: BTreeMap::new(),
+            level_sub_ticks: 0,
+            level_stats: clock::UnweightedStats::default(),
+            historical_sub_ticks,
+            historical_stats,
             epoch: 0,
         }
     }
@@ -146,41 +179,73 @@ impl GlobalClock {
         sorted.sort_by_key(ClockDelta::worker);
 
         for delta in sorted {
-            let entry_raw = self.worker_raw.entry(delta.worker).or_insert(0);
-            *entry_raw = entry_raw.saturating_add(delta.raw_units);
+            let entry_sub = self.worker_sub_ticks.entry(delta.worker).or_insert(0);
+            *entry_sub = entry_sub.saturating_add(delta.sub_ticks);
 
             let entry_stats = self.worker_stats.entry(delta.worker).or_default();
             entry_stats.merge(&delta.stats);
 
-            self.total_stats.merge(&delta.stats);
+            self.level_stats.merge(&delta.stats);
         }
 
-        self.total_raw = self
-            .worker_raw
+        self.level_sub_ticks = self
+            .worker_sub_ticks
             .values()
             .copied()
             .fold(0_u64, u64::saturating_add);
         self.epoch = self.epoch.saturating_add(1);
     }
 
-    /// Returns total merged raw work units across all workers.
-    pub const fn total_raw(&self) -> u64 {
-        self.total_raw
+    /// Commits current phase/level sub-ticks and stats into the historical baseline and resets
+    /// per-worker counters for the next restart or lexicographic level.
+    pub fn roll_over(&mut self) {
+        self.historical_sub_ticks = self
+            .historical_sub_ticks
+            .saturating_add(self.level_sub_ticks);
+        self.historical_stats.merge(&self.level_stats);
+        self.worker_sub_ticks.clear();
+        self.worker_stats.clear();
+        self.level_sub_ticks = 0;
+        self.level_stats = clock::UnweightedStats::default();
     }
 
-    /// Returns total merged coarse work ticks across all workers.
+    /// Returns sub-ticks accumulated in the current active phase/level.
+    pub const fn level_sub_ticks(&self) -> u64 {
+        self.level_sub_ticks
+    }
+
+    /// Returns historical sub-ticks accumulated prior to the current active phase/level.
+    pub const fn historical_sub_ticks(&self) -> u64 {
+        self.historical_sub_ticks
+    }
+
+    /// Returns total cumulative deterministic sub-ticks (`historical + current level`) across all
+    /// workers and phases.
+    pub const fn cumulative_sub_ticks(&self) -> u64 {
+        self.historical_sub_ticks
+            .saturating_add(self.level_sub_ticks)
+    }
+
+    /// Returns total cumulative coarse work ticks across all workers and phases.
     pub const fn total_ticks(&self) -> clock::WorkTicks {
-        clock::WorkTicks::from_raw(self.total_raw)
+        clock::WorkTicks::from_sub_ticks(self.cumulative_sub_ticks())
     }
 
-    /// Returns cumulative unweighted statistics across all workers.
+    /// Returns cumulative unweighted statistics for the current active phase/level.
     pub const fn stats(&self) -> &clock::UnweightedStats {
-        &self.total_stats
+        &self.level_stats
     }
 
-    /// Returns cumulative raw work units merged for `worker`.
-    pub fn worker_raw(&self, worker: clock::WorkerId) -> u64 {
-        self.worker_raw.get(&worker).copied().unwrap_or(0)
+    /// Returns cumulative unweighted statistics across historical and current phases/levels.
+    pub fn cumulative_stats(&self) -> clock::UnweightedStats {
+        let mut combined = self.historical_stats;
+        combined.merge(&self.level_stats);
+        combined
+    }
+
+    /// Returns deterministic sub-ticks merged for `worker` in the current phase/level.
+    pub fn worker_sub_ticks(&self, worker: clock::WorkerId) -> u64 {
+        self.worker_sub_ticks.get(&worker).copied().unwrap_or(0)
     }
 
     /// Returns the number of epoch barriers merged so far.
@@ -188,16 +253,16 @@ impl GlobalClock {
         self.epoch
     }
 
-    /// Evaluates barrier stop conditions against optional `work_limit_raw` and `cancel`.
+    /// Evaluates barrier stop conditions against optional `work_limit_sub_ticks` and `cancel`.
     pub fn check(
         &self,
-        work_limit_raw: Option<u64>,
+        work_limit_sub_ticks: Option<u64>,
         cancel: Option<&clock::CancelToken>,
     ) -> clock::CheckOutcome {
         if cancel.is_some_and(clock::CancelToken::is_cancelled) {
             return clock::CheckOutcome::Stop(clock::StopReason::Cancelled);
         }
-        if work_limit_raw.is_some_and(|limit| self.total_raw >= limit) {
+        if work_limit_sub_ticks.is_some_and(|limit| self.cumulative_sub_ticks() >= limit) {
             return clock::CheckOutcome::Stop(clock::StopReason::WorkLimit);
         }
 

@@ -7,7 +7,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::model::level;
+use crate::problem::objective;
 
 /// Unique identifier for a search node within a solve: tree epoch plus monotonic sequence number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,7 +18,7 @@ pub struct NodeId {
 
 impl NodeId {
     /// Packs `level` and `restarts` into a unique tree epoch identifier.
-    pub fn epoch_of(level: level::Id, restarts: u16) -> u32 {
+    pub fn epoch_of(level: objective::LevelId, restarts: u16) -> u32 {
         (level.get() << 16) | u32::from(restarts)
     }
 

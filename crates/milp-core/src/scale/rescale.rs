@@ -6,12 +6,12 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use milp_exact::{integer, number};
 
-use crate::model::level;
+use crate::problem::objective;
 use crate::scale::exact as scale_exact;
 use crate::{domain, raw, scale};
 
 /// Per-objective exact affine and sense rescaling metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectiveRescale {
     sense: raw::RawSense,
     sigma: number::Rational,
@@ -73,29 +73,24 @@ impl ObjectiveRescale {
 
     /// Computes the exact hold tolerance slack in unscaled original units for `rule` at
     /// `original_value` without integer flooring.
-    ///
-    /// Fails with [`scale::ScaleError::InvalidHoldRule`] if `rule` has a zero denominator or a
-    /// negative absolute amount.
     pub fn rule_tolerance(
-        rule: level::Rule,
+        rule: objective::HoldRule,
         original_value: &number::Rational,
     ) -> Result<number::Rational, scale::ScaleError> {
         match rule {
-            level::Rule::Exact => Ok(number::Rational::zero()),
-            level::Rule::Absolute { amount } if amount >= 0 => Ok(number::Rational::from(amount)),
-            level::Rule::AbsoluteRatio {
-                numerator,
-                denominator,
-            } if numerator >= 0 && denominator > 0 => number::Rational::new(numerator, denominator)
-                .map_err(|_| scale::ScaleError::InvalidHoldRule),
-            level::Rule::Tolerance {
-                numerator,
-                denominator,
-            } if denominator > 0 => {
+            objective::HoldRule::Exact => Ok(number::Rational::zero()),
+            objective::HoldRule::Absolute(slack) => {
+                let val = slack.value();
+                number::Rational::new(val.numerator(), val.denominator())
+                    .map_err(|_| scale::ScaleError::InvalidHoldRule)
+            }
+            objective::HoldRule::Relative(ratio) => {
+                let numerator = ratio.numerator();
+                let denominator = ratio.denominator().get();
                 if numerator == 0 || original_value.is_zero() {
                     return Ok(number::Rational::zero());
                 }
-                let ratio = number::Rational::new(i128::from(numerator), i128::from(denominator))
+                let factor = number::Rational::new(i128::from(numerator), i128::from(denominator))
                     .map_err(|_| scale::ScaleError::InvalidHoldRule)?;
                 let abs_val = if original_value.is_negative() {
                     original_value.negated()
@@ -103,9 +98,8 @@ impl ObjectiveRescale {
                     original_value.clone()
                 };
 
-                Ok(abs_val * ratio)
+                Ok(abs_val * factor)
             }
-            _ => Err(scale::ScaleError::InvalidHoldRule),
         }
     }
 
@@ -113,11 +107,10 @@ impl ObjectiveRescale {
     /// `Minimize` / subtract tolerance for `Maximize` -> `scale`) and returns the resulting
     /// upper limit in minimized internal coordinates.
     ///
-    /// Fails with [`scale::ScaleError::ZeroObjectiveScale`] if `sigma <= 0` or
-    /// [`scale::ScaleError::InvalidHoldRule`] if `rule` is invalid.
+    /// Fails with [`scale::ScaleError::ZeroObjectiveScale`] if `sigma <= 0`.
     pub fn hold_limit(
         &self,
-        rule: level::Rule,
+        rule: objective::HoldRule,
         scaled_value: &number::Rational,
     ) -> Result<number::Rational, scale::ScaleError> {
         if !self.sigma.is_positive() {
@@ -136,7 +129,7 @@ impl ObjectiveRescale {
 
 /// Lossless inverse mapping from scaled integer coordinates back to original [`raw::RawModel`]
 /// units and optimization senses.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rescale {
     column_scales: Vec<number::Rational>,
     objectives: Vec<ObjectiveRescale>,
@@ -373,7 +366,7 @@ impl Rescale {
     pub fn hold_limit(
         &self,
         objective_index: usize,
-        rule: level::Rule,
+        rule: objective::HoldRule,
         scaled_value: &number::Rational,
     ) -> Result<number::Rational, scale::ScaleError> {
         let Some(obj) = self.objectives.get(objective_index) else {

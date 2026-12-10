@@ -1,4 +1,5 @@
-//! Exact decimal-preserving MPS parser, writer, and [`core_raw::RawModel`] conversion.
+//! Exact decimal-preserving MPS parser, writer, [`core_raw::RawModel`] conversion, and
+//! direct [`problem::Problem`] lowering.
 
 mod lexer;
 mod lowering;
@@ -7,15 +8,10 @@ mod raw;
 mod reader;
 mod writer;
 
-use std::fs;
-use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-
-use milp_core::raw as core_raw;
+use milp_core::problem::{self, builder, constraint, metadata};
+use milp_core::{raw as core_raw, scale};
 use milp_exact::decimal;
 
 /// Optional `(lower, upper)` decimal bounds pair (`None` marks an unbounded side).
@@ -92,6 +88,16 @@ impl Mps {
         self.sections.bounds()
     }
 
+    /// Indicator constraints declared in the `INDICATORS` section in file order.
+    pub fn indicators(&self) -> &[Indicator] {
+        self.sections.indicators()
+    }
+
+    /// Special Ordered Set declarations from the `SOS` section in file order.
+    pub fn sos(&self) -> &[Sos] {
+        self.sections.sos()
+    }
+
     /// Returns a copy with `name` replaced.
     pub fn with_name(self, name: String) -> Mps {
         Mps { name, ..self }
@@ -115,6 +121,22 @@ impl Mps {
         }
     }
 
+    /// Returns a copy with its `INDICATORS` section replaced by `indicators`.
+    pub fn with_indicators(self, indicators: Vec<Indicator>) -> Mps {
+        Mps {
+            sections: self.sections.with_indicators(indicators),
+            ..self
+        }
+    }
+
+    /// Returns a copy with its `SOS` section replaced by `sos`.
+    pub fn with_sos(self, sos: Vec<Sos>) -> Mps {
+        Mps {
+            sections: self.sections.with_sos(sos),
+            ..self
+        }
+    }
+
     /// Returns a copy with all `RHS` entries targeting `row` removed.
     pub fn without_rhs_row(mut self, row: usize) -> Mps {
         self.sections.drop_rhs_row(row);
@@ -128,25 +150,7 @@ impl Mps {
 
     /// Reads and parses an MPS file (or `.gz` gzip-compressed MPS file) from `path`.
     pub fn read(path: &Path) -> Result<Mps, Error> {
-        let bytes = fs::read(path).map_err(|source| Error::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let gzipped = path.extension().is_some_and(|extension| extension == "gz");
-        let text = if gzipped {
-            let mut text = String::new();
-            GzDecoder::new(bytes.as_slice())
-                .read_to_string(&mut text)
-                .map_err(|source| Error::Io {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-            text
-        } else {
-            String::from_utf8(bytes).map_err(|_| Error::Encoding)?
-        };
-
-        Mps::parse(&text)
+        reader::read(path)
     }
 
     /// Serializes this model to canonical MPS text.
@@ -156,20 +160,7 @@ impl Mps {
 
     /// Writes this model to `path`, gzip-compressing automatically when the extension is `.gz`.
     pub fn write(&self, path: &Path) -> Result<(), Error> {
-        let io = |source| Error::Io {
-            path: path.display().to_string(),
-            source,
-        };
-        let text = self.text()?;
-        let gzipped = path.extension().is_some_and(|extension| extension == "gz");
-
-        if !gzipped {
-            return fs::write(path, text).map_err(io);
-        }
-
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
-        encoder.write_all(text.as_bytes()).map_err(io)?;
-        fs::write(path, encoder.finish().map_err(io)?).map_err(io)
+        writer::write(self, path)
     }
 
     /// Index of the primary objective row (matching `OBJNAME` if set, otherwise the first `N` /
@@ -185,7 +176,6 @@ impl Mps {
         self.rows().iter().position(|row| row.kind == Kind::Free)
     }
 
-    /// Optional `(lower, upper)` decimal bounds returned per column or row.
     /// Returns each column's resolved bounds in file order (`None` means free).
     pub fn boxes(&self) -> Result<Vec<DecimalBounds>, Error> {
         lowering::Boxing::new(self).boxes()
@@ -251,6 +241,191 @@ pub enum MpsRawError {
         /// Out-of-range index.
         index: usize,
     },
+    /// Construct (`INDICATORS` or `SOS`) cannot be represented in [`core_raw::RawModel`];
+    /// use [`to_problem`] instead.
+    #[error("{what} section cannot be lowered to RawModel; use to_problem for Problem IR")]
+    UnsupportedConstruct {
+        /// Unsupported MPS section name.
+        what: &'static str,
+    },
+}
+
+/// Policy controlling whether linear binary cardinality rows promote to native
+/// [`constraint::CardinalityConstraint`] during [`to_problem_with`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CardinalityLowering {
+    /// Keep non-indicator `ROWS` constraints as [`constraint::ConstraintKind::Linear`] and lower
+    /// binary `SOS` `S1` sets as [`constraint::ConstraintKind::Cardinality`] (default).
+    #[default]
+    SosOnly,
+    /// Also promote non-indicator binary linear rows matching `sum u_s <= / >= / == k` (`|S| >= 2`)
+    /// to [`constraint::ConstraintKind::Cardinality`].
+    SosAndLinear,
+}
+
+/// Configuration options for lowering [`Mps`] directly to [`problem::Problem`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoweringOptions {
+    /// Scaling and bound-compatibility policy applied during lowering.
+    pub scale: scale::ScalePolicy,
+    /// Cardinality extraction policy.
+    pub cardinality: CardinalityLowering,
+}
+
+impl LoweringOptions {
+    /// Creates lowering options with `scale` and `cardinality` policies.
+    pub const fn new(
+        scale: scale::ScalePolicy,
+        cardinality: CardinalityLowering,
+    ) -> LoweringOptions {
+        LoweringOptions { scale, cardinality }
+    }
+
+    /// Returns a copy with `scale` replaced.
+    #[must_use]
+    pub const fn with_scale(mut self, scale: scale::ScalePolicy) -> LoweringOptions {
+        self.scale = scale;
+        self
+    }
+
+    /// Returns a copy with `cardinality` replaced.
+    #[must_use]
+    pub const fn with_cardinality(mut self, cardinality: CardinalityLowering) -> LoweringOptions {
+        self.cardinality = cardinality;
+        self
+    }
+}
+
+/// Errors returned while converting between [`Mps`] and [`problem::Problem`].
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum MpsProblemError {
+    /// MPS bound or side validation failure.
+    #[error(transparent)]
+    Mps(#[from] Error),
+    /// Validation failure from [`core_raw::RawModel`].
+    #[error(transparent)]
+    Raw(#[from] core_raw::RawError),
+    /// Exact scaling failure.
+    #[error(transparent)]
+    Scale(#[from] scale::ScaleError),
+    /// Canonical problem builder validation failure.
+    #[error(transparent)]
+    Build(#[from] builder::Error),
+    /// Canonical problem conversion failure.
+    #[error(transparent)]
+    Problem(#[from] problem::Error),
+    /// Label alignment failure while attaching MPS names.
+    #[error(transparent)]
+    Label(#[from] metadata::LabelError),
+    /// Multi-objective [`problem::Problem`] cannot be represented in single-objective MPS.
+    #[error("MPS conversion supports at most one objective, got {count}")]
+    MultipleObjectives {
+        /// Number of objectives or levels present in the problem.
+        count: usize,
+    },
+    /// Constraint row became infinite under the MPS infinity threshold.
+    #[error("row {row} has an infinite bound under the MPS infinity threshold")]
+    InfiniteRow {
+        /// Offending row name.
+        row: String,
+    },
+    /// A column appeared more than once with non-zero coefficients on the same row.
+    #[error("column {column} appears twice in one row")]
+    DuplicateEntry {
+        /// Offending column name.
+        column: String,
+    },
+    /// Internal row or column index out of bounds during conversion.
+    #[error("the model refers to {what} {index}, which it does not have")]
+    Dangling {
+        /// Entity kind (`"row"` or `"column"`).
+        what: &'static str,
+        /// Out-of-range index.
+        index: usize,
+    },
+    /// Indicator declaration is invalid for native [`constraint::IndicatorConstraint`] lowering.
+    #[error("invalid indicator on row {row}: {reason}")]
+    InvalidIndicator {
+        /// Target row name.
+        row: String,
+        /// Reason the indicator was rejected.
+        reason: &'static str,
+    },
+    /// Indicator constraint uses a reverse or biconditional mode that MPS `INDICATORS` cannot express.
+    #[error("indicator mode {mode:?} cannot be written as MPS INDICATORS (only If is supported)")]
+    UnsupportedIndicatorMode {
+        /// Unsupported mode.
+        mode: constraint::IndicatorMode,
+    },
+    /// SOS set cannot be represented natively as [`constraint::CardinalityConstraint`].
+    #[error("unsupported {kind:?} SOS set {name:?}: {reason}")]
+    UnsupportedSos {
+        /// Set name.
+        name: String,
+        /// `S1` or `S2`.
+        kind: SosKind,
+        /// Reason native cardinality lowering was refused.
+        reason: &'static str,
+    },
+    /// Rational value cannot be represented as a finite base-10 [`decimal::Decimal`].
+    #[error("value {value} has no exact finite decimal representation for MPS")]
+    NonDecimalRational {
+        /// Offending rational string.
+        value: String,
+    },
+    /// Constraint variant cannot be serialized to MPS.
+    #[error("constraint variant cannot be serialized to MPS")]
+    UnsupportedConstraintKind,
+    /// Decimal arithmetic overflow while computing MPS range widths or infinity thresholds.
+    #[error(transparent)]
+    Decimal(#[from] decimal::Error),
+    /// Model dimensions exceed `u32` identifier limits.
+    #[error("the model is too large for 32-bit problem identifiers")]
+    TooLarge,
+}
+
+/// Lowers a parsed [`Mps`] model directly into a canonical [`problem::Problem`] using default
+/// [`LoweringOptions`], preserving `INDICATORS` as [`constraint::ConstraintKind::Indicator`] and
+/// binary `SOS` `S1` sets as [`constraint::ConstraintKind::Cardinality`].
+pub fn to_problem(model: &Mps) -> Result<problem::Problem, MpsProblemError> {
+    model.to_problem()
+}
+
+/// Lowers `model` into a canonical [`problem::Problem`] with explicit [`LoweringOptions`].
+pub fn to_problem_with(
+    model: &Mps,
+    options: LoweringOptions,
+) -> Result<problem::Problem, MpsProblemError> {
+    model.to_problem_with(options)
+}
+
+/// Lowers `model` into a canonical [`problem::Problem`] with rows, columns, indicators, and SOS
+/// sets deterministically permuted via [`milp_core::clock::DeterministicRng`] seeded by `seed`.
+pub fn to_problem_permuted(model: &Mps, seed: u64) -> Result<problem::Problem, MpsProblemError> {
+    model.to_problem_permuted(seed)
+}
+
+/// Lowers `model` into a [`problem::Problem`] paired with exact MPS column and constraint labels.
+pub fn to_labelled_problem(
+    model: &Mps,
+    options: LoweringOptions,
+) -> Result<metadata::Labelled<String, String>, MpsProblemError> {
+    model.to_labelled_problem(options)
+}
+
+/// Reconstructs a canonical [`Mps`] model from a [`problem::Problem`].
+pub fn from_problem(problem: &problem::Problem) -> Result<Mps, MpsProblemError> {
+    Mps::from_problem(problem)
+}
+
+/// Reconstructs a canonical [`Mps`] model from a [`metadata::Labelled`] problem, preserving names.
+pub fn from_labelled_problem(
+    labelled: &metadata::Labelled<String, String>,
+) -> Result<Mps, MpsProblemError> {
+    Mps::from_labelled_problem(labelled)
 }
 
 /// Lowers a parsed [`Mps`] model into an unscaled exact-decimal [`core_raw::RawModel`].
@@ -568,7 +743,73 @@ pub struct Row {
     pub kind: Kind,
 }
 
-/// The `ROWS`, `COLUMNS`, `RHS`, `RANGES`, and `BOUNDS` sections of an MPS file in file order.
+/// Single indicator constraint entry declared in the `INDICATORS` section.
+///
+/// Binds constraint row `row` so that it holds whenever binary variable `column` equals
+/// `active_on` (`Zero` or `One`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Indicator {
+    /// 0-based index into `Mps::rows()`.
+    pub row: usize,
+    /// 0-based index into `Mps::columns()` of the binary trigger variable.
+    pub column: usize,
+    /// Trigger value (`0` or `1`) activating `row`.
+    pub active_on: constraint::ActiveOn,
+}
+
+/// Special Ordered Set classification in the `SOS` section (`S1` or `S2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SosKind {
+    /// Type 1 SOS (`S1`): at most one variable in the set may take a non-zero value.
+    S1,
+    /// Type 2 SOS (`S2`): at most two variables in the set may take non-zero values, and if two are
+    /// non-zero they must be adjacent under the ordering weights.
+    S2,
+}
+
+impl SosKind {
+    /// Parses a two-character MPS SOS type token (`"S1"` or `"S2"`).
+    pub fn parse(token: &str) -> Option<SosKind> {
+        match token {
+            "S1" => Some(SosKind::S1),
+            "S2" => Some(SosKind::S2),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical MPS SOS type token (`"S1"` or `"S2"`).
+    pub fn token(self) -> &'static str {
+        match self {
+            SosKind::S1 => "S1",
+            SosKind::S2 => "S2",
+        }
+    }
+}
+
+/// One member `(column, weight)` inside an [`Sos`] set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SosEntry {
+    /// 0-based index into `Mps::columns()`.
+    pub column: usize,
+    /// Optional exact decimal ordering weight.
+    pub weight: Option<decimal::Decimal>,
+}
+
+/// One Special Ordered Set declaration in the MPS `SOS` section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sos {
+    /// Optional set name (empty if omitted).
+    pub name: String,
+    /// `S1` or `S2`.
+    pub kind: SosKind,
+    /// Optional set priority from the `S1`/`S2` header line.
+    pub priority: Option<decimal::Decimal>,
+    /// Member columns and weights in file order.
+    pub entries: Vec<SosEntry>,
+}
+
+/// The `ROWS`, `COLUMNS`, `RHS`, `RANGES`, `BOUNDS`, `INDICATORS`, and `SOS` sections of an MPS
+/// file in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sections {
     rows: Vec<Row>,
@@ -576,10 +817,14 @@ pub struct Sections {
     rhs: Vec<Entry>,
     ranges: Vec<Entry>,
     bounds: Vec<Bound>,
+    indicators: Vec<Indicator>,
+    sos: Vec<Sos>,
 }
 
 impl Sections {
-    /// Constructs a `Sections` container from its five constituent vectors.
+    /// Constructs a `Sections` container from its five primary linear/bound vectors (with empty
+    /// `indicators` and `sos`; chain [`Sections::with_indicators`] and [`Sections::with_sos`] to
+    /// attach them).
     pub fn new(
         rows: Vec<Row>,
         columns: Vec<Column>,
@@ -593,6 +838,8 @@ impl Sections {
             rhs,
             ranges,
             bounds,
+            indicators: Vec::new(),
+            sos: Vec::new(),
         }
     }
 
@@ -619,6 +866,26 @@ impl Sections {
     /// Bound records in file order.
     pub fn bounds(&self) -> &[Bound] {
         &self.bounds
+    }
+
+    /// Indicator constraints from `INDICATORS` in file order.
+    pub fn indicators(&self) -> &[Indicator] {
+        &self.indicators
+    }
+
+    /// Special Ordered Set declarations from `SOS` in file order.
+    pub fn sos(&self) -> &[Sos] {
+        &self.sos
+    }
+
+    /// Returns a copy with `indicators` replaced.
+    pub fn with_indicators(self, indicators: Vec<Indicator>) -> Sections {
+        Sections { indicators, ..self }
+    }
+
+    /// Returns a copy with `sos` replaced.
+    pub fn with_sos(self, sos: Vec<Sos>) -> Sections {
+        Sections { sos, ..self }
     }
 
     pub(super) fn with_bounds(self, bounds: Vec<Bound>) -> Sections {
@@ -655,6 +922,14 @@ impl Sections {
 
     pub(super) fn push_bound(&mut self, bound: Bound) {
         self.bounds.push(bound);
+    }
+
+    pub(super) fn push_indicator(&mut self, indicator: Indicator) {
+        self.indicators.push(indicator);
+    }
+
+    pub(super) fn push_sos(&mut self, sos: Sos) {
+        self.sos.push(sos);
     }
 }
 

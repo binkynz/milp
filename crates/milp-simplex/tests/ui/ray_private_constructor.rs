@@ -1,5 +1,5 @@
-use milp_simplex::solve::ray;
+use milp_simplex::cert;
 
 fn main() {
-    let _ray: ray::Ray = ray::Ray::new(Vec::new());
+    let _ray: cert::Ray = cert::Ray::new(Vec::new());
 }

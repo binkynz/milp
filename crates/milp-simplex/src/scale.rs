@@ -8,10 +8,10 @@
 //! - Daniel Ruiz (2001). A scaling algorithm to equilibrate both rows and columns norms in matrices. Technical Report RAL-TR-2001-034, Rutherford Appleton Laboratory.
 //! - Ambros M. Gleixner, Daniel E. Steffy, Kati Wolter (2016). Iterative refinement for linear programming. INFORMS Journal on Computing 28(3):449-464.
 
-use crate::engine::{self, tolerance};
 use crate::index::{self, Key as _};
 use crate::sparse::{self, scattered};
 use crate::{model, slot};
+use crate::{policy, session};
 
 // Exact power-of-two scales: row i by 2^-e_i, structural j by 2^-k_j, so the matrix the
 // iterations see is ã_ij = 2^-e_i · a_ij · 2^k_j and a scaled value x̃_j is x_j · 2^-k_j.
@@ -74,12 +74,12 @@ impl Scaling {
     // evaluation-safe column clamps before assembling the scaled matrix.
     #[cfg(test)]
     pub(crate) fn equilibrated(model: &model::Model) -> Scaling {
-        Scaling::equilibrated_with(model, tolerance::Equilibration::default())
+        Scaling::equilibrated_with(model, policy::Equilibration::default())
     }
 
     pub(crate) fn equilibrated_with(
         model: &model::Model,
-        config: tolerance::Equilibration,
+        config: policy::Equilibration,
     ) -> Scaling {
         let initial_width = Width::of(model);
         let box_cols = Columns::new(model, initial_width);
@@ -94,11 +94,11 @@ impl Scaling {
         }
 
         let limit = if model.steered() {
-            tolerance::WIDE_COLUMN_SCALE_LIMIT
+            policy::WIDE_COLUMN_SCALE_LIMIT
         } else {
             match initial_width {
-                Width::Narrow | Width::Scaled => tolerance::COLUMN_SCALE_LIMIT,
-                Width::Wide => tolerance::WIDE_COLUMN_SCALE_LIMIT,
+                Width::Narrow | Width::Scaled => policy::COLUMN_SCALE_LIMIT,
+                Width::Wide => policy::WIDE_COLUMN_SCALE_LIMIT,
             }
         };
 
@@ -233,7 +233,7 @@ impl Scaling {
             *slot = (*slot).max(safe_floor);
         }
 
-        let width = if col_exp.iter().any(|&k| k > tolerance::STRICT_COLUMN_LIMIT) {
+        let width = if col_exp.iter().any(|&k| k > policy::STRICT_COLUMN_LIMIT) {
             if model.steered() {
                 Width::Wide
             } else {
@@ -377,7 +377,7 @@ impl Scaling {
             .max()
             .unwrap_or(0);
 
-        (largest - tolerance::OBJECTIVE_SCALE_EXPONENT).max(0)
+        (largest - policy::OBJECTIVE_SCALE_EXPONENT).max(0)
     }
 
     // x_j = 2^k_j · x̃_j for a structural; 1 for a logical.
@@ -444,7 +444,7 @@ impl Scaling {
     // tolerance and by the vertex check: its scale, with what the column scales add to it capped
     // at 2^STRICT_COLUMN_LIMIT.
     pub(crate) fn primal_exponent(&self, var: slot::Var) -> i32 {
-        let limit = tolerance::STRICT_COLUMN_LIMIT;
+        let limit = policy::STRICT_COLUMN_LIMIT;
 
         match self.logical(var) {
             Some(row) => {
@@ -464,7 +464,7 @@ impl Scaling {
             None => self.columns.exponent(var),
         };
 
-        Scaling::power(self.primal_exponent(var) - scale - tolerance::STRICT_SHIFT)
+        Scaling::power(self.primal_exponent(var) - scale - policy::STRICT_SHIFT)
     }
 
     pub(crate) fn structurals(&self) -> u32 {
@@ -505,7 +505,7 @@ impl Scaling {
     pub(crate) fn entries(
         &self,
         var: slot::Var,
-    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, engine::InvariantError> {
+    ) -> Result<impl Iterator<Item = (slot::Row, f64)> + '_, session::InvariantError> {
         let logical = self.logical(var).map(|row| (row, -1.0));
         let structural = match logical {
             Some(_) => None,
@@ -513,7 +513,7 @@ impl Scaling {
                 u32::try_from(var.slot())
                     .ok()
                     .and_then(|column| self.matrix.by_column.line(column))
-                    .ok_or(engine::InvariantError {
+                    .ok_or(session::InvariantError {
                         at: "scale::entries",
                     })?,
             ),
@@ -527,7 +527,7 @@ impl Scaling {
         var: slot::Var,
         times: f64,
         target: &mut scattered::Scattered<slot::Row>,
-    ) -> Result<(), engine::InvariantError> {
+    ) -> Result<(), session::InvariantError> {
         for (row, value) in self.entries(var)? {
             target.add(row, value * times, scattered::Mode::Sparse)?;
         }
@@ -539,7 +539,7 @@ impl Scaling {
         &self,
         var: slot::Var,
         values: &index::Vec<slot::Row, f64>,
-    ) -> Result<f64, engine::InvariantError> {
+    ) -> Result<f64, session::InvariantError> {
         self.dot_counted(var, values).map(|(total, _)| total)
     }
 
@@ -547,7 +547,7 @@ impl Scaling {
         &self,
         var: slot::Var,
         values: &index::Vec<slot::Row, f64>,
-    ) -> Result<(f64, u64), engine::InvariantError> {
+    ) -> Result<(f64, u64), session::InvariantError> {
         let mut total = 0.0;
         let mut entries: u64 = 0;
         for (row, value) in self.entries(var)? {
@@ -555,7 +555,7 @@ impl Scaling {
                 * values
                     .get(row)
                     .copied()
-                    .ok_or(engine::InvariantError { at: "scale::dot" })?;
+                    .ok_or(session::InvariantError { at: "scale::dot" })?;
             entries = entries.saturating_add(1);
         }
         Ok((total, entries))
@@ -643,10 +643,10 @@ impl Width {
         // thousands. Wide, the column scales stop at 2^WIDE_COLUMN_SCALE_LIMIT. A steered LP
         // whose boxes all stay below 2^CHECKED_BOX_EXPONENT stays narrow: its column scales stay
         // within 2^STRICT_COLUMN_LIMIT, under either cap, so the steering side lifts nothing.
-        let steered_scaled = model.steered() && largest >= 1 << tolerance::CHECKED_BOX_EXPONENT;
-        if steered_scaled || largest >= 1 << tolerance::WIDE_BOX_EXPONENT {
+        let steered_scaled = model.steered() && largest >= 1 << policy::CHECKED_BOX_EXPONENT;
+        if steered_scaled || largest >= 1 << policy::WIDE_BOX_EXPONENT {
             Width::Wide
-        } else if largest >= 1 << tolerance::CHECKED_BOX_EXPONENT {
+        } else if largest >= 1 << policy::CHECKED_BOX_EXPONENT {
             Width::Scaled
         } else {
             Width::Narrow
@@ -670,8 +670,8 @@ struct Columns {
 impl Columns {
     fn new(model: &model::Model, width: Width) -> Columns {
         let limit = match width {
-            Width::Narrow | Width::Scaled => tolerance::COLUMN_SCALE_LIMIT,
-            Width::Wide => tolerance::WIDE_COLUMN_SCALE_LIMIT,
+            Width::Narrow | Width::Scaled => policy::COLUMN_SCALE_LIMIT,
+            Width::Wide => policy::WIDE_COLUMN_SCALE_LIMIT,
         };
         let mut exponents = index::Vec::new();
         for (_, bounds) in model.boxes().iter() {
@@ -700,12 +700,12 @@ impl Columns {
     }
 
     fn exponent_of(largest: u64, limit: i32) -> i32 {
-        if largest <= 1 << tolerance::COLUMN_SCALE_WIDE {
+        if largest <= 1 << policy::COLUMN_SCALE_WIDE {
             return 0;
         }
 
         let length = Scaling::floor_log2(largest) + 1;
-        (length - tolerance::COLUMN_SCALE_BITS).clamp(0, limit)
+        (length - policy::COLUMN_SCALE_BITS).clamp(0, limit)
     }
 }
 
@@ -713,11 +713,12 @@ impl Columns {
 mod tests {
     use std::sync::Arc;
 
-    use crate::engine::{self, basis, settings, tolerance};
     use crate::index::Key as _;
     use crate::model::{
         row, {builder, fixture},
     };
+    use crate::policy;
+    use crate::session::{self, basis};
     use crate::{scale, slot, solve};
 
     // used ∈ [0, 1] and spend ∈ [0, 10^8] linked by spend − 10^8·used ≤ 0, with spend ≥ 3·10^7, at
@@ -893,13 +894,11 @@ mod tests {
     #[test]
     fn values_reduced_costs_and_duals_of_a_scaled_column_come_back_in_model_units() {
         let (model, [used, spend]) = relief();
-        let mut engine = engine::Engine::new(Arc::new(model), settings::Settings::default());
+        let mut engine = session::Session::new(Arc::new(model), policy::SimplexPolicy::default());
 
         let outcome = engine
             .solve(solve::Request {
-                budget: solve::Budget {
-                    pivots: solve::Pivots::new(100),
-                },
+                budget: solve::Budget::new(solve::Pivots::new(100)),
                 cutoff: None,
                 bound: solve::Bound::Each,
             })
@@ -937,7 +936,7 @@ mod tests {
             .unwrap();
         let (builder, _) = builder.objective(fixture::terms([(second, 1)])).unwrap();
         let mut engine =
-            engine::Engine::new(Arc::new(builder.build()), settings::Settings::default());
+            session::Session::new(Arc::new(builder.build()), policy::SimplexPolicy::default());
         let coefficients = [1_i64, -3, 1 << 12, 17, -(1 << 20), 2, 5];
         let row = |seed: usize| {
             fixture::terms(
@@ -955,7 +954,7 @@ mod tests {
                     }),
             )
         };
-        let same = |engine: &engine::Engine| {
+        let same = |engine: &session::Session| {
             let model = engine.model();
             assert_eq!(*engine.scaling(), scale::Scaling::new(model));
             assert_eq!(
@@ -979,7 +978,7 @@ mod tests {
             engine
                 .append_rows(
                     (0..count).map(|seed| (row(seed + 7), row::Range::AtMost(1 << 30))),
-                    crate::engine::cut::Charge::Batch,
+                    crate::session::rowset::cut::Charge::Batch,
                 )
                 .unwrap();
             same(&engine);
@@ -1030,14 +1029,14 @@ mod tests {
         assert!(eq.column_factor(slot::Var::from(wide)) >= scale::Scaling::power(16));
 
         // Appending rows works cleanly and keeps column scales fixed.
-        let mut engine = engine::Engine::new(
+        let mut engine = session::Session::new(
             Arc::new(built),
-            settings::Settings {
-                dual: settings::DualRules {
-                    scaling: settings::Scaling::Equilibrated,
-                    ..settings::DualRules::default()
+            policy::SimplexPolicy {
+                scaling: policy::ScalingPolicy {
+                    mode: policy::Scaling::Equilibrated,
+                    ..policy::ScalingPolicy::default()
                 },
-                ..settings::Settings::default()
+                ..policy::SimplexPolicy::default()
             },
         );
         let before = engine.scaling().column_factor(slot::Var::from(c0));
@@ -1076,19 +1075,17 @@ mod tests {
                 || eq.column_factor(slot::Var::from(x0)) <= scale::Scaling::power(10)
         );
 
-        let eq_settings = settings::Settings {
-            dual: settings::DualRules {
-                scaling: settings::Scaling::Equilibrated,
-                ..settings::DualRules::default()
+        let eq_settings = policy::SimplexPolicy {
+            scaling: policy::ScalingPolicy {
+                mode: policy::Scaling::Equilibrated,
+                ..policy::ScalingPolicy::default()
             },
-            ..settings::Settings::default()
+            ..policy::SimplexPolicy::default()
         };
-        let mut engine = engine::Engine::new(Arc::clone(&built), eq_settings);
+        let mut engine = session::Session::new(Arc::clone(&built), eq_settings);
         let out = engine
             .solve(solve::Request {
-                budget: solve::Budget {
-                    pivots: solve::Pivots::new(100),
-                },
+                budget: solve::Budget::new(solve::Pivots::new(100)),
                 cutoff: None,
                 bound: solve::Bound::Each,
             })
@@ -1121,15 +1118,13 @@ mod tests {
         let (spread, _) = spread
             .objective(fixture::terms([(s0, -1), (s1, -1), (s2, -1)]))
             .unwrap();
-        let mut spread_engine = engine::Engine::new(Arc::new(spread.build()), eq_settings);
+        let mut spread_engine = session::Session::new(Arc::new(spread.build()), eq_settings);
         spread_engine
             .append_row(fixture::terms([(s0, 1)]), row::Range::AtMost(1))
             .unwrap();
         let opt = spread_engine
             .solve(solve::Request {
-                budget: solve::Budget {
-                    pivots: solve::Pivots::new(100),
-                },
+                budget: solve::Budget::new(solve::Pivots::new(100)),
                 cutoff: None,
                 bound: solve::Bound::Each,
             })
@@ -1138,7 +1133,7 @@ mod tests {
             assert!(view.safe().unwrap().is_some());
         }
         let whole = spread_engine.rebuild(&[], basis::Weights::Keep).unwrap();
-        assert_eq!(whole.start(), engine::rebuilt::Start::Whole);
+        assert_eq!(whole.start(), session::basis::rebuilt::Start::Whole);
     }
 
     #[test]
@@ -1219,7 +1214,7 @@ mod tests {
             .objective(fixture::terms([(c0, 1), (c1, 1), (c2, 1)]))
             .unwrap();
         let built = builder.build();
-        let eq = scale::Scaling::equilibrated_with(&built, tolerance::Equilibration::default());
+        let eq = scale::Scaling::equilibrated_with(&built, policy::Equilibration::default());
         assert!(eq.rows() == 3);
         let spread = scale::Scaling::row_exponent_spread(built.rows(), built.by_row(), |v| {
             let factor = eq.column_factor(v);
@@ -1268,7 +1263,7 @@ mod tests {
         let free_factor = eq.column_factor(slot::Var::from(free));
         let half_factor = eq.column_factor(slot::Var::from(half));
         let protected_floor = scale::Scaling::power(
-            tolerance::WIDE_COLUMN_SCALE_LIMIT - tolerance::EQUILIBRATION_WIDE_BOX_MARGIN,
+            policy::WIDE_COLUMN_SCALE_LIMIT - policy::Equilibration::default().wide_box_margin,
         );
         assert!(
             free_factor >= protected_floor,

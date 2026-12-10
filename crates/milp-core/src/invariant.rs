@@ -19,6 +19,15 @@ impl Error {
         }
     }
 
+    /// Logs and constructs an LP-engine-originated invariant error at static site `at`.
+    pub fn engine(at: &'static &'static str) -> Error {
+        tracing::error!(at = *at, "engine internal invariant broken");
+        Error {
+            at,
+            origin: Origin::Engine,
+        }
+    }
+
     /// Returns the static site label where the invariant failure was detected.
     pub fn at(&self) -> &'static str {
         self.at
@@ -62,9 +71,11 @@ mod tests {
     #[test]
     fn an_error_reads_back_where_it_broke() {
         let error = invariant::Error::new(&"test::site");
-
         assert_eq!(error.at(), "test::site");
         assert_eq!(error.origin(), invariant::Origin::Search);
         assert_eq!(error.to_string(), "internal invariant broken at test::site");
+
+        let engine_err = invariant::Error::engine(&"engine::site");
+        assert_eq!(engine_err.origin(), invariant::Origin::Engine);
     }
 }

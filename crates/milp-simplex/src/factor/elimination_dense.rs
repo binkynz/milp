@@ -1,22 +1,36 @@
-//! Contiguous row-major dense trailing-block LU elimination workspace.
+//! Contiguous column-major cache-tiled dense trailing-block LU elimination workspace.
 //!
 //! # References
 //!
-//! - Harry M. Markowitz (1957). The elimination form of the inverse and its application to linear programming. Management Science 3(3):255-269.
-//! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method. Mathematical Programming Computation 10(1):119-142.
+//! - Harry M. Markowitz (1957). The elimination form of the inverse and its application to
+//!   linear programming. Management Science 3(3):255-269.
+//! - Qi Huangfu, J. A. Julian Hall (2018). Parallelizing the dual revised simplex method.
+//!   Mathematical Programming Computation 10(1):119-142.
 
-use crate::engine::{self, tolerance};
 use crate::factor::{active, elimination, eta, upper};
 use crate::index::Key as _;
-use crate::slot;
+use crate::{policy, session, slot};
 
-// Reusable contiguous row-major trailing-block LU elimination workspace.
+// Cache tile edge matching dense-bump tile cap for L1-resident blocked panel updates.
+const PANEL_TILE: usize = 16;
+
+// Reusable contiguous column-major trailing-block LU elimination workspace.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DenseBump {
+    // Column-major (`col * k + row`) trailing matrix storage for unit-stride column updates.
     matrix: Vec<f64>,
     row_ids: Vec<slot::Row>,
     col_pos: Vec<slot::Position>,
     pos_to_col: Vec<u32>,
+    col_done: Vec<usize>,
+    l_row: [f64; PANEL_TILE],
+}
+
+#[derive(Clone, Copy)]
+struct PanelBounds {
+    jb: usize,
+    pb: usize,
+    k: usize,
 }
 
 impl DenseBump {
@@ -27,8 +41,8 @@ impl DenseBump {
         upper: &mut upper::Upper,
         lower: &mut eta::Etas,
         cancel: &mut elimination::Cancel<'_>,
-    ) -> Result<(elimination::Completion, u64), engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<(elimination::Completion, u64), session::InvariantError> {
+        let missing = session::InvariantError {
             at: "dense_bump::run",
         };
         let k = active.remaining() as usize;
@@ -49,6 +63,8 @@ impl DenseBump {
 
         self.matrix.clear();
         self.matrix.resize(k_sq, 0.0);
+        self.col_done.clear();
+        self.col_done.resize(k, 0);
 
         let max_slot = self.col_pos.iter().map(|pos| pos.slot()).max().unwrap_or(0);
         if self.pos_to_col.len() <= max_slot {
@@ -65,28 +81,65 @@ impl DenseBump {
                 *slot = u32::MAX;
             }
         }
-        load_res?;
+        let initial_max = load_res?;
+        if initial_max < policy::LU_PIVOT_ABSOLUTE {
+            return Ok((elimination::Completion::Stuck, 0));
+        }
 
+        let growth_cap = initial_max * policy::DENSE_BUMP_GROWTH;
+        let mut growth_escalated = false;
         let mut scanned = 0_u64;
-        for step in 0..k {
-            if (step & 63) == 0 && cancel.poll() {
-                return Ok((elimination::Completion::Cancelled, scanned));
+
+        for jb in (0..k).step_by(PANEL_TILE) {
+            let pb = (jb + PANEL_TILE).min(k);
+            let bounds = PanelBounds { jb, pb, k };
+            if let Some(done) = self.col_done.get_mut(jb..k) {
+                done.fill(jb);
             }
-            let (found, step_scanned) = self.find_pivot(step, k, threshold, missing)?;
-            scanned = scanned.saturating_add(step_scanned);
-            let Some((best_r, best_c)) = found else {
+
+            for step in jb..pb {
+                if (step & 63) == 0 && cancel.poll() {
+                    return Ok((elimination::Completion::Cancelled, scanned));
+                }
+                let eff_threshold = if growth_escalated { 1.0 } else { threshold };
+                let (found, step_scanned) = self.find_pivot(
+                    step,
+                    bounds,
+                    (eff_threshold, growth_cap),
+                    growth_escalated,
+                    &mut growth_escalated,
+                    missing,
+                )?;
+                scanned = scanned.saturating_add(step_scanned);
+                let Some((best_r, best_c)) = found else {
+                    return Ok((elimination::Completion::Stuck, scanned));
+                };
+
+                self.swap_lines(step, best_r, best_c, bounds, missing)?;
+                if !self.finalize_row(step, k, growth_cap, &mut growth_escalated, missing)? {
+                    return Ok((elimination::Completion::Stuck, scanned));
+                }
+
+                let piv_row_id = *self.row_ids.get(step).ok_or(missing)?;
+                let piv_col_pos = *self.col_pos.get(step).ok_or(missing)?;
+                let piv_val = *self.matrix.get(step * k + step).ok_or(missing)?;
+                if !piv_val.is_finite() || piv_val.abs() < policy::LU_PIVOT_ABSOLUTE {
+                    return Ok((elimination::Completion::Stuck, scanned));
+                }
+
+                upper.pivot(piv_row_id, piv_col_pos, piv_val)?;
+                self.emit_upper_row(step, k, piv_row_id, upper, missing)?;
+                if !self.eliminate_col(step, k, piv_row_id, piv_val, lower, missing)? {
+                    return Ok((elimination::Completion::Stuck, scanned));
+                }
+                active.retire_line(piv_row_id, piv_col_pos)?;
+            }
+
+            if pb < k
+                && !self.apply_trailing_schur(bounds, growth_cap, &mut growth_escalated, missing)?
+            {
                 return Ok((elimination::Completion::Stuck, scanned));
-            };
-
-            self.swap_lines(step, best_r, best_c, k, missing)?;
-            let piv_row_id = *self.row_ids.get(step).ok_or(missing)?;
-            let piv_col_pos = *self.col_pos.get(step).ok_or(missing)?;
-            let piv_val = *self.matrix.get(step * k + step).ok_or(missing)?;
-
-            upper.pivot(piv_row_id, piv_col_pos, piv_val)?;
-            self.emit_upper_row(step, k, piv_row_id, upper, missing)?;
-            self.eliminate_step(step, k, piv_row_id, piv_val, lower, missing)?;
-            active.retire_line(piv_row_id, piv_col_pos)?;
+            }
         }
 
         Ok((elimination::Completion::Complete, scanned))
@@ -96,96 +149,203 @@ impl DenseBump {
         &mut self,
         k: usize,
         active: &active::Active,
-        missing: engine::InvariantError,
-    ) -> Result<(), engine::InvariantError> {
+        missing: session::InvariantError,
+    ) -> Result<f64, session::InvariantError> {
+        let mut initial_max = 0.0_f64;
         for (r_idx, &row_id) in self.row_ids.iter().enumerate() {
             let entries = active.row(row_id).ok_or(missing)?;
-            let row_slice = self
-                .matrix
-                .get_mut(r_idx * k..r_idx * k + k)
-                .ok_or(missing)?;
-
             for &(pos, value, _) in entries {
-                if value.abs() < tolerance::ZERO {
+                let abs = value.abs();
+                if abs < policy::ZERO {
                     continue;
+                }
+                if abs > initial_max {
+                    initial_max = abs;
                 }
                 let c_u32 = *self.pos_to_col.get(pos.slot()).ok_or(missing)?;
                 let c_idx = usize::try_from(c_u32).map_err(|_| missing)?;
-                *row_slice.get_mut(c_idx).ok_or(missing)? = value;
+                *self.matrix.get_mut(c_idx * k + r_idx).ok_or(missing)? = value;
             }
         }
-        Ok(())
+        Ok(initial_max)
     }
 
-    // Partial pivoting on the leading nonzero column whose maximum also meets the rowwise
-    // Markowitz threshold (`|piv| >= threshold * row_max`), falling back to the global maximum
-    // entry in the remaining trailing block when no column passes immediately.
-    fn find_pivot(
-        &self,
-        step: usize,
+    // Applies deferred panel steps `[col_done[c]..target)` lazily to column `c` (`rows target..k`).
+    // Returns `false` if non-finite arithmetic occurs.
+    fn update_col(
+        &mut self,
+        c: usize,
+        target: usize,
         k: usize,
-        threshold: f64,
-        missing: engine::InvariantError,
-    ) -> Result<(Option<(usize, usize)>, u64), engine::InvariantError> {
+        growth_cap: f64,
+        growth_escalated: &mut bool,
+        missing: session::InvariantError,
+    ) -> Result<bool, session::InvariantError> {
+        let from = *self.col_done.get(c).ok_or(missing)?;
+        if from >= target {
+            return Ok(true);
+        }
+
+        let col_base = c * k;
+        for p in from..target {
+            let u_pc = *self.matrix.get(col_base + p).ok_or(missing)?;
+            if u_pc == 0.0 {
+                continue;
+            }
+            let p_base = p * k;
+            let (l_part, c_part) = if p < c {
+                let (head, tail) = self.matrix.split_at_mut(col_base);
+                (
+                    head.get(p_base + target..p_base + k).ok_or(missing)?,
+                    tail.get_mut(target..k).ok_or(missing)?,
+                )
+            } else {
+                let (head, tail) = self.matrix.split_at_mut(p_base);
+                (
+                    tail.get(target..k).ok_or(missing)?,
+                    head.get_mut(col_base + target..col_base + k)
+                        .ok_or(missing)?,
+                )
+            };
+            for (dst, &l_val) in c_part.iter_mut().zip(l_part) {
+                if l_val != 0.0 {
+                    let next = *dst - l_val * u_pc;
+                    if !next.is_finite() {
+                        return Ok(false);
+                    }
+                    if next.abs() > growth_cap {
+                        *growth_escalated = true;
+                    }
+                    *dst = next;
+                }
+            }
+        }
+        *self.col_done.get_mut(c).ok_or(missing)? = target;
+        Ok(true)
+    }
+
+    // Evaluates `row_max` on `best_r` across columns `step..k` without mutating un-updated columns.
+    fn row_max_at_step(
+        &mut self,
+        best_r: usize,
+        step: usize,
+        jb: usize,
+        k: usize,
+        missing: session::InvariantError,
+    ) -> Result<Option<f64>, session::InvariantError> {
+        let depth = step - jb;
+        for (q_idx, q) in (jb..step).enumerate() {
+            let l_val = *self.matrix.get(q * k + best_r).ok_or(missing)?;
+            if let Some(slot) = self.l_row.get_mut(q_idx) {
+                *slot = l_val;
+            }
+        }
+
+        let mut row_max = 0.0_f64;
+        for c in step..k {
+            let from = *self.col_done.get(c).ok_or(missing)?;
+            let col_base = c * k;
+            let mut val = *self.matrix.get(col_base + best_r).ok_or(missing)?;
+            if from < step && depth > 0 {
+                for q in from..step {
+                    let l_val = *self.l_row.get(q - jb).ok_or(missing)?;
+                    if l_val != 0.0 {
+                        let u_qc = *self.matrix.get(col_base + q).ok_or(missing)?;
+                        val -= l_val * u_qc;
+                    }
+                }
+            }
+            let a = val.abs();
+            if !a.is_finite() {
+                return Ok(None);
+            }
+            if a > row_max {
+                row_max = a;
+            }
+        }
+        Ok(Some(row_max))
+    }
+
+    // Partial/rook pivoting on the leading column whose maximum meets the rowwise threshold,
+    // falling back to complete global-maximum pivoting when threshold or growth escalation
+    // requires.
+    fn find_pivot(
+        &mut self,
+        step: usize,
+        bounds: PanelBounds,
+        (threshold, growth_cap): (f64, f64),
+        complete_scan: bool,
+        growth_escalated: &mut bool,
+        missing: session::InvariantError,
+    ) -> Result<(Option<(usize, usize)>, u64), session::InvariantError> {
+        let k = bounds.k;
+        let jb = bounds.jb;
         let mut scanned = 0_u64;
         let mut fallback: Option<(f64, slot::Row, slot::Position, usize, usize)> = None;
+
         for c in step..k {
+            if !self.update_col(c, step, k, growth_cap, growth_escalated, missing)? {
+                return Ok((None, scanned));
+            }
+            let col_slice = self.matrix.get(c * k + step..c * k + k).ok_or(missing)?;
             let mut best: Option<(f64, slot::Row, usize)> = None;
-            for r in step..k {
-                let abs_val = self.matrix.get(r * k + c).ok_or(missing)?.abs();
+            for (offset, &raw) in col_slice.iter().enumerate() {
+                let r = step + offset;
+                let abs_val = raw.abs();
                 scanned = scanned.saturating_add(1);
-                if !abs_val.is_finite() || abs_val < tolerance::LU_PIVOT_ABSOLUTE {
+                if !abs_val.is_finite() {
+                    return Ok((None, scanned));
+                }
+                if abs_val < policy::LU_PIVOT_ABSOLUTE {
                     continue;
                 }
                 let row_id = *self.row_ids.get(r).ok_or(missing)?;
                 let better = match best {
                     None => true,
-                    Some((b_abs, b_id, _)) => {
-                        abs_val > b_abs || (abs_val == b_abs && row_id < b_id)
+                    Some((best_val, best_row, _)) => {
+                        abs_val > best_val || (abs_val == best_val && row_id < best_row)
                     }
                 };
                 if better {
                     best = Some((abs_val, row_id, r));
                 }
             }
+
             let Some((col_max, best_row_id, best_r)) = best else {
                 continue;
             };
-            let row_slice = self
-                .matrix
-                .get(best_r * k + step..best_r * k + k)
-                .ok_or(missing)?;
-            let mut row_max = col_max;
-            let mut row_finite = true;
-            for &v in row_slice {
-                let a = v.abs();
-                if !a.is_finite() {
-                    row_finite = false;
-                    break;
-                }
-                if a > row_max {
-                    row_max = a;
+
+            if !complete_scan {
+                let Some(row_max) = self.row_max_at_step(best_r, step, jb, k, missing)? else {
+                    return Ok((None, scanned));
+                };
+                scanned = scanned.saturating_add((k - step) as u64);
+                let row_max = row_max.max(col_max);
+                if col_max >= threshold * row_max {
+                    return Ok((Some((best_r, c)), scanned));
                 }
             }
-            scanned = scanned.saturating_add((k - step) as u64);
-            if !row_finite {
-                return Ok((None, scanned));
-            }
-            if col_max >= threshold * row_max {
-                return Ok((Some((best_r, c)), scanned));
-            }
+
             let col_pos = *self.col_pos.get(c).ok_or(missing)?;
             let better_fb = match fallback {
                 None => true,
-                Some((f_abs, f_id, f_pos, _, _)) => {
-                    col_max > f_abs || (col_max == f_abs && (best_row_id, col_pos) < (f_id, f_pos))
+                Some((fb_val, fb_row, fb_col, _, _)) => {
+                    col_max > fb_val
+                        || (col_max == fb_val
+                            && (best_row_id < fb_row
+                                || (best_row_id == fb_row && col_pos < fb_col)))
                 }
             };
             if better_fb {
                 fallback = Some((col_max, best_row_id, col_pos, best_r, c));
             }
         }
-        Ok((fallback.map(|(_, _, _, r, c)| (r, c)), scanned))
+
+        if let Some((_, _, _, best_r, best_c)) = fallback {
+            return Ok((Some((best_r, best_c)), scanned));
+        }
+
+        Ok((None, scanned))
     }
 
     fn swap_lines(
@@ -193,20 +353,31 @@ impl DenseBump {
         step: usize,
         best_r: usize,
         best_c: usize,
-        k: usize,
-        missing: engine::InvariantError,
-    ) -> Result<(), engine::InvariantError> {
+        bounds: PanelBounds,
+        missing: session::InvariantError,
+    ) -> Result<(), session::InvariantError> {
+        let k = bounds.k;
+        let jb = bounds.jb;
         if best_r != step {
+            for c in jb..k {
+                let base = c * k;
+                let (lo, hi) = if step < best_r {
+                    (step, best_r)
+                } else {
+                    (best_r, step)
+                };
+                let (head, tail) = self.matrix.split_at_mut(base + hi);
+                if let (Some(a), Some(b)) = (head.get_mut(base + lo), tail.first_mut()) {
+                    std::mem::swap(a, b);
+                } else {
+                    return Err(missing);
+                }
+            }
             let (lo, hi) = if step < best_r {
                 (step, best_r)
             } else {
                 (best_r, step)
             };
-            let (head, tail) = self.matrix.split_at_mut(hi * k);
-            let slice_a = head.get_mut(lo * k + step..lo * k + k).ok_or(missing)?;
-            let slice_b = tail.get_mut(step..k).ok_or(missing)?;
-            slice_a.swap_with_slice(slice_b);
-
             let (r_head, r_tail) = self.row_ids.split_at_mut(hi);
             if let (Some(a), Some(b)) = (r_head.get_mut(lo), r_tail.first_mut()) {
                 std::mem::swap(a, b);
@@ -218,23 +389,55 @@ impl DenseBump {
             } else {
                 (best_c, step)
             };
-            for row in self
-                .matrix
-                .get_mut(step * k..k * k)
-                .ok_or(missing)?
-                .chunks_exact_mut(k)
-            {
-                let (left, right) = row.split_at_mut(hi);
-                if let (Some(a), Some(b)) = (left.get_mut(lo), right.first_mut()) {
-                    std::mem::swap(a, b);
-                }
-            }
+            let (head, tail) = self.matrix.split_at_mut(hi * k);
+            let slice_a = head.get_mut(lo * k + jb..lo * k + k).ok_or(missing)?;
+            let slice_b = tail.get_mut(jb..k).ok_or(missing)?;
+            slice_a.swap_with_slice(slice_b);
+
             let (p_head, p_tail) = self.col_pos.split_at_mut(hi);
             if let (Some(a), Some(b)) = (p_head.get_mut(lo), p_tail.first_mut()) {
                 std::mem::swap(a, b);
             }
+            let (d_head, d_tail) = self.col_done.split_at_mut(hi);
+            if let (Some(a), Some(b)) = (d_head.get_mut(lo), d_tail.first_mut()) {
+                std::mem::swap(a, b);
+            }
         }
         Ok(())
+    }
+
+    // Brings `U[step, step+1..k]` up to step `step` across columns with deferred updates.
+    fn finalize_row(
+        &mut self,
+        step: usize,
+        k: usize,
+        growth_cap: f64,
+        growth_escalated: &mut bool,
+        missing: session::InvariantError,
+    ) -> Result<bool, session::InvariantError> {
+        for c in step + 1..k {
+            let from = *self.col_done.get(c).ok_or(missing)?;
+            if from >= step {
+                continue;
+            }
+            let col_base = c * k;
+            let mut val = *self.matrix.get(col_base + step).ok_or(missing)?;
+            for q in from..step {
+                let l_val = *self.matrix.get(q * k + step).ok_or(missing)?;
+                if l_val != 0.0 {
+                    let u_qc = *self.matrix.get(col_base + q).ok_or(missing)?;
+                    val -= l_val * u_qc;
+                }
+            }
+            if !val.is_finite() {
+                return Ok(false);
+            }
+            if val.abs() > growth_cap {
+                *growth_escalated = true;
+            }
+            *self.matrix.get_mut(col_base + step).ok_or(missing)? = val;
+        }
+        Ok(true)
     }
 
     fn emit_upper_row(
@@ -243,132 +446,138 @@ impl DenseBump {
         k: usize,
         piv_row_id: slot::Row,
         upper: &mut upper::Upper,
-        missing: engine::InvariantError,
-    ) -> Result<(), engine::InvariantError> {
-        let piv_slice = self
-            .matrix
-            .get(step * k + step + 1..step * k + k)
-            .ok_or(missing)?;
-        let pos_tail = self.col_pos.get(step + 1..k).ok_or(missing)?;
-
-        for (&val, &col_pos) in piv_slice.iter().zip(pos_tail) {
-            if val.abs() >= tolerance::ZERO {
+        missing: session::InvariantError,
+    ) -> Result<(), session::InvariantError> {
+        for c in step + 1..k {
+            let val = *self.matrix.get(c * k + step).ok_or(missing)?;
+            if val.abs() >= policy::ZERO {
+                let col_pos = *self.col_pos.get(c).ok_or(missing)?;
                 upper.push(piv_row_id, col_pos, val)?;
             }
         }
         Ok(())
     }
 
-    fn eliminate_step(
+    fn eliminate_col(
         &mut self,
         step: usize,
         k: usize,
         piv_row_id: slot::Row,
         piv_val: f64,
         lower: &mut eta::Etas,
-        missing: engine::InvariantError,
-    ) -> Result<(), engine::InvariantError> {
-        let tail_start = (step + 1) * k;
-        let (piv_block, rest_rows) = self.matrix.split_at_mut(tail_start);
-        let piv_tail = piv_block
-            .get(step * k + step + 1..step * k + k)
-            .ok_or(missing)?;
-
-        let mut r0: Option<(&mut [f64], f64)> = None;
-        let mut r1: Option<(&mut [f64], f64)> = None;
-        let mut r2: Option<(&mut [f64], f64)> = None;
-
-        for (offset, dst_row) in rest_rows.chunks_exact_mut(k).enumerate() {
-            let r = step + 1 + offset;
-            let entry_slot = dst_row.get_mut(step).ok_or(missing)?;
-            let entry = *entry_slot;
-            *entry_slot = 0.0;
-            if entry.abs() < tolerance::ZERO {
+        missing: session::InvariantError,
+    ) -> Result<bool, session::InvariantError> {
+        let base = step * k;
+        for r in step + 1..k {
+            let slot = self.matrix.get_mut(base + r).ok_or(missing)?;
+            let entry = *slot;
+            if entry.abs() < policy::ZERO {
+                *slot = 0.0;
                 continue;
             }
-
             let mult = entry / piv_val;
+            if !mult.is_finite() {
+                return Ok(false);
+            }
+            *slot = mult;
             let row_id = *self.row_ids.get(r).ok_or(missing)?;
             lower.push(row_id, mult);
+        }
+        lower.finish(piv_row_id)?;
+        Ok(true)
+    }
 
-            let dst_tail = dst_row.get_mut(step + 1..k).ok_or(missing)?;
-            if r0.is_none() {
-                r0 = Some((dst_tail, mult));
-            } else if r1.is_none() {
-                r1 = Some((dst_tail, mult));
-            } else if r2.is_none() {
-                r2 = Some((dst_tail, mult));
-            } else if let (Some(a), Some(b), Some(c)) = (r0.take(), r1.take(), r2.take()) {
-                eliminate_block_4(piv_tail, a, b, c, (dst_tail, mult));
+    // Applies `A[pb..k, pb..k] -= L[pb..k, jb..pb] * U[jb..pb, pb..k]` in `16x16` L1 tiles.
+    fn apply_trailing_schur(
+        &mut self,
+        bounds: PanelBounds,
+        growth_cap: f64,
+        growth_escalated: &mut bool,
+        missing: session::InvariantError,
+    ) -> Result<bool, session::InvariantError> {
+        let PanelBounds { jb, pb, k } = bounds;
+        for c in pb..k {
+            let from = *self.col_done.get(c).ok_or(missing)?;
+            if from > jb
+                && from < pb
+                && !self.update_col(c, pb, k, growth_cap, growth_escalated, missing)?
+            {
+                return Ok(false);
             }
         }
-        if let Some(a) = r0.take() {
-            if let Some(b) = r1.take() {
-                if let Some(c) = r2.take() {
-                    eliminate_block_3(piv_tail, a, b, c);
-                } else {
-                    eliminate_block_2(piv_tail, a, b);
+
+        for rb in (pb..k).step_by(PANEL_TILE) {
+            let r_end = (rb + PANEL_TILE).min(k);
+            for cb in (pb..k).step_by(PANEL_TILE) {
+                let c_end = (cb + PANEL_TILE).min(k);
+                for c in cb..c_end {
+                    let from = *self.col_done.get(c).ok_or(missing)?;
+                    if from != jb {
+                        continue;
+                    }
+                    let c_base = c * k;
+                    let (head, tail) = self.matrix.split_at_mut(c_base);
+                    let (u_head, dst_tail) = tail.split_at_mut(pb);
+                    let dst_tile = dst_tail.get_mut(rb - pb..r_end - pb).ok_or(missing)?;
+                    let u_col = u_head.get(jb..pb).ok_or(missing)?;
+
+                    let mut p_off = 0_usize;
+                    while p_off + 4 <= u_col.len() {
+                        let u0 = *u_col.get(p_off).ok_or(missing)?;
+                        let u1 = *u_col.get(p_off + 1).ok_or(missing)?;
+                        let u2 = *u_col.get(p_off + 2).ok_or(missing)?;
+                        let u3 = *u_col.get(p_off + 3).ok_or(missing)?;
+                        let p0 = (jb + p_off) * k;
+                        let p1 = (jb + p_off + 1) * k;
+                        let p2 = (jb + p_off + 2) * k;
+                        let p3 = (jb + p_off + 3) * k;
+                        let l0 = head.get(p0 + rb..p0 + r_end).ok_or(missing)?;
+                        let l1 = head.get(p1 + rb..p1 + r_end).ok_or(missing)?;
+                        let l2 = head.get(p2 + rb..p2 + r_end).ok_or(missing)?;
+                        let l3 = head.get(p3 + rb..p3 + r_end).ok_or(missing)?;
+                        for (dst, (((&a0, &a1), &a2), &a3)) in dst_tile
+                            .iter_mut()
+                            .zip(l0.iter().zip(l1.iter()).zip(l2.iter()).zip(l3.iter()))
+                        {
+                            let mut next = *dst - a0 * u0;
+                            next -= a1 * u1;
+                            next -= a2 * u2;
+                            next -= a3 * u3;
+                            if !next.is_finite() {
+                                return Ok(false);
+                            }
+                            if next.abs() > growth_cap {
+                                *growth_escalated = true;
+                            }
+                            *dst = next;
+                        }
+                        p_off += 4;
+                    }
+                    for rel_p in p_off..u_col.len() {
+                        let u_val = *u_col.get(rel_p).ok_or(missing)?;
+                        if u_val == 0.0 {
+                            continue;
+                        }
+                        let p_base = (jb + rel_p) * k;
+                        let l_slice = head.get(p_base + rb..p_base + r_end).ok_or(missing)?;
+                        for (dst, &l_val) in dst_tile.iter_mut().zip(l_slice) {
+                            let next = *dst - l_val * u_val;
+                            if !next.is_finite() {
+                                return Ok(false);
+                            }
+                            if next.abs() > growth_cap {
+                                *growth_escalated = true;
+                            }
+                            *dst = next;
+                        }
+                    }
                 }
-            } else {
-                eliminate_block_1(piv_tail, a);
             }
         }
-        lower.finish(piv_row_id)
-    }
-}
 
-#[inline]
-fn eliminate_block_4(
-    piv_tail: &[f64],
-    (d0, m0): (&mut [f64], f64),
-    (d1, m1): (&mut [f64], f64),
-    (d2, m2): (&mut [f64], f64),
-    (d3, m3): (&mut [f64], f64),
-) {
-    for ((((v0, v1), v2), v3), &p) in d0
-        .iter_mut()
-        .zip(d1.iter_mut())
-        .zip(d2.iter_mut())
-        .zip(d3.iter_mut())
-        .zip(piv_tail)
-    {
-        *v0 -= m0 * p;
-        *v1 -= m1 * p;
-        *v2 -= m2 * p;
-        *v3 -= m3 * p;
-    }
-}
-
-#[inline]
-fn eliminate_block_3(
-    piv_tail: &[f64],
-    (d0, m0): (&mut [f64], f64),
-    (d1, m1): (&mut [f64], f64),
-    (d2, m2): (&mut [f64], f64),
-) {
-    for (((v0, v1), v2), &p) in d0
-        .iter_mut()
-        .zip(d1.iter_mut())
-        .zip(d2.iter_mut())
-        .zip(piv_tail)
-    {
-        *v0 -= m0 * p;
-        *v1 -= m1 * p;
-        *v2 -= m2 * p;
-    }
-}
-
-#[inline]
-fn eliminate_block_2(piv_tail: &[f64], (d0, m0): (&mut [f64], f64), (d1, m1): (&mut [f64], f64)) {
-    for ((v0, v1), &p) in d0.iter_mut().zip(d1.iter_mut()).zip(piv_tail) {
-        *v0 -= m0 * p;
-        *v1 -= m1 * p;
-    }
-}
-
-#[inline]
-fn eliminate_block_1(piv_tail: &[f64], (d0, m0): (&mut [f64], f64)) {
-    for (v0, &p) in d0.iter_mut().zip(piv_tail) {
-        *v0 -= m0 * p;
+        if let Some(done) = self.col_done.get_mut(pb..k) {
+            done.fill(pb);
+        }
+        Ok(true)
     }
 }

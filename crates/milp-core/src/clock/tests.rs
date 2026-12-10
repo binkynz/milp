@@ -1,4 +1,5 @@
-//! Unit tests for deterministic clocks, frames, and RNG streams.
+//! Unit tests for fixed-point `DetClock`, `QuantizedCap`, `DummyClockGuard`, nested
+//! `ClockFrame`s, and strict prefix invariance.
 
 use std::collections::BTreeSet;
 
@@ -20,9 +21,9 @@ fn simulate_prefix_run(
     max_depth: usize,
     seed: u64,
 ) -> Vec<Decision> {
-    let weights = clock::FamilyWeights::uniform();
-    let mut clocks: Vec<clock::WorkClock> = (0..workers_count)
-        .map(|w| clock::WorkClock::new(clock::WorkerId::new(w), weights))
+    let weights = clock::FamilyWeights::unit_sub_ticks();
+    let mut clocks: Vec<clock::DetClock> = (0..workers_count)
+        .map(|w| clock::DetClock::new(clock::WorkerId::new(w), weights))
         .collect();
     let mut global = clock::GlobalClock::new(weights);
     let mut rng = clock::DeterministicRng::new(seed, 0, 0, clock::WorkerId::MAIN);
@@ -32,18 +33,18 @@ fn simulate_prefix_run(
     while global.check(Some(root_limit), None).is_continue() {
         for clock in &mut clocks {
             let worker = clock.worker();
-            let start_total = total_running;
             let depth_budget = u64::try_from(max_depth).unwrap_or(1);
-            let mut f1 = clock.push_frame(depth_budget);
-            let start1 = f1.view().spent_raw();
+            let start_total = total_running;
+            let mut f1 = clock.push_frame_sub_ticks(depth_budget);
+            let start1 = f1.view().spent_sub_ticks();
             f1.record(clock::CounterFamily::Engine, 1);
             total_running = total_running.saturating_add(1);
 
             let do_nested = rng.next_bounded(2) == 1 && !f1.is_expired();
             if do_nested {
-                let start2 = f1.view().spent_raw();
+                let start2 = f1.view().spent_sub_ticks();
                 let s2_total = total_running;
-                let mut f2 = f1.push_frame(depth_budget.saturating_sub(1).max(1));
+                let mut f2 = f1.push_frame_sub_ticks(depth_budget.saturating_sub(1).max(1));
                 f2.record(clock::CounterFamily::Node, 1);
                 total_running = total_running.saturating_add(1);
                 let elapsed2 = f2.finish();
@@ -58,7 +59,7 @@ fn simulate_prefix_run(
                 });
             }
 
-            let end1 = f1.view().spent_raw();
+            let end1 = f1.view().spent_sub_ticks();
             let _ = f1.finish();
             decisions.push(Decision {
                 worker,
@@ -70,10 +71,8 @@ fn simulate_prefix_run(
             });
         }
 
-        let deltas: Vec<clock::ClockDelta> = clocks
-            .iter_mut()
-            .map(clock::WorkClock::take_delta)
-            .collect();
+        let deltas: Vec<clock::ClockDelta> =
+            clocks.iter_mut().map(clock::DetClock::take_delta).collect();
         global.merge_deltas(deltas);
     }
 
@@ -105,30 +104,185 @@ fn strict_prefix_invariance_holds_across_l_and_2l_including_l_equals_1() {
 }
 
 #[test]
-fn clock_frame_clamps_to_parent_deadline_and_restores_depth_on_finish_or_drop() {
-    let mut clock = clock::WorkClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
-    assert_eq!(clock.frame_depth(), 0);
-    assert!(!clock.is_frame_expired());
+fn sub_tick_shift_20_and_shift_increments_are_exact() {
+    assert_eq!(clock::DetClock::SUB_TICK_SHIFT, 20);
+    assert_eq!(clock::DetClock::SUB_TICKS_PER_TICK, 1_048_576);
+    assert_eq!(clock::WorkTicks::TICK_SHIFT, 20);
+    assert_eq!(clock::WorkTicks::UNITS_PER_TICK, 1_048_576);
+
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    clk.tick(1, clock::DetClock::SUB_TICK_SHIFT);
+    assert_eq!(clk.spent_sub_ticks(), 1_048_576);
+    assert_eq!(clk.spent_ticks(), clock::WorkTicks::new(1));
+    assert!((clk.spent_ticks_f64() - 1.0).abs() < f64::EPSILON);
+
+    clk.tick(3, 19);
+    assert_eq!(clk.spent_sub_ticks(), 1_048_576 + 3 * (1_u64 << 19));
+    assert_eq!(clk.spent_ticks(), clock::WorkTicks::new(2));
+
+    clk.charge_sub_ticks(1_u64 << 19);
+    assert_eq!(clk.spent_ticks(), clock::WorkTicks::new(3));
+    assert_eq!(clock::WorkTicks::new(2).sub_ticks_floor(), 2_097_152);
+}
+
+#[test]
+fn quantized_cap_rounds_up_decimal_buckets_and_preserves_monotonicity() {
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(0),
+        clock::QuantizedCap::ZERO
+    );
+    assert_eq!(clock::QuantizedCap::from_sub_ticks(99).sub_ticks(), 99);
+    assert_eq!(clock::QuantizedCap::from_sub_ticks(100).sub_ticks(), 100);
+    assert_eq!(clock::QuantizedCap::from_sub_ticks(101).sub_ticks(), 110);
+    assert_eq!(clock::QuantizedCap::from_sub_ticks(999).sub_ticks(), 1_000);
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(1_001).sub_ticks(),
+        1_100
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(9_999).sub_ticks(),
+        10_000
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(10_001).sub_ticks(),
+        11_000
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(99_999).sub_ticks(),
+        100_000
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_sub_ticks(100_001).sub_ticks(),
+        110_000
+    );
+
+    assert_eq!(clock::QuantizedCap::from_ticks(123).ticks_floor(), 130);
+    assert_eq!(clock::QuantizedCap::from_ticks(123).ticks_ceil(), 130);
+    assert_eq!(
+        clock::QuantizedCap::from_ticks_f64(f64::NAN),
+        clock::QuantizedCap::ZERO
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_ticks_f64(-5.0),
+        clock::QuantizedCap::ZERO
+    );
+    assert_eq!(
+        clock::QuantizedCap::from_ticks_f64(f64::INFINITY),
+        clock::QuantizedCap::UNBOUNDED
+    );
+
+    let samples = [
+        0.0_f64,
+        0.5,
+        1.0,
+        99.999_99,
+        100.0,
+        100.0 + 1e-12,
+        123.4,
+        999.0,
+        1_000.0,
+        12_345.6,
+        100_000.0,
+        1_000_001.2,
+    ];
+    for pair in samples.windows(2) {
+        if let [a, b] = pair {
+            assert!(
+                clock::QuantizedCap::from_ticks_f64(*a) <= clock::QuantizedCap::from_ticks_f64(*b),
+                "non-monotone quantized cap across {a} -> {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dummy_clock_guard_isolates_probes_nesting_and_deltas() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
 
     {
-        let mut outer = clock.push_frame(5);
+        let mut outer = clk.push_frame_sub_ticks(10);
+        outer.record(clock::CounterFamily::Engine, 4);
+        assert_eq!(outer.view().spent_sub_ticks(), 4);
+
+        {
+            let mut dummy = outer.enter_dummy();
+            assert!(dummy.clock_mut().is_dummy());
+            assert_eq!(dummy.clock_mut().dummy_depth(), 1);
+            assert_eq!(dummy.view().spent_sub_ticks(), 0);
+
+            {
+                let mut probe_frame = dummy.clock_mut().push_frame_sub_ticks(3);
+                probe_frame.record(clock::CounterFamily::Cut, 2);
+                assert!(!probe_frame.is_expired());
+                probe_frame.record(clock::CounterFamily::Cut, 2);
+                assert!(probe_frame.is_expired());
+
+                // Nested dummy scope restores inner dummy state.
+                let mut inner_dummy = probe_frame.enter_dummy();
+                assert_eq!(inner_dummy.clock_mut().dummy_depth(), 2);
+                inner_dummy.clock_mut().charge_sub_ticks(50);
+                assert_eq!(inner_dummy.finish(), 50);
+                assert_eq!(probe_frame.view().spent_sub_ticks(), 4);
+            }
+
+            // Calling take_delta() during dummy mode emits zero delta.
+            assert_eq!(
+                dummy.clock_mut().take_delta(),
+                clock::ClockDelta::zero(clock::WorkerId::MAIN)
+            );
+            assert_eq!(dummy.finish(), 4);
+        }
+
+        assert!(!outer.clock_mut().is_dummy());
+        assert_eq!(outer.depth(), 1);
+        assert_eq!(outer.view().spent_sub_ticks(), 4);
+        assert_eq!(outer.view().family_count(clock::CounterFamily::Engine), 4);
+        assert_eq!(outer.view().family_count(clock::CounterFamily::Cut), 0);
+        assert!(!outer.is_expired());
+        assert_eq!(outer.finish(), 4);
+    }
+
+    assert_eq!(clk.spent_sub_ticks(), 4);
+    assert_eq!(clk.dummy_sub_ticks_total(), 54);
+    assert_eq!(clk.take_delta().sub_ticks(), 4);
+}
+
+#[test]
+fn clock_frame_clamps_to_parent_deadline_and_restores_depth_on_finish_or_drop() {
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        clock::FamilyWeights::unit_sub_ticks(),
+    );
+    assert_eq!(clk.frame_depth(), 0);
+    assert!(!clk.is_frame_expired());
+
+    {
+        let mut outer = clk.push_frame_sub_ticks(5);
         assert_eq!(outer.depth(), 1);
         outer.record(clock::CounterFamily::Scan, 2);
         assert!(!outer.is_expired());
-        assert_eq!(outer.view().spent_raw(), 2);
+        assert_eq!(outer.view().spent_sub_ticks(), 2);
         assert_eq!(outer.view().family_count(clock::CounterFamily::Scan), 2);
-        assert_eq!(outer.view().spent_ticks(), clock::WorkTicks::from_raw(2));
+        assert_eq!(
+            outer.view().spent_ticks(),
+            clock::WorkTicks::from_sub_ticks(2)
+        );
 
-        // Inner requests 10 units, but parent only has 3 units left (deadline = 5).
+        // Inner requests 10 sub-ticks, but parent only has 3 sub-ticks left (deadline = 5).
         {
-            let mut inner = outer.push_frame(10);
+            let mut inner = outer.push_frame_sub_ticks(10);
             assert_eq!(inner.depth(), 2);
             inner.record(clock::CounterFamily::Cut, 2);
             assert!(!inner.is_expired());
             inner.record(clock::CounterFamily::Cut, 1);
             assert!(inner.is_expired());
-            assert_eq!(inner.elapsed_raw(), 3);
-            // Drop without finish() still restores stack depth.
+            assert_eq!(inner.elapsed_sub_ticks(), 3);
         }
 
         assert_eq!(outer.depth(), 1);
@@ -136,21 +290,21 @@ fn clock_frame_clamps_to_parent_deadline_and_restores_depth_on_finish_or_drop() 
         assert_eq!(outer.finish(), 5);
     }
 
-    assert_eq!(clock.frame_depth(), 0);
-    assert_eq!(clock.spent_raw(), 5);
+    assert_eq!(clk.frame_depth(), 0);
+    assert_eq!(clk.spent_sub_ticks(), 5);
 }
 
 #[test]
-fn clock_stack_standalone_and_delta_merge_order_independence() {
+fn global_clock_merges_order_independently_and_rolls_over_historical_offset() {
     let stack = clock::ClockStack::new();
     assert_eq!(stack.depth(), 0);
     assert_eq!(stack.current_deadline(), None);
     assert!(!stack.is_expired(100));
 
     let weights = clock::FamilyWeights::default();
-    let mut c0 = clock::WorkClock::new(clock::WorkerId::new(0), weights);
-    let mut c1 = clock::WorkClock::new(clock::WorkerId::new(1), weights);
-    let mut c2 = clock::WorkClock::new(clock::WorkerId::new(2), weights);
+    let mut c0 = clock::DetClock::new(clock::WorkerId::new(0), weights);
+    let mut c1 = clock::DetClock::new(clock::WorkerId::new(1), weights);
+    let mut c2 = clock::DetClock::new(clock::WorkerId::new(2), weights);
 
     c0.record(clock::CounterFamily::Engine, 64);
     c1.record(clock::CounterFamily::Propagation, 64);
@@ -166,18 +320,42 @@ fn clock_stack_standalone_and_delta_merge_order_independence() {
     let mut g_reversed = clock::GlobalClock::new(weights);
     g_reversed.merge_deltas([d2, d0, d1]);
 
-    assert_eq!(g_forward.total_raw(), g_reversed.total_raw());
+    assert_eq!(
+        g_forward.cumulative_sub_ticks(),
+        g_reversed.cumulative_sub_ticks()
+    );
     assert_eq!(g_forward.total_ticks(), g_reversed.total_ticks());
     assert_eq!(g_forward.stats(), g_reversed.stats());
     assert_eq!(g_forward.epoch(), 1);
-    assert_eq!(g_forward.worker_raw(clock::WorkerId::new(1)), 12);
     assert_eq!(
-        g_forward.check(Some(g_forward.total_raw()), None),
+        g_forward.worker_sub_ticks(clock::WorkerId::new(1)),
+        64 * 192
+    );
+    assert_eq!(
+        g_forward.check(Some(g_forward.cumulative_sub_ticks()), None),
         clock::CheckOutcome::Stop(clock::StopReason::WorkLimit)
     );
     assert_eq!(
-        g_forward.check(Some(g_forward.total_raw() + 1), None),
+        g_forward.check(Some(g_forward.cumulative_sub_ticks() + 1), None),
         clock::CheckOutcome::Continue
+    );
+
+    let phase0_total = g_forward.cumulative_sub_ticks();
+    g_forward.roll_over();
+    assert_eq!(g_forward.level_sub_ticks(), 0);
+    assert_eq!(g_forward.historical_sub_ticks(), phase0_total);
+    assert_eq!(g_forward.cumulative_sub_ticks(), phase0_total);
+
+    let mut c0_next = clock::DetClock::new(clock::WorkerId::new(0), weights);
+    c0_next.record(clock::CounterFamily::Engine, 10);
+    g_forward.merge_deltas([c0_next.take_delta()]);
+    assert_eq!(g_forward.level_sub_ticks(), 160);
+    assert_eq!(g_forward.cumulative_sub_ticks(), phase0_total + 160);
+    assert_eq!(
+        g_forward
+            .cumulative_stats()
+            .get(clock::CounterFamily::Engine),
+        74
     );
 }
 
@@ -225,5 +403,4 @@ fn cancel_token_and_deterministic_rng_behave_deterministically() {
     let mut stats = clock::UnweightedStats::default();
     stats.record(clock::CounterFamily::Polish, 10);
     assert_eq!(stats.total(), 10);
-    assert_eq!(clock::WorkTicks::new(2).raw_floor(), 2_048);
 }

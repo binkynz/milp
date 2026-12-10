@@ -8,8 +8,8 @@ use std::fmt;
 use std::hash;
 use std::sync::Arc;
 
-use crate::model::{column, row};
-use crate::space::point;
+use crate::problem::{column, constraint};
+use crate::space;
 
 /// Deterministic work meter passed to [`LazyFamily`] callbacks.
 #[non_exhaustive]
@@ -69,11 +69,11 @@ pub trait LazyFamily {
 
     /// Exact feasibility check at an integral `point`, returning [`Verdict::Holds`] or violated
     /// globally valid rows.
-    fn check(&self, point: &point::Point, meter: &mut Meter) -> Verdict;
+    fn check(&self, point: &space::Point, meter: &mut Meter) -> Verdict;
 
     /// Computes a completed point with `owned()` columns set to their exact family values, or
     /// `None` if no valid completion exists.
-    fn complete(&self, point: &point::Point, meter: &mut Meter) -> Option<point::Point>;
+    fn complete(&self, point: &space::Point, meter: &mut Meter) -> Option<space::Point>;
 
     /// Evaluates `owned()` column values in place into `out` from raw column `values`.
     ///
@@ -85,7 +85,7 @@ pub trait LazyFamily {
         {
             return Evaluated::Mismatch;
         }
-        let point = point::Point::new(values.to_vec());
+        let point = space::Point::new(values.to_vec());
         let Some(completed) = self.complete(&point, meter) else {
             return Evaluated::Refused;
         };
@@ -106,8 +106,14 @@ pub trait LazyFamily {
         Evaluated::Counted
     }
 
-    /// Separates globally valid rows violated by a floating-point relaxation `point` into `out`.
-    fn separate(&self, point: &point::Relaxed, out: &mut Vec<row::Row>, meter: &mut Meter);
+    /// Separates globally valid linear constraints violated by a floating-point relaxation
+    /// `point` into `out`.
+    fn separate(
+        &self,
+        point: &space::Relaxed,
+        out: &mut Vec<constraint::LinearConstraint>,
+        meter: &mut Meter,
+    );
 
     /// Returns conservative up/down lock counts on `column`, or `None` to disable dual reductions
     /// on that column.
@@ -282,16 +288,16 @@ pub enum Verdict {
     Holds,
     /// The point violates one or more constraints; `rows` cut it off and hold globally.
     Violated {
-        /// Violated globally valid linear rows in family order.
-        rows: Vec<row::Row>,
+        /// Violated globally valid linear constraints in family order.
+        rows: Vec<constraint::LinearConstraint>,
     },
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{column, row};
+    use crate::problem::{column, constraint};
     use crate::space::lazy::LazyFamily as _;
-    use crate::space::{lazy, point};
+    use crate::space::{self, lazy};
 
     struct Doubling {
         support: Vec<column::Id>,
@@ -315,11 +321,11 @@ mod tests {
             &self.owned
         }
 
-        fn check(&self, _point: &point::Point, _meter: &mut lazy::Meter) -> lazy::Verdict {
+        fn check(&self, _point: &space::Point, _meter: &mut lazy::Meter) -> lazy::Verdict {
             lazy::Verdict::Holds
         }
 
-        fn complete(&self, pt: &point::Point, meter: &mut lazy::Meter) -> Option<point::Point> {
+        fn complete(&self, pt: &space::Point, meter: &mut lazy::Meter) -> Option<space::Point> {
             meter.charge(5);
             let input = pt.value(*self.support.first()?)?;
             if input < 0 {
@@ -330,13 +336,13 @@ mod tests {
                 *slot = input.saturating_mul(2);
             }
 
-            Some(point::Point::new(values))
+            Some(space::Point::new(values))
         }
 
         fn separate(
             &self,
-            _point: &point::Relaxed,
-            _out: &mut Vec<row::Row>,
+            _point: &space::Relaxed,
+            _out: &mut Vec<constraint::LinearConstraint>,
             _meter: &mut lazy::Meter,
         ) {
         }

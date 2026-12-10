@@ -1,0 +1,15 @@
+error[E0451]: fields `safe_bound`, `multipliers`, `reduced_costs`, `primal_values` and `binding` of struct `PrimalDual` are private
+  --> tests/ui/primal_dual_private_fields.rs:7:9
+   |
+ 6 |     let _pd = cert::PrimalDual {
+   |               ---------------- in this type
+ 7 |         safe_bound: None,
+   |         ^^^^^^^^^^ private field
+ 8 |         multipliers: Vec::new(),
+   |         ^^^^^^^^^^^ private field
+ 9 |         reduced_costs: Vec::new(),
+   |         ^^^^^^^^^^^^^ private field
+10 |         primal_values: Vec::new(),
+   |         ^^^^^^^^^^^^^ private field
+11 |         binding: todo!(),
+   |         ^^^^^^^ private field

@@ -1,6 +1,6 @@
 //! Fraction-free Gaussian elimination with Sylvester back-substitution and Hadamard's determinant bound, beside our own prime-modulus contradiction screen.
 //!
-//! In checked integers (384 bits, then 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (see [`crate::bound::kernel_screen`]) refuse infeasible wide-pass kernels before elimination.
+//! In checked integers (384 bits, then 3,584 for the correction's wide pass), the right-hand sides over their common denominator, the smallest nonzero entry as pivot, eliminating only rows below the pivot and recovering unknowns by exact integer back-substitution; a dependent row with a nonzero right-hand side, an overflow or a system past 2^23 entry updates gives no solution. Hadamard's bound and the prime-residue rank screen (see [`crate::bound::kernel::screen`]) refuse infeasible wide-pass kernels before elimination.
 //!
 //! # References
 //!
@@ -9,7 +9,7 @@
 
 use milp_exact::integer;
 
-use crate::bound::{effort, kernel_screen as screen};
+use crate::bound::effort;
 
 // The dense part of the correction's system that no singleton peels off, solved exactly. The
 // right-hand sides are brought to integers over their common denominator, and every entry after
@@ -322,7 +322,8 @@ mod tests {
     use milp_exact::integer::Integer as _;
     use milp_exact::{integer, vast, wide};
 
-    use crate::bound::{effort, kernel, kernel_screen as screen};
+    use super::screen;
+    use crate::bound::{effort, kernel};
     use crate::counter;
 
     type Fraction = integer::Fraction<wide::Wide>;
@@ -882,5 +883,760 @@ mod tests {
             )
             .is_none()
         );
+    }
+}
+
+/// Hadamard determinant bound and prime-modulus contradiction screening for exact kernels.
+///
+/// # References
+///
+/// - Jacques Hadamard (1893). Résolution d'une question relative aux déterminants. Bulletin des Sciences Mathématiques 17:240-246.
+mod screen {
+    use milp_exact::integer;
+
+    use crate::bound::effort;
+
+    // An upper bound on a product of squared norms, mantissa · 2^exponent, each factor rounded up to
+    // its leading 64 bits, so the bound is decided in integers alone.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Hadamard {
+        mantissa: u64,
+        exponent: u32,
+    }
+
+    impl Hadamard {
+        pub(super) const ONE: Hadamard = Hadamard {
+            mantissa: 1,
+            exponent: 0,
+        };
+
+        // Whether every entry the fraction-free elimination of the integer matrix `[A | b]` forms
+        // stays inside the type: each is a minor, of magnitude at most 2^H with H the smaller of the
+        // rows' and the columns' norm products in bits, so a step's products and their difference
+        // stay below 2^(2H+1), and with the sign 2H + 2 bits, kept below the width with one to
+        // spare. A norm of zero adds nothing; a side whose squares leave the type admits nothing.
+        #[cfg(test)]
+        pub(super) fn admits<I: integer::Integer>(matrix: &[I], width: usize) -> bool {
+            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
+                return false;
+            };
+            Hadamard::admits_indexed(matrix, &nz_bits, (row_count, width, words))
+        }
+
+        pub(super) fn admits_indexed<I: integer::Integer>(
+            matrix: &[I],
+            nz_bits: &[u64],
+            (row_count, width, words): (usize, usize, usize),
+        ) -> bool {
+            if width == 0 {
+                return false;
+            }
+            let mut row_sums: Vec<Option<I>> = vec![Some(I::ZERO); row_count];
+            let mut col_sums: Vec<Option<I>> = vec![Some(I::ZERO); width];
+            let mut rows_ok = true;
+            let mut cols_ok = true;
+            for (r, (line, bits)) in matrix.chunks(width).zip(nz_bits.chunks(words)).enumerate() {
+                for (word_idx, &word) in bits.iter().enumerate() {
+                    let mut mask = word;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let col = word_idx * 64 + bit;
+                        let Some(entry) = line.get(col) else {
+                            return false;
+                        };
+                        let Some(sq) = entry.checked_mul(entry) else {
+                            return false;
+                        };
+                        if rows_ok && let Some(slot) = row_sums.get_mut(r) {
+                            *slot = slot.and_then(|sum| sum.checked_add(&sq));
+                            if slot.is_none() {
+                                rows_ok = false;
+                            }
+                        }
+                        if cols_ok && let Some(slot) = col_sums.get_mut(col) {
+                            *slot = slot.and_then(|sum| sum.checked_add(&sq));
+                            if slot.is_none() {
+                                cols_ok = false;
+                            }
+                        }
+                        if !rows_ok && !cols_ok {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let rows = if rows_ok {
+                row_sums.iter().try_fold(Hadamard::ONE, |product, sum| {
+                    product.times(Hadamard::from_sum(&(*sum)?)?)
+                })
+            } else {
+                None
+            };
+            let columns = if cols_ok {
+                col_sums.iter().try_fold(Hadamard::ONE, |product, sum| {
+                    product.times(Hadamard::from_sum(&(*sum)?)?)
+                })
+            } else {
+                None
+            };
+
+            let limit = I::BITS.saturating_sub(3);
+            [rows, columns]
+                .into_iter()
+                .flatten()
+                .any(|product| product.bits() <= limit)
+        }
+
+        #[cfg(test)]
+        pub(super) fn square<'a, I: integer::Integer + 'a>(
+            entries: impl Iterator<Item = &'a I>,
+        ) -> Option<Hadamard> {
+            let mut sum = I::ZERO;
+            for entry in entries {
+                sum = sum.checked_add(&entry.checked_mul(entry)?)?;
+            }
+            Hadamard::from_sum(&sum)
+        }
+
+        fn from_sum<I: integer::Integer>(sum: &I) -> Option<Hadamard> {
+            if *sum == I::ZERO {
+                return Some(Hadamard::ONE);
+            }
+            let exponent = sum.bit_length().saturating_sub(64);
+            let leading = u64::try_from(sum.floor_shr(exponent).to_i128()?).ok()?;
+            let rounded = u128::from(leading) + u128::from(sum.trailing_zeros() < exponent);
+            Hadamard::normalized(rounded, exponent)
+        }
+
+        pub(super) fn times(self, other: Hadamard) -> Option<Hadamard> {
+            Hadamard::normalized(
+                u128::from(self.mantissa) * u128::from(other.mantissa),
+                self.exponent.checked_add(other.exponent)?,
+            )
+        }
+
+        // value · 2^exponent with value brought to 64 bits, rounded up.
+        fn normalized(value: u128, exponent: u32) -> Option<Hadamard> {
+            let excess = (128 - value.leading_zeros()).saturating_sub(64);
+            let kept = value >> excess;
+            let dropped = value & ((1_u128 << excess) - 1);
+            let rounded = kept + u128::from(dropped != 0);
+            let exponent = exponent.checked_add(excess)?;
+            match u64::try_from(rounded) {
+                Ok(mantissa) => Some(Hadamard { mantissa, exponent }),
+                // 2^64 itself.
+                Err(_) => Some(Hadamard {
+                    mantissa: 1 << 63,
+                    exponent: exponent.checked_add(1)?,
+                }),
+            }
+        }
+
+        // The least k with the bound at most 2^k.
+        pub(super) fn bits(self) -> u32 {
+            let mantissa = 64 - self.mantissa.saturating_sub(1).leading_zeros();
+            self.exponent.saturating_add(mantissa)
+        }
+    }
+
+    // The rank of an integer matrix modulo the prime 2^61 − 1, by Gaussian elimination in u64.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Residue;
+
+    impl Residue {
+        pub(super) const PRIME: u64 = integer::MERSENNE_61;
+
+        // Whether `[A | b]`, rows of `width` entries with b last, has rank `width` modulo the prime:
+        // then it has rank `width` over the rationals too, more than A's `width − 1` columns can
+        // have, so A δ = b has no solution. False says nothing. `effort` gains each residue taken as
+        // an integer operation and each entry an elimination step updated as a scanned one.
+        #[cfg(test)]
+        pub(super) fn contradicts<I: integer::Integer>(
+            matrix: &[I],
+            width: usize,
+            effort: &mut effort::Effort,
+        ) -> bool {
+            let Some((row_count, words, nz_bits)) = nz_bitmap(matrix, width) else {
+                return false;
+            };
+            Residue::contradicts_indexed(matrix, &nz_bits, (row_count, width, words), effort)
+        }
+
+        pub(super) fn contradicts_indexed<I: integer::Integer>(
+            matrix: &[I],
+            nz_bits: &[u64],
+            (row_count, width, words): (usize, usize, usize),
+            effort: &mut effort::Effort,
+        ) -> bool {
+            if width == 0 || row_count < width {
+                return false;
+            }
+            effort.integer::<I>(effort::Effort::count(matrix.len()));
+            let mut rows: Vec<Vec<u64>> = vec![vec![0_u64; width]; row_count];
+            for ((line, bits), out) in matrix
+                .chunks(width)
+                .zip(nz_bits.chunks(words))
+                .zip(&mut rows)
+            {
+                for (word_idx, &word) in bits.iter().enumerate() {
+                    let mut mask = word;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let col = word_idx * 64 + bit;
+                        if let (Some(entry), Some(slot)) = (line.get(col), out.get_mut(col)) {
+                            *slot = entry.residue(Residue::PRIME);
+                        }
+                    }
+                }
+            }
+
+            let mut rank = 0;
+            let mut lead_nz: Vec<(usize, u64)> = Vec::with_capacity(width);
+            for column in 0..width {
+                let Some(found) = (rank..rows.len()).find(|&row| {
+                    rows.get(row)
+                        .and_then(|line| line.get(column))
+                        .is_some_and(|&entry| entry != 0)
+                }) else {
+                    return false;
+                };
+                rows.swap(rank, found);
+                lead_nz.clear();
+                let Some(lead) = rows.get(rank) else {
+                    return false;
+                };
+                let piv_val = lead.get(column).copied().unwrap_or(0);
+                for (col, &val) in lead.iter().enumerate().skip(column) {
+                    if val != 0 {
+                        lead_nz.push((col, val));
+                    }
+                }
+                let inverse = Residue::power(piv_val, Residue::PRIME - 2);
+                for line in rows.iter_mut().skip(rank + 1) {
+                    let factor = Residue::product(line.get(column).copied().unwrap_or(0), inverse);
+                    if factor == 0 {
+                        continue;
+                    }
+                    effort.scanned(effort::Effort::count(width));
+                    for &(col, above) in &lead_nz {
+                        if let Some(entry) = line.get_mut(col) {
+                            let less = Residue::product(factor, above);
+                            *entry = Residue::sub_mod(*entry, less);
+                        }
+                    }
+                }
+                rank += 1;
+            }
+            true
+        }
+
+        #[inline]
+        fn sub_mod(a: u64, b: u64) -> u64 {
+            if a >= b {
+                a - b
+            } else {
+                Residue::PRIME - (b - a)
+            }
+        }
+
+        #[inline]
+        fn product(a: u64, b: u64) -> u64 {
+            integer::mul_mod_mersenne(a, b)
+        }
+
+        fn power(base: u64, exponent: u64) -> u64 {
+            let mut result = 1;
+            let mut square = base;
+            let mut rest = exponent;
+            while rest > 0 {
+                if rest & 1 == 1 {
+                    result = Residue::product(result, square);
+                }
+                square = Residue::product(square, square);
+                rest >>= 1;
+            }
+            result
+        }
+    }
+
+    #[cfg(test)]
+    fn nz_bitmap<I: integer::Integer>(
+        matrix: &[I],
+        width: usize,
+    ) -> Option<(usize, usize, Vec<u64>)> {
+        if width == 0 {
+            return None;
+        }
+        let row_count = matrix.len() / width;
+        let words = width.div_ceil(64);
+        let mut nz_bits = vec![0_u64; row_count * words];
+        for (line, bits) in matrix.chunks(width).zip(nz_bits.chunks_mut(words)) {
+            for (col, entry) in line.iter().enumerate() {
+                if *entry != I::ZERO
+                    && let Some(slot) = bits.get_mut(col / 64)
+                {
+                    *slot |= 1_u64 << (col % 64);
+                }
+            }
+        }
+        Some((row_count, words, nz_bits))
+    }
+}
+
+/// Exact verification of a floating-point optimal basis.
+///
+/// A fixed-point 2^-128 grid with rounding both ways instead of rationals, only on scaled or wide LPs.
+///
+/// # References
+///
+/// - David L. Applegate, William Cook, Sanjeeb Dash, Daniel G. Espinoza (2007). Exact solutions to linear programming problems. Operations Research Letters 35(6):693-699.
+pub(crate) mod vertex {
+    use milp_exact::wide;
+
+    use crate::index::Key as _;
+    use crate::state::{self, partition};
+    use crate::{model, scale, slot};
+    use crate::{policy, session};
+
+    // The exact check of an optimum's vertex. Every structural's value x_j = x̃_j·2^k_j is a dyadic
+    // f64, so it and every row's activity Σ a_ij·x_j are evaluated exactly on a grid of 2^-GRID,
+    // each value rounded down and up, and both ends are held to the box in force, or for a nonbasic
+    // to the bound it rests at. The tolerance is 2^VERTEX_EXPONENT at the variable's scale with the
+    // column scales' share capped, in model units: below what the f64 iterate can miss by on a
+    // sound basis, and below what the loose primal tolerance allows a variable once its column
+    // scales pass that cap, about 2^-7 units at the wide LP's 2^16 and hundreds of units at 2^32.
+    #[derive(Debug)]
+    pub(crate) struct Vertex {
+        // Each structural's value on the grid, rounded down and up.
+        columns: Vec<Interval>,
+    }
+
+    // Whether a vertex lies within every box in force, to the vertex check's tolerance, as exact
+    // arithmetic finds it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fit {
+        Within,
+        Outside,
+    }
+
+    // Which optima the exact vertex check holds: those of an LP whose column scales pass the narrow
+    // limit, by its width, or every one, as on a solve whose objective exponent was lowered.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum Scope {
+        #[default]
+        ByWidth,
+        Always,
+    }
+
+    impl Vertex {
+        const GRID: i32 = 128;
+
+        pub(crate) fn new() -> Vertex {
+            Vertex {
+                columns: Vec::new(),
+            }
+        }
+
+        pub(crate) fn check(
+            &mut self,
+            model: &model::Model,
+            scaling: &scale::Scaling,
+            state: &state::State,
+        ) -> Result<Fit, session::InvariantError> {
+            let missing = session::InvariantError {
+                at: "vertex::check",
+            };
+
+            self.columns.clear();
+            self.columns
+                .reserve(usize::try_from(model.columns()).unwrap_or(0));
+            for slot in 0..model.columns() {
+                let var = slot::Var::from_slot(slot);
+                let value = state.primal().value(var)? * scaling.column_factor(var);
+                let Some(grid) = Vertex::grid(value) else {
+                    return Ok(Fit::Outside);
+                };
+                if Vertex::fits(scaling, state, var, grid)? == Fit::Outside {
+                    return Ok(Fit::Outside);
+                }
+                self.columns.push(grid);
+            }
+
+            for slot in 0..model.rows() {
+                let line = model.by_row().line(slot).ok_or(missing)?;
+                let Some(activity) = self.activity(line)? else {
+                    return Ok(Fit::Outside);
+                };
+                let logical = scaling
+                    .logical_of(slot::Row::from_slot(slot))
+                    .ok_or(missing)?;
+                if Vertex::fits(scaling, state, logical, activity)? == Fit::Outside {
+                    return Ok(Fit::Outside);
+                }
+            }
+            Ok(Fit::Within)
+        }
+
+        // Σ a_ij·x_j rounded down and up; None if it leaves the wide range.
+        fn activity(
+            &self,
+            line: impl Iterator<Item = (slot::Var, i64)>,
+        ) -> Result<Option<Interval>, session::InvariantError> {
+            let mut low = wide::Wide::ZERO;
+            let mut high = wide::Wide::ZERO;
+
+            for (var, coefficient) in line {
+                let interval =
+                    self.columns
+                        .get(var.slot())
+                        .copied()
+                        .ok_or(session::InvariantError {
+                            at: "vertex::activity",
+                        })?;
+                if interval.lower == wide::Wide::ZERO && interval.upper == wide::Wide::ZERO {
+                    continue;
+                }
+                let coefficient = i128::from(coefficient);
+                let (from, to) = if coefficient < 0 {
+                    (interval.upper, interval.lower)
+                } else {
+                    (interval.lower, interval.upper)
+                };
+                let terms = from
+                    .checked_mul_i128(coefficient)
+                    .zip(to.checked_mul_i128(coefficient));
+                let Some(sums) =
+                    terms.and_then(|(from, to)| low.checked_add(from).zip(high.checked_add(to)))
+                else {
+                    return Ok(None);
+                };
+                (low, high) = sums;
+            }
+            Ok(Some(Interval {
+                lower: low,
+                upper: high,
+            }))
+        }
+
+        // Both ends of a value within the variable's box, or within the tolerance of the bound a
+        // nonbasic rests at, which lies in its box.
+        fn fits(
+            scaling: &scale::Scaling,
+            state: &state::State,
+            var: slot::Var,
+            interval: Interval,
+        ) -> Result<Fit, session::InvariantError> {
+            let bounds = state.domain().bounds(var)?;
+            let (lower, upper) = match state.partition().status(var)? {
+                partition::Status::Basic(_) => (bounds.lower(), bounds.upper()),
+                partition::Status::Lower => (bounds.lower(), bounds.lower()),
+                partition::Status::Upper => (bounds.upper(), bounds.upper()),
+            };
+            let exponent = policy::VERTEX_EXPONENT + scaling.primal_exponent(var);
+            if let Some(fit) = Vertex::near(interval, (lower, upper), exponent) {
+                return Ok(fit);
+            }
+
+            Ok(Vertex::far(interval, (lower, upper), exponent))
+        }
+
+        // The fit read on whole parts and fractions in i128, where the tolerance is finer than a unit
+        // and both ends' whole parts fit, as it is on nearly every variable: the same comparison as
+        // `far`'s, without building the ends on the grid. On the 2^-128 grid the ends are
+        // (lower − 1)·2^128 + (2^128 − 2^shift) and upper·2^128 + 2^shift, and a value split into its
+        // whole part and fraction compares with them as the pair does, in order.
+        fn near(interval: Interval, (lower, upper): (i64, i64), exponent: i32) -> Option<Fit> {
+            if Vertex::GRID != 128 {
+                return None;
+            }
+            let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
+            let step = 1_u128.checked_shl(shift)?;
+            let (low, high) = (interval.lower.split()?, interval.upper.split()?);
+
+            let floor = (i128::from(lower) - 1, 0_u128.wrapping_sub(step));
+            let ceiling = (i128::from(upper), step);
+            Some(match low >= floor && high <= ceiling {
+                true => Fit::Within,
+                false => Fit::Outside,
+            })
+        }
+
+        // The fit with both ends built on the grid.
+        fn far(interval: Interval, (lower, upper): (i64, i64), exponent: i32) -> Fit {
+            let ends = Vertex::point(1, exponent).and_then(|tolerance| {
+                Vertex::point(lower, 0)
+                    .and_then(|lower| lower.checked_sub(tolerance))
+                    .zip(Vertex::point(upper, 0).and_then(|upper| upper.checked_add(tolerance)))
+            });
+
+            match ends {
+                Some((floor, ceiling)) if interval.lower >= floor && interval.upper <= ceiling => {
+                    Fit::Within
+                }
+                _ => Fit::Outside,
+            }
+        }
+
+        // value·2^exponent on the grid.
+        fn point(value: i64, exponent: i32) -> Option<wide::Wide> {
+            let shift = u32::try_from(Vertex::GRID.checked_add(exponent)?).ok()?;
+
+            wide::Wide::from_i128(i128::from(value)).checked_shl(shift)
+        }
+
+        // A finite f64 on the grid, rounded down and up; None if it is not finite or too large.
+        fn grid(value: f64) -> Option<Interval> {
+            if !value.is_finite() {
+                return None;
+            }
+            let bits = value.to_bits();
+            let biased = i32::try_from((bits >> 52) & 0x7ff).ok()?;
+            let fraction = bits & ((1 << 52) - 1);
+            // Zero, of either sign, is most of a vertex's values: it is on the grid as it stands.
+            if biased == 0 && fraction == 0 {
+                return Some(Interval {
+                    lower: wide::Wide::ZERO,
+                    upper: wide::Wide::ZERO,
+                });
+            }
+            let (mantissa, exponent) = match biased {
+                0 => (fraction, -1074),
+                _ => (fraction | (1 << 52), biased - 1075),
+            };
+            let magnitude = wide::Wide::from_i128(i128::from(mantissa));
+            let signed = if value.is_sign_negative() {
+                magnitude.checked_neg()?
+            } else {
+                magnitude
+            };
+
+            let shift = exponent.checked_add(Vertex::GRID)?;
+            match u32::try_from(shift) {
+                Ok(left) => signed.checked_shl(left).map(|exact| Interval {
+                    lower: exact,
+                    upper: exact,
+                }),
+                Err(_) => {
+                    let right = shift.unsigned_abs();
+                    let lower = signed.floor_shr(right);
+                    let upper = signed.checked_neg()?.floor_shr(right).checked_neg()?;
+                    Some(Interval { lower, upper })
+                }
+            }
+        }
+    }
+
+    // Rounded-down and rounded-up value on the exact vertex grid.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Interval {
+        lower: wide::Wide,
+        upper: wide::Wide,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use milp_exact::wide;
+
+        use crate::bound::kernel::vertex;
+        use crate::model::{builder, fixture};
+        use crate::{scale, state};
+
+        // x0 ∈ [0, 2^50] and x1 ∈ [0, 1] in one row x0 + x1 ∈ [lower, upper], checked on the slack
+        // basis, where both columns rest at 0 and so does the row's activity.
+        fn checked(lower: i64, upper: i64) -> vertex::Fit {
+            let mut builder = builder::Builder::new();
+            let wide = builder.column(fixture::bounds(0, 1 << 50)).unwrap();
+            let unit = builder.column(fixture::bounds(0, 1)).unwrap();
+            builder
+                .row(
+                    fixture::terms([(wide, 1), (unit, 1)]),
+                    fixture::between(lower, upper),
+                )
+                .unwrap();
+            let (builder, _) = builder.objective(fixture::terms([(unit, 1)])).unwrap();
+            let model = builder.build();
+            let scaling = scale::Scaling::new(&model);
+            let state = state::State::slack(&model, &scaling);
+
+            vertex::Vertex::new()
+                .check(&model, &scaling, &state)
+                .unwrap()
+        }
+
+        #[test]
+        fn a_vertex_within_every_box_fits() {
+            assert_eq!(checked(0, 1), vertex::Fit::Within);
+        }
+
+        // The basic logical's own value is not consulted: the activity comes from the structurals.
+        #[test]
+        fn a_vertex_a_unit_outside_its_row_does_not_fit() {
+            assert_eq!(checked(1, 2), vertex::Fit::Outside);
+        }
+
+        #[test]
+        fn a_dyadic_value_is_on_the_grid_exactly() {
+            let interval = vertex::Vertex::grid(-0.75).unwrap();
+
+            assert_eq!(interval.lower, vertex::Vertex::point(-3, -2).unwrap());
+            assert_eq!(interval.upper, interval.lower);
+        }
+
+        #[test]
+        fn a_value_finer_than_the_grid_is_rounded_down_and_up() {
+            let step = vertex::Vertex::point(1, -vertex::Vertex::GRID).unwrap();
+            let tiny = scale::Scaling::power(-200);
+
+            let interval = vertex::Vertex::grid(tiny).unwrap();
+            assert_eq!((interval.lower, interval.upper), (wide::Wide::ZERO, step));
+
+            let interval = vertex::Vertex::grid(-tiny).unwrap();
+            assert_eq!(
+                (interval.lower, interval.upper),
+                (step.checked_neg().unwrap(), wide::Wide::ZERO)
+            );
+        }
+
+        #[test]
+        fn a_value_that_is_not_finite_has_no_place_on_the_grid() {
+            assert!(vertex::Vertex::grid(f64::NAN).is_none());
+            assert!(vertex::Vertex::grid(f64::INFINITY).is_none());
+        }
+
+        // A value whole·2^128 + fraction on the grid, built from its parts.
+        fn joined(whole: i128, fraction: u128) -> wide::Wide {
+            let wide = wide::Wide::from_i128;
+            let high = wide(whole).checked_shl(128).unwrap();
+            let half = wide((fraction >> 1) as i128).checked_shl(1).unwrap();
+
+            high.checked_add(half)
+                .unwrap()
+                .checked_add(wide((fraction & 1) as i128))
+                .unwrap()
+        }
+
+        // The fit read on whole parts and fractions agrees with the fit on ends built on the grid, for
+        // values at, next to and away from both ends, at every tolerance either reads, and the split of
+        // a value gives back its parts.
+        #[test]
+        fn the_fit_on_whole_parts_agrees_with_the_fit_on_the_grid() {
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let (mut near, mut within) = (0, 0);
+            for _ in 0..20_000 {
+                let lower = match next() % 8 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    _ => (next() % 2_001) as i64 - 1_000,
+                };
+                let upper = lower.saturating_add((next() % 5) as i64);
+                let exponent = (next() % 140) as i32 - 134;
+                let shift = 128 + exponent;
+                let step = u32::try_from(shift)
+                    .ok()
+                    .and_then(|shift| 1_u128.checked_shl(shift))
+                    .unwrap_or(1);
+                let pick = |end: i128, fraction: u128, roll: u64| -> (i128, u128) {
+                    let (fraction, carry) = match roll % 4 {
+                        0 => fraction.overflowing_add(1),
+                        1 => {
+                            let (value, borrow) = fraction.overflowing_sub(1);
+                            (value, borrow)
+                        }
+                        2 => (fraction, false),
+                        _ => (
+                            u128::from(roll) << 64 | u128::from(roll.rotate_left(17)),
+                            false,
+                        ),
+                    };
+                    let whole = match (roll % 4, carry) {
+                        (0, true) => end + 1,
+                        (1, true) => end - 1,
+                        _ => end,
+                    };
+                    (whole, fraction)
+                };
+                let (lw, lf) = pick(i128::from(lower) - 1, 0_u128.wrapping_sub(step), next());
+                let (hw, hf) = pick(i128::from(upper), step, next());
+                let (low, high) = (joined(lw, lf), joined(hw, hf));
+                assert_eq!(low.split(), Some((lw, lf)));
+                assert_eq!(high.split(), Some((hw, hf)));
+
+                let interval = vertex::Interval {
+                    lower: low,
+                    upper: high,
+                };
+                let far = vertex::Vertex::far(interval, (lower, upper), exponent);
+                if let Some(fit) = vertex::Vertex::near(interval, (lower, upper), exponent) {
+                    assert_eq!(fit, far, "{lower} {upper} {exponent} {lw} {lf} {hw} {hf}");
+                    near += 1;
+                    within += usize::from(fit == vertex::Fit::Within);
+                }
+            }
+            assert!(near > 10_000 && within > 1_000, "{near} {within}");
+        }
+
+        #[test]
+        fn zero_of_either_sign_is_on_the_grid_at_zero() {
+            let zero = vertex::Interval {
+                lower: wide::Wide::ZERO,
+                upper: wide::Wide::ZERO,
+            };
+
+            assert_eq!(vertex::Vertex::grid(0.0), Some(zero));
+            assert_eq!(vertex::Vertex::grid(-0.0), Some(zero));
+        }
+
+        // A narrow LP's vertex is checked only when asked for every vertex, as on a solve whose
+        // objective exponent was lowered, and then its pass is counted.
+        #[test]
+        fn a_narrow_vertex_is_checked_when_every_vertex_is() {
+            let mut builder = builder::Builder::new();
+            let x = builder.column(fixture::bounds(0, 4)).unwrap();
+            let y = builder.column(fixture::bounds(0, 1)).unwrap();
+            builder
+                .row(fixture::terms([(x, 1), (y, 1)]), fixture::between(1, 2))
+                .unwrap();
+            let (builder, _) = builder.objective(fixture::terms([(y, 1)])).unwrap();
+            let model = builder.build();
+            let scaling = scale::Scaling::new(&model);
+            assert_eq!(scaling.width(), crate::scale::Width::Narrow);
+            // On the slack basis the row's activity is 0, outside [1, 2].
+            let state = state::State::slack(&model, &scaling);
+            let mut proof = crate::bound::proof::Proof::new(scaling.rows(), scaling.structurals());
+            let mut counters = crate::counter::Counters::default();
+
+            let by_width = proof
+                .confirm(
+                    &model,
+                    &scaling,
+                    &state,
+                    &mut counters,
+                    vertex::Scope::ByWidth,
+                )
+                .unwrap();
+            assert_eq!(
+                (by_width, counters.touched.passes.recomputed),
+                (vertex::Fit::Within, 0)
+            );
+            let always = proof
+                .confirm(
+                    &model,
+                    &scaling,
+                    &state,
+                    &mut counters,
+                    vertex::Scope::Always,
+                )
+                .unwrap();
+            assert_eq!(always, vertex::Fit::Outside);
+            assert_eq!(counters.touched.passes.recomputed, model.pass().count());
+        }
     }
 }

@@ -11,9 +11,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::{self, tolerance};
-use crate::factor::{active, elimination_dense, eta, submatrix, upper};
+use crate::factor::active::submatrix;
+use crate::factor::{active, elimination_dense, eta, upper};
 use crate::index::{self, Key as _};
+use crate::{policy, session};
 use crate::{slot, sparse};
 
 #[inline]
@@ -102,11 +103,7 @@ enum EliminationStage {
 }
 
 impl Elimination {
-    pub(crate) fn new(
-        rows: u32,
-        structurals: u32,
-        dense_bump: tolerance::DenseBump,
-    ) -> Elimination {
+    pub(crate) fn new(rows: u32, structurals: u32, dense_bump: policy::DenseBump) -> Elimination {
         let mut workspace = submatrix::Workspace::new();
         workspace.reset(rows);
 
@@ -123,7 +120,7 @@ impl Elimination {
         }
     }
 
-    pub(crate) fn dense_bump(&self) -> tolerance::DenseBump {
+    pub(crate) fn dense_bump(&self) -> policy::DenseBump {
         self.kernel.dense_bump
     }
 
@@ -169,7 +166,7 @@ impl Elimination {
         threshold: f64,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         cancel: Option<&AtomicBool>,
-    ) -> Result<Completion, engine::InvariantError> {
+    ) -> Result<Completion, session::InvariantError> {
         #[cfg(test)]
         if self.trip.poll(cancel) {
             return Ok(Completion::Cancelled);
@@ -178,7 +175,7 @@ impl Elimination {
         if cancelled(cancel) {
             return Ok(Completion::Cancelled);
         }
-        let missing = engine::InvariantError {
+        let missing = session::InvariantError {
             at: "elimination::run",
         };
 
@@ -190,7 +187,7 @@ impl Elimination {
             if let Some(row) = self.logical(var) {
                 let placed = self.placement.get_mut(row).ok_or(missing)?;
                 if *placed == Placement::Logical {
-                    return Err(engine::InvariantError {
+                    return Err(session::InvariantError {
                         at: "elimination::run duplicate logical",
                     });
                 }
@@ -230,15 +227,18 @@ impl Elimination {
             trip: &mut self.trip,
         };
         if self.prepass.run(
+            self.rows,
             basic,
             threshold,
             &mut self.active,
             (upper, lower),
-            &mut self.workspace,
             &mut cancel,
         )? == Completion::Cancelled
         {
             return Ok(Completion::Cancelled);
+        }
+        if self.active.remaining() == 0 {
+            return Ok(Completion::Complete);
         }
         self.kernel.run(
             threshold,
@@ -254,8 +254,8 @@ impl Elimination {
         &self,
         basic: &mut index::Vec<slot::Position, slot::Var>,
         replacements: &mut Vec<(slot::Position, slot::Var)>,
-    ) -> Result<(), engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
             at: "elimination::repair",
         };
 
@@ -290,10 +290,13 @@ enum Placement {
 }
 
 // Row and column singleton passes before the Markowitz kernel.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Prepass {
     columns: Vec<(slot::Var, slot::Position)>,
     rows: Vec<slot::Row>,
+    batch: Vec<(slot::Row, slot::Position, f64)>,
+    seen_rows: Vec<u32>,
+    seen_gen: u32,
 }
 
 impl Prepass {
@@ -301,38 +304,55 @@ impl Prepass {
         Prepass {
             columns: Vec::new(),
             rows: Vec::new(),
+            batch: Vec::new(),
+            seen_rows: Vec::new(),
+            seen_gen: 0,
         }
+    }
+
+    fn next_seen_generation(&mut self, rows: u32) -> u32 {
+        let needed = rows as usize;
+        if self.seen_rows.len() < needed {
+            self.seen_rows.resize(needed, 0);
+        }
+        let next = self.seen_gen.wrapping_add(1);
+        if next == 0 {
+            if let Some(prefix) = self.seen_rows.get_mut(..needed) {
+                prefix.fill(0);
+            }
+            self.seen_gen = 1;
+        } else {
+            self.seen_gen = next;
+        }
+        self.seen_gen
     }
 
     fn run(
         &mut self,
+        rows: u32,
         basic: &index::Vec<slot::Position, slot::Var>,
         threshold: f64,
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, engine::InvariantError> {
-        if self.column_singletons(basic, active, (upper, lower), workspace, cancel)?
-            == Completion::Cancelled
-        {
+    ) -> Result<Completion, session::InvariantError> {
+        if self.column_singletons(rows, basic, active, upper, cancel)? == Completion::Cancelled {
             return Ok(Completion::Cancelled);
         }
-        self.row_singletons(threshold, active, (upper, lower), workspace, cancel)
+        self.row_singletons(threshold, active, (upper, lower), cancel)
     }
 
     fn column_singletons(
         &mut self,
+        rows: u32,
         basic: &index::Vec<slot::Position, slot::Var>,
         active: &mut active::Active,
-        (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        workspace: &mut submatrix::Workspace,
+        upper: &mut upper::Upper,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<Completion, session::InvariantError> {
+        let missing = session::InvariantError {
             at: "prepass::column_singletons",
         };
-
         self.columns.clear();
         for position in active.live_columns() {
             if active.column_length(position) == Some(1) {
@@ -340,35 +360,65 @@ impl Prepass {
                     .push((*basic.get(position).ok_or(missing)?, position));
             }
         }
-        self.columns.sort_unstable();
+        // Columns in the model order, because the queue pops its first entries before the later
+        // ones add to it.
+        self.columns.sort_unstable_by_key(|&(var, _)| var);
 
         let mut head = 0;
         let mut steps = 0_u32;
-        while let Some(&(_, position)) = self.columns.get(head) {
-            head += 1;
-            if (steps & 63) == 0 && cancel.poll() {
-                return Ok(Completion::Cancelled);
-            }
-            steps = steps.wrapping_add(1);
+        while head < self.columns.len() {
+            let wave_end = self.columns.len();
+            let generation = self.next_seen_generation(rows);
+            self.batch.clear();
+            while head < wave_end {
+                let &(_, position) = self.columns.get(head).ok_or(missing)?;
+                head += 1;
+                if (steps & 63) == 0 && cancel.poll() {
+                    return Ok(Completion::Cancelled);
+                }
+                steps = steps.wrapping_add(1);
 
-            let Some(&[(row, _)]) = active.column(position) else {
-                continue;
-            };
-            if !active.column_live(position)
-                || active
-                    .value(row, position)
-                    .is_none_or(|value| value.abs() < tolerance::LU_PIVOT_ABSOLUTE)
-            {
-                continue;
+                let Some(&[(row, slot)]) = active.column(position) else {
+                    continue;
+                };
+                if !active.column_live(position) {
+                    continue;
+                }
+                let Some(seen) = self.seen_rows.get_mut(row.slot()) else {
+                    return Err(missing);
+                };
+                if *seen == generation {
+                    continue;
+                }
+                let Some(value) = active.at(position, (row, slot)) else {
+                    continue;
+                };
+                if value.abs() < policy::LU_PIVOT_ABSOLUTE {
+                    continue;
+                }
+                *seen = generation;
+                self.batch.push((row, position, value));
             }
 
-            active.eliminate(row, position, upper, lower, workspace)?;
-            for &column in active.touched_columns() {
-                if active.column_live(column) && active.column_length(column) == Some(1) {
-                    self.columns
-                        .push((*basic.get(column).ok_or(missing)?, column));
+            let mut batch = std::mem::take(&mut self.batch);
+            for &(row, position, value) in &batch {
+                if (steps & 63) == 0 && cancel.poll() {
+                    batch.clear();
+                    self.batch = batch;
+                    return Ok(Completion::Cancelled);
+                }
+                steps = steps.wrapping_add(1);
+
+                active.eliminate_column_singleton(row, position, value, upper)?;
+                for &column in active.touched_columns() {
+                    if active.column_live(column) && active.column_length(column) == Some(1) {
+                        self.columns
+                            .push((*basic.get(column).ok_or(missing)?, column));
+                    }
                 }
             }
+            batch.clear();
+            self.batch = batch;
         }
         Ok(Completion::Complete)
     }
@@ -378,9 +428,8 @@ impl Prepass {
         threshold: f64,
         active: &mut active::Active,
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
-        workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, engine::InvariantError> {
+    ) -> Result<Completion, session::InvariantError> {
         self.rows.clear();
         self.rows.extend(
             active
@@ -406,7 +455,7 @@ impl Prepass {
                 continue;
             }
 
-            active.eliminate(row, position, upper, lower, workspace)?;
+            active.eliminate_row_singleton(row, position, value, upper, lower)?;
             for &below in active.touched_rows() {
                 if active.row_live(below) && active.row_length(below) == Some(1) {
                     self.rows.push(below);
@@ -423,7 +472,7 @@ impl Prepass {
 struct Kernel {
     searched: u32,
     scanned: u64,
-    dense_bump: tolerance::DenseBump,
+    dense_bump: policy::DenseBump,
     dense: elimination_dense::DenseBump,
 }
 
@@ -442,7 +491,7 @@ enum Search {
 }
 
 impl Kernel {
-    fn new(dense_bump: tolerance::DenseBump) -> Kernel {
+    fn new(dense_bump: policy::DenseBump) -> Kernel {
         Kernel {
             searched: 0,
             scanned: 0,
@@ -456,10 +505,7 @@ impl Kernel {
         std::mem::take(&mut self.scanned)
     }
 
-    fn stage(&self, threshold: f64, active: &active::Active) -> EliminationStage {
-        if threshold > 0.25 {
-            return EliminationStage::Sparse;
-        }
+    fn stage(&self, _threshold: f64, active: &active::Active) -> EliminationStage {
         let rem = u64::from(active.remaining());
         if rem < u64::from(self.dense_bump.tile_cap) || rem > u64::from(self.dense_bump.max_rows) {
             return EliminationStage::Sparse;
@@ -478,7 +524,7 @@ impl Kernel {
         (upper, lower): (&mut upper::Upper, &mut eta::Etas),
         workspace: &mut submatrix::Workspace,
         cancel: &mut Cancel<'_>,
-    ) -> Result<Completion, engine::InvariantError> {
+    ) -> Result<Completion, session::InvariantError> {
         let mut steps = 0_u32;
         while active.remaining() > 0 {
             if (steps & 63) == 0 && cancel.poll() {
@@ -508,7 +554,7 @@ impl Kernel {
         &mut self,
         threshold: f64,
         active: &mut active::Active,
-    ) -> Result<Option<Candidate>, engine::InvariantError> {
+    ) -> Result<Option<Candidate>, session::InvariantError> {
         let mut best: Option<Candidate> = None;
         self.searched = 0;
 
@@ -565,8 +611,8 @@ impl Kernel {
         active: &mut active::Active,
         position: slot::Position,
         count: u32,
-    ) -> Result<Option<Candidate>, engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<Option<Candidate>, session::InvariantError> {
+        let missing = session::InvariantError {
             at: "kernel::in_column",
         };
         let max = active.maximum(position)?;
@@ -598,7 +644,7 @@ impl Kernel {
         active: &mut active::Active,
         row: slot::Row,
         count: u32,
-    ) -> Result<Option<Candidate>, engine::InvariantError> {
+    ) -> Result<Option<Candidate>, session::InvariantError> {
         active.know_maxima(row)?;
         let entries = active.row(row).unwrap_or_default();
         self.scanned = self.scanned.saturating_add(1 + entries.len() as u64);
@@ -629,7 +675,7 @@ impl Kernel {
             *best = Some(found);
         }
 
-        if best.is_some_and(|best| best.cost == 0) || self.searched >= tolerance::MARKOWITZ_SEARCH {
+        if best.is_some_and(|best| best.cost == 0) || self.searched >= policy::MARKOWITZ_SEARCH {
             Search::Stop
         } else {
             Search::Continue

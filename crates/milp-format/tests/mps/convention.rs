@@ -422,12 +422,10 @@ fn the_objective_constant_is_the_negated_right_hand_side_of_the_first_free_row()
 fn every_refused_section_is_a_typed_error_naming_it() {
     let head = "NAME  T\nROWS\n N  COST\nCOLUMNS\n    X  COST  1\nRHS\n";
     let cases = [
-        ("SOS\n S1 SOS s1 1\n    s1:X  1\n", "SOS", 7),
         ("QUADOBJ\n    X  X  1\n", "QUADOBJ", 7),
         ("QSECTION  COST\n    X  X  1\n", "QSECTION", 7),
         ("QMATRIX\n    X  X  1\n", "QMATRIX", 7),
         ("QCMATRIX  COST\n    X  X  1\n", "QCMATRIX", 7),
-        ("INDICATORS\n IF COST X 1\n", "INDICATORS", 7),
         ("BOUNDS\n SC BND X 4\n", "BOUNDS SC", 8),
         ("BOUNDS\n SI BND X 4\n", "BOUNDS SI", 8),
     ];

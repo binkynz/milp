@@ -1,15 +1,14 @@
 //! Read-only views of solved or budget-stopped LP iterates.
 
-use crate::bound::{self, certificate, correction, deferred, listing, proof};
-use crate::engine::{self, basis, trail};
+use crate::bound::{self, correction, deferred, proof};
 use crate::model::{column, row};
-use crate::solve::ray;
-use crate::{scale, slot};
+use crate::session::{self, basis, trail};
+use crate::{cert, scale, slot};
 
 /// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
 pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
 
-/// Borrowed view over the verified optimal iterate produced by [`engine::Engine::solve`].
+/// Borrowed view over the verified optimal iterate produced by [`session::Session::solve`].
 ///
 /// Floating-point accessors ([`View::objective`], [`View::value`], [`View::dual`],
 /// [`View::reduced_cost`], [`View::activity`], [`View::ray_candidates`]) are for steering only.
@@ -19,11 +18,11 @@ pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
 #[must_use]
 #[derive(Clone, Copy, Debug)]
 pub struct View<'e> {
-    engine: &'e engine::Engine,
+    engine: &'e session::Session,
 }
 
 impl<'e> View<'e> {
-    pub(crate) fn new(engine: &'e engine::Engine) -> View<'e> {
+    pub(crate) fn new(engine: &'e session::Session) -> View<'e> {
         View { engine }
     }
 
@@ -45,8 +44,8 @@ impl<'e> View<'e> {
     /// Evaluates (and caches for this optimum) the exact safe dual lower bound.
     ///
     /// Returns `Ok(None)` if exact evaluation overflows 384-bit arithmetic or cannot avoid a
-    /// steering stand-in side. Fails with [`engine::InvariantError`] only on an internal invariant fault.
-    pub fn safe(&self) -> Result<Option<bound::Safe>, engine::InvariantError> {
+    /// steering stand-in side. Fails with [`session::InvariantError`] only on an internal invariant fault.
+    pub fn safe(&self) -> Result<Option<bound::Safe>, session::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -59,8 +58,8 @@ impl<'e> View<'e> {
     /// free-column correction and wide widening passes.
     ///
     /// Returns `Ok(None)` if direct evaluation encounters an out-of-range sum or steering
-    /// stand-in side. Fails with [`engine::InvariantError`] only on an internal invariant fault.
-    pub fn safe_direct(&self) -> Result<Option<bound::Safe>, engine::InvariantError> {
+    /// stand-in side. Fails with [`session::InvariantError`] only on an internal invariant fault.
+    pub fn safe_direct(&self) -> Result<Option<bound::Safe>, session::InvariantError> {
         let binding = self.engine.binding();
         let engine = self.engine;
         let proven =
@@ -76,9 +75,9 @@ impl<'e> View<'e> {
     /// Captures the exact bound evaluation inputs as a [`deferred::Deferred`] token without
     /// running the exact pass now.
     ///
-    /// Evaluating the returned token later via [`engine::Engine::evaluate_deferred`] once the
+    /// Evaluating the returned token later via [`session::Session::evaluate_deferred`] once the
     /// engine stands at `since` again reproduces [`View::safe`] bit for bit.
-    pub fn defer(&self, since: trail::Mark) -> Result<deferred::Deferred, engine::InvariantError> {
+    pub fn defer(&self, since: trail::Mark) -> Result<deferred::Deferred, session::InvariantError> {
         self.engine.deferred(since)
     }
 
@@ -90,7 +89,7 @@ impl<'e> View<'e> {
     pub fn safe_reduced_cost(
         &self,
         column: column::Id,
-    ) -> Result<Option<bound::Reduced>, engine::InvariantError> {
+    ) -> Result<Option<cert::Reduced>, session::InvariantError> {
         if column.get() >= self.engine.model().columns() {
             return Ok(None);
         }
@@ -99,19 +98,18 @@ impl<'e> View<'e> {
         Ok(self
             .proven()?
             .and_then(|proven| proven.reduced(slot::Var::from(column)))
-            .map(|value| bound::Reduced::new(value, binding)))
+            .map(|value| cert::Reduced::new(value, binding)))
     }
 
     /// Returns the exact corrected multipliers behind [`View::safe`] when a 384-bit free-column
-    /// correction produced the bound, paired with its [`certificate::Binding`].
+    /// correction produced the bound, paired with its [`cert::Binding`].
     ///
     /// Returns `Ok(None)` for uncorrected dyadic bounds (use [`View::safe_multipliers`]) and for
     /// wide-pass bounds whose multipliers or exact value exceeded 384 bits (use
     /// [`View::safe_wide_correction`]).
     pub fn safe_correction(
         &self,
-    ) -> Result<Option<(certificate::Binding, &'e correction::Correction)>, engine::InvariantError>
-    {
+    ) -> Result<Option<(cert::Binding, &'e correction::Correction)>, session::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -127,7 +125,8 @@ impl<'e> View<'e> {
     /// bound, the returned listing proves the exact value lying at or above the floored bound.
     pub fn safe_wide_correction(
         &self,
-    ) -> Result<Option<(certificate::Binding, listing::Listing)>, engine::InvariantError> {
+    ) -> Result<Option<(cert::Binding, correction::listing::Listing)>, session::InvariantError>
+    {
         let binding = self.engine.binding();
 
         Ok(self
@@ -138,10 +137,10 @@ impl<'e> View<'e> {
     }
 
     /// Returns the exact dyadic row multipliers behind [`View::safe`] paired with their
-    /// [`certificate::Binding`], or `Ok(None)` if no finite uncorrected bound was produced.
+    /// [`cert::Binding`], or `Ok(None)` if no finite uncorrected bound was produced.
     pub fn safe_multipliers(
         &self,
-    ) -> Result<Option<(certificate::Binding, RowMultipliers<'e>)>, engine::InvariantError> {
+    ) -> Result<Option<(cert::Binding, RowMultipliers<'e>)>, session::InvariantError> {
         let binding = self.engine.binding();
 
         Ok(self
@@ -230,18 +229,46 @@ impl<'e> View<'e> {
         })
     }
 
+    /// Assembles a [`cert::PrimalDual`] optimality certificate bundling the verified safe dual
+    /// lower bound (when representable), dyadic multipliers, exact reduced costs, and primal values
+    /// anchored at [`cert::Binding`].
+    pub fn primal_dual(&self) -> Result<Option<cert::PrimalDual>, session::InvariantError> {
+        let model = self.engine.model();
+        let binding = self.engine.binding();
+        let safe_bound = self.safe()?;
+        let multipliers = self
+            .safe_multipliers()?
+            .map(|(_, slice)| slice.to_vec())
+            .unwrap_or_default();
+        let mut reduced_costs = Vec::new();
+        for slot in 0..model.columns() {
+            let col = column::Id::new(slot);
+            if let Some(rc) = self.safe_reduced_cost(col)? {
+                reduced_costs.push((col, rc));
+            }
+        }
+        let primal_values = self.values().collect();
+        Ok(Some(cert::PrimalDual::new(
+            safe_bound,
+            multipliers,
+            reduced_costs,
+            primal_values,
+            binding,
+        )))
+    }
+
     /// Computes the exact integral edge direction out of this basis along a nonbasic `column`,
     /// moving away from its current side.
     ///
     /// Performs no pivots and adds no work to engine counters. Returns `None` if `column` is
     /// unknown or basic, if the exact basis system exceeds kernel size or 384-bit limits, or if
     /// any reduced integral entry does not fit in `i128`.
-    pub fn ray(&self, column: column::Id) -> Option<ray::Ray> {
+    pub fn ray(&self, column: column::Id) -> Option<cert::Ray> {
         if column.get() >= self.engine.model().columns() {
             return None;
         }
 
-        ray::Ray::edge(self.engine, column)
+        cert::Ray::edge(self.engine, column)
     }
 
     /// Iterates over nonbasic row logicals resting at an active steering stand-in side whose
@@ -280,8 +307,8 @@ impl<'e> View<'e> {
     /// Performs no pivots and adds no work to engine counters. Returns `None` if `row` is unknown
     /// or its logical is basic, if the exact basis system exceeds kernel size or 384-bit limits,
     /// or if any reduced integral entry does not fit in `i128`.
-    pub fn row_ray(&self, row: row::Id) -> Option<ray::Ray> {
-        ray::Ray::row_edge(self.engine, row)
+    pub fn row_ray(&self, row: row::Id) -> Option<cert::Ray> {
+        cert::Ray::row_edge(self.engine, row)
     }
 
     /// Returns the floating-point dual multiplier of `row` in model units (steering only), or
@@ -310,7 +337,7 @@ impl<'e> View<'e> {
         Some(value * scale::Scaling::power(scaling.exponent(row)?))
     }
 
-    fn proven(&self) -> Result<Option<&'e proof::Evaluated>, engine::InvariantError> {
+    fn proven(&self) -> Result<Option<&'e proof::Evaluated>, session::InvariantError> {
         let engine = self.engine;
 
         engine
@@ -338,7 +365,7 @@ impl<'e> View<'e> {
 /// Read-only view of the primal values, row activities, and basis statuses at the end of the
 /// most recent optimal or budget-stopped solve.
 ///
-/// Returned by [`engine::Engine::iterate`] while no state-mutating call has intervened. Values
+/// Returned by [`session::Session::iterate`] while no state-mutating call has intervened. Values
 /// are floating-point and for steering only (and need not be primal feasible after a budget stop);
 /// reading through this view never alters solver state or continuation.
 #[must_use]
@@ -348,7 +375,7 @@ pub struct Iterate<'e> {
 }
 
 impl<'e> Iterate<'e> {
-    pub(crate) fn new(engine: &'e engine::Engine) -> Iterate<'e> {
+    pub(crate) fn new(engine: &'e session::Session) -> Iterate<'e> {
         Iterate {
             view: View::new(engine),
         }

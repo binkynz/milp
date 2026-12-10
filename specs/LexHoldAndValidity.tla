@@ -1,29 +1,39 @@
 ------------------------ MODULE LexHoldAndValidity ------------------------
 (*
- * Formal model of lexicographic objective holding, Validity lattice joins,
- * Structure filtering across level transitions, and BasisSnapshot /
- * CrossoverSnapshot handoff.
+ * Formal model of Kernel v3 persistent original-space LexWorkingClone,
+ * lexicographic objective holding, Validity lattice joins, filtering across
+ * CutPool, Structure, ConflictClauseStore, and IndicatorConstraints,
+ * BasisSnapshot / CrossoverSnapshot handoff, and multi-parent cancel safety.
  *
  * Models:
  * - Validity lattice across Levels == 0..2 and search-tree Nodes == 1..3
  *   (node 1 is root; nodes 2 and 3 are incomparable sibling children of 1):
  *   Reach in {AllLevels, After(k), Level(k)} x Region in {Global, Local(node)}.
- * - Exact, Relative, and Drop hold modes across Sum and Max component
- *   combinations (including Taking vs Idle participation).
- * - Structure and cut-pool filtering across lexicographic level switches,
- *   search-node switches, and dropped holds.
- * - BasisSnapshot validity-checked warm-start handoff (fail-closed rejection
- *   when cuts are stale or foreign) vs unconditional CrossoverSnapshot handoff.
+ * - ONE persistent original-space LexWorkingClone across all levels: holds
+ *   c_k^T x <= z_k* + slack (Exact, Relative, Drop) are appended in-place
+ *   onto the clone without tearing down carried incumbents, MIP starts, or
+ *   warm basis/crossover snapshots.
+ * - Sum and Max component combinations (including Taking vs Idle participation).
+ * - Filtering of CutPool, Structure, ConflictClauseStore, derived
+ *   IndicatorConstraints (while preserving native AllLevels/Global model
+ *   indicators), and BasisSnapshot across level switches, node switches,
+ *   and cascaded DropHold updates.
+ * - Fail-closed multi-parent cancel safety: cancelling during level k > 0
+ *   never drops a previously settled feasible/optimal incumbent during
+ *   parent reassembly.
  *
  * Key properties:
- * - NoStaleCutLeakage: Level(k) is never active at j /= k; After(k) is never
- *   active at j <= k or when any hold at <= k is dropped; Local(n) is never
- *   active outside node subtree n; active BasisSnapshot respects the same.
- * - HoldSoundness: Exact holds at level k + 1 come only from settled optimal
- *   values of level k, never from dropped or unsettled levels, and respect Max
- *   combination across participating components.
- * - ValidityLatticeMonotone: joining any two validities either yields the
- *   exact lattice meet or fails closed, never widening to AllLevels or Global.
+ * - NoStaleCutLeakage: Level(k) never active at j /= k; After(k) never
+ *   active at j <= k or when any hold <= k is dropped; Local(n) never active
+ *   outside node subtree n across CutPool, Structure, ConflictClauseStore,
+ *   IndicatorConstraints, and BasisSnapshot.
+ * - HoldSoundness & HoldBoundsConserved: Exact/Relative holds match settled
+ *   values + slack, carried incumbents satisfy active holds in-place on
+ *   LexWorkingClone, and native model indicators remain unconditionally active.
+ * - ValidityLatticeMonotone: joining any two validities yields exact meet
+ *   or fails closed, never widening to AllLevels or Global.
+ * - CancelPreservesIncumbent: cancelling after any settled level incumbent
+ *   preserves reassembledHasIncumbent = TRUE without passing fired cancel.
  *)
 
 EXTENDS Integers, Naturals, Sequences, FiniteSets, TLC
@@ -34,27 +44,36 @@ CONSTANTS
     MaxVal          \* Maximum discrete objective value (e.g. 1)
 
 VARIABLES
-    currentLevel,       \* 0..MaxLevel
-    currentNode,        \* 1..3 (1 = root, 2 & 3 = incomparable children of 1)
-    levelCombine,       \* [Levels -> {"Sum", "Max"}]
-    levelParticipation, \* [Levels -> [Components -> {"Taking", "Idle"}]]
-    levelStatus,        \* [Levels -> {"Open", "Feasible", "Optimal"}]
-    compVal,            \* [Levels -> [Components -> 0..UnsetVal]]
-    installedHold,      \* [Levels -> HoldRecord]
-    globalCuts,         \* SUBSET CuratedValidities
-    activeCuts,         \* SUBSET CuratedValidities
-    globalStructure,    \* SUBSET StructureCatalog
-    activeStructure,    \* SUBSET StructureCatalog
-    savedBasis,         \* NoneBasis or BasisRecord
-    activeBasis,        \* NoneBasis or BasisRecord
-    savedCrossover,     \* BOOLEAN (whether CrossoverSnapshot has been captured)
-    activeCrossover,    \* BOOLEAN (whether CrossoverSnapshot has been handed off)
-    lastJoinOk          \* BOOLEAN checking runtime join monotonicity
+    currentLevel,           \* 0..MaxLevel
+    currentNode,            \* 1..3 (1 = root, 2 & 3 = incomparable children of 1)
+    levelCombine,           \* [Levels -> {"Sum", "Max"}]
+    levelParticipation,     \* [Levels -> [Components -> {"Taking", "Idle"}]]
+    levelStatus,            \* [Levels -> {"Open", "Feasible", "Optimal"}]
+    compVal,                \* [Levels -> [Components -> 0..UnsetVal]]
+    installedHold,          \* [Levels -> HoldRecord] (in-place on LexWorkingClone)
+    hasCarriedIncumbent,    \* BOOLEAN (live carried incumbent on LexWorkingClone)
+    solveCancelled,         \* BOOLEAN (asynchronous CancelToken signaled)
+    reassembledIncumbent,   \* BOOLEAN (fail-closed reassembly result on cancel)
+    globalCuts,             \* SUBSET CuratedValidities (CutPool)
+    activeCuts,             \* SUBSET CuratedValidities
+    globalStructure,        \* SUBSET AuxCatalog (Structure)
+    activeStructure,        \* SUBSET AuxCatalog
+    globalClauses,          \* SUBSET AuxCatalog (ConflictClauseStore)
+    activeClauses,          \* SUBSET AuxCatalog
+    globalIndicators,       \* SUBSET IndicatorCatalog (native + derived)
+    activeIndicators,       \* SUBSET IndicatorCatalog
+    savedBasis,             \* NoneBasis or BasisRecord
+    activeBasis,            \* NoneBasis or BasisRecord
+    savedCrossover,         \* BOOLEAN
+    activeCrossover,        \* BOOLEAN
+    lastJoinOk              \* BOOLEAN checking runtime join monotonicity
 
 vars == <<
     currentLevel, currentNode, levelCombine, levelParticipation,
-    levelStatus, compVal, installedHold, globalCuts, activeCuts,
-    globalStructure, activeStructure, savedBasis, activeBasis,
+    levelStatus, compVal, installedHold, hasCarriedIncumbent,
+    solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+    globalStructure, activeStructure, globalClauses, activeClauses,
+    globalIndicators, activeIndicators, savedBasis, activeBasis,
     savedCrossover, activeCrossover, lastJoinOk
 >>
 
@@ -81,6 +100,8 @@ RLocal(n) == [kind |-> "Local", node |-> n]
 
 MkValidity(r, g) == [reach |-> r, region |-> g]
 
+NativeGlobalValidity == MkValidity(VAll, RGlobal)
+
 ReachSet ==
     {VAll}
     \cup {VAfter(k) : k \in Levels}
@@ -99,13 +120,15 @@ CutCatalog == {
     MkValidity(VAll, RLocal(2))
 }
 
-StructureCatalog == {
+AuxCatalog == {
     MkValidity(VAfter(0), RGlobal),
     MkValidity(VAll, RLocal(2))
 }
 
+IndicatorCatalog == {NativeGlobalValidity} \cup AuxCatalog
+
 CuratedValidities == CutCatalog \cup {
-    MkValidity(VAll, RGlobal),
+    NativeGlobalValidity,
     MkValidity(VAfter(0), RLocal(2)),
     MkValidity(VAfter(1), RLocal(2))
 }
@@ -230,6 +253,16 @@ RelativeLimitsForLevel(comb, vals, part) ==
     LET base == ExactLimitsForLevel(comb, vals, part)
     IN [c \in Components |-> base[c] + 1]
 
+ComponentCheckedForHold(comb, part, c) ==
+    IF comb = "Max" /\ HasAnyTaking(part)
+    THEN part[c] = "Taking"
+    ELSE TRUE
+
+AuxDerivedCount ==
+    Cardinality(globalStructure)
+    + Cardinality(globalClauses)
+    + Cardinality(globalIndicators \ {NativeGlobalValidity})
+
 -----------------------------------------------------------------------------
 (* Types and initial state *)
 
@@ -261,10 +294,17 @@ TypeOK ==
     /\ levelStatus \in [Levels -> {"Open", "Feasible", "Optimal"}]
     /\ compVal \in [Levels -> [Components -> 0..UnsetVal]]
     /\ installedHold \in [Levels -> HoldRecordType]
+    /\ hasCarriedIncumbent \in BOOLEAN
+    /\ solveCancelled \in BOOLEAN
+    /\ reassembledIncumbent \in BOOLEAN
     /\ globalCuts \subseteq CuratedValidities
     /\ activeCuts \subseteq CuratedValidities
-    /\ globalStructure \subseteq StructureCatalog
-    /\ activeStructure \subseteq StructureCatalog
+    /\ globalStructure \subseteq AuxCatalog
+    /\ activeStructure \subseteq AuxCatalog
+    /\ globalClauses \subseteq AuxCatalog
+    /\ activeClauses \subseteq AuxCatalog
+    /\ globalIndicators \subseteq IndicatorCatalog
+    /\ activeIndicators \subseteq IndicatorCatalog
     /\ BasisOK(savedBasis)
     /\ BasisOK(activeBasis)
     /\ savedCrossover \in BOOLEAN
@@ -274,27 +314,34 @@ TypeOK ==
 (*
  * Representative multi-level fixture covering every Sum/Max combination on active
  * hold levels (0..1) and every component participation pattern (all Taking,
- * mixed Taking/Idle, and all Idle).
+ * mixed Taking/Idle, and all Idle), starting with native IndicatorConstraints.
  *)
 Init ==
-    /\ currentLevel       = 0
-    /\ currentNode        = 1
-    /\ levelCombine       \in { [k \in Levels |-> IF k = 0 THEN "Sum" ELSE "Max"],
-                                [k \in Levels |-> IF k = 0 THEN "Max" ELSE "Sum"] }
-    /\ levelParticipation \in { [k \in Levels |-> p] :
-                                p \in [Components -> {"Taking", "Idle"}] }
-    /\ levelStatus        = [k \in Levels |-> "Open"]
-    /\ compVal            = [k \in Levels |-> [c \in Components |-> UnsetVal]]
-    /\ installedHold      = [k \in Levels |-> NoneHold]
-    /\ globalCuts         = {}
-    /\ activeCuts         = {}
-    /\ globalStructure    = {}
-    /\ activeStructure    = {}
-    /\ savedBasis         = NoneBasis
-    /\ activeBasis        = NoneBasis
-    /\ savedCrossover     = FALSE
-    /\ activeCrossover    = FALSE
-    /\ lastJoinOk         = TRUE
+    /\ currentLevel         = 0
+    /\ currentNode          = 1
+    /\ levelCombine         \in { [k \in Levels |-> IF k = 0 THEN "Sum" ELSE "Max"],
+                                  [k \in Levels |-> IF k = 0 THEN "Max" ELSE "Sum"] }
+    /\ levelParticipation   \in { [k \in Levels |-> p] :
+                                  p \in [Components -> {"Taking", "Idle"}] }
+    /\ levelStatus          = [k \in Levels |-> "Open"]
+    /\ compVal              = [k \in Levels |-> [c \in Components |-> UnsetVal]]
+    /\ installedHold        = [k \in Levels |-> NoneHold]
+    /\ hasCarriedIncumbent  = FALSE
+    /\ solveCancelled       = FALSE
+    /\ reassembledIncumbent = FALSE
+    /\ globalCuts           = {}
+    /\ activeCuts           = {}
+    /\ globalStructure      = {}
+    /\ activeStructure      = {}
+    /\ globalClauses        = {}
+    /\ activeClauses        = {}
+    /\ globalIndicators     = {NativeGlobalValidity}
+    /\ activeIndicators     = {NativeGlobalValidity}
+    /\ savedBasis           = NoneBasis
+    /\ activeBasis          = NoneBasis
+    /\ savedCrossover       = FALSE
+    /\ activeCrossover      = FALSE
+    /\ lastJoinOk           = TRUE
 
 -----------------------------------------------------------------------------
 (* Solver transitions *)
@@ -306,34 +353,43 @@ OptimalValChoices == {
 FeasibleVal == [c \in Components |-> IF c = 1 THEN 0 ELSE 1]
 
 SettleLevelOptimal(k) ==
+    /\ ~solveCancelled
     /\ k = currentLevel
     /\ k < MaxLevel
     /\ levelStatus[k] /= "Optimal"
     /\ \E vals \in OptimalValChoices :
-        /\ levelStatus' = [levelStatus EXCEPT ![k] = "Optimal"]
-        /\ compVal'     = [compVal EXCEPT ![k] = vals]
+        /\ levelStatus'         = [levelStatus EXCEPT ![k] = "Optimal"]
+        /\ compVal'             = [compVal EXCEPT ![k] = vals]
+        /\ hasCarriedIncumbent' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   installedHold, globalCuts, activeCuts, globalStructure,
-                   activeStructure, savedBasis, activeBasis, savedCrossover,
+                   installedHold, solveCancelled, reassembledIncumbent,
+                   globalCuts, activeCuts, globalStructure, activeStructure,
+                   globalClauses, activeClauses, globalIndicators,
+                   activeIndicators, savedBasis, activeBasis, savedCrossover,
                    activeCrossover, lastJoinOk>>
 
 FindFeasibleLevel(k) ==
+    /\ ~solveCancelled
     /\ k = currentLevel
     /\ k < MaxLevel
     /\ levelStatus[k] = "Open"
-    /\ levelStatus' = [levelStatus EXCEPT ![k] = "Feasible"]
-    /\ compVal'     = [compVal EXCEPT ![k] = FeasibleVal]
+    /\ levelStatus'         = [levelStatus EXCEPT ![k] = "Feasible"]
+    /\ compVal'             = [compVal EXCEPT ![k] = FeasibleVal]
+    /\ hasCarriedIncumbent' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   installedHold, globalCuts, activeCuts, globalStructure,
-                   activeStructure, savedBasis, activeBasis, savedCrossover,
+                   installedHold, solveCancelled, reassembledIncumbent,
+                   globalCuts, activeCuts, globalStructure, activeStructure,
+                   globalClauses, activeClauses, globalIndicators,
+                   activeIndicators, savedBasis, activeBasis, savedCrossover,
                    activeCrossover, lastJoinOk>>
 
 (*
- * Transition from level k to k + 1, installing an Exact, Relative, or Drop
- * hold according to soundness rules, and filtering Structure, cuts, and
- * activeBasis to the new level.
+ * Transition from level k to k + 1 on the persistent LexWorkingClone:
+ * appends an Exact, Relative, or Drop hold in-place and filters CutPool,
+ * Structure, ConflictClauseStore, derived IndicatorConstraints, and BasisSnapshot.
  *)
 AdvanceLevel(mode) ==
+    /\ ~solveCancelled
     /\ currentLevel < MaxLevel
     /\ LET k == currentLevel
            nextLvl == k + 1
@@ -363,62 +419,77 @@ AdvanceLevel(mode) ==
            newHolds == [installedHold EXCEPT ![k] = holdRec]
        IN /\ (mode = "Exact" => canExact)
           /\ (mode = "Relative" => canRelative)
-          /\ installedHold'   = newHolds
-          /\ currentLevel'    = nextLvl
-          /\ currentNode'     = 1
-          /\ activeCuts'      = FilterSet(globalCuts, nextLvl, 1, newHolds)
-          /\ activeStructure' = FilterSet(globalStructure, nextLvl, 1, newHolds)
-          /\ activeBasis'     =
+          /\ installedHold'    = newHolds
+          /\ currentLevel'     = nextLvl
+          /\ currentNode'      = 1
+          /\ activeCuts'       = FilterSet(globalCuts, nextLvl, 1, newHolds)
+          /\ activeStructure'  = FilterSet(globalStructure, nextLvl, 1, newHolds)
+          /\ activeClauses'    = FilterSet(globalClauses, nextLvl, 1, newHolds)
+          /\ activeIndicators' = FilterSet(globalIndicators, nextLvl, 1, newHolds)
+          /\ activeBasis'      =
                 IF activeBasis.present /\
                    IsValidAt(activeBasis.validity, nextLvl, 1, newHolds)
                 THEN activeBasis
                 ELSE NoneBasis
     /\ UNCHANGED <<levelCombine, levelParticipation, levelStatus, compVal,
-                   globalCuts, globalStructure, savedBasis, savedCrossover,
-                   activeCrossover, lastJoinOk>>
+                   hasCarriedIncumbent, solveCancelled, reassembledIncumbent,
+                   globalCuts, globalStructure, globalClauses, globalIndicators,
+                   savedBasis, savedCrossover, activeCrossover, lastJoinOk>>
 
 (*
  * Drop a previously installed hold at level h < currentLevel, cascading Drop
- * to all downstream holds h < k < currentLevel and invalidating all
- * After(r) (r >= h) cuts, Structure entries, and BasisSnapshots.
+ * to downstream holds h < k < currentLevel and invalidating all After(r)
+ * (r >= h) entries across CutPool, Structure, ConflictClauseStore, derived
+ * IndicatorConstraints, and BasisSnapshot.
  *)
 DropHold(h) ==
+    /\ ~solveCancelled
     /\ h < currentLevel
     /\ installedHold[h].kind \in {"Exact", "Relative"}
     /\ LET newHolds == [k \in Levels |->
                             IF k >= h /\ k < currentLevel /\ installedHold[k].kind /= "None"
                             THEN [kind |-> "Drop", limits |-> [c \in Components |-> 0]]
                             ELSE installedHold[k]]
-       IN /\ installedHold'   = newHolds
-          /\ activeCuts'      = FilterSet(globalCuts, currentLevel, currentNode, newHolds)
-          /\ activeStructure' = FilterSet(globalStructure, currentLevel, currentNode, newHolds)
-          /\ activeBasis'     =
+       IN /\ installedHold'    = newHolds
+          /\ activeCuts'       = FilterSet(globalCuts, currentLevel, currentNode, newHolds)
+          /\ activeStructure'  = FilterSet(globalStructure, currentLevel, currentNode, newHolds)
+          /\ activeClauses'    = FilterSet(globalClauses, currentLevel, currentNode, newHolds)
+          /\ activeIndicators' = FilterSet(globalIndicators, currentLevel, currentNode, newHolds)
+          /\ activeBasis'      =
                 IF activeBasis.present /\
                    IsValidAt(activeBasis.validity, currentLevel, currentNode, newHolds)
                 THEN activeBasis
                 ELSE NoneBasis
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, globalCuts, globalStructure,
-                   savedBasis, savedCrossover, activeCrossover, lastJoinOk>>
+                   levelStatus, compVal, hasCarriedIncumbent, solveCancelled,
+                   reassembledIncumbent, globalCuts, globalStructure,
+                   globalClauses, globalIndicators, savedBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
 
-(* Switch search-tree node, filtering active cuts, Structure, and BasisSnapshot. *)
+(* Switch search-tree node, filtering all active validity-scoped stores. *)
 SwitchNode(n) ==
+    /\ ~solveCancelled
     /\ n \in Nodes
     /\ n /= currentNode
-    /\ currentNode'     = n
-    /\ activeCuts'      = FilterSet(globalCuts, currentLevel, n, installedHold)
-    /\ activeStructure' = FilterSet(globalStructure, currentLevel, n, installedHold)
-    /\ activeBasis'     =
+    /\ currentNode'      = n
+    /\ activeCuts'       = FilterSet(globalCuts, currentLevel, n, installedHold)
+    /\ activeStructure'  = FilterSet(globalStructure, currentLevel, n, installedHold)
+    /\ activeClauses'    = FilterSet(globalClauses, currentLevel, n, installedHold)
+    /\ activeIndicators' = FilterSet(globalIndicators, currentLevel, n, installedHold)
+    /\ activeBasis'      =
             IF activeBasis.present /\
                IsValidAt(activeBasis.validity, currentLevel, n, installedHold)
             THEN activeBasis
             ELSE NoneBasis
     /\ UNCHANGED <<currentLevel, levelCombine, levelParticipation, levelStatus,
-                   compVal, installedHold, globalCuts, globalStructure,
-                   savedBasis, savedCrossover, activeCrossover, lastJoinOk>>
+                   compVal, installedHold, hasCarriedIncumbent, solveCancelled,
+                   reassembledIncumbent, globalCuts, globalStructure,
+                   globalClauses, globalIndicators, savedBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
 
-(* Add a valid cut or Structure entry whose Validity holds at the current context. *)
+(* Add a valid cut, Structure entry, conflict clause, or derived indicator. *)
 AddValidCut ==
+    /\ ~solveCancelled
     /\ Cardinality(globalCuts) < 2
     /\ \E v \in CutCatalog :
         /\ v \notin globalCuts
@@ -426,24 +497,60 @@ AddValidCut ==
         /\ globalCuts' = globalCuts \cup {v}
         /\ activeCuts' = activeCuts \cup {v}
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalStructure,
-                   activeStructure, savedBasis, activeBasis, savedCrossover,
-                   activeCrossover, lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalStructure,
+                   activeStructure, globalClauses, activeClauses,
+                   globalIndicators, activeIndicators, savedBasis, activeBasis,
+                   savedCrossover, activeCrossover, lastJoinOk>>
 
 AddValidStructure ==
-    /\ Cardinality(globalStructure) < 1
-    /\ \E v \in StructureCatalog :
+    /\ ~solveCancelled
+    /\ AuxDerivedCount < 1
+    /\ \E v \in AuxCatalog :
         /\ v \notin globalStructure
         /\ IsValidAt(v, currentLevel, currentNode, installedHold)
         /\ globalStructure' = globalStructure \cup {v}
         /\ activeStructure' = activeStructure \cup {v}
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalCuts, activeCuts,
-                   savedBasis, activeBasis, savedCrossover, activeCrossover,
-                   lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalClauses, activeClauses, globalIndicators,
+                   activeIndicators, savedBasis, activeBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
+
+AddValidClause ==
+    /\ ~solveCancelled
+    /\ AuxDerivedCount < 1
+    /\ \E v \in AuxCatalog :
+        /\ v \notin globalClauses
+        /\ IsValidAt(v, currentLevel, currentNode, installedHold)
+        /\ globalClauses' = globalClauses \cup {v}
+        /\ activeClauses' = activeClauses \cup {v}
+    /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalIndicators,
+                   activeIndicators, savedBasis, activeBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
+
+AddValidDerivedIndicator ==
+    /\ ~solveCancelled
+    /\ AuxDerivedCount < 1
+    /\ \E v \in AuxCatalog :
+        /\ v \notin globalIndicators
+        /\ IsValidAt(v, currentLevel, currentNode, installedHold)
+        /\ globalIndicators' = globalIndicators \cup {v}
+        /\ activeIndicators' = activeIndicators \cup {v}
+    /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalClauses,
+                   activeClauses, savedBasis, activeBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
 
 (* Derive a joined cut from two active validities using JoinAlong (fail-closed). *)
 DeriveJoinedCut ==
+    /\ ~solveCancelled
     /\ Cardinality(globalCuts) < 3
     /\ \E v1, v2 \in activeCuts :
         /\ v1 /= v2
@@ -461,20 +568,24 @@ DeriveJoinedCut ==
               ELSE /\ lastJoinOk' = TRUE
                    /\ UNCHANGED <<globalCuts, activeCuts>>
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalStructure,
-                   activeStructure, savedBasis, activeBasis, savedCrossover,
-                   activeCrossover>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalStructure,
+                   activeStructure, globalClauses, activeClauses,
+                   globalIndicators, activeIndicators, savedBasis, activeBasis,
+                   savedCrossover, activeCrossover>>
 
-(* Capture and hand off BasisSnapshot and CrossoverSnapshot. *)
+(* Capture and hand off BasisSnapshot and CrossoverSnapshot across active stores. *)
 SaveBasisSnapshot ==
+    /\ ~solveCancelled
     /\ LET baseReach ==
                 IF currentLevel = 0 THEN VAll
                 ELSE IF \A h \in 0..(currentLevel - 1) :
                         installedHold[h].kind \in {"Exact", "Relative"}
                      THEN VAfter(currentLevel - 1)
                      ELSE VLevel(currentLevel)
+           activeAll == activeCuts \cup activeStructure \cup activeClauses \cup activeIndicators
            joined == JoinSetAlong(
-                        activeCuts,
+                        activeAll,
                         [ok |-> TRUE, validity |-> MkValidity(baseReach, RGlobal)],
                         currentNode)
            snap == [
@@ -485,11 +596,14 @@ SaveBasisSnapshot ==
           /\ savedBasis /= snap
           /\ savedBasis' = snap
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalCuts, activeCuts,
-                   globalStructure, activeStructure, activeBasis, savedCrossover,
-                   activeCrossover, lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalClauses,
+                   activeClauses, globalIndicators, activeIndicators,
+                   activeBasis, savedCrossover, activeCrossover, lastJoinOk>>
 
 HandoffBasisSnapshot ==
+    /\ ~solveCancelled
     /\ savedBasis.present
     /\ LET target ==
             IF IsValidAt(savedBasis.validity, currentLevel, currentNode, installedHold)
@@ -498,28 +612,55 @@ HandoffBasisSnapshot ==
        IN /\ activeBasis /= target
           /\ activeBasis' = target
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalCuts, activeCuts,
-                   globalStructure, activeStructure, savedBasis, savedCrossover,
-                   activeCrossover, lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalClauses,
+                   activeClauses, globalIndicators, activeIndicators,
+                   savedBasis, savedCrossover, activeCrossover, lastJoinOk>>
 
 SaveCrossoverSnapshot ==
+    /\ ~solveCancelled
     /\ ~savedCrossover
     /\ currentLevel = 0
     /\ savedCrossover' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalCuts, activeCuts,
-                   globalStructure, activeStructure, savedBasis, activeBasis,
-                   activeCrossover, lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalClauses,
+                   activeClauses, globalIndicators, activeIndicators,
+                   savedBasis, activeBasis, activeCrossover, lastJoinOk>>
 
 HandoffCrossoverSnapshot ==
+    /\ ~solveCancelled
     /\ savedCrossover
     /\ currentLevel > 0
     /\ ~activeCrossover
     /\ activeCrossover' = TRUE
     /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
-                   levelStatus, compVal, installedHold, globalCuts, activeCuts,
-                   globalStructure, activeStructure, savedBasis, activeBasis,
-                   savedCrossover, lastJoinOk>>
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   solveCancelled, reassembledIncumbent, globalCuts, activeCuts,
+                   globalStructure, activeStructure, globalClauses,
+                   activeClauses, globalIndicators, activeIndicators,
+                   savedBasis, activeBasis, savedCrossover, lastJoinOk>>
+
+(*
+ * Asynchronous cancellation triggers fail-closed parent incumbent reassembly
+ * without propagating the fired cancel token into reassembly.
+ *)
+CancelAndReassemble ==
+    /\ ~solveCancelled
+    /\ solveCancelled'       = TRUE
+    /\ reassembledIncumbent' = hasCarriedIncumbent
+    /\ UNCHANGED <<currentLevel, currentNode, levelCombine, levelParticipation,
+                   levelStatus, compVal, installedHold, hasCarriedIncumbent,
+                   globalCuts, activeCuts, globalStructure, activeStructure,
+                   globalClauses, activeClauses, globalIndicators,
+                   activeIndicators, savedBasis, activeBasis, savedCrossover,
+                   activeCrossover, lastJoinOk>>
+
+DoneStutter ==
+    /\ solveCancelled
+    /\ UNCHANGED vars
 
 Next ==
     \/ (\E k \in Levels : SettleLevelOptimal(k) \/ FindFeasibleLevel(k))
@@ -528,24 +669,21 @@ Next ==
     \/ (\E n \in Nodes : SwitchNode(n))
     \/ AddValidCut
     \/ AddValidStructure
+    \/ AddValidClause
+    \/ AddValidDerivedIndicator
     \/ DeriveJoinedCut
     \/ SaveBasisSnapshot
     \/ HandoffBasisSnapshot
     \/ SaveCrossoverSnapshot
     \/ HandoffCrossoverSnapshot
+    \/ CancelAndReassemble
+    \/ DoneStutter
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 (* Safety invariants *)
 
-(*
- * NoStaleCutLeakage:
- * - Level(k) never active at j /= k.
- * - After(k) never active at j <= k or when any hold at <= k is dropped.
- * - Local(n) never active outside node subtree n.
- * - Active BasisSnapshot respects the same validity boundary.
- *)
 CheckNoLeak(v) ==
     /\ (v.reach.kind = "Level" => v.reach.level = currentLevel)
     /\ (v.reach.kind = "After" =>
@@ -558,16 +696,13 @@ CheckNoLeak(v) ==
 NoStaleCutLeakage ==
     /\ \A v \in activeCuts : CheckNoLeak(v)
     /\ \A v \in activeStructure : CheckNoLeak(v)
+    /\ \A v \in activeClauses : CheckNoLeak(v)
+    /\ \A v \in activeIndicators : CheckNoLeak(v)
     /\ activeBasis.present => CheckNoLeak(activeBasis.validity)
 
 (*
- * HoldSoundness:
- * - Exact holds come ONLY from settled optimal values of level k, never from
- *   dropped or unsettled levels.
- * - Under Max combination, every component holds the combined max over
- *   participating ("Taking") components.
- * - Relative holds require at least a feasible level and never tighten below
- *   the exact bound.
+ * HoldSoundness: Exact/Relative holds come only from settled levels and
+ * satisfy Max/Sum combination rules.
  *)
 HoldSoundness ==
     \A h \in Levels :
@@ -586,11 +721,27 @@ HoldSoundness ==
            /\ (hr.kind \in {"Exact", "Relative"} => h < currentLevel)
 
 (*
- * ValidityLatticeMonotone:
- * - Over the entire ValidityUniverse, joining any two validities either fails
- *   closed or produces the exact lattice meet over Levels x Nodes, and never
- *   widens to AllLevels or Global.
- * - Same holds for lineage-aware JoinAlong at every node and runtime joins.
+ * HoldBoundsConserved:
+ * - Active holds installed in-place on LexWorkingClone conserve the carried
+ *   incumbent's feasibility on all participating components.
+ * - Entering a level after an Exact/Relative hold preserves a live carried
+ *   incumbent (enabling BeforeLpGate skip on level k + 1).
+ * - Native AllLevels/Global IndicatorConstraints remain active everywhere.
+ * - Multi-parent cancellation never drops a settled carried incumbent.
+ *)
+HoldBoundsConserved ==
+    /\ NativeGlobalValidity \in activeIndicators
+    /\ \A h \in Levels :
+        (h < currentLevel /\ installedHold[h].kind \in {"Exact", "Relative"}) =>
+            /\ hasCarriedIncumbent
+            /\ \A c \in Components :
+                ComponentCheckedForHold(levelCombine[h], levelParticipation[h], c) =>
+                    compVal[h][c] <= installedHold[h].limits[c]
+    /\ (solveCancelled /\ hasCarriedIncumbent) => reassembledIncumbent
+
+(*
+ * ValidityLatticeMonotone: joining any two validities yields exact meet or
+ * fails closed, never widening to AllLevels or Global.
  *)
 ASSUME
     /\ \A v1, v2 \in ValidityUniverse :
@@ -633,11 +784,6 @@ ValidityLatticeMonotone ==
             /\ (ja.validity.region = RGlobal =>
                     (v1.region = RGlobal /\ v2.region = RGlobal))
 
-(*
- * CrossoverSnapshotInvariant:
- * - CrossoverSnapshot handoff only occurs after a snapshot has been saved, and
- *   remains decoupled from cut/hold/node validity checks.
- *)
 CrossoverSnapshotInvariant ==
     activeCrossover => savedCrossover
 

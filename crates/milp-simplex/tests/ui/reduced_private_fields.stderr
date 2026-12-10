@@ -1,8 +1,8 @@
 error[E0451]: fields `value` and `binding` of struct `Reduced` are private
  --> tests/ui/reduced_private_fields.rs:7:9
   |
-6 |     let _reduced = bound::Reduced {
-  |                    -------------- in this type
+6 |     let _reduced = cert::Reduced {
+  |                    ------------- in this type
 7 |         value: todo!(),
   |         ^^^^^ private field
 8 |         binding: todo!(),

@@ -1,5 +1,12 @@
 //! Canonical MPS text serializer matching the reader's grammar.
 
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
@@ -7,6 +14,23 @@ use crate::mps;
 
 pub(in crate::mps) fn text(mps: &mps::Mps) -> Result<String, mps::Error> {
     Formatter::new(mps).text()
+}
+
+pub(in crate::mps) fn write(mps: &mps::Mps, path: &Path) -> Result<(), mps::Error> {
+    let io = |source| mps::Error::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let text = text(mps)?;
+    let gzipped = path.extension().is_some_and(|extension| extension == "gz");
+
+    if !gzipped {
+        return fs::write(path, text).map_err(io);
+    }
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(text.as_bytes()).map_err(io)?;
+    fs::write(path, encoder.finish().map_err(io)?).map_err(io)
 }
 
 // The text of an MPS file, in the form the reader reads back to the same Mps.
@@ -72,6 +96,20 @@ impl<'m> Formatter<'m> {
             }
         }
 
+        if !self.mps.indicators().is_empty() {
+            lines.push("INDICATORS".to_owned());
+            for indicator in self.mps.indicators() {
+                lines.push(self.indicator(indicator)?);
+            }
+        }
+
+        if !self.mps.sos().is_empty() {
+            lines.push("SOS".to_owned());
+            for sos in self.mps.sos() {
+                self.push_sos(sos, &mut lines)?;
+            }
+        }
+
         lines.push("ENDATA".to_owned());
         Ok(lines.into_iter().map(|line| line + "\n").collect())
     }
@@ -127,15 +165,7 @@ impl<'m> Formatter<'m> {
 
     fn bound(&self, bound: &mps::Bound) -> Result<String, mps::Error> {
         let kind = bound.kind.token();
-        let column = self
-            .mps
-            .columns()
-            .get(bound.column)
-            .map(|column| column.name.as_str())
-            .ok_or(mps::Error::Dangling {
-                what: "column",
-                index: bound.column,
-            })?;
+        let column = self.column_name(bound.column)?;
 
         Ok(match (&bound.value, bound.kind) {
             (Some(value), _) => format!(" {kind} BND       {column:<8}  {value}"),
@@ -151,6 +181,46 @@ impl<'m> Formatter<'m> {
             }
             (None, _) => format!(" {kind} BND       {column}"),
         })
+    }
+
+    fn indicator(&self, indicator: &mps::Indicator) -> Result<String, mps::Error> {
+        let row = self.row(indicator.row)?;
+        let column = self.column_name(indicator.column)?;
+        let trigger = indicator.active_on.value();
+
+        Ok(format!(" IF {row:<8}  {column:<8}  {trigger}"))
+    }
+
+    fn push_sos(&self, sos: &mps::Sos, lines: &mut Vec<String>) -> Result<(), mps::Error> {
+        let kind = sos.kind.token();
+        let header = match (sos.name.is_empty(), &sos.priority) {
+            (true, None) => format!(" {kind}"),
+            (true, Some(priority)) => format!(" {kind} {:<8}            {priority}", ""),
+            (false, None) => format!(" {kind} {}", sos.name),
+            (false, Some(priority)) => format!(" {kind} {:<8}            {priority}", sos.name),
+        };
+        lines.push(header);
+        for entry in &sos.entries {
+            let column = self.column_name(entry.column)?;
+            let line = match &entry.weight {
+                Some(weight) => format!("    {column:<8}            {weight}"),
+                None => format!("    {column}"),
+            };
+            lines.push(line);
+        }
+
+        Ok(())
+    }
+
+    fn column_name(&self, index: usize) -> Result<&'m str, mps::Error> {
+        self.mps
+            .columns()
+            .get(index)
+            .map(|column| column.name.as_str())
+            .ok_or(mps::Error::Dangling {
+                what: "column",
+                index,
+            })
     }
 
     fn row(&self, index: usize) -> Result<&'m str, mps::Error> {
