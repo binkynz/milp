@@ -8,7 +8,7 @@ use milp_exact::number;
 use milp_mip::{policy, presolve};
 
 fn test_clock() -> clock::DetClock {
-    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default())
 }
 
 fn model_origin(tag: u32) -> problem::constraint::Origin {

@@ -94,7 +94,7 @@ impl SparseBranchEngine {
                 base_row_spans.push(None);
             }
         }
-        clock.record(clock::CounterFamily::Scan, scan_ops);
+        clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
 
         let flushed_lo: Vec<i64> = ws.boxes.iter().map(|b| b.lower()).collect();
         let flushed_hi: Vec<i64> = ws.boxes.iter().map(|b| b.upper()).collect();
@@ -142,7 +142,7 @@ impl SparseBranchEngine {
                 self.base_row_spans.push(None);
             }
         }
-        clock.record(clock::CounterFamily::Scan, scan_ops);
+        clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
         if self.row_stamp.len() < ws.rows.len() {
             self.row_stamp.resize(ws.rows.len(), 0);
             self.row_least.resize(ws.rows.len(), 0);
@@ -361,6 +361,9 @@ impl SparseBranchEngine {
             if !new_lo_o && !new_hi_o && new_lo == new_hi {
                 let cid = problem::column::Id::new(c_slot);
                 for &edge_idx in implications.edges_of(cid) {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return BranchOutcome::Interrupted;
+                    }
                     let Some(edge) = implications.edges().get(edge_idx) else {
                         continue;
                     };
@@ -386,6 +389,9 @@ impl SparseBranchEngine {
             // 2. O(deg) incremental residual activity updates on incident linear rows (NO row length cap!).
             if let Some(inc_rows) = ws.row_inc.get(c_idx) {
                 for &r_idx in inc_rows {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return BranchOutcome::Interrupted;
+                    }
                     let Some(row) = ws.rows.get(r_idx) else {
                         continue;
                     };
@@ -457,6 +463,9 @@ impl SparseBranchEngine {
                 && let Some(lit_inds) = ws.ind_lit_inc.get(c_idx)
             {
                 for &i_idx in lit_inds {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return BranchOutcome::Interrupted;
+                    }
                     let Some(ind) = ws.indicators.get(i_idx) else {
                         continue;
                     };
@@ -472,7 +481,7 @@ impl SparseBranchEngine {
                         if let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms) {
                             clock.record(
                                 clock::CounterFamily::Propagation,
-                                u64::try_from(ind.terms.len()).unwrap_or(u64::MAX),
+                                u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                             );
                             if span.is_infeasible(ind.lower, ind.upper) {
                                 return BranchOutcome::Infeasible {
@@ -483,6 +492,7 @@ impl SparseBranchEngine {
                                 || !disjunctive_eval::check_activated_indicator_against_rows(
                                     self.boxes_view(ws),
                                     row_spec,
+                                    cancel,
                                     clock,
                                 )
                             {
@@ -505,6 +515,9 @@ impl SparseBranchEngine {
 
             if let Some(pay_inds) = ws.ind_pay_inc.get(c_idx) {
                 for &i_idx in pay_inds {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return BranchOutcome::Interrupted;
+                    }
                     let Some(ind) = ws.indicators.get(i_idx) else {
                         continue;
                     };
@@ -521,7 +534,7 @@ impl SparseBranchEngine {
                     };
                     clock.record(
                         clock::CounterFamily::Propagation,
-                        u64::try_from(ind.terms.len()).unwrap_or(u64::MAX),
+                        u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
                     );
                     if span.is_infeasible(ind.lower, ind.upper) && ind.mode.includes_if() {
                         // Active payload impossible -> force literal OFF!
@@ -567,6 +580,7 @@ impl SparseBranchEngine {
                             || !disjunctive_eval::check_activated_indicator_against_rows(
                                 self.boxes_view(ws),
                                 row_spec,
+                                cancel,
                                 clock,
                             )
                         {
@@ -581,6 +595,9 @@ impl SparseBranchEngine {
             // 4. Native cardinality constraint propagation (`AtMost`, `AtLeast`, `Equal`).
             if let Some(cards) = ws.card_inc.get(c_idx) {
                 for &k_idx in cards {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return BranchOutcome::Interrupted;
+                    }
                     let Some(card) = ws.cardinalities.get(k_idx) else {
                         continue;
                     };
@@ -589,7 +606,7 @@ impl SparseBranchEngine {
                     }
                     clock.record(
                         clock::CounterFamily::Propagation,
-                        u64::try_from(card.columns.len()).unwrap_or(u64::MAX),
+                        u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
                     );
                     let mut ones = 0_u32;
                     let mut free_cols = Vec::new();

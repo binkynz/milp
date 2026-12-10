@@ -87,6 +87,9 @@ pub fn run(
         )?;
         if cover_progress {
             progress = true;
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(progress);
+            }
             engine.refresh_base(ws, clock);
         }
     }
@@ -129,7 +132,7 @@ fn probe_candidate_slice(
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(true);
         }
-        if probes_since_yield >= 32
+        if probes_since_yield >= 16
             && clock.spent_sub_ticks().saturating_sub(last_yield_sub) >= opts.probe_yield_base
         {
             break;

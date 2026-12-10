@@ -13,15 +13,23 @@ use crate::kernel::model;
 #[must_use]
 pub fn row_exact_violation_i128(range: domain::Range, act: i128) -> u128 {
     let (lo, hi) = range.bounds();
+
+    range_exact_violation_i128((lo.map(i128::from), hi.map(i128::from)), act)
+}
+
+/// Evaluates exact `(lo, hi)` `i128` interval violation at `act` (`0` if inside `[lo, hi]`).
+#[must_use]
+pub fn range_exact_violation_i128(range: (Option<i128>, Option<i128>), act: i128) -> u128 {
+    let (lo, hi) = range;
     if let Some(l) = lo
-        && act < i128::from(l)
+        && act < l
     {
-        return i128::from(l).abs_diff(act);
+        return l.abs_diff(act);
     }
     if let Some(u) = hi
-        && act > i128::from(u)
+        && act > u
     {
-        return act.abs_diff(i128::from(u));
+        return act.abs_diff(u);
     }
 
     0
@@ -54,6 +62,27 @@ impl IncrementalRows {
         vals: &[i64],
         frame: &mut clock::ClockFrame<'_>,
     ) -> Option<Self> {
+        Self::build_from_model(km, vals, false, frame)
+    }
+
+    /// Initializes integer-only linear activities at `vals` while widening each linear row's
+    /// bounds by the exact min/max contribution interval of continuous columns, so MILP local
+    /// search tracks true integer-projection feasibility before LP continuous completion.
+    #[must_use]
+    pub fn from_model_widened_continuous(
+        km: &model::Model,
+        vals: &[i64],
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<Self> {
+        Self::build_from_model(km, vals, true, frame)
+    }
+
+    fn build_from_model(
+        km: &model::Model,
+        vals: &[i64],
+        widen_continuous: bool,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Option<Self> {
         let num_lin = km.num_linear();
         let num_ind = km.num_indicators();
         let num_card = km.num_cardinalities();
@@ -68,15 +97,19 @@ impl IncrementalRows {
             if frame.is_expired() {
                 return None;
             }
-            let (lo, hi) = row.range.bounds();
-            ranges.push((lo.map(i128::from), hi.map(i128::from)));
-
             let terms = km.linear_terms(slot);
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(terms.len().max(1)).unwrap_or(1),
+                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
-            let (sum, ovf) = eval_terms_checked(terms, vals);
+            let (eff_range, sum, ovf) = if widen_continuous {
+                eval_widened_linear_row(km, row.range, terms, vals)
+            } else {
+                let (lo, hi) = row.range.bounds();
+                let (sum, ovf) = eval_terms_checked(terms, vals);
+                ((lo.map(i128::from), hi.map(i128::from)), sum, ovf)
+            };
+            ranges.push(eff_range);
             if let Some(slot_ref) = acts.get_mut(slot) {
                 *slot_ref = sum;
             }
@@ -86,7 +119,7 @@ impl IncrementalRows {
             let viol = if ovf {
                 1
             } else {
-                row_exact_violation_i128(row.range, sum)
+                range_exact_violation_i128(eff_range, sum)
             };
             if viol > 0 {
                 if let Some(pos) = violated_linear_pos.get_mut(slot) {
@@ -106,7 +139,7 @@ impl IncrementalRows {
             let terms = km.indicator_terms(slot);
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(terms.len().max(1)).unwrap_or(1),
+                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             let mut sum = 0_i128;
             for term in terms {
@@ -134,7 +167,7 @@ impl IncrementalRows {
             let cols = km.cardinality_columns(slot);
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(cols.len().max(1)).unwrap_or(1),
+                u64::try_from(cols.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             let mut ones = 0_i128;
             for c in cols {
@@ -206,6 +239,14 @@ impl IncrementalRows {
         self.acts.get(row_slot).copied()
     }
 
+    /// Returns the active `(lower, upper)` `i128` range bounds evaluated for linear row `row_slot`
+    /// (widened by continuous variable intervals when constructed via
+    /// [`Self::from_model_widened_continuous`]).
+    #[must_use]
+    pub fn linear_range(&self, row_slot: usize) -> (Option<i128>, Option<i128>) {
+        self.ranges.get(row_slot).copied().unwrap_or((None, None))
+    }
+
     /// Returns exact non-negative violation of linear row `row_slot`.
     #[must_use]
     pub fn linear_row_violation(&self, row_slot: usize) -> u128 {
@@ -213,19 +254,8 @@ impl IncrementalRows {
             return 1;
         }
         let act = self.acts.get(row_slot).copied().unwrap_or(0);
-        let (lo, hi) = self.ranges.get(row_slot).copied().unwrap_or((None, None));
-        if let Some(l) = lo
-            && act < l
-        {
-            return l.abs_diff(act);
-        }
-        if let Some(u) = hi
-            && act > u
-        {
-            return act.abs_diff(u);
-        }
 
-        0
+        range_exact_violation_i128(self.linear_range(row_slot), act)
     }
 
     /// Updates column `col` from `old_val` to `new_val` (`vals[col]` already updated)
@@ -365,16 +395,13 @@ impl IncrementalRows {
             let r = entry.row_slot;
             let w = i128::from(lin_weights.get(r).copied().unwrap_or(1));
             let old_v = self.linear_row_violation(r);
-            let Some(row) = km.linear_rows().get(r) else {
-                continue;
-            };
             let new_act = self
                 .acts
                 .get(r)
                 .copied()
                 .unwrap_or(0)
                 .saturating_add(i128::from(entry.coeff).saturating_mul(delta));
-            let new_v = row_exact_violation_i128(row.range, new_act);
+            let new_v = range_exact_violation_i128(self.linear_range(r), new_act);
             let signed_diff = if new_v >= old_v {
                 i128::try_from(new_v - old_v).unwrap_or(i128::MAX / 4)
             } else {
@@ -497,6 +524,71 @@ impl IncrementalRows {
             }
         }
     }
+}
+
+fn eval_widened_linear_row(
+    km: &model::Model,
+    range: domain::Range,
+    terms: &[model::CsrTerm],
+    vals: &[i64],
+) -> ((Option<i128>, Option<i128>), i128, bool) {
+    let cols = km.columns();
+    let mut act = 0_i128;
+    let mut cont_min: Option<i128> = Some(0);
+    let mut cont_max: Option<i128> = Some(0);
+
+    for term in terms {
+        if term.coeff == 0 {
+            continue;
+        }
+        let slot = term.column.slot();
+        let Some(spec) = cols.get(slot) else {
+            continue;
+        };
+        if spec.integrality == problem::column::Integrality::Integer {
+            let v = vals.get(slot).copied().unwrap_or(0);
+            if let Some(prod) = i128::from(term.coeff).checked_mul(i128::from(v))
+                && let Some(next) = act.checked_add(prod)
+            {
+                act = next;
+            } else {
+                return ((None, None), act, true);
+            }
+        } else {
+            let c = i128::from(term.coeff);
+            let endpoint_prod = |bound: domain::Endpoint| -> Option<i128> {
+                match bound {
+                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
+                    domain::Endpoint::Free => None,
+                }
+            };
+            let (t_lo, t_hi) = if c > 0 {
+                (endpoint_prod(spec.lower), endpoint_prod(spec.upper))
+            } else {
+                (endpoint_prod(spec.upper), endpoint_prod(spec.lower))
+            };
+            cont_min = match (cont_min, t_lo) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => None,
+            };
+            cont_max = match (cont_max, t_hi) {
+                (Some(a), Some(b)) => a.checked_add(b),
+                _ => None,
+            };
+        }
+    }
+
+    let (lo, hi) = range.bounds();
+    let eff_lo = match (lo, cont_max) {
+        (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
+        _ => None,
+    };
+    let eff_hi = match (hi, cont_min) {
+        (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
+        _ => None,
+    };
+
+    ((eff_lo, eff_hi), act, false)
 }
 
 fn eval_terms_checked(terms: &[model::CsrTerm], vals: &[i64]) -> (i128, bool) {

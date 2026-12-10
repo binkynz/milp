@@ -106,7 +106,7 @@ pub(crate) fn execute_worker_assignment(
     let mut paused_task = None;
     let mut candidates = Vec::new();
     let mut separated_cuts = Vec::new();
-    let last_primals = None;
+    let mut last_primals = None;
 
     sync_worker_pool_cuts(slot, view)?;
 
@@ -148,9 +148,13 @@ pub(crate) fn execute_worker_assignment(
 
                 let step_res =
                     worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables)?;
+                let is_branched = matches!(step_res.kind, worker::NodeStepKind::Branched { .. });
 
                 if !step_res.emitted_cuts.is_empty() {
                     separated_cuts.extend(step_res.emitted_cuts);
+                }
+                if step_res.last_primals.is_some() {
+                    last_primals = step_res.last_primals;
                 }
 
                 match step_res.kind {
@@ -190,15 +194,22 @@ pub(crate) fn execute_worker_assignment(
                     | worker::NodeStepKind::IntegralRejected => {}
                 }
 
-                // Execute lightweight metered tree heuristic pass after node step when enabled.
+                // Execute lightweight metered tree heuristic pass on branched nodes when enabled.
                 if assignment.kind == search::EpochTaskKind::NodeBatch
+                    && is_branched
                     && paused_task.is_none()
                     && view.mip_policy.heur.enabled.is_on()
                     && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
                 {
                     let tree_budget = (assignment.work_cap_sub_ticks / 8).max(256);
-                    let mut out =
-                        run_tree_heur_pass(slot, view, node.tree.depth, tree_budget, cancel)?;
+                    let mut out = run_tree_heur_pass(
+                        slot,
+                        view,
+                        last_primals.as_deref(),
+                        node.tree.depth,
+                        tree_budget,
+                        cancel,
+                    )?;
                     heur_ledger.merge_barrier_delta(&out.ledger);
                     candidates.append(&mut out.candidates);
                 }
@@ -223,7 +234,7 @@ pub(crate) fn execute_worker_assignment(
                 && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
             {
                 let mut out =
-                    run_tree_heur_pass(slot, view, 0, assignment.work_cap_sub_ticks, cancel)?;
+                    run_tree_heur_pass(slot, view, None, 0, assignment.work_cap_sub_ticks, cancel)?;
                 heur_ledger.merge_barrier_delta(&out.ledger);
                 candidates.append(&mut out.candidates);
             }
@@ -256,6 +267,7 @@ struct TreeHeurOutput {
 fn run_tree_heur_pass(
     slot: &mut WorkerSlot,
     view: &EpochSharedView,
+    node_primals: Option<&[f64]>,
     depth: u32,
     budget_sub_ticks: u64,
     cancel: Option<&clock::CancelToken>,
@@ -264,10 +276,13 @@ fn run_tree_heur_pass(
         ledger: heur::HeuristicLedger::new(),
         candidates: Vec::new(),
     };
-    let relaxed = view
-        .root_primals
-        .as_ref()
-        .map(|p| space::Relaxed::new((**p).clone()));
+    let relaxed = node_primals
+        .map(|p| space::Relaxed::new(p.to_vec()))
+        .or_else(|| {
+            view.root_primals
+                .as_ref()
+                .map(|p| space::Relaxed::new((**p).clone()))
+        });
     let gap = match (&view.incumbent_bound, depth) {
         (None, _) => heur::GapStatus::NoIncumbent,
         (Some(_), 0..=4) => heur::GapStatus::Wide,
@@ -291,6 +306,7 @@ fn run_tree_heur_pass(
         metrics: &view.metrics,
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,
+        selected_rules: None,
     };
     let cands = slot.heur_suite.run_stage(req, h_frame.clock_mut())?;
     let _ = h_frame.finish();

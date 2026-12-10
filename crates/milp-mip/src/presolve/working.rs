@@ -196,6 +196,8 @@ pub struct Working {
     pub dirty_cols: Vec<usize>,
     /// Dirty column membership flags.
     pub col_in_queue: Vec<bool>,
+    /// True when binary bounds or structure changed since the previous clique rebuild.
+    pub binary_dirty: bool,
 }
 
 impl Working {
@@ -403,13 +405,15 @@ impl Working {
         let col_in_queue = vec![true; num_cols];
 
         clock.record(
-            clock::CounterFamily::Setup,
+            clock::CounterFamily::Scan,
             u64::try_from(
                 num_cols
                     .saturating_add(rows.len())
-                    .saturating_add(indicators.len()),
+                    .saturating_add(indicators.len())
+                    .div_ceil(4)
+                    .max(1),
             )
-            .unwrap_or(u64::MAX),
+            .unwrap_or(1),
         );
 
         let mut ws = Self {
@@ -443,6 +447,7 @@ impl Working {
             row_in_queue,
             dirty_cols,
             col_in_queue,
+            binary_dirty: true,
         };
         ws.recompute_locks(problem, clock);
 
@@ -600,6 +605,15 @@ impl Working {
         }
 
         self.counts.bounds_tightened = self.counts.bounds_tightened.saturating_add(1);
+        if self
+            .kinds
+            .get(idx)
+            .is_some_and(|k| matches!(k, problem::column::Integrality::Integer))
+            && ((cur.lower() == 0 && cur.upper() == 1)
+                || (!next_lo_open && !next_hi_open && next_lo >= 0 && next_hi <= 1))
+        {
+            self.binary_dirty = true;
+        }
         if !next_lo_open && !next_hi_open && new_bounds.is_fixed() {
             if let Some(f) = self.col_fixings.get_mut(idx) {
                 *f = Some(fixing);
@@ -703,9 +717,11 @@ impl Working {
                     .len()
                     .saturating_add(self.indicators.len())
                     .saturating_add(self.cardinalities.len())
-                    .saturating_add(n),
+                    .saturating_add(n)
+                    .div_ceil(4)
+                    .max(1),
             )
-            .unwrap_or(u64::MAX),
+            .unwrap_or(1),
         );
         let mut down = vec![0_u32; n];
         let mut up = vec![0_u32; n];

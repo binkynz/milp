@@ -359,13 +359,16 @@ pub fn run_shift(
             break;
         }
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+        );
         let mut vals = vec![0_i64; ncols];
 
         for (c, spec) in km.columns().iter().enumerate() {
             if frame.is_expired() {
                 break;
             }
-            frame.record(clock::CounterFamily::Setup, 1);
             let cbox = base_trail.box_of(spec.id).unwrap_or(trail::ColBox {
                 lower: spec.lower,
                 upper: spec.upper,
@@ -393,7 +396,9 @@ pub fn run_shift(
             }
         }
 
-        let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame) else {
+        let Some(mut inc) =
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+        else {
             let _ = frame.finish();
             break;
         };

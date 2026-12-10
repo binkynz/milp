@@ -167,6 +167,7 @@ pub(crate) fn run_root_cut_loop(
             let t_init = det_clock.spent_sub_ticks();
             let req = root_lp_request(
                 mip_policy,
+                prob.constraints().len(),
                 search::remaining_work_sub_ticks(mip_policy, global_clock),
             );
             let out = lp.solve(req, cancel_atomic, det_clock)?;
@@ -367,6 +368,7 @@ pub(crate) fn run_root_cut_loop(
         let t_lp = det_clock.spent_sub_ticks();
         let lp_req = root_lp_request(
             mip_policy,
+            prob.constraints().len(),
             search::remaining_work_sub_ticks(mip_policy, global_clock),
         );
         let lp_res = lp.solve(lp_req, cancel_atomic, det_clock)?;
@@ -512,19 +514,29 @@ enum PurgeResolveResult {
 
 pub(crate) fn root_lp_request(
     mip_policy: &policy::MipPolicy,
+    min_rows: usize,
     remaining_sub_ticks: Option<u64>,
 ) -> session::LpRequest {
     let base = session::LpRequest::from_policy(&mip_policy.lp_bridge);
-    let default_root = policy::DetBudget::from_ticks(4_096).sub_ticks();
+    let unlimited_cap = policy::DetBudget::from_sub_ticks(u64::MAX / 4).sub_ticks();
     let cap_ticks = mip_policy
         .search
         .budgets
         .root_stage_cap
-        .map_or(default_root, policy::DetBudget::sub_ticks);
-    let merged = cap_ticks.max(base.work.sub_ticks());
-    let final_sub = remaining_sub_ticks.map_or(merged, |rem| merged.min(rem));
+        .map_or(unlimited_cap, |cap| {
+            cap.sub_ticks().max(base.work.sub_ticks())
+        });
+    let final_sub = remaining_sub_ticks.map_or(cap_ticks, |rem| cap_ticks.min(rem));
+    let row_pivots = u32::try_from(
+        min_rows
+            .saturating_mul(mip_policy.lp_bridge.pivot_factor.get() as usize)
+            .saturating_add(mip_policy.lp_bridge.pivot_floor.get() as usize),
+    )
+    .unwrap_or(u32::MAX)
+    .max(mip_policy.lp_bridge.max_node_pivots.get());
 
     session::LpRequest::from_policy(&policy::LpBridgePolicy {
+        max_node_pivots: policy::PositiveCount::const_new(row_pivots),
         node_work_cap: policy::DetBudget::from_sub_ticks(final_sub.max(1)),
         ..mip_policy.lp_bridge
     })
@@ -632,6 +644,7 @@ fn resolve_after_purge(
     let t_before = det_clock.spent_sub_ticks();
     let req = root_lp_request(
         mip_policy,
+        ctx.problems.problem.constraints().len(),
         search::remaining_work_sub_ticks(mip_policy, global_clock),
     );
     let outcome = lp.solve(req, cancel_atomic, det_clock)?;

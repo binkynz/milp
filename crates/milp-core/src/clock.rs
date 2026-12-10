@@ -2,7 +2,8 @@
 //! and global clock aggregation.
 //!
 //! Each worker maintains a lock-free [`DetClock`] accumulating deterministic work in fixed-point
-//! sub-ticks (`SUB_TICK_SHIFT = 20`, so `2^20 = 1_048_576` sub-ticks equal one unit work tick)
+//! sub-ticks (`SUB_TICK_SHIFT = 20`, so `2^20 = 1_048_576` sub-ticks equal one coarse work tick,
+//! and `WORK_UNIT_SHIFT = 10`, so `2^10 = 1_024` sub-ticks equal one user-facing work unit)
 //! across twelve [`CounterFamily`] buckets or direct shift increments. Algorithmic code inspects
 //! only [`ClockView`], which exposes cumulative work spent without exposing root limits, frame
 //! deadlines, remaining budgets, or wall-clock time. Sub-search phases bound effort via RAII
@@ -357,6 +358,25 @@ impl DetClock {
 
     /// Sub-ticks per unit deterministic work (`1_048_576`).
     pub const SUB_TICKS_PER_TICK: u64 = 1_u64 << DetClock::SUB_TICK_SHIFT;
+
+    /// Bit shift from fixed-point sub-ticks to user-facing work units (`2^10 = 1_024`
+    /// sub-ticks per work unit, so `1` coarse work tick equals `1_024` work units).
+    pub const WORK_UNIT_SHIFT: u32 = 10;
+
+    /// Sub-ticks per user-facing deterministic work unit (`1_024`).
+    pub const SUB_TICKS_PER_WORK_UNIT: u64 = 1_u64 << DetClock::WORK_UNIT_SHIFT;
+
+    /// Converts user-facing deterministic work units into fixed-point sub-ticks
+    /// (`work_units.saturating_mul(DetClock::SUB_TICKS_PER_WORK_UNIT)`).
+    pub const fn work_units_to_sub_ticks(work_units: u64) -> u64 {
+        work_units.saturating_mul(DetClock::SUB_TICKS_PER_WORK_UNIT)
+    }
+
+    /// Converts fixed-point sub-ticks into user-facing deterministic work units
+    /// (`sub_ticks >> DetClock::WORK_UNIT_SHIFT`).
+    pub const fn sub_ticks_to_work_units(sub_ticks: u64) -> u64 {
+        sub_ticks >> DetClock::WORK_UNIT_SHIFT
+    }
 
     /// Creates a zeroed deterministic clock for `worker` priced by `weights`.
     pub fn new(worker: WorkerId, weights: FamilyWeights) -> DetClock {

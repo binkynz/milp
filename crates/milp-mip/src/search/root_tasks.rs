@@ -41,6 +41,7 @@ pub(crate) struct ParRootEnv {
     pub(crate) round_index: u32,
     pub(crate) worker_stage_budget_sub_ticks: u64,
     pub(crate) global_rem_sub_ticks: Option<u64>,
+    pub(crate) root_lp_sub_ticks: u64,
 }
 
 impl ParRootEnv {
@@ -81,15 +82,17 @@ pub(crate) fn run_root_worker_task(
             let t_lp = clk.spent_sub_ticks();
             let frame_cap = env.effective_frame_cap();
             let mut frame = clk.push_frame_sub_ticks(frame_cap);
-            let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge);
-            let cap = clock::QuantizedCap::from_sub_ticks(env.worker_stage_budget_sub_ticks);
-            req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
+            let req = crate::search::root_cuts::root_lp_request(
+                &env.mip_policy,
+                prob.constraints().len(),
+                Some(frame_cap.max(1)),
+            );
             let out = lp.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
             delta.record_phase_elapsed(metrics::Phase::RootLp, t_lp, &clk);
 
             let bas = Some(lp.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
-            let mut primals = None;
+            let mut primals = lp.primal_iterate();
             let mut separated_cuts = Vec::new();
             let fixings = Vec::new();
 
@@ -206,7 +209,10 @@ pub(crate) fn run_root_worker_task(
         }
         search::RootTaskRole::DiveWorker => {
             let t_heur = clk.spent_sub_ticks();
-            let mut frame = clk.push_frame_sub_ticks(env.effective_frame_cap());
+            let heur_cap = env
+                .effective_frame_cap()
+                .min(policy::DetBudget::from_ticks(256).sub_ticks());
+            let mut frame = clk.push_frame_sub_ticks(heur_cap.max(1));
             let nnz = env.ctx.problems.kernel_model.total_nnz();
             if nnz <= env.mip_policy.search.par_root.dive_full_pool_nnz.get() as usize {
                 let mut touched = 0_u64;
@@ -224,9 +230,16 @@ pub(crate) fn run_root_worker_task(
             let gap = if env.incumbent_bound.is_some() {
                 heur::GapStatus::Nominal
             } else {
-                heur::GapStatus::Wide
+                heur::GapStatus::NoIncumbent
             };
-            let m_snap = metrics::Metrics::new();
+            let explicit_rules = root_worker_rule_slice(
+                worker_id,
+                env.round_index,
+                env.incumbent_bound.is_some(),
+                relaxed.is_some(),
+            );
+            let mut m_snap = metrics::Metrics::new();
+            m_snap.record_phase(metrics::Phase::RootLp, env.root_lp_sub_ticks);
             let stage_req = suite::SuiteStageRequest {
                 stage: heur::ExecutionStage::Root,
                 model: &env.ctx.problems.kernel_model,
@@ -236,8 +249,9 @@ pub(crate) fn run_root_worker_task(
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 tree_nodes_explored: 0,
                 metrics: &m_snap,
-                stage_budget_sub_ticks: Some(env.worker_stage_budget_sub_ticks),
+                stage_budget_sub_ticks: Some(heur_cap.max(1)),
                 cancel,
+                selected_rules: Some(explicit_rules),
             };
             let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
             let _ = frame.finish();
@@ -296,6 +310,106 @@ pub(crate) fn accept_nonbin_cut(
     match candidate_cut.dynamism() {
         Some(dyn_ratio) => dyn_ratio <= max_ratio,
         None => true,
+    }
+}
+
+fn root_worker_rule_slice(
+    worker_id: clock::WorkerId,
+    round_index: u32,
+    has_incumbent: bool,
+    has_lp: bool,
+) -> &'static [heur::ledger::RuleFamily] {
+    let constructive_slot = (worker_id.index().saturating_add(round_index as usize)) % 4;
+    if round_index.is_multiple_of(2) || !has_lp {
+        return match constructive_slot {
+            0 => {
+                if has_lp {
+                    &[
+                        heur::ledger::RuleFamily::Rounding,
+                        heur::ledger::RuleFamily::SetCover,
+                        heur::ledger::RuleFamily::LockFixing,
+                    ]
+                } else {
+                    &[
+                        heur::ledger::RuleFamily::SetCover,
+                        heur::ledger::RuleFamily::LockFixing,
+                    ]
+                }
+            }
+            1 => &[
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::DepGraph,
+                heur::ledger::RuleFamily::RapidClique,
+            ],
+            2 => {
+                if has_incumbent {
+                    &[
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
+                    ]
+                } else {
+                    &[heur::ledger::RuleFamily::FeasibilityJump]
+                }
+            }
+            _ => {
+                if has_incumbent {
+                    &[
+                        heur::ledger::RuleFamily::CutoffJump,
+                        heur::ledger::RuleFamily::Rins,
+                        heur::ledger::RuleFamily::Dins,
+                    ]
+                } else if has_lp {
+                    &[
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Coefficient),
+                        heur::ledger::RuleFamily::Rens,
+                    ]
+                } else {
+                    &[
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::IntervalSweep,
+                    ]
+                }
+            }
+        };
+    }
+
+    let arm_idx =
+        (worker_id.index().saturating_add(round_index as usize)) % heur::ledger::DiveArm::ALL.len();
+    let arm_rule: &'static [heur::ledger::RuleFamily] = match arm_idx {
+        0 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Fractional,
+        )],
+        1 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Coefficient,
+        )],
+        2 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::VectorLength,
+        )],
+        3 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Linesearch,
+        )],
+        4 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Guided,
+        )],
+        5 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::BasisRoom,
+        )],
+        6 => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Conflict,
+        )],
+        _ => &[heur::ledger::RuleFamily::Dive(
+            heur::ledger::DiveArm::Pseudocost,
+        )],
+    };
+    if has_incumbent && round_index.is_multiple_of(2) {
+        match worker_id.index() % 3 {
+            0 => &[heur::ledger::RuleFamily::Rins],
+            1 => &[heur::ledger::RuleFamily::Crossover],
+            _ => &[heur::ledger::RuleFamily::LocalBranching],
+        }
+    } else {
+        arm_rule
     }
 }
 

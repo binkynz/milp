@@ -401,7 +401,11 @@ pub(crate) fn run_root_stage(
         }
         let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
         let relaxed = space::Relaxed::new(prims.clone());
-        let default_root_heur = policy::DetBudget::from_ticks(64).sub_ticks();
+        let default_root_heur = if best_incumbent.is_none() {
+            policy::DetBudget::from_ticks(256).sub_ticks()
+        } else {
+            policy::DetBudget::from_ticks(64).sub_ticks()
+        };
         let stage_cap = mip_policy
             .search
             .budgets
@@ -428,6 +432,7 @@ pub(crate) fn run_root_stage(
             metrics: global_metrics,
             stage_budget_sub_ticks: Some(stage_cap),
             cancel,
+            selected_rules: None,
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();

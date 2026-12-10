@@ -9,7 +9,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use milp_core::{domain, scale};
+use milp_core::{clock, domain, scale};
 use milp_exact::{integer, linear, number, rational as exact_rational};
 use milp_simplex::{
     bound as simplex_bound, model as simplex_model, policy as simplex_policy,
@@ -80,6 +80,7 @@ pub struct LpSolver {
     col_scales: Vec<number::Rational>,
     scale_gen: u64,
     pivots_offset: u64,
+    work_sub_ticks: u64,
     trail: Vec<TrailEntry>,
 }
 
@@ -89,6 +90,7 @@ impl fmt::Debug for LpSolver {
             .field("num_vars", &self.num_vars())
             .field("num_rows", &self.num_rows())
             .field("pivots", &self.pivots())
+            .field("work_units", &self.work_units())
             .finish()
     }
 }
@@ -119,6 +121,7 @@ pub(crate) fn build_solver(
         col_scales,
         scale_gen: 0,
         pivots_offset: 0,
+        work_sub_ticks: 0,
         trail: Vec::new(),
     })
 }
@@ -169,6 +172,13 @@ impl LpSolver {
             .saturating_add(self.session.counters().pivots)
     }
 
+    /// Returns cumulative deterministic work units expended across solves
+    /// (`1` work unit = `1,024` sub-ticks).
+    #[must_use]
+    pub const fn work_units(&self) -> u64 {
+        clock::DetClock::sub_ticks_to_work_units(self.work_sub_ticks)
+    }
+
     /// Returns the active unscaled exact variable box of `var`, or `None` if unknown.
     #[must_use]
     pub fn bounds(&self, var: lp::Var) -> Option<model::Bounds<exact::Rational>> {
@@ -197,12 +207,18 @@ impl LpSolver {
         self.solve_with(&lp::LpOptions::default())
     }
 
-    /// Solves the active LP with optional pivot limit, objective cutoff, and cancellation token.
+    /// Solves the active LP with optional pivot limit, deterministic work-unit limit,
+    /// objective cutoff, and cancellation token.
     pub fn solve_with(&mut self, opts: &lp::LpOptions) -> Result<lp::LpSolution, lp::LpError> {
-        let budget = match opts.pivot_limit {
+        let mut budget = match opts.pivot_limit {
             Some(p) => simplex_solve::Budget::new(simplex_solve::Pivots::new(p)),
             None => simplex_solve::Budget::new(simplex_solve::Pivots::new(u32::MAX)),
         };
+        if let Some(work_units) = opts.work_limit {
+            budget = budget.with_work(clock::QuantizedCap::from_sub_ticks(
+                clock::DetClock::work_units_to_sub_ticks(work_units.get()),
+            ));
+        }
 
         let mut req = simplex_solve::Request::new(budget)
             .with_bound(simplex_policy::BoundEvaluationPolicy::Each);
@@ -213,10 +229,16 @@ impl LpSolver {
         }
 
         let cancel_atomic = opts.cancel.as_ref().map(|c| c.as_core().as_atomic());
+        let mut work_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let outcome_raw = self
             .session
-            .solve_with_cancel(req, cancel_atomic)
+            .solve_with_clock(req, cancel_atomic, &mut work_clock)
             .map_err(lp::map_simplex_solve_err)?;
+        self.work_sub_ticks = self
+            .work_sub_ticks
+            .saturating_add(work_clock.spent_sub_ticks());
+        let work_units = clock::DetClock::sub_ticks_to_work_units(self.work_sub_ticks);
 
         match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
@@ -263,6 +285,7 @@ impl LpSolver {
                     }),
                     ray: None,
                     pivots: self.pivots(),
+                    work_units,
                 })
             }
             simplex_solve::Outcome::Cutoff(safe) => {
@@ -283,6 +306,7 @@ impl LpSolver {
                     farkas: None,
                     ray: None,
                     pivots: self.pivots(),
+                    work_units,
                 })
             }
             simplex_solve::Outcome::Unsolved(unsolved) => {
@@ -310,6 +334,7 @@ impl LpSolver {
                     farkas: None,
                     ray: None,
                     pivots: self.pivots(),
+                    work_units,
                 })
             }
             _ => Ok(lp::LpSolution {
@@ -324,6 +349,7 @@ impl LpSolver {
                 farkas: None,
                 ray: None,
                 pivots: self.pivots(),
+                work_units,
             }),
         }
     }
@@ -780,6 +806,7 @@ impl LpSolver {
                     farkas: None,
                     ray: Some(ray),
                     pivots: self.pivots(),
+                    work_units: self.work_units(),
                 });
             }
             ExtractedView::Optimal {
@@ -828,6 +855,7 @@ impl LpSolver {
             farkas: None,
             ray: None,
             pivots: self.pivots(),
+            work_units: self.work_units(),
         })
     }
 
@@ -1298,7 +1326,7 @@ fn rescale_mirror_obj_for_col(
 
 #[cfg(test)]
 mod tests {
-    use crate::{exact, lp, model};
+    use crate::{exact, lp, model, options, outcome};
 
     #[test]
     fn incremental_lp_solve_cut_tighten_and_undo() {
@@ -1315,6 +1343,7 @@ mod tests {
         assert_eq!(first[x], exact::Rational::from_i64(2));
         assert_eq!(first[y], exact::Rational::from_i64(2));
         assert!(first.dual(cap).is_some());
+        assert_eq!(first.work_units(), solver.work_units());
 
         // Cut x/2 + y <= 5/2 => optimal shifts to x=2, y=3/2, obj=9
         let _cut = solver
@@ -1330,6 +1359,7 @@ mod tests {
         assert_eq!(cut_sol.status(), lp::Status::Optimal);
         assert_eq!(cut_sol.objective(), Some(&exact::Rational::from_i64(9)));
         assert_eq!(cut_sol[y], exact::Rational::new(3, 2).expect("3/2"));
+        assert!(cut_sol.work_units() >= first.work_units());
 
         // Tighten y >= 3 => infeasible, then undo back to y >= 0.
         let mk = solver.mark();
@@ -1345,7 +1375,7 @@ mod tests {
         let restored = solver.solve().expect("restored solve");
         assert_eq!(restored.objective(), Some(&exact::Rational::from_i64(9)));
 
-        // Also test BuiltModel -> to_lp lowering
+        // Also test BuiltModel -> to_lp lowering and WorkUnits limit enforcement
         let mut bm = model::Model::new();
         let u = bm.real_var(0..=4).expect("u");
         let v = bm.real_var(0..=4).expect("v");
@@ -1356,5 +1386,18 @@ mod tests {
         let s2 = lp2.solve().expect("lp2 solves");
         assert_eq!(s2.status(), lp::Status::Optimal);
         assert_eq!(s2.objective(), Some(&exact::Rational::from_i64(6)));
+
+        let mut lp3 = built.to_lp().expect("to_lp 3");
+        let tiny = options::WorkUnits::new(1).expect("1 work unit");
+        let capped = lp3
+            .solve_with(&lp::LpOptions::new().with_work_limit(tiny))
+            .expect("capped solve ok");
+        assert!(matches!(
+            capped.status(),
+            lp::Status::Optimal | lp::Status::Unsolved
+        ));
+        if capped.status() == lp::Status::Unsolved {
+            assert_eq!(capped.stop_reason(), Some(outcome::StopReason::WorkLimit));
+        }
     }
 }

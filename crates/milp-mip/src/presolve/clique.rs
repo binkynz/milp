@@ -21,6 +21,13 @@ use milp_core::{clock, problem, space};
 use super::{record, working};
 use crate::kernel;
 
+/// Maximum clique width expanded into pairwise implications and Tarjan SCC edges.
+/// Larger cliques stay exact inside [`kernel::structure::CliqueTable`] for linear-time propagation.
+const CLIQUE_PAIRWISE_LIMIT: usize = 32;
+
+/// Global cap on directed edges inserted into the temporary clique/Tarjan implication graph.
+const DEFAULT_IMPLICATION_EDGE_LIMIT: usize = 250_000;
+
 /// Extracted root structural tables plus binary equivalence collapse result.
 pub struct CliqueAnalysis {
     /// Deduplicated binary cliques (`CliqueTable`).
@@ -51,8 +58,8 @@ pub fn run(
     )> = Vec::new();
     let root_val = kernel::structure::global_validity();
 
-    extract_linear_cliques(ws, &mut raw_cliques, clock);
-    extract_cardinality_cliques(ws, &mut raw_cliques, clock);
+    extract_linear_cliques(ws, &mut raw_cliques, cancel, clock);
+    extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
 
     // Subsumption filter: keep maximal packing/partitioning cliques deterministically.
     raw_cliques.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
@@ -92,22 +99,35 @@ pub fn run(
         ws.counts.cliques_extracted = ws.counts.cliques_extracted.saturating_add(1);
     }
 
-    // Build directed binary implication graph (`lit -> target`).
-    // Every clique `sum_{u in C} u <= 1` contributes `(u == 1) => (v == 0)` for all v != u in C.
+    // Build directed binary implication graph (`lit -> target`) for small cliques, keeping
+    // wide cliques in `CliqueTable` to avoid `O(|C|^2)` implication explosions.
     let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut adj_edge_count = 0_usize;
     let lit_count = ws.boxes.len().saturating_mul(2);
     for (members, sense, orig_id) in &kept_cliques {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock.is_frame_expired()
+            || implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
+            || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
+        {
             break;
         }
         let deg = members.len();
+        if deg > CLIQUE_PAIRWISE_LIMIT {
+            clock.record(clock::CounterFamily::Detection, 1);
+            continue;
+        }
         for (i, &lit_a) in members.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            if clock::CancelToken::any_cancelled(cancel)
+                || clock.is_frame_expired()
+                || implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
+                || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
+            {
                 break;
             }
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(deg).unwrap_or(u64::MAX),
+                u64::try_from(deg.saturating_sub(1)).unwrap_or(u64::MAX),
             );
             let trig = literal_node_id(lit_a);
             let trig_neg = trig ^ 1;
@@ -115,8 +135,14 @@ pub fn run(
                 if i == j {
                     continue;
                 }
+                if implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
+                    || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
+                {
+                    break;
+                }
                 let neg_b = literal_node_id(lit_b) ^ 1;
                 adj.entry(trig).or_default().push(neg_b);
+                adj_edge_count = adj_edge_count.saturating_add(1);
                 let imp_target = negated_literal(lit_b);
                 implications.insert(kernel::structure::ImplicationEdge {
                     trigger: kernel::trail::Literal::from_indicator(
@@ -149,6 +175,7 @@ pub fn run(
                     adj.entry(trig_neg)
                         .or_default()
                         .push(literal_node_id(lit_b));
+                    adj_edge_count = adj_edge_count.saturating_add(1);
                 }
             }
         }
@@ -156,9 +183,16 @@ pub fn run(
 
     // Native binary indicator unit implications: `(lit == active) => x_j == v` (or bound).
     for ind in &ws.indicators {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock.is_frame_expired()
+            || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
+        {
+            break;
+        }
         if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
             continue;
         }
+        clock.record(clock::CounterFamily::Detection, 1);
         if ind.terms.len() == 1 {
             let Some(&(target, a)) = ind.terms.first() else {
                 continue;
@@ -174,9 +208,11 @@ pub fn run(
                     if zero_ok && !one_ok {
                         let dst = target.saturating_mul(2) | 1;
                         adj.entry(trig).or_default().push(dst);
+                        adj_edge_count = adj_edge_count.saturating_add(1);
                     } else if one_ok && !zero_ok {
                         let dst = target.saturating_mul(2);
                         adj.entry(trig).or_default().push(dst);
+                        adj_edge_count = adj_edge_count.saturating_add(1);
                     }
                 }
             }
@@ -195,7 +231,7 @@ pub fn run(
 
     // Also run clique-partitioned upper activity check on linear rows for extra bound tightening!
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
-        modified |= tighten_with_cliques(ws, &cliques, clock)?;
+        modified |= tighten_with_cliques(ws, &cliques, cancel, clock)?;
     }
 
     Ok(CliqueAnalysis {
@@ -213,15 +249,19 @@ fn extract_linear_cliques(
         kernel::structure::CliqueSense,
         Option<problem::constraint::Id>,
     )>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
     for row in &ws.rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         if !row.live || row.terms.len() < 2 {
             continue;
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+            u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
         );
         if row
             .terms
@@ -299,15 +339,19 @@ fn extract_cardinality_cliques(
         kernel::structure::CliqueSense,
         Option<problem::constraint::Id>,
     )>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
     for card in &ws.cardinalities {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         if !card.live || card.columns.len() < 2 || card.rhs != 1 {
             continue;
         }
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(card.columns.len()).unwrap_or(u64::MAX),
+            u64::try_from(card.columns.len().div_ceil(8)).unwrap_or(1),
         );
         let sense = match card.sense {
             problem::constraint::CardinalitySense::AtMost => {
@@ -585,6 +629,7 @@ fn harvest_tarjan_equivalences(
 fn tighten_with_cliques(
     ws: &mut working::Working,
     cliques: &kernel::structure::CliqueTable,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     if cliques.records().is_empty() {
@@ -592,8 +637,12 @@ fn tighten_with_cliques(
     }
     // Map each positive binary column to its largest positive clique index to tighten upper/lower
     // activity spans over same-sign clique groups (`sum_{j in C} a_j x_j <= max_{j in C} max(0, a_j)`).
-    let mut best_pos_clique: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut best_pos_clique = vec![usize::MAX; ws.boxes.len()];
+    let mut any_pos_clique = false;
     for (c_idx, rec) in cliques.records().iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(false);
+        }
         let all_pos = rec
             .members
             .iter()
@@ -602,31 +651,38 @@ fn tighten_with_cliques(
             continue;
         }
         for m in &rec.members {
-            let slot = u32::try_from(m.column.slot()).unwrap_or(u32::MAX);
-            best_pos_clique.entry(slot).or_insert(c_idx);
+            if let Some(slot) = best_pos_clique.get_mut(m.column.slot())
+                && *slot == usize::MAX
+            {
+                *slot = c_idx;
+                any_pos_clique = true;
+            }
         }
     }
-    if best_pos_clique.is_empty() {
+    if !any_pos_clique {
         return Ok(false);
     }
 
     for r_idx in 0..ws.rows.len() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         let Some(row) = ws.rows.get(r_idx).cloned() else {
             continue;
         };
         if !row.live || row.terms.len() < 2 {
             continue;
         }
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
-        );
         // Compute clique-tightened `most` for row `a^T x >= L` (when `lower.is_some()`):
         // Within any positive packing clique `C`, at most one `x_j = 1`, so positive sum over
         // `C` contributes at most `max_{j in C} max(0, a_j)` rather than `sum_{j in C} max(0, a_j)`!
         let Some(lo) = row.lower else {
             continue;
         };
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
+        );
         let mut clique_max_pos: BTreeMap<usize, i128> = BTreeMap::new();
         let mut clique_most = 0_i128;
         let mut open_most = 0_usize;
@@ -641,7 +697,8 @@ fn tighten_with_cliques(
                     open_most = open_most.saturating_add(1);
                 } else if b.lower() == 0
                     && b.upper() == 1
-                    && let Some(&c_idx) = best_pos_clique.get(&slot)
+                    && let Some(&c_idx) = best_pos_clique.get(idx)
+                    && c_idx != usize::MAX
                 {
                     let e = clique_max_pos.entry(c_idx).or_insert(0);
                     *e = (*e).max(i128::from(a));

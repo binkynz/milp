@@ -72,6 +72,8 @@ pub(crate) struct Dual {
     step: iteration::StepState,
     session: session::Session,
     telemetry: iteration::Telemetry,
+    clocked_touched: counter::Touched,
+    clocked_diagnostics: counter_diag::Diagnostics,
     #[cfg(test)]
     pivot_trip: PivotTrip,
 }
@@ -106,6 +108,8 @@ impl Dual {
                 unscaled: unscaled::Unscaled::default(),
                 retried: counter_diag::Retried::default(),
             },
+            clocked_touched: counter::Touched::default(),
+            clocked_diagnostics: counter_diag::Diagnostics::default(),
             #[cfg(test)]
             pivot_trip: PivotTrip::default(),
         }
@@ -266,6 +270,7 @@ impl Dual {
                 return Ok(StartOutcome::Cancelled);
             };
             self.step.budget.charge(work);
+            self.flush_touched_to_clock(clock);
             let _ = self.step.budget.poll_clock(clock);
         }
         if self.step.recovery.blocked() || self.step.recovery.forbidden() {
@@ -298,21 +303,27 @@ impl Dual {
         match check {
             trust::Check::Guarded => self.step.perturbation.defer(),
             trust::Check::Every => {
-                counters.passed(self.step.perturbation.apply(
-                    state,
-                    scaling,
-                    tolerances.perturbation,
-                )?);
+                let pass = self
+                    .step
+                    .perturbation
+                    .apply(state, scaling, tolerances.perturbation)?;
+                if pass.count() > 0 {
+                    clock.record(clock::CounterFamily::Engine, pass.count());
+                }
+                counters.passed(pass);
                 state.lose_moved();
             }
         }
 
         if !priced && !fresh_objective {
-            counters.passed(state.price().ensure_feasible(
-                state.partition(),
-                state.domain(),
-                tolerance,
-            )?);
+            let pass =
+                state
+                    .price()
+                    .ensure_feasible(state.partition(), state.domain(), tolerance)?;
+            if pass.count() > 0 {
+                clock.record(clock::CounterFamily::Engine, pass.count());
+            }
+            counters.passed(pass);
         }
         self.basis.primal(state, scaling)?;
 
@@ -325,6 +336,7 @@ impl Dual {
                 self.basis.audit(state, scaling)?;
             }
         }
+        self.flush_touched_to_clock(clock);
         Ok(StartOutcome::Started)
     }
 
@@ -397,12 +409,7 @@ impl Dual {
         Ok(())
     }
 
-    pub(crate) fn take_touched(&mut self) -> counter::Touched {
-        self.basis.take_touched()
-    }
-
-    // What the solves measured since the last call; the path digest runs on.
-    pub(crate) fn take_diagnostics(&mut self) -> counter_diag::Diagnostics {
+    fn drain_cycle_diagnostics(&mut self) -> counter_diag::Diagnostics {
         let mut diagnostics = counter_diag::Diagnostics::default();
         self.basis.drain_into(&mut diagnostics);
         self.step.ratio.drain_into(&mut diagnostics);
@@ -410,6 +417,49 @@ impl Dual {
         self.telemetry.tally.drain_into(&mut diagnostics);
         self.telemetry.sample.drain_into(&mut diagnostics);
         self.telemetry.unscaled.drain_into(&mut diagnostics);
+        diagnostics
+    }
+
+    pub(crate) fn flush_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
+        let raw = self.basis.take_touched();
+        let diag = self.drain_cycle_diagnostics();
+        let diag_touched = counter::Touched::diagnosed(&diag);
+        self.clocked_touched.absorb(raw);
+        self.clocked_diagnostics.absorb(&diag);
+
+        let engine_ops = raw
+            .solves()
+            .saturating_add(raw.linear.chuzr)
+            .saturating_add(raw.linear.kernel)
+            .saturating_add(raw.passes.recomputed);
+        if engine_ops > 0 {
+            clock.record(clock::CounterFamily::Engine, engine_ops);
+        }
+
+        let factor_ops = diag_touched
+            .linear
+            .factor
+            .saturating_add(diag_touched.passes.eliminated)
+            .saturating_add(diag_touched.passes.replaced);
+        if factor_ops > 0 {
+            clock.record(clock::CounterFamily::Factorisation, factor_ops);
+        }
+
+        if diag_touched.linear.update > 0 {
+            clock.record(clock::CounterFamily::Update, diag_touched.linear.update);
+        }
+    }
+
+    pub(crate) fn take_touched(&mut self) -> counter::Touched {
+        let mut out = std::mem::take(&mut self.clocked_touched);
+        out.absorb(self.basis.take_touched());
+        out
+    }
+
+    // What the solves measured since the last call; the path digest runs on.
+    pub(crate) fn take_diagnostics(&mut self) -> counter_diag::Diagnostics {
+        let mut diagnostics = std::mem::take(&mut self.clocked_diagnostics);
+        diagnostics.absorb(&self.drain_cycle_diagnostics());
         diagnostics.retried = self.telemetry.retried;
         self.telemetry.retried = counter_diag::Retried::default();
         diagnostics
@@ -495,6 +545,7 @@ impl Dual {
             }
             step_count = step_count.wrapping_add(1);
 
+            self.flush_touched_to_clock(clock);
             if self.step.budget.poll_clock(clock) {
                 return Ok(iteration::Exit::Budget);
             }
@@ -734,6 +785,7 @@ pub(crate) mod session {
             ending: Option<counter_diag::Ending>,
             clock: &mut clock::DetClock,
         ) {
+            self.flush_touched_to_clock(clock);
             let _ = self.step.budget.poll_clock(clock);
             if let (Some(ending), Some(_)) = (ending, self.session.retry.exponent()) {
                 let budget = if self.session.retry.capped(0) {

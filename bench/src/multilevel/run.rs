@@ -185,7 +185,7 @@ pub(super) fn build_spec_model(
             super::SpecActiveOn::One => model::ActiveOn::One,
         };
         let constraint = build_constraint(&vars, &ind.terms, ind.range);
-        m.indicator(lit, active_on, constraint)
+        m.indicator((lit, active_on), constraint)
             .map_err(|e| format!("indicator constraint failed: {e}"))?;
     }
 
@@ -506,7 +506,7 @@ mod tests {
         assert!(matches!(out, outcome::Outcome::Infeasible(_)));
 
         let req = multilevel::MultilevelRunRequest {
-            work_limit: 512_000_000,
+            work_limit: 500_000,
             threads: 1,
             options: options::Options::default(),
             timeout: None,

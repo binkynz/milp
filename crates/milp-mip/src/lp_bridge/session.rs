@@ -242,6 +242,18 @@ impl LpSession {
         &self.lowered
     }
 
+    /// Current column primal iterate values from the latest factored or stopped LP solve, if any.
+    #[must_use]
+    pub fn primal_iterate(&self) -> Option<Vec<f64>> {
+        let iter = self.simplex.iterate()?;
+        let mut primal = Vec::with_capacity(self.lowered.col_map.len());
+        for &cid in &self.lowered.col_map {
+            primal.push(iter.value(cid).unwrap_or(0.0));
+        }
+
+        Some(primal)
+    }
+
     /// Cumulative internal simplex performance counters.
     pub fn counters(&self) -> counter::Counters {
         self.simplex.counters()

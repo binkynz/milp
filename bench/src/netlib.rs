@@ -139,7 +139,7 @@ pub fn run_instance(
                 &published_str,
                 entry.koch_reference().as_ref(),
                 "none",
-                0,
+                (0, 0),
                 started,
             );
         }
@@ -203,6 +203,7 @@ pub fn run_instance(
     };
 
     let pivots = sol.pivots();
+    let work = sol.work_units();
     let koch = entry.koch_reference();
     let koch_val = koch.as_ref().map(manifest::published::KochReference::value);
     let sense = parsed.sense();
@@ -230,7 +231,7 @@ pub fn run_instance(
                 detail: "wall-clock timeout".to_owned(),
             },
             stats: crate::BenchStats {
-                work: 0,
+                work,
                 nodes: 0,
                 pivots,
                 wall_ms: started.elapsed().as_millis(),
@@ -260,7 +261,7 @@ pub fn run_instance(
                 &published_str,
                 koch.as_ref(),
                 check_str,
-                pivots,
+                (work, pivots),
                 started,
             )
         }
@@ -338,7 +339,7 @@ pub fn run_instance(
                     detail,
                 },
                 stats: crate::BenchStats {
-                    work: 0,
+                    work,
                     nodes: 0,
                     pivots,
                     wall_ms: started.elapsed().as_millis(),
@@ -435,6 +436,7 @@ fn evaluate_optimal(
         published_str,
     } = ctx;
 
+    let work = sol.work_units();
     let scaled_primals: Vec<number::Rational> = sol
         .primals()
         .iter()
@@ -474,7 +476,7 @@ fn evaluate_optimal(
                     published_str,
                     format!("rejected: {violation}"),
                     format!("raw check failed: {violation}"),
-                    pivots,
+                    (work, pivots),
                     started,
                 );
             }
@@ -494,7 +496,7 @@ fn evaluate_optimal(
             published_str,
             format!("rejected: {rej}"),
             format!("MPS check failed: {rej}"),
-            pivots,
+            (work, pivots),
             started,
         );
     }
@@ -517,7 +519,7 @@ fn evaluate_optimal(
                 published_str,
                 "rejected: objective mismatch".to_owned(),
                 format!("checked objective {checked} != claimed {claimed_big}"),
-                pivots,
+                (work, pivots),
                 started,
             );
         }
@@ -556,7 +558,7 @@ fn evaluate_optimal(
                 ),
             },
             stats: crate::BenchStats {
-                work: 0,
+                work,
                 nodes: 0,
                 pivots,
                 wall_ms: started.elapsed().as_millis(),
@@ -625,7 +627,7 @@ fn evaluate_optimal(
             detail,
         },
         stats: crate::BenchStats {
-            work: 0,
+            work,
             nodes: 0,
             pivots,
             wall_ms: started.elapsed().as_millis(),
@@ -710,7 +712,7 @@ fn evaluate_unbounded(
             detail: detail.to_owned(),
         },
         stats: crate::BenchStats {
-            work: 0,
+            work: sol.work_units(),
             nodes: 0,
             pivots,
             wall_ms: started.elapsed().as_millis(),
@@ -742,7 +744,7 @@ fn infeasible_row(
     published_str: &str,
     koch: Option<&manifest::published::KochReference>,
     check_str: &str,
-    pivots: u64,
+    (work, pivots): (u64, u64),
     started: Instant,
 ) -> crate::BenchRow {
     let (verdict, detail) = if koch.is_some() {
@@ -769,7 +771,7 @@ fn infeasible_row(
             detail: detail.to_owned(),
         },
         stats: crate::BenchStats {
-            work: 0,
+            work,
             nodes: 0,
             pivots,
             wall_ms: started.elapsed().as_millis(),
@@ -790,7 +792,7 @@ fn wrong_row(
     published: &str,
     check_str: String,
     detail: String,
-    pivots: u64,
+    (work, pivots): (u64, u64),
     started: Instant,
 ) -> crate::BenchRow {
     crate::BenchRow {
@@ -811,7 +813,7 @@ fn wrong_row(
             detail,
         },
         stats: crate::BenchStats {
-            work: 0,
+            work,
             nodes: 0,
             pivots,
             wall_ms: started.elapsed().as_millis(),

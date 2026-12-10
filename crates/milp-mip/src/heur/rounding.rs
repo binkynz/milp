@@ -100,6 +100,10 @@ pub fn run_rounding(
         .collect();
     order.sort_unstable();
 
+    let prop_budget_sub_ticks = u64::try_from(ncols.clamp(512, 4_096))
+        .unwrap_or(512)
+        .saturating_mul(1_024);
+
     for mode in 0..ROUNDING_MODES {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
@@ -108,13 +112,18 @@ pub fn run_rounding(
         prop.sync_from_trail(&cur_trail);
 
         let mut conflict = false;
+        let mut prop_spent_sub_ticks = 0_u64;
+        let mut prop_active = true;
         let mut vals = vec![0_i64; ncols];
+        clock.record(
+            clock::CounterFamily::Polish,
+            u64::try_from(order.len().div_ceil(16).max(1)).unwrap_or(1),
+        );
         for &(_, col) in &order {
             if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
                 conflict = true;
                 break;
             }
-            clock.record(clock::CounterFamily::Polish, 1);
 
             let Some(spec) = km.columns().get(col) else {
                 continue;
@@ -129,6 +138,12 @@ pub fn run_rounding(
 
             let primary = pick_rounding_target(&cbox, rx, obj_c, locks, mode);
             if lo == hi {
+                if let Some(target) = vals.get_mut(col) {
+                    *target = primary;
+                }
+                continue;
+            }
+            if !prop_active || prop_spent_sub_ticks >= prop_budget_sub_ticks {
                 if let Some(target) = vals.get_mut(col) {
                     *target = primary;
                 }
@@ -161,7 +176,13 @@ pub fn run_rounding(
                         }) != Ok(trail::TightenOutcome::Conflict));
 
                 if ok_hi {
-                    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
+                    let rem_prop = prop_budget_sub_ticks.saturating_sub(prop_spent_sub_ticks);
+                    let mut pframe = clock.push_frame_sub_ticks(rem_prop.max(1));
+                    let prop_out =
+                        prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
+                    let step_prop_spent = pframe.finish();
+                    prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(step_prop_spent);
+                    match prop_out {
                         propagation::PropagateOutcome::Consistent { .. } => {
                             if let Some(target) = vals.get_mut(col) {
                                 *target = try_val;
@@ -176,16 +197,13 @@ pub fn run_rounding(
                         propagation::PropagateOutcome::BudgetExpired { .. } => {
                             cur_trail.rollback_to(mark);
                             prop.sync_from_trail(&cur_trail);
-                            conflict = true;
+                            prop_active = false;
                             break;
                         }
                     }
                 } else {
                     cur_trail.rollback_to(mark);
                 }
-            }
-            if conflict {
-                break;
             }
             if !assigned && let Some(target) = vals.get_mut(col) {
                 *target = primary;
@@ -198,7 +216,8 @@ pub fn run_rounding(
 
         // Apply coordinate interval sweep repair if rounding left residual violations.
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame)
+        if let Some(mut inc) =
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
             && !inc.is_all_satisfied()
         {
             let _ = interval_sweep::sweep_in_place(

@@ -1,19 +1,28 @@
-//! Weighted-violation WalkSAT feasibility and objective-cutoff local search
-//! (`FeasibilityJump` and `CutoffJump`) with coupled equality two-opt swaps.
+//! Weighted-violation WalkSAT / Feasibility Jump and objective-cutoff local
+//! search (`FeasibilityJump` and `CutoffJump`) with incremental piecewise-linear
+//! jump scoring and coupled equality two-opt swaps.
 //!
-//! Combines breakout constraint-weight learning, single-coordinate jump moves,
-//! and coupled two-opt moves maintaining tight equality rows (explicitly
-//! tracking active equality zeros `eq_zeros` instead of leaving equality-preserving
-//! swaps unimplemented). Follows Selman, Kautz, and Cohen (1994), *Noise
-//! Strategies for Improving Local Search*, AAAI, and Luteberget and Sartor (2023),
-//! *Feasibility Jump: An LP-free Lagrangian MIP Heuristic*, Mathematical
-//! Programming Computation 15:365-388.
+//! Combines breakout constraint-weight learning, single-pass piecewise-linear
+//! optimal jump landings maintained incrementally in a dense `good_cols` pool,
+//! multi-corner seed selection, and lazy equality-preserving two-opt escapes.
+//! Follows Selman, Kautz, and Cohen (1994), *Noise Strategies for Improving
+//! Local Search*, AAAI, and Luteberget and Sartor (2023), *Feasibility Jump:
+//! An LP-free Lagrangian MIP Heuristic*, Mathematical Programming Computation
+//! 15:365-388, with our changes for native widened continuous bounds,
+//! indicator/cardinality dispatch, and multi-seed initialization.
 
-use milp_core::{clock, problem, space};
+use milp_core::{clock, domain, problem, space};
 
 use crate::heur::{interval_sweep, row_eval, verify};
 use crate::kernel::{model, structure, trail};
 use crate::{heur, policy};
+
+const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
+const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
+const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
+const JUMP_SAMPLE_SIZE: usize = 35;
+const JUMP_IDLE_TICKS: u64 = 64;
+const JUMP_DENSE_ROW_SKIP: usize = 4_096;
 
 /// Operating regime governing [`run_walk_sat`].
 #[non_exhaustive]
@@ -57,10 +66,1195 @@ impl Default for WalkSatConfig {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct CutoffRow {
+    target: i128,
+    act: i128,
+    weight: u64,
+}
+
+impl CutoffRow {
+    fn new(target: i64, obj_coeffs: &[i64], vals: &[i64]) -> Self {
+        Self {
+            target: i128::from(target),
+            act: evaluate_i64_obj(obj_coeffs, vals),
+            weight: 1,
+        }
+    }
+
+    const fn is_violated(self) -> bool {
+        self.act > self.target
+    }
+
+    const fn violation_at(self, act: i128) -> u128 {
+        if act > self.target {
+            act.abs_diff(self.target)
+        } else {
+            0
+        }
+    }
+
+    fn saving_for_move(self, coeff: i64, shift: i128) -> i128 {
+        let now = self.violation_at(self.act);
+        let moved = self
+            .act
+            .saturating_add(i128::from(coeff).saturating_mul(shift));
+        let after = self.violation_at(moved);
+        let w = i128::from(self.weight);
+        let now_s = i128::try_from(now).unwrap_or(i128::MAX / 4);
+        let after_s = i128::try_from(after).unwrap_or(i128::MAX / 4);
+
+        w.saturating_mul(now_s)
+            .saturating_sub(w.saturating_mul(after_s))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct EqZeroInfo {
     row: usize,
     zero_cols: [Option<(usize, i64)>; 4],
     count: usize,
+}
+
+struct JumpScores {
+    movable: Vec<bool>,
+    touches_ind_or_card: Vec<bool>,
+    landings: Vec<Option<i128>>,
+    scores: Vec<i128>,
+    good_cols: Vec<usize>,
+    good_pos: Vec<Option<usize>>,
+}
+
+impl JumpScores {
+    fn new(km: &model::Model, boxes: &[trail::ColBox]) -> Self {
+        let ncols = km.num_cols();
+        let mut movable = vec![false; ncols];
+        let mut touches_ind_or_card = vec![false; ncols];
+        for (slot, spec) in km.columns().iter().enumerate() {
+            let is_int = spec.integrality == problem::column::Integrality::Integer;
+            let not_fixed = boxes.get(slot).is_some_and(|b| {
+                let (blo, bhi) = verify::box_bounds_i64(b);
+                blo < bhi
+            });
+            if is_int
+                && not_fixed
+                && let Some(m) = movable.get_mut(slot)
+            {
+                *m = true;
+            }
+            let touches = !km.literal_indicator_slots(spec.id).is_empty()
+                || !km.col_indicator_payload_entries(spec.id).is_empty()
+                || !km.col_cardinality_slots(spec.id).is_empty();
+            if touches && let Some(flag) = touches_ind_or_card.get_mut(slot) {
+                *flag = true;
+            }
+        }
+
+        Self {
+            movable,
+            touches_ind_or_card,
+            landings: vec![None; ncols],
+            scores: vec![0; ncols],
+            good_cols: Vec::new(),
+            good_pos: vec![None; ncols],
+        }
+    }
+
+    fn is_movable(&self, slot: usize) -> bool {
+        self.movable.get(slot).copied().unwrap_or(false)
+    }
+
+    fn set_score(&mut self, slot: usize, landing: Option<i128>, score: i128) {
+        if let Some(l) = self.landings.get_mut(slot) {
+            *l = landing;
+        }
+        if let Some(s) = self.scores.get_mut(slot) {
+            *s = score;
+        }
+        let is_good = landing.is_some() && score > 0;
+        self.sync_good(slot, is_good);
+    }
+
+    fn add_score(&mut self, slot: usize, delta: i128) {
+        if !self.is_movable(slot) || self.landings.get(slot).copied().flatten().is_none() {
+            return;
+        }
+        let next = if let Some(s) = self.scores.get_mut(slot) {
+            *s = s.saturating_add(delta);
+            *s
+        } else {
+            0
+        };
+        self.sync_good(slot, next > 0);
+    }
+
+    fn sync_good(&mut self, slot: usize, is_good: bool) {
+        let cur_pos = self.good_pos.get(slot).copied().flatten();
+        match (cur_pos, is_good) {
+            (None, true) => {
+                let idx = self.good_cols.len();
+                self.good_cols.push(slot);
+                if let Some(p) = self.good_pos.get_mut(slot) {
+                    *p = Some(idx);
+                }
+            }
+            (Some(idx), false) => {
+                let last_idx = self.good_cols.len().saturating_sub(1);
+                let swapped = self.good_cols.get(last_idx).copied();
+                self.good_cols.swap_remove(idx);
+                if idx != last_idx
+                    && let Some(moved_slot) = swapped
+                    && let Some(mp) = self.good_pos.get_mut(moved_slot)
+                {
+                    *mp = Some(idx);
+                }
+                if let Some(p) = self.good_pos.get_mut(slot) {
+                    *p = None;
+                }
+            }
+            (Some(_), true) | (None, false) => {}
+        }
+    }
+
+    fn reland(
+        &mut self,
+        ctx: &ScoreView<'_>,
+        slot: usize,
+        cur_val: i64,
+        cbox: &trail::ColBox,
+    ) -> u64 {
+        let Some(spec) = ctx.km.columns().get(slot) else {
+            self.set_score(slot, None, 0);
+            return 1;
+        };
+        let deg = u64::try_from(ctx.km.col_linear_entries(spec.id).len()).unwrap_or(1);
+        let (landing, score) = compute_best_jump(ctx, slot, cur_val, cbox);
+        self.set_score(slot, landing, score);
+
+        deg.div_ceil(2).max(1)
+    }
+}
+
+struct ScoreView<'a> {
+    km: &'a model::Model,
+    inc: &'a row_eval::IncrementalRows,
+    lin_weights: &'a [u64],
+    obj_coeffs: &'a [i64],
+    cutoff: Option<CutoffRow>,
+}
+
+const fn exact_interval_floor(num: i128, pos_den: i128) -> i128 {
+    match num.checked_div_euclid(pos_den) {
+        Some(q) => q,
+        None => 0,
+    }
+}
+
+const fn exact_interval_ceil(num: i128, pos_den: i128) -> i128 {
+    let floor = exact_interval_floor(num, pos_den);
+    match num.checked_rem_euclid(pos_den) {
+        Some(0) | None => floor,
+        Some(_) => floor.saturating_add(1),
+    }
+}
+
+fn push_linear_interval_events(
+    range: (Option<i128>, Option<i128>),
+    act: i128,
+    coeff: i128,
+    weight: i128,
+    least: i128,
+    most: i128,
+    state: &mut SweepAccum<'_>,
+) {
+    let (r_lo, r_hi) = range;
+    if coeff > 0 {
+        if let Some(lo) = r_lo
+            && let Some(gap) = lo.checked_sub(act)
+            && gap.abs() <= JUMP_LARGEST_VIOL
+        {
+            let end = exact_interval_ceil(gap, coeff);
+            let bw = weight.saturating_mul(gap);
+            let rw = weight.saturating_mul(-coeff);
+            if least < end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+                if end <= most {
+                    state
+                        .events
+                        .push((end, bw.saturating_neg(), rw.saturating_neg()));
+                }
+            }
+            state.candidates.push(end.saturating_sub(1));
+            state.candidates.push(end);
+        }
+        if let Some(hi) = r_hi
+            && let Some(gap) = hi.checked_sub(act)
+            && gap.abs() <= JUMP_LARGEST_VIOL
+        {
+            let end = exact_interval_floor(gap, coeff);
+            let bw = weight.saturating_mul(gap.saturating_neg());
+            let rw = weight.saturating_mul(coeff);
+            if least > end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+            } else if end < most {
+                state.events.push((end.saturating_add(1), bw, rw));
+            }
+            state.candidates.push(end);
+            state.candidates.push(end.saturating_add(1));
+        }
+    } else {
+        let a = coeff.abs();
+        if let Some(hi) = r_hi
+            && let Some(gap) = act.checked_sub(hi)
+            && gap.abs() <= JUMP_LARGEST_VIOL
+        {
+            let end = exact_interval_ceil(gap, a);
+            let bw = weight.saturating_mul(gap);
+            let rw = weight.saturating_mul(coeff);
+            if least < end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+                if end <= most {
+                    state
+                        .events
+                        .push((end, bw.saturating_neg(), rw.saturating_neg()));
+                }
+            }
+            state.candidates.push(end.saturating_sub(1));
+            state.candidates.push(end);
+        }
+        if let Some(lo) = r_lo
+            && let Some(gap) = act.checked_sub(lo)
+            && gap.abs() <= JUMP_LARGEST_VIOL
+        {
+            let end = exact_interval_floor(gap, a);
+            let bw = weight.saturating_mul(gap.saturating_neg());
+            let rw = weight.saturating_mul(-coeff);
+            if least > end {
+                state.start = state.start.saturating_add(bw);
+                state.slope = state.slope.saturating_add(rw);
+            } else if end < most {
+                state.events.push((end.saturating_add(1), bw, rw));
+            }
+            state.candidates.push(end);
+            state.candidates.push(end.saturating_add(1));
+        }
+    }
+}
+
+struct SweepAccum<'a> {
+    start: i128,
+    slope: i128,
+    events: &'a mut Vec<(i128, i128, i128)>,
+    candidates: &'a mut Vec<i128>,
+}
+
+fn linear_row_saving(
+    range: (Option<i128>, Option<i128>),
+    weight: u64,
+    before: i128,
+    coeff: i64,
+    shift: i128,
+) -> i128 {
+    let now = row_eval::range_exact_violation_i128(range, before);
+    if now > JUMP_LARGEST_VIOL as u128 {
+        return 0;
+    }
+    let moved = before.saturating_add(i128::from(coeff).saturating_mul(shift));
+    let after = row_eval::range_exact_violation_i128(range, moved);
+    let w = i128::from(weight);
+    let now_s = i128::try_from(now).unwrap_or(i128::MAX / 4);
+    let after_s = i128::try_from(after).unwrap_or(i128::MAX / 4);
+
+    w.saturating_mul(now_s)
+        .saturating_sub(w.saturating_mul(after_s))
+}
+
+fn compute_best_jump(
+    ctx: &ScoreView<'_>,
+    col: usize,
+    cur_val: i64,
+    cbox: &trail::ColBox,
+) -> (Option<i128>, i128) {
+    let Some(spec) = ctx.km.columns().get(col) else {
+        return (None, 0);
+    };
+    let (blo, bhi) = verify::box_bounds_i64(cbox);
+    let least = i128::from(blo) - i128::from(cur_val);
+    let most = i128::from(bhi) - i128::from(cur_val);
+    if least >= most {
+        return (None, 0);
+    }
+
+    let entries = ctx.km.col_linear_entries(spec.id);
+    let mut events = Vec::with_capacity(entries.len().saturating_mul(2).saturating_add(2));
+    let mut candidates = Vec::with_capacity(entries.len().saturating_mul(4).saturating_add(6));
+    candidates.extend([least, most, -1, 1, -i128::from(cur_val)]);
+
+    let mut cur_viol_sum = 0_i128;
+    let mut any_inverted_or_skipped = false;
+    let mut accum = SweepAccum {
+        start: 0,
+        slope: 0,
+        events: &mut events,
+        candidates: &mut candidates,
+    };
+
+    for entry in entries {
+        if entry.coeff == 0 {
+            continue;
+        }
+        let coeff = i128::from(entry.coeff);
+        if coeff.abs() > JUMP_LARGEST_COEFF {
+            any_inverted_or_skipped = true;
+            continue;
+        }
+        let Some(act) = ctx.inc.linear_activity(entry.row_slot) else {
+            any_inverted_or_skipped = true;
+            continue;
+        };
+        let range = ctx.inc.linear_range(entry.row_slot);
+        if let (Some(lo), Some(hi)) = range
+            && lo > hi
+        {
+            any_inverted_or_skipped = true;
+        }
+        let v0 = row_eval::range_exact_violation_i128(range, act);
+        if v0 > JUMP_LARGEST_VIOL as u128 {
+            any_inverted_or_skipped = true;
+            continue;
+        }
+        let w = i128::from(ctx.lin_weights.get(entry.row_slot).copied().unwrap_or(1));
+        cur_viol_sum = cur_viol_sum.saturating_add(w.saturating_mul(v0 as i128));
+        push_linear_interval_events(range, act, coeff, w, least, most, &mut accum);
+    }
+
+    if let Some(cut) = ctx.cutoff {
+        let oc = ctx.obj_coeffs.get(col).copied().unwrap_or(0);
+        if oc != 0 && i128::from(oc).abs() <= JUMP_LARGEST_COEFF {
+            let v0 = cut.violation_at(cut.act);
+            if v0 <= JUMP_LARGEST_VIOL as u128 {
+                let w = i128::from(cut.weight);
+                cur_viol_sum = cur_viol_sum.saturating_add(w.saturating_mul(v0 as i128));
+                push_linear_interval_events(
+                    (None, Some(cut.target)),
+                    cut.act,
+                    i128::from(oc),
+                    w,
+                    least,
+                    most,
+                    &mut accum,
+                );
+            }
+        }
+    }
+
+    let (mut start, mut slope) = (accum.start, accum.slope);
+
+    let touches_ind_card = !ctx.km.literal_indicator_slots(spec.id).is_empty()
+        || !ctx.km.col_indicator_payload_entries(spec.id).is_empty()
+        || !ctx.km.col_cardinality_slots(spec.id).is_empty();
+
+    candidates.retain(|&s| s != 0 && least <= s && s <= most);
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return (None, 0);
+    }
+
+    if touches_ind_card || any_inverted_or_skipped {
+        let mut best: Option<(i128, i128)> = None;
+        for &s in &candidates {
+            let Some(s_i64) = i64::try_from(s).ok() else {
+                continue;
+            };
+            let next_v =
+                verify::clamp_i64_to_box(cbox.lower, cbox.upper, cur_val.saturating_add(s_i64));
+            if next_v == cur_val {
+                continue;
+            }
+            let exact_shift = i128::from(next_v) - i128::from(cur_val);
+            let mut saving =
+                -ctx.inc
+                    .delta_weighted_violation(ctx.km, col, cur_val, next_v, ctx.lin_weights);
+            if let Some(cut) = ctx.cutoff {
+                let oc = ctx.obj_coeffs.get(col).copied().unwrap_or(0);
+                if oc != 0 {
+                    saving = saving.saturating_add(cut.saving_for_move(oc, exact_shift));
+                }
+            }
+            if best.is_none_or(|(bs, bt)| {
+                saving > bs
+                    || (saving == bs
+                        && (exact_shift.abs() < bt.abs()
+                            || (exact_shift.abs() == bt.abs() && exact_shift < bt)))
+            }) {
+                best = Some((saving, exact_shift));
+            }
+        }
+        return match best {
+            Some((score, shift)) => (Some(shift), score),
+            None => (None, 0),
+        };
+    }
+
+    events.sort_unstable();
+    let mut next_idx = 0_usize;
+    let mut best: Option<(i128, i128)> = None;
+
+    for &shift in &candidates {
+        while let Some(&(at, d_start, d_slope)) = events.get(next_idx) {
+            if at > shift {
+                break;
+            }
+            start = start.saturating_add(d_start);
+            slope = slope.saturating_add(d_slope);
+            next_idx += 1;
+        }
+        let summed = start.saturating_add(slope.saturating_mul(shift));
+        if best.is_none_or(|(held, at)| {
+            summed < held
+                || (summed == held
+                    && (shift.abs() < at.abs() || (shift.abs() == at.abs() && shift < at)))
+        }) {
+            best = Some((summed, shift));
+        }
+    }
+
+    match best {
+        Some((best_summed, shift)) => {
+            let saving = cur_viol_sum.saturating_sub(best_summed);
+            (Some(shift), saving)
+        }
+        None => (None, 0),
+    }
+}
+
+struct WalkSatState<'a> {
+    km: &'a model::Model,
+    boxes: &'a [trail::ColBox],
+    obj_coeffs: &'a [i64],
+    vals: Vec<i64>,
+    inc: row_eval::IncrementalRows,
+    lin_weights: Vec<u64>,
+    cutoff: Option<CutoffRow>,
+    scores: JumpScores,
+    eq_zeros: Option<Vec<EqZeroInfo>>,
+}
+
+impl<'a> WalkSatState<'a> {
+    fn total_violated(&self) -> usize {
+        self.inc
+            .total_violated()
+            .saturating_add(usize::from(self.cutoff.is_some_and(CutoffRow::is_violated)))
+    }
+
+    fn weighted_penalty(&self) -> u128 {
+        let mut pen = 0_u128;
+        for &r in self.inc.violated_linear_rows() {
+            let w = u128::from(self.lin_weights.get(r).copied().unwrap_or(1));
+            pen = pen.saturating_add(w.saturating_mul(self.inc.linear_row_violation(r)));
+        }
+        pen = pen.saturating_add(
+            u128::try_from(self.inc.violated_indicator_rows().len()).unwrap_or(0) * 16,
+        );
+        pen = pen.saturating_add(
+            u128::try_from(self.inc.violated_cardinality_rows().len()).unwrap_or(0) * 16,
+        );
+        if let Some(cut) = self.cutoff
+            && cut.is_violated()
+        {
+            pen = pen
+                .saturating_add(u128::from(cut.weight).saturating_mul(cut.violation_at(cut.act)));
+        }
+        pen
+    }
+
+    fn reland_col(&mut self, col: usize) -> u64 {
+        let Some(cbox) = self.boxes.get(col) else {
+            self.scores.set_score(col, None, 0);
+            return 1;
+        };
+        let cur_val = self.vals.get(col).copied().unwrap_or(0);
+        let view = ScoreView {
+            km: self.km,
+            inc: &self.inc,
+            lin_weights: &self.lin_weights,
+            obj_coeffs: self.obj_coeffs,
+            cutoff: self.cutoff,
+        };
+        self.scores.reland(&view, col, cur_val, cbox)
+    }
+
+    fn apply_jump_move(&mut self, col: usize, frame: &mut clock::ClockFrame<'_>) -> bool {
+        let Some(shift) = self.scores.landings.get(col).copied().flatten() else {
+            return false;
+        };
+        let cur_val = self.vals.get(col).copied().unwrap_or(0);
+        let Ok(moved_i64) = i64::try_from(i128::from(cur_val).saturating_add(shift)) else {
+            self.scores.set_score(col, None, 0);
+            return false;
+        };
+        let new_val = match self.boxes.get(col) {
+            Some(cbox) => verify::clamp_i64_to_box(cbox.lower, cbox.upper, moved_i64),
+            None => return false,
+        };
+        if new_val == cur_val {
+            self.scores.set_score(col, None, 0);
+            return false;
+        }
+        let exact_shift = i128::from(new_val) - i128::from(cur_val);
+        let Some(col_id) = self.km.columns().get(col).map(|s| s.id) else {
+            return false;
+        };
+
+        let mut work = 0_u64;
+        for entry in self.km.col_linear_entries(col_id) {
+            let r = entry.row_slot;
+            let Some(before) = self.inc.linear_activity(r) else {
+                continue;
+            };
+            let terms = self.km.linear_terms(r);
+            if terms.len() > JUMP_DENSE_ROW_SKIP {
+                work = work.saturating_add(16);
+                continue;
+            }
+            let after = before.saturating_add(i128::from(entry.coeff).saturating_mul(exact_shift));
+            let range = self.inc.linear_range(r);
+            let w = self.lin_weights.get(r).copied().unwrap_or(1);
+            for term in terms {
+                let other = term.column.slot();
+                if other == col
+                    || !self.scores.is_movable(other)
+                    || self
+                        .scores
+                        .touches_ind_or_card
+                        .get(other)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(o_shift) = self.scores.landings.get(other).copied().flatten() {
+                    let s_after = linear_row_saving(range, w, after, term.coeff, o_shift);
+                    let s_before = linear_row_saving(range, w, before, term.coeff, o_shift);
+                    self.scores
+                        .add_score(other, s_after.saturating_sub(s_before));
+                }
+            }
+            work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(1).saturating_mul(2));
+        }
+
+        if let Some(ref mut cut) = self.cutoff {
+            let oc = self.obj_coeffs.get(col).copied().unwrap_or(0);
+            if oc != 0 {
+                let obj_terms = self.km.level_terms(0);
+                if obj_terms.len() <= 256 {
+                    let after_cut = cut
+                        .act
+                        .saturating_add(i128::from(oc).saturating_mul(exact_shift));
+                    for t in obj_terms {
+                        let other = t.column.slot();
+                        if other == col
+                            || !self.scores.is_movable(other)
+                            || self
+                                .scores
+                                .touches_ind_or_card
+                                .get(other)
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        if let Some(o_shift) = self.scores.landings.get(other).copied().flatten() {
+                            let w = i128::from(cut.weight);
+                            let viol_b = cut.violation_at(cut.act);
+                            let viol_a = cut.violation_at(after_cut);
+                            let moved_b = cut
+                                .act
+                                .saturating_add(i128::from(t.coeff).saturating_mul(o_shift));
+                            let moved_a = after_cut
+                                .saturating_add(i128::from(t.coeff).saturating_mul(o_shift));
+                            let s_b = w.saturating_mul(
+                                i128::try_from(viol_b).unwrap_or(0)
+                                    - i128::try_from(cut.violation_at(moved_b)).unwrap_or(0),
+                            );
+                            let s_a = w.saturating_mul(
+                                i128::try_from(viol_a).unwrap_or(0)
+                                    - i128::try_from(cut.violation_at(moved_a)).unwrap_or(0),
+                            );
+                            self.scores.add_score(other, s_a.saturating_sub(s_b));
+                        }
+                    }
+                }
+                cut.act = cut
+                    .act
+                    .saturating_add(i128::from(oc).saturating_mul(exact_shift));
+            }
+        }
+
+        if let Some(slot_ref) = self.vals.get_mut(col) {
+            *slot_ref = new_val;
+        }
+        self.inc
+            .update_column(self.km, col, cur_val, new_val, &self.vals, frame);
+
+        // Reland neighboring columns touched via native indicator/cardinality rows so their scores stay exact.
+        if !self.km.indicators().is_empty() || !self.km.cardinalities().is_empty() {
+            let mut ind_card_neighbors = Vec::new();
+            for &ind_slot in self.km.literal_indicator_slots(col_id) {
+                gather_ind_neighbors(
+                    self.km,
+                    ind_slot,
+                    col,
+                    &self.scores,
+                    &mut ind_card_neighbors,
+                );
+            }
+            for entry in self.km.col_indicator_payload_entries(col_id) {
+                gather_ind_neighbors(
+                    self.km,
+                    entry.row_slot,
+                    col,
+                    &self.scores,
+                    &mut ind_card_neighbors,
+                );
+            }
+            for &card_slot in self.km.col_cardinality_slots(col_id) {
+                for cid in self.km.cardinality_columns(card_slot) {
+                    let other = cid.slot();
+                    if other != col
+                        && self.scores.is_movable(other)
+                        && !ind_card_neighbors.contains(&other)
+                    {
+                        ind_card_neighbors.push(other);
+                    }
+                }
+            }
+            for n_col in ind_card_neighbors {
+                if !frame.is_expired() {
+                    let rel_w = self.reland_col(n_col);
+                    work = work.saturating_add(rel_w);
+                }
+            }
+        }
+
+        work = work.saturating_add(self.reland_col(col));
+        frame.record(clock::CounterFamily::Polish, work.max(1));
+        true
+    }
+
+    fn bump_violated_weights(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        let viol_lin_len = self.inc.violated_linear_rows().len();
+        let mut hit_cap = false;
+
+        for idx in 0..viol_lin_len {
+            let Some(&r) = self.inc.violated_linear_rows().get(idx) else {
+                continue;
+            };
+            if let Some(w) = self.lin_weights.get_mut(r) {
+                *w = w.saturating_add(1);
+                if *w >= JUMP_WEIGHT_CAP {
+                    hit_cap = true;
+                }
+            }
+        }
+        if let Some(ref mut cut) = self.cutoff
+            && cut.is_violated()
+        {
+            cut.weight = cut.weight.saturating_add(1);
+            if cut.weight >= JUMP_WEIGHT_CAP {
+                hit_cap = true;
+            }
+        }
+
+        if hit_cap {
+            for w in &mut self.lin_weights {
+                *w = (*w / 2).max(1);
+            }
+            if let Some(ref mut cut) = self.cutoff {
+                cut.weight = (cut.weight / 2).max(1);
+            }
+            let mut work = 0_u64;
+            for c in 0..self.km.num_cols() {
+                if frame.is_expired() {
+                    break;
+                }
+                if self.scores.is_movable(c) {
+                    work = work.saturating_add(self.reland_col(c));
+                }
+            }
+            frame.record(clock::CounterFamily::Polish, work.max(1));
+            return;
+        }
+
+        let mut work = u64::try_from(viol_lin_len).unwrap_or(1);
+        for idx in 0..viol_lin_len {
+            let Some(&r) = self.inc.violated_linear_rows().get(idx) else {
+                continue;
+            };
+            let Some(act) = self.inc.linear_activity(r) else {
+                continue;
+            };
+            let terms = self.km.linear_terms(r);
+            if terms.len() > JUMP_DENSE_ROW_SKIP {
+                continue;
+            }
+            let range = self.inc.linear_range(r);
+            for term in terms {
+                let other = term.column.slot();
+                if !self.scores.is_movable(other) {
+                    continue;
+                }
+                if let Some(o_shift) = self.scores.landings.get(other).copied().flatten() {
+                    let ds = linear_row_saving(range, 1, act, term.coeff, o_shift);
+                    self.scores.add_score(other, ds);
+                }
+            }
+            work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(1));
+        }
+        frame.record(clock::CounterFamily::Polish, work.max(1));
+    }
+
+    fn escape_broken_row(
+        &mut self,
+        rng: &mut clock::DeterministicRng,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
+        let lin_len = self.inc.violated_linear_rows().len();
+        let ind_len = self.inc.violated_indicator_rows().len();
+        let card_len = self.inc.violated_cardinality_rows().len();
+        let cut_broken = usize::from(self.cutoff.is_some_and(CutoffRow::is_violated));
+        let total = lin_len
+            .saturating_add(ind_len)
+            .saturating_add(card_len)
+            .saturating_add(cut_broken);
+        if total == 0 {
+            return false;
+        }
+
+        let draw = usize::try_from(rng.next_u64() % (total as u64)).unwrap_or(0);
+        let mut row_cols: Vec<usize> = Vec::new();
+
+        if draw < lin_len {
+            if let Some(&r) = self.inc.violated_linear_rows().get(draw) {
+                for term in self.km.linear_terms(r) {
+                    let c = term.column.slot();
+                    if self.scores.is_movable(c) && !row_cols.contains(&c) {
+                        row_cols.push(c);
+                        if row_cols.len() >= 64 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if draw < lin_len + ind_len {
+            if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
+                && let Some(ind) = self.km.indicators().get(ind_slot)
+            {
+                let lc = ind.literal.slot();
+                if self.scores.is_movable(lc) {
+                    row_cols.push(lc);
+                }
+                for term in self.km.indicator_terms(ind_slot) {
+                    let c = term.column.slot();
+                    if self.scores.is_movable(c) && !row_cols.contains(&c) {
+                        row_cols.push(c);
+                    }
+                }
+            }
+        } else if draw < lin_len + ind_len + card_len {
+            if let Some(&card_slot) = self
+                .inc
+                .violated_cardinality_rows()
+                .get(draw - lin_len - ind_len)
+            {
+                for cid in self.km.cardinality_columns(card_slot) {
+                    let c = cid.slot();
+                    if self.scores.is_movable(c) && !row_cols.contains(&c) {
+                        row_cols.push(c);
+                    }
+                }
+            }
+        } else {
+            for t in self.km.level_terms(0) {
+                let c = t.column.slot();
+                if self.scores.is_movable(c) && !row_cols.contains(&c) {
+                    row_cols.push(c);
+                    if row_cols.len() >= 32 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut best: Option<(i128, usize)> = None;
+        let mut rel_work = 0_u64;
+        for c in row_cols {
+            if frame.is_expired() {
+                break;
+            }
+            rel_work = rel_work.saturating_add(self.reland_col(c));
+            if self.scores.landings.get(c).copied().flatten().is_some() {
+                let s = self.scores.scores.get(c).copied().unwrap_or(0);
+                if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
+                    best = Some((s, c));
+                }
+            }
+        }
+        frame.record(clock::CounterFamily::Polish, rel_work.max(1));
+
+        match best {
+            Some((_, chosen)) => self.apply_jump_move(chosen, frame),
+            None => false,
+        }
+    }
+
+    fn try_two_opt_escape(&mut self, max_pairs: usize, frame: &mut clock::ClockFrame<'_>) -> bool {
+        if self.eq_zeros.is_none() {
+            self.eq_zeros = Some(collect_eq_zeros(self.km, &self.vals, &self.inc, frame));
+        }
+        let Some(eq_zeros) = self.eq_zeros.as_deref() else {
+            return false;
+        };
+        if eq_zeros.is_empty() {
+            return false;
+        }
+        let mut checked = 0_usize;
+        for info in eq_zeros {
+            let _ = info.row;
+            for i in 0..info.count {
+                let Some((c_a, a_coeff)) = info.zero_cols.get(i).copied().flatten() else {
+                    continue;
+                };
+                for j in (i + 1)..info.count {
+                    if checked >= max_pairs || frame.is_expired() {
+                        return false;
+                    }
+                    let Some((c_b, b_coeff)) = info.zero_cols.get(j).copied().flatten() else {
+                        continue;
+                    };
+                    if a_coeff != b_coeff && a_coeff != -b_coeff {
+                        continue;
+                    }
+                    checked += 1;
+                    frame.record(clock::CounterFamily::Polish, 2);
+
+                    let old_a = self.vals.get(c_a).copied().unwrap_or(0);
+                    let old_b = self.vals.get(c_b).copied().unwrap_or(0);
+                    let new_a = old_a.saturating_add(1);
+                    let step_b = if a_coeff == b_coeff { -1_i64 } else { 1_i64 };
+                    let new_b = old_b.saturating_add(step_b);
+                    let ok_a = self
+                        .boxes
+                        .get(c_a)
+                        .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_a));
+                    let ok_b = self
+                        .boxes
+                        .get(c_b)
+                        .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_b));
+                    if !ok_a || !ok_b {
+                        continue;
+                    }
+
+                    let dv_a = self.inc.delta_weighted_violation(
+                        self.km,
+                        c_a,
+                        old_a,
+                        new_a,
+                        &self.lin_weights,
+                    );
+                    if let Some(sa) = self.vals.get_mut(c_a) {
+                        *sa = new_a;
+                    }
+                    self.inc
+                        .update_column(self.km, c_a, old_a, new_a, &self.vals, frame);
+                    let dv_b = self.inc.delta_weighted_violation(
+                        self.km,
+                        c_b,
+                        old_b,
+                        new_b,
+                        &self.lin_weights,
+                    );
+                    let do_a = row_eval::IncrementalRows::delta_objective(
+                        self.obj_coeffs,
+                        c_a,
+                        old_a,
+                        new_a,
+                    );
+                    let do_b = row_eval::IncrementalRows::delta_objective(
+                        self.obj_coeffs,
+                        c_b,
+                        old_b,
+                        new_b,
+                    );
+
+                    if dv_a + dv_b < 0 || (dv_a + dv_b == 0 && do_a + do_b < 0) {
+                        if let Some(sb) = self.vals.get_mut(c_b) {
+                            *sb = new_b;
+                        }
+                        self.inc
+                            .update_column(self.km, c_b, old_b, new_b, &self.vals, frame);
+                        if let Some(ref mut cut) = self.cutoff {
+                            let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
+                            let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
+                            cut.act = cut.act.saturating_add(i128::from(oc_a)).saturating_add(
+                                i128::from(oc_b).saturating_mul(i128::from(step_b)),
+                            );
+                        }
+                        let _ = self.reland_col(c_a);
+                        let _ = self.reland_col(c_b);
+                        return true;
+                    }
+
+                    if let Some(sa) = self.vals.get_mut(c_a) {
+                        *sa = old_a;
+                    }
+                    self.inc
+                        .update_column(self.km, c_a, new_a, old_a, &self.vals, frame);
+                }
+            }
+        }
+
+        false
+    }
+
+    fn polish_feasible_objective(
+        &mut self,
+        cancel: Option<&clock::CancelToken>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) {
+        if self.inc.total_violated() != 0 {
+            return;
+        }
+        let unit_weights = vec![1_u64; self.km.num_linear()];
+        for _pass in 0..2 {
+            let mut improved = false;
+            for col in 0..self.km.num_cols() {
+                if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+                    return;
+                }
+                if !self.scores.is_movable(col) {
+                    continue;
+                }
+                let cost = self.obj_coeffs.get(col).copied().unwrap_or(0);
+                if cost == 0 {
+                    continue;
+                }
+                let Some(spec) = self.km.columns().get(col) else {
+                    continue;
+                };
+                if self
+                    .km
+                    .col_linear_entries(spec.id)
+                    .iter()
+                    .any(|e| self.inc.linear_activity(e.row_slot).is_none())
+                {
+                    continue;
+                }
+                let Some(cbox) = self.boxes.get(col) else {
+                    continue;
+                };
+                let (blo, bhi) = verify::box_bounds_i64(cbox);
+                let cur = self.vals.get(col).copied().unwrap_or(blo);
+                let extreme = if cost > 0 { blo } else { bhi };
+                let step = if cost > 0 {
+                    cur.saturating_sub(1).clamp(blo, bhi)
+                } else {
+                    cur.saturating_add(1).clamp(blo, bhi)
+                };
+                for cand in [extreme, step] {
+                    if cand == cur {
+                        continue;
+                    }
+                    let dv =
+                        self.inc
+                            .delta_weighted_violation(self.km, col, cur, cand, &unit_weights);
+                    let deg = u64::try_from(self.km.col_linear_entries(spec.id).len()).unwrap_or(1);
+                    frame.record(clock::CounterFamily::Polish, deg.max(1));
+                    if dv == 0 {
+                        if let Some(slot_ref) = self.vals.get_mut(col) {
+                            *slot_ref = cand;
+                        }
+                        self.inc
+                            .update_column(self.km, col, cur, cand, &self.vals, frame);
+                        improved = true;
+                        break;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+}
+
+fn gather_ind_neighbors(
+    km: &model::Model,
+    ind_slot: usize,
+    exclude_col: usize,
+    scores: &JumpScores,
+    out: &mut Vec<usize>,
+) {
+    if let Some(ind) = km.indicators().get(ind_slot) {
+        let lc = ind.literal.slot();
+        if lc != exclude_col && scores.is_movable(lc) && !out.contains(&lc) {
+            out.push(lc);
+        }
+        for t in km.indicator_terms(ind_slot) {
+            let c = t.column.slot();
+            if c != exclude_col && scores.is_movable(c) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+}
+
+fn choose_best_seed(
+    km: &model::Model,
+    st: &structure::Structure,
+    boxes: &[trail::ColBox],
+    obj_coeffs: &[i64],
+    relaxed: &[f64],
+    has_relaxation: bool,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Vec<i64> {
+    let ncols = km.num_cols();
+    let mut seed_primary = Vec::with_capacity(ncols);
+    let mut seed_zero = Vec::with_capacity(ncols);
+    let mut seed_cost = Vec::with_capacity(ncols);
+
+    for (c, spec) in km.columns().iter().enumerate() {
+        let Some(cbox) = boxes.get(c) else {
+            seed_primary.push(0);
+            seed_zero.push(0);
+            seed_cost.push(0);
+            continue;
+        };
+        let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);
+        let p_val = if has_relaxation {
+            let rx = relaxed.get(c).copied().unwrap_or(0.0);
+            verify::round_f64_in_box(spec.lower, spec.upper, rx)
+        } else {
+            verify::initial_integer_seed_in_box(cbox, obj_c, st.locks.get(spec.id))
+        };
+        let z_val = verify::clamp_i64_to_box(spec.lower, spec.upper, 0);
+        let c_raw = if obj_c > 0 {
+            spec.lower.finite().unwrap_or(z_val)
+        } else if obj_c < 0 {
+            spec.upper.finite().unwrap_or(z_val)
+        } else {
+            z_val
+        };
+        let c_val = verify::clamp_i64_to_box(spec.lower, spec.upper, c_raw);
+
+        seed_primary.push(p_val);
+        seed_zero.push(z_val);
+        seed_cost.push(c_val);
+    }
+
+    if seed_primary == seed_zero && seed_zero == seed_cost {
+        return seed_primary;
+    }
+
+    let cols = km.columns();
+    let mut viols = [0_usize; 3];
+    let mut scanned_terms = 0_usize;
+
+    for (r, row) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            return seed_primary;
+        }
+        let terms = km.linear_terms(r);
+        scanned_terms = scanned_terms.saturating_add(terms.len());
+        let mut acts = [0_i128; 3];
+        let mut cont_min: Option<i128> = Some(0);
+        let mut cont_max: Option<i128> = Some(0);
+        let mut ovf = [false; 3];
+
+        for term in terms {
+            if term.coeff == 0 {
+                continue;
+            }
+            let slot = term.column.slot();
+            let Some(spec) = cols.get(slot) else {
+                continue;
+            };
+            let c = i128::from(term.coeff);
+            if spec.integrality == problem::column::Integrality::Integer {
+                let vs = [
+                    seed_primary.get(slot).copied().unwrap_or(0),
+                    seed_zero.get(slot).copied().unwrap_or(0),
+                    seed_cost.get(slot).copied().unwrap_or(0),
+                ];
+                for ((act_ref, ovf_ref), v) in acts.iter_mut().zip(ovf.iter_mut()).zip(vs) {
+                    if !*ovf_ref {
+                        if let Some(p) = c.checked_mul(i128::from(v))
+                            && let Some(next) = act_ref.checked_add(p)
+                        {
+                            *act_ref = next;
+                        } else {
+                            *ovf_ref = true;
+                        }
+                    }
+                }
+            } else {
+                let ep = |b: domain::Endpoint| match b {
+                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
+                    domain::Endpoint::Free => None,
+                };
+                let (t_lo, t_hi) = if c > 0 {
+                    (ep(spec.lower), ep(spec.upper))
+                } else {
+                    (ep(spec.upper), ep(spec.lower))
+                };
+                cont_min = match (cont_min, t_lo) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+                cont_max = match (cont_max, t_hi) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+            }
+        }
+
+        let (lo, hi) = row.range.bounds();
+        let eff_lo = match (lo, cont_max) {
+            (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
+            _ => None,
+        };
+        let eff_hi = match (hi, cont_min) {
+            (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
+            _ => None,
+        };
+        for ((v_count, act), is_ovf) in viols.iter_mut().zip(acts).zip(ovf) {
+            if is_ovf || row_eval::range_exact_violation_i128((eff_lo, eff_hi), act) > 0 {
+                *v_count = v_count.saturating_add(1);
+            }
+        }
+    }
+
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(scanned_terms.div_ceil(8).max(1)).unwrap_or(1),
+    );
+
+    let obj_p = evaluate_i64_obj(obj_coeffs, &seed_primary);
+    let obj_z = evaluate_i64_obj(obj_coeffs, &seed_zero);
+    let obj_c = evaluate_i64_obj(obj_coeffs, &seed_cost);
+
+    let candidates = [
+        (viols[0], usize::from(!has_relaxation), obj_p, seed_primary),
+        (viols[1], 0_usize, obj_z, seed_zero),
+        (viols[2], 1_usize, obj_c, seed_cost),
+    ];
+    candidates
+        .into_iter()
+        .min_by_key(|&(v, pref, o, _)| (v, pref, o))
+        .map_or_else(Vec::new, |(_, _, _, s)| s)
 }
 
 fn collect_eq_zeros(
@@ -80,10 +1274,7 @@ fn collect_eq_zeros(
         let Some(rhs) = r_lo else {
             continue;
         };
-        if r_hi != Some(rhs) {
-            continue;
-        }
-        if inc.linear_row_violation(r) != 0 {
+        if r_hi != Some(rhs) || inc.linear_row_violation(r) != 0 {
             continue;
         }
         let mut info = EqZeroInfo {
@@ -91,8 +1282,12 @@ fn collect_eq_zeros(
             zero_cols: [None; 4],
             count: 0,
         };
-        for term in km.linear_terms(r) {
-            frame.record(clock::CounterFamily::Scan, 1);
+        let terms = km.linear_terms(r);
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+        for term in terms {
             let c = term.column.slot();
             let Some(spec) = cols.get(c) else {
                 continue;
@@ -100,8 +1295,7 @@ fn collect_eq_zeros(
             if spec.integrality != problem::column::Integrality::Integer || term.coeff == 0 {
                 continue;
             }
-            let cur = vals.get(c).copied().unwrap_or(0);
-            if cur == 0 && info.count < 4 {
+            if vals.get(c).copied().unwrap_or(0) == 0 && info.count < 4 {
                 if let Some(slot) = info.zero_cols.get_mut(info.count) {
                     *slot = Some((c, term.coeff));
                 }
@@ -116,87 +1310,9 @@ fn collect_eq_zeros(
     infos
 }
 
-fn compute_jump_landing(
-    km: &model::Model,
-    col: usize,
-    cur_val: i64,
-    cbox: &trail::ColBox,
-    inc: &row_eval::IncrementalRows,
-    eq_zeros: &[EqZeroInfo],
-) -> Vec<i64> {
-    let mut cands = Vec::with_capacity(8);
-    let Some(spec) = km.columns().get(col) else {
-        return cands;
-    };
-    let (blo, bhi) = verify::box_bounds_i64(cbox);
-
-    for raw in [
-        blo,
-        bhi,
-        cur_val.saturating_sub(1),
-        cur_val.saturating_add(1),
-        0,
-    ] {
-        let v = verify::clamp_i64_to_box(cbox.lower, cbox.upper, raw);
-        if v != cur_val && !cands.contains(&v) {
-            cands.push(v);
-        }
-    }
-
-    for entry in km.col_linear_entries(spec.id) {
-        let Some(row) = km.linear_rows().get(entry.row_slot) else {
-            continue;
-        };
-        let Some(act) = inc.linear_activity(entry.row_slot) else {
-            continue;
-        };
-        let a = i128::from(entry.coeff);
-        if a == 0 {
-            continue;
-        }
-        let (r_lo, r_hi) = row.range.bounds();
-        for rhs in [r_lo, r_hi].into_iter().flatten() {
-            let diff = i128::from(rhs) - act;
-            let q = diff.div_euclid(a);
-            for step in [q, q + 1, q - 1] {
-                if let Ok(step_i64) = i64::try_from(step) {
-                    let next_v = verify::clamp_i64_to_box(
-                        cbox.lower,
-                        cbox.upper,
-                        cur_val.saturating_add(step_i64),
-                    );
-                    if next_v != cur_val && !cands.contains(&next_v) {
-                        cands.push(next_v);
-                    }
-                }
-            }
-        }
-        if cands.len() >= 10 {
-            break;
-        }
-    }
-
-    // Add unit balance targets whenever `col` sits as an active zero inside a tight equality row.
-    for info in eq_zeros {
-        for &(zc, _coeff) in info.zero_cols.iter().take(info.count).flatten() {
-            if zc == col {
-                let target = verify::clamp_i64_to_box(
-                    cbox.lower,
-                    cbox.upper,
-                    if cur_val == 0 { 1 } else { 0 },
-                );
-                if target != cur_val && !cands.contains(&target) {
-                    cands.push(target);
-                }
-            }
-        }
-    }
-
-    cands
-}
-
 /// Runs weighted-violation WalkSAT (`FeasibilityJump` / `CutoffJump`) with
-/// breakout weights and coupled equality two-opt swaps inside `clock`'s budget.
+/// incremental piecewise-linear jump scoring, breakout weights, and equality
+/// two-opt escapes inside `clock`'s budget.
 pub fn run_walk_sat(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
@@ -245,168 +1361,216 @@ pub fn run_walk_sat(
         .collect();
 
     let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-    let mut vals = Vec::with_capacity(ncols);
-    for (c, spec) in km.columns().iter().enumerate() {
-        if frame.is_expired() {
-            let _ = frame.finish();
-            return Ok(None);
-        }
-        frame.record(clock::CounterFamily::Setup, 1);
-        let rx = relaxed.get(c).copied().unwrap_or(0.0);
-        let seed = if relaxation.is_some() {
-            verify::round_f64_in_box(spec.lower, spec.upper, rx)
-        } else {
-            let Some(cbox) = boxes.get(c) else {
-                vals.push(0);
-                continue;
-            };
-            verify::initial_integer_seed_in_box(
-                cbox,
-                obj_coeffs.get(c).copied().unwrap_or(0),
-                st.locks.get(spec.id),
-            )
-        };
-        vals.push(seed);
-    }
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+    );
+    let vals = choose_best_seed(
+        km,
+        st,
+        &boxes,
+        &obj_coeffs,
+        &relaxed,
+        relaxation.is_some(),
+        &mut frame,
+    );
 
-    let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame) else {
+    let Some(inc) = row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+    else {
         let _ = frame.finish();
         return Ok(None);
     };
 
-    let eq_zeros = collect_eq_zeros(km, &vals, &inc, &mut frame);
-    let mut lin_weights = vec![1_u64; km.num_linear()];
+    let lin_weights = vec![1_u64; km.num_linear()];
+    let cutoff = match mode {
+        WalkSatMode::Feasibility => None,
+        WalkSatMode::Cutoff { target_objective } => {
+            Some(CutoffRow::new(target_objective, &obj_coeffs, &vals))
+        }
+    };
+
+    let mut scores = JumpScores::new(km, &boxes);
+    let init_view = ScoreView {
+        km,
+        inc: &inc,
+        lin_weights: &lin_weights,
+        obj_coeffs: &obj_coeffs,
+        cutoff,
+    };
+    let mut init_work = 0_u64;
+    for c in 0..ncols {
+        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        if scores.is_movable(c)
+            && let Some(cbox) = boxes.get(c)
+        {
+            let cur_v = vals.get(c).copied().unwrap_or(0);
+            init_work = init_work.saturating_add(scores.reland(&init_view, c, cur_v, cbox));
+        }
+    }
+    frame.record(clock::CounterFamily::Polish, init_work.max(1));
+
+    let mut state = WalkSatState {
+        km,
+        boxes: &boxes,
+        obj_coeffs: &obj_coeffs,
+        vals,
+        inc,
+        lin_weights,
+        cutoff,
+        scores,
+        eq_zeros: None,
+    };
+
     let mut rng = clock::DeterministicRng::new(
         0x5761_6c6b_5341_5401_u64 ^ u64::try_from(ncols).unwrap_or(0),
         0,
         0,
         frame.clock_mut().worker(),
     );
-    let max_steps = ncols
-        .saturating_mul(cfg.step_multiplier.max(1))
-        .clamp(64, 16_384);
-    let mut best_feasible: Option<Vec<i64>> = if inc.is_all_satisfied() {
-        Some(vals.clone())
-    } else {
-        None
-    };
-    let mut best_feasible_obj = evaluate_i64_obj(&obj_coeffs, &vals);
-    let mut stall_steps = 0_usize;
 
-    for _step in 0..max_steps {
+    let mut best_feasible: Option<Vec<i64>> = None;
+    let mut best_feasible_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
+    if state.total_violated() == 0 {
+        state.polish_feasible_objective(cancel, &mut frame);
+        best_feasible_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
+        best_feasible = Some(state.vals.clone());
+    }
+
+    let idle_limit_sub_ticks = policy::DetBudget::from_ticks(JUMP_IDLE_TICKS).sub_ticks();
+    let mut reference_penalty = state.weighted_penalty();
+    let mut last_progress_sub_ticks = frame.elapsed_sub_ticks();
+    let mut stall_steps = 0_usize;
+    let max_iters = ncols
+        .saturating_mul(cfg.step_multiplier.max(1))
+        .max(64)
+        .saturating_mul(32);
+
+    for _iter in 0..max_iters {
+        if best_feasible.is_some() && matches!(mode, WalkSatMode::Feasibility) {
+            break;
+        }
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        if inc.is_all_satisfied() {
-            let cur_obj = evaluate_i64_obj(&obj_coeffs, &vals);
+        if state.total_violated() == 0 {
+            if matches!(mode, WalkSatMode::Feasibility) {
+                state.polish_feasible_objective(cancel, &mut frame);
+            }
+            let cur_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
             if best_feasible.is_none() || cur_obj < best_feasible_obj {
                 best_feasible_obj = cur_obj;
-                best_feasible = Some(vals.clone());
+                best_feasible = Some(state.vals.clone());
             }
             if matches!(mode, WalkSatMode::Feasibility) {
                 break;
             }
         }
+        if frame
+            .elapsed_sub_ticks()
+            .saturating_sub(last_progress_sub_ticks)
+            >= idle_limit_sub_ticks
+        {
+            break;
+        }
 
-        let cand_cols = gather_candidate_columns(km, &inc, &obj_coeffs, mode, &mut rng);
-        if cand_cols.is_empty() {
+        let good_len = state.scores.good_cols.len();
+        let use_noise = (rng.next_u64() % 1_000) < u64::from(cfg.noise_per_mille);
+        if good_len > 0 && !use_noise {
+            let mut best_pick: Option<(i128, usize)> = None;
+            if good_len <= JUMP_SAMPLE_SIZE {
+                for &c in &state.scores.good_cols {
+                    let s = state.scores.scores.get(c).copied().unwrap_or(0);
+                    if best_pick.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
+                        best_pick = Some((s, c));
+                    }
+                }
+            } else {
+                for _ in 0..JUMP_SAMPLE_SIZE {
+                    let pick = usize::try_from(rng.next_bounded(good_len as u64)).unwrap_or(0);
+                    if let Some(&c) = state.scores.good_cols.get(pick) {
+                        let s = state.scores.scores.get(c).copied().unwrap_or(0);
+                        if best_pick.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
+                            best_pick = Some((s, c));
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, chosen)) = best_pick {
+                let rel_w = state.reland_col(chosen);
+                frame.record(clock::CounterFamily::Polish, rel_w);
+                if state.scores.scores.get(chosen).copied().unwrap_or(0) > 0
+                    && state.apply_jump_move(chosen, &mut frame)
+                {
+                    stall_steps = 0;
+                    let new_p = state.weighted_penalty();
+                    if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
+                        reference_penalty = new_p;
+                        last_progress_sub_ticks = frame.elapsed_sub_ticks();
+                    }
+                    continue;
+                }
+            }
+        }
+
+        state.bump_violated_weights(&mut frame);
+        let moved = state.escape_broken_row(&mut rng, &mut frame);
+        if moved {
+            stall_steps = 0;
+            let new_p = state.weighted_penalty();
+            if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
+                reference_penalty = new_p;
+                last_progress_sub_ticks = frame.elapsed_sub_ticks();
+            }
+        } else {
+            stall_steps = stall_steps.saturating_add(1);
+            if stall_steps >= cfg.breakout_patience
+                && state.try_two_opt_escape(cfg.max_eq_two_opt_pairs, &mut frame)
+            {
+                stall_steps = 0;
+                let new_p = state.weighted_penalty();
+                if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
+                    reference_penalty = new_p;
+                    last_progress_sub_ticks = frame.elapsed_sub_ticks();
+                }
+            }
+        }
+    }
+
+    if state.total_violated() == 0 && best_feasible.is_none() {
+        best_feasible = Some(state.vals.clone());
+    }
+
+    let final_vals = if let Some(feasible) = best_feasible {
+        let _ = frame.finish();
+        feasible
+    } else {
+        let mut fallback = state.vals;
+        if !frame.is_expired() {
             let _ = interval_sweep::sweep_in_place(
                 km,
                 &boxes,
-                &mut vals,
-                &mut inc,
+                &mut fallback,
+                &mut state.inc,
                 &obj_coeffs,
                 1,
                 &mut frame,
             );
-            break;
         }
-
-        let cur_obj = evaluate_i64_obj(&obj_coeffs, &vals);
-        let obj_penalty_weight = match mode {
-            WalkSatMode::Feasibility => 0_i128,
-            WalkSatMode::Cutoff { target_objective } => {
-                if cur_obj > i128::from(target_objective) {
-                    2
-                } else {
-                    1
-                }
-            }
-        };
-
-        let mut best_move: Option<(i128, usize, i64)> = None;
-        let use_noise = (rng.next_u64() % 1_000) < u64::from(cfg.noise_per_mille);
-
-        for &col in &cand_cols {
-            if frame.is_expired() {
-                break;
-            }
-            frame.record(clock::CounterFamily::Polish, 1);
-            let Some(cbox) = boxes.get(col) else {
-                continue;
-            };
-            let cur_v = vals.get(col).copied().unwrap_or(0);
-            let landings = compute_jump_landing(km, col, cur_v, cbox, &inc, &eq_zeros);
-            for next_v in landings {
-                let dv = inc.delta_weighted_violation(km, col, cur_v, next_v, &lin_weights);
-                let do_cost =
-                    row_eval::IncrementalRows::delta_objective(&obj_coeffs, col, cur_v, next_v);
-                let total_score = dv
-                    .saturating_mul(16)
-                    .saturating_add(obj_penalty_weight * do_cost);
-                if best_move.is_none_or(|(bs, _, _)| total_score < bs) {
-                    best_move = Some((total_score, col, next_v));
-                }
-                if use_noise && dv <= 0 {
-                    best_move = Some((total_score, col, next_v));
-                    break;
-                }
-            }
-        }
-
-        let took_move = if let Some((score, col, next_v)) = best_move
-            && (score < 0 || use_noise || stall_steps >= cfg.breakout_patience)
-        {
-            let old_v = vals.get(col).copied().unwrap_or(0);
-            if let Some(slot_ref) = vals.get_mut(col) {
-                *slot_ref = next_v;
-            }
-            inc.update_column(km, col, old_v, next_v, &vals, &mut frame);
-            score < 0
+        let expired = frame.is_expired();
+        let _ = frame.finish();
+        let all_sat =
+            state.inc.total_violated() == 0 && !state.cutoff.is_some_and(CutoffRow::is_violated);
+        let try_partial =
+            !expired && verify::has_continuous_columns(km) && state.inc.total_violated() <= 32;
+        if all_sat || try_partial {
+            fallback
         } else {
-            let mut ctx = TwoOptContext {
-                boxes: &boxes,
-                eq_zeros: &eq_zeros,
-                lin_weights: &lin_weights,
-                obj_coeffs: &obj_coeffs,
-                max_pairs: cfg.max_eq_two_opt_pairs,
-                vals: &mut vals,
-                inc: &mut inc,
-            };
-            try_coupled_eq_two_opt(km, &mut ctx, &mut frame)
-        };
-
-        if took_move {
-            stall_steps = 0;
-        } else {
-            stall_steps = stall_steps.saturating_add(1);
-            if stall_steps >= cfg.breakout_patience {
-                for &r in inc.violated_linear_rows() {
-                    if let Some(w) = lin_weights.get_mut(r) {
-                        *w = (*w).saturating_add(1).min(1_000_000);
-                    }
-                }
-                stall_steps = 0;
-            }
+            return Ok(None);
         }
-    }
-
-    let final_vals = best_feasible.unwrap_or(vals);
-    let expired = frame.is_expired();
-    let _ = frame.finish();
-    if expired {
-        return Ok(None);
-    }
+    };
 
     verify::complete_and_verify_i64(
         km,
@@ -427,181 +1591,11 @@ fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {
         .sum()
 }
 
-fn gather_candidate_columns(
-    km: &model::Model,
-    inc: &row_eval::IncrementalRows,
-    obj_coeffs: &[i64],
-    mode: WalkSatMode,
-    rng: &mut clock::DeterministicRng,
-) -> Vec<usize> {
-    let mut cols = Vec::new();
-    let model_cols = km.columns();
-
-    let viol_lin = inc.violated_linear_rows();
-    if !viol_lin.is_empty() {
-        let pick = usize::try_from(rng.next_u64()).unwrap_or(0) % viol_lin.len();
-        if let Some(&r) = viol_lin.get(pick) {
-            for t in km.linear_terms(r) {
-                let c = t.column.slot();
-                if model_cols
-                    .get(c)
-                    .is_some_and(|s| s.integrality == problem::column::Integrality::Integer)
-                    && !cols.contains(&c)
-                {
-                    cols.push(c);
-                }
-            }
-        }
-    }
-
-    let viol_ind = inc.violated_indicator_rows();
-    if !viol_ind.is_empty() {
-        let pick = usize::try_from(rng.next_u64()).unwrap_or(0) % viol_ind.len();
-        if let Some(&ind_slot) = viol_ind.get(pick)
-            && let Some(ind) = km.indicators().get(ind_slot)
-        {
-            let c = ind.literal.slot();
-            if !cols.contains(&c) {
-                cols.push(c);
-            }
-            for t in km.indicator_terms(ind_slot) {
-                let pc = t.column.slot();
-                if model_cols
-                    .get(pc)
-                    .is_some_and(|s| s.integrality == problem::column::Integrality::Integer)
-                    && !cols.contains(&pc)
-                {
-                    cols.push(pc);
-                }
-            }
-        }
-    }
-
-    let viol_cards = inc.violated_cardinality_rows();
-    if !viol_cards.is_empty() {
-        let pick = usize::try_from(rng.next_u64()).unwrap_or(0) % viol_cards.len();
-        if let Some(&card_slot) = viol_cards.get(pick) {
-            for col_id in km.cardinality_columns(card_slot) {
-                let c = col_id.slot();
-                if !cols.contains(&c) {
-                    cols.push(c);
-                }
-            }
-        }
-    }
-
-    if cols.is_empty() && matches!(mode, WalkSatMode::Cutoff { .. }) {
-        for (c, spec) in model_cols.iter().enumerate() {
-            if spec.integrality == problem::column::Integrality::Integer
-                && obj_coeffs.get(c).copied().unwrap_or(0) != 0
-            {
-                cols.push(c);
-                if cols.len() >= 16 {
-                    break;
-                }
-            }
-        }
-    }
-
-    cols
-}
-
-struct TwoOptContext<'a> {
-    boxes: &'a [trail::ColBox],
-    eq_zeros: &'a [EqZeroInfo],
-    lin_weights: &'a [u64],
-    obj_coeffs: &'a [i64],
-    max_pairs: usize,
-    vals: &'a mut [i64],
-    inc: &'a mut row_eval::IncrementalRows,
-}
-
-fn try_coupled_eq_two_opt(
-    km: &model::Model,
-    ctx: &mut TwoOptContext<'_>,
-    frame: &mut clock::ClockFrame<'_>,
-) -> bool {
-    let mut checked = 0_usize;
-
-    for info in ctx.eq_zeros {
-        let _ = info.row;
-        for i in 0..info.count {
-            let Some((c_a, a_coeff)) = info.zero_cols.get(i).copied().flatten() else {
-                continue;
-            };
-            for j in (i + 1)..info.count {
-                if checked >= ctx.max_pairs || frame.is_expired() {
-                    return false;
-                }
-                let Some((c_b, b_coeff)) = info.zero_cols.get(j).copied().flatten() else {
-                    continue;
-                };
-                if a_coeff != b_coeff && a_coeff != -b_coeff {
-                    continue;
-                }
-                checked += 1;
-                frame.record(clock::CounterFamily::Polish, 2);
-
-                let (old_a, old_b) = (
-                    ctx.vals.get(c_a).copied().unwrap_or(0),
-                    ctx.vals.get(c_b).copied().unwrap_or(0),
-                );
-                let step_a = 1_i64;
-                let step_b = if a_coeff == b_coeff { -1_i64 } else { 1_i64 };
-                let (new_a, new_b) = (old_a.saturating_add(step_a), old_b.saturating_add(step_b));
-                let ok_a = ctx
-                    .boxes
-                    .get(c_a)
-                    .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_a));
-                let ok_b = ctx
-                    .boxes
-                    .get(c_b)
-                    .is_some_and(|bx| verify::in_endpoint_box_i64(bx.lower, bx.upper, new_b));
-                if !ok_a || !ok_b {
-                    continue;
-                }
-
-                let dv_a = ctx
-                    .inc
-                    .delta_weighted_violation(km, c_a, old_a, new_a, ctx.lin_weights);
-                let do_a =
-                    row_eval::IncrementalRows::delta_objective(ctx.obj_coeffs, c_a, old_a, new_a);
-                if let Some(sa) = ctx.vals.get_mut(c_a) {
-                    *sa = new_a;
-                }
-                ctx.inc
-                    .update_column(km, c_a, old_a, new_a, ctx.vals, frame);
-                let dv_b = ctx
-                    .inc
-                    .delta_weighted_violation(km, c_b, old_b, new_b, ctx.lin_weights);
-                let do_b =
-                    row_eval::IncrementalRows::delta_objective(ctx.obj_coeffs, c_b, old_b, new_b);
-
-                if dv_a + dv_b < 0 || (dv_a + dv_b == 0 && do_a + do_b < 0) {
-                    if let Some(sb) = ctx.vals.get_mut(c_b) {
-                        *sb = new_b;
-                    }
-                    ctx.inc
-                        .update_column(km, c_b, old_b, new_b, ctx.vals, frame);
-                    return true;
-                }
-
-                if let Some(sa) = ctx.vals.get_mut(c_a) {
-                    *sa = old_a;
-                }
-                ctx.inc
-                    .update_column(km, c_a, new_a, old_a, ctx.vals, frame);
-            }
-        }
-    }
-
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
+    use milp_core::{clock, domain, problem};
 
+    use crate::heur::row_eval;
     use crate::kernel::model;
     use crate::policy;
 
@@ -655,5 +1649,86 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         assert!(res.is_some());
+    }
+
+    #[test]
+    fn piecewise_sweep_matches_brute_force_landing_scores() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(-5_i64, 7_i64).expect("x");
+        let y = b.add_integer(0_i64, 4_i64).expect("y");
+        b.add_linear(
+            [(x, 3_i64), (y, 1_i64)],
+            problem::scalar::LinearRange::between(4_i64, 11_i64).expect("rng1"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("r1");
+        b.add_linear(
+            [(x, -2_i64), (y, 2_i64)],
+            problem::scalar::LinearRange::ge(-3_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("r2");
+        b.add_linear(
+            [(x, 5_i64)],
+            problem::scalar::LinearRange::le(17_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("r3");
+        b.add_linear(
+            [(x, -4_i64)],
+            problem::scalar::LinearRange::le(9_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(3)),
+        )
+        .expect("r4");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let weights = [3_u64, 5_u64, 2_u64, 7_u64];
+
+        for x_cur in -5_i64..=7_i64 {
+            for y_cur in 0_i64..=4_i64 {
+                let vals = [x_cur, y_cur];
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+                let inc =
+                    row_eval::IncrementalRows::from_model_widened_continuous(&km, &vals, &mut f)
+                        .expect("inc");
+                let _ = f.finish();
+                let obj = vec![0_i64; 2];
+                let view = super::ScoreView {
+                    km: &km,
+                    inc: &inc,
+                    lin_weights: &weights,
+                    obj_coeffs: &obj,
+                    cutoff: None,
+                };
+                let cbox = crate::kernel::trail::ColBox {
+                    lower: domain::Endpoint::Finite(-5),
+                    upper: domain::Endpoint::Finite(7),
+                    integrality: problem::column::Integrality::Integer,
+                };
+                let (got_shift, got_score) = super::compute_best_jump(&view, 0, x_cur, &cbox);
+                let mut expected: Option<(i128, i128)> = None;
+                for x_cand in -5_i64..=7_i64 {
+                    if x_cand == x_cur {
+                        continue;
+                    }
+                    let shift = i128::from(x_cand) - i128::from(x_cur);
+                    let saving = -inc.delta_weighted_violation(&km, 0, x_cur, x_cand, &weights);
+                    if expected.is_none_or(|(es, et)| {
+                        saving > es
+                            || (saving == es
+                                && (shift.abs() < et.abs()
+                                    || (shift.abs() == et.abs() && shift < et)))
+                    }) {
+                        expected = Some((saving, shift));
+                    }
+                }
+                let (exp_score, exp_shift) = expected.expect("has move");
+                assert_eq!(got_shift, Some(exp_shift), "x={x_cur}, y={y_cur}");
+                assert_eq!(got_score, exp_score, "x={x_cur}, y={y_cur}");
+            }
+        }
     }
 }

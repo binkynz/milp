@@ -34,9 +34,12 @@ pub fn run_rens(
 
     let mut fixed = Vec::new();
     let mut total_ints = 0_usize;
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
 
     for spec in km.columns() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -89,9 +92,12 @@ pub fn run_rins(
 
     let mut fixed = Vec::new();
     let mut total_ints = 0_usize;
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
 
     for (c, spec) in km.columns().iter().enumerate() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -151,9 +157,12 @@ pub fn run_crossover(
 
     let mut fixed = Vec::new();
     let mut total_ints = 0_usize;
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
 
     for (c, spec) in km.columns().iter().enumerate() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -225,9 +234,12 @@ pub fn run_dins(
     let mut fixed = Vec::new();
     let mut hamming_binaries = Vec::new();
     let mut total_ints = 0_usize;
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
 
     for (c, spec) in km.columns().iter().enumerate() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -299,8 +311,11 @@ pub fn run_local_branching(
     }
 
     let mut bin_targets = Vec::new();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
     for (c, spec) in km.columns().iter().enumerate() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if !spec.binary {
             continue;
         }
@@ -353,8 +368,11 @@ pub fn run_proximity(
     }
 
     let mut dist_terms = Vec::new();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+    );
     for (c, spec) in km.columns().iter().enumerate() {
-        clock.record(clock::CounterFamily::Setup, 1);
         if !spec.binary {
             continue;
         }

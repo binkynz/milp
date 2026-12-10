@@ -21,8 +21,8 @@ pub(crate) use self::bounds::RawVarBounds;
 pub use self::bounds::{Bounds, ConstraintRange, IntBounds, RealBounds};
 pub(crate) use self::expr::coerce_coeff;
 pub use self::expr::{
-    ExprTerm, IntoCoeff, IntoLinearExpr, IntoRhs, LinearConstraint, LinearExpr, eq, ge, le, range,
-    sum,
+    CardinalityConstraint, ExprTerm, IndicatorConstraint, IntoCoeff, IntoConstraint,
+    IntoLinearExpr, IntoRhs, LinearConstraint, LinearExpr, Trigger, eq, ge, le, range, sum,
 };
 use crate::outcome::driver;
 use crate::{exact, exec, lazy, lp, options, outcome};
@@ -51,6 +51,18 @@ impl Var {
     #[must_use]
     pub const fn index(self) -> usize {
         self.0 as usize
+    }
+
+    /// Builds a binary activation [`Trigger`] matching `self == 0`.
+    #[must_use]
+    pub const fn is_zero(self) -> Trigger {
+        Trigger::new(self, ActiveOn::Zero)
+    }
+
+    /// Builds a binary activation [`Trigger`] matching `self == 1`.
+    #[must_use]
+    pub const fn is_one(self) -> Trigger {
+        Trigger::new(self, ActiveOn::One)
     }
 }
 
@@ -287,6 +299,10 @@ pub(crate) struct VarSpec {
     pub(crate) name: Option<String>,
 }
 
+#[doc(hidden)]
+/// Lowered internal constraint representation queued in [`Model`].
+pub struct LoweredConstraint(pub(crate) PendingConstraint);
+
 pub(crate) enum PendingConstraint {
     Linear {
         terms: Vec<(Var, exact::Rational)>,
@@ -415,60 +431,49 @@ impl Model {
         Ok(())
     }
 
-    /// Adds a linear constraint (`.le`, `.ge`, `.eq`, `.between`, `.in_range`, or [`constraint!`]).
+    /// Adds a linear, indicator, or cardinality constraint (`LinearConstraint`,
+    /// [`IndicatorConstraint`], [`CardinalityConstraint`], or [`constraint!`]).
     pub fn constrain(
         &mut self,
-        constraint: expr::LinearConstraint,
+        constraint: impl expr::IntoConstraint,
     ) -> Result<Constraint, BuildError> {
-        let (terms, lower, upper) = constraint.into_parts()?;
+        let pending = constraint.into_pending()?.0;
         let slot = u32::try_from(self.constraints.len()).map_err(|_| BuildError::Overflow)?;
-        self.constraints.push(PendingConstraint::Linear {
-            terms,
-            lower,
-            upper,
-        });
+        self.constraints.push(pending);
 
         Ok(Constraint::from_slot(slot))
     }
 
-    /// Adds every linear constraint yielded by `constraints`.
-    pub fn constrain_all(
+    /// Adds every constraint yielded by `constraints`.
+    pub fn constrain_all<C: expr::IntoConstraint>(
         &mut self,
-        constraints: impl IntoIterator<Item = expr::LinearConstraint>,
+        constraints: impl IntoIterator<Item = C>,
     ) -> Result<Vec<Constraint>, BuildError> {
         constraints.into_iter().map(|c| self.constrain(c)).collect()
     }
 
-    /// Adds a native indicator constraint `literal == active_on => payload`.
+    /// Adds a native indicator constraint `trigger => payload` (`z.is_zero()`, `z.is_one()`, or
+    /// `(z, ActiveOn)`).
     pub fn indicator(
         &mut self,
-        literal: Var,
-        active_on: ActiveOn,
+        trigger: impl Into<expr::Trigger>,
         payload: expr::LinearConstraint,
     ) -> Result<Constraint, BuildError> {
-        self.indicator_with_mode(literal, active_on, IndicatorMode::If, payload)
+        self.constrain(trigger.into().implies(payload))
     }
 
     /// Adds a native indicator constraint with an explicit [`IndicatorMode`] (`If`, `OnlyIf`, `Iff`).
     pub fn indicator_with_mode(
         &mut self,
-        literal: Var,
-        active_on: ActiveOn,
+        trigger: impl Into<expr::Trigger>,
         mode: IndicatorMode,
         payload: expr::LinearConstraint,
     ) -> Result<Constraint, BuildError> {
-        let (terms, lower, upper) = payload.into_parts()?;
-        let slot = u32::try_from(self.constraints.len()).map_err(|_| BuildError::Overflow)?;
-        self.constraints.push(PendingConstraint::Indicator {
-            literal,
-            active_on,
+        self.constrain(expr::IndicatorConstraint::new(
+            trigger.into(),
             mode,
-            terms,
-            lower,
-            upper,
-        });
-
-        Ok(Constraint::from_slot(slot))
+            payload,
+        ))
     }
 
     /// Adds a native binary cardinality constraint `Σ vars ⋛ rhs`.
@@ -478,15 +483,7 @@ impl Model {
         sense: CardinalitySense,
         rhs: u32,
     ) -> Result<Constraint, BuildError> {
-        let var_vec: Vec<Var> = vars.into_iter().collect();
-        let slot = u32::try_from(self.constraints.len()).map_err(|_| BuildError::Overflow)?;
-        self.constraints.push(PendingConstraint::Cardinality {
-            vars: var_vec,
-            sense,
-            rhs,
-        });
-
-        Ok(Constraint::from_slot(slot))
+        self.constrain(expr::CardinalityConstraint::new(vars, sense, rhs))
     }
 
     /// Registers a deterministic lazy constraint callback invoked during search.
@@ -777,7 +774,7 @@ mod tests {
         m.constrain((x + 2 * y - 4 * z).ge(3)).expect("c2");
         m.constrain((exact::Decimal::from_str("0.5").expect("0.5") * x + y).in_range(0.0..=12.0))
             .expect("c3");
-        m.indicator(z, model::ActiveOn::Zero, x.le(0)).expect("ind");
+        m.constrain(z.is_zero().implies(x.le(0))).expect("ind");
         m.cardinality([z, w], model::CardinalitySense::AtMost, 1)
             .expect("card");
         m.maximize(5 * x + 3 * y - 4 * z).expect("obj");
@@ -791,5 +788,51 @@ mod tests {
             }
             other => panic!("expected Optimal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn indicator_trigger_macro_and_constrain_variants_match() {
+        let mut m = model::Model::new();
+        let a = m.bin_var().expect("a");
+        let b = m.bin_var().expect("b");
+        let x = m.int_var(0..=10).expect("x");
+        let y = m.int_var(0..=10).expect("y");
+        let bins = [a, b];
+
+        m.constrain(a.is_zero().implies(x.le(0))).expect("ind a");
+        m.constrain(crate::constraint!(b == 1 => 2 * x + y >= 5))
+            .expect("ind b macro ge");
+        m.constrain(crate::constraint!(b == 0 => y <= 2))
+            .expect("ind b macro le");
+        m.constrain(crate::constraint!(a == 1 => x + y == 6))
+            .expect("ind a macro eq");
+        m.constrain(crate::constraint!(bins[0] == 0 => y <= 1))
+            .expect("ind indexed trigger macro");
+        m.constrain(b.is_one().only_if(y.ge(3))).expect("only_if");
+        m.constrain(a.is_one().iff(x.ge(1))).expect("iff");
+        m.indicator(b.is_zero(), y.le(0)).expect("ind trigger");
+        m.indicator((a, model::ActiveOn::One), x.ge(1))
+            .expect("ind tuple");
+        m.indicator_with_mode(
+            (b, model::ActiveOn::One),
+            model::IndicatorMode::If,
+            (x + y).ge(3),
+        )
+        .expect("ind with mode");
+        m.constrain_all([
+            model::CardinalityConstraint::at_most([a, b], 2),
+            model::CardinalityConstraint::at_least([a, b], 1),
+        ])
+        .expect("card constrain_all");
+        m.minimize(x + 2 * y + a + b).expect("obj");
+
+        let built = m.build().expect("builds");
+        let out = built.solve(&options::Options::default()).expect("solves");
+        assert!(out.is_optimal());
+        crate::check::check_outcome(&built, &out).expect("checked");
+
+        let trig = model::Trigger::new(a, model::ActiveOn::Zero);
+        assert_eq!(trig.literal(), a);
+        assert_eq!(trig.active_on(), model::ActiveOn::Zero);
     }
 }

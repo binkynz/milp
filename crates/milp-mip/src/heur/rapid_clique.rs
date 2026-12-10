@@ -97,7 +97,7 @@ impl ClauseTracker {
             }
             frame.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len()).unwrap_or(1),
+                u64::try_from(terms.len().div_ceil(8)).unwrap_or(1),
             );
             if let Some(cl) = extract_unit_binary_clause(cols, terms, row.range) {
                 let cid = clauses.len();
@@ -119,7 +119,7 @@ impl ClauseTracker {
             }
             frame.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(clq.members.len()).unwrap_or(1),
+                u64::try_from(clq.members.len().div_ceil(8)).unwrap_or(1),
             );
             let lits: Vec<ClauseLit> = clq
                 .members
@@ -172,7 +172,7 @@ impl ClauseTracker {
             }
             frame.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(members.len()).unwrap_or(1),
+                u64::try_from(members.len().div_ceil(8)).unwrap_or(1),
             );
             let lits: Vec<ClauseLit> = members
                 .iter()

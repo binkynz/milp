@@ -82,8 +82,10 @@ pub(crate) fn run_par_root(
     let mut best_incumbent = req_in.carried_incumbent;
     let mut best_safe_bound: Option<number::Rational> = None;
     let mut best_basis: Option<basis::BasisState> = None;
-    let mut best_primals: Option<Vec<f64>> = None;
+    let mut settled_primals: Option<Vec<f64>> = None;
+    let mut steering_primals: Option<Vec<f64>> = None;
     let mut last_lp_outcome: Option<session::LpOutcome> = None;
+    let mut cut_loop_advanced = false;
 
     let effective_workers = execution.workers().get() as usize;
     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
@@ -103,10 +105,14 @@ pub(crate) fn run_par_root(
         }
 
         let t0 = det_clock.spent_sub_ticks();
-        let req = root_cuts::root_lp_request(
-            mip_policy,
-            search::remaining_work_sub_ticks(mip_policy, global_clock),
-        );
+        let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+        let initial_cap = if par_pol.enabled.is_on() && effective_workers > 1 {
+            let burst = policy::DetBudget::from_ticks(ROOT_PARALLEL_THRESHOLD_TICKS).sub_ticks();
+            Some(global_rem.map_or(burst, |r| r.min(burst)).max(1))
+        } else {
+            global_rem
+        };
+        let req = root_cuts::root_lp_request(mip_policy, prob.constraints().len(), initial_cap);
         let out = primary_lp.solve(req, cancel_atomic, det_clock)?;
         delta.record_phase_elapsed(metrics::Phase::RootLp, t0, det_clock);
         let lp_clk = det_clock.take_delta();
@@ -141,11 +147,12 @@ pub(crate) fn run_par_root(
                 {
                     return Ok(ParRootOutcome::Unbounded { ray: Some(ray) });
                 }
-                best_primals = Some(primal.clone());
+                settled_primals = Some(primal.clone());
+                steering_primals = Some(primal.clone());
                 if par_pol.enabled.is_off() || effective_workers == 1 {
                     return Ok(ParRootOutcome::ContinueToCuts(Box::new(
                         ParRootContinuation {
-                            primals: Some(primal.clone()),
+                            primals: settled_primals,
                             basis: best_basis,
                             safe_bound: best_safe_bound,
                             incumbent: best_incumbent,
@@ -171,6 +178,9 @@ pub(crate) fn run_par_root(
                         incumbent: best_incumbent,
                     });
                 }
+                if steering_primals.is_none() {
+                    steering_primals = primary_lp.primal_iterate();
+                }
                 last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
             }
         }
@@ -179,7 +189,7 @@ pub(crate) fn run_par_root(
     if par_pol.enabled.is_off() || effective_workers <= 1 {
         return Ok(ParRootOutcome::ContinueToCuts(Box::new(
             ParRootContinuation {
-                primals: best_primals,
+                primals: settled_primals,
                 basis: best_basis,
                 safe_bound: best_safe_bound,
                 incumbent: best_incumbent,
@@ -192,11 +202,8 @@ pub(crate) fn run_par_root(
 
     // Parallel root rounds (CutLoop + AuxLp + DiveWorker) metered strictly via DetClock.
     let lowered_arc = Arc::clone(primary_lp.lowered());
-    let num_rounds = par_pol.max_rounds.get().max(1);
-    let root_cap_sub_ticks = mip_policy.search.budgets.root_stage_cap.map_or(
-        policy::DetBudget::from_ticks(4_096).sub_ticks(),
-        policy::DetBudget::sub_ticks,
-    );
+    let num_rounds = par_pol.max_rounds.get().clamp(1, 4);
+    let aux_eligible_shape = is_aux_lp_shape_eligible(prob, ctx.problems.kernel_model.total_nnz());
 
     for round_idx in 0..num_rounds {
         if let clock::CheckOutcome::Stop(reason) =
@@ -209,20 +216,46 @@ pub(crate) fn run_par_root(
             });
         }
 
-        let base_worker_budget = (root_cap_sub_ticks
-            / u64::from(num_rounds)
-                .saturating_mul(effective_workers as u64)
-                .max(1))
-        .max(policy::DetBudget::from_ticks(64).sub_ticks());
-        let global_rem_sub_ticks = search::remaining_work_sub_ticks(mip_policy, global_clock);
+        let primary_already_settled = last_lp_outcome.as_ref().is_some_and(is_outcome_settled);
+        if primary_already_settled && round_idx > 0 {
+            break;
+        }
 
-        let role_plan = build_role_plan(effective_workers, par_pol);
+        let global_rem_sub_ticks = search::remaining_work_sub_ticks(mip_policy, global_clock);
+        let root_lp_spent = delta
+            .phase_sub_ticks
+            .get(metrics::Phase::RootLp.index())
+            .copied()
+            .unwrap_or(0);
+        let allow_aux = par_pol.aux_lp_enabled.is_on()
+            && !primary_already_settled
+            && aux_eligible_shape
+            && (root_lp_spent >= policy::DetBudget::from_ticks(16).sub_ticks()
+                || par_pol.initial_lp_before_spawn.is_off());
+
+        let round_lp_cap =
+            policy::DetBudget::from_ticks(ROOT_ROUND_LP_BASE_TICKS << round_idx.min(3)).sub_ticks();
+        let base_worker_budget = mip_policy
+            .search
+            .budgets
+            .root_stage_cap
+            .map(|c| c.sub_ticks().min(round_lp_cap))
+            .or_else(|| global_rem_sub_ticks.map(|g| g.min(round_lp_cap)))
+            .unwrap_or(round_lp_cap)
+            .max(policy::DetBudget::from_ticks(64).sub_ticks());
+
+        let role_plan = build_role_plan(
+            effective_workers,
+            par_pol,
+            primary_already_settled,
+            allow_aux,
+        );
         let env = Arc::new(root_tasks::ParRootEnv {
             ctx: Arc::clone(ctx),
             mip_policy: *mip_policy,
             lowered: Arc::clone(&lowered_arc),
             initial_basis: best_basis.clone(),
-            root_primals: best_primals.clone(),
+            root_primals: steering_primals.clone(),
             incumbent_bound: best_incumbent
                 .as_ref()
                 .map(|inc| inc.point.objective.clone()),
@@ -230,6 +263,7 @@ pub(crate) fn run_par_root(
             round_index: round_idx,
             worker_stage_budget_sub_ticks: base_worker_budget,
             global_rem_sub_ticks,
+            root_lp_sub_ticks: root_lp_spent,
         });
 
         let solve_id = exec::SolveId::new(u64::from(round_idx) + 1);
@@ -314,10 +348,14 @@ pub(crate) fn run_par_root(
                             return Ok(ParRootOutcome::Infeasible);
                         }
                         if wout.primals.is_some() {
-                            best_primals = wout.primals;
+                            steering_primals = wout.primals.clone();
+                            if matches!(out, session::LpOutcome::Optimal { .. }) {
+                                settled_primals = wout.primals;
+                            }
                         }
                         if wout.basis.is_some() {
                             best_basis = wout.basis;
+                            cut_loop_advanced = true;
                         }
                         let is_terminal = matches!(
                             out,
@@ -325,7 +363,8 @@ pub(crate) fn run_par_root(
                                 | session::LpOutcome::Infeasible { .. }
                                 | session::LpOutcome::Cutoff { .. }
                         );
-                        if is_terminal || last_lp_outcome.is_none() {
+                        if is_terminal || !last_lp_outcome.as_ref().is_some_and(is_outcome_settled)
+                        {
                             last_lp_outcome = Some(out);
                         }
                     }
@@ -343,14 +382,7 @@ pub(crate) fn run_par_root(
         global_clock.merge_deltas(clock_deltas);
 
         // Adopt settled AuxSettlement cleanly if primary was unsettled (`aux_settle_adopt_settled`).
-        let primary_settled = last_lp_outcome.as_ref().is_some_and(|out| {
-            matches!(
-                out,
-                session::LpOutcome::Optimal { .. }
-                    | session::LpOutcome::Infeasible { .. }
-                    | session::LpOutcome::Cutoff { .. }
-            )
-        });
+        let primary_settled = last_lp_outcome.as_ref().is_some_and(is_outcome_settled);
         if !primary_settled
             && let Some(settlement) = aux_settlement
             && mip_policy.lp_bridge.aux_settle_adopt_settled.is_on()
@@ -364,18 +396,22 @@ pub(crate) fn run_par_root(
                     incumbent: best_incumbent,
                 });
             }
-            let base_cap = mip_policy
+            let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+            let settle_cap = mip_policy
                 .search
                 .budgets
                 .root_stage_cap
-                .unwrap_or(policy::DetBudget::from_ticks(1_024));
-            let settle_cap = search::remaining_work_sub_ticks(mip_policy, global_clock)
-                .map_or(base_cap, |rem| {
-                    policy::DetBudget::from_sub_ticks(rem.max(1).min(base_cap.sub_ticks()))
+                .map(|c| {
+                    global_rem.map_or(c, |rem| {
+                        policy::DetBudget::from_sub_ticks(rem.max(1).min(c.sub_ticks()))
+                    })
+                })
+                .unwrap_or_else(|| {
+                    policy::DetBudget::from_sub_ticks(global_rem.unwrap_or(u64::MAX / 4).max(1))
                 });
             let decision = completion::settle_primary_or_adopt_aux(
                 primary_lp,
-                policy::PositiveCount::const_new(1),
+                policy::PositiveCount::const_new(64),
                 settle_cap,
                 Some(settlement),
                 mip_policy.lp_bridge.aux_settle_adopt_settled,
@@ -419,7 +455,8 @@ pub(crate) fn run_par_root(
                                     *d = val;
                                 }
                             }
-                            best_primals = Some(dense_p.clone());
+                            settled_primals = Some(dense_p.clone());
+                            steering_primals = Some(dense_p.clone());
                             last_lp_outcome = Some(session::LpOutcome::Optimal {
                                 objective_approx,
                                 safe_bound,
@@ -452,6 +489,17 @@ pub(crate) fn run_par_root(
                 completion::SettleDecision::Unsolved(_) => {}
             }
         }
+
+        if last_lp_outcome.as_ref().is_some_and(is_outcome_settled) {
+            break;
+        }
+    }
+
+    if cut_loop_advanced
+        && !last_lp_outcome.as_ref().is_some_and(is_outcome_settled)
+        && let Some(ref bas) = best_basis
+    {
+        let _ = primary_lp.load_basis(bas);
     }
 
     let should_restart_root =
@@ -459,7 +507,7 @@ pub(crate) fn run_par_root(
 
     Ok(ParRootOutcome::ContinueToCuts(Box::new(
         ParRootContinuation {
-            primals: best_primals,
+            primals: settled_primals,
             basis: best_basis,
             safe_bound: best_safe_bound,
             incumbent: best_incumbent,
@@ -477,15 +525,46 @@ fn outcome_safe_bound(out: &session::LpOutcome) -> Option<milp_simplex::bound::S
     }
 }
 
-fn build_role_plan(workers: usize, par_pol: &policy::ParRootPolicy) -> Vec<search::RootTaskRole> {
+const ROOT_PARALLEL_THRESHOLD_TICKS: u64 = 64;
+const ROOT_ROUND_LP_BASE_TICKS: u64 = 512;
+const MAX_AUX_LP_COLS: usize = 32_768;
+const MAX_AUX_LP_TOTAL_DIM: usize = 250_000;
+const MAX_AUX_LP_NNZ: usize = 1_500_000;
+
+const fn is_outcome_settled(out: &session::LpOutcome) -> bool {
+    matches!(
+        out,
+        session::LpOutcome::Optimal { .. }
+            | session::LpOutcome::Infeasible { .. }
+            | session::LpOutcome::Cutoff { .. }
+    )
+}
+
+fn is_aux_lp_shape_eligible(prob: &milp_core::problem::Problem, nnz: usize) -> bool {
+    let cols = prob.columns().len();
+    let rows = prob.constraints().len();
+
+    cols <= MAX_AUX_LP_COLS
+        && rows.saturating_add(cols) <= MAX_AUX_LP_TOTAL_DIM
+        && nnz <= MAX_AUX_LP_NNZ
+}
+
+fn build_role_plan(
+    workers: usize,
+    par_pol: &policy::ParRootPolicy,
+    primary_settled: bool,
+    allow_aux: bool,
+) -> Vec<search::RootTaskRole> {
     let mut roles = Vec::with_capacity(workers);
     let mut dive_assigned = 0_u16;
     let max_dives = par_pol.dive_max_workers.get();
 
     for idx in 0..workers {
-        if idx == 0 {
+        if primary_settled {
+            roles.push(search::RootTaskRole::DiveWorker);
+        } else if idx == 0 {
             roles.push(search::RootTaskRole::CutLoop);
-        } else if idx == 1 && par_pol.aux_lp_enabled.is_on() {
+        } else if idx == 1 && allow_aux {
             roles.push(search::RootTaskRole::AuxLp);
         } else if dive_assigned < max_dives {
             dive_assigned = dive_assigned.saturating_add(1);

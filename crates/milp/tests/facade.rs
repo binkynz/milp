@@ -132,3 +132,39 @@ fn lazy_callback_and_prefix_determinism_match_across_repeated_runs() {
     let node_out = built.solve(&node_opts).expect("node budget solves");
     check::check_outcome(&built, &node_out).expect("node check");
 }
+
+#[test]
+fn milp_and_lp_share_consistent_work_unit_scale() {
+    let mut m = model::Model::new();
+    let xs: Vec<_> = (0..12).map(|_| m.bin_var().expect("b")).collect();
+    let weights: Vec<_> = (0..12).map(|i| i64::from(7 + ((i * 5) % 11))).collect();
+    let profits: Vec<_> = (0..12).map(|i| i64::from(10 + ((i * 7) % 13))).collect();
+    let w_expr: model::LinearExpr = xs.iter().copied().zip(weights).collect();
+    let p_expr: model::LinearExpr = xs.iter().copied().zip(profits).collect();
+    m.constrain(w_expr.le(41)).expect("cap");
+    m.maximize(p_expr).expect("obj");
+
+    let built = m.build().expect("builds");
+    let tiny_out = built
+        .solve(&options::Options::new().with_budget(options::Budget::Work(options::work_units!(1))))
+        .expect("tiny solve");
+    assert!(
+        tiny_out.stats().work_units <= 50_000,
+        "1 WorkUnit budget should stay bounded in WorkUnits, got {}",
+        tiny_out.stats().work_units
+    );
+
+    let full_out = built
+        .solve(
+            &options::Options::new()
+                .with_budget(options::Budget::Work(options::work_units!(500_000))),
+        )
+        .expect("full solve");
+    assert!(full_out.is_optimal());
+    assert!(
+        full_out.stats().work_units < 500_000,
+        "small knapsack should solve well under 500k WorkUnits, got {}",
+        full_out.stats().work_units
+    );
+    check::check_outcome(&built, &full_out).expect("checked");
+}

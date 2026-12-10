@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use milp_core::clock;
 use milp_mip::policy as mip_policy;
 use milp_simplex::policy as simplex_policy;
 
@@ -52,16 +53,18 @@ pub enum OptionsError {
     },
 }
 
-/// Checked positive deterministic work-unit cap (`1 ..= i64::MAX`), counted in raw solver
-/// sub-ticks.
+const MAX_WORK_UNITS: u64 = (i64::MAX as u64) >> clock::DetClock::WORK_UNIT_SHIFT;
+
+/// Checked positive deterministic work-unit cap (`1 ..= WorkUnits::MAX`), where `1` work unit
+/// equals `1,024` solver sub-ticks (`1,024` work units equal `1` coarse work tick).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkUnits(NonZeroU64);
 
 impl WorkUnits {
     /// Minimum work budget (`1`).
     pub const MIN: Self = Self(NonZeroU64::MIN);
-    /// Maximum work budget (`i64::MAX`).
-    pub const MAX: Self = match NonZeroU64::new(i64::MAX as u64) {
+    /// Maximum work budget (`i64::MAX >> 10`, guaranteeing `units * 1_024 <= i64::MAX` sub-ticks).
+    pub const MAX: Self = match NonZeroU64::new(MAX_WORK_UNITS) {
         Some(v) => Self(v),
         None => panic!("WorkUnits::MAX is non-zero"),
     };
@@ -75,7 +78,7 @@ impl WorkUnits {
     }
 
     pub(crate) const fn const_new(units: u64) -> Option<Self> {
-        if units > i64::MAX as u64 {
+        if units > MAX_WORK_UNITS {
             return None;
         }
         match NonZeroU64::new(units) {
@@ -461,7 +464,8 @@ pub enum Budget {
     /// Solve without a deterministic work, node, or solution cap (default).
     #[default]
     Unlimited,
-    /// Stop deterministically once cumulative solver sub-ticks reach `WorkUnits`.
+    /// Stop deterministically once cumulative solver work reaches `WorkUnits`
+    /// (`1` work unit = `1,024` sub-ticks).
     Work(WorkUnits),
     /// Stop after exploring at most `NonZeroU64` branch-and-bound nodes.
     Nodes(NonZeroU64),
@@ -1092,7 +1096,9 @@ fn apply_budget<'a>(
             mip.search.budgets.solution_limit = None;
         }
         Budget::Work(units) => {
-            mip.execution.work_limit = Some(mip_policy::DetBudget::from_sub_ticks(units.get()));
+            mip.execution.work_limit = Some(mip_policy::DetBudget::from_sub_ticks(
+                clock::DetClock::work_units_to_sub_ticks(units.get()),
+            ));
         }
         Budget::Nodes(nodes) => {
             mip.search.budgets.node_limit =
@@ -1109,7 +1115,9 @@ fn apply_budget<'a>(
             match level_budget {
                 Budget::Unlimited => {}
                 Budget::Work(units) => {
-                    let next = mip_policy::DetBudget::from_sub_ticks(units.get());
+                    let next = mip_policy::DetBudget::from_sub_ticks(
+                        clock::DetClock::work_units_to_sub_ticks(units.get()),
+                    );
                     let merged = match mip.search.budgets.level_work_limit {
                         Some(prev) if prev < next => prev,
                         _ => next,
@@ -1143,6 +1151,7 @@ const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
+    use milp_core::clock;
     use milp_mip::policy as mip_policy;
 
     use crate::{exact, exec, model, options};
@@ -1197,5 +1206,46 @@ mod tests {
         assert_eq!(abs.value(), &exact::Rational::from_i64(2));
         let ratio = options::ToleranceRatio::new(2, 100).expect("ratio");
         assert_eq!((ratio.numerator(), ratio.denominator().get()), (1, 50));
+
+        assert_eq!(
+            derived
+                .mip
+                .execution
+                .work_limit
+                .map(mip_policy::DetBudget::sub_ticks),
+            Some(
+                mip_policy::DetBudget::from_sub_ticks(
+                    50_000 * clock::DetClock::SUB_TICKS_PER_WORK_UNIT
+                )
+                .sub_ticks()
+            ),
+        );
+        assert!(
+            options::WorkUnits::MAX
+                .get()
+                .checked_mul(clock::DetClock::SUB_TICKS_PER_WORK_UNIT)
+                .is_some_and(|sub| i64::try_from(sub).is_ok())
+        );
+        assert!(matches!(
+            options::WorkUnits::new(options::WorkUnits::MAX.get().saturating_add(1)),
+            Err(options::OptionsError::InvalidWorkUnits(_))
+        ));
+
+        let level_opts = options::Options::new().with_level_override(
+            model::LevelId::from_slot(0),
+            options::LevelOptions::new().with_budget(options::Budget::Work(
+                options::WorkUnits::new(500_000).expect("500k"),
+            )),
+        );
+        let level_derived = options::derive_policies(&level_opts, None).expect("level derives");
+        assert_eq!(
+            level_derived
+                .mip
+                .search
+                .budgets
+                .level_work_limit
+                .map(mip_policy::DetBudget::sub_ticks),
+            Some(512_000_000),
+        );
     }
 }

@@ -106,7 +106,7 @@ pub(super) fn collect_row_implied(
     }
     clock.record(
         clock::CounterFamily::Propagation,
-        u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
+        u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
     );
 
     for &(slot, a) in row.terms {
@@ -223,6 +223,7 @@ pub(super) fn collect_row_implied(
 pub(super) fn check_activated_indicator_against_rows(
     boxes: BranchBoxes<'_>,
     ind: RowSpec<'_>,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> bool {
     let Some(&(first_col, _)) = ind.terms.first() else {
@@ -232,6 +233,9 @@ pub(super) fn check_activated_indicator_against_rows(
         return true;
     };
     for &r_idx in cand_rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return true;
+        }
         let Some(row) = boxes.ws.rows.get(r_idx) else {
             continue;
         };
@@ -240,7 +244,14 @@ pub(super) fn check_activated_indicator_against_rows(
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(row.terms.len().saturating_add(ind.terms.len())).unwrap_or(u64::MAX),
+            u64::try_from(
+                row.terms
+                    .len()
+                    .saturating_add(ind.terms.len())
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
         );
         if !farkas_row_pair_feasible(boxes, ind, row) {
             return false;

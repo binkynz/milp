@@ -44,7 +44,7 @@
 //!
 //!     m.constrain((2 * x + y).le(14))?;
 //!     m.constrain((x + 2 * y - 4 * z).ge(3))?;
-//!     m.indicator(z, model::ActiveOn::Zero, x.le(0))?;
+//!     m.constrain(z.is_zero().implies(x.le(0)))?;
 //!     m.maximize(5 * x + 3 * y - 4 * z)?;
 //!
 //!     match m.build()?.solve(&options::Options::default())? {
@@ -80,7 +80,8 @@ pub mod outcome;
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-/// Builds a linear constraint from an infix comparison expression (`<=`, `>=`, or `==`).
+/// Builds a linear or indicator constraint from infix syntax (`<=`, `>=`, `==`, or
+/// `<var> == 0 => <linear>`, `<var> == 1 => <linear>`).
 ///
 /// ```
 /// use milp::{constraint, model};
@@ -88,10 +89,37 @@ struct ReadmeDoctests;
 /// let mut m = model::Model::new();
 /// let x = m.int_var(0..=10).unwrap();
 /// let y = m.real_var(0.0..=10.0).unwrap();
+/// let z = m.bin_var().unwrap();
 /// m.constrain(constraint!(2 * x + y <= 14)).unwrap();
+/// m.constrain(constraint!(z == 0 => x <= 0)).unwrap();
+/// m.constrain(constraint!(z == 1 => 2 * x + y >= 5)).unwrap();
 /// ```
 #[macro_export]
 macro_rules! constraint {
+    (@trigger @acc [$($var:tt)+] == 0) => {
+        $crate::model::Var::is_zero($($var)+)
+    };
+    (@trigger @acc [$($var:tt)+] == 1) => {
+        $crate::model::Var::is_one($($var)+)
+    };
+    (@trigger @acc [$($bad:tt)*]) => {
+        compile_error!("indicator trigger must be `<var> == 0` or `<var> == 1`")
+    };
+    (@trigger @acc [$($var:tt)*] $head:tt $($tail:tt)*) => {
+        $crate::constraint!(@trigger @acc [$($var)* $head] $($tail)*)
+    };
+    (@trigger $($tokens:tt)+) => {
+        $crate::constraint!(@trigger @acc [] $($tokens)+)
+    };
+    (@split [] <= $($rhs:tt)*) => {
+        compile_error!("missing left-hand linear expression before `<=`")
+    };
+    (@split [] >= $($rhs:tt)*) => {
+        compile_error!("missing left-hand linear expression before `>=`")
+    };
+    (@split [] == $($rhs:tt)*) => {
+        compile_error!("missing left-hand linear expression before `==`")
+    };
     (@split [$($lhs:tt)+] <= $($rhs:tt)+) => {
         $crate::model::LinearExpr::from($($lhs)+).le($($rhs)+)
     };
@@ -104,12 +132,30 @@ macro_rules! constraint {
     (@split [$($lhs:tt)*] $head:tt $($tail:tt)*) => {
         $crate::constraint!(@split [$($lhs)* $head] $($tail)*)
     };
+    (@split [$($bad:tt)*]) => {
+        compile_error!("linear constraint must contain `<=`, `>=`, or `==`")
+    };
+    (@imp [] => $($rhs:tt)*) => {
+        compile_error!("missing binary trigger before `=>`")
+    };
+    (@imp [$($lhs:tt)+] =>) => {
+        compile_error!("missing consequence linear constraint after `=>`")
+    };
+    (@imp [$($lhs:tt)+] => $($rhs:tt)+) => {
+        $crate::constraint!(@trigger $($lhs)+).implies($crate::constraint!(@split [] $($rhs)+))
+    };
+    (@imp [$($lhs:tt)*] $head:tt $($tail:tt)*) => {
+        $crate::constraint!(@imp [$($lhs)* $head] $($tail)*)
+    };
+    (@imp [$($all:tt)+]) => {
+        $crate::constraint!(@split [] $($all)+)
+    };
     ($($tokens:tt)+) => {
-        $crate::constraint!(@split [] $($tokens)+)
+        $crate::constraint!(@imp [] $($tokens)+)
     };
 }
 
-/// Validates a deterministic work-unit literal (`1 ..= i64::MAX`) at compile time.
+/// Validates a deterministic work-unit literal (`WorkUnits::MIN..=WorkUnits::MAX`) at compile time.
 #[macro_export]
 macro_rules! work_units {
     ($units:literal) => {

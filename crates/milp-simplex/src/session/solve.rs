@@ -167,6 +167,7 @@ impl super::Session {
                 }))
             )
         {
+            self.dual.flush_touched_to_clock(frame.clock_mut());
             self.tally();
             let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
             let renewed = state::State::renewed(model, scaling, &self.state)?;
@@ -198,6 +199,20 @@ impl super::Session {
             Ok(run::Ended::Unsolved(_)) => dual::Optimum::Troubled,
             _ => dual::Optimum::Lost,
         });
+        self.dual.flush_touched_to_clock(frame.clock_mut());
+        let upkeep = self.state.take_upkeep();
+        if upkeep > 0 {
+            frame
+                .clock_mut()
+                .record(clock::CounterFamily::Engine, upkeep);
+            self.stats.counters.touched.linear.price = self
+                .stats
+                .counters
+                .touched
+                .linear
+                .price
+                .saturating_add(upkeep);
+        }
         let _ = frame.finish();
         let ended = ended?;
         self.tally();

@@ -268,9 +268,11 @@ pub fn run_feasibility_pump(
                     .collect();
                 let mut rframe =
                     clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-                if let Some(mut inc) =
-                    row_eval::IncrementalRows::from_model(km, &repaired, &mut rframe)
-                {
+                if let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
+                    km,
+                    &repaired,
+                    &mut rframe,
+                ) {
                     let _ = interval_sweep::sweep_in_place(
                         km,
                         &boxes,
@@ -361,7 +363,8 @@ pub fn run_feasibility_pump(
                 })
                 .collect();
             let mut fframe = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &fallback, &mut fframe)
+            if let Some(mut inc) =
+                row_eval::IncrementalRows::from_model_widened_continuous(km, &fallback, &mut fframe)
             {
                 let _ = interval_sweep::sweep_in_place(
                     km,

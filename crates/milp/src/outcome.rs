@@ -656,7 +656,7 @@ pub struct LevelOutcome {
     pub hold: LevelHold,
     /// Branch-and-bound nodes explored on this level.
     pub nodes: u64,
-    /// Deterministic solver work units (sub-ticks) expended on this level.
+    /// Deterministic solver work units expended on this level (`1` work unit = `1,024` sub-ticks).
     pub work_units: u64,
 }
 
@@ -678,7 +678,8 @@ pub struct Stats {
     pub tightenings: u64,
     /// Total global search restarts performed.
     pub restarts: u64,
-    /// Total deterministic work spent in sub-ticks (`1 tick = 2^20 sub-ticks`).
+    /// Total deterministic work units expended (`1` work unit = `1,024` sub-ticks;
+    /// `1,024` work units = `1` coarse tick).
     pub work_units: u64,
 }
 

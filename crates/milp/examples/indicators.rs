@@ -12,19 +12,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flow_c = m.int_var_named("flow_c", 0..=10)?;
 
     // Open facilities cannot produce unless their activation binary is 1.
-    m.indicator(open_a, model::ActiveOn::Zero, flow_a.le(0))?;
-    m.indicator_with_mode(
-        open_b,
-        model::ActiveOn::One,
-        model::IndicatorMode::Iff,
-        flow_b.ge(4),
-    )?;
-    m.indicator_with_mode(
-        open_c,
-        model::ActiveOn::Zero,
-        model::IndicatorMode::If,
-        flow_c.le(0),
-    )?;
+    m.constrain(open_a.is_zero().implies(flow_a.le(0)))?;
+    m.constrain(open_b.is_one().iff(flow_b.ge(4)))?;
+    m.constrain(open_c.is_one().only_if(flow_c.ge(1)))?;
+    m.constrain(milp::constraint!(open_c == 0 => flow_c <= 0))?;
+    m.constrain(milp::constraint!(open_c == 1 => flow_c >= 1))?;
 
     // Open at most 2 facilities and serve total demand >= 11.
     m.cardinality([open_a, open_b, open_c], model::CardinalitySense::AtMost, 2)?;
