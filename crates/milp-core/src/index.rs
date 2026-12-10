@@ -41,6 +41,14 @@ impl<I: Key, T> Vec<I, T> {
         }
     }
 
+    /// Creates an empty dense table preallocated for at least `capacity` entries.
+    pub fn with_capacity(capacity: usize) -> Vec<I, T> {
+        Vec {
+            values: std::vec::Vec::with_capacity(capacity),
+            key: PhantomData,
+        }
+    }
+
     /// Looks up the entry at `key`, or `None` if out of range.
     pub fn get(&self, key: I) -> Option<&T> {
         self.values.get(key.slot())
@@ -49,6 +57,16 @@ impl<I: Key, T> Vec<I, T> {
     /// Returns a mutable reference to the entry at `key`, or `None` if out of range.
     pub fn get_mut(&mut self, key: I) -> Option<&mut T> {
         self.values.get_mut(key.slot())
+    }
+
+    /// Returns the number of stored entries as `usize`.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Returns `true` when the table holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
     }
 
     /// Returns the number of stored entries, saturating at `u32::MAX`.
@@ -68,6 +86,13 @@ impl<I: Key, T> Vec<I, T> {
             .map(|(slot, value)| (I::from_slot(slot), value))
     }
 
+    /// Iterates mutably over `(key, &mut value)` pairs in slot order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (I, &mut T)> + '_ {
+        (0_u32..)
+            .zip(self.values.iter_mut())
+            .map(|(slot, value)| (I::from_slot(slot), value))
+    }
+
     /// Returns the underlying dense slice in slot order.
     pub fn values(&self) -> &[T] {
         &self.values
@@ -76,6 +101,11 @@ impl<I: Key, T> Vec<I, T> {
     /// Returns a mutable view of the underlying dense slice in slot order.
     pub fn values_mut(&mut self) -> &mut [T] {
         &mut self.values
+    }
+
+    /// Clears all stored entries while preserving allocated capacity.
+    pub fn clear(&mut self) {
+        self.values.clear();
     }
 
     /// Replaces the table with `count` clones of `value`, reusing existing capacity.
@@ -113,5 +143,52 @@ impl<I, T> FromIterator<T> for Vec<I, T> {
 impl<I: Key, T> Default for Vec<I, T> {
     fn default() -> Vec<I, T> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Slot(u32);
+
+    impl index::Key for Slot {
+        fn slot(self) -> usize {
+            usize::try_from(self.0).unwrap_or(usize::MAX)
+        }
+
+        fn from_slot(slot: u32) -> Self {
+            Slot(slot)
+        }
+    }
+
+    #[test]
+    fn dense_table_tracks_keys_iterations_and_fills() {
+        let mut table: index::Vec<Slot, i64> = index::Vec::with_capacity(4);
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.next(), Some(0));
+
+        let k0 = table.push(10);
+        let k1 = table.push(20);
+        assert_eq!(k0, Slot(0));
+        assert_eq!(k1, Slot(1));
+        assert_eq!(table.get(k1), Some(&20));
+
+        for (k, v) in table.iter_mut() {
+            *v += i64::from(k.0);
+        }
+        assert_eq!(table.values(), &[10, 21]);
+
+        table.fill(3, 7);
+        assert_eq!(table.len(), 3);
+        assert_eq!(
+            table.iter().collect::<std::vec::Vec<_>>(),
+            vec![(Slot(0), &7), (Slot(1), &7), (Slot(2), &7)]
+        );
+
+        table.clear();
+        assert!(table.is_empty());
     }
 }

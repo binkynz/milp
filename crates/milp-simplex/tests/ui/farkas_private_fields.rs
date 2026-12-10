@@ -1,9 +1,9 @@
 #![allow(unreachable_code)]
 
-use milp_simplex::bound::certificate;
+use milp_simplex::cert;
 
 fn main() {
-    let _farkas = certificate::Farkas {
+    let _farkas = cert::Farkas {
         multipliers: Vec::new(),
         margin: todo!(),
         binding: todo!(),

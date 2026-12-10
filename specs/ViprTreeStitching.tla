@@ -15,15 +15,19 @@
  * Key properties:
  * - AcyclicAndAncestorOwned: every local and committed proof step references
  *   only problem axioms, prior-epoch committed global lemmas, ancestor branch
- *   assumptions, active CutoffRef assumptions, or strictly earlier same-worker
- *   steps, with zero cycles and zero sibling or foreign-worker references.
+ *   assumptions, active gridded CutoffRef assumptions, or strictly earlier
+ *   same-worker steps, with zero cycles and zero sibling or foreign-worker refs.
+ * - ClosedLeavesExactCertified: intermediate SteeringOnly/Direct LP probes on
+ *   open nodes never pollute ProofDag or close nodes; every closed/fathomed
+ *   leaf (including WorkLimit partial closures) holds an exact verified
+ *   SafeBound, Farkas, or Unsplit certificate step.
  * - CutPoolEvictionIndependent: evicting cuts from CutPool never invalidates
  *   or alters any ProofStepId reference in ProofDag, worker fragments, tree
  *   nodes, or emitted lines.
  * - LineRefsStrictlyEarlier: two-pass iterative Enter/Exit DFS emits lines in
  *   strict topological order with every dependency line < currentLine.
  * - FinalAssumptionsEmpty: the root emitted claim discharges all branch and
- *   CutoffRef assumptions across Optimal, Infeasible, and WorkLimit stops.
+ *   gridded CutoffRef assumptions across Optimal, Infeasible, and WorkLimit.
  * - CanonicalStitchDeterminism: the stitched ProofDag and emitted topological
  *   line sequence depend strictly on canonical WorkerId order (1..W) and tree
  *   structure, verified across distinct intra-epoch worker arrival schedules.
@@ -53,6 +57,12 @@ StepKinds == {
     "CutoffAboveAsm", "Linear", "Rounded", "Unsplit"
 }
 
+CertSources == {
+    "Axiom", "Lemma", "Assumption", "SafeBound", "Farkas", "Unsplit"
+}
+
+SteeringPolicies == {"SteeringOnly", "Direct"}
+
 RunPhases == {
     "EpochWork", "BarrierReady", "PostBarrier",
     "TerminalReady", "Emitting", "Emitted"
@@ -72,14 +82,15 @@ IsAncestor(a, b) ==
 RefGlobal(gId) == [kind |-> "Global", id |-> gId]
 RefLocal(idx)  == [kind |-> "Local", idx |-> idx]
 
-MkLocalStep(kind, nodeId, deps, isCut, isClaim, claimKind) ==
+MkLocalStep(kind, nodeId, deps, isCut, isClaim, claimKind, certSource) ==
     [
-        kind      |-> kind,
-        nodeId    |-> nodeId,
-        deps      |-> deps,
-        isCut     |-> isCut,
-        isClaim   |-> isClaim,
-        claimKind |-> claimKind
+        kind       |-> kind,
+        nodeId     |-> nodeId,
+        deps       |-> deps,
+        isCut      |-> isCut,
+        isClaim    |-> isClaim,
+        claimKind  |-> claimKind,
+        certSource |-> certSource
     ]
 
 EmptyNode == [
@@ -96,33 +107,35 @@ EmptyNode == [
 RootNode == [EmptyNode EXCEPT !.state = "Open"]
 
 InitialAxioms == <<
-    [id |-> 1, kind |-> "Axiom", epoch |-> 0, worker |-> 0,
+    [id |-> 1, kind |-> "Axiom", certSource |-> "Axiom", epoch |-> 0, worker |-> 0,
      nodeId |-> 0, deps |-> <<>>, assumptions |-> {}],
-    [id |-> 2, kind |-> "Axiom", epoch |-> 0, worker |-> 0,
+    [id |-> 2, kind |-> "Axiom", certSource |-> "Axiom", epoch |-> 0, worker |-> 0,
      nodeId |-> 0, deps |-> <<>>, assumptions |-> {}]
 >>
 
 InitRun == [
-    epoch        |-> 1,
-    phase        |-> "EpochWork",
-    stopReason   |-> "None",
-    proofDag     |-> InitialAxioms,
-    committedLen |-> NumAxioms,
-    localFrag    |-> [w \in Workers |-> <<>>],
-    workerDone   |-> [w \in Workers |-> FALSE],
-    arrivalOrder |-> <<>>,
-    lastArrival  |-> <<>>,
-    nodeTree     |-> [n \in 1..MaxNodes |-> IF n = 1 THEN RootNode ELSE EmptyNode],
-    cutoffStep   |-> 0,
-    cutPool      |-> {},
-    evictedCuts  |-> {},
-    finalRoot    |-> 0,
-    dfsStack     |-> <<>>,
-    dfsMarks     |-> <<>>,
-    dfsLineOf    |-> <<>>,
-    postorder    |-> <<>>,
-    emitted      |-> <<>>,
-    emitError    |-> FALSE
+    epoch            |-> 1,
+    phase            |-> "EpochWork",
+    stopReason       |-> "None",
+    proofDag         |-> InitialAxioms,
+    committedLen     |-> NumAxioms,
+    localFrag        |-> [w \in Workers |-> <<>>],
+    workerDone       |-> [w \in Workers |-> FALSE],
+    arrivalOrder     |-> <<>>,
+    lastArrival      |-> <<>>,
+    nodeTree         |-> [n \in 1..MaxNodes |-> IF n = 1 THEN RootNode ELSE EmptyNode],
+    cutoffStep       |-> 0,
+    cutoffGridded    |-> FALSE,
+    steeringObserved |-> FALSE,
+    cutPool          |-> {},
+    evictedCuts      |-> {},
+    finalRoot        |-> 0,
+    dfsStack         |-> <<>>,
+    dfsMarks         |-> <<>>,
+    dfsLineOf        |-> <<>>,
+    postorder        |-> <<>>,
+    emitted          |-> <<>>,
+    emitError        |-> FALSE
 ]
 
 RECURSIVE LastGlobalLemmaRec(_, _)
@@ -140,17 +153,18 @@ BuildLocalFrag(run, act) ==
     LET prevLemma == LastGlobalLemma(run.proofDag)
         secondGlobal == IF prevLemma > 0 THEN prevLemma ELSE 2
     IN CASE act.tag = "Idle" -> <<>>
+         [] act.tag = "SteerProbe" -> <<>>
          [] act.tag = "DeriveLemma" ->
                 <<MkLocalStep(
                     "GlobalLemma", 0,
                     <<RefGlobal(1), RefGlobal(secondGlobal)>>,
-                    TRUE, FALSE, "None")>>
+                    TRUE, FALSE, "None", "Lemma")>>
          [] act.tag = "EnableCutoff" ->
-                <<MkLocalStep("CutoffAsm", 0, <<>>, FALSE, FALSE, "None")>>
+                <<MkLocalStep("CutoffAsm", 0, <<>>, FALSE, FALSE, "None", "Assumption")>>
          [] act.tag = "BranchRoot" ->
                 <<
-                    MkLocalStep("BranchAsm", 2, <<>>, FALSE, FALSE, "None"),
-                    MkLocalStep("BranchAsm", 3, <<>>, FALSE, FALSE, "None")
+                    MkLocalStep("BranchAsm", 2, <<>>, FALSE, FALSE, "None", "Assumption"),
+                    MkLocalStep("BranchAsm", 3, <<>>, FALSE, FALSE, "None", "Assumption")
                 >>
          [] act.tag = "CloseNode" ->
                 LET nid == act.nid
@@ -162,30 +176,34 @@ BuildLocalFrag(run, act) ==
                     lemmaRef == IF prevLemma > 0
                                 THEN RefGlobal(prevLemma)
                                 ELSE RefGlobal(2)
+                    leafCert == IF act.claimKind = "Absurd"
+                                THEN "Farkas"
+                                ELSE "SafeBound"
                 IN IF act.twoStep
                    THEN <<
                             MkLocalStep(
                                 "Rounded", nid,
                                 <<baseRef, lemmaRef>>,
-                                TRUE, FALSE, "None"),
+                                TRUE, FALSE, "None", "SafeBound"),
                             MkLocalStep(
                                 "Linear", nid,
                                 <<RefLocal(1)>> \o cutRef,
-                                FALSE, TRUE, act.claimKind)
+                                FALSE, TRUE, act.claimKind, leafCert)
                         >>
                    ELSE <<
                             MkLocalStep(
                                 "Linear", nid,
                                 <<baseRef, lemmaRef>> \o cutRef,
-                                FALSE, TRUE, act.claimKind)
+                                FALSE, TRUE, act.claimKind, leafCert)
                         >>
 
 ApplyWorkerAction(run, w, act) ==
     LET frag == BuildLocalFrag(run, act)
     IN [run EXCEPT
-            !.localFrag[w] = frag,
-            !.workerDone[w] = TRUE,
-            !.arrivalOrder = Append(@, w)]
+            !.localFrag[w]     = frag,
+            !.workerDone[w]    = TRUE,
+            !.arrivalOrder     = Append(@, w),
+            !.steeringObserved = @ \/ (act.tag = "SteerProbe")]
 
 ValidWorkerActions(run, w) ==
     LET openNodes == {n \in 1..MaxNodes : run.nodeTree[n].state = "Open"}
@@ -202,6 +220,10 @@ ValidWorkerActions(run, w) ==
              ts \in (IF n = 1 THEN {FALSE} ELSE BOOLEAN)} :
             n \in openNodes
         }
+        steerActs ==
+            IF openNodes /= {} /\ ~run.steeringObserved
+            THEN {[tag |-> "SteerProbe", policy |-> p] : p \in SteeringPolicies}
+            ELSE {}
         lemmaActs ==
             IF run.epoch < MaxEpochs /\ LastGlobalLemma(run.proofDag) = 0
             THEN {[tag |-> "DeriveLemma"]}
@@ -214,10 +236,10 @@ ValidWorkerActions(run, w) ==
             IF run.nodeTree[1].state = "Open" /\ run.epoch = 1
             THEN {[tag |-> "BranchRoot"]}
             ELSE {}
-    IN {[tag |-> "Idle"]} \cup lemmaActs \cup cutoffActs \cup branchActs \cup closeActs
+    IN {[tag |-> "Idle"]} \cup steerActs \cup lemmaActs \cup cutoffActs \cup branchActs \cup closeActs
 
 CompatiblePair(act1, act2) ==
-    /\ ~(act1.tag = "Idle" /\ act2.tag = "Idle")
+    /\ ~((act1.tag \in {"Idle", "SteerProbe"}) /\ (act2.tag \in {"Idle", "SteerProbe"}))
     /\ ~(act1.tag = "BranchRoot" /\ act2.tag = "BranchRoot")
     /\ ~(act1.tag = "EnableCutoff" /\ act2.tag = "EnableCutoff")
     /\ (act1.tag = "BranchRoot" =>
@@ -246,6 +268,7 @@ AppendFragRec(dag, frag, idx, wBase, w, ep) ==
              node == [
                  id          |-> gid,
                  kind        |-> st.kind,
+                 certSource  |-> st.certSource,
                  epoch       |-> ep,
                  worker      |-> w,
                  nodeId      |-> st.nodeId,
@@ -297,6 +320,7 @@ AppendUnsplit(dag, ep, nodeId, d1, a1, d2, a2) ==
         node == [
             id          |-> gid,
             kind        |-> "Unsplit",
+            certSource  |-> "Unsplit",
             epoch       |-> ep,
             worker      |-> 0,
             nodeId      |-> nodeId,
@@ -357,17 +381,18 @@ CanonicalBarrierStitch(run) ==
             ELSE IF ep = MaxEpochs THEN "WorkLimit"
             ELSE "None"
     IN [run EXCEPT
-            !.phase        = "PostBarrier",
-            !.stopReason   = doneReason,
-            !.proofDag     = dag3,
-            !.committedLen = Len(dag3),
-            !.localFrag    = [w \in Workers |-> <<>>],
-            !.workerDone   = [w \in Workers |-> FALSE],
-            !.lastArrival  = run.arrivalOrder,
-            !.arrivalOrder = <<>>,
-            !.nodeTree     = tree3,
-            !.cutoffStep   = cut2,
-            !.cutPool      = pool2]
+            !.phase         = "PostBarrier",
+            !.stopReason    = doneReason,
+            !.proofDag      = dag3,
+            !.committedLen  = Len(dag3),
+            !.localFrag     = [w \in Workers |-> <<>>],
+            !.workerDone    = [w \in Workers |-> FALSE],
+            !.lastArrival   = run.arrivalOrder,
+            !.arrivalOrder  = <<>>,
+            !.nodeTree      = tree3,
+            !.cutoffStep    = cut2,
+            !.cutoffGridded = (cut2 > 0),
+            !.cutPool       = pool2]
 
 -----------------------------------------------------------------------------
 (* Terminal completion (Optimal / Infeasible / WorkLimit) & CutoffRef discharge *)
@@ -383,6 +408,7 @@ CloseOpenNodePartial(dag, tree, nid, ep, cutStep) ==
              node == [
                  id          |-> gid,
                  kind        |-> "Linear",
+                 certSource  |-> "SafeBound",
                  epoch       |-> ep,
                  worker      |-> 0,
                  nodeId      |-> nid,
@@ -406,6 +432,7 @@ DischargeCutoffOnDag(dag, rootStep, ep, cutStep) ==
              aboveNode == [
                  id          |-> aboveId,
                  kind        |-> "CutoffAboveAsm",
+                 certSource  |-> "Assumption",
                  epoch       |-> ep,
                  worker      |-> 0,
                  nodeId      |-> 0,
@@ -560,6 +587,7 @@ RefType ==
 
 LocalStepOK(st) ==
     /\ st.kind \in {"GlobalLemma", "BranchAsm", "CutoffAsm", "Linear", "Rounded"}
+    /\ st.certSource \in CertSources
     /\ st.nodeId \in 0..MaxNodes
     /\ Len(st.deps) <= 3
     /\ \A j \in 1..Len(st.deps) : st.deps[j] \in RefType
@@ -586,6 +614,7 @@ RunTypeOK(run) ==
         LET n == run.proofDag[i]
         IN /\ n.id = i
            /\ n.kind \in StepKinds
+           /\ n.certSource \in CertSources
            /\ n.epoch \in 0..MaxEpochs
            /\ n.worker \in 0..W
            /\ n.nodeId \in 0..MaxNodes
@@ -603,6 +632,8 @@ RunTypeOK(run) ==
     /\ \A i \in 1..Len(run.lastArrival) : run.lastArrival[i] \in Workers
     /\ \A n \in 1..MaxNodes : NodeRecOK(run.nodeTree[n])
     /\ run.cutoffStep \in 0..Len(run.proofDag)
+    /\ run.cutoffGridded \in BOOLEAN
+    /\ run.steeringObserved \in BOOLEAN
     /\ run.cutPool \subseteq (1..Len(run.proofDag))
     /\ run.evictedCuts \subseteq (1..Len(run.proofDag))
     /\ run.finalRoot \in 0..Len(run.proofDag)
@@ -862,6 +893,24 @@ RunFinalAssumptionsEmpty(run) ==
 FinalAssumptionsEmpty ==
     /\ RunFinalAssumptionsEmpty(runA)
     /\ RunFinalAssumptionsEmpty(runB)
+
+RunClosedLeavesExactCertified(run) ==
+    /\ \A id \in 1..Len(run.proofDag) :
+        run.proofDag[id].certSource \in CertSources
+    /\ \A n \in 1..MaxNodes :
+        (run.nodeTree[n].state = "Closed") =>
+            /\ run.nodeTree[n].claimStep \in 1..Len(run.proofDag)
+            /\ LET cs == run.proofDag[run.nodeTree[n].claimStep].certSource
+               IN /\ cs \in {"SafeBound", "Farkas", "Unsplit"}
+                  /\ (run.nodeTree[n].claimKind = "Absurd" =>
+                        cs \in {"Farkas", "Unsplit"})
+                  /\ (run.nodeTree[n].claimKind = "Bound" =>
+                        cs \in {"SafeBound", "Unsplit"})
+    /\ (run.cutoffStep > 0) => run.cutoffGridded
+
+ClosedLeavesExactCertified ==
+    /\ RunClosedLeavesExactCertified(runA)
+    /\ RunClosedLeavesExactCertified(runB)
 
 CanonicalStitchDeterminism ==
     /\ (runA.phase = "BarrierReady" /\ runB.phase = "BarrierReady") =>

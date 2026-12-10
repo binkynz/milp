@@ -1,6 +1,7 @@
-//! Counter families, pricing weights, base operation constants, and unweighted statistics.
+//! Counter families, fixed-point sub-tick pricing weights, base operation constants, and
+//! unweighted statistics.
 
-/// The 12 deterministic work-accounting families tracked by [`crate::clock::WorkClock`] and
+/// The 12 deterministic work-accounting families tracked by [`crate::clock::DetClock`] and
 /// [`crate::clock::GlobalClock`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,35 +108,50 @@ impl CounterFamily {
     }
 }
 
-/// Fixed-denominator pricing weights (raw units per 1,024 family operations) across all 12
-/// [`CounterFamily`] buckets.
+/// Fixed-point sub-tick pricing weights (sub-ticks per operation, where `2^20 = 1_048_576`
+/// sub-ticks equal one unit work tick) across all 12 [`CounterFamily`] buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FamilyWeights {
-    per_1024: [u32; CounterFamily::COUNT],
+    sub_ticks_per_op: [u32; CounterFamily::COUNT],
 }
 
 impl FamilyWeights {
-    /// Fixed denominator for per-family weights (`1,024`).
-    pub const DENOMINATOR: u64 = 1_024;
+    /// Fixed sub-tick scale (`1_048_576 = 2^20` sub-ticks per unit work tick).
+    pub const SUB_TICKS_PER_TICK: u64 = 1_u64 << 20;
 
-    /// Constructs weights from dense per-1,024 rates in [`CounterFamily::ALL`] order.
-    pub const fn new(per_1024: [u32; CounterFamily::COUNT]) -> FamilyWeights {
-        FamilyWeights { per_1024 }
+    /// Constructs weights from dense sub-ticks-per-operation rates in [`CounterFamily::ALL`]
+    /// order.
+    pub const fn new(sub_ticks_per_op: [u32; CounterFamily::COUNT]) -> FamilyWeights {
+        FamilyWeights { sub_ticks_per_op }
     }
 
-    /// Uniform weights where every operation costs 1 raw work unit (`1,024 / 1,024`).
+    /// Uniform weights where `1,024` operations equal one work tick (`1,024` sub-ticks per op).
     pub const fn uniform() -> FamilyWeights {
         FamilyWeights {
-            per_1024: [1_024; CounterFamily::COUNT],
+            sub_ticks_per_op: [1_024; CounterFamily::COUNT],
         }
     }
 
-    /// Returns all per-1,024 weights in [`CounterFamily::ALL`] order.
-    pub const fn per_1024(self) -> [u32; CounterFamily::COUNT] {
-        self.per_1024
+    /// Unit sub-tick weights where each operation records exactly `1` sub-tick.
+    pub const fn unit_sub_ticks() -> FamilyWeights {
+        FamilyWeights {
+            sub_ticks_per_op: [1; CounterFamily::COUNT],
+        }
     }
 
-    /// Returns the per-1,024 weight for `family`.
+    /// Unit work-tick weights where each operation records `1 << 20` sub-ticks (`1` whole tick).
+    pub const fn unit_ticks() -> FamilyWeights {
+        FamilyWeights {
+            sub_ticks_per_op: [1_u32 << 20; CounterFamily::COUNT],
+        }
+    }
+
+    /// Returns all sub-ticks-per-operation weights in [`CounterFamily::ALL`] order.
+    pub const fn sub_ticks_per_op(self) -> [u32; CounterFamily::COUNT] {
+        self.sub_ticks_per_op
+    }
+
+    /// Returns the sub-tick rate per operation for `family`.
     pub const fn rate(self, family: CounterFamily) -> u32 {
         let [
             engine,
@@ -150,7 +166,7 @@ impl FamilyWeights {
             polish,
             correction_384,
             correction_wide,
-        ] = self.per_1024;
+        ] = self.sub_ticks_per_op;
 
         match family {
             CounterFamily::Engine => engine,
@@ -168,7 +184,7 @@ impl FamilyWeights {
         }
     }
 
-    /// Returns a copy with `family` updated to `rate`.
+    /// Returns a copy with `family` updated to `rate` sub-ticks per operation.
     pub const fn with(self, family: CounterFamily, rate: u32) -> FamilyWeights {
         let [
             mut engine,
@@ -183,7 +199,7 @@ impl FamilyWeights {
             mut polish,
             mut correction_384,
             mut correction_wide,
-        ] = self.per_1024;
+        ] = self.sub_ticks_per_op;
 
         match family {
             CounterFamily::Engine => engine = rate,
@@ -201,7 +217,7 @@ impl FamilyWeights {
         }
 
         FamilyWeights {
-            per_1024: [
+            sub_ticks_per_op: [
                 engine,
                 factorisation,
                 update,
@@ -218,13 +234,17 @@ impl FamilyWeights {
         }
     }
 
-    /// Prices unweighted family totals into deterministic raw work units using `u128` ceiling
-    /// division and saturating addition.
+    /// Computes saturating sub-ticks for `count` operations in `family`.
+    pub const fn charge_for(self, family: CounterFamily, count: u64) -> u64 {
+        count.saturating_mul(self.rate(family) as u64)
+    }
+
+    /// Prices unweighted family totals into deterministic sub-ticks using saturating multiplication
+    /// and addition.
     pub fn price(self, counts: &[u64; CounterFamily::COUNT]) -> u64 {
         let mut total = 0_u128;
-        for (count, rate) in counts.iter().zip(self.per_1024.iter()) {
-            let weighted = u128::from(*count) * u128::from(*rate);
-            total = total.saturating_add(weighted.div_ceil(u128::from(FamilyWeights::DENOMINATOR)));
+        for (count, rate) in counts.iter().zip(self.sub_ticks_per_op.iter()) {
+            total = total.saturating_add(u128::from(*count) * u128::from(*rate));
         }
 
         u64::try_from(total).unwrap_or(u64::MAX)

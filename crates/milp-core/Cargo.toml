@@ -33,8 +33,8 @@ tracing.workspace = true
 proptest.workspace = true
 
 [[example]]
-name = "clock_and_scale"
-path = "examples/clock_and_scale.rs"
+name = "problem_and_clock"
+path = "examples/problem_and_clock.rs"
 required-features = ["bigint"]
 
 [lints]

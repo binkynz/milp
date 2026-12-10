@@ -1,7 +1,7 @@
-use milp_simplex::solve::ray;
+use milp_simplex::cert;
 
 fn main() {
-    let _ray = ray::Ray {
+    let _ray = cert::Ray {
         entries: Vec::new(),
     };
 }

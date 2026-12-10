@@ -1,9 +1,9 @@
 #![allow(unreachable_code)]
 
-use milp_simplex::bound;
+use milp_simplex::cert;
 
 fn main() {
-    let _reduced = bound::Reduced {
+    let _reduced = cert::Reduced {
         value: todo!(),
         binding: todo!(),
     };

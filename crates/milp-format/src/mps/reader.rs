@@ -1,5 +1,11 @@
 //! Free- and fixed-format MPS line parser.
 
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
+
+use flate2::read::GzDecoder;
+
 use milp_core::raw as core_raw;
 use milp_exact::decimal;
 
@@ -15,6 +21,26 @@ enum Format {
 /// Parses MPS `text` (auto-detecting fixed vs free column format).
 pub(in crate::mps) fn parse(text: &str) -> Result<mps::Mps, mps::Error> {
     Parser::new().parse(text)
+}
+
+/// Reads and parses an MPS file (or `.gz` gzip-compressed MPS file) from `path`.
+pub(in crate::mps) fn read(path: &Path) -> Result<mps::Mps, mps::Error> {
+    let io = |source| mps::Error::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let bytes = fs::read(path).map_err(io)?;
+    let text = if path.extension().is_some_and(|ext| ext == "gz") {
+        let mut out = String::new();
+        GzDecoder::new(bytes.as_slice())
+            .read_to_string(&mut out)
+            .map_err(io)?;
+        out
+    } else {
+        String::from_utf8(bytes).map_err(|_| mps::Error::Encoding)?
+    };
+
+    parse(&text)
 }
 
 struct DocBuffer {
@@ -36,6 +62,7 @@ struct ReadCursor {
     // The kind the last MARKER line set for the columns that follow it.
     marker: core_raw::RawVarKind,
     entries_buf: Vec<mps::Entry>,
+    active_sos: Option<mps::Sos>,
 }
 
 struct Parser<'a> {
@@ -63,6 +90,7 @@ impl<'a> Parser<'a> {
                 format: Format::Free,
                 marker: core_raw::RawVarKind::Continuous,
                 entries_buf: Vec::with_capacity(4),
+                active_sos: None,
             },
         }
     }
@@ -83,6 +111,8 @@ impl<'a> Parser<'a> {
                         | lexer::Section::Rhs
                         | lexer::Section::Ranges
                         | lexer::Section::Bounds
+                        | lexer::Section::Indicators
+                        | lexer::Section::Sos
                 )
             {
                 if line.as_bytes().iter().all(u8::is_ascii_whitespace) {
@@ -104,6 +134,8 @@ impl<'a> Parser<'a> {
                             .extend_ranges(self.cursor.entries_buf.drain(..));
                     }
                     lexer::Section::Bounds => self.bound(number, line, &[])?,
+                    lexer::Section::Indicators => self.indicator(number, line, &[])?,
+                    lexer::Section::Sos => self.sos_line(number, line, &[])?,
                     lexer::Section::Start
                     | lexer::Section::Sense
                     | lexer::Section::ObjName
@@ -161,6 +193,8 @@ impl<'a> Parser<'a> {
                         .extend_ranges(self.cursor.entries_buf.drain(..));
                 }
                 lexer::Section::Bounds => self.bound(number, line, &tokens)?,
+                lexer::Section::Indicators => self.indicator(number, line, &tokens)?,
+                lexer::Section::Sos => self.sos_line(number, line, &tokens)?,
             }
         }
 
@@ -171,6 +205,9 @@ impl<'a> Parser<'a> {
     }
 
     fn header(&mut self, number: usize, line: &str, tokens: &[&str]) -> Result<bool, mps::Error> {
+        if let Some(sos) = self.cursor.active_sos.take() {
+            self.doc.sections.push_sos(sos);
+        }
         let keyword = tokens.first().copied().unwrap_or_default();
         if lexer::Section::refused(keyword) {
             return Err(mps::Error::Unsupported {
@@ -531,6 +568,91 @@ impl<'a> Parser<'a> {
             kind,
             value: value.map(str::parse::<decimal::Decimal>).transpose()?,
         })
+    }
+
+    fn try_fixed_fallback<T>(
+        &mut self,
+        free_res: Result<T, mps::Error>,
+        parse_fixed: impl FnOnce(&lexer::NameMap<'a>, &lexer::NameMap<'a>) -> Result<T, mps::Error>,
+    ) -> Result<T, mps::Error> {
+        match free_res {
+            Ok(val) => Ok(val),
+            Err(error) if Parser::should_try_fixed(&error) => {
+                if let Ok(val) = parse_fixed(&self.names.rows, &self.names.columns) {
+                    self.cursor.format = Format::Fixed;
+                    Ok(val)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn indicator(
+        &mut self,
+        number: usize,
+        line: &'a str,
+        tokens: &[&'a str],
+    ) -> Result<(), mps::Error> {
+        let indicator = match self.cursor.format {
+            Format::Fixed => {
+                lexer::fixed_indicator(number, line, &self.names.rows, &self.names.columns)?
+            }
+            Format::Free => {
+                let free =
+                    lexer::free_indicator(number, tokens, &self.names.rows, &self.names.columns);
+                self.try_fixed_fallback(free, |r, c| lexer::fixed_indicator(number, line, r, c))?
+            }
+        };
+
+        self.doc.sections.push_indicator(indicator);
+        Ok(())
+    }
+
+    fn sos_line(
+        &mut self,
+        number: usize,
+        line: &'a str,
+        tokens: &[&'a str],
+    ) -> Result<(), mps::Error> {
+        let card = match self.cursor.format {
+            Format::Fixed => lexer::fixed_sos_resolved(number, line, &self.names.columns)?,
+            Format::Free => {
+                let has_sos = self.cursor.active_sos.is_some();
+                let free = lexer::free_sos(number, line, tokens, has_sos, &self.names.columns);
+                self.try_fixed_fallback(free, |_, c| lexer::fixed_sos_resolved(number, line, c))?
+            }
+        };
+
+        match card {
+            lexer::ResolvedSosCard::Set {
+                kind,
+                name,
+                priority,
+            } => {
+                if let Some(prev) = self.cursor.active_sos.take() {
+                    self.doc.sections.push_sos(prev);
+                }
+                self.cursor.active_sos = Some(mps::Sos {
+                    name: name.to_owned(),
+                    kind,
+                    priority,
+                    entries: Vec::new(),
+                });
+            }
+            lexer::ResolvedSosCard::Member { column, weight } => {
+                let Some(active) = self.cursor.active_sos.as_mut() else {
+                    return Err(mps::Error::Malformed {
+                        line: number,
+                        reason: "SOS member before S1/S2 header",
+                    });
+                };
+                active.entries.push(mps::SosEntry { column, weight });
+            }
+        }
+
+        Ok(())
     }
 
     fn split_ascii_ws(line: &'a str, out: &mut Vec<&'a str>) {

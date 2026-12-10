@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::{settings, tolerance};
-use crate::factor::{self, policy, route};
+use crate::factor::{self, policy as factor_policy, route};
 use crate::index::{self, Key as _};
 use crate::model::{
     self, column, row, {builder, fixture, generator},
 };
+use crate::policy;
 use crate::slot;
 use crate::sparse::{self, scattered};
 
@@ -111,11 +111,11 @@ impl ProductForm {
 // solves an update, after a factorisation that cost `cost`. Returns the update that asked for a
 // rebuild and why.
 fn first_rebuild(
-    trigger: settings::Trigger,
+    trigger: policy::RefactorTrigger,
     cost: u64,
     growth: usize,
-) -> Option<(u32, policy::Reason)> {
-    let mut policy = policy::Policy::new(trigger, 100);
+) -> Option<(u32, crate::factor::policy::Reason)> {
+    let mut policy = factor_policy::Policy::new(trigger, 100);
     policy.restart(1_000, cost);
     for update in 1..=1_000_u32 {
         for _ in 0..4 {
@@ -135,7 +135,7 @@ fn lowest(cost: u64, growth: usize) -> u32 {
         let solves: f64 = (1..=updates)
             .map(|update| 4.0 * (growth * (update as usize - 1)) as f64)
             .sum();
-        ((cost * tolerance::AMORTISED_COST) as f64 + solves) / f64::from(updates)
+        ((cost * policy::AMORTISED_COST) as f64 + solves) / f64::from(updates)
     };
     (2..)
         .find(|&updates| average(updates) >= average(updates - 1))
@@ -147,26 +147,35 @@ fn lowest(cost: u64, growth: usize) -> u32 {
 #[test]
 fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
     for (cost, growth) in [(2_000, 10), (10_000, 10), (5_000, 40), (50, 1), (1, 50)] {
-        let expected = lowest(cost, growth).max(tolerance::UPDATE_LIMIT_MIN);
+        let expected = lowest(cost, growth).max(policy::UPDATE_LIMIT_MIN);
         assert_eq!(
-            first_rebuild(settings::Trigger::Amortised, cost, growth),
-            Some((expected, policy::Reason::Amortised)),
+            first_rebuild(policy::RefactorTrigger::Amortised, cost, growth),
+            Some((expected, crate::factor::policy::Reason::Amortised)),
             "cost {cost}, growth {growth}"
         );
         assert_eq!(
-            first_rebuild(settings::Trigger::UpdateLimit, cost, growth),
-            Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+            first_rebuild(policy::RefactorTrigger::UpdateLimit, cost, growth),
+            Some((
+                policy::RefactorTrigger::UpdateLimit.limit(0),
+                crate::factor::policy::Reason::UpdateLimit
+            ))
         );
     }
     // A factor that does not grow costs its solves nothing more, so only the limit rebuilds it.
     assert_eq!(
-        first_rebuild(settings::Trigger::Amortised, 1_000, 0),
-        Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+        first_rebuild(policy::RefactorTrigger::Amortised, 1_000, 0),
+        Some((
+            policy::RefactorTrigger::UpdateLimit.limit(0),
+            crate::factor::policy::Reason::UpdateLimit
+        ))
     );
     // A dear factorisation is amortised over more updates than the scaled limit allows.
     assert_eq!(
-        first_rebuild(settings::Trigger::Amortised, 10_000_000_000, 1),
-        Some((tolerance::UPDATE_LIMIT, policy::Reason::UpdateLimit))
+        first_rebuild(policy::RefactorTrigger::Amortised, 10_000_000_000, 1),
+        Some((
+            policy::RefactorTrigger::UpdateLimit.limit(0),
+            crate::factor::policy::Reason::UpdateLimit
+        ))
     );
 }
 
@@ -174,17 +183,23 @@ fn the_amortised_trigger_rebuilds_where_the_work_per_update_is_lowest() {
 fn only_the_amortised_trigger_raises_the_limit_with_the_rows() {
     for rows in [1, 100, 399, 400, 1_000, 4_000, 1_000_000] {
         assert_eq!(
-            settings::Trigger::UpdateLimit.limit(rows),
-            tolerance::UPDATE_LIMIT
+            policy::RefactorTrigger::UpdateLimit.limit(rows),
+            policy::RefactorTrigger::UpdateLimit.limit(0)
         );
-        let scaled = (rows / tolerance::UPDATE_LIMIT_ROWS)
-            .clamp(tolerance::UPDATE_LIMIT, tolerance::UPDATE_LIMIT_MAX);
-        assert_eq!(settings::Trigger::Amortised.limit(rows), scaled, "{rows}");
+        let scaled = (rows / 24).clamp(policy::RefactorTrigger::UpdateLimit.limit(0), 400);
+        assert_eq!(
+            policy::RefactorTrigger::Amortised.limit(rows),
+            scaled,
+            "{rows}"
+        );
     }
-    assert_eq!(settings::Trigger::Amortised.limit(6_000), 250);
+    assert_eq!(policy::RefactorTrigger::Amortised.limit(6_000), 250);
 
-    let mut policy = policy::Policy::new(settings::Trigger::Amortised, 100);
-    assert_eq!(policy.limit(), tolerance::UPDATE_LIMIT);
+    let mut policy = factor_policy::Policy::new(policy::RefactorTrigger::Amortised, 100);
+    assert_eq!(
+        policy.limit(),
+        policy::RefactorTrigger::UpdateLimit.limit(0)
+    );
     policy.begin(7_200);
     assert_eq!(policy.limit(), 300);
     policy.halve();
@@ -215,9 +230,9 @@ fn only_the_paths_solves_move_the_amortised_account() {
     let mut factor = factor::Factor::new(
         problem.rows,
         problem.structurals,
-        settings::Hypersparsity::On,
-        settings::Trigger::Amortised,
-        tolerance::DenseBump::default(),
+        policy::Hypersparsity::On,
+        policy::RefactorTrigger::Amortised,
+        policy::DenseBump::default(),
     );
     factor.factorise(&mut basic, &problem.matrix).unwrap();
     for column in 0..2 {
@@ -350,9 +365,9 @@ impl Problem {
         factor::Factor::new(
             self.rows,
             self.structurals,
-            settings::Hypersparsity::On,
-            settings::Trigger::UpdateLimit,
-            tolerance::DenseBump::default(),
+            policy::Hypersparsity::On,
+            policy::RefactorTrigger::UpdateLimit,
+            policy::DenseBump::default(),
         )
     }
 
@@ -563,7 +578,7 @@ impl Problem {
             let x = self.solve(factor, &rhs);
             let residual = self.primal_residual(basic, &rhs, &x);
             assert!(
-                residual <= tolerance::RESIDUAL,
+                residual <= policy::AcceptancePolicy::default().residual,
                 "{}: FTRAN residual {residual:e}",
                 self.name
             );
@@ -572,7 +587,7 @@ impl Problem {
             let y = self.solve_transposed(factor, &rhs);
             let residual = self.dual_residual(basic, &rhs, &y);
             assert!(
-                residual <= tolerance::RESIDUAL,
+                residual <= policy::AcceptancePolicy::default().residual,
                 "{}: BTRAN residual {residual:e}",
                 self.name
             );
@@ -672,13 +687,13 @@ fn forrest_tomlin_agrees_with_product_form() {
             *basic.get_mut(leaving).unwrap() = entering;
             updates += 1;
             let fill = (ours.factors.upper.nonzeros() + ours.factors.update.nonzeros()) as f64;
-            let grown = fill > tolerance::FILL_GROWTH * ours.schedule.policy.factorised() as f64;
+            let grown = fill > policy::FILL_GROWTH * ours.schedule.policy.factorised() as f64;
             assert!(
                 matches!(
                     (reason, grown),
                     (None, false)
-                        | (Some(policy::Reason::SmallDiagonal), _)
-                        | (Some(policy::Reason::FillGrowth), true)
+                        | (Some(crate::factor::policy::Reason::SmallDiagonal), _)
+                        | (Some(crate::factor::policy::Reason::FillGrowth), true)
                 ),
                 "{}: step {step}: {reason:?} at fill {fill}",
                 problem.name
@@ -848,10 +863,10 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
             for transposed in [false, true] {
                 factor.take_touched();
                 let solved: Vec<(Vec<u64>, u64)> = [
-                    (settings::Hypersparsity::On, 0.0),
-                    (settings::Hypersparsity::On, 0.2),
-                    (settings::Hypersparsity::Off, 0.2),
-                    (settings::Hypersparsity::On, 1.0),
+                    (policy::Hypersparsity::On, 0.0),
+                    (policy::Hypersparsity::On, 0.2),
+                    (policy::Hypersparsity::Off, 0.2),
+                    (policy::Hypersparsity::On, 1.0),
                 ]
                 .iter()
                 .map(|&(hypersparsity, density)| {
@@ -880,7 +895,7 @@ fn every_route_agrees_bitwise_on_denser_right_hand_sides() {
         factor
             .schedule
             .density
-            .force_hypersparsity(settings::Hypersparsity::On);
+            .force_hypersparsity(policy::Hypersparsity::On);
     }
     assert!(walked < swept, "{walked} against {swept}");
 }
@@ -1015,24 +1030,24 @@ fn a_raise_once_lasts_until_the_threshold_settles() {
     let mut factor = factor::Factor::new(
         1,
         1,
-        settings::Hypersparsity::On,
-        settings::Trigger::default(),
-        tolerance::DenseBump::default(),
+        policy::Hypersparsity::On,
+        policy::RefactorTrigger::default(),
+        policy::DenseBump::default(),
     );
 
     factor.raise_threshold_once();
-    assert_eq!(factor.threshold(), tolerance::LU_THRESHOLDS[1]);
+    assert_eq!(factor.threshold(), policy::LU_THRESHOLDS[1]);
     factor.settle_threshold();
-    assert_eq!(factor.threshold(), tolerance::LU_THRESHOLDS[0]);
+    assert_eq!(factor.threshold(), policy::LU_THRESHOLDS[0]);
 
     factor.raise_threshold();
     factor.raise_threshold_once();
-    assert_eq!(factor.threshold(), tolerance::LU_THRESHOLDS[2]);
+    assert_eq!(factor.threshold(), policy::LU_THRESHOLDS[2]);
     factor.settle_threshold();
-    assert_eq!(factor.threshold(), tolerance::LU_THRESHOLDS[1]);
+    assert_eq!(factor.threshold(), policy::LU_THRESHOLDS[1]);
 
     factor.begin();
-    assert_eq!(factor.threshold(), tolerance::LU_THRESHOLDS[0]);
+    assert_eq!(factor.threshold(), policy::LU_THRESHOLDS[0]);
 }
 
 #[test]
@@ -1247,7 +1262,7 @@ fn small_diagonal_asks_for_a_rebuild() {
         .unwrap();
     assert_eq!(
         factor.update(slot::Position::from_slot(1)).unwrap(),
-        Some(policy::Reason::SmallDiagonal)
+        Some(crate::factor::policy::Reason::SmallDiagonal)
     );
 }
 
@@ -1351,9 +1366,12 @@ fn small_diagonal_is_relative_to_the_spike() {
 
     assert_eq!(
         reason(1_000_000_000_000),
-        Some(policy::Reason::SmallDiagonal)
+        Some(crate::factor::policy::Reason::SmallDiagonal)
     );
-    assert_eq!(reason(1_100_000_000), Some(policy::Reason::SmallDiagonal));
+    assert_eq!(
+        reason(1_100_000_000),
+        Some(crate::factor::policy::Reason::SmallDiagonal)
+    );
     assert_eq!(reason(900_000_000), None);
 }
 
@@ -1364,7 +1382,7 @@ fn update_limit_asks_for_a_rebuild() {
     let mut factor = problem.factor();
     factor.factorise(&mut basic, &problem.matrix).unwrap();
 
-    for update in 1..=tolerance::UPDATE_LIMIT {
+    for update in 1..=policy::RefactorTrigger::UpdateLimit.limit(0) {
         let entering = problem.var(update % 2);
         let mut alpha = scattered::Scattered::new(problem.rows);
         factor
@@ -1375,7 +1393,8 @@ fn update_limit_asks_for_a_rebuild() {
             )
             .unwrap();
 
-        let expected = (update == tolerance::UPDATE_LIMIT).then_some(policy::Reason::UpdateLimit);
+        let expected = (update == policy::RefactorTrigger::UpdateLimit.limit(0))
+            .then_some(crate::factor::policy::Reason::UpdateLimit);
         assert_eq!(
             factor.update(slot::Position::from_slot(0)).unwrap(),
             expected,
@@ -1412,8 +1431,8 @@ fn fill_growth_asks_for_a_rebuild() {
 
         let reason = factor.update(slot::Position::from_slot(column)).unwrap();
         let fill = (factor.factors.upper.nonzeros() + factor.factors.update.nonzeros()) as f64;
-        let expected = (fill > tolerance::FILL_GROWTH * factor.schedule.policy.factorised() as f64)
-            .then_some(policy::Reason::FillGrowth);
+        let expected = (fill > policy::FILL_GROWTH * factor.schedule.policy.factorised() as f64)
+            .then_some(crate::factor::policy::Reason::FillGrowth);
         assert_eq!(reason, expected, "column {column} at fill {fill}");
         grown += usize::from(reason.is_some());
     }
@@ -1738,16 +1757,16 @@ fn dense_bump_runs_across_high_markowitz_thresholds_and_custom_config() {
         matrix: sparse::Lines::from_lines(dense_cols),
         largest: 45.0,
     };
-    let config = tolerance::DenseBump {
+    let config = policy::DenseBump {
         tile_cap: 16,
         max_rows: 256,
-        density: tolerance::DensityRatio::new(3, 4).unwrap(),
+        density: policy::DensityRatio::new(3, 4).unwrap(),
     };
     let mut factor = factor::Factor::new(
         problem.rows,
         problem.structurals,
-        settings::Hypersparsity::On,
-        settings::Trigger::default(),
+        policy::Hypersparsity::On,
+        policy::RefactorTrigger::default(),
         config,
     );
     // Escalate LU threshold past 0.25 (0.5 and 0.9) where the sparse guard applies and verify factorisation still succeeds.
@@ -1796,9 +1815,9 @@ fn order_compaction_past_quarter_holes_matches_dense_and_hypersparse_solves() {
     let mut dense_factor = factor::Factor::new(
         problem.rows,
         problem.structurals,
-        settings::Hypersparsity::Off,
-        settings::Trigger::default(),
-        tolerance::DenseBump::default(),
+        policy::Hypersparsity::Off,
+        policy::RefactorTrigger::default(),
+        policy::DenseBump::default(),
     );
     let mut hyper_factor = problem.factor();
     dense_factor.factorise(&mut basic, &problem.matrix).unwrap();
@@ -1880,4 +1899,169 @@ fn order_compaction_past_quarter_holes_matches_dense_and_hypersparse_solves() {
 
 fn bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|value| value.to_bits()).collect()
+}
+
+#[test]
+fn disjoint_singleton_batch_and_dense_bump_agree_across_tile_caps() {
+    let n = 28_u32;
+    let prefix = 10_u32;
+    let cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
+        .map(|c| {
+            if c < prefix {
+                vec![(slot::Row::from_slot(c), 4.0 + f64::from(c) * 0.25)]
+            } else {
+                let mut entries = Vec::new();
+                if c % 2 == 0 {
+                    entries.push((slot::Row::from_slot(c % prefix), 0.5));
+                }
+                for r in prefix..n {
+                    let diag = if r == c { 32.0 } else { 0.0 };
+                    let off = 1.0 / (1.0 + f64::from((r + c) % 5));
+                    entries.push((slot::Row::from_slot(r), diag + off));
+                }
+                entries
+            }
+        })
+        .collect();
+    let problem = Problem {
+        name: "singleton_dense_28".to_owned(),
+        rows: n,
+        structurals: n,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 36.0,
+    };
+    let mut reference = scattered::Scattered::new(n);
+    let mut rhs = scattered::Scattered::new(n);
+    for r in 0..n {
+        rhs.add(
+            slot::Row::from_slot(r),
+            (f64::from(r) + 1.0) * 0.5,
+            scattered::Mode::Sparse,
+        )
+        .unwrap();
+    }
+
+    let mut expected_bits: Option<Vec<u64>> = None;
+    for tile_cap in [4_u32, 8, 16, 20, 64] {
+        let config = policy::DenseBump {
+            tile_cap,
+            max_rows: 256,
+            density: policy::DensityRatio::new(3, 4).unwrap(),
+        };
+        let mut factor = factor::Factor::new(
+            problem.rows,
+            problem.structurals,
+            policy::Hypersparsity::On,
+            policy::RefactorTrigger::default(),
+            config,
+        );
+        for raises in 0..3 {
+            if raises > 0 {
+                let _ = factor.raise_threshold();
+            }
+            let mut basic: index::Vec<slot::Position, slot::Var> =
+                (0..n).map(|c| problem.var(c)).collect();
+            assert_eq!(
+                factor.factorise(&mut basic, &problem.matrix).unwrap(),
+                factor::Factorised::Complete
+            );
+            problem.assert_nonsingular(&mut factor, &basic, &mut Rng(100 + u64::from(tile_cap)));
+            reference.clear();
+            factor
+                .ftran(&rhs, &mut reference, route::Purpose::Primal)
+                .unwrap();
+            let current = bits(reference.values());
+            if let Some(prev) = &expected_bits {
+                for (a, b) in prev.iter().zip(&current) {
+                    let (fa, fb) = (f64::from_bits(*a), f64::from_bits(*b));
+                    assert!((fa - fb).abs() <= 1e-11);
+                }
+            } else {
+                expected_bits = Some(current);
+            }
+        }
+    }
+}
+
+#[test]
+fn forrest_tomlin_empty_leaving_row_fast_path_preserves_solves() {
+    let n = 6_u32;
+    let mut cols: Vec<Vec<(slot::Row, f64)>> = (0..n)
+        .map(|c| {
+            (c..n)
+                .map(|r| {
+                    let val = if r == c { 3.0 } else { 0.5 };
+                    (slot::Row::from_slot(r), val)
+                })
+                .collect()
+        })
+        .collect();
+    cols.push(
+        (0..n)
+            .map(|r| (slot::Row::from_slot(r), if r == 0 { 2.5 } else { 0.5 }))
+            .collect(),
+    );
+    let problem = Problem {
+        name: "ft_empty_row".to_owned(),
+        rows: n,
+        structurals: n + 1,
+        matrix: sparse::Lines::from_lines(cols),
+        largest: 3.0,
+    };
+
+    let mut updated_factor = problem.factor();
+    let mut basic: index::Vec<slot::Position, slot::Var> = (0..n).map(|c| problem.var(c)).collect();
+    assert_eq!(
+        updated_factor
+            .factorise(&mut basic, &problem.matrix)
+            .unwrap(),
+        factor::Factorised::Complete
+    );
+
+    let entering = problem.var(n);
+    let mut alpha = scattered::Scattered::new(n);
+    updated_factor
+        .ftran(
+            &problem.column(entering),
+            &mut alpha,
+            route::Purpose::Entering,
+        )
+        .unwrap();
+    let leaving = alpha
+        .entries()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap()
+        .0;
+    assert!(updated_factor.update(leaving).unwrap().is_none());
+    *basic.get_mut(leaving).unwrap() = entering;
+
+    let mut fresh_factor = problem.factor();
+    let mut fresh_basic = basic.clone();
+    assert_eq!(
+        fresh_factor
+            .factorise(&mut fresh_basic, &problem.matrix)
+            .unwrap(),
+        factor::Factorised::Complete
+    );
+
+    let mut rhs = scattered::Scattered::new(n);
+    for r in 0..n {
+        rhs.add(
+            slot::Row::from_slot(r),
+            f64::from(r) + 1.0,
+            scattered::Mode::Sparse,
+        )
+        .unwrap();
+    }
+    let mut out_ft = scattered::Scattered::new(n);
+    let mut out_fresh = scattered::Scattered::new(n);
+    updated_factor
+        .ftran(&rhs, &mut out_ft, route::Purpose::Primal)
+        .unwrap();
+    fresh_factor
+        .ftran(&rhs, &mut out_fresh, route::Purpose::Primal)
+        .unwrap();
+    for (a, b) in out_ft.values().iter().zip(out_fresh.values()) {
+        assert!((a - b).abs() <= 1e-12);
+    }
 }

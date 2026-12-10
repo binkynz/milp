@@ -1,12 +1,17 @@
 -------------------------- MODULE EpochCoordinator --------------------------
 (*
- * Formal model of epoch-synchronized parallel branch-and-cut coordination.
+ * Formal model of the unified SolveDriver and epoch-synchronized parallel
+ * branch-and-cut coordination.
  *
- * Models W logical workers (1..W) sharing a canonical frontier (NodeStore),
- * executing intra-epoch chunked tasks (NodeLp, StrongBranching, Cglp, SubMip)
- * with barrier yield/pause and next-epoch resume, fixed-coordinate restart
- * re-presolve, deterministic canonical incumbent/bound commit at the epoch
- * barrier, and distributed TreeMemoryLimit enforcement.
+ * Models W logical workers (1..W) running inside one unified event loop from
+ * BeforeLpGate through Node 0 (ParRoot + CutLoopController with scale-aware
+ * tail-off and root-flag zeroing) into BranchAndCut tree search:
+ * - Carried incumbents bypass BeforeLp constructive sweeps directly into Node 0.
+ * - Workers share a canonical frontier (NodeStore), executing chunked tasks
+ *   (BeforeLp, ParRoot, NodeLp, StrongBranching, Cglp, SubMip) with barrier
+ *   yield/pause and next-epoch resume, restart re-presolve, deterministic
+ *   canonical incumbent/bound commit at the epoch barrier, and distributed
+ *   TreeMemoryLimit enforcement.
  *
  * Key properties:
  * - GlobalLowerBoundConservation: the published global dual lower bound is
@@ -19,6 +24,9 @@
  *   worker buffer, or a subsuming restarted root.
  * - DeterministicBarrierCommit: barrier commit outcomes depend solely on
  *   canonical worker-ID order (1..W), never on intra-epoch arrival order.
+ * - BeforeLpGateInvariant: carried incumbents never enter BeforeLp sweeps.
+ * - RootTailOffZerosFlags: transitioning to BranchAndCut zeroes root flags
+ *   cleanly and prevents stale root tasks from lingering in tree search.
  * - EventuallyTerminates: under fairness, every bounded run terminates cleanly.
  *)
 
@@ -35,6 +43,9 @@ CONSTANTS
 VARIABLES
     status,                  \* "Running" | "Done"
     stopReason,              \* "None" | "Completed" | "MemoryLimit" | "EpochLimit"
+    driverStage,             \* "BeforeLp" | "Node0" | "BranchAndCut"
+    rootCutStall,            \* 0..MaxRootStall consecutive low-gain root rounds
+    rootFlagsZeroed,         \* BOOLEAN: root cut/heur flags cleared on B&C entry
     epoch,                   \* 1..MaxEpochs
     formulationGen,          \* 0..MaxRestarts
     globalLb,                \* 0..MaxBound
@@ -48,14 +59,16 @@ VARIABLES
     arrivalOrder             \* Seq(1..W) recording intra-epoch barrier arrival order
 
 vars == <<
-    status, stopReason, epoch, formulationGen, globalLb, globalIncumbent,
-    committedMem, nodes, frontier, workerPhase, workerTask, workerOut,
-    arrivalOrder
+    status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+    epoch, formulationGen, globalLb, globalIncumbent, committedMem, nodes,
+    frontier, workerPhase, workerTask, workerOut, arrivalOrder
 >>
 
 Workers == 1..W
 NoIncumbent == MaxBound + 1
-TaskKinds == {"NodeLp", "StrongBranching", "Cglp", "SubMip"}
+MaxRootStall == 1
+DriverStages == {"BeforeLp", "Node0", "BranchAndCut"}
+TaskKinds == {"BeforeLp", "ParRoot", "NodeLp", "StrongBranching", "Cglp", "SubMip"}
 NodeStates == {
     "Frontier", "Active", "Paused", "BufferedReturn",
     "BufferedBranch", "Branched", "Fathomed", "Subsumed"
@@ -110,18 +123,6 @@ BestOutIncumbent(outFn) ==
 MinSet(S, fallback) ==
     IF S = {} THEN fallback
     ELSE CHOOSE x \in S : \A y \in S : x <= y
-
-MinFrontierLb(nds, fset) ==
-    MinSet({nds[i].lb : i \in fset}, NoIncumbent)
-
-MinPausedLb(tasks) ==
-    MinSet(
-        {tasks[w].lb : w \in
-            {k \in Workers :
-                /\ tasks[k].kind /= "None"
-                /\ tasks[k].paused
-                /\ NodeOwningKind(tasks[k].kind)}},
-        NoIncumbent)
 
 (* Canonical child-node records for worker w's surviving spawned children. *)
 SpawnedForWorker(w, newInc, newGen, outFn) ==
@@ -239,62 +240,93 @@ CanonicalBarrierOutcome(inp) ==
             owner |-> 0
         ]]
         allNodes0 == updatedBase \o spawnRecs
+        hasBranched == branchedParents /= {} \/ Len(allNodes0) > 1
+        nextStage ==
+            IF inp.restartMode = "RestartRoot" /\ stop = "None" THEN "Node0"
+            ELSE IF hasBranched \/ inp.driverStage = "BranchAndCut" THEN "BranchAndCut"
+            ELSE IF inp.driverStage = "BeforeLp" THEN "Node0"
+            ELSE IF newLb > inp.globalLb THEN "Node0"
+            ELSE IF inp.rootCutStall < MaxRootStall THEN "Node0"
+            ELSE "BranchAndCut"
+        nextStall ==
+            IF inp.restartMode = "RestartRoot" /\ stop = "None" THEN 0
+            ELSE IF nextStage /= "Node0" THEN inp.rootCutStall
+            ELSE IF inp.driverStage = "BeforeLp" THEN 0
+            ELSE IF newLb > inp.globalLb THEN 0
+            ELSE inp.rootCutStall + 1
+        nextFlagsZeroed == (nextStage = "BranchAndCut")
+        retainPaused(w) ==
+            /\ w \in keptPausedWorkers
+            /\ (NodeOwningKind(inp.workerTask[w].kind) \/
+                (inp.workerTask[w].kind = "ParRoot" => nextStage = "Node0"))
     IN IF stop /= "None"
        THEN [
-            status         |-> "Done",
-            stopReason     |-> stop,
-            epoch          |-> inp.epoch,
-            formulationGen |-> inp.formulationGen,
-            globalLb       |-> newLb,
-            globalInc      |-> newInc,
-            committedMem   |-> newMem,
-            nodes          |-> allNodes0,
-            frontier       |-> keptFront,
-            tasks          |-> [w \in Workers |->
-                                    IF w \in keptPausedWorkers THEN inp.workerTask[w] ELSE NoneTask]
+            status          |-> "Done",
+            stopReason      |-> stop,
+            driverStage     |-> nextStage,
+            rootCutStall    |-> nextStall,
+            rootFlagsZeroed |-> nextFlagsZeroed,
+            epoch           |-> inp.epoch,
+            formulationGen  |-> inp.formulationGen,
+            globalLb        |-> newLb,
+            globalInc       |-> newInc,
+            committedMem    |-> newMem,
+            nodes           |-> allNodes0,
+            frontier        |-> keptFront,
+            tasks           |-> [w \in Workers |->
+                                    IF retainPaused(w) THEN inp.workerTask[w] ELSE NoneTask]
        ]
        ELSE IF inp.restartMode = "None"
        THEN [
-            status         |-> "Running",
-            stopReason     |-> "None",
-            epoch          |-> inp.epoch + 1,
-            formulationGen |-> inp.formulationGen,
-            globalLb       |-> newLb,
-            globalInc      |-> newInc,
-            committedMem   |-> newMem,
-            nodes          |-> allNodes0,
-            frontier       |-> keptFront,
-            tasks          |-> [w \in Workers |->
-                                    IF w \in keptPausedWorkers THEN inp.workerTask[w] ELSE NoneTask]
+            status          |-> "Running",
+            stopReason      |-> "None",
+            driverStage     |-> nextStage,
+            rootCutStall    |-> nextStall,
+            rootFlagsZeroed |-> nextFlagsZeroed,
+            epoch           |-> inp.epoch + 1,
+            formulationGen  |-> inp.formulationGen,
+            globalLb        |-> newLb,
+            globalInc       |-> newInc,
+            committedMem    |-> newMem,
+            nodes           |-> allNodes0,
+            frontier        |-> keptFront,
+            tasks           |-> [w \in Workers |->
+                                    IF retainPaused(w) THEN inp.workerTask[w] ELSE NoneTask]
        ]
        ELSE IF inp.restartMode = "CleanFrontier"
        THEN [
-            status         |-> "Running",
-            stopReason     |-> "None",
-            epoch          |-> inp.epoch + 1,
-            formulationGen |-> nextGen,
-            globalLb       |-> newLb,
-            globalInc      |-> newInc,
-            committedMem   |-> newMem,
-            nodes          |-> allNodes0,
-            frontier       |-> keptFront \cup pausedNodeIds,
-            tasks          |-> [w \in Workers |-> NoneTask]
+            status          |-> "Running",
+            stopReason      |-> "None",
+            driverStage     |-> nextStage,
+            rootCutStall    |-> nextStall,
+            rootFlagsZeroed |-> nextFlagsZeroed,
+            epoch           |-> inp.epoch + 1,
+            formulationGen  |-> nextGen,
+            globalLb        |-> newLb,
+            globalInc       |-> newInc,
+            committedMem    |-> newMem,
+            nodes           |-> allNodes0,
+            frontier        |-> keptFront \cup pausedNodeIds,
+            tasks           |-> [w \in Workers |-> NoneTask]
        ]
        ELSE (* RestartRoot: subsumed frontier/paused nodes are discarded, leaving only newRoot. *)
             LET newRootId == baseLen + keptCount + 1
                 newRoot == [id |-> newRootId, lb |-> newLb, gen |-> nextGen,
                             state |-> "Frontier", owner |-> 0]
             IN [
-                status         |-> "Running",
-                stopReason     |-> "None",
-                epoch          |-> inp.epoch + 1,
-                formulationGen |-> nextGen,
-                globalLb       |-> newLb,
-                globalInc      |-> newInc,
-                committedMem   |-> 1,
-                nodes          |-> Append(allNodes0, newRoot),
-                frontier       |-> {newRootId},
-                tasks          |-> [w \in Workers |-> NoneTask]
+                status          |-> "Running",
+                stopReason      |-> "None",
+                driverStage     |-> "Node0",
+                rootCutStall    |-> 0,
+                rootFlagsZeroed |-> FALSE,
+                epoch           |-> inp.epoch + 1,
+                formulationGen  |-> nextGen,
+                globalLb        |-> newLb,
+                globalInc       |-> newInc,
+                committedMem    |-> 1,
+                nodes           |-> Append(allNodes0, newRoot),
+                frontier        |-> {newRootId},
+                tasks           |-> [w \in Workers |-> NoneTask]
             ]
 
 -----------------------------------------------------------------------------
@@ -311,6 +343,9 @@ WorkerOutOK(out) ==
 TypeOK ==
     /\ status \in {"Running", "Done"}
     /\ stopReason \in {"None", "Completed", "MemoryLimit", "EpochLimit"}
+    /\ driverStage \in DriverStages
+    /\ rootCutStall \in 0..MaxRootStall
+    /\ rootFlagsZeroed \in BOOLEAN
     /\ epoch \in 1..MaxEpochs
     /\ formulationGen \in 0..MaxRestarts
     /\ globalLb \in 0..MaxBound
@@ -336,31 +371,38 @@ TypeOK ==
     /\ \A i \in 1..Len(arrivalOrder) : arrivalOrder[i] \in Workers
 
 Init ==
-    /\ status                  = "Running"
-    /\ stopReason              = "None"
-    /\ epoch                   = 1
-    /\ formulationGen          = 0
-    /\ globalLb                = 0
-    /\ globalIncumbent         = NoIncumbent
-    /\ committedMem            = 1
-    /\ nodes                   = <<[id |-> 1, lb |-> 0, gen |-> 0, state |-> "Frontier", owner |-> 0]>>
-    /\ frontier                = {1}
-    /\ workerPhase             = [w \in Workers |-> "Ready"]
-    /\ workerTask              = [w \in Workers |-> NoneTask]
-    /\ workerOut               = [w \in Workers |-> EmptyOut]
-    /\ arrivalOrder            = <<>>
+    /\ \E carried \in BOOLEAN :
+        /\ driverStage     = IF carried THEN "Node0" ELSE "BeforeLp"
+        /\ globalIncumbent = IF carried THEN MaxBound ELSE NoIncumbent
+    /\ status          = "Running"
+    /\ stopReason      = "None"
+    /\ rootCutStall    = 0
+    /\ rootFlagsZeroed = FALSE
+    /\ epoch           = 1
+    /\ formulationGen  = 0
+    /\ globalLb        = 0
+    /\ committedMem    = 1
+    /\ nodes           = <<[id |-> 1, lb |-> 0, gen |-> 0, state |-> "Frontier", owner |-> 0]>>
+    /\ frontier        = {1}
+    /\ workerPhase     = [w \in Workers |-> "Ready"]
+    /\ workerTask      = [w \in Workers |-> NoneTask]
+    /\ workerOut       = [w \in Workers |-> EmptyOut]
+    /\ arrivalOrder    = <<>>
 
 -----------------------------------------------------------------------------
 (* Intra-epoch worker transitions *)
 
-(* Claim an open frontier node as NodeLp, StrongBranching, or Cglp. *)
+(* Claim an open frontier node as NodeLp (in BeforeLp race) or any node task. *)
 ClaimFrontierNode(w) ==
     /\ status = "Running"
     /\ workerPhase[w] = "Ready"
     /\ workerTask[w].kind = "None"
     /\ frontier /= {}
     /\ LET nid == PickBestNode(nodes, frontier)
-       IN \E k \in {"NodeLp", "StrongBranching", "Cglp"} :
+           kinds == IF driverStage = "BeforeLp"
+                    THEN {"NodeLp"}
+                    ELSE {"NodeLp", "StrongBranching", "Cglp"}
+       IN \E k \in kinds :
             /\ frontier'    = frontier \ {nid}
             /\ nodes'       = [nodes EXCEPT ![nid] = [@ EXCEPT !.state = "Active", !.owner = w]]
             /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
@@ -370,24 +412,30 @@ ClaimFrontierNode(w) ==
                                     lb     |-> nodes[nid].lb,
                                     gen    |-> formulationGen,
                                     paused |-> FALSE]]
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, workerOut, arrivalOrder>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, workerOut, arrivalOrder>>
 
-(* Start a heuristic SubMip task anchored at globalLb. *)
-StartSubMip(w) ==
+(* Start a stage-appropriate auxiliary task (BeforeLp, ParRoot, or SubMip). *)
+StartAuxTask(w) ==
     /\ status = "Running"
     /\ workerPhase[w] = "Ready"
     /\ workerTask[w].kind = "None"
-    /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
-    /\ workerTask'  = [workerTask EXCEPT ![w] = [
-                            kind   |-> "SubMip",
-                            nodeId |-> 0,
-                            lb     |-> globalLb,
-                            gen    |-> formulationGen,
-                            paused |-> FALSE]]
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, nodes, frontier,
-                   workerOut, arrivalOrder>>
+    /\ LET allowed ==
+            IF driverStage = "BeforeLp" THEN {"BeforeLp"}
+            ELSE IF driverStage = "Node0" /\ ~rootFlagsZeroed THEN {"ParRoot", "SubMip"}
+            ELSE {"SubMip"}
+       IN \E k \in allowed :
+            /\ workerPhase' = [workerPhase EXCEPT ![w] = "Working"]
+            /\ workerTask'  = [workerTask EXCEPT ![w] = [
+                                    kind   |-> k,
+                                    nodeId |-> 0,
+                                    lb     |-> globalLb,
+                                    gen    |-> formulationGen,
+                                    paused |-> FALSE]]
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, nodes, frontier, workerOut, arrivalOrder>>
 
 (* Resume a task that yielded/paused at the previous epoch barrier. *)
 ResumePausedTask(w) ==
@@ -401,9 +449,9 @@ ResumePausedTask(w) ==
                       THEN [nodes EXCEPT ![workerTask[w].nodeId] =
                                 [@ EXCEPT !.state = "Active"]]
                       ELSE nodes
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier,
-                   workerOut, arrivalOrder>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier, workerOut, arrivalOrder>>
 
 (* Worker stays idle in this epoch when no task is queued for it. *)
 WorkerIdle(w) ==
@@ -412,15 +460,16 @@ WorkerIdle(w) ==
     /\ workerTask[w].kind = "None"
     /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
     /\ arrivalOrder' = Append(arrivalOrder, w)
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, nodes, frontier,
-                   workerTask, workerOut>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, nodes, frontier, workerTask, workerOut>>
 
 (* Yield/pause active task at the epoch barrier to resume next epoch. *)
 YieldTask(w) ==
     /\ status = "Running"
     /\ workerPhase[w] = "Working"
     /\ workerTask[w].kind /= "None"
+    /\ workerTask[w].kind /= "BeforeLp"
     /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
     /\ workerTask'   = [workerTask EXCEPT ![w] = [@ EXCEPT !.paused = TRUE]]
     /\ arrivalOrder' = Append(arrivalOrder, w)
@@ -428,8 +477,9 @@ YieldTask(w) ==
                        THEN [nodes EXCEPT ![workerTask[w].nodeId] =
                                 [@ EXCEPT !.state = "Paused"]]
                        ELSE nodes
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier, workerOut>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier, workerOut>>
 
 (* Tighten lower bound of an active node-owning task and return it via workerOut. *)
 ReturnOrTightenNodeTask(w) ==
@@ -445,8 +495,9 @@ ReturnOrTightenNodeTask(w) ==
             /\ workerOut'    = [workerOut EXCEPT ![w] = [@ EXCEPT !.returned = nid]]
             /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
             /\ arrivalOrder' = Append(arrivalOrder, w)
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier>>
 
 (* Fathom an active node-owning task (infeasible or dominated by incumbent). *)
 FathomNodeTask(w) ==
@@ -458,14 +509,15 @@ FathomNodeTask(w) ==
           /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
           /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
           /\ arrivalOrder' = Append(arrivalOrder, w)
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier, workerOut>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier, workerOut>>
 
-(* Find an integer feasible solution in NodeLp or SubMip, publishing candidate to workerOut. *)
+(* Find an integer feasible solution in NodeLp or auxiliary task, publishing to workerOut. *)
 FinishWithIncumbent(w) ==
     /\ status = "Running"
     /\ workerPhase[w] = "Working"
-    /\ workerTask[w].kind \in {"NodeLp", "SubMip"}
+    /\ workerTask[w].kind \in {"BeforeLp", "ParRoot", "NodeLp", "SubMip"}
     /\ LET t == workerTask[w]
            minCand == Max(globalLb, t.lb)
        IN \E cand \in minCand..MaxBound :
@@ -479,19 +531,21 @@ FinishWithIncumbent(w) ==
                                THEN [nodes EXCEPT ![t.nodeId] =
                                         [@ EXCEPT !.state = "Fathomed", !.owner = 0]]
                                ELSE nodes
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier>>
 
-(* Finish SubMip without finding an improving incumbent. *)
-FinishSubMipNoIncumbent(w) ==
+(* Finish an auxiliary task (BeforeLp, ParRoot, SubMip) without finding an incumbent. *)
+FinishAuxNoIncumbent(w) ==
     /\ status = "Running"
     /\ workerPhase[w] = "Working"
-    /\ workerTask[w].kind = "SubMip"
+    /\ workerTask[w].kind \in {"BeforeLp", "ParRoot", "SubMip"}
     /\ workerTask'   = [workerTask EXCEPT ![w] = NoneTask]
     /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
     /\ arrivalOrder' = Append(arrivalOrder, w)
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, nodes, frontier, workerOut>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, nodes, frontier, workerOut>>
 
 (*
  * Branch a NodeLp or StrongBranching task into two child nodes.
@@ -515,8 +569,9 @@ BranchNodeTask(w) ==
                                              !.addedMem = @ + 2]]
             /\ workerPhase'  = [workerPhase EXCEPT ![w] = "AtBarrier"]
             /\ arrivalOrder' = Append(arrivalOrder, w)
-    /\ UNCHANGED <<status, stopReason, epoch, formulationGen, globalLb,
-                   globalIncumbent, committedMem, frontier>>
+    /\ UNCHANGED <<status, stopReason, driverStage, rootCutStall, rootFlagsZeroed,
+                   epoch, formulationGen, globalLb, globalIncumbent,
+                   committedMem, frontier>>
 
 (*
  * When local view of global tree memory >= MemLimit, worker pauses adding nodes
@@ -547,6 +602,9 @@ EpochBarrier ==
     /\ \A w \in Workers : workerPhase[w] = "AtBarrier"
     /\ \E rMode \in AvailableRestartModes :
         LET inp == [
+                driverStage     |-> driverStage,
+                rootCutStall    |-> rootCutStall,
+                rootFlagsZeroed |-> rootFlagsZeroed,
                 epoch           |-> epoch,
                 formulationGen  |-> formulationGen,
                 globalLb        |-> globalLb,
@@ -561,6 +619,9 @@ EpochBarrier ==
             out == CanonicalBarrierOutcome(inp)
         IN /\ status'                  = out.status
            /\ stopReason'              = out.stopReason
+           /\ driverStage'             = out.driverStage
+           /\ rootCutStall'            = out.rootCutStall
+           /\ rootFlagsZeroed'         = out.rootFlagsZeroed
            /\ epoch'                   = out.epoch
            /\ formulationGen'          = out.formulationGen
            /\ globalLb'                = out.globalLb
@@ -580,14 +641,14 @@ DoneStutter ==
 Next ==
     \/ (\E w \in Workers :
             \/ ClaimFrontierNode(w)
-            \/ StartSubMip(w)
+            \/ StartAuxTask(w)
             \/ ResumePausedTask(w)
             \/ WorkerIdle(w)
             \/ YieldTask(w)
             \/ ReturnOrTightenNodeTask(w)
             \/ FathomNodeTask(w)
             \/ FinishWithIncumbent(w)
-            \/ FinishSubMipNoIncumbent(w)
+            \/ FinishAuxNoIncumbent(w)
             \/ BranchNodeTask(w)
             \/ PauseOnLocalMemoryLimit(w))
     \/ EpochBarrier
@@ -668,6 +729,25 @@ NoLostOpenNodes ==
                     /\ \E r \in 1..Len(nodes) : nodes[r].gen > n.gen
 
 (*
+ * BeforeLpGateInvariant: carried incumbents bypass BeforeLp constructive
+ * sweeps directly to Node 0, and BeforeLp never runs after branching begins.
+ *)
+BeforeLpGateInvariant ==
+    (driverStage = "BeforeLp") =>
+        /\ globalIncumbent = NoIncumbent
+        /\ Len(nodes) = 1
+        /\ ~rootFlagsZeroed
+
+(*
+ * RootTailOffZerosFlags: entering BranchAndCut zeroes root cut/heur flags
+ * cleanly so no ParRoot task lingers or dispatches once in tree search.
+ *)
+RootTailOffZerosFlags ==
+    /\ (driverStage = "BranchAndCut") <=> rootFlagsZeroed
+    /\ (driverStage = "BranchAndCut") =>
+        \A w \in Workers : workerTask[w].kind \notin {"BeforeLp", "ParRoot"}
+
+(*
  * DeterministicBarrierCommit: arrivalOrder tracks a duplicate-free permutation
  * of AtBarrier workers, and at every barrier the pure canonical reduction in
  * worker-ID order (1..W) agrees on incumbent, memory delta, and spawned child
@@ -681,6 +761,9 @@ DeterministicBarrierCommit ==
     /\ (status = "Running" /\ \A w \in Workers : workerPhase[w] = "AtBarrier") =>
         \A rMode \in AvailableRestartModes :
             LET inp == [
+                    driverStage     |-> driverStage,
+                    rootCutStall    |-> rootCutStall,
+                    rootFlagsZeroed |-> rootFlagsZeroed,
                     epoch           |-> epoch,
                     formulationGen  |-> formulationGen,
                     globalLb        |-> globalLb,

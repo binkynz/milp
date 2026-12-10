@@ -7,9 +7,8 @@
 //! - J. A. J. Hall, K. I. M. McKinnon (2005). Hyper-sparsity in the revised simplex method and how to exploit it. Computational Optimization and Applications 32(3):259-283.
 //! - I. S. Duff, A. M. Erisman, J. K. Reid (1986). Direct Methods for Sparse Matrices. Oxford University Press (Clarendon Press), Oxford.
 
-use crate::engine::{self, tolerance};
-use crate::index;
 use crate::sparse::bitmap;
+use crate::{index, policy, session};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Scattered<I> {
@@ -180,14 +179,14 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         key: I,
         delta: f64,
         mode: Mode,
-    ) -> Result<(), engine::InvariantError> {
+    ) -> Result<(), session::InvariantError> {
         match mode {
             Mode::Sparse => self.add_sparse(key, delta),
             Mode::Dense => {
                 let value = self
                     .value
                     .get_mut(key.slot())
-                    .ok_or(engine::InvariantError {
+                    .ok_or(session::InvariantError {
                         at: "scattered::add",
                     })?;
                 *value += delta;
@@ -199,12 +198,12 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         }
     }
 
-    pub(crate) fn add_sparse(&mut self, key: I, delta: f64) -> Result<(), engine::InvariantError> {
+    pub(crate) fn add_sparse(&mut self, key: I, delta: f64) -> Result<(), session::InvariantError> {
         self.restore_member();
         let value = self
             .value
             .get_mut(key.slot())
-            .ok_or(engine::InvariantError {
+            .ok_or(session::InvariantError {
                 at: "scattered::add",
             })?;
 
@@ -225,8 +224,8 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         keys: &[I],
         values: &[f64],
         scale: f64,
-    ) -> Result<(), engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
             at: "scattered::add_scaled_slice",
         };
         if keys.len() != values.len() {
@@ -280,9 +279,9 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         &mut self,
         key: I,
         delta: f64,
-    ) -> Result<bool, engine::InvariantError> {
+    ) -> Result<bool, session::InvariantError> {
         self.restore_member();
-        let missing = engine::InvariantError {
+        let missing = session::InvariantError {
             at: "scattered::add_marked",
         };
         let value = self.value.get_mut(key.slot()).ok_or(missing)?;
@@ -303,8 +302,8 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         &mut self,
         key: I,
         value: f64,
-    ) -> Result<(), engine::InvariantError> {
-        let invalid = engine::InvariantError {
+    ) -> Result<(), session::InvariantError> {
+        let invalid = session::InvariantError {
             at: "scattered::push_ordered",
         };
         if self.tracking != Index::Exact {
@@ -315,7 +314,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
             self.pattern = Pattern::Dirty;
         }
         let slot = self.value.get_mut(key.slot()).ok_or(invalid)?;
-        if value.abs() < tolerance::ZERO {
+        if value.abs() < policy::ZERO {
             return Ok(());
         }
         *slot = value;
@@ -326,11 +325,11 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     }
 
     #[cfg(test)]
-    pub(crate) fn take(&mut self, key: I) -> Result<f64, engine::InvariantError> {
+    pub(crate) fn take(&mut self, key: I) -> Result<f64, session::InvariantError> {
         let slot = self
             .value
             .get_mut(key.slot())
-            .ok_or(engine::InvariantError {
+            .ok_or(session::InvariantError {
                 at: "scattered::take",
             })?;
         let value = *slot;
@@ -343,7 +342,7 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     }
 
     #[cfg(test)]
-    pub(crate) fn load(&mut self, other: &Scattered<I>) -> Result<(), engine::InvariantError> {
+    pub(crate) fn load(&mut self, other: &Scattered<I>) -> Result<(), session::InvariantError> {
         self.load_for_mode(other, Mode::Sparse)
     }
 
@@ -365,8 +364,8 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
         &mut self,
         other: &Scattered<I>,
         mode: Mode,
-    ) -> Result<(), engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
             at: "scattered::load",
         };
         self.clear();
@@ -426,8 +425,8 @@ impl<I: crate::index::Key + Ord> Scattered<I> {
     pub(crate) fn copy_entries_into(
         &self,
         out: &mut Vec<(I, f64)>,
-    ) -> Result<(), engine::InvariantError> {
-        let missing = engine::InvariantError {
+    ) -> Result<(), session::InvariantError> {
+        let missing = session::InvariantError {
             at: "scattered::copy_entries_into",
         };
         out.clear();
@@ -494,7 +493,7 @@ impl<I: index::Key + Ord> Scattered<I> {
                             let bit = rest.trailing_zeros();
                             rest &= rest - 1;
                             match values.get_mut(bit as usize) {
-                                Some(entry) if entry.abs() < tolerance::ZERO => {
+                                Some(entry) if entry.abs() < policy::ZERO => {
                                     *entry = 0.0;
                                     kept &= !(1 << bit);
                                 }
@@ -512,7 +511,7 @@ impl<I: index::Key + Ord> Scattered<I> {
                 self.index.sort_unstable();
                 let member = &mut self.member;
                 self.index.retain(|key| match value.get_mut(key.slot()) {
-                    Some(entry) if entry.abs() < tolerance::ZERO => {
+                    Some(entry) if entry.abs() < policy::ZERO => {
                         *entry = 0.0;
                         member.remove(Self::bit(*key));
                         false
@@ -533,7 +532,7 @@ impl<I: index::Key + Ord> Scattered<I> {
                 let mut kept = 0_u64;
                 let mut sub_base = 0_u32;
                 let (chunks, rem) = values.as_chunks_mut::<8>();
-                let zero_bits = tolerance::ZERO.to_bits();
+                let zero_bits = policy::ZERO.to_bits();
                 for sub in chunks {
                     kept |= u64::from(Self::tidy_chunk8(sub, zero_bits)) << sub_base;
                     sub_base += 8;
@@ -625,7 +624,7 @@ impl<I: index::Key + Ord> Scattered<I> {
             return;
         }
         self.clear_member_bitmap();
-        let zero_bits = tolerance::ZERO.to_bits();
+        let zero_bits = policy::ZERO.to_bits();
         self.index.clear();
         if self.value.len() <= 32_768 {
             self.index.reserve(self.value.len() / 2);
@@ -677,7 +676,7 @@ impl<I: index::Key + Ord> Scattered<I> {
             return;
         }
         self.clear_member_bitmap();
-        let zero_bits = tolerance::ZERO.to_bits();
+        let zero_bits = policy::ZERO.to_bits();
         let index_limit = self.value.len().saturating_mul(3) / 4;
         self.index.clear();
         let mut count = 0_usize;

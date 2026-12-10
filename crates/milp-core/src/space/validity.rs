@@ -1,6 +1,6 @@
 //! Derived level-reach and tree-region validity of cuts, fixings, and proofs.
 
-use crate::model::level;
+use crate::problem::objective;
 use crate::space::node;
 
 /// Scope over which a derived claim (cut, fixing, or proof) holds: across lexicographic levels
@@ -108,14 +108,14 @@ pub enum Reach {
     /// Holds at every lexicographic level.
     AllLevels,
     /// Holds only at the specified level (used its objective cutoff).
-    Level(level::Id),
+    Level(objective::LevelId),
     /// Holds at every level strictly after the specified held level.
-    After(level::Id),
+    After(objective::LevelId),
 }
 
 impl Reach {
     /// Returns whether this reach holds at `level`.
-    pub fn holds_at(self, level: level::Id) -> bool {
+    pub fn holds_at(self, level: objective::LevelId) -> bool {
         match self {
             Reach::AllLevels => true,
             Reach::Level(own) => own == level,
@@ -161,16 +161,17 @@ pub enum Region {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{level, problem};
+    use crate::problem::{self, objective};
     use crate::space::{node, validity};
 
     fn at(slot: u32) -> validity::Validity {
-        level::View::new(level::Id::new(slot), level::Position::Earlier).at_cutoff()
+        objective::View::new(objective::LevelId::new(slot), objective::Position::Earlier)
+            .at_cutoff()
     }
 
     #[test]
     fn the_join_keeps_one_level_and_refuses_two() {
-        let every = problem::MipProblem::default().validity();
+        let every = problem::Problem::default().validity();
 
         assert_eq!(every.reach(), validity::Reach::AllLevels);
         assert_eq!(every.join(every), Some(every));
@@ -179,12 +180,15 @@ mod tests {
         assert_eq!(at(1).join(at(1)), Some(at(1)));
         assert_eq!(at(1).join(at(2)), None);
         assert_eq!(at(2).join(at(1)), None);
-        assert_eq!(at(1).reach(), validity::Reach::Level(level::Id::new(1)));
+        assert_eq!(
+            at(1).reach(),
+            validity::Reach::Level(objective::LevelId::new(1))
+        );
     }
 
     #[test]
     fn the_join_of_a_list_folds_its_pairs() {
-        let every = problem::MipProblem::default().validity();
+        let every = problem::Problem::default().validity();
 
         assert_eq!(validity::Validity::joined(every, []), Some(every));
         assert_eq!(validity::Validity::joined(at(2), []), Some(at(2)));
@@ -198,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_reach_covers_only_what_it_holds_wherever() {
-        let every = problem::MipProblem::default().validity().reach();
+        let every = problem::Problem::default().validity().reach();
         let one = at(1).reach();
 
         assert!(every.covers(every));
@@ -206,18 +210,21 @@ mod tests {
         assert!(one.covers(one));
         assert!(!one.covers(every));
         assert!(!one.covers(at(2).reach()));
-        assert!(one.holds_at(level::Id::new(1)));
-        assert!(!one.holds_at(level::Id::new(2)));
-        assert!(every.holds_at(level::Id::new(2)));
+        assert!(one.holds_at(objective::LevelId::new(1)));
+        assert!(!one.holds_at(objective::LevelId::new(2)));
+        assert!(every.holds_at(objective::LevelId::new(2)));
     }
 
     fn nid(sequence: u64) -> node::NodeId {
-        node::NodeId::new(node::NodeId::epoch_of(level::Id::new(0), 0), sequence)
+        node::NodeId::new(
+            node::NodeId::epoch_of(objective::LevelId::new(0), 0),
+            sequence,
+        )
     }
 
     #[test]
     fn the_join_keeps_one_node_and_refuses_two() {
-        let every = problem::MipProblem::default().validity();
+        let every = problem::Problem::default().validity();
         let below = validity::Validity::below(nid(3));
 
         assert_eq!(below.region(), validity::Region::Below(nid(3)));
@@ -227,7 +234,10 @@ mod tests {
         assert_eq!(below.join(below), Some(below));
         assert_eq!(below.join(validity::Validity::below(nid(4))), None);
         let both = at(1).join(below).unwrap();
-        assert_eq!(both.reach(), validity::Reach::Level(level::Id::new(1)));
+        assert_eq!(
+            both.reach(),
+            validity::Reach::Level(objective::LevelId::new(1))
+        );
         assert_eq!(both.region(), validity::Region::Below(nid(3)));
         assert_eq!(both.join(at(2)), None);
         assert_eq!(both.unscoped(), at(1));
@@ -235,7 +245,7 @@ mod tests {
 
     #[test]
     fn the_join_along_a_lineage_takes_the_deeper_node() {
-        let every = problem::MipProblem::default().validity();
+        let every = problem::Problem::default().validity();
         let lineage = node::Lineage::root(nid(0)).child(nid(2)).child(nid(5));
         let (root, middle, last) = (
             validity::Validity::below(nid(0)),
@@ -265,10 +275,10 @@ mod tests {
     #[test]
     fn epochs_of_levels_and_restarts_differ() {
         let epochs = [
-            node::NodeId::epoch_of(level::Id::new(0), 0),
-            node::NodeId::epoch_of(level::Id::new(0), 1),
-            node::NodeId::epoch_of(level::Id::new(1), 0),
-            node::NodeId::epoch_of(level::Id::new(1), 1),
+            node::NodeId::epoch_of(objective::LevelId::new(0), 0),
+            node::NodeId::epoch_of(objective::LevelId::new(0), 1),
+            node::NodeId::epoch_of(objective::LevelId::new(1), 0),
+            node::NodeId::epoch_of(objective::LevelId::new(1), 1),
         ];
 
         for (at, epoch) in epochs.iter().enumerate() {
@@ -280,18 +290,18 @@ mod tests {
     }
 
     fn after(slot: u32) -> validity::Validity {
-        level::View::new(level::Id::new(slot), level::Position::Earlier).after()
+        objective::View::new(objective::LevelId::new(slot), objective::Position::Earlier).after()
     }
 
     #[test]
     fn a_run_of_later_levels_joins_and_covers_by_place() {
-        let every = problem::MipProblem::default().validity();
+        let every = problem::Problem::default().validity();
         let past = after(1).reach();
 
-        assert_eq!(past, validity::Reach::After(level::Id::new(1)));
-        assert!(!past.holds_at(level::Id::new(0)));
-        assert!(!past.holds_at(level::Id::new(1)));
-        assert!(past.holds_at(level::Id::new(2)));
+        assert_eq!(past, validity::Reach::After(objective::LevelId::new(1)));
+        assert!(!past.holds_at(objective::LevelId::new(0)));
+        assert!(!past.holds_at(objective::LevelId::new(1)));
+        assert!(past.holds_at(objective::LevelId::new(2)));
         assert_eq!(every.join(after(1)), Some(after(1)));
         assert_eq!(after(1).join(every), Some(after(1)));
         assert_eq!(after(1).join(after(3)), Some(after(3)));

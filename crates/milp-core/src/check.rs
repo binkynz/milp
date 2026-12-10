@@ -1,9 +1,10 @@
 //! Independent exact rational feasibility and objective verifier.
 //!
 //! Checks candidate primal vectors in exact [`number::Rational`] arithmetic against either an
-//! unscaled [`raw::RawModel`] or a lowered [`model::problem::MipProblem`], with zero floating-point
-//! tolerance. Used to certify primal points, catch sub-tolerance (`10^-12` and smaller) violations,
-//! and evaluate multi-level lexicographic objectives.
+//! unscaled [`raw::RawModel`] or a canonical [`problem::Problem`], with zero floating-point
+//! tolerance. Used to certify primal points, catch sub-tolerance (`10^-12` and smaller)
+//! violations, verify native linear, indicator, and cardinality constraints, and evaluate
+//! multi-level lexicographic objectives.
 //!
 //! # References
 //!
@@ -19,7 +20,12 @@ use thiserror::Error;
 
 use milp_exact::{decimal, number, rational};
 
-use crate::{model, raw};
+use crate::domain;
+use crate::problem::{self, column, constraint};
+use crate::raw;
+
+#[cfg(test)]
+mod tests;
 
 /// Whether integer-variable integrality is enforced during verification.
 #[non_exhaustive]
@@ -101,7 +107,60 @@ impl fmt::Display for RowMismatch {
     }
 }
 
-/// Exact feasibility violation detected by [`check_raw`] or [`check_problem`].
+/// Details of a violated indicator constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndicatorMismatch {
+    /// Zero-based constraint index.
+    pub constraint: usize,
+    /// Zero-based literal column index.
+    pub literal: usize,
+    /// Whether the indicator literal equaled its activation value at the candidate point.
+    pub active: bool,
+    /// Indicator implication semantics (`If`, `OnlyIf`, `Iff`).
+    pub mode: constraint::IndicatorMode,
+    /// Exact payload row linear activity.
+    pub activity: number::Rational,
+    /// Optional lower limit on the payload row.
+    pub lower: Option<number::Rational>,
+    /// Optional upper limit on the payload row.
+    pub upper: Option<number::Rational>,
+}
+
+impl fmt::Display for IndicatorMismatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "indicator {} (literal {}, active={}, {:?}) payload activity {}",
+            self.constraint, self.literal, self.active, self.mode, self.activity
+        )
+    }
+}
+
+/// Details of a violated cardinality constraint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardinalityMismatch {
+    /// Zero-based constraint index.
+    pub constraint: usize,
+    /// Cardinality comparison sense (`AtMost`, `AtLeast`, `Equal`).
+    pub sense: constraint::CardinalitySense,
+    /// Exact rational sum over member binary variables.
+    pub active_count: number::Rational,
+    /// Right-hand-side threshold `k`.
+    pub rhs: u32,
+}
+
+impl fmt::Display for CardinalityMismatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "cardinality {} ({:?} {}) sum was {}",
+            self.constraint, self.sense, self.rhs, self.active_count
+        )
+    }
+}
+
+/// Exact feasibility violation detected by [`check_raw`], [`check_problem`], or
+/// [`check_problem_original`].
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
@@ -128,6 +187,12 @@ pub enum Violation {
     /// Linear row activity lay strictly above its upper limit.
     #[error("row upper limit violated: {0}")]
     RowUpper(Box<RowMismatch>),
+    /// Indicator implication between literal activation and payload linear row failed.
+    #[error("indicator constraint violated: {0}")]
+    Indicator(Box<IndicatorMismatch>),
+    /// Cardinality sum over binary members violated `<= k`, `>= k`, or `== k`.
+    #[error("cardinality constraint violated: {0}")]
+    Cardinality(Box<CardinalityMismatch>),
     /// Row or objective referenced a column index beyond `num_columns`.
     #[error("expression references column {column} out of range (num_columns = {num_columns})")]
     UnknownColumn {
@@ -467,12 +532,14 @@ fn check_raw_scaled_bigint(
     Ok(objectives)
 }
 
-/// Verifies `point` in exact [`number::Rational`] arithmetic against a [`model::problem::MipProblem`].
+/// Verifies `point` in exact [`number::Rational`] arithmetic against a canonical
+/// [`problem::Problem`] (columns, integrality, linear constraints, native indicator constraints,
+/// and native cardinality constraints).
 ///
 /// On success, returns the exact value of each lexicographic level (or each objective when no
 /// explicit levels are registered) in priority order.
 pub fn check_problem(
-    problem: &model::problem::MipProblem,
+    problem: &problem::Problem,
     point: &[number::Rational],
     mode: CheckMode,
 ) -> Result<Vec<number::Rational>, Violation> {
@@ -487,7 +554,7 @@ pub fn check_problem(
     for ((id, col), value) in problem.columns().iter().zip(point) {
         let idx = id.slot();
         let name = format!("col_{idx}");
-        if let model::column::Side::Finite(lo) = col.lower() {
+        if let column::Side::Finite(lo) = col.lower() {
             let bound = number::Rational::from(lo);
             if *value < bound {
                 return Err(Violation::ColumnLower(Box::new(ColumnMismatch {
@@ -498,7 +565,7 @@ pub fn check_problem(
                 })));
             }
         }
-        if let model::column::Side::Finite(hi) = col.upper() {
+        if let column::Side::Finite(hi) = col.upper() {
             let bound = number::Rational::from(hi);
             if *value > bound {
                 return Err(Violation::ColumnUpper(Box::new(ColumnMismatch {
@@ -510,7 +577,7 @@ pub fn check_problem(
             }
         }
         if mode == CheckMode::Integral
-            && col.integrality() == model::column::Integrality::Integer
+            && col.integrality() == column::Integrality::Integer
             && !value.is_integer()
         {
             return Err(Violation::Integrality(Box::new(IntegralityMismatch {
@@ -521,48 +588,7 @@ pub fn check_problem(
         }
     }
 
-    for (id, row) in problem.rows().iter() {
-        let r_idx = id.slot();
-        let name = format!("row_{r_idx}");
-        let mut activity = number::Rational::zero();
-        for &(col, coeff) in row.terms() {
-            let Some(x) = point.get(col.slot()) else {
-                return Err(Violation::UnknownColumn {
-                    column: col.slot(),
-                    num_columns: point.len(),
-                });
-            };
-            if coeff != 0 && !x.is_zero() {
-                activity = activity + number::Rational::from(coeff) * x;
-            }
-        }
-
-        let (lo_opt, hi_opt) = row.bounds();
-        if let Some(lo) = lo_opt {
-            let bound = number::Rational::from(lo);
-            if activity < bound {
-                return Err(Violation::RowLower(Box::new(RowMismatch {
-                    row: r_idx,
-                    name,
-                    activity,
-                    bound,
-                })));
-            }
-        }
-        if let Some(hi) = hi_opt {
-            let bound = number::Rational::from(hi);
-            if activity > bound {
-                return Err(Violation::RowUpper(Box::new(RowMismatch {
-                    row: r_idx,
-                    name,
-                    activity,
-                    bound,
-                })));
-            }
-        }
-    }
-
-    let eval_terms = |terms: &[(model::column::Id, i64)]| -> Result<number::Rational, Violation> {
+    let eval_terms = |terms: &[(column::Id, i64)]| -> Result<number::Rational, Violation> {
         let mut value = number::Rational::zero();
         for &(col, coeff) in terms {
             let Some(x) = point.get(col.slot()) else {
@@ -577,6 +603,87 @@ pub fn check_problem(
         }
         Ok(value)
     };
+
+    for (id, item) in problem.constraints().iter() {
+        let c_idx = id.slot();
+        match item.kind() {
+            constraint::ConstraintKind::Linear(lin) => {
+                let name = format!("row_{c_idx}");
+                let activity = eval_terms(lin.terms())?;
+                let (lo_opt, hi_opt) = lin.bounds();
+                if let Some(lo) = lo_opt {
+                    let bound = number::Rational::from(lo);
+                    if activity < bound {
+                        return Err(Violation::RowLower(Box::new(RowMismatch {
+                            row: c_idx,
+                            name,
+                            activity,
+                            bound,
+                        })));
+                    }
+                }
+                if let Some(hi) = hi_opt {
+                    let bound = number::Rational::from(hi);
+                    if activity > bound {
+                        return Err(Violation::RowUpper(Box::new(RowMismatch {
+                            row: c_idx,
+                            name,
+                            activity,
+                            bound,
+                        })));
+                    }
+                }
+            }
+            constraint::ConstraintKind::Indicator(ind) => {
+                let Some(lit_val) = point.get(ind.literal().slot()) else {
+                    return Err(Violation::UnknownColumn {
+                        column: ind.literal().slot(),
+                        num_columns: point.len(),
+                    });
+                };
+                let active = *lit_val == number::Rational::from(ind.active_on().value());
+                let activity = eval_terms(ind.terms())?;
+                let payload_ok = range_contains(ind.range(), &activity);
+                let ok = match ind.mode() {
+                    constraint::IndicatorMode::If => !active || payload_ok,
+                    constraint::IndicatorMode::OnlyIf => !payload_ok || active,
+                    constraint::IndicatorMode::Iff => active == payload_ok,
+                };
+                if !ok {
+                    let (lo_opt, hi_opt) = ind.bounds();
+                    return Err(Violation::Indicator(Box::new(IndicatorMismatch {
+                        constraint: c_idx,
+                        literal: ind.literal().slot(),
+                        active,
+                        mode: ind.mode(),
+                        activity,
+                        lower: lo_opt.map(number::Rational::from),
+                        upper: hi_opt.map(number::Rational::from),
+                    })));
+                }
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                let mut sum = number::Rational::zero();
+                for &col in card.columns() {
+                    let Some(x) = point.get(col.slot()) else {
+                        return Err(Violation::UnknownColumn {
+                            column: col.slot(),
+                            num_columns: point.len(),
+                        });
+                    };
+                    sum = sum + x;
+                }
+                if !range_contains(card.range(), &sum) {
+                    return Err(Violation::Cardinality(Box::new(CardinalityMismatch {
+                        constraint: c_idx,
+                        sense: card.sense(),
+                        active_count: sum,
+                        rhs: card.rhs(),
+                    })));
+                }
+            }
+        }
+    }
 
     let levels: Vec<_> = problem.objectives().levels().collect();
     if levels.is_empty() {
@@ -602,157 +709,82 @@ pub fn check_problem(
     Ok(values)
 }
 
-#[cfg(test)]
-mod tests {
-    use milp_exact::{decimal, number};
+/// Verifies an unscaled original-space `original_point` against `problem`, mapping coordinates
+/// through [`problem::Problem::rescale`] when scaling is present and returning objective values in
+/// original units and senses.
+pub fn check_problem_original(
+    problem: &problem::Problem,
+    original_point: &[number::Rational],
+    mode: CheckMode,
+) -> Result<Vec<number::Rational>, Violation> {
+    let Some(rescale) = problem.rescale() else {
+        return check_problem(problem, original_point, mode);
+    };
 
-    use crate::model::{builder, column, level, row};
-    use crate::{check, raw};
-
-    fn dec(s: &str) -> decimal::Decimal {
-        s.parse().unwrap()
+    let expected_orig = rescale.column_scales().len();
+    if original_point.len() != expected_orig {
+        return Err(Violation::LengthMismatch {
+            expected: expected_orig,
+            actual: original_point.len(),
+        });
     }
 
-    #[test]
-    fn catches_tiny_1e_minus_12_bound_row_and_integrality_violations() {
-        let cols = vec![
-            raw::RawColumn::new(
-                "x",
-                raw::RawVarKind::Continuous,
-                raw::RawBounds::nonnegative(),
-            ),
-            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
-        ];
-        let rows = vec![raw::RawRow::at_most(
-            "cap",
-            vec![(0, dec("1")), (1, dec("1"))],
-            dec("2"),
-        )];
-        let objs = vec![
-            raw::RawObjective::new(
-                "primary",
-                raw::RawSense::Minimize,
-                vec![(0, dec("3")), (1, dec("5"))],
-                dec("10"),
-            ),
-            raw::RawObjective::new(
-                "secondary",
-                raw::RawSense::Maximize,
-                vec![(0, dec("-1")), (1, dec("2"))],
-                dec("0.5"),
-            ),
-        ];
-        let model = raw::RawModel::new("tiny", cols, rows, objs).unwrap();
+    let mut scaled_point =
+        rescale
+            .scale_primal(original_point)
+            .map_err(|_| Violation::LengthMismatch {
+                expected: expected_orig,
+                actual: original_point.len(),
+            })?;
 
-        let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
-
-        // Exact feasible point (1, 1): primary = 18, secondary = 1.5.
-        let feasible = vec![number::Rational::one(), number::Rational::one()];
-        let vals = check::check_raw(&model, &feasible, check::CheckMode::Integral).unwrap();
-        assert_eq!(
-            vals,
-            vec![
-                number::Rational::from(18),
-                number::Rational::new(3, 2).unwrap()
-            ]
-        );
-
-        // 1e-12 below column lower bound.
-        let low_x = vec![eps.negated(), number::Rational::one()];
-        assert!(matches!(
-            check::check_raw(&model, &low_x, check::CheckMode::Integral),
-            Err(check::Violation::ColumnLower(m)) if m.column == 0
-        ));
-
-        // 1e-12 above row upper limit.
-        let over_row = vec![number::Rational::one() + &eps, number::Rational::one()];
-        assert!(matches!(
-            check::check_raw(&model, &over_row, check::CheckMode::Integral),
-            Err(check::Violation::RowUpper(m)) if m.row == 0
-        ));
-
-        // 1e-12 fractional integer variable: fails Integral, passes Relaxed.
-        let frac_y = vec![number::Rational::zero(), number::Rational::one() - &eps];
-        assert!(matches!(
-            check::check_raw(&model, &frac_y, check::CheckMode::Integral),
-            Err(check::Violation::Integrality(m)) if m.column == 1
-        ));
-        assert!(check::check_raw(&model, &frac_y, check::CheckMode::Relaxed).is_ok());
+    if problem.columns().len() > scaled_point.len() {
+        for (_, col) in problem.columns().iter().skip(scaled_point.len()) {
+            match (col.lower(), col.upper()) {
+                (column::Side::Finite(lo), column::Side::Finite(hi)) if lo == hi => {
+                    scaled_point.push(number::Rational::from(lo));
+                }
+                _ => {
+                    return Err(Violation::LengthMismatch {
+                        expected: problem.columns().len(),
+                        actual: scaled_point.len(),
+                    });
+                }
+            }
+        }
     }
 
-    #[test]
-    fn verifies_multi_level_mip_problem_objectives_and_catches_violations() {
-        let mut b = builder::Builder::new();
-        let x0 = b
-            .add_column(
-                column::Column::sided(
-                    column::Side::Finite(0),
-                    column::Side::Finite(5),
-                    column::Integrality::Integer,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        let x1 = b
-            .add_column(
-                column::Column::sided(
-                    column::Side::Finite(0),
-                    column::Side::Finite(5),
-                    column::Integrality::Continuous,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        b.add_row(row::Row::at_least(
-            vec![(x0, 2), (x1, 1)],
-            3,
-            row::Origin::Model(row::Tag::new(0)),
-        ))
-        .unwrap();
-        let o0 = b.objective(vec![(x0, 1), (x1, 2)]).unwrap();
-        let o1 = b.objective(vec![(x0, -1), (x1, 4)]).unwrap();
-        b.level(level::Level::new(
-            o0,
-            7,
-            Some(1),
-            level::Rule::Exact,
-            None,
-            level::Position::Earlier,
-        ))
-        .unwrap();
-        b.level(level::Level::new(
-            o1,
-            -2,
-            None,
-            level::Rule::Exact,
-            None,
-            level::Position::Last,
-        ))
-        .unwrap();
-        let problem = b.build();
-
-        let point = vec![number::Rational::from(1), number::Rational::from(1)];
-        let vals = check::check_problem(&problem, &point, check::CheckMode::Integral).unwrap();
-        // Level 0: 1*1 + 2*1 + 7 = 10; Level 1: -1*1 + 4*1 - 2 = 1.
-        assert_eq!(
-            vals,
-            vec![number::Rational::from(10), number::Rational::from(1)]
-        );
-
-        // 1e-12 row lower violation.
-        let eps = number::Rational::new(1, 1_000_000_000_000).unwrap();
-        let bad = vec![number::Rational::from(1), number::Rational::from(1) - &eps];
-        assert!(matches!(
-            check::check_problem(&problem, &bad, check::CheckMode::Integral),
-            Err(check::Violation::RowLower(m)) if m.row == 0
-        ));
-
-        // 1e-12 integrality violation on x0.
-        let frac = vec![number::Rational::from(1) + &eps, number::Rational::from(1)];
-        assert!(matches!(
-            check::check_problem(&problem, &frac, check::CheckMode::Integral),
-            Err(check::Violation::Integrality(m)) if m.column == 0
-        ));
-        assert!(check::check_problem(&problem, &frac, check::CheckMode::Relaxed).is_ok());
+    let scaled_values = check_problem(problem, &scaled_point, mode)?;
+    let mut unscaled = Vec::with_capacity(scaled_values.len());
+    for (idx, val) in scaled_values.iter().enumerate() {
+        if idx < rescale.objectives().len() {
+            let orig =
+                rescale
+                    .unscale_objective(idx, val)
+                    .map_err(|_| Violation::UnknownObjective {
+                        level: idx,
+                        objective: idx,
+                    })?;
+            unscaled.push(orig);
+        } else {
+            unscaled.push(val.clone());
+        }
     }
+
+    Ok(unscaled)
+}
+
+fn range_contains(range: domain::Range, activity: &number::Rational) -> bool {
+    let (lo, hi) = range.bounds();
+    if let Some(lower) = lo
+        && *activity < number::Rational::from(lower)
+    {
+        return false;
+    }
+    if let Some(upper) = hi
+        && *activity > number::Rational::from(upper)
+    {
+        return false;
+    }
+
+    true
 }

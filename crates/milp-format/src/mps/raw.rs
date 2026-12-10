@@ -1,22 +1,33 @@
-//! Direct conversion between [`mps::Mps`] and [`core_raw::RawModel`].
-//!
-//! Translates MPS rows, columns, bounds, right-hand sides, ranges, `INTORG`/`INTEND` integrality
-//! markers, `OBJSENSE`, `OBJNAME`, and objective constants into unscaled exact-decimal
-//! [`core_raw::RawModel`] coordinates, provides deterministic row/column permutation via
-//! [`clock::DeterministicRng`], and reconstructs canonical [`mps::Mps`] models from validated
-//! single-objective [`core_raw::RawModel`] inputs.
+//! Direct conversion between [`mps::Mps`] and [`core_raw::RawModel`], plus canonical [`mps::Mps`]
+//! reconstruction from [`core_raw::RawModel`] and [`problem::Problem`].
 
 use std::collections::BTreeSet;
 
-use milp_core::{clock, raw as core_raw};
-use milp_exact::decimal;
+use num_bigint::BigInt;
+use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use crate::mps;
+use milp_core::problem::{self, column, constraint, metadata};
+use milp_core::{clock, domain, raw as core_raw, scale};
+use milp_exact::{decimal, number};
+
+use crate::mps::{self, lowering, permute};
 
 pub(super) fn to_raw(model: &mps::Mps) -> Result<core_raw::RawModel, mps::MpsRawError> {
-    validate_column_entries(model)?;
+    if !model.indicators().is_empty() {
+        return Err(mps::MpsRawError::UnsupportedConstruct { what: "INDICATORS" });
+    }
+    if !model.sos().is_empty() {
+        return Err(mps::MpsRawError::UnsupportedConstruct { what: "SOS" });
+    }
+    lowering::validate_column_entries(model).map_err(|(column, index, dangling)| {
+        if dangling {
+            mps::MpsRawError::Dangling { what: "row", index }
+        } else {
+            mps::MpsRawError::DuplicateEntry { column }
+        }
+    })?;
 
-    let boxes = resolve_raw_boxes(model)?;
+    let boxes = lowering::resolve_boxes(model)?;
     let kinds = model.kinds();
     let sides = model.sides()?;
 
@@ -115,10 +126,10 @@ pub(super) fn to_raw_permuted(
     let mut rng = clock::DeterministicRng::new(seed, 0, 0, clock::WorkerId::MAIN);
 
     let mut new_to_old_row: Vec<usize> = (0..raw.rows.len()).collect();
-    shuffle(&mut rng, &mut new_to_old_row);
+    permute::shuffle(&mut rng, &mut new_to_old_row);
 
     let mut new_to_old_col: Vec<usize> = (0..raw.columns.len()).collect();
-    shuffle(&mut rng, &mut new_to_old_col);
+    permute::shuffle(&mut rng, &mut new_to_old_col);
 
     let mut old_to_new_col = vec![0_usize; raw.columns.len()];
     for (new_idx, &old_idx) in new_to_old_col.iter().enumerate() {
@@ -176,33 +187,277 @@ pub(super) fn from_raw(raw: &core_raw::RawModel) -> Result<mps::Mps, mps::MpsRaw
         Some(core_raw::RawSense::Minimize) | None => mps::Sense::Minimise,
     };
 
-    let offset = raw.objectives.len();
-    let mut rows = Vec::with_capacity(offset.saturating_add(raw.rows.len()));
-    let mut rhs = Vec::new();
-    let mut ranges = Vec::new();
-    let mut max_magnitude: Option<decimal::Decimal> = None;
-
+    let mut out = MpsAssembler::new(raw.columns.len());
     if let Some(obj) = primary_obj {
-        rows.push(mps::Row {
-            name: obj.name.clone(),
-            kind: mps::Kind::Free,
-        });
-        if !obj.constant.is_zero() {
-            rhs.push(mps::Entry {
-                row: 0,
-                value: obj.constant.negated(),
+        out.push_objective(
+            obj.name.clone(),
+            obj.constant.clone(),
+            obj.terms.iter().cloned(),
+        );
+    }
+
+    for row in &raw.rows {
+        let lower = row.lower.clone();
+        let upper = row.upper.clone();
+        if lower.is_none() && upper.is_none() {
+            return Err(mps::MpsRawError::InfiniteRow {
+                row: row.name.clone(),
             });
+        }
+        out.push_row(row.name.clone(), lower, upper, row.terms.iter().cloned())?;
+    }
+
+    for (col_idx, col) in raw.columns.iter().enumerate() {
+        out.push_column(
+            col_idx,
+            col.name.clone(),
+            col.kind,
+            col.bounds.lower().cloned(),
+            col.bounds.upper().cloned(),
+        );
+    }
+
+    Ok(out.finish(raw.name.clone(), sense)?)
+}
+
+pub(super) fn from_problem_with_labels(
+    problem: &problem::Problem,
+    col_names: Option<&[String]>,
+    row_names: Option<&[String]>,
+) -> Result<mps::Mps, mps::MpsProblemError> {
+    let levels: Vec<_> = problem.objectives().levels().collect();
+    if levels.len() > 1 {
+        return Err(mps::MpsProblemError::MultipleObjectives {
+            count: levels.len(),
+        });
+    }
+    if levels.is_empty() && problem.objectives().objectives().len() > 1 {
+        return Err(mps::MpsProblemError::MultipleObjectives {
+            count: problem.objectives().objectives().len(),
+        });
+    }
+
+    let rescale = problem.rescale();
+    let col_scale = |slot: usize| -> number::Rational {
+        rescale
+            .and_then(|r| r.column_scales().get(slot))
+            .cloned()
+            .unwrap_or_else(number::Rational::one)
+    };
+
+    let obj_spec = if let Some((_, lvl)) = levels.first() {
+        let obj = problem.objectives().objective(lvl.objective()).ok_or(
+            mps::MpsProblemError::Dangling {
+                what: "objective",
+                index: lvl.objective().slot(),
+            },
+        )?;
+        Some((
+            obj,
+            lvl.offset(),
+            rescale.and_then(|r| r.objectives().first()),
+        ))
+    } else {
+        problem
+            .objectives()
+            .objectives()
+            .first()
+            .map(|obj| (obj, 0_i128, rescale.and_then(|r| r.objectives().first())))
+    };
+
+    let sense = match obj_spec.and_then(|(_, _, r)| r.map(scale::ObjectiveRescale::sense)) {
+        Some(core_raw::RawSense::Maximize) => mps::Sense::Maximise,
+        Some(core_raw::RawSense::Minimize) | None => mps::Sense::Minimise,
+    };
+
+    let mut out = MpsAssembler::new(problem.columns().len());
+
+    if let Some((obj, offset, obj_rescale)) = obj_spec {
+        let sigma = obj_rescale
+            .map(|r| r.sigma().clone())
+            .unwrap_or_else(number::Rational::one);
+        let constant = obj_rescale
+            .map(|r| r.constant().clone())
+            .unwrap_or_else(|| number::Rational::from(offset));
+        let const_dec = rational_to_decimal(&constant)?;
+        let mut obj_terms = Vec::with_capacity(obj.terms().len());
+        for &(col_id, coeff) in obj.terms() {
+            if coeff == 0 {
+                continue;
+            }
+            let mut raw_coeff = (number::Rational::from(coeff) * col_scale(col_id.slot()))
+                .checked_div(&sigma)
+                .ok_or(mps::MpsProblemError::Scale(
+                    scale::ScaleError::ZeroObjectiveScale,
+                ))?;
+            if sense == mps::Sense::Maximise {
+                raw_coeff = raw_coeff.negated();
+            }
+            obj_terms.push((col_id.slot(), rational_to_decimal(&raw_coeff)?));
+        }
+        out.push_objective(String::from("obj"), const_dec, obj_terms);
+    }
+
+    for (cid, item) in problem.constraints().iter() {
+        let name = row_names
+            .and_then(|ns| ns.get(cid.slot()))
+            .cloned()
+            .unwrap_or_else(|| format!("c{}", cid.slot()));
+
+        match item.kind() {
+            constraint::ConstraintKind::Linear(lin) => {
+                let (lo, hi) = range_to_decimal_bounds(lin.range())?;
+                let terms = unscale_terms(lin.terms(), &col_scale)?;
+                out.push_row(name, lo, hi, terms)?;
+            }
+            constraint::ConstraintKind::Indicator(ind) => {
+                if ind.mode() != constraint::IndicatorMode::If {
+                    return Err(mps::MpsProblemError::UnsupportedIndicatorMode {
+                        mode: ind.mode(),
+                    });
+                }
+                let (lo, hi) = range_to_decimal_bounds(ind.range())?;
+                let terms = unscale_terms(ind.terms(), &col_scale)?;
+                let row_idx = out.push_row(name, lo, hi, terms)?;
+                out.indicators.push(mps::Indicator {
+                    row: row_idx,
+                    column: ind.literal().slot(),
+                    active_on: ind.active_on(),
+                });
+            }
+            constraint::ConstraintKind::Cardinality(card) => {
+                let unit_scales = card
+                    .columns()
+                    .iter()
+                    .all(|c| col_scale(c.slot()) == number::Rational::one());
+                if card.sense() == constraint::CardinalitySense::AtMost
+                    && card.rhs() == 1
+                    && unit_scales
+                {
+                    let entries = card
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &c)| {
+                            let weight = i64::try_from(idx.saturating_add(1)).unwrap_or(i64::MAX);
+                            mps::SosEntry {
+                                column: c.slot(),
+                                weight: Some(decimal::Decimal::integer(weight)),
+                            }
+                        })
+                        .collect();
+                    out.sos.push(mps::Sos {
+                        name,
+                        kind: mps::SosKind::S1,
+                        priority: None,
+                        entries,
+                    });
+                } else {
+                    let terms: Vec<(column::Id, i64)> =
+                        card.columns().iter().map(|&c| (c, 1_i64)).collect();
+                    let (lo, hi) = range_to_decimal_bounds(card.range())?;
+                    let dec_terms = unscale_terms(&terms, &col_scale)?;
+                    out.push_row(name, lo, hi, dec_terms)?;
+                }
+            }
+            _ => return Err(mps::MpsProblemError::UnsupportedConstraintKind),
         }
     }
 
-    let mut col_entries: Vec<Vec<mps::Entry>> = vec![Vec::new(); raw.columns.len()];
-    if let Some(obj) = primary_obj {
-        push_row_entries(0, &obj.terms, &mut col_entries);
+    for (col_id, col) in problem.columns().iter() {
+        let slot = col_id.slot();
+        let name = col_names
+            .and_then(|ns| ns.get(slot))
+            .cloned()
+            .unwrap_or_else(|| format!("x{slot}"));
+        let kind = match col.integrality() {
+            column::Integrality::Integer => core_raw::RawVarKind::Integer,
+            column::Integrality::Continuous => core_raw::RawVarKind::Continuous,
+        };
+        let scale = col_scale(slot);
+        let lower = unscale_col_side(col.lower(), &scale, slot)?;
+        let upper = unscale_col_side(col.upper(), &scale, slot)?;
+        out.push_column(slot, name, kind, lower, upper);
     }
 
-    for (index, row) in raw.rows.iter().enumerate() {
-        let row_idx = offset.saturating_add(index);
-        let (kind, side, range) = match (&row.lower, &row.upper) {
+    Ok(out.finish(String::from("problem"), sense)?)
+}
+
+pub(super) fn from_labelled_problem(
+    labelled: &metadata::Labelled<String, String>,
+) -> Result<mps::Mps, mps::MpsProblemError> {
+    let col_labels: Vec<String> = labelled
+        .columns()
+        .map(|(_, _, label)| label.clone())
+        .collect();
+    let constraint_labels: Vec<String> = labelled
+        .constraints()
+        .map(|(_, _, label)| label.clone())
+        .collect();
+
+    from_problem_with_labels(
+        labelled.problem(),
+        Some(&col_labels),
+        Some(&constraint_labels),
+    )
+}
+
+struct MpsAssembler {
+    rows: Vec<mps::Row>,
+    rhs: Vec<mps::Entry>,
+    ranges: Vec<mps::Entry>,
+    col_entries: Vec<Vec<mps::Entry>>,
+    bounds: Vec<mps::Bound>,
+    columns: Vec<mps::Column>,
+    indicators: Vec<mps::Indicator>,
+    sos: Vec<mps::Sos>,
+    max_magnitude: Option<decimal::Decimal>,
+}
+
+impl MpsAssembler {
+    fn new(num_cols: usize) -> MpsAssembler {
+        MpsAssembler {
+            rows: Vec::new(),
+            rhs: Vec::new(),
+            ranges: Vec::new(),
+            col_entries: vec![Vec::new(); num_cols],
+            bounds: Vec::new(),
+            columns: Vec::with_capacity(num_cols),
+            indicators: Vec::new(),
+            sos: Vec::new(),
+            max_magnitude: None,
+        }
+    }
+
+    fn push_objective(
+        &mut self,
+        name: String,
+        constant: decimal::Decimal,
+        terms: impl IntoIterator<Item = (usize, decimal::Decimal)>,
+    ) {
+        let row_idx = self.rows.len();
+        self.rows.push(mps::Row {
+            name,
+            kind: mps::Kind::Free,
+        });
+        if !constant.is_zero() {
+            self.rhs.push(mps::Entry {
+                row: row_idx,
+                value: constant.negated(),
+            });
+        }
+        self.push_entries(row_idx, terms);
+    }
+
+    fn push_row(
+        &mut self,
+        name: String,
+        lower: Option<decimal::Decimal>,
+        upper: Option<decimal::Decimal>,
+        terms: impl IntoIterator<Item = (usize, decimal::Decimal)>,
+    ) -> Result<usize, decimal::Error> {
+        let row_idx = self.rows.len();
+        let (kind, side, range) = match (&lower, &upper) {
             (Some(lo), Some(hi)) if lo == hi => (mps::Kind::Equal, Some(lo.clone()), None),
             (Some(lo), Some(hi)) => {
                 let width = hi.add(&lo.negated())?;
@@ -210,164 +465,203 @@ pub(super) fn from_raw(raw: &core_raw::RawModel) -> Result<mps::Mps, mps::MpsRaw
             }
             (Some(lo), None) => (mps::Kind::Greater, Some(lo.clone()), None),
             (None, Some(hi)) => (mps::Kind::Less, Some(hi.clone()), None),
-            (None, None) => {
-                return Err(mps::MpsRawError::InfiniteRow {
-                    row: row.name.clone(),
-                });
-            }
+            (None, None) => (mps::Kind::Free, None, None),
         };
 
-        for value in [row.lower.as_ref(), row.upper.as_ref(), range.as_ref()]
+        for value in [lower.as_ref(), upper.as_ref(), range.as_ref()]
             .into_iter()
             .flatten()
         {
-            track_max_magnitude(&mut max_magnitude, value);
+            track_max_magnitude(&mut self.max_magnitude, value);
         }
 
-        rows.push(mps::Row {
-            name: row.name.clone(),
-            kind,
-        });
-        if let Some(side) = side
-            && !side.is_zero()
+        self.rows.push(mps::Row { name, kind });
+        if let Some(side_val) = side
+            && !side_val.is_zero()
         {
-            rhs.push(mps::Entry {
+            self.rhs.push(mps::Entry {
                 row: row_idx,
-                value: side,
+                value: side_val,
             });
         }
-        if let Some(range) = range
-            && !range.is_zero()
+        if let Some(range_val) = range
+            && !range_val.is_zero()
         {
-            ranges.push(mps::Entry {
+            self.ranges.push(mps::Entry {
                 row: row_idx,
-                value: range,
+                value: range_val,
             });
         }
 
-        push_row_entries(row_idx, &row.terms, &mut col_entries);
+        self.push_entries(row_idx, terms);
+        Ok(row_idx)
     }
 
-    let mut bounds = Vec::new();
-    let mut columns = Vec::with_capacity(raw.columns.len());
-    for (col_idx, (col, entries)) in raw.columns.iter().zip(col_entries).enumerate() {
-        columns.push(mps::Column {
-            name: col.name.clone(),
-            kind: col.kind,
+    fn push_column(
+        &mut self,
+        col_idx: usize,
+        name: String,
+        kind: core_raw::RawVarKind,
+        lower: Option<decimal::Decimal>,
+        upper: Option<decimal::Decimal>,
+    ) {
+        let entries = self
+            .col_entries
+            .get_mut(col_idx)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        self.columns.push(mps::Column {
+            name,
+            kind,
             entries,
         });
 
-        let lower = col.bounds.lower().cloned();
-        let upper = col.bounds.upper().cloned();
         for bound_val in [&lower, &upper].into_iter().flatten() {
-            track_max_magnitude(&mut max_magnitude, bound_val);
+            track_max_magnitude(&mut self.max_magnitude, bound_val);
         }
 
         match (lower, upper) {
             (Some(lo), Some(hi)) if lo.is_zero() && hi.is_negative() => {
                 // Emitting UP before LO 0 preserves `(Some(0), Some(neg))` in `Mps::boxes()`.
-                bounds.push(mps::Bound {
+                self.bounds.push(mps::Bound {
                     column: col_idx,
                     kind: mps::Limit::Upper,
                     value: Some(hi),
                 });
-                bounds.push(mps::Bound {
+                self.bounds.push(mps::Bound {
                     column: col_idx,
                     kind: mps::Limit::Lower,
                     value: Some(lo),
                 });
             }
-            (lo, hi) => bounds.extend(mps::Bound::boxing(col_idx, lo, hi)),
+            (lo, hi) => self.bounds.extend(mps::Bound::boxing(col_idx, lo, hi)),
         }
     }
 
-    let mps_model = mps::Mps::new(
-        raw.name.clone(),
-        sense,
-        mps::Sections::new(rows, columns, rhs, ranges, bounds),
-    );
-    let custom_infinity = match max_magnitude {
-        Some(ref max_val) if max_val.rational() >= mps_model.infinity().rational() => {
-            Some(max_val.add(&decimal::Decimal::integer(1))?)
-        }
-        _ => None,
-    };
-
-    Ok(match custom_infinity {
-        Some(infinity) => mps_model.with_infinity(infinity),
-        None => mps_model,
-    })
-}
-
-fn resolve_raw_boxes(model: &mps::Mps) -> Result<Vec<mps::DecimalBounds>, mps::MpsRawError> {
-    let mut boxes = model.boxes()?;
-    let mut has_explicit_zero_lo = vec![false; model.columns().len()];
-    let mut has_neg_up_after_explicit_zero = vec![false; model.columns().len()];
-
-    // Detect columns where an explicit `LO 0` / `LI 0` was cleared by a subsequent negative
-    // `UP` / `UI` in `Mps::boxes()`, and restore `Some(0)` unless overridden by `FR`/`MI`/`FX`/etc.
-    for bound in model.bounds() {
-        let Some(exp_zero) = has_explicit_zero_lo.get_mut(bound.column) else {
-            continue;
-        };
-        let Some(cleared) = has_neg_up_after_explicit_zero.get_mut(bound.column) else {
-            continue;
-        };
-        match (bound.kind, &bound.value) {
-            (mps::Limit::Lower | mps::Limit::IntegerLower, Some(val)) => {
-                *exp_zero = val.is_zero() && val.rational() < model.infinity().rational();
-                *cleared = false;
+    fn push_entries(
+        &mut self,
+        row_idx: usize,
+        terms: impl IntoIterator<Item = (usize, decimal::Decimal)>,
+    ) {
+        for (col_idx, value) in terms {
+            if value.is_zero() {
+                continue;
             }
-            (mps::Limit::Upper | mps::Limit::IntegerUpper, Some(val)) => {
-                if val.is_negative() && *exp_zero {
-                    *cleared = true;
-                }
-            }
-            (mps::Limit::Fixed | mps::Limit::Free | mps::Limit::Minus | mps::Limit::Binary, _) => {
-                *exp_zero = false;
-                *cleared = false;
-            }
-            (mps::Limit::Plus, _) | (_, None) => {}
-        }
-    }
-
-    for (slot, restored) in boxes.iter_mut().zip(has_neg_up_after_explicit_zero) {
-        if restored && slot.0.is_none() {
-            slot.0 = Some(decimal::Decimal::integer(0));
-        }
-    }
-
-    Ok(boxes)
-}
-
-fn validate_column_entries(model: &mps::Mps) -> Result<(), mps::MpsRawError> {
-    let row_count = model.rows().len();
-    for column in model.columns() {
-        let mut seen_rows = BTreeSet::new();
-        for entry in &column.entries {
-            if entry.row >= row_count {
-                return Err(mps::MpsRawError::Dangling {
-                    what: "row",
-                    index: entry.row,
-                });
-            }
-            if !entry.value.is_zero() && !seen_rows.insert(entry.row) {
-                return Err(mps::MpsRawError::DuplicateEntry {
-                    column: column.name.clone(),
+            if let Some(entries) = self.col_entries.get_mut(col_idx) {
+                entries.push(mps::Entry {
+                    row: row_idx,
+                    value,
                 });
             }
         }
     }
 
-    Ok(())
+    fn finish(self, name: String, sense: mps::Sense) -> Result<mps::Mps, decimal::Error> {
+        let mps_model = mps::Mps::new(
+            name,
+            sense,
+            mps::Sections::new(self.rows, self.columns, self.rhs, self.ranges, self.bounds)
+                .with_indicators(self.indicators)
+                .with_sos(self.sos),
+        );
+        let custom_infinity = match self.max_magnitude {
+            Some(ref max_val) if max_val.rational() >= mps_model.infinity().rational() => {
+                Some(max_val.add(&decimal::Decimal::integer(1))?)
+            }
+            _ => None,
+        };
+
+        Ok(match custom_infinity {
+            Some(infinity) => mps_model.with_infinity(infinity),
+            None => mps_model,
+        })
+    }
 }
 
-fn shuffle(rng: &mut clock::DeterministicRng, values: &mut [usize]) {
-    for i in (1..values.len()).rev() {
-        let bound = u64::try_from(i.saturating_add(1)).unwrap_or(u64::MAX);
-        let j = usize::try_from(rng.next_bounded(bound)).unwrap_or(0);
-        values.swap(i, j);
+fn range_to_decimal_bounds(
+    range: domain::Range,
+) -> Result<(Option<decimal::Decimal>, Option<decimal::Decimal>), mps::MpsProblemError> {
+    let (lo, hi) = range.bounds();
+
+    Ok((
+        lo.map(decimal::Decimal::integer),
+        hi.map(decimal::Decimal::integer),
+    ))
+}
+
+fn unscale_terms(
+    terms: &[(column::Id, i64)],
+    col_scale: &dyn Fn(usize) -> number::Rational,
+) -> Result<Vec<(usize, decimal::Decimal)>, mps::MpsProblemError> {
+    let mut out = Vec::with_capacity(terms.len());
+    for &(col_id, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let raw_coeff = number::Rational::from(coeff) * col_scale(col_id.slot());
+        out.push((col_id.slot(), rational_to_decimal(&raw_coeff)?));
     }
+
+    Ok(out)
+}
+
+fn unscale_col_side(
+    side: column::Side,
+    scale: &number::Rational,
+    slot: usize,
+) -> Result<Option<decimal::Decimal>, mps::MpsProblemError> {
+    match side {
+        column::Side::Free => Ok(None),
+        column::Side::Finite(v) => {
+            let rat =
+                number::Rational::from(v)
+                    .checked_div(scale)
+                    .ok_or(mps::MpsProblemError::Scale(scale::ScaleError::ZeroScale {
+                        column: slot,
+                    }))?;
+            Ok(Some(rational_to_decimal(&rat)?))
+        }
+    }
+}
+
+fn rational_to_decimal(rat: &number::Rational) -> Result<decimal::Decimal, mps::MpsProblemError> {
+    if let Some(whole) = rat.as_i128() {
+        return Ok(decimal::Decimal::integer(whole));
+    }
+    let big = rat.to_big_rational();
+    let numer = big.numer();
+    let mut denom = big.denom().clone();
+    let two = BigInt::from(2_u8);
+    let five = BigInt::from(5_u8);
+    let mut pow2 = 0_u32;
+    let mut pow5 = 0_u32;
+
+    while (&denom % &two).is_zero() {
+        denom /= &two;
+        pow2 = pow2.saturating_add(1);
+    }
+    while (&denom % &five).is_zero() {
+        denom /= &five;
+        pow5 = pow5.saturating_add(1);
+    }
+    if !denom.is_one() {
+        return Err(mps::MpsProblemError::NonDecimalRational {
+            value: rat.to_string(),
+        });
+    }
+
+    let shift = pow2.max(pow5);
+    let extra2 = shift - pow2;
+    let extra5 = shift - pow5;
+    let scaled = numer * two.pow(extra2) * five.pow(extra5);
+    let exp = -i32::try_from(shift).map_err(|_| mps::MpsProblemError::NonDecimalRational {
+        value: rat.to_string(),
+    })?;
+    if let Some(small) = scaled.to_i128() {
+        return Ok(decimal::Decimal::integer(small).shifted(exp)?);
+    }
+
+    Ok(format!("{scaled}e{exp}").parse()?)
 }
 
 fn remap_and_sort_terms(
@@ -384,24 +678,6 @@ fn remap_and_sort_terms(
     remapped.sort_by_key(|(col, _)| *col);
 
     remapped
-}
-
-fn push_row_entries(
-    row_idx: usize,
-    terms: &[(usize, decimal::Decimal)],
-    col_entries: &mut [Vec<mps::Entry>],
-) {
-    for (col_idx, value) in terms {
-        if value.is_zero() {
-            continue;
-        }
-        if let Some(entries) = col_entries.get_mut(*col_idx) {
-            entries.push(mps::Entry {
-                row: row_idx,
-                value: value.clone(),
-            });
-        }
-    }
 }
 
 fn track_max_magnitude(max_abs: &mut Option<decimal::Decimal>, candidate: &decimal::Decimal) {

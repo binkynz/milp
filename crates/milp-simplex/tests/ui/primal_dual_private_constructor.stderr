@@ -1,0 +1,16 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/primal_dual_private_constructor.rs:6:51
+  |
+6 |       let _pd: cert::PrimalDual = cert::PrimalDual::new(
+  |                                                     ^^^ private associated function
+  |
+ ::: src/cert.rs
+  |
+  | /     pub(crate) fn new(
+  | |         safe_bound: Option<bound::Safe>,
+  | |         multipliers: Vec<(row::Id, bound::Multiplier)>,
+  | |         reduced_costs: Vec<(column::Id, Reduced)>,
+  | |         primal_values: Vec<(column::Id, f64)>,
+  | |         binding: Binding,
+  | |     ) -> PrimalDual {
+  | |___________________- private associated function defined here

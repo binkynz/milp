@@ -1,5 +1,6 @@
 //! Deterministic row and column permutation for [`mps::Mps`] models.
 
+use milp_core::clock;
 use milp_exact::decimal;
 
 use crate::mps;
@@ -36,6 +37,27 @@ impl SplitMix64 {
 
 pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mps {
     let mut rng = SplitMix64::new(seed);
+    permute_with(model, &mut |slice| rng.shuffle(slice), false)
+}
+
+pub(in crate::mps) fn apply_deterministic(model: &mps::Mps, seed: u64) -> mps::Mps {
+    let mut rng = clock::DeterministicRng::new(seed, 0, 0, clock::WorkerId::MAIN);
+    permute_with(model, &mut |slice| shuffle(&mut rng, slice), true)
+}
+
+pub(in crate::mps) fn shuffle(rng: &mut clock::DeterministicRng, values: &mut [usize]) {
+    for i in (1..values.len()).rev() {
+        let bound = u64::try_from(i.saturating_add(1)).unwrap_or(u64::MAX);
+        let j = usize::try_from(rng.next_bounded(bound)).unwrap_or(0);
+        values.swap(i, j);
+    }
+}
+
+fn permute_with(
+    model: &mps::Mps,
+    shuffle: &mut dyn FnMut(&mut [usize]),
+    shuffle_extra: bool,
+) -> mps::Mps {
     let nrows = model.rows().len();
     let ncols = model.columns().len();
 
@@ -48,7 +70,7 @@ pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mp
         .map(|(idx, _)| idx)
         .collect();
     let mut perm_constraints = constraint_slots.clone();
-    rng.shuffle(&mut perm_constraints);
+    shuffle(&mut perm_constraints);
 
     let mut new_to_old_row: Vec<usize> = (0..nrows).collect();
     for (&slot, &old_idx) in constraint_slots.iter().zip(&perm_constraints) {
@@ -64,7 +86,7 @@ pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mp
     }
 
     let mut new_to_old_col: Vec<usize> = (0..ncols).collect();
-    rng.shuffle(&mut new_to_old_col);
+    shuffle(&mut new_to_old_col);
     let mut old_to_new_col: Vec<usize> = (0..ncols).collect();
     for (new_idx, &old_idx) in new_to_old_col.iter().enumerate() {
         if let Some(slot) = old_to_new_col.get_mut(old_idx) {
@@ -111,10 +133,57 @@ pub(in crate::mps) fn apply(model: &mps::Mps, seed: mps::PermuteSeed) -> mps::Mp
         })
         .collect();
 
+    let mut ind_order: Vec<usize> = (0..model.indicators().len()).collect();
+    if shuffle_extra {
+        shuffle(&mut ind_order);
+    }
+    let indicators: Vec<mps::Indicator> = ind_order
+        .into_iter()
+        .filter_map(|idx| model.indicators().get(idx))
+        .map(|indicator| mps::Indicator {
+            row: old_to_new_row
+                .get(indicator.row)
+                .copied()
+                .unwrap_or(indicator.row),
+            column: old_to_new_col
+                .get(indicator.column)
+                .copied()
+                .unwrap_or(indicator.column),
+            active_on: indicator.active_on,
+        })
+        .collect();
+
+    let mut sos_order: Vec<usize> = (0..model.sos().len()).collect();
+    if shuffle_extra {
+        shuffle(&mut sos_order);
+    }
+    let sos: Vec<mps::Sos> = sos_order
+        .into_iter()
+        .filter_map(|idx| model.sos().get(idx))
+        .map(|set| mps::Sos {
+            name: set.name.clone(),
+            kind: set.kind,
+            priority: set.priority.clone(),
+            entries: set
+                .entries
+                .iter()
+                .map(|entry| mps::SosEntry {
+                    column: old_to_new_col
+                        .get(entry.column)
+                        .copied()
+                        .unwrap_or(entry.column),
+                    weight: entry.weight.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+
     mps::Mps::new(
         model.name().to_owned(),
         model.sense(),
-        mps::Sections::new(rows, columns, rhs, ranges, bounds),
+        mps::Sections::new(rows, columns, rhs, ranges, bounds)
+            .with_indicators(indicators)
+            .with_sos(sos),
     )
     .with_objname(model.objname().map(str::to_owned))
     .with_infinity(decimal::Decimal::clone(model.infinity()))

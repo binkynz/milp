@@ -3,8 +3,10 @@
 Internal workspace crate of `milp`; depend on `milp` directly.
 
 Provides an exact decimal-preserving MPS reader, writer, deterministic `PermuteSeed` permutation,
-and direct `milp_core::raw::RawModel` conversion (`mps`), exact rational `.sol`, `.sol.gz`, and
-`.json` primal solution codecs (`sol`), and optional VIPR 1.0 certificate formatting, SHA-256
+`milp_core::raw::RawModel` conversion, and direct `milp_core::problem::Problem` IR lowering
+(preserving `INDICATORS` as native `Indicator` and binary `SOS` `S1` sets as `Cardinality`)
+(`mps`), exact rational `.sol`, `.sol.gz`, and `.json` primal solution codecs (`sol`), and
+optional VIPR 1.0 certificate formatting, `milp_core::proof::vipr::ProofDag` export, SHA-256
 hashing, and exact verification behind the `vipr` feature (`vipr`). Independent of `milp-simplex`,
 `milp-lp`, `milp-presolve`, `milp-cuts`, and `milp-mip`.
 
@@ -30,6 +32,10 @@ ENDATA
     let raw_model = mps::to_raw(&parsed)?;
     assert_eq!(raw_model.columns.len(), 1);
     assert_eq!(raw_model.rows.len(), 1);
+
+    let problem = mps::to_problem(&parsed)?;
+    assert_eq!(problem.columns().len(), 1);
+    assert_eq!(problem.constraints().linear_count(), 1);
     Ok(())
 }
 ```
@@ -37,6 +43,6 @@ ENDATA
 Run the crate examples (`vipr_verify` requires `--features vipr`):
 
 ```sh
-cargo run -p milp-format --example round_trip
+cargo run -p milp-format --example mps_round_trip
 cargo run -p milp-format --features vipr --example vipr_verify
 ```
