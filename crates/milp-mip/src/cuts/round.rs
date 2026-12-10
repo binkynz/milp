@@ -156,7 +156,7 @@ impl CutRound {
             None,
         );
         if matches!(context_mode, scheduler::ContextMode::TreeNode { .. })
-            && input.budget.work_remaining <= 150_000
+            && input.budget.work_remaining <= clock::DetClock::work_units_to_sub_ticks(150_000)
             && cut_pool.total_accepted() > 0
         {
             controller.seed_from_pool_history(cut_pool.accepted_by_slot());

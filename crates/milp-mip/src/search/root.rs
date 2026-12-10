@@ -458,8 +458,10 @@ pub(crate) fn run_root_stage(
         }
         let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
         suite_driver.set_warm_basis(warm_heur_basis);
-        if let Some(ref inc) = best_incumbent {
-            suite_driver.pool.insert(km, inc.point.clone());
+        if let Some(ref inc) = best_incumbent
+            && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
+        {
+            suite_driver.pool.insert(km, crushed);
         }
         let relaxed_opt = final_primals
             .as_ref()

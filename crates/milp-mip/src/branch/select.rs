@@ -9,10 +9,11 @@ use milp_core::problem::metadata;
 use milp_exact::number;
 
 use crate::branch::{self, probe, pseudocost, trail};
+use crate::kernel::metrics;
 use crate::lp_bridge::session;
 use crate::policy;
 
-const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = 64_000;
+const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
 
 /// Outcome returned by [`ReliabilitySelector::select_with_lp`], capturing forced strong-branching
 /// fixings that require re-solving the node relaxation before choosing a branching variable.
@@ -116,7 +117,22 @@ impl ReliabilitySelector {
             };
         eligible.sort_by_key(|c| c.col);
 
-        let allow_sb = input.policy.probe.max_pivots.get() > 0 && !self.table.in_cooldown();
+        let was_in_cooldown = self.table.in_cooldown();
+        if was_in_cooldown {
+            self.table.step_node();
+            self.pending.cooldown_steps = self.pending.cooldown_steps.saturating_add(1);
+        }
+        let sb_sub = input
+            .metrics
+            .phase_sub_ticks(metrics::Phase::StrongBranching);
+        let lp_sub = input
+            .metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp)
+            .saturating_add(input.metrics.phase_sub_ticks(metrics::Phase::RootLp));
+        let sb_share_allows =
+            sb_sub <= (lp_sub / 3).saturating_add(clock::DetClock::work_units_to_sub_ticks(32_768));
+        let allow_sb =
+            input.policy.probe.max_pivots.get() > 0 && !was_in_cooldown && sb_share_allows;
         let min_obs = input.policy.scoring.reliability_threshold.get();
         let max_sb_cands = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
 
@@ -144,8 +160,10 @@ impl ReliabilitySelector {
             Vec::new();
         let mut sb_improved = false;
         let sb_work_start = clock.spent_sub_ticks();
-        let sb_work_cap = DEFAULT_SB_WORK_CAP_SUB_TICKS
-            .max(u64::from(input.policy.probe.max_pivots.get()).saturating_mul(256));
+        let sb_work_cap =
+            DEFAULT_SB_WORK_CAP_SUB_TICKS.max(clock::DetClock::work_units_to_sub_ticks(
+                u64::from(input.policy.probe.max_pivots.get()).saturating_mul(256),
+            ));
 
         if allow_sb {
             for (cand, _) in ranked_unreliable.into_iter().take(max_sb_cands) {

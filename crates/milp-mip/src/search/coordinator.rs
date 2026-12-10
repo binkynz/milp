@@ -646,12 +646,16 @@ pub(crate) fn solve_single_level(
         level: active_level,
     });
 
+    let root_inc_kernel = root_inc
+        .as_ref()
+        .and_then(|inc| commit::crush_incumbent_for_pool(&ctx_arc, inc));
     let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
         mip_policy: *mip_policy,
         frontier,
         cut_pool: input.clone_state.carried_cuts,
         fixings: fixings_table,
         incumbent: root_inc,
+        incumbent_kernel_cand: root_inc_kernel,
         best_dual_bound: root_lb.clone(),
         held_limits: input.exact_held,
         root_primals,
@@ -798,6 +802,7 @@ pub(crate) fn solve_single_level(
             ctx: &ctx_arc,
             mip_policy,
             metrics: &global_metrics,
+            heur_ledger: &heur_ledger,
             global_clock: &global_clock,
             #[cfg(feature = "vipr")]
             plan: &plan,

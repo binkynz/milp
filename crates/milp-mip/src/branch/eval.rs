@@ -223,7 +223,8 @@ pub fn run_node_cut_round(
     let scope = separate::SeparationScope::root(node_val, req.ctx.objective.active_level)
         .with_lineage(Some(&req.node.tree.lineage));
     let cut_settings = settings::CutSettings::from_policy(req.cuts_policy);
-    let budget = scheduler::RoundBudget::new(32, 4_096, 50_000);
+    let budget =
+        scheduler::RoundBudget::new(32, 4_096, clock::DetClock::work_units_to_sub_ticks(16_384));
     let round_driver = round::CutRound::new(req.cuts_policy);
 
     let sep_before = clock.spent_sub_ticks();

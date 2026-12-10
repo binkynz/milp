@@ -458,6 +458,42 @@ impl Postsolve {
         Ok(space::Relaxed::new(out))
     }
 
+    /// Crushes an original rational primal point down onto reduced problem columns.
+    pub fn crush_rational(
+        &self,
+        original: &[number::Rational],
+    ) -> Result<Vec<number::Rational>, PostsolveError> {
+        let Some(map) = &self.map else {
+            return Ok(original.to_vec());
+        };
+        if original.len() != map.orig_cols {
+            return Err(PostsolveError::OriginalWidthMismatch {
+                got: original.len(),
+                expected: map.orig_cols,
+            });
+        }
+        let mut agg: Vec<number::Rational> = original.to_vec();
+        for step in &map.transforms {
+            if let working::Transform::Merge(m) = step
+                && let Some(absorbed_v) = agg.get(m.absorbed as usize).cloned()
+                && let Some(dst) = agg.get_mut(m.rep as usize)
+            {
+                *dst = &*dst + &absorbed_v;
+            }
+        }
+        let red = map
+            .reduced_to_orig
+            .iter()
+            .map(|orig_col| {
+                agg.get(orig_col.slot())
+                    .cloned()
+                    .unwrap_or_else(number::Rational::zero)
+            })
+            .collect();
+
+        Ok(red)
+    }
+
     /// Crushes an original integer primal point down onto reduced problem columns.
     pub fn crush(&self, original: &space::Point) -> Result<space::Point, PostsolveError> {
         let Some(map) = &self.map else {

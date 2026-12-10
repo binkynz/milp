@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use milp_core::clock;
 use milp_exact::number;
 
 use crate::cuts::{cut, settings};
@@ -21,7 +22,7 @@ use crate::policy;
 
 /// Minimum deterministic work floor reserved for each active auxiliary cutting-plane family so
 /// downstream generators are never starved by earlier expensive passes.
-pub const MIN_FAMILY_FLOOR_WORK: u64 = 320;
+pub const MIN_FAMILY_FLOOR_WORK: u64 = clock::DetClock::work_units_to_sub_ticks(320);
 
 const SMOOTH_ROI_PIVOT_ROWS: u128 = 2_000;
 const MIN_ROI_PPM: u64 = 250_000; // 0.25 floor in parts per million

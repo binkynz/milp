@@ -282,7 +282,9 @@ pub struct Propagation {
     model: Arc<model::Model>,
     boxes_cache: Vec<trail::ColBox>,
     synced_trail_len: usize,
+    undo_log: Vec<(column::Id, trail::ColBox)>,
     linear_act: Vec<RowActivity>,
+    linear_max_spreads: Vec<Option<i128>>,
     ind_act: Vec<RowActivity>,
     card_act: Vec<CardActivity>,
     linear_queue: BTreeSet<usize>,
@@ -296,6 +298,18 @@ impl Propagation {
     /// and queueing all rows for an initial root sweep.
     #[must_use]
     pub fn new(model: Arc<model::Model>) -> Self {
+        let mut prop = Self::new_idle(model);
+        prop.linear_queue = (0..prop.model.num_linear()).collect();
+        prop.ind_queue = (0..prop.model.num_indicators()).collect();
+        prop.card_queue = (0..prop.model.num_cardinalities()).collect();
+        prop.col_struct_queue = prop.model.columns().iter().map(|c| c.id).collect();
+        prop
+    }
+
+    /// Builds an incremental propagator over `model` with precomputed CSR row activities
+    /// and empty dirty queues for worker-local incremental node propagation below root.
+    #[must_use]
+    pub fn new_idle(model: Arc<model::Model>) -> Self {
         let boxes_cache = model
             .columns()
             .iter()
@@ -305,6 +319,9 @@ impl Propagation {
         let linear_act = (0..model.num_linear())
             .map(|slot| RowActivity::compute(model.linear_terms(slot), &boxes_cache))
             .collect::<Vec<_>>();
+        let linear_max_spreads = (0..model.num_linear())
+            .map(|slot| compute_row_max_spread(model.linear_terms(slot), &boxes_cache))
+            .collect::<Vec<_>>();
         let ind_act = (0..model.num_indicators())
             .map(|slot| RowActivity::compute(model.indicator_terms(slot), &boxes_cache))
             .collect::<Vec<_>>();
@@ -312,23 +329,61 @@ impl Propagation {
             .map(|slot| CardActivity::compute(model.cardinality_columns(slot), &boxes_cache))
             .collect::<Vec<_>>();
 
-        let linear_queue = (0..model.num_linear()).collect();
-        let ind_queue = (0..model.num_indicators()).collect();
-        let card_queue = (0..model.num_cardinalities()).collect();
-        let col_struct_queue = model.columns().iter().map(|c| c.id).collect();
-
         Self {
             model,
             boxes_cache,
             synced_trail_len: 0,
+            undo_log: Vec::new(),
             linear_act,
+            linear_max_spreads,
             ind_act,
             card_act,
-            linear_queue,
-            ind_queue,
-            card_queue,
-            col_struct_queue,
+            linear_queue: BTreeSet::new(),
+            ind_queue: BTreeSet::new(),
+            card_queue: BTreeSet::new(),
+            col_struct_queue: BTreeSet::new(),
         }
+    }
+
+    /// Captures a rollback marker for the cached box and row-activity undo log.
+    #[must_use]
+    pub fn mark(&self) -> usize {
+        self.undo_log.len()
+    }
+
+    /// Synchronizes cached boxes and activities from fixed `trail` bounds without queueing rows
+    /// or retaining undo entries.
+    pub fn sync_root_boxes_idle(&mut self, trail: &trail::Trail) {
+        let target = trail.boxes();
+        for slot in 0..self.model.columns().len() {
+            if let (Some(spec), Some(&new_box)) =
+                (self.model.columns().get(slot).copied(), target.get(slot))
+            {
+                self.restore_col_box_without_enqueue(spec.id, new_box);
+            }
+        }
+        self.undo_log.clear();
+        self.linear_queue.clear();
+        self.ind_queue.clear();
+        self.card_queue.clear();
+        self.col_struct_queue.clear();
+        self.synced_trail_len = trail.len();
+    }
+
+    /// Rolls cached column boxes and incremental row activities back to `mark` without
+    /// queueing loosened rows, and aligns `synced_trail_len` with `trail`.
+    pub fn rollback_to(&mut self, mark: usize, trail: &trail::Trail) {
+        while self.undo_log.len() > mark {
+            let Some((col, old_box)) = self.undo_log.pop() else {
+                break;
+            };
+            self.restore_col_box_without_enqueue(col, old_box);
+        }
+        self.linear_queue.clear();
+        self.ind_queue.clear();
+        self.card_queue.clear();
+        self.col_struct_queue.clear();
+        self.synced_trail_len = trail.len();
     }
 
     /// Re-synchronizes cached row activities and dirty queues after trail
@@ -346,7 +401,7 @@ impl Propagation {
                 cursor = cursor.saturating_add(1);
             }
         } else {
-            // Trail shrank due to backtrack: update every modified column against cache.
+            // Trail shrank due to backtrack: restore modified columns against cache.
             for slot in 0..self.boxes_cache.len().min(target.len()) {
                 let Some(&old_box) = self.boxes_cache.get(slot) else {
                     continue;
@@ -357,7 +412,12 @@ impl Propagation {
                 if old_box != new_box
                     && let Some(spec) = self.model.columns().get(slot)
                 {
-                    self.apply_col_change(spec.id, new_box);
+                    let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
+                    if widened {
+                        self.restore_col_box_without_enqueue(spec.id, new_box);
+                    } else {
+                        self.apply_col_change(spec.id, new_box);
+                    }
                 }
             }
         }
@@ -437,6 +497,29 @@ impl Propagation {
         if old_box == new_box {
             return;
         }
+        self.undo_log.push((col, old_box));
+        self.adjust_col_activities(col, old_box, new_box, true);
+    }
+
+    fn restore_col_box_without_enqueue(&mut self, col: column::Id, target_box: trail::ColBox) {
+        let slot = col.slot();
+        let Some(&old_box) = self.boxes_cache.get(slot) else {
+            return;
+        };
+        if old_box == target_box {
+            return;
+        }
+        self.adjust_col_activities(col, old_box, target_box, false);
+    }
+
+    fn adjust_col_activities(
+        &mut self,
+        col: column::Id,
+        old_box: trail::ColBox,
+        new_box: trail::ColBox,
+        enqueue: bool,
+    ) {
+        let slot = col.slot();
         if let Some(cell) = self.boxes_cache.get_mut(slot) {
             *cell = new_box;
         }
@@ -449,12 +532,16 @@ impl Propagation {
                         &self.boxes_cache,
                     );
                 }
-                self.linear_queue.insert(entry.row_slot);
+                if enqueue {
+                    self.linear_queue.insert(entry.row_slot);
+                }
             }
         }
 
-        for &ind_slot in self.model.literal_indicator_slots(col) {
-            self.ind_queue.insert(ind_slot);
+        if enqueue {
+            for &ind_slot in self.model.literal_indicator_slots(col) {
+                self.ind_queue.insert(ind_slot);
+            }
         }
 
         for entry in self.model.col_indicator_payload_entries(col) {
@@ -465,7 +552,9 @@ impl Propagation {
                         &self.boxes_cache,
                     );
                 }
-                self.ind_queue.insert(entry.row_slot);
+                if enqueue {
+                    self.ind_queue.insert(entry.row_slot);
+                }
             }
         }
 
@@ -485,11 +574,15 @@ impl Propagation {
                         ca.max_possible_ones = ca.max_possible_ones.saturating_sub(1);
                     }
                 }
-                self.card_queue.insert(card_slot);
+                if enqueue {
+                    self.card_queue.insert(card_slot);
+                }
             }
         }
 
-        self.col_struct_queue.insert(col);
+        if enqueue {
+            self.col_struct_queue.insert(col);
+        }
     }
 
     fn apply_literal(
@@ -523,13 +616,33 @@ impl Propagation {
         let Some(act) = self.linear_act.get(row_slot).copied() else {
             return StepOutcome::Ok(0);
         };
+        if act.overflow_terms > 0 {
+            return StepOutcome::Ok(0);
+        }
+        if act.is_infeasible(spec.range) {
+            return StepOutcome::Conflict(Some(spec.id));
+        }
+        let (row_lo, row_hi) = spec.range.bounds();
+        let max_sp = self.linear_max_spreads.get(row_slot).copied().flatten();
+        let check_hi = row_hi.filter(|&u| {
+            act.free_min <= 1
+                && (act.free_max > 0 || act.max_finite > i128::from(u))
+                && (act.free_min > 0
+                    || max_sp.is_none_or(|ms| i128::from(u).saturating_sub(act.min_finite) < ms))
+        });
+        let check_lo = row_lo.filter(|&l| {
+            act.free_max <= 1
+                && (act.free_min > 0 || act.min_finite < i128::from(l))
+                && (act.free_max > 0
+                    || max_sp.is_none_or(|ms| act.max_finite.saturating_sub(i128::from(l)) < ms))
+        });
+        if check_hi.is_none() && check_lo.is_none() {
+            return StepOutcome::Ok(0);
+        }
         clock.record(
             clock::CounterFamily::Propagation,
             u64::try_from(spec.len.max(1)).unwrap_or(u64::MAX),
         );
-        if act.is_infeasible(spec.range) {
-            return StepOutcome::Conflict(Some(spec.id));
-        }
         let terms_len = spec.len;
         let mut added = 0_usize;
         for idx in 0..terms_len {
@@ -755,73 +868,93 @@ impl Propagation {
             }
         }
 
-        for &clique_idx in st.cliques.cliques_of(col) {
-            if clock.is_frame_expired() {
-                break;
-            }
-            let Some(rec) = st.cliques.records().get(clique_idx) else {
-                continue;
-            };
-            clock.record(
-                clock::CounterFamily::Propagation,
-                u64::try_from(rec.members.len()).unwrap_or(u64::MAX),
-            );
-            if !structure::is_valid_at(rec.validity, level, lineage) {
-                continue;
-            }
-
-            let mut true_count = 0_usize;
-            let mut non_false = 0_usize;
-            let mut unique_non_false = None;
-            for &member in &rec.members {
-                let lit = member.to_trail_literal();
-                let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
-                    non_false = non_false.saturating_add(1);
+        if cbox.fixed_value().is_some() {
+            for &clique_idx in st.cliques.cliques_of(col) {
+                if clock.is_frame_expired() {
+                    break;
+                }
+                let Some(rec) = st.cliques.records().get(clique_idx) else {
                     continue;
                 };
-                if lit.holds_in(mbox) {
-                    true_count = true_count.saturating_add(1);
-                }
-                if !lit.falsified_by(mbox) {
-                    non_false = non_false.saturating_add(1);
-                    unique_non_false = Some(member);
-                }
-            }
-            if true_count > 1 {
-                return StepOutcome::Conflict(rec.support);
-            }
-            if rec.sense == structure::CliqueSense::ExactlyOne {
-                if non_false == 0 {
-                    return StepOutcome::Conflict(rec.support);
-                }
-                if non_false == 1
-                    && let Some(only) = unique_non_false
-                {
-                    let reason = match rec.support {
-                        Some(id) => trail::TrailReason::Constraint { id },
-                        None => trail::TrailReason::Implication { trigger: col },
-                    };
-                    match self.apply_literal(trail, only.to_trail_literal(), reason) {
-                        Ok(n) => added = added.saturating_add(n),
-                        Err(()) => return StepOutcome::Conflict(rec.support),
+                if rec.sense == structure::CliqueSense::AtMostOne {
+                    let col_holds = rec
+                        .members
+                        .binary_search_by_key(&col, |m| m.column)
+                        .ok()
+                        .is_some_and(|hit| {
+                            let start = hit.saturating_sub(1);
+                            let end = hit.saturating_add(2).min(rec.members.len());
+                            rec.members
+                                .get(start..end)
+                                .unwrap_or(&[])
+                                .iter()
+                                .any(|m| m.column == col && m.to_trail_literal().holds_in(cbox))
+                        });
+                    if !col_holds {
+                        continue;
                     }
                 }
-            }
-            if true_count == 1 {
+                clock.record(
+                    clock::CounterFamily::Propagation,
+                    u64::try_from(rec.members.len()).unwrap_or(u64::MAX),
+                );
+                if !structure::is_valid_at(rec.validity, level, lineage) {
+                    continue;
+                }
+
+                let mut true_count = 0_usize;
+                let mut non_false = 0_usize;
+                let mut unique_non_false = None;
                 for &member in &rec.members {
                     let lit = member.to_trail_literal();
                     let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
+                        non_false = non_false.saturating_add(1);
                         continue;
                     };
-                    if !lit.holds_in(mbox) && !lit.falsified_by(mbox) {
-                        let neg = member.negated().to_trail_literal();
+                    if lit.holds_in(mbox) {
+                        true_count = true_count.saturating_add(1);
+                    }
+                    if !lit.falsified_by(mbox) {
+                        non_false = non_false.saturating_add(1);
+                        unique_non_false = Some(member);
+                    }
+                }
+                if true_count > 1 {
+                    return StepOutcome::Conflict(rec.support);
+                }
+                if rec.sense == structure::CliqueSense::ExactlyOne {
+                    if non_false == 0 {
+                        return StepOutcome::Conflict(rec.support);
+                    }
+                    if non_false == 1
+                        && let Some(only) = unique_non_false
+                    {
                         let reason = match rec.support {
                             Some(id) => trail::TrailReason::Constraint { id },
                             None => trail::TrailReason::Implication { trigger: col },
                         };
-                        match self.apply_literal(trail, neg, reason) {
+                        match self.apply_literal(trail, only.to_trail_literal(), reason) {
                             Ok(n) => added = added.saturating_add(n),
                             Err(()) => return StepOutcome::Conflict(rec.support),
+                        }
+                    }
+                }
+                if true_count == 1 {
+                    for &member in &rec.members {
+                        let lit = member.to_trail_literal();
+                        let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
+                            continue;
+                        };
+                        if !lit.holds_in(mbox) && !lit.falsified_by(mbox) {
+                            let neg = member.negated().to_trail_literal();
+                            let reason = match rec.support {
+                                Some(id) => trail::TrailReason::Constraint { id },
+                                None => trail::TrailReason::Implication { trigger: col },
+                            };
+                            match self.apply_literal(trail, neg, reason) {
+                                Ok(n) => added = added.saturating_add(n),
+                                Err(()) => return StepOutcome::Conflict(rec.support),
+                            }
                         }
                     }
                 }
@@ -830,6 +963,26 @@ impl Propagation {
 
         StepOutcome::Ok(added)
     }
+}
+
+fn compute_row_max_spread(terms: &[model::CsrTerm], boxes: &[trail::ColBox]) -> Option<i128> {
+    let mut max_spread = 0_i128;
+    for term in terms {
+        if term.coeff == 0 {
+            continue;
+        }
+        let cbox = boxes.get(term.column.slot())?;
+        let lo = cbox.lower.finite()?;
+        let hi = cbox.upper.finite()?;
+        let width = i128::from(hi).checked_sub(i128::from(lo))?;
+        let abs_c = i128::from(term.coeff).checked_abs()?;
+        let spread = abs_c.checked_mul(width)?;
+        if spread > max_spread {
+            max_spread = spread;
+        }
+    }
+
+    Some(max_spread)
 }
 
 enum StepOutcome {
@@ -1138,5 +1291,78 @@ mod tests {
             propagation::PropagateOutcome::Consistent { .. }
         ));
         assert!(tr.len() < 16, "unexpected trail growth: {}", tr.len());
+    }
+
+    #[test]
+    fn idle_worker_mark_and_rollback_restores_boxes_and_clears_queues() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let tag = constraint::Tag::new(0);
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x1, 1), (x2, 1)],
+            domain::Range::Equal(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2), (x2, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let tr_root = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr_root);
+        let baseline_act = prop.linear_act.clone();
+        let baseline_boxes = prop.boxes_cache.clone();
+
+        let mut tr = trail::Trail::from_model(&km);
+        let tr_mark = tr.mark();
+        let prop_mark = prop.mark();
+
+        // Node 1: fixes x0 = 1 -> propagates x1 = 0 -> propagates x2 = 1.
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        let out1 = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            out1,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        assert_eq!(tr.box_of(x2).unwrap().fixed_value(), Some(1));
+
+        tr.rollback_to(tr_mark);
+        prop.rollback_to(prop_mark, &tr);
+        assert_eq!(prop.linear_act, baseline_act);
+        assert_eq!(prop.boxes_cache, baseline_boxes);
+        assert!(prop.linear_queue.is_empty());
+
+        // Node 2: longer trail of decisions + rollback.
+        let tr_mark2 = tr.mark();
+        let prop_mark2 = prop.mark();
+        let _ = tr.push_decision(trail::Literal::upper(x1, 0)).unwrap();
+        let _ = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        let out2 = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            out2,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        tr.rollback_to(tr_mark2);
+        prop.rollback_to(prop_mark2, &tr);
+        assert_eq!(prop.linear_act, baseline_act);
+        assert_eq!(prop.boxes_cache, baseline_boxes);
+        assert!(prop.linear_queue.is_empty());
     }
 }

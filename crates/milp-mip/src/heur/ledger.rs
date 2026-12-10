@@ -262,6 +262,17 @@ pub const RULE_DESCRIPTORS: [SlotDescriptor; RULE_DESCRIPTOR_COUNT] = [
     describe(RuleFamily::Polish),
 ];
 
+/// Looks up the [`RuleFamily`] owning `slot` in [`RULE_DESCRIPTORS`], if any.
+#[must_use]
+pub fn rule_for_slot(slot: policy::HeuristicSlot) -> Option<RuleFamily> {
+    let idx = usize::from(slot.get());
+    if idx == 0 {
+        return None;
+    }
+
+    RULE_DESCRIPTORS.get(idx.saturating_sub(1)).map(|d| d.rule)
+}
+
 /// Looks up the uniform [`heur::LnsClass`] of `slot` without per-rule special cases.
 #[must_use]
 pub fn slot_lns_class(slot: policy::HeuristicSlot) -> heur::LnsClass {
@@ -358,8 +369,17 @@ pub fn compute_stage_allowance(
                 .unwrap_or(0);
             let decayed_u64 = u64::try_from(decayed).unwrap_or(u64::MAX);
             let unboosted = decayed_u64.max(cfg.root_base_budget.sub_ticks() / 4);
+            let no_inc_floor = if req.gap == heur::GapStatus::NoIncumbent {
+                cfg.root_base_budget.sub_ticks() / 4
+            } else {
+                0
+            };
 
-            unboosted.min(remaining_global.max(cfg.first_call_min_surplus.sub_ticks()))
+            unboosted.min(
+                remaining_global
+                    .max(cfg.first_call_min_surplus.sub_ticks())
+                    .max(no_inc_floor),
+            )
         }
         heur::ExecutionStage::Polish => cfg
             .root_base_budget

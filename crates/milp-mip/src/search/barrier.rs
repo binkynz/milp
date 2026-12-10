@@ -7,6 +7,7 @@ use milp_core::{clock, exec};
 use crate::branch::{state, worker};
 #[cfg(feature = "vipr")]
 use crate::cert;
+use crate::heur;
 use crate::policy;
 use crate::search;
 use crate::search::{commit, epoch, node_tasks};
@@ -17,6 +18,7 @@ pub(crate) struct EpochViewInput<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) metrics: &'a crate::kernel::metrics::Metrics,
+    pub(crate) heur_ledger: &'a heur::HeuristicLedger,
     pub(crate) global_clock: &'a clock::GlobalClock,
     #[cfg(feature = "vipr")]
     pub(crate) plan: &'a epoch::EpochPlan,
@@ -126,9 +128,12 @@ impl BarrierRunner {
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
             mip_policy: *input.mip_policy,
-            shared_pool: Arc::new(input.coord.cut_pool.clone()),
+            shared_pool: Arc::clone(&input.coord.cut_pool),
             pool_rev: input.coord.pool_rev,
-            shared_clauses: Arc::new(input.coord.conflict_store.clone()),
+            shared_clauses: Arc::clone(&input.coord.conflict_store),
+            clauses_rev: input.coord.clauses_rev,
+            shared_pseudocosts: Arc::clone(&input.coord.pseudocost_table),
+            pseudocost_rev: input.coord.pseudocost_rev,
             global_fixings: Arc::new(
                 input
                     .coord
@@ -140,8 +145,12 @@ impl BarrierRunner {
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.clone()),
+            incumbent_kernel_cand: input.coord.incumbent_kernel_cand.clone(),
+            incumbent_rev: input.coord.incumbent_rev,
             incumbent_rank: None,
             held_limits: Arc::new(input.coord.held_limits.clone()),
+            heur_ledger: Arc::new(*input.heur_ledger),
+            heur_ledger_rev: input.coord.heur_ledger_rev,
             topology,
             root_primals: input
                 .coord

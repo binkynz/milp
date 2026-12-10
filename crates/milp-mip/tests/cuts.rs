@@ -815,7 +815,8 @@ fn smooth_roi_adaptation_and_single_increment_zero_rounds() {
         None,
     );
     let mask = settings::FamilyMask::ALL;
-    let budgets = ctrl.allocate_family_budgets(mask, 20_000);
+    let budgets =
+        ctrl.allocate_family_budgets(mask, clock::DetClock::work_units_to_sub_ticks(20_000));
     assert!(
         budgets.len() >= 2,
         "multiple families should be active at root"

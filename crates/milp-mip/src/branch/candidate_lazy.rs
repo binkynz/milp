@@ -622,6 +622,7 @@ mod tests {
             held_limits: &[],
             topology: worker::ExecutionTopology::SingleWorker,
             tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
         };
 
         let step1 = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();

@@ -315,6 +315,8 @@ pub struct FrontierQueue {
     memory_resume_limit: usize,
     insert_seq: u64,
     pop_count: u64,
+    last_popped_id: Option<space_node::NodeId>,
+    last_children: [Option<space_node::NodeId>; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,6 +356,8 @@ impl FrontierQueue {
             memory_resume_limit: DEFAULT_MEMORY_RESUME_NODES,
             insert_seq: 0,
             pop_count: 0,
+            last_popped_id: None,
+            last_children: [None, None],
         }
     }
 
@@ -425,6 +429,13 @@ impl FrontierQueue {
             id,
         });
         self.dfs_seqs.insert(id, seq);
+        if node.tree.parent.is_some() && node.tree.parent == self.last_popped_id {
+            if self.last_children[0].is_none() {
+                self.last_children[0] = Some(id);
+            } else if self.last_children[1].is_none() {
+                self.last_children[1] = Some(id);
+            }
+        }
         self.nodes.insert(id, node);
         self.update_memory_state();
     }
@@ -439,6 +450,8 @@ impl FrontierQueue {
         let node = self.nodes.remove(&id)?;
         self.remove_index_entries(&node);
         self.pop_count = self.pop_count.saturating_add(1);
+        self.last_popped_id = Some(id);
+        self.last_children = [None, None];
         self.update_memory_state();
 
         Some(node)
@@ -506,16 +519,21 @@ impl FrontierQueue {
             policy::NodeSelectionMode::BestBound => self.by_lower.first().map(|(_, id)| *id),
             policy::NodeSelectionMode::BestEstimate => self.by_estimate.first().map(|k| k.id),
             policy::NodeSelectionMode::HybridPlungeEstimate => {
-                // Plunge by DFS up to plunge interval, switching to BestEstimate on dip steps.
+                // Plunge by DFS up to plunge interval, switching to BestBound on dip steps.
                 let limit = match self.plunge_regime {
                     PlungeRegime::PreIncumbent => self.policy.pre_incumbent_plunge_limit,
                     PlungeRegime::PostIncumbent => self.policy.post_incumbent_plunge_limit,
                 };
                 let interval = u64::from(limit.get().max(1));
                 if self.pop_count.is_multiple_of(interval) {
-                    self.by_estimate.first().map(|k| k.id)
+                    self.by_lower.first().map(|(_, id)| *id)
                 } else {
-                    self.by_dfs.first().map(|k| k.id)
+                    self.last_children
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .find(|cid| self.nodes.contains_key(cid))
+                        .or_else(|| self.by_dfs.first().map(|k| k.id))
                 }
             }
         }

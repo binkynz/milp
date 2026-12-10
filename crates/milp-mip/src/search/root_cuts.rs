@@ -92,6 +92,7 @@ pub(crate) fn run_root_cut_loop(
 
     if mip_policy.cuts.enabled.is_off()
         || mip_policy.cert.mode == policy::CertifiedMode::Vipr
+        || mip_policy.cuts.root_rounds.get() == 0
         || mip_policy.search.cut_loop.adaptive_root_pass_base.get() == 0
     {
         return Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
@@ -111,7 +112,12 @@ pub(crate) fn run_root_cut_loop(
     }
 
     let cut_settings = settings::CutSettings::from_policy(mip_policy.cuts);
-    let max_rounds = compute_regime_round_cap(prob, &mip_policy.search.cut_loop, is_restart);
+    let max_rounds = compute_regime_round_cap(
+        prob,
+        &mip_policy.search.cut_loop,
+        mip_policy.cuts.root_rounds.get(),
+        is_restart,
+    );
     let mut controller = scheduler::CutLoopController::new(
         mip_policy.cuts,
         scheduler::ContextMode::Root,
@@ -797,8 +803,12 @@ fn resolve_after_purge(
 fn compute_regime_round_cap(
     problem: &problem::Problem,
     cut_loop: &policy::CutLoopPolicy,
+    cuts_root_rounds: u32,
     is_restart: bool,
 ) -> u32 {
+    if cuts_root_rounds == 0 {
+        return 0;
+    }
     let total_rows = problem.constraints().len().max(1);
     let eq_rows = problem
         .constraints()
@@ -825,9 +835,13 @@ fn compute_regime_round_cap(
     {
         base = base.saturating_mul(cut_loop.regime_nonfrac_mult.get().max(1));
     }
-    if is_restart {
-        base = base.saturating_mul(cut_loop.adaptive_root_pass_restart_mult.get().max(1));
-    }
+    let round_cap = if is_restart {
+        let mult = cut_loop.adaptive_root_pass_restart_mult.get().max(1);
+        base = base.saturating_mul(mult);
+        cuts_root_rounds.saturating_mul(mult)
+    } else {
+        cuts_root_rounds
+    };
 
-    base.max(1)
+    base.min(round_cap).max(1)
 }

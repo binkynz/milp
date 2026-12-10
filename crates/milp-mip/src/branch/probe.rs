@@ -243,9 +243,11 @@ fn run_arm_inner(
 
     let lp_pol = lp.policy();
     let probe_pivots = probe_policy.base_pivots;
-    let work_cap = policy::DetBudget::from_sub_ticks(
-        u64::from(probe_policy.max_pivots.get()).saturating_mul(1_000),
-    );
+    let work_cap = policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(
+        u64::from(probe_policy.max_pivots.get())
+            .saturating_mul(128)
+            .max(4_096),
+    ));
     let req = session::LpRequest::from_policy(&lp_pol)
         .with_bound_mode(probe_policy.bound_mode)
         .with_cutoff(cutoff)

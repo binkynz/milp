@@ -37,6 +37,8 @@ pub struct PendingPseudocostUpdates {
     pub inference_bumps: Vec<(column::Id, u64)>,
     /// Completed strong-branching rounds (`ImprovedBoundOrCutoff` vs `ZeroGain`).
     pub sb_rounds: Vec<branch::SbRoundOutcome>,
+    /// Number of node steps spent under active SB zero-gain cooldown to propagate to the table.
+    pub cooldown_steps: u32,
 }
 
 impl PendingPseudocostUpdates {
@@ -52,6 +54,7 @@ impl PendingPseudocostUpdates {
         self.conflict_bumps.extend(other.conflict_bumps);
         self.inference_bumps.extend(other.inference_bumps);
         self.sb_rounds.extend(other.sb_rounds);
+        self.cooldown_steps = self.cooldown_steps.saturating_add(other.cooldown_steps);
     }
 
     /// Applies and drains all buffered updates into `table` in canonical column/event order.
@@ -72,6 +75,10 @@ impl PendingPseudocostUpdates {
                 scoring,
             );
         }
+        for _ in 0..self.cooldown_steps {
+            table.step_node();
+        }
+        self.cooldown_steps = 0;
         for round in self.sb_rounds.drain(..) {
             table.note_sb_round_outcome(round, sb_backoff);
         }

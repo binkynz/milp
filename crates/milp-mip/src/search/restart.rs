@@ -420,13 +420,23 @@ pub(crate) fn apply_root_restart(
             coord.frontier = restarted_frontier;
             coord.global_fixings = reduced_costs::GlobalFixingTable::new();
             coord.orig_fixings = orig_fixings;
-            coord.cut_pool = pool::CutPool::with_capacity(
+            coord.cut_pool = Arc::new(pool::CutPool::with_capacity(
                 usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            );
+            ));
             coord.pool_rev = coord.pool_rev.saturating_add(1);
-            coord.conflict_store =
-                crate::kernel::conflict::ConflictStore::from_policy(&mip_policy.kernel);
+            coord.conflict_store = Arc::new(crate::kernel::conflict::ConflictStore::from_policy(
+                &mip_policy.kernel,
+            ));
+            coord.clauses_rev = coord.clauses_rev.saturating_add(1);
+            coord.pseudocost_table =
+                Arc::new(crate::branch::PseudocostTable::new(0x9e37_79b9_7f4a_7c15));
+            coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
             coord.pseudocosts = crate::branch::pseudocost::PendingPseudocostUpdates::new();
+            coord.incumbent_kernel_cand = coord
+                .incumbent
+                .as_ref()
+                .and_then(|inc| commit::crush_incumbent_for_pool(ctx_arc, inc).map(Arc::new));
+            coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
             coord.paused_tasks.clear();
             coord.last_primals = None;
             barrier_runner.rebuild_slots(
@@ -667,8 +677,8 @@ pub(crate) fn finalize_tree_search(
         if keep_reduced {
             (
                 input.root_basis,
-                coord.cut_pool,
-                coord.conflict_store,
+                Arc::unwrap_or_clone(coord.cut_pool),
+                Arc::unwrap_or_clone(coord.conflict_store),
                 coord.global_fixings.active_slice(input.active_level, None),
                 Some(coord.pseudocosts),
             )
