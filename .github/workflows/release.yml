@@ -1,6 +1,6 @@
 name: release
 
-# Publishes all 9 library crates to crates.io in dependency order when a version tag is pushed,
+# Publishes all 6 library crates to crates.io in dependency order when a version tag is pushed,
 # after ci.yml passes on the tagged commit. Authenticates via crates.io Trusted Publishing (OIDC),
 # so the repository holds no crates.io API token.
 #
@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "milp") | .version')
-          order=(milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp)
+          order=(milp-exact milp-core milp-simplex milp-format milp-mip milp)
           todo=()
           for name in "${order[@]}"; do
             # Sparse index path for crate names of 4 or more characters.

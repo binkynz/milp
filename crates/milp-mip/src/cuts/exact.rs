@@ -467,12 +467,15 @@ impl Derivation {
         if self.terms.is_empty() {
             return None;
         }
-        let mut max_abs = self.upper.unsigned_abs();
-        for &(_, c) in &self.terms {
-            max_abs = max_abs.max(c.unsigned_abs());
-        }
-        let max_safe = u128::from(i64::MAX.unsigned_abs()) / 2;
-        if max_abs <= max_safe {
+        let coeff_safe = 1_u128 << 40;
+        let rhs_safe = u128::from(domain::BOUND_LIMIT.unsigned_abs());
+        let max_term_abs = self
+            .terms
+            .iter()
+            .map(|&(_, c)| c.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        if max_term_abs <= coeff_safe && self.upper.unsigned_abs() <= rhs_safe {
             let terms: Vec<(column::Id, i64)> = self
                 .terms
                 .iter()
@@ -485,14 +488,8 @@ impl Derivation {
             return cut::Cut::new(slot, terms, rhs, proof);
         }
 
-        // Exact power-of-two upward relaxation when coefficients exceed 64-bit solver range.
-        self.into_cut_bounded_dynamism(
-            slot,
-            problem,
-            col_sides,
-            proof,
-            u128::from(i64::MAX.unsigned_abs()) / 2,
-        )
+        // Exact power-of-two upward relaxation when coefficients exceed LP solver limits.
+        self.into_cut_bounded_dynamism(slot, problem, col_sides, proof, coeff_safe)
     }
 
     /// Converts into an exact [`cut::Cut`] while guaranteeing coefficient dynamism is at most
@@ -509,8 +506,9 @@ impl Derivation {
         if max_dynamism == 0 || self.terms.is_empty() {
             return None;
         }
-        let max_safe = u128::from(i64::MAX.unsigned_abs()) / 2;
-        for shift in 0..=40_u32 {
+        let coeff_safe = 1_u128 << 40;
+        let rhs_safe = u128::from(domain::BOUND_LIMIT.unsigned_abs());
+        for shift in 0..=80_u32 {
             let div = 1_i128 << shift;
             let mut scaled = Vec::with_capacity(self.terms.len());
             let mut rhs = self.upper;
@@ -580,11 +578,12 @@ impl Derivation {
                 continue;
             }
             let rhs_q = rhs.div_euclid(div);
-            let mut max_abs = rhs_q.unsigned_abs();
-            for &(_, coeff) in &scaled {
-                max_abs = max_abs.max(coeff.unsigned_abs());
-            }
-            if max_abs > max_safe {
+            let max_term_abs = scaled
+                .iter()
+                .map(|&(_, coeff)| coeff.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            if max_term_abs > coeff_safe || rhs_q.unsigned_abs() > rhs_safe {
                 continue;
             }
             let Some(cand) = Self::new(scaled, rhs_q) else {

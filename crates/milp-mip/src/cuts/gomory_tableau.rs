@@ -297,7 +297,7 @@ fn find_vub_substitution(
         ctx.env.scope.lineage
     };
 
-    for vub in ctx.env.model.structure.vubs.entries_of(col) {
+    for vub in ctx.env.vubs().entries_of(col) {
         if scope == settings::GomoryScope::Level
             && vub.validity.region() != validity::Region::Global
         {

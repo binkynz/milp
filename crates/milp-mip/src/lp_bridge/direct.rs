@@ -541,11 +541,34 @@ pub(crate) fn solve_session_with_request(
     bound_mode: policy::BoundEvalMode,
     clock: &mut clock::DetClock,
 ) -> Result<DirectOutcome, DirectError> {
+    let (outcome, _) = solve_session_with_reduced_costs(
+        sess,
+        req,
+        cancel,
+        lowered,
+        bound_mode,
+        policy::Switch::Off,
+        clock,
+    )?;
+
+    Ok(outcome)
+}
+
+pub(crate) fn solve_session_with_reduced_costs(
+    sess: &mut session::Session,
+    req: solve::Request,
+    cancel: Option<&AtomicBool>,
+    lowered: &LoweredModel,
+    bound_mode: policy::BoundEvalMode,
+    capture_reduced_costs: policy::Switch,
+    clock: &mut clock::DetClock,
+) -> Result<(DirectOutcome, Option<verify::RawReducedCostBundle>), DirectError> {
     enum RawSolved {
         Optimal {
             objective_approx: f64,
             verified: Box<verify::VerifiedBounds>,
             primal: Vec<f64>,
+            reduced_costs: Option<verify::RawReducedCostBundle>,
         },
         Infeasible(cert::Farkas),
         Cutoff(bound::Safe),
@@ -558,6 +581,11 @@ pub(crate) fn solve_session_with_request(
             solve::Outcome::Optimal(view) => {
                 let objective_approx = view.objective();
                 let verified = Box::new(verify::extract_safe_bounds(&view, bound_mode, clock)?);
+                let reduced_costs = if capture_reduced_costs.is_on() {
+                    verify::extract_safe_reduced_costs(&view, &lowered.col_map, bound_mode, clock)?
+                } else {
+                    None
+                };
                 let mut primal = Vec::with_capacity(lowered.col_map.len());
                 for &sid in &lowered.col_map {
                     primal.push(view.value(sid).unwrap_or(0.0));
@@ -566,6 +594,7 @@ pub(crate) fn solve_session_with_request(
                     objective_approx,
                     verified,
                     primal,
+                    reduced_costs,
                 }
             }
             solve::Outcome::Infeasible(farkas) => RawSolved::Infeasible(farkas),
@@ -580,7 +609,18 @@ pub(crate) fn solve_session_with_request(
             objective_approx,
             verified,
             primal,
+            mut reduced_costs,
         } => {
+            if let Some(ref mut bundle) = reduced_costs {
+                for entry in &mut bundle.entries {
+                    if let Some(&sid) = lowered.col_map.get(entry.column.slot())
+                        && let Some(cb) = sess.bounds(bound::Target::Column(sid))
+                    {
+                        entry.session_lower = cb.lower();
+                        entry.session_upper = cb.upper();
+                    }
+                }
+            }
             let safe_bound = verified.safe_bound;
             let primal_dual_verified = match verified.primal_dual {
                 Some(ref cert) => {
@@ -590,24 +630,30 @@ pub(crate) fn solve_session_with_request(
                 None => false,
             };
 
-            Ok(DirectOutcome::Optimal {
-                objective_approx,
-                safe_bound,
-                primal_dual_verified,
-                primal,
-            })
+            Ok((
+                DirectOutcome::Optimal {
+                    objective_approx,
+                    safe_bound,
+                    primal_dual_verified,
+                    primal,
+                },
+                reduced_costs,
+            ))
         }
         RawSolved::Infeasible(farkas) => {
             let margin = farkas.margin();
             let verified = verify::verify_farkas(sess, &farkas, clock)?;
 
-            Ok(DirectOutcome::Infeasible { verified, margin })
+            Ok((DirectOutcome::Infeasible { verified, margin }, None))
         }
-        RawSolved::Cutoff(safe_bound) => Ok(DirectOutcome::Cutoff { safe_bound }),
-        RawSolved::Unsolved(unsolved) => Ok(DirectOutcome::Unsolved {
-            cause: unsolved.cause,
-            bound: unsolved.bound,
-        }),
+        RawSolved::Cutoff(safe_bound) => Ok((DirectOutcome::Cutoff { safe_bound }, None)),
+        RawSolved::Unsolved(unsolved) => Ok((
+            DirectOutcome::Unsolved {
+                cause: unsolved.cause,
+                bound: unsolved.bound,
+            },
+            None,
+        )),
     }
 }
 

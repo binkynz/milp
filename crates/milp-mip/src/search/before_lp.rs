@@ -137,16 +137,26 @@ impl BeforeLpGate {
             });
         };
 
+        if clock::CancelToken::any_cancelled(cancel) {
+            return Ok(BeforeLpOutcome {
+                best_candidate: None,
+                suite_ledger: ledger,
+                delta,
+                implied_fixings: Vec::new(),
+                proved_infeasible: false,
+            });
+        }
+
         let mut main_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut root_trail = trail::Trail::from_model(km);
         let mut prop = propagation::Propagation::new(Arc::clone(km));
 
-        let prop_cap =
-            global_cap_sub_ticks.map_or(stage_cap_sub_ticks, |rem| stage_cap_sub_ticks.min(rem));
+        let prop_cap = (stage_cap_sub_ticks / 4).max(1);
+        let prop_frame_cap = global_cap_sub_ticks.map_or(prop_cap, |rem| prop_cap.min(rem.max(1)));
         let prop_res = {
             let t0 = main_clk.spent_sub_ticks();
-            let mut frame = main_clk.push_frame_sub_ticks(prop_cap);
+            let mut frame = main_clk.push_frame_sub_ticks(prop_frame_cap);
             let out = prop.propagate(
                 &mut root_trail,
                 structure,
@@ -331,11 +341,15 @@ fn run_pre_lp_worker(
     let m_snap = metrics::Metrics::new();
 
     let slice: Option<&'static [heur::ledger::RuleFamily]> = if worker == clock::WorkerId::MAIN {
-        None
+        Some(&[
+            heur::ledger::RuleFamily::SetCover,
+            heur::ledger::RuleFamily::FeasibilityJump,
+            heur::ledger::RuleFamily::LockFixing,
+            heur::ledger::RuleFamily::Shift,
+        ])
     } else {
         let rules: &'static [heur::ledger::RuleFamily] = match worker.index() % 4 {
             0 => &[
-                heur::ledger::RuleFamily::Rounding,
                 heur::ledger::RuleFamily::LockFixing,
                 heur::ledger::RuleFamily::SetCover,
             ],

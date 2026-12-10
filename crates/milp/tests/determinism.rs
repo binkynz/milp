@@ -1,0 +1,259 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Determinism integration tests proving bit-exact single-thread and multi-thread (`ThreadPool`)
+//! repeatability, observer invariance, and strict work-budget prefix determinism (`L` vs `2*L`).
+
+use std::thread;
+
+use milp::{check, exact, exec, lazy, model, options, outcome};
+
+mod support;
+
+struct PairCapCut {
+    vars: [model::Var; 2],
+}
+
+impl lazy::LazyCallback for PairCapCut {
+    fn support(&self) -> &[model::Var] {
+        &self.vars
+    }
+
+    fn check(&self, point: &lazy::Point) -> lazy::LazyVerdict {
+        let x = *self.vars.first().unwrap();
+        let y = *self.vars.get(1).unwrap();
+        if point.get(x).unwrap_or(0) + point.get(y).unwrap_or(0) > 1 {
+            lazy::LazyVerdict::reject([lazy::LazyCut::le(x + y, 1)])
+        } else {
+            lazy::LazyVerdict::accept()
+        }
+    }
+}
+
+fn build_multi_knapsack_cover(n: usize) -> model::BuiltModel {
+    let mut m = model::Model::new();
+    let xs: Vec<model::Var> = (0..n).map(|_| m.bin_var().unwrap()).collect();
+
+    for row in 0..4 {
+        let lhs: model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(j, &v)| (v, i64::try_from(1 + ((j * 3 + row * 5) % 9)).unwrap()))
+            .collect();
+        m.constrain(lhs.ge(i64::try_from(n * 2 + row).unwrap()))
+            .unwrap();
+    }
+    let b0 = *xs.first().unwrap();
+    let b1 = *xs.get(1).unwrap();
+    let b2 = *xs.get(2).unwrap();
+    m.constrain(b0.is_one().implies((b1 + b2).le(1))).unwrap();
+
+    let obj0: model::LinearExpr = xs
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| (v, i64::try_from(10 + ((j * 7) % 13)).unwrap()))
+        .collect();
+    let obj1: model::LinearExpr = xs
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| (v, i64::try_from(3 + ((j * 2) % 5)).unwrap()))
+        .collect();
+    m.minimize_held(obj0, model::HoldRule::Exact).unwrap();
+    m.add_level(model::Sense::Minimize, obj1, model::HoldRule::Exact)
+        .unwrap();
+    m.build().unwrap()
+}
+
+fn record_trace(
+    built: &model::BuiltModel,
+    opts: &options::Options,
+) -> (outcome::Outcome, Vec<outcome::ProgressEvent>) {
+    let mut events = Vec::new();
+    let mut obs = outcome::FnObserver::new(|ev| events.push(ev.clone()));
+    let out = built.solve_with(opts, &[], None, Some(&mut obs)).unwrap();
+    (out, events)
+}
+
+fn non_terminal_prefix(events: &[outcome::ProgressEvent]) -> Vec<outcome::ProgressEvent> {
+    events
+        .iter()
+        .filter(|ev| !matches!(ev, outcome::ProgressEvent::LevelSettled { .. }))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
+    let built = build_multi_knapsack_cover(16);
+
+    // 1. Sequential determinism & observer invariance
+    let seq_opts = options::Options::new()
+        .with_effort(options::Effort::Thorough)
+        .with_seed(123_456);
+    let baseline = built.solve(&seq_opts).unwrap();
+    check::check_outcome(&built, &baseline).unwrap();
+    let (obs_out_1, events_1) = record_trace(&built, &seq_opts);
+    let (obs_out_2, events_2) = record_trace(&built, &seq_opts);
+
+    assert_eq!(baseline.objective(), obs_out_1.objective());
+    assert_eq!(baseline.stats(), obs_out_1.stats());
+    assert_eq!(obs_out_1.solution(), obs_out_2.solution());
+    assert_eq!(obs_out_1.stats(), obs_out_2.stats());
+    assert_eq!(events_1, events_2);
+
+    // 2. Parallel Workers(4) bit-exact determinism
+    let par_opts = options::Options::new()
+        .with_effort(options::Effort::Thorough)
+        .with_parallelism(options::Parallelism::workers(
+            exec::WorkerCount::new(4).unwrap(),
+        ))
+        .with_seed(987_654);
+    let (par_1, par_ev_1) = record_trace(&built, &par_opts);
+    let (par_2, par_ev_2) = record_trace(&built, &par_opts);
+    check::check_outcome(&built, &par_1).unwrap();
+    assert_eq!(par_1.objective(), baseline.objective());
+    assert_eq!(par_1.solution(), par_2.solution());
+    assert_eq!(par_1.stats(), par_2.stats());
+    assert_eq!(par_ev_1, par_ev_2);
+
+    // 3. Shared ThreadPool across repeated sequential solves (bit-exact reuse) AND concurrent
+    //    threads running independent pools + confirming concurrent same-pool contention never
+    //    poisons subsequent solves on that ThreadPool.
+    let w4 = exec::WorkerCount::new(4).unwrap();
+    let cfg = exec::ThreadPoolConfig::new(w4).with_name_prefix("milp-det");
+    let pool = exec::ThreadPool::with_config(cfg).unwrap();
+    let pool_opts = options::Options::new()
+        .with_effort(options::Effort::Thorough)
+        .with_parallelism(options::Parallelism::pool(pool.clone(), w4))
+        .with_seed(555);
+    let pool_ref = built.solve(&pool_opts).unwrap();
+    check::check_outcome(&built, &pool_ref).unwrap();
+
+    for _ in 0..3 {
+        let (out, ev) = record_trace(&built, &pool_opts);
+        assert_eq!(out.objective(), pool_ref.objective());
+        assert_eq!(out.solution(), pool_ref.solution());
+        assert_eq!(out.stats(), pool_ref.stats());
+        let (_, expected_ev) = record_trace(&built, &pool_opts);
+        assert_eq!(ev, expected_ev);
+    }
+
+    // Concurrent solves with separate per-thread ThreadPools stay isolated and bit-identical.
+    let handles: Vec<_> = (0..3)
+        .map(|idx| {
+            let b_clone = built.clone();
+            thread::spawn(move || {
+                let w2 = exec::WorkerCount::new(2).unwrap();
+                let t_cfg =
+                    exec::ThreadPoolConfig::new(w2).with_name_prefix(format!("milp-t{idx}"));
+                let t_pool = exec::ThreadPool::with_config(t_cfg).unwrap();
+                let t_opts = options::Options::new()
+                    .with_effort(options::Effort::Thorough)
+                    .with_parallelism(options::Parallelism::pool(t_pool, w2))
+                    .with_seed(555);
+                record_trace(&b_clone, &t_opts)
+            })
+        })
+        .collect();
+
+    let (ref_t_out, ref_t_ev) = {
+        let w2 = exec::WorkerCount::new(2).unwrap();
+        let t_pool = exec::ThreadPool::new(w2).unwrap();
+        let t_opts = options::Options::new()
+            .with_effort(options::Effort::Thorough)
+            .with_parallelism(options::Parallelism::pool(t_pool, w2))
+            .with_seed(555);
+        record_trace(&built, &t_opts)
+    };
+    for h in handles {
+        let (out, ev) = h.join().unwrap();
+        assert_eq!(out.objective(), ref_t_out.objective());
+        assert_eq!(out.solution(), ref_t_out.solution());
+        assert_eq!(out.stats(), ref_t_out.stats());
+        assert_eq!(ev, ref_t_ev);
+    }
+
+    // Concurrent same-pool solves return Ok or clean DuplicateSolve without poisoning `pool`.
+    let race_handles: Vec<_> = (0..2)
+        .map(|_| {
+            let b_clone = built.clone();
+            let o_clone = pool_opts.clone();
+            thread::spawn(move || b_clone.solve(&o_clone))
+        })
+        .collect();
+    for h in race_handles {
+        match h.join().unwrap() {
+            Ok(out) => assert_eq!(out.objective(), pool_ref.objective()),
+            Err(outcome::SolveError::Execution(exec::ExecError::DuplicateSolve)) => {}
+            Err(other) => panic!("unexpected shared-pool concurrent error: {other}"),
+        }
+    }
+    let after_race = built.solve(&pool_opts).unwrap();
+    assert_eq!(after_race.solution(), pool_ref.solution());
+    assert_eq!(after_race.stats(), pool_ref.stats());
+}
+
+#[test]
+fn prefix_determinism_holds_for_budget_l_vs_2l_sequential_parallel_and_lazy() {
+    // 1. Lazy callback prefix determinism (`L` vs `2*L`)
+    let mut lazy_m = model::Model::new();
+    let x = lazy_m.bin_var().unwrap();
+    let y = lazy_m.bin_var().unwrap();
+    lazy_m.lazy_callback(PairCapCut { vars: [x, y] }).unwrap();
+    lazy_m.maximize(3 * x + 2 * y).unwrap();
+    let lazy_built = lazy_m.build().unwrap();
+    let lazy_full = lazy_built.solve(&options::Options::default()).unwrap();
+    assert!(lazy_full.is_optimal());
+
+    let solved_work = lazy_full.stats().work_units.max(1_000_000);
+    let opts_lazy_a = options::Options::new().with_budget(options::Budget::Work(
+        options::WorkUnits::new(solved_work).unwrap(),
+    ));
+    let opts_lazy_b = options::Options::new().with_budget(options::Budget::Work(
+        options::WorkUnits::new(solved_work * 2).unwrap(),
+    ));
+    let (la1, ev_la1) = record_trace(&lazy_built, &opts_lazy_a);
+    let (la2, ev_la2) = record_trace(&lazy_built, &opts_lazy_a);
+    let (lb, ev_lb) = record_trace(&lazy_built, &opts_lazy_b);
+    assert_eq!(la1.stats(), la2.stats());
+    assert_eq!(ev_la1, ev_la2);
+    assert_eq!(non_terminal_prefix(&ev_la1), non_terminal_prefix(&ev_lb));
+    assert_eq!(la1.objective(), lb.objective());
+
+    // 2. Non-trivial MILP prefix check at tight budget L vs 2*L under sequential & workers(2)
+    let built = build_multi_knapsack_cover(20);
+    let wu_l = milp::work_units!(200);
+    let wu_2l = milp::work_units!(400);
+
+    for par in [
+        options::Parallelism::sequential(),
+        options::Parallelism::workers(exec::WorkerCount::new(2).unwrap()),
+    ] {
+        let o_l = options::Options::new()
+            .with_effort(options::Effort::SearchOnly)
+            .with_parallelism(par.clone())
+            .with_budget(options::Budget::Work(wu_l));
+        let o_2l = options::Options::new()
+            .with_effort(options::Effort::SearchOnly)
+            .with_parallelism(par)
+            .with_budget(options::Budget::Work(wu_2l));
+
+        let (res_l1, trace_l1) = record_trace(&built, &o_l);
+        let (res_l2, trace_l2) = record_trace(&built, &o_l);
+        let (res_2l, trace_2l) = record_trace(&built, &o_2l);
+
+        support::assert_outcome_valid("prefix_L1", &built, &res_l1);
+        support::assert_outcome_valid("prefix_2L", &built, &res_2l);
+        assert_eq!(res_l1.stats(), res_l2.stats());
+        assert_eq!(trace_l1, trace_l2);
+
+        let p_l = non_terminal_prefix(&trace_l1);
+        let p_2l = non_terminal_prefix(&trace_2l);
+        assert!(
+            p_2l.starts_with(&p_l),
+            "2*L execution trace did not extend L prefix deterministically:\nL={p_l:?}\n2L={p_2l:?}"
+        );
+        assert!(res_l1.stats().work_units <= res_2l.stats().work_units);
+    }
+
+    let _ = exact::Rational::ZERO;
+}

@@ -21,7 +21,8 @@ const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
 const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 const JUMP_SAMPLE_SIZE: usize = 35;
-const JUMP_IDLE_TICKS: u64 = 64;
+const JUMP_IDLE_TICKS: u64 = 256;
+const JUMP_POLISH_TICKS: u64 = 32;
 const JUMP_DENSE_ROW_SKIP: usize = 4_096;
 
 /// Operating regime governing [`run_walk_sat`].
@@ -57,7 +58,7 @@ impl Default for WalkSatConfig {
     fn default() -> Self {
         Self {
             mode: WalkSatMode::Feasibility,
-            noise_per_mille: 120,
+            noise_per_mille: 0,
             step_multiplier: 6,
             breakout_patience: 16,
             max_eq_two_opt_pairs: 24,
@@ -650,7 +651,7 @@ impl<'a> WalkSatState<'a> {
             let oc = self.obj_coeffs.get(col).copied().unwrap_or(0);
             if oc != 0 {
                 let obj_terms = self.km.level_terms(0);
-                if obj_terms.len() <= 256 {
+                if obj_terms.len() <= JUMP_DENSE_ROW_SKIP {
                     let after_cut = cut
                         .act
                         .saturating_add(i128::from(oc).saturating_mul(exact_shift));
@@ -687,6 +688,9 @@ impl<'a> WalkSatState<'a> {
                             self.scores.add_score(other, s_a.saturating_sub(s_b));
                         }
                     }
+                    work = work.saturating_add(u64::try_from(obj_terms.len()).unwrap_or(1));
+                } else {
+                    work = work.saturating_add(16);
                 }
                 cut.act = cut
                     .act
@@ -799,6 +803,7 @@ impl<'a> WalkSatState<'a> {
             };
             let terms = self.km.linear_terms(r);
             if terms.len() > JUMP_DENSE_ROW_SKIP {
+                work = work.saturating_add(16);
                 continue;
             }
             let range = self.inc.linear_range(r);
@@ -819,6 +824,7 @@ impl<'a> WalkSatState<'a> {
 
     fn escape_broken_row(
         &mut self,
+        noise_per_mille: u32,
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
@@ -843,7 +849,7 @@ impl<'a> WalkSatState<'a> {
                     let c = term.column.slot();
                     if self.scores.is_movable(c) && !row_cols.contains(&c) {
                         row_cols.push(c);
-                        if row_cols.len() >= 64 {
+                        if row_cols.len() >= JUMP_DENSE_ROW_SKIP {
                             break;
                         }
                     }
@@ -885,6 +891,23 @@ impl<'a> WalkSatState<'a> {
                     if row_cols.len() >= 32 {
                         break;
                     }
+                }
+            }
+        }
+
+        if row_cols.is_empty() {
+            return false;
+        }
+        let use_noise = (rng.next_u64() % 1_000) < u64::from(noise_per_mille);
+        if use_noise {
+            let r_idx = usize::try_from(rng.next_bounded(row_cols.len() as u64)).unwrap_or(0);
+            if let Some(&c) = row_cols.get(r_idx) {
+                let rw = self.reland_col(c);
+                frame.record(clock::CounterFamily::Polish, rw);
+                if self.scores.landings.get(c).copied().flatten().is_some()
+                    && self.apply_jump_move(c, frame)
+                {
+                    return true;
                 }
             }
         }
@@ -1028,11 +1051,13 @@ impl<'a> WalkSatState<'a> {
         if self.inc.total_violated() != 0 {
             return;
         }
+        let mut p_frame = frame.push_frame(clock::QuantizedCap::from_ticks(JUMP_POLISH_TICKS));
         let unit_weights = vec![1_u64; self.km.num_linear()];
         for _pass in 0..2 {
             let mut improved = false;
             for col in 0..self.km.num_cols() {
-                if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+                if p_frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+                    let _ = p_frame.finish();
                     return;
                 }
                 if !self.scores.is_movable(col) {
@@ -1072,13 +1097,13 @@ impl<'a> WalkSatState<'a> {
                         self.inc
                             .delta_weighted_violation(self.km, col, cur, cand, &unit_weights);
                     let deg = u64::try_from(self.km.col_linear_entries(spec.id).len()).unwrap_or(1);
-                    frame.record(clock::CounterFamily::Polish, deg.max(1));
+                    p_frame.record(clock::CounterFamily::Polish, deg.max(1));
                     if dv == 0 {
                         if let Some(slot_ref) = self.vals.get_mut(col) {
                             *slot_ref = cand;
                         }
                         self.inc
-                            .update_column(self.km, col, cur, cand, &self.vals, frame);
+                            .update_column(self.km, col, cur, cand, &self.vals, &mut p_frame);
                         improved = true;
                         break;
                     }
@@ -1088,6 +1113,7 @@ impl<'a> WalkSatState<'a> {
                 break;
             }
         }
+        let _ = p_frame.finish();
     }
 }
 
@@ -1433,12 +1459,21 @@ pub fn run_walk_sat(
     let mut best_feasible: Option<Vec<i64>> = None;
     let mut best_feasible_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
     if state.total_violated() == 0 {
-        state.polish_feasible_objective(cancel, &mut frame);
-        best_feasible_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
         best_feasible = Some(state.vals.clone());
+        state.polish_feasible_objective(cancel, &mut frame);
+        if state.total_violated() == 0 {
+            best_feasible_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
+            best_feasible = Some(state.vals.clone());
+        }
     }
 
-    let idle_limit_sub_ticks = policy::DetBudget::from_ticks(JUMP_IDLE_TICKS).sub_ticks();
+    let max_idle_sub_ticks = policy::DetBudget::from_ticks(JUMP_IDLE_TICKS).sub_ticks();
+    let nnz_idle_sub = u64::try_from(km.total_nnz().max(1))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8_192)
+        .max(65_536);
+    let idle_limit_sub_ticks = max_idle_sub_ticks.min(nnz_idle_sub);
+    let mut best_viols = state.total_violated();
     let mut reference_penalty = state.weighted_penalty();
     let mut last_progress_sub_ticks = frame.elapsed_sub_ticks();
     let mut stall_steps = 0_usize;
@@ -1447,24 +1482,39 @@ pub fn run_walk_sat(
         .max(64)
         .saturating_mul(32);
 
-    for _iter in 0..max_iters {
+    for iter in 0..max_iters {
         if best_feasible.is_some() && matches!(mode, WalkSatMode::Feasibility) {
             break;
         }
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
-        }
-        if state.total_violated() == 0 {
-            if matches!(mode, WalkSatMode::Feasibility) {
-                state.polish_feasible_objective(cancel, &mut frame);
-            }
+        let cur_viols = state.total_violated();
+        if cur_viols == 0 {
             let cur_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
             if best_feasible.is_none() || cur_obj < best_feasible_obj {
                 best_feasible_obj = cur_obj;
                 best_feasible = Some(state.vals.clone());
             }
             if matches!(mode, WalkSatMode::Feasibility) {
+                state.polish_feasible_objective(cancel, &mut frame);
+                if state.total_violated() == 0 {
+                    let pol_obj = evaluate_i64_obj(obj_coeffs.as_slice(), &state.vals);
+                    if pol_obj < best_feasible_obj {
+                        best_feasible = Some(state.vals.clone());
+                    }
+                }
                 break;
+            }
+        }
+        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        if cur_viols < best_viols {
+            best_viols = cur_viols;
+            last_progress_sub_ticks = frame.elapsed_sub_ticks();
+        } else if iter.is_multiple_of(64) {
+            let new_p = state.weighted_penalty();
+            if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
+                reference_penalty = new_p;
+                last_progress_sub_ticks = frame.elapsed_sub_ticks();
             }
         }
         if frame
@@ -1476,8 +1526,7 @@ pub fn run_walk_sat(
         }
 
         let good_len = state.scores.good_cols.len();
-        let use_noise = (rng.next_u64() % 1_000) < u64::from(cfg.noise_per_mille);
-        if good_len > 0 && !use_noise {
+        if good_len > 0 {
             let mut best_pick: Option<(i128, usize)> = None;
             if good_len <= JUMP_SAMPLE_SIZE {
                 for &c in &state.scores.good_cols {
@@ -1505,36 +1554,21 @@ pub fn run_walk_sat(
                     && state.apply_jump_move(chosen, &mut frame)
                 {
                     stall_steps = 0;
-                    let new_p = state.weighted_penalty();
-                    if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
-                        reference_penalty = new_p;
-                        last_progress_sub_ticks = frame.elapsed_sub_ticks();
-                    }
-                    continue;
                 }
+                continue;
             }
         }
 
         state.bump_violated_weights(&mut frame);
-        let moved = state.escape_broken_row(&mut rng, &mut frame);
+        let moved = state.escape_broken_row(cfg.noise_per_mille, &mut rng, &mut frame);
         if moved {
             stall_steps = 0;
-            let new_p = state.weighted_penalty();
-            if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
-                reference_penalty = new_p;
-                last_progress_sub_ticks = frame.elapsed_sub_ticks();
-            }
         } else {
             stall_steps = stall_steps.saturating_add(1);
             if stall_steps >= cfg.breakout_patience
                 && state.try_two_opt_escape(cfg.max_eq_two_opt_pairs, &mut frame)
             {
                 stall_steps = 0;
-                let new_p = state.weighted_penalty();
-                if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
-                    reference_penalty = new_p;
-                    last_progress_sub_ticks = frame.elapsed_sub_ticks();
-                }
             }
         }
     }

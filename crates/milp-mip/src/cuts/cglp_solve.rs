@@ -371,15 +371,19 @@ pub(super) fn solve_disjunction(
     env: &separate::SeparationEnv<'_>,
     disj: cglp::Disjunction,
     sub: &cglp::Submatrix,
+    rem_work: u64,
 ) -> DisjunctionOutcome {
     let Some(vars) = build_cglp_model(env, disj, sub) else {
         return DisjunctionOutcome::empty();
     };
 
-    let outcome = vars.model.solve(
-        env.control.settings.cglp.max_pivots.get(),
-        env.control.cancel,
-    );
+    let row_cost = u64::try_from(sub.rows.len()).unwrap_or(1).max(1);
+    let est_work_per_pivot = CGLP_WORK_PER_PIVOT.saturating_add(row_cost.saturating_mul(4));
+    let pivot_budget =
+        u32::try_from((rem_work / est_work_per_pivot.max(1)).max(1)).unwrap_or(u32::MAX);
+    let max_pivots = env.control.settings.cglp.max_pivots.get().min(pivot_budget);
+
+    let outcome = vars.model.solve(max_pivots, env.control.cancel);
     let sub_work = outcome
         .pivots
         .saturating_mul(CGLP_WORK_PER_PIVOT)

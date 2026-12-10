@@ -1,6 +1,6 @@
 ---
 name: bench-netlib
-description: Fetch, run, and regression-gate the 109-instance Netlib + Kennington exact LP benchmark suite via milp-bench.
+description: Fetch, run, and regression-gate the 109-instance Netlib + Kennington exact LP benchmark suite and Netlib canary via milp-bench (`bench/`).
 ---
 
 # Netlib + Kennington LP Benchmarking
@@ -10,45 +10,44 @@ with SHA-256 digests and 32-digit published optima (Koch 2003).
 
 ## 1. Fetch and Verify Instances
 
-Files are cached in `$MILP_BENCH_CACHE/netlib` (default `~/.cache/milp/benchmarks/netlib`) and
-SHA-256 verified both before and after `emps` expansion:
+Files cache in `$MILP_BENCH_CACHE/netlib` (default `~/.cache/milp/benchmarks/netlib`) and are
+SHA-256 verified before and after `emps` expansion:
 
 ```sh
 cargo run --release -p milp-bench -- fetch --suite netlib
-# Or a subset by instance name or group (`netlib` / `kennington`):
 cargo run --release -p milp-bench -- fetch --suite netlib --only afiro,adlittle,kennington
 ```
 
-## 2. Run a Paired Sweep
+## 2. Run Canary or Full Paired Sweep
 
-Avoid running concurrent builds or other heavy workloads during wall-time sweeps. Build the release
-binary once first, then run:
+Avoid concurrent compilation during wall-time sweeps. Build `milp-bench` once first:
 
 ```sh
 cargo build --release -p milp-bench
+
+# Tier-1 Netlib canary subset (10 representative LPs):
 target/release/milp-bench run \
-  --suite netlib \
-  --scale equilibrated \
-  --workers 4 \
-  --out netlib-base.tsv
+  --suite canary --netlib-data path/to/netlib --only netlib --workers 4 --out canary-netlib.tsv
+
+# Full 109-instance sweep:
+target/release/milp-bench run \
+  --suite netlib --scale equilibrated --workers 4 --out netlib-cand.tsv
 ```
 
-Use `--scale none` to ablate equilibration scaling, or `--only <csv>` for focused iteration. Every
-instance is independently checked in exact rational arithmetic against both the original MPS model
-and the published optimal value.
+Use `--scale none` to ablate equilibration scaling, or `--only <csv>` for targeted LP runs. Every
+outcome is checked in exact rational arithmetic against the original MPS model and published optimum.
 
-## 3. Diff and Gate
-
-Compare baseline and candidate TSV ledgers using the Netlib regression gate:
+## 3. Diff, Gate, and Verify
 
 ```sh
 target/release/milp-bench diff netlib-base.tsv netlib-cand.tsv --gate-netlib
+./scripts/ci.sh --fast
 ```
 
 ## Acceptance Criteria
 
-- Zero `wrong` or `error` verdicts (any soundness mismatch exits non-zero unconditionally).
-- No loss in `exact` solved count relative to baseline.
-- Review shifted geometric mean wall time and pivot/work counts across all paired instances.
-- Confirm deterministic parity: re-running a single instance without `--timeout` produces identical
-  `work` and `pivots`.
+- Zero `wrong` or `error` verdicts (soundness mismatches fail unconditionally).
+- Zero loss in `exact` solved count relative to baseline.
+- Review shifted geometric mean wall time and pivot/work counts across paired runs.
+- Deterministic parity: re-running a single instance without `--timeout` yields identical `work`
+  and `pivots`.

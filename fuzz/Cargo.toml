@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/binkynz/milp"
-description = "Structure-aware libFuzzer targets for milp"
+description = "Structure-aware libFuzzer targets for Kernel v3 milp"
 
 [package.metadata]
 cargo-fuzz = true
@@ -14,7 +14,16 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-milp-testkit = { path = "../crates/milp-testkit" }
+milp = { path = "../crates/milp", features = ["mps", "vipr"] }
+milp-core = { path = "../crates/milp-core", features = ["bigint"] }
+milp-exact = { path = "../crates/milp-exact", features = ["bigint"] }
+milp-format = { path = "../crates/milp-format" }
+milp-mip = { path = "../crates/milp-mip" }
+milp-simplex = { path = "../crates/milp-simplex" }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+thiserror = "2"
 
 [[bin]]
 name = "mps_parse"
@@ -47,6 +56,27 @@ bench = false
 [[bin]]
 name = "vipr_verify"
 path = "fuzz_targets/vipr_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presolve_replay"
+path = "fuzz_targets/presolve_replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parallel_determinism"
+path = "fuzz_targets/parallel_determinism.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "anytime_contract"
+path = "fuzz_targets/anytime_contract.rs"
 test = false
 doc = false
 bench = false

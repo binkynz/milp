@@ -131,6 +131,16 @@ impl ConflictStore {
         self.arena.clause_literals(id)
     }
 
+    /// Returns stored validity scope for `id`, if present.
+    #[must_use]
+    pub fn clause_validity(&self, id: trail::ClauseId) -> Option<validity::Validity> {
+        if let Some(u) = self.units.iter().find(|u| u.id == id) {
+            return Some(u.validity);
+        }
+
+        self.arena.clause_validity(id)
+    }
+
     /// Inserts a normalized conflict clause, performing:
     /// - Unit deduplication via its unit-clause index and promotion of
     ///   matching units to [`validity::Region::Global`] when applicable.
@@ -303,7 +313,7 @@ impl ConflictStore {
         mut extra_reason: F,
     ) -> Option<LearnedClause>
     where
-        F: FnMut(column::Id, domain::Side, trail::TrailReason) -> Option<Vec<trail::Literal>>,
+        F: FnMut(column::Id, domain::Side, i64, trail::TrailReason) -> Option<Vec<trail::Literal>>,
     {
         let current_depth = trail.depth();
         let mut resolvent = trail::normalize_disjunction(conflict_literals);
@@ -348,12 +358,12 @@ impl ConflictStore {
                 trail::TrailReason::Clause { id } => {
                     let clause = self.clause_literals(id);
                     if clause.is_empty() {
-                        extra_reason(entry.column, entry.side, entry.reason)
+                        extra_reason(entry.column, entry.side, entry.applied, entry.reason)
                     } else {
                         Some(clause)
                     }
                 }
-                other => extra_reason(entry.column, entry.side, other),
+                other => extra_reason(entry.column, entry.side, entry.applied, other),
             };
             let Some(premise) = antecedent else {
                 continue;
@@ -475,7 +485,7 @@ fn literal_falsified_depth(lit: trail::Literal, trail: &trail::Trail) -> u32 {
         return 0;
     }
 
-    trail.premise_depth(lit.column, lit.side.other(), lit.value)
+    trail.falsified_depth(lit)
 }
 
 fn is_falsified_at_depth(lit: trail::Literal, trail: &trail::Trail, depth: u32) -> bool {
@@ -614,7 +624,7 @@ mod tests {
             trail::Literal::upper(x3, 0),
         ];
         let learned = store
-            .resolve_1uip(&conflict_lits, &km, &tr, |col, _side, _reason| {
+            .resolve_1uip(&conflict_lits, &km, &tr, |col, _side, _applied, _reason| {
                 if col == x3 {
                     Some(vec![
                         trail::Literal::upper(x1, 0),

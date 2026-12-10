@@ -10,7 +10,7 @@ use num_rational::BigRational;
 use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
 use milp_core::{clock, domain, scale};
-use milp_exact::{integer, linear, number, rational as exact_rational};
+use milp_exact::{integer, number, rational as exact_rational};
 use milp_simplex::{
     bound as simplex_bound, model as simplex_model, policy as simplex_policy,
     session as simplex_session, solve as simplex_solve,
@@ -34,16 +34,16 @@ pub(crate) struct MirrorObjective {
     pub(crate) rescale: scale::ObjectiveRescale,
 }
 
-struct MirrorView<'a> {
-    prime_bounds: &'a [(Option<i64>, Option<i64>)],
-    rows: &'a [MirrorRow],
-    objective: &'a MirrorObjective,
-    col_scales: &'a [number::Rational],
-    col_ids: &'a [simplex_model::column::Id],
-    row_ids: &'a [Option<simplex_model::row::Id>],
+pub(crate) struct MirrorView<'a> {
+    pub(crate) prime_bounds: &'a [(Option<i64>, Option<i64>)],
+    pub(crate) rows: &'a [MirrorRow],
+    pub(crate) objective: &'a MirrorObjective,
+    pub(crate) col_scales: &'a [number::Rational],
+    pub(crate) col_ids: &'a [simplex_model::column::Id],
+    pub(crate) row_ids: &'a [Option<simplex_model::row::Id>],
 }
 
-enum ExtractedView {
+pub(crate) enum ExtractedView {
     Unbounded(lp::LpRay),
     Optimal {
         safe_dual: Option<exact::Rational>,
@@ -100,8 +100,13 @@ pub(crate) fn build_solver(
     rows: Vec<MirrorRow>,
     objective: MirrorObjective,
     col_scales: Vec<number::Rational>,
-    policy: simplex_policy::SimplexPolicy,
+    mut policy: simplex_policy::SimplexPolicy,
 ) -> Result<LpSolver, lp::LpError> {
+    policy.refactor.trigger = if rows.len() > 4_000 {
+        simplex_policy::RefactorTrigger::Amortised
+    } else {
+        simplex_policy::RefactorTrigger::UpdateLimit
+    };
     let (sess, col_ids, row_ids) =
         lp::build::rebuild_simplex_session(&prime_bounds, &rows, &objective, policy)?;
     let model_vars = col_ids.len();
@@ -208,16 +213,71 @@ impl LpSolver {
     }
 
     /// Solves the active LP with optional pivot limit, deterministic work-unit limit,
+    /// Solves the active LP with optional pivot limit, deterministic work-unit limit,
     /// objective cutoff, and cancellation token.
     pub fn solve_with(&mut self, opts: &lp::LpOptions) -> Result<lp::LpSolution, lp::LpError> {
+        let cancel_atomic = opts.cancel.as_ref().map(|c| c.as_core().as_atomic());
+        let mut work_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        let clean_for_presolve = opts.presolve == lp::LpPresolve::Auto
+            && self.trail.is_empty()
+            && self.pivots_offset == 0
+            && self.session.counters().pivots == 0
+            && opts.cutoff.is_none();
+        if clean_for_presolve {
+            let input = lp::presolve::PresolveInput {
+                model: self.session.model(),
+                policy: self.policy,
+                prime_bounds: &self.prime_bounds,
+                rows: &self.rows,
+                objective: &self.objective,
+                col_scales: &self.col_scales,
+            };
+            match lp::presolve::try_solve_presolved(
+                &input,
+                opts,
+                cancel_atomic,
+                &mut work_clock,
+                self.pivots(),
+            )? {
+                lp::presolve::PresolvedRun::Done {
+                    solution,
+                    extra_pivots,
+                } => {
+                    self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                    self.work_sub_ticks = self
+                        .work_sub_ticks
+                        .saturating_add(work_clock.spent_sub_ticks());
+                    let mut final_sol = *solution;
+                    final_sol.work_units = self.work_units();
+                    return Ok(final_sol);
+                }
+                lp::presolve::PresolvedRun::Fallback { extra_pivots } => {
+                    self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+                }
+            }
+        }
+
         let mut budget = match opts.pivot_limit {
             Some(p) => simplex_solve::Budget::new(simplex_solve::Pivots::new(p)),
             None => simplex_solve::Budget::new(simplex_solve::Pivots::new(u32::MAX)),
         };
         if let Some(work_units) = opts.work_limit {
-            budget = budget.with_work(clock::QuantizedCap::from_sub_ticks(
-                clock::DetClock::work_units_to_sub_ticks(work_units.get()),
-            ));
+            let total_cap = clock::DetClock::work_units_to_sub_ticks(work_units.get());
+            let remaining = total_cap.saturating_sub(work_clock.spent_sub_ticks());
+            if remaining == 0 {
+                self.work_sub_ticks = self
+                    .work_sub_ticks
+                    .saturating_add(work_clock.spent_sub_ticks());
+                return Ok(lp::LpSolution::unsolved_with_stop(
+                    outcome::StopReason::WorkLimit,
+                    None,
+                    self.pivots(),
+                    self.work_units(),
+                ));
+            }
+            budget = budget.with_work(clock::QuantizedCap::from_sub_ticks(remaining));
         }
 
         let mut req = simplex_solve::Request::new(budget)
@@ -228,9 +288,6 @@ impl LpSolver {
             req = req.with_cutoff(cutoff_i64);
         }
 
-        let cancel_atomic = opts.cancel.as_ref().map(|c| c.as_core().as_atomic());
-        let mut work_clock =
-            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let outcome_raw = self
             .session
             .solve_with_clock(req, cancel_atomic, &mut work_clock)
@@ -252,7 +309,7 @@ impl LpSolver {
                 };
                 let extracted = extract_from_view(&mirror, &view)?;
                 let _ = view;
-                self.finish_optimal(extracted)
+                self.finish_optimal(extracted, cancel_atomic)
             }
             simplex_solve::Outcome::Infeasible(farkas) => {
                 let (raw_mults, margin) = lp::multiplier_to_rational(farkas);
@@ -791,9 +848,45 @@ impl LpSolver {
         Ok(lp::Row::from_slot(slot))
     }
 
-    fn finish_optimal(&self, extracted: ExtractedView) -> Result<lp::LpSolution, lp::LpError> {
-        let (safe_dual, duals, reduced_costs) = match extracted {
-            ExtractedView::Unbounded(ray) => {
+    fn finish_optimal(
+        &mut self,
+        extracted: ExtractedView,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<lp::LpSolution, lp::LpError> {
+        let mut polish_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mirror = MirrorView {
+            prime_bounds: &self.prime_bounds,
+            rows: &self.rows,
+            objective: &self.objective,
+            col_scales: &self.col_scales,
+            col_ids: &self.col_ids,
+            row_ids: &self.row_ids,
+        };
+        let polish_ctx = lp::verify::PolishContext {
+            target: lp::verify::VerifyTarget {
+                prime_bounds: &self.prime_bounds,
+                rows: &self.rows,
+                col_ids: &self.col_ids,
+                row_ids: &self.row_ids,
+            },
+            mirror: Some(&mirror),
+            base_policy: self.policy,
+        };
+        let verified = lp::verify::verify_or_polish_optimal(
+            &polish_ctx,
+            &mut self.session,
+            Some(extracted),
+            cancel,
+            &mut polish_clock,
+        )?;
+        self.work_sub_ticks = self
+            .work_sub_ticks
+            .saturating_add(polish_clock.spent_sub_ticks());
+
+        let (scaled_primals, basis_snap, verified_extracted, extra_pivots) = match verified {
+            lp::verify::VerifiedBasis::Unbounded { ray, extra_pivots } => {
+                self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
                 return Ok(lp::LpSolution {
                     status: lp::Status::Unbounded,
                     stop_reason: Some(outcome::StopReason::Completed),
@@ -809,19 +902,24 @@ impl LpSolver {
                     work_units: self.work_units(),
                 });
             }
-            ExtractedView::Optimal {
+            lp::verify::VerifiedBasis::Optimal {
+                scaled_primals,
+                basis_snap,
+                extracted,
+                extra_pivots,
+            } => (scaled_primals, basis_snap, extracted, extra_pivots),
+        };
+        self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
+
+        let (safe_dual, duals, reduced_costs) = match verified_extracted {
+            Some(ExtractedView::Optimal {
                 safe_dual,
                 duals,
                 reduced_costs,
-            } => (safe_dual, duals, reduced_costs),
+            }) => (safe_dual, duals, reduced_costs),
+            _ => (None, Vec::new(), Vec::new()),
         };
 
-        let basis_snap = self.session.basis(simplex_session::basis::Weights::Drop);
-        let scaled_primals =
-            self.reconstruct_exact_primals(&basis_snap)
-                .ok_or_else(|| lp::LpError::Simplex {
-                    detail: String::from("exact basis rational reconstruction failed"),
-                })?;
         let unscaled_primals: Vec<exact::Rational> = scaled_primals
             .iter()
             .zip(&self.col_scales)
@@ -859,115 +957,6 @@ impl LpSolver {
         })
     }
 
-    fn reconstruct_exact_primals(
-        &self,
-        basis_snap: &simplex_session::basis::Snapshot,
-    ) -> Option<Vec<number::Rational>> {
-        let num_vars = self.num_vars();
-        let mut fixed: Vec<Option<i64>> = Vec::with_capacity(num_vars);
-        let mut basic_slot: Vec<Option<usize>> = vec![None; num_vars];
-        let mut basic_cols: Vec<usize> = Vec::new();
-
-        for (c_idx, (&(lo, hi), &sid)) in self.prime_bounds.iter().zip(&self.col_ids).enumerate() {
-            let st = basis_snap.status(sid)?;
-            let val = match st {
-                simplex_session::basis::Status::Basic => {
-                    let b_idx = basic_cols.len();
-                    if let Some(slot) = basic_slot.get_mut(c_idx) {
-                        *slot = Some(b_idx);
-                    }
-                    basic_cols.push(c_idx);
-                    None
-                }
-                simplex_session::basis::Status::Lower => match lo {
-                    Some(v) => Some(v),
-                    None => hi.is_none().then_some(0),
-                },
-                simplex_session::basis::Status::Upper => match hi {
-                    Some(v) => Some(v),
-                    None => lo.is_none().then_some(0),
-                },
-            };
-            if st != simplex_session::basis::Status::Basic && val.is_none() {
-                return None;
-            }
-            fixed.push(val);
-        }
-
-        let mut eqs: Vec<(BTreeMap<usize, BigRational>, BigRational)> = Vec::new();
-        for (row, opt_rid) in self.rows.iter().zip(&self.row_ids) {
-            let Some(rid) = opt_rid else {
-                continue;
-            };
-            let Some(row_st) = basis_snap.row_status_at(rid.get()) else {
-                continue;
-            };
-            if row_st == simplex_session::basis::Status::Basic {
-                continue;
-            }
-            let range = row.range?;
-            let (lo, hi) = clipped_row_bounds(&row.terms, &self.prime_bounds, range);
-            let rhs_i128 = match row_st {
-                simplex_session::basis::Status::Lower => lo?,
-                simplex_session::basis::Status::Upper => hi?,
-                simplex_session::basis::Status::Basic => return None,
-            };
-            let mut rhs = BigRational::from_integer(BigInt::from(rhs_i128));
-            let mut map = BTreeMap::new();
-            for &(c_idx, coeff) in &row.terms {
-                match fixed.get(c_idx).copied().flatten() {
-                    Some(fv) => {
-                        rhs -= BigRational::from_integer(BigInt::from(coeff) * BigInt::from(fv));
-                    }
-                    None => {
-                        let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                        map.insert(b_idx, BigRational::from_integer(BigInt::from(coeff)));
-                    }
-                }
-            }
-            eqs.push((map, rhs));
-        }
-
-        if basic_cols.is_empty() && eqs.is_empty() {
-            return Some(
-                fixed
-                    .into_iter()
-                    .map(|v| number::Rational::from(i128::from(v.unwrap_or(0))))
-                    .collect(),
-            );
-        }
-        if eqs.len() < basic_cols.len() {
-            return None;
-        }
-
-        let solved = linear::solve_rational_scaled_with(
-            eqs,
-            linear::DixonPolicy::AlwaysFirst,
-            linear::Limit::Unlimited,
-            None,
-        )?;
-        let (numer_map, common_den) = solved.solution;
-        if common_den.is_zero() {
-            return None;
-        }
-
-        let mut out = Vec::with_capacity(num_vars);
-        for (c_idx, &mv) in fixed.iter().enumerate() {
-            match mv {
-                Some(v) => out.push(number::Rational::from(i128::from(v))),
-                None => {
-                    let b_idx = basic_slot.get(c_idx).copied().flatten()?;
-                    let numer = numer_map.get(&b_idx)?.clone();
-                    let rat =
-                        number::Rational::from_bigint_parts(numer, common_den.clone()).ok()?;
-                    out.push(rat);
-                }
-            }
-        }
-
-        Some(out)
-    }
-
     fn compute_scaled_objective(&self, scaled_primals: &[number::Rational]) -> number::Rational {
         let mut total = number::Rational::from(0_i128);
         for &(c_idx, coeff) in &self.objective.terms {
@@ -984,7 +973,7 @@ impl LpSolver {
     }
 }
 
-fn extract_from_view(
+pub(crate) fn extract_from_view(
     mirror: &MirrorView<'_>,
     view: &simplex_solve::solution::View<'_>,
 ) -> Result<ExtractedView, lp::LpError> {
@@ -1070,7 +1059,7 @@ fn extract_from_view(
     })
 }
 
-fn extract_unbounded_ray_mirror(
+pub(crate) fn extract_unbounded_ray_mirror(
     mirror: &MirrorView<'_>,
     view: &simplex_solve::solution::View<'_>,
 ) -> Option<lp::LpRay> {
@@ -1164,58 +1153,6 @@ fn validate_and_unscale_ray_mirror(
     }
 
     Some(lp::LpRay { entries })
-}
-
-fn clipped_row_bounds(
-    terms: &[(usize, i64)],
-    prime_bounds: &[(Option<i64>, Option<i64>)],
-    range: domain::Range,
-) -> (Option<i128>, Option<i128>) {
-    let mut act_lo: Option<i128> = Some(0);
-    let mut act_hi: Option<i128> = Some(0);
-    for &(c_idx, coeff) in terms {
-        if coeff == 0 {
-            continue;
-        }
-        let Some(&(col_lo, col_hi)) = prime_bounds.get(c_idx) else {
-            act_lo = None;
-            act_hi = None;
-            break;
-        };
-        let (min_end, max_end) = if coeff > 0 {
-            (col_lo, col_hi)
-        } else {
-            (col_hi, col_lo)
-        };
-        act_lo = match (act_lo, min_end) {
-            (Some(acc), Some(v)) => i128::from(coeff)
-                .checked_mul(i128::from(v))
-                .and_then(|t| acc.checked_add(t)),
-            _ => None,
-        };
-        act_hi = match (act_hi, max_end) {
-            (Some(acc), Some(v)) => i128::from(coeff)
-                .checked_mul(i128::from(v))
-                .and_then(|t| acc.checked_add(t)),
-            _ => None,
-        };
-    }
-
-    let (req_lo, req_hi) = range.bounds();
-    let eff_lo = match (req_lo.map(i128::from), act_lo) {
-        (Some(r), Some(a)) => Some(r.max(a)),
-        (Some(r), None) => Some(r),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    let eff_hi = match (req_hi.map(i128::from), act_hi) {
-        (Some(r), Some(a)) => Some(r.min(a)),
-        (Some(r), None) => Some(r),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-
-    (eff_lo, eff_hi)
 }
 
 fn rescale_mirror_rows_for_col(

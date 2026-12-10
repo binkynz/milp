@@ -142,10 +142,16 @@ impl ObjectiveState {
     }
 
     /// Converts a low-level exact [`value::Value`] safe dual bound into canonical [`number::Rational`],
-    /// including this level's constant [`Self::offset`].
+    /// including this level's constant [`Self::offset`], tightening to the integer lattice when
+    /// every objective variable is integral.
     #[must_use]
     pub fn bound_from_safe(&self, safe: value::Value) -> number::Rational {
-        number::Rational::from_value(safe) + number::Rational::from(self.offset)
+        let raw = number::Rational::from_value(safe) + number::Rational::from(self.offset);
+        if self.all_integer_objective && raw.as_i128().is_none() {
+            number::Rational::from_big(raw.ceil_bigint().into())
+        } else {
+            raw
+        }
     }
 
     /// Computes a conservative integer LP cutoff from `incumbent` such that any node whose

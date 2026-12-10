@@ -1,13 +1,18 @@
-# milp (**Kernel v3**)
+# milp
 
-[![ci](https://github.com/binkynz/milp/actions/workflows/ci.yml/badge.svg)](https://github.com/binkynz/milp/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![ci](https://github.com/binkynz/milp/actions/workflows/ci.yml/badge.svg)](https://github.com/binkynz/milp/actions/workflows/ci.yml) [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/binkynz/milp/blob/main/LICENSE-MIT)
 
 `milp` is an exact, deterministic linear programming (LP) and mixed-integer linear programming
 (MILP) solver written in pure safe Rust (`#![forbid(unsafe_code)]`). Every feasibility check, dual
 bound, cutting plane, pruning decision, recession ray, and optional VIPR 1.0 proof certificate is
-verified in exact integer or rational arithmetic, guaranteeing bit-for-bit reproducible trajectories
-across runs and machines.
+verified in exact integer or rational arithmetic, ensuring bit-for-bit reproducible trajectories.
+
+Pure linear programs dispatch directly to the bounded-variable dual simplex engine with zero
+branch-and-bound overhead. Both `milp::model::Model` and `milp::lp::LpModel` accept any
+`exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`) across intervals, native
+indicators, cardinality rows, lexicographic `HoldRule` levels, and `LazyCallback` separators —
+with user-intent `options::Options`, typed `outcome::Outcome`, independent `check` verification,
+and caller-owned `exec::ThreadPool` parallelism.
 
 ## Quick Start
 
@@ -40,82 +45,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Pure linear programs automatically dispatch straight to the exact bounded-variable dual simplex
-engine (`milp-simplex`) with zero branch-and-bound overhead. Both `milp::model::Model` and
-`milp::lp::LpModel` accept any `exact::Scalar` (`i64`, `exact::Rational`, or `exact::Decimal`)
-across variable intervals, operator expressions, indicator constraints (`If`, `OnlyIf`, `Iff`),
-native cardinality rows, lexicographic `HoldRule` levels, and `LazyCallback` separators — backed by
-minimal user-intent `options::Options` mapped purely onto exhaustive engine policies, strongly typed
-`outcome::Outcome` results (`Optimal`, `Feasible`, `Infeasible`, `Unbounded`, `Unknown`), independent
-exact rational checking (`milp::check`), and caller-owned bounded `ThreadPool` parallel execution
-(`milp::exec`).
+## Key Features
 
-## Public Modules (Kernel v3)
+- **Exact linear solving:** Dual simplex with steepest-edge pricing, bound-flipping ratio tests,
+  multi-prime Dixon lifting with sparse rational fallback, and exact Farkas/ray certificates.
+- **Native structure & exact presolve:** First-class `Indicator` (`If`, `OnlyIf`, `Iff`) and
+  `Cardinality` constraints preserved through six-phase presolve, decomposition, postsolve, and replay.
+- **Symmetry & nine cut families:** Tolerance-free bipartite automorphism breaking (orbitopal,
+  static lex, orbital) plus knapsack, c-MIR, clique, zero-half, flow, strong CG, Gomory, implied, and CGLP cuts.
+- **Parallel search & heuristics:** Fixed-point work-clocked barrier epochs, 49-slot ROI-budgeted
+  heuristics (Feasibility Pump 2.0, diving bandit, set cover, shift/jump, LNS sub-MIPs), conflict learning, and `LazyCallback`.
+- **Lexicographic holds & tie-breaking:** Multi-level `Exact`, `Relative`, and `Absolute` holds
+  with `UnsettledPolicy` guards, optimal-face collapse, and exact tie resolution.
+- **End-to-end verification:** Independent rational checking (`milp::check`), single/parallel VIPR 1.0
+  proofs (`vipr`), five TLC-checked TLA+ specs, fuzz targets, and exact benchmark suites.
 
-| Module | Purpose |
+## Workspace
+
+| Crate | Role |
 |---|---|
-| `milp::model` | Mutable `Model` DSL (`int_var`, `bin_var`, `real_var`, operator expressions, `constrain`, `indicator`, `cardinality`, `minimize` / `maximize` / `add_level` + `HoldRule`), `milp::constraint!`, and immutable `BuiltModel` |
-| `milp::outcome` | Strongly typed `Outcome` (`Optimal`, `Feasible`, `Infeasible`, `Unbounded`, `Unknown`), `Solution`, `Ray`, `WarmStart`, `Observer`, and `Stats` |
-| `milp::options` | Minimal user-intent `Options`, `Budget`, `Effort`, `Parallelism`, `Seed`, `LevelOptions`, `UnsettledPolicy`, `CertifiedOptions`, and compile-time literal macros (`work_units!`, `time_limit!`, `tree_memory!`, `proof_memory!`, `tolerance_ratio!`) |
-| `milp::lp` | Incremental warm-started exact `LpSolver` and `LpModel` over `milp-simplex` with automatic scaling and `mark()` / `tighten()` / `undo()` |
-| `milp::exact` | Exact `Rational`, `Decimal`, sealed `Scalar`, and rational row scaling |
-| `milp::exec` | Caller-owned bounded `ThreadPool`, `Execution`, and cooperative `CancelToken` |
-| `milp::lazy` | Deterministic `LazyCallback`, `LazyCut`, `LazyVerdict`, `Point`, and `RelaxedPoint` |
-| `milp::check` | Independent exact rational verifier (`check_model`, `check_point`, `check_ray`, `check_outcome`, and `check_mps`) |
-| `milp::certificate` | Certification metadata (`Certificate`, `LevelCertification`) and optional VIPR 1.0 export/verification (`vipr` feature) |
-| `milp::mps` | Exact `.mps` / `.mps.gz` loading, scaling, solving, and checking (`mps` feature) |
+| `milp-exact` | Wide/vast arithmetic; optional `bigint` rationals, decimals, Dixon & Markowitz solvers |
+| `milp-core` | Deterministic `DetClock`, `ThreadPool`, `Problem` IR, exact scaling, checking, proof DAGs |
+| `milp-simplex` | Consolidated bounded-variable dual simplex LP engine with exact certificates |
+| `milp-format` | Decimal-preserving `.mps`/`.mps.gz` IR lowering, `.sol`/`.json` codecs, optional `vipr` |
+| `milp-mip` | Unified MILP engine (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`, `cuts`, `branch`, `heur`, `search`, `cert`) |
+| `milp` | Public v3 solver facade (`model`, `lp`, `options`, `outcome`, `check`, optional `mps`/`vipr`) |
+| `milp-cli` | Standalone `milp` binary (`solve`, `check`, `verify`) *(unpublished)* |
 
-## Capabilities
+See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, `DetClock` invariants, and `bench/` suites.
 
-- **Exact symmetry detection & breaking:** colored bipartite automorphism search without
-  floating-point tolerances, orbitopal fixing, static canonical `Omega`-lex propagation, and
-  dynamic orbital fixing with CSR stabilizer indexing.
-- **Lexicographic decomposition, optimal-face collapse & exact tie-breaking:** canonical
-  `O(N + M + nnz)` incidence-BFS component decomposition, exact `i128` enumeration for trivial
-  integer blocks, held-row elision and GCD-reduced fractional hold scaling, optimal-face reduced-cost
-  fixings, exact integer bound propagation, and GCD-reduced superincreasing trailing passes.
-- **Exact cutting-plane families:** lifted 0-1 knapsack covers, steered and multi-row `c-MIR`,
-  conflict cliques and odd cycles, `u64`-packed GF(2) parity `{0, 1/2}` zero-half cuts, lifted
-  flow covers, strong Chvátal–Gomory, Gomory mixed-integer, implied-bound cuts, and lift-and-project
-  disjunctive CGLP cuts with orthogonal cut-pool management and node-to-global cut lifting.
-- **Exact `i128` presolve, indicator reduction, GUB structure, postsolve & replay:** lossless domain,
-  clique, generalized-upper-bound, indicator-triggered probing, parallel-row/column merging,
-  lexicographic dominance, exact rational/scaled uncrushing, and independent replay verification.
-- **Multi-prime Dixon & dual simplex (`milp-exact`, `milp-simplex`):** p-adic lifting and Wang
-  rational reconstruction, bidirectional Markowitz modular LU pivoting, multi-prime Dixon-first
-  exact basis completion with sparse rational fallback, DSE pricing, windowed BFRT, and exact
-  recession rays.
-- **Primal heuristics, conflict analysis & parallel search (`milp-mip`):** activity propagation,
-  constructive search, Lagrangian set-cover, diving strategies, Feasibility Pump 2.0, LNS /
-  Local Branching / RENS / DINS, exact conflict clause learning, and prefix-deterministic
-  multi-worker tree synchronization.
-- **Formal & differential-oracle verification:** TLC-checked TLA+ specifications under `specs/`,
-  structure-aware fuzz targets, and differential oracle suites across single-worker, multi-worker,
-  multi-level OR, lazy-constraint, tie-breaking, and VIPR 1.0 certified solves.
+## Examples & Verification
 
-## Features
+Run curated examples under [crates/milp/examples](https://github.com/binkynz/milp/tree/main/crates/milp/examples):
 
-| Feature | Default | Purpose |
-|---|---|---|
-| `default` | Yes | Core modeling (`model`), incremental LP (`lp`), exact MILP search (`outcome`, `lazy`, `options`), independent checking (`check`), bounded `ThreadPool` (`exec`), with zero `milp-format`/`flate2`/`serde`/`clap`/`rayon`/`tokio` dependencies |
-| `vipr` | No | Independently checkable single-worker and parallel (`workers = N`) VIPR 1.0 proof export (`write_vipr`, `write_dir`) and built-in exact verification (`verify_vipr`) |
-| `mps` | No | Exact decimal-preserving `.mps` and `.mps.gz` loading, solving, and rescaling back to original file units |
-| `num-rational-interop` | No | Lossless `From` conversions between `milp::exact::Rational` and `num_rational::BigRational` |
+```sh
+cargo run -p milp --example quickstart
+cargo run -p milp --example indicators
+cargo run -p milp --example multi_objective
+cargo run -p milp --features vipr --example vipr_proof
+```
 
-## Documentation and Examples
+Run verification tiers (`--fast` inner loop, full CI mirror, or TLA+ model checking):
 
-- [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) — workspace crate
-  dependency graph, exact-vs-steering boundary, determinism guarantees, and module conventions.
-- [examples/](https://github.com/binkynz/milp/tree/main/crates/milp/examples) — runnable v3 examples:
-  - `quickstart` — operator DSL, indicators, cardinality, solving, and exact checking
-  - `indicators` — `Trigger` (`is_zero`/`is_one`), `constraint!(z == 0 => ...)`, `IndicatorMode::{If, OnlyIf, Iff}`, and cardinality rows
-  - `multi_objective` — lexicographic levels, `HoldRule::{Exact, Relative, Absolute}`, and tie-breaking
-  - `incremental_lp` — `LpModel`, `add_le`, `mark`, `tighten_lower`, `FarkasProof`, and `undo`
-  - `parallel` — caller-owned bounded `ThreadPool` and bit-exact determinism across runs
-  - `lazy_constraints` — deterministic `LazyCallback` subtour elimination
-  - `vipr_proof` (`--features vipr`) — certified solves, VIPR export, and independent verification
-  - `mps_solve` (`--features mps`) — `.mps` loading, rescaled solving, and checking
-- API reference — run `cargo doc --workspace --no-deps --all-features --open`.
+```sh
+./scripts/ci.sh --fast
+./scripts/ci.sh
+./scripts/ci.sh --with-tla
+```
 
 ## License
 

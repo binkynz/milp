@@ -499,7 +499,7 @@ pub(super) fn rationalize_and_strengthen(
         return None;
     }
     let max_dyn = u128::from(cfg.max_dynamism);
-    if !cut.dynamism().is_some_and(|d| d <= max_dyn) {
+    if cut.dynamism().is_none_or(|d| d > max_dyn) {
         return None;
     }
     let min_eff = cfg.min_efficacy.approximate().max(MIN_EFFICACY_RATIO);

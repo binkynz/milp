@@ -1,72 +1,70 @@
 ---
 name: verify
-description: Run the full milp verification matrix (formatting, clippy, rustdoc/doctests across all features, nextest under profile.ci, crate boundaries, cargo-deny, MSRV, and nix flake check).
+description: Run the tiered milp verification matrix (hygiene, formatting, clippy, rustdoc/doctests, nextest under profile.ci, crate boundaries, curated examples, cargo-deny, TLA+, and canary checks).
 ---
 
 # Verify `milp`
 
-Run the local CI mirror from the workspace root:
+Run the local CI mirror from the workspace root (`./scripts/ci.sh`):
 
 ```sh
-./scripts/ci.sh
+./scripts/ci.sh --fast       # inner-loop: hygiene, fmt, clippy, single workspace test pass
+./scripts/ci.sh --docs-only  # hygiene, workspace rustdoc, and optional-feature doctest matrix
+./scripts/ci.sh              # full local CI mirror
+./scripts/ci.sh --with-tla   # full local CI plus TLC verification of specs/*.tla
+./scripts/ci.sh --with-nix   # full local CI plus `nix flake check`
 ```
 
 ## Individual Checks
 
-1. **Formatting & lints**
+1. **Hygiene, formatting & lints**
 
 ```sh
+diff -u README.md crates/milp/README.md
+python3 scripts/check_imports.py
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-2. **Rustdoc & per-feature doctests** (catches broken intra-doc links behind feature flags)
+2. **Rustdoc & optional-feature doctest matrix**
 
 ```sh
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items
+cargo test --workspace --doc --all-features
+./scripts/ci.sh --docs-only
 ```
 
-Run `scripts/ci.sh --docs-only` (or the `cargo metadata` loop inside `scripts/ci.sh`) to check
-every workspace crate with `--no-default-features` and with each individual feature enabled.
-
-3. **Tests under `[profile.ci]`** (release speed + `debug-assertions` + `overflow-checks`)
+3. **Tests under `[profile.ci]`** (release optimization + `debug-assertions` + `overflow-checks`)
 
 ```sh
 cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
-for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+for crate in milp-exact milp-core milp-simplex milp-format milp-mip milp; do
   cargo nextest run --profile ci --cargo-profile ci -p "$crate"
 done
 ```
 
-4. **Crate-boundary checks**
+4. **7-crate + `bench/` boundary checks**
 
 Verify normal dependency isolation with `cargo tree`:
 - `milp-exact` (default) has zero dependencies.
-- `milp-core` (default) does not depend on `num-bigint`, `num-rational`, `milp-simplex`, `milp-format`, or `milp-testkit`.
-- `milp-simplex` does not depend on `num-bigint`, `num-rational`, `milp-format`, or `milp-testkit`.
-- `milp-format` does not depend on `milp-simplex`, `milp-lp`, `milp-presolve`, `milp-cuts`, `milp-mip`, or `milp-testkit`.
-- `milp-presolve` and `milp-mip` have zero direct `milp-simplex` dependencies.
-- `milp` (default) does not depend on `milp-format`, `flate2`, `serde`, `clap`, `milp-testkit`, `rayon`, or `tokio`.
-- `milp-cli` does not depend on `milp-testkit`, `proptest`, or direct `milp-simplex`.
+- `milp-core` (default) excludes `num-bigint`, `num-rational`, `milp-simplex`, `milp-format`.
+- `milp-simplex` excludes `num-bigint`, `num-rational`, `milp-format`.
+- `milp-format` excludes `milp-simplex`, `milp-mip`.
+- `milp-mip` (default) excludes `milp-format`.
+- `milp` (default) excludes `milp-format`, `flate2`, `serde`, `clap`, `rayon`, `tokio`.
+- `milp-cli` excludes `proptest` and direct `milp-simplex`.
+- No published crate depends on `milp-cli` or `milp-bench` (`bench/`).
 
-5. **Advisories, MSRV, and Nix**
+5. **Canary, advisories, MSRV, and UI snapshots**
 
-```sh
-cargo deny check
-nix flake check
-```
-
-## Updating UI and Snapshot Tests
-
-- Compile-fail UI tests (`crates/milp/tests/compile_fail.rs`,
-  `crates/milp-simplex/tests/compile_fail.rs`) run on the pinned toolchain (`1.97.1`). Regenerate
-  expected `.stderr` files only on the pinned toolchain:
+- Run fast Tier-1 canary checks without external fixtures:
   ```sh
-  TRYBUILD=overwrite cargo test -p milp --test compile_fail
+  cargo run --release -p milp-bench -- run --suite canary --raw-work-limit 200000 --out canary.tsv
+  ```
+- Regenerate `milp-simplex` compile-fail UI `.stderr` files only on the pinned toolchain (`1.97.1`):
+  ```sh
   TRYBUILD=overwrite cargo test -p milp-simplex --test compile_fail
   ```
-- CLI help/JSON output snapshots live under `crates/milp-cli/tests/snapshots/` (with volatile
-  `wall_ms`, `work`, `nodes`, and `pivots` fields zeroed). Review every `insta` `.snap.new` diff
-  before accepting so CLI contract changes are deliberate.
-- Verify `README.md` and `crates/milp/README.md` stay identical (`diff -u README.md crates/milp/README.md`).
+- Review `crates/milp-cli/tests/snapshots/` `.snap.new` diffs deliberately, and run
+  `cargo deny check` / `nix flake check` before merging.

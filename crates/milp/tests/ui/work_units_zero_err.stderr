@@ -1,0 +1,12 @@
+error[E0493]: destructor of `Result<WorkUnits, OptionsError>` cannot be evaluated at compile-time
+ --> $DIR/work_units_zero_err.rs:3:37
+  |
+3 | const _: options::WorkUnits = match options::WorkUnits::new(0) {
+  |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ the destructor for this type cannot be evaluated in constants
+...
+9 | };
+  | - value is dropped here
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0493`.

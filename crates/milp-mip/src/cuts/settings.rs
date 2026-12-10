@@ -68,6 +68,12 @@ impl FamilyMask {
         Self(bits & Self::ALL.0)
     }
 
+    /// Returns a copy with `slot` disabled cleanly.
+    #[must_use]
+    pub const fn without(self, slot: cut::SeparatorSlot) -> Self {
+        Self(self.0 & !(1_u32 << slot.bit()))
+    }
+
     /// Returns `true` when `slot` is enabled in this mask.
     #[must_use]
     pub const fn contains(self, slot: cut::SeparatorSlot) -> bool {
@@ -234,11 +240,11 @@ impl Default for GomorySettings {
             away: TolerancePpm::new(10_000),
             away_rhs: TolerancePpm::new(10_000),
             min_weight: TolerancePpm::new(1),
-            candidates: PositiveCount::new(64),
-            multiplier_bits: 16,
+            candidates: PositiveCount::new(100),
+            multiplier_bits: 20,
             weight_range: 100_000_000,
-            min_efficacy: value::Value::ratio(1, 10_000).unwrap_or(value::Value::ZERO),
-            max_support: PositiveCount::new(128),
+            min_efficacy: value::Value::ratio(1, 1_000_000).unwrap_or(value::Value::ZERO),
+            max_support: PositiveCount::new(512),
             max_range: 1_000_000,
         }
     }

@@ -12,7 +12,6 @@ use crate::branch::{self, probe, pseudocost, trail};
 use crate::lp_bridge::session;
 use crate::policy;
 
-const DEFAULT_SB_MAX_CANDIDATES: usize = 8;
 const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = 64_000;
 
 /// Outcome returned by [`ReliabilitySelector::select_with_lp`], capturing forced strong-branching
@@ -99,22 +98,27 @@ impl ReliabilitySelector {
             return Err(branch::BranchError::EmptyCandidateSet);
         }
 
-        let top_priority = input
-            .candidates
-            .iter()
-            .map(|c| c.priority_class)
-            .min()
-            .unwrap_or_else(|| metadata::PriorityClass::new(0));
-        let mut eligible: Vec<&branch::BranchCandidate> = input
-            .candidates
-            .iter()
-            .filter(|c| c.priority_class == top_priority)
-            .collect();
+        let mut eligible: Vec<&branch::BranchCandidate> =
+            if input.policy.scoring.honor_priority_orders.is_on() {
+                let top_priority = input
+                    .candidates
+                    .iter()
+                    .map(|c| c.priority_class)
+                    .min()
+                    .unwrap_or_else(|| metadata::PriorityClass::new(0));
+                input
+                    .candidates
+                    .iter()
+                    .filter(|c| c.priority_class == top_priority)
+                    .collect()
+            } else {
+                input.candidates.iter().collect()
+            };
         eligible.sort_by_key(|c| c.col);
 
         let allow_sb = input.policy.probe.max_pivots.get() > 0 && !self.table.in_cooldown();
         let min_obs = input.policy.scoring.reliability_threshold.get();
-        let max_sb_cands = DEFAULT_SB_MAX_CANDIDATES;
+        let max_sb_cands = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
 
         let mut ranked_unreliable: Vec<(&branch::BranchCandidate, u64)> = eligible
             .iter()
@@ -358,6 +362,7 @@ impl branch::BranchSelector for ReliabilitySelector {
             u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
         );
 
+        let honor_priorities = input.policy.scoring.honor_priority_orders.is_on();
         let top_priority = input
             .candidates
             .iter()
@@ -368,7 +373,7 @@ impl branch::BranchSelector for ReliabilitySelector {
         let best = input
             .candidates
             .iter()
-            .filter(|c| c.priority_class == top_priority)
+            .filter(|c| !honor_priorities || c.priority_class == top_priority)
             .map(|c| {
                 let (score, origin) = pseudocost::score_candidate_ppm(
                     c,
@@ -644,6 +649,200 @@ mod tests {
         assert_eq!(
             lp.column_bounds(x1),
             Some(domain::Bounds::new(1, 1).unwrap())
+        );
+    }
+
+    #[test]
+    fn honor_priority_orders_off_allows_higher_scored_lower_priority_candidate() {
+        let c0 = column::Id::new(0);
+        let c1 = column::Id::new(1);
+        let pol = policy::BranchPolicy {
+            scoring: policy::BranchScoringPolicy {
+                honor_priority_orders: policy::Switch::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut selector = select::ReliabilitySelector::new(7);
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let candidates = vec![
+            branch::BranchCandidate {
+                col: c0,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 100,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+            branch::BranchCandidate {
+                col: c1,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 50_000,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(5),
+            },
+        ];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let decision = selector
+            .select_branch(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 1,
+                    policy: &pol,
+                    candidates: &candidates,
+                    metrics: &metrics,
+                },
+                &mut clk,
+            )
+            .unwrap();
+        let branch::BranchDecision::Branch(step) = decision else {
+            panic!("expected branch step");
+        };
+        assert_eq!(step.selected_col, c1);
+    }
+
+    #[test]
+    fn lookahead_cap_limits_strong_branching_probes() {
+        use crate::branch::trail;
+        use crate::lp_bridge::session;
+
+        let mut mb = milp_core::problem::builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(
+                milp_core::problem::constraint::Tag::new(0),
+            ),
+        )
+        .unwrap();
+        mb.add_level(
+            milp_core::problem::objective::Sense::Minimize,
+            vec![(x0, 10), (x1, 10), (x2, 10)],
+            0_i64,
+            milp_core::problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp1 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut lp2 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk1 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut clk2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let session::LpOutcome::Optimal {
+            objective_approx: obj1,
+            ..
+        } = lp1
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk1)
+            .unwrap()
+        else {
+            panic!("expected Optimal");
+        };
+        let _ = lp2
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk2)
+            .unwrap();
+
+        let mut tr1 = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut tr2 = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut sel1 = select::ReliabilitySelector::new(1);
+        let mut sel2 = select::ReliabilitySelector::new(1);
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let cands = vec![
+            branch::BranchCandidate {
+                col: x0,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 300,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+            branch::BranchCandidate {
+                col: x1,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 200,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+            branch::BranchCandidate {
+                col: x2,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 100,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+        ];
+
+        let pol1 = policy::BranchPolicy {
+            probe: policy::BranchProbePolicy {
+                max_pivots: policy::PositiveCount::const_new(4_096),
+                lookahead_cap: policy::PositiveCount::const_new(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pol3 = policy::BranchPolicy {
+            probe: policy::BranchProbePolicy {
+                max_pivots: policy::PositiveCount::const_new(4_096),
+                lookahead_cap: policy::PositiveCount::const_new(3),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let t1_before = clk1.spent_sub_ticks();
+        let t2_before = clk2.spent_sub_ticks();
+        let _ = sel1
+            .select_with_lp(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 0,
+                    policy: &pol1,
+                    candidates: &cands,
+                    metrics: &metrics,
+                },
+                select::LpSelectContext {
+                    parent_obj: obj1,
+                    cutoff: None,
+                    obj_offset: 0,
+                },
+                &mut lp1,
+                &mut tr1,
+                None,
+                &mut clk1,
+            )
+            .unwrap();
+        let _ = sel2
+            .select_with_lp(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 0,
+                    policy: &pol3,
+                    candidates: &cands,
+                    metrics: &metrics,
+                },
+                select::LpSelectContext {
+                    parent_obj: obj1,
+                    cutoff: None,
+                    obj_offset: 0,
+                },
+                &mut lp2,
+                &mut tr2,
+                None,
+                &mut clk2,
+            )
+            .unwrap();
+        let d1 = clk1.spent_sub_ticks() - t1_before;
+        let d2 = clk2.spent_sub_ticks() - t2_before;
+        assert!(
+            d1 < d2,
+            "expected lookahead_cap=1 ({d1}) < lookahead_cap=3 ({d2})"
         );
     }
 }

@@ -17,8 +17,8 @@ const INCUMBENT_PENALTY_FACTOR: f64 = 0.1;
 const INCUMBENT_SLICE_TOL: f64 = 1e-6;
 const RAMP_START_COLS: usize = 2_000;
 const RAMP_HALF_COLS: f64 = 8_000.0;
-const MAX_ORTHO_BOOST_PER_MILLE: f64 = 660.0;
-const MAX_EFFICACY_MULT: f64 = 50.0;
+const MAX_ORTHO_BOOST_PER_MILLE: f64 = 550.0;
+const MAX_EFFICACY_MULT: f64 = 2.0;
 
 fn smooth_column_scale(col_count: usize) -> f64 {
     let excess = col_count.saturating_sub(RAMP_START_COLS) as f64;
@@ -157,7 +157,7 @@ pub fn select_cuts(req: &SelectionRequest<'_>, candidates: Vec<cut::Cut>) -> Sel
             }
         }
 
-        if !cand.dynamism().is_some_and(|d| d <= max_dyn) {
+        if cand.dynamism().is_none_or(|d| d > max_dyn) {
             rejected_count = rejected_count.saturating_add(1);
             continue;
         }

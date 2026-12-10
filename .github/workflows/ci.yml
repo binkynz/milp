@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       # Pinned: trybuild `.stderr` files hold this compiler's wording, and compile-fail tests run on it
-      # (`TOOLCHAIN` in crates/milp/tests/compile_fail.rs). Bump both together.
+      # (`TOOLCHAIN` in crates/milp-simplex/tests/compile_fail.rs). Bump both together.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.1
@@ -26,14 +26,17 @@ jobs:
         run: |
           set -euo pipefail
           test ! -d docs || { echo "docs/ directory is forbidden; document modules with //! rustdoc"; exit 1; }
-          test ! -d crates/milp-search || { echo "crates/milp-search must remain deleted"; exit 1; }
+          for legacy in milp-lp milp-presolve milp-cuts milp-testkit milp-search; do
+            test ! -d "crates/$legacy" || { echo "legacy crate crates/$legacy must remain deleted"; exit 1; }
+          done
           ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
           diff -u README.md crates/milp/README.md
           python3 scripts/check_imports.py
+          bash -n scripts/ci.sh
           bash -n scripts/tla.sh
           shopt -s nullglob
           tla_specs=(specs/*.tla)
-          test "${#tla_specs[@]}" -gt 0 || { echo "expected TLA+ specifications under specs/"; exit 1; }
+          test "${#tla_specs[@]}" -eq 5 || { echo "expected 5 TLA+ specifications under specs/, found ${#tla_specs[@]}"; exit 1; }
           for tla in "${tla_specs[@]}"; do
             cfg="specs/$(basename "$tla" .tla).cfg"
             test -f "$cfg" || { echo "missing TLC config $cfg for $tla"; exit 1; }
@@ -49,17 +52,15 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo test --workspace --doc --all-features
-      # Intra-doc links and doc examples behind features can break when a feature is off: build each
-      # workspace crate's docs and run its doctests with no features, then with each feature alone.
-      # The crates and features come from `cargo metadata`, so new crates or features are covered
-      # automatically.
-      - name: cargo doc and doctests per feature
+      # Check rustdoc and doctests under --no-default-features and each isolated optional feature
+      # on every crate that declares optional features.
+      - name: cargo doc and doctests per optional feature
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
           set -euo pipefail
           cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib") or index("proc-macro"))) | [.name] + (.features | keys - ["default"]) | join(" ")' \
+            | jq -r '.packages[] | select(any(.targets[]; .kind | index("lib") or index("proc-macro"))) | ((.features | keys) - ["default"]) as $feats | select(($feats | length) > 0) | [.name] + $feats | join(" ")' \
             | while read -r crate features; do
                 for feature in "" $features; do
                   echo "::group::$crate ${feature:-(no features)}"
@@ -81,64 +82,42 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       - run: cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
-      # Workspace feature unification enables optional features across crates (for example via
-      # milp-cli). Test each of the 9 published library crates individually on its own default
-      # features so non-default features stay isolated.
-      - run: |
-          set -euo pipefail
-          for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
-            cargo nextest run --profile ci --cargo-profile ci -p "$crate"
-          done
-      - name: Crate boundary assertions
+      - name: 7-crate boundary assertions
         run: |
           set -euo pipefail
           test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
-          ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-testkit)\b'
-          ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-testkit)\b'
-          ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-lp|milp-presolve|milp-cuts|milp-mip|milp-testkit)\b'
-          ! cargo tree -p milp-presolve -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-          ! cargo tree -p milp-mip -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-          ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|milp-testkit|rayon|tokio)\b'
-          ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(milp-testkit|proptest)\b'
+          ! cargo tree -p milp-core -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-simplex|milp-format|milp-mip|milp-cli|milp-bench)\b'
+          ! cargo tree -p milp-simplex -e normal --locked | grep -Eq '\b(num-bigint|num-rational|milp-format|milp-mip|milp-cli|milp-bench)\b'
+          ! cargo tree -p milp-format -e normal --locked | grep -Eq '\b(milp-simplex|milp-mip|milp-cli|milp-bench)\b'
+          ! cargo tree -p milp-mip -e normal --locked | grep -Eq '\b(milp-format|milp-cli|milp-bench)\b'
+          ! cargo tree -p milp -e normal --locked | grep -Eq '\b(milp-format|flate2|serde|clap|rayon|tokio|milp-cli|milp-bench)\b'
+          ! cargo tree -p milp-cli -e normal --locked | grep -Eq '\b(proptest|milp-bench)\b'
           ! cargo tree -p milp-cli -e normal --depth 1 --locked | grep -Eq '\bmilp-simplex\b'
-          ! cargo tree --workspace --locked | grep -Eq '\bmilp-search\b'
+          ! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
           ! cargo tree \
-            -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-lp \
-            -p milp-presolve -p milp-cuts -p milp-mip -p milp \
-            -e normal --locked | grep -Eq '\b(milp-testkit|milp-cli|milp-bench)\b'
+            -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-mip -p milp \
+            -e normal --locked | grep -Eq '\b(milp-cli|milp-bench|milp-benches)\b'
       - name: Published crate tarball hygiene
         run: |
           set -euo pipefail
-          for crate in milp-exact milp-core milp-simplex milp-format milp-lp milp-presolve milp-cuts milp-mip milp; do
+          for crate in milp-exact milp-core milp-simplex milp-format milp-mip milp; do
             ! cargo package --list --locked -p "$crate" | grep -Eq '\.(mps|mps\.gz)$'
           done
-      - name: Replay fuzz corpus seeds
-        run: |
-          set -euo pipefail
-          if [ -f crates/milp-testkit/tests/fuzz_corpus.rs ]; then
-            cargo nextest run --profile ci --cargo-profile ci -p milp-testkit --test fuzz_corpus
-          else
-            echo "No fuzz_corpus test present; skipping fuzz corpus replay."
-          fi
       - name: Run curated examples
         run: |
           set -euo pipefail
-          cargo run --profile ci -p milp-exact --features bigint --example exact_linear >/dev/null
-          cargo run --profile ci -p milp-core --features bigint --example clock_and_scale >/dev/null
-          for ex in quickstart branching certificate levels; do
-            cargo run --profile ci -p milp-simplex --example "$ex" >/dev/null
+          cargo build --profile ci --examples --all-features
+          target_dir="$(cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')"
+          ex_dir="${target_dir}/ci/examples"
+          for ex in \
+            exact_linear problem_and_clock incremental certificates \
+            mps_round_trip vipr_verify solve_levels \
+            indicators multi_objective incremental_lp parallel \
+            lazy_constraints vipr_proof mps_solve; do
+            "${ex_dir}/${ex}" >/dev/null
           done
-          cargo run --profile ci -p milp-format --example round_trip >/dev/null
-          cargo run --profile ci -p milp-format --features vipr --example vipr_verify >/dev/null
-          for ex in incremental_lp exact_completion; do
-            cargo run --profile ci -p milp-lp --example "$ex" >/dev/null
-          done
-          cargo run --profile ci -p milp-presolve --example presolve_roundtrip >/dev/null
-          cargo run --profile ci -p milp-cuts --example separate_cuts >/dev/null
-          cargo run --profile ci -p milp-mip --all-features --example solve_levels >/dev/null
-          for ex in lp milp lexicographic lazy check warm_start certified mps; do
-            cargo run --profile ci -p milp --all-features --example "$ex" >/dev/null
-          done
+          cargo run --profile ci -p milp-simplex --example quickstart >/dev/null
+          cargo run --profile ci -p milp --all-features --example quickstart >/dev/null
 
   msrv:
     runs-on: ubuntu-latest

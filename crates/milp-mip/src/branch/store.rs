@@ -293,11 +293,18 @@ struct DfsKey {
     id: space_node::NodeId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlungeRegime {
+    PreIncumbent,
+    PostIncumbent,
+}
+
 /// Deterministic open-node priority queue implementing best-bound tracking,
 /// best-estimate / plunging hybrid selection, and memory-pressure DFS switching.
 #[derive(Clone, Debug)]
 pub struct FrontierQueue {
     policy: policy::NodeSelectionPolicy,
+    plunge_regime: PlungeRegime,
     nodes: BTreeMap<space_node::NodeId, StoredNode>,
     by_lower: BTreeSet<(ExactBoundOrd, space_node::NodeId)>,
     by_estimate: BTreeSet<EstimateKey>,
@@ -336,6 +343,7 @@ impl FrontierQueue {
     pub fn new(policy: policy::NodeSelectionPolicy) -> Self {
         Self {
             policy,
+            plunge_regime: PlungeRegime::PreIncumbent,
             nodes: BTreeMap::new(),
             by_lower: BTreeSet::new(),
             by_estimate: BTreeSet::new(),
@@ -347,6 +355,15 @@ impl FrontierQueue {
             insert_seq: 0,
             pop_count: 0,
         }
+    }
+
+    /// Updates whether a primal incumbent has been accepted so `HybridPlungeEstimate` transitions
+    /// between `pre_incumbent_plunge_limit` and `post_incumbent_plunge_limit`.
+    pub const fn set_incumbent_present(&mut self, present: policy::Switch) {
+        self.plunge_regime = match present {
+            policy::Switch::Off => PlungeRegime::PreIncumbent,
+            policy::Switch::On => PlungeRegime::PostIncumbent,
+        };
     }
 
     /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
@@ -490,7 +507,11 @@ impl FrontierQueue {
             policy::NodeSelectionMode::BestEstimate => self.by_estimate.first().map(|k| k.id),
             policy::NodeSelectionMode::HybridPlungeEstimate => {
                 // Plunge by DFS up to plunge interval, switching to BestEstimate on dip steps.
-                let interval = u64::from(self.policy.pre_incumbent_plunge_limit.get().max(1));
+                let limit = match self.plunge_regime {
+                    PlungeRegime::PreIncumbent => self.policy.pre_incumbent_plunge_limit,
+                    PlungeRegime::PostIncumbent => self.policy.post_incumbent_plunge_limit,
+                };
+                let interval = u64::from(limit.get().max(1));
                 if self.pop_count.is_multiple_of(interval) {
                     self.by_estimate.first().map(|k| k.id)
                 } else {
@@ -650,5 +671,30 @@ mod tests {
             remaining_ids.push(n.id);
         }
         assert_eq!(remaining_ids.len(), 2);
+    }
+
+    #[test]
+    fn hybrid_plunge_honors_post_incumbent_plunge_limit() {
+        let pol = policy::NodeSelectionPolicy {
+            pre_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
+            post_incumbent_plunge_limit: policy::PositiveCount::const_new(4),
+            ..Default::default()
+        };
+
+        let mut q = store::FrontierQueue::new(pol);
+        q.set_incumbent_present(policy::Switch::On);
+
+        let shallow_best_est = sample_node(1, 1, 1, 1);
+        let deep_worse_est = sample_node(2, 3, 5, 100);
+        q.push(shallow_best_est.clone());
+        q.push(deep_worse_est);
+
+        // pop_count = 0 (multiple of 4) picks BestEstimate (`id 1`), then repush at pop_count 1, 2
+        // continues plunging DFS (`id 2`, `id 3`) rather than dipping back at `pop_count = 2`.
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
+        q.push(shallow_best_est);
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
+        q.push(sample_node(3, 3, 6, 110));
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
     }
 }

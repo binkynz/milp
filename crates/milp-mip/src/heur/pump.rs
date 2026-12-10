@@ -14,6 +14,7 @@ use milp_core::{clock, problem, space};
 
 use crate::heur::{interval_sweep, pump_lp, row_eval, verify};
 use crate::kernel::{model, structure, trail};
+use crate::lp_bridge::basis;
 use crate::{heur, policy};
 
 /// Tuning parameters controlling [`run_feasibility_pump`].
@@ -51,6 +52,8 @@ pub struct PumpRequest<'a> {
     pub heur_policy: &'a policy::HeurPolicy,
     /// LP bridge policy governing simplex tolerances and budgets.
     pub lp_policy: &'a policy::LpBridgePolicy,
+    /// Optional pre-cut warm basis matching `km` to avoid cold-starting projection LPs.
+    pub warm_basis: Option<&'a basis::BasisState>,
     /// Tuning parameters for objective blending and cycle perturbation.
     pub cfg: PumpConfig,
 }
@@ -93,6 +96,9 @@ pub fn run_feasibility_pump(
     }
 
     let mut lp_engine = pump_lp::ProjectionLp::new(km, *lp_policy)?;
+    if let Some(basis_state) = req.warm_basis {
+        lp_engine.load_basis(basis_state);
+    }
     let pivots_cap = lp_policy.max_node_pivots.get().min(
         u32::try_from(ncols)
             .unwrap_or(u32::MAX)
@@ -544,6 +550,7 @@ mod tests {
                 relaxation: None,
                 heur_policy: &heur_pol,
                 lp_policy: &lp_pol,
+                warm_basis: None,
                 cfg: super::PumpConfig::default(),
             },
             None,

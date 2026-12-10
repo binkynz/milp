@@ -55,6 +55,16 @@ pub fn run_rounding(
 
     let obj_coeffs = verify::objective_coeffs_i64(km);
     let relaxed = verify::relaxation_values(km, relaxation);
+    let mut best: Option<heur::PrimalCandidate> = None;
+
+    // Fast path: check already-integral LP relaxation directly before model propagation.
+    if relaxation.is_some()
+        && let Some(cand) =
+            try_direct_integral_lp(km, &relaxed, lp_policy, source, slot, cancel, clock)?
+    {
+        best = Some(cand);
+    }
+
     let km_arc = Arc::new(km.clone());
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     let mut root_trail = trail::Trail::from_model(km);
@@ -63,21 +73,22 @@ pub fn run_rounding(
         .first()
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match prop.propagate(&mut root_trail, st, level_id, None, clock) {
-        propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
-    }
-
-    let mut best: Option<heur::PrimalCandidate> = None;
-
-    // Fast path: check already-integral LP relaxation directly.
-    if relaxation.is_some()
-        && let Some(cand) =
-            try_direct_integral_lp(km, &relaxed, lp_policy, source, slot, cancel, clock)?
-    {
-        best = Some(cand);
-    }
+    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
+        .unwrap_or(512)
+        .saturating_mul(2_048);
+    let initial_prop_ok = {
+        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+        let out = prop.propagate(&mut root_trail, st, level_id, None, pframe.clock_mut());
+        let _ = pframe.finish();
+        match out {
+            propagation::PropagateOutcome::Consistent { .. } => true,
+            propagation::PropagateOutcome::BudgetExpired { .. } => {
+                root_trail = trail::Trail::from_model(km);
+                false
+            }
+            propagation::PropagateOutcome::Conflict { .. } => return Ok(best),
+        }
+    };
 
     // Order integer columns by lock imbalance + fractionality for deterministic propagation rounding.
     let mut order: Vec<(u64, usize)> = km
@@ -113,7 +124,7 @@ pub fn run_rounding(
 
         let mut conflict = false;
         let mut prop_spent_sub_ticks = 0_u64;
-        let mut prop_active = true;
+        let mut prop_active = initial_prop_ok;
         let mut vals = vec![0_i64; ncols];
         clock.record(
             clock::CounterFamily::Polish,
@@ -214,25 +225,32 @@ pub fn run_rounding(
             continue;
         }
 
-        // Apply coordinate interval sweep repair if rounding left residual violations.
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if let Some(mut inc) =
+        // Apply coordinate interval sweep repair within a bounded sub-frame so one mode cannot
+        // exhaust the rounding budget and block LP completion or subsequent rounding strategies.
+        let sweep_cap_sub = u64::try_from(km.num_linear().clamp(512, 8_192))
+            .unwrap_or(512)
+            .saturating_mul(1_024);
+        let mut frame = clock.push_frame_sub_ticks(sweep_cap_sub);
+        let (all_satisfied, expired) = if let Some(mut inc) =
             row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
-            && !inc.is_all_satisfied()
         {
-            let _ = interval_sweep::sweep_in_place(
-                km,
-                cur_trail.boxes(),
-                &mut vals,
-                &mut inc,
-                &obj_coeffs,
-                2,
-                &mut frame,
-            );
-        }
-        let expired = frame.is_expired();
+            if !inc.is_all_satisfied() {
+                let _ = interval_sweep::sweep_in_place(
+                    km,
+                    cur_trail.boxes(),
+                    &mut vals,
+                    &mut inc,
+                    &obj_coeffs,
+                    2,
+                    &mut frame,
+                );
+            }
+            (inc.is_all_satisfied(), frame.is_expired())
+        } else {
+            (false, true)
+        };
         let _ = frame.finish();
-        if expired {
+        if expired && !all_satisfied {
             continue;
         }
 
@@ -345,6 +363,47 @@ mod tests {
         let prob = b.build().expect("prob");
         let km = model::Model::from_problem(&prob).expect("km");
         let rel = space::Relaxed::new(vec![0.4, 0.7, 0.55]);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let res = super::run_rounding(
+            &km,
+            None,
+            Some(&rel),
+            &policy::LpBridgePolicy::default(),
+            heur::ExecutionStage::Root,
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(res.is_some());
+    }
+
+    #[test]
+    fn rounding_advances_past_mode_zero_to_find_feasible_solution() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("both");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, -1_i64), (x1, -1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        // Both values below 0.5 cause nearest rounding in mode 0 to yield (0, 0), so mode 1/2
+        // directional lock/objective rounding + repair must still recover (1, 1).
+        let rel = space::Relaxed::new(vec![0.49, 0.49]);
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));

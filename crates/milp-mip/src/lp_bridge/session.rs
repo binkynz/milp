@@ -12,7 +12,7 @@ use milp_exact::value;
 use milp_simplex::{bound, counter, model as simplex_model, session as simplex_session, solve};
 
 use crate::kernel::model;
-use crate::lp_bridge::{basis, direct, row_scale};
+use crate::lp_bridge::{basis, direct, row_scale, verify};
 use crate::policy;
 
 /// Errors raised by incremental [`LpSession`] operations.
@@ -89,6 +89,8 @@ pub struct LpRequest {
     pub bound_mode: policy::BoundEvalMode,
     /// Optional objective cutoff enabling exact early cutoff pruning.
     pub cutoff: Option<i64>,
+    /// Whether an optimal LP solve also extracts exact nonbasic reduced costs.
+    pub capture_reduced_costs: policy::Switch,
 }
 
 impl LpRequest {
@@ -100,6 +102,7 @@ impl LpRequest {
             work: lp_policy.node_work_cap,
             bound_mode: lp_policy.bound_evaluation,
             cutoff: None,
+            capture_reduced_costs: policy::Switch::Off,
         }
     }
 
@@ -114,6 +117,13 @@ impl LpRequest {
     #[must_use]
     pub const fn with_bound_mode(mut self, mode: policy::BoundEvalMode) -> Self {
         self.bound_mode = mode;
+        self
+    }
+
+    /// Enables or disables extraction of exact nonbasic reduced costs upon optimal settlement.
+    #[must_use]
+    pub const fn with_reduced_costs(mut self, capture: policy::Switch) -> Self {
+        self.capture_reduced_costs = capture;
         self
     }
 
@@ -188,6 +198,7 @@ pub struct LpSession {
     simplex: simplex_session::Session,
     policy: policy::LpBridgePolicy,
     dynamic_cuts: Vec<DynamicCutRow>,
+    last_reduced_costs: Option<verify::RawReducedCostBundle>,
 }
 
 impl LpSession {
@@ -207,6 +218,7 @@ impl LpSession {
             simplex,
             policy: lp_policy,
             dynamic_cuts: Vec::new(),
+            last_reduced_costs: None,
         }
     }
 
@@ -272,6 +284,16 @@ impl LpSession {
             .map_err(|_| SessionError::InvalidObjective { slot: obj_slot })
     }
 
+    /// Exact safe reduced costs captured from the latest optimal [`Self::solve`] when requested.
+    #[must_use]
+    pub fn last_reduced_costs(&self) -> Option<&verify::RawReducedCostBundle> {
+        self.last_reduced_costs.as_ref()
+    }
+
+    pub(crate) fn take_reduced_costs(&mut self) -> Option<verify::RawReducedCostBundle> {
+        self.last_reduced_costs.take()
+    }
+
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
     pub fn solve(
         &mut self,
@@ -286,14 +308,16 @@ impl LpSession {
         .with_cutoff(request.cutoff)
         .with_bound(direct::map_bound_eval_mode(request.bound_mode));
 
-        let out = direct::solve_session_with_request(
+        let (out, rc_bundle) = direct::solve_session_with_reduced_costs(
             &mut self.simplex,
             simplex_req,
             cancel,
             &self.lowered,
             request.bound_mode,
+            request.capture_reduced_costs,
             clock,
         )?;
+        self.last_reduced_costs = rc_bundle;
 
         Ok(match out {
             direct::DirectOutcome::Optimal {

@@ -35,10 +35,17 @@ pub enum Fate {
         /// Fixing justification.
         fixing: record::Fixing,
     },
-    /// Column was absorbed into a merged parallel run represented by `into`.
+    /// Column was absorbed into a merged parallel run represented by surviving reduced `into`.
     Merged {
         /// Reduced representative column identifier.
         into: problem::column::Id,
+        /// Absorbed column's original upper bound (`lower == 0`).
+        upper: i64,
+    },
+    /// Column was absorbed into an eliminated parallel run whose representative was later eliminated.
+    MergedEliminated {
+        /// Original representative column slot whose aggregate sum contains this column.
+        rep: problem::column::Id,
         /// Absorbed column's original upper bound (`lower == 0`).
         upper: i64,
     },
@@ -120,6 +127,8 @@ pub struct PostsolveMap {
     pub reduced_to_orig: Vec<problem::column::Id>,
     /// Substitution formulas evaluated in reverse (LIFO) order during uncrush.
     pub substitutions: Vec<working::Formula>,
+    /// Chronological transforms (substitutions and merges) inverted strictly LIFO during uncrush.
+    pub transforms: Vec<working::Transform>,
     /// Exact original objective offsets accumulated during column folding.
     pub obj_offsets: Vec<i128>,
     /// Merged parallel column runs expanded back into originals during uncrush.
@@ -204,7 +213,11 @@ impl Postsolve {
         if !matches!(fate, Fate::Kept(rc) if *rc == reduced_col) {
             return None;
         }
-        if map.runs.iter().any(|r| r.reduced_rep == reduced_col) {
+        if map.runs.iter().any(|r| r.reduced_rep == reduced_col)
+            || map.transforms.iter().any(|step| {
+                matches!(step, working::Transform::Merge(m) if m.rep as usize == orig_col.slot())
+            })
+        {
             return None;
         }
 
@@ -215,6 +228,12 @@ impl Postsolve {
     #[must_use]
     pub fn objective_offsets(&self) -> Option<&[i128]> {
         self.map.as_ref().map(|m| m.obj_offsets.as_slice())
+    }
+
+    /// Merged parallel column runs expanded during uncrush.
+    #[must_use]
+    pub fn runs(&self) -> &[RunSplit] {
+        self.map.as_ref().map_or(&[], |m| m.runs.as_slice())
     }
 
     /// Lifts a reduced integer primal `point` back into original problem coordinates,
@@ -245,49 +264,49 @@ impl Postsolve {
                         *o = i128::from(value);
                     }
                 }
-                Fate::Merged { .. } | Fate::Substituted(_) => {}
+                Fate::Merged { .. } | Fate::MergedEliminated { .. } | Fate::Substituted(_) => {}
             }
         }
 
-        // Expand merged parallel integer runs canonically over `[0, upper_k]`.
-        for run in &map.runs {
-            let mut rem = i128::from(red_vals.get(run.reduced_rep.slot()).copied().unwrap_or(0));
-            for &(m_col, m_hi) in &run.members {
-                let take = rem.clamp(0, i128::from(m_hi));
-                if let Some(o) = out.get_mut(m_col.slot()) {
-                    *o = take;
+        // Replay substitutions and parallel merges in strict reverse chronological (LIFO) order
+        // so representatives fixed or substituted after absorbing parallel runs split cleanly.
+        for step in map.transforms.iter().rev() {
+            match step {
+                working::Transform::Merge(m) => {
+                    let rem = out.get(m.rep as usize).copied().unwrap_or(0);
+                    let take = rem.clamp(0, i128::from(m.upper));
+                    if let Some(o) = out.get_mut(m.absorbed as usize) {
+                        *o = take;
+                    }
+                    if let Some(o) = out.get_mut(m.rep as usize) {
+                        *o = rem.saturating_sub(take);
+                    }
                 }
-                rem = rem.saturating_sub(take);
-            }
-            if let Some(o) = out.get_mut(run.orig_rep.slot()) {
-                *o = rem;
-            }
-        }
-
-        // Evaluate LIFO substitution formulas in reverse order (`denom * col = rhs + sum c_j x_j`).
-        for formula in map.substitutions.iter().rev() {
-            let denom = i128::from(formula.denom);
-            let mut num = formula.rhs;
-            for &(slot, coeff) in &formula.terms {
-                let x = out.get(slot as usize).copied().unwrap_or(0);
-                num = num
-                    .checked_add(i128::from(coeff).checked_mul(x).ok_or(
-                        PostsolveError::SubstitutionFailed {
+                working::Transform::Substitute(formula) => {
+                    let denom = i128::from(formula.denom);
+                    let mut num = formula.rhs;
+                    for &(slot, coeff) in &formula.terms {
+                        let x = out.get(slot as usize).copied().unwrap_or(0);
+                        num = num
+                            .checked_add(i128::from(coeff).checked_mul(x).ok_or(
+                                PostsolveError::SubstitutionFailed {
+                                    column: formula.column as usize,
+                                },
+                            )?)
+                            .ok_or(PostsolveError::SubstitutionFailed {
+                                column: formula.column as usize,
+                            })?;
+                    }
+                    if num % denom != 0 {
+                        return Err(PostsolveError::SubstitutionFailed {
                             column: formula.column as usize,
-                        },
-                    )?)
-                    .ok_or(PostsolveError::SubstitutionFailed {
-                        column: formula.column as usize,
-                    })?;
-            }
-            if num % denom != 0 {
-                return Err(PostsolveError::SubstitutionFailed {
-                    column: formula.column as usize,
-                });
-            }
-            let val = num / denom;
-            if let Some(o) = out.get_mut(formula.column as usize) {
-                *o = val;
+                        });
+                    }
+                    let val = num / denom;
+                    if let Some(o) = out.get_mut(formula.column as usize) {
+                        *o = val;
+                    }
+                }
             }
         }
 
@@ -329,45 +348,46 @@ impl Postsolve {
                         *dst = BigRational::from_integer(BigInt::from(value));
                     }
                 }
-                Fate::Merged { .. } | Fate::Substituted(_) => {}
+                Fate::Merged { .. } | Fate::MergedEliminated { .. } | Fate::Substituted(_) => {}
             }
         }
 
-        for run in &map.runs {
-            let zero = BigRational::zero();
-            let mut rem = reduced
-                .get(run.reduced_rep.slot())
-                .map_or(zero.clone(), number::Rational::to_big_rational);
-            for &(m_col, m_hi) in &run.members {
-                let hi_r = BigRational::from_integer(BigInt::from(m_hi));
-                let take = if rem <= zero {
-                    zero.clone()
-                } else if rem >= hi_r {
-                    hi_r
-                } else {
-                    rem.clone()
-                };
-                if let Some(dst) = out.get_mut(m_col.slot()) {
-                    *dst = take.clone();
+        let zero = BigRational::zero();
+        for step in map.transforms.iter().rev() {
+            match step {
+                working::Transform::Merge(m) => {
+                    let rem = out
+                        .get(m.rep as usize)
+                        .cloned()
+                        .unwrap_or_else(|| zero.clone());
+                    let hi_r = BigRational::from_integer(BigInt::from(m.upper));
+                    let take = if rem <= zero {
+                        zero.clone()
+                    } else if rem >= hi_r {
+                        hi_r
+                    } else {
+                        rem.clone()
+                    };
+                    if let Some(dst) = out.get_mut(m.absorbed as usize) {
+                        *dst = take.clone();
+                    }
+                    if let Some(dst) = out.get_mut(m.rep as usize) {
+                        *dst = rem - take;
+                    }
                 }
-                rem -= take;
-            }
-            if let Some(dst) = out.get_mut(run.orig_rep.slot()) {
-                *dst = rem;
-            }
-        }
-
-        for formula in map.substitutions.iter().rev() {
-            let denom = BigRational::from_integer(BigInt::from(formula.denom));
-            let mut num = BigRational::from_integer(BigInt::from(formula.rhs));
-            for &(slot, coeff) in &formula.terms {
-                if let Some(val) = out.get(slot as usize) {
-                    num += val * BigRational::from_integer(BigInt::from(coeff));
+                working::Transform::Substitute(formula) => {
+                    let denom = BigRational::from_integer(BigInt::from(formula.denom));
+                    let mut num = BigRational::from_integer(BigInt::from(formula.rhs));
+                    for &(slot, coeff) in &formula.terms {
+                        if let Some(val) = out.get(slot as usize) {
+                            num += val * BigRational::from_integer(BigInt::from(coeff));
+                        }
+                    }
+                    let val = num / denom;
+                    if let Some(dst) = out.get_mut(formula.column as usize) {
+                        *dst = val;
+                    }
                 }
-            }
-            let val = num / denom;
-            if let Some(dst) = out.get_mut(formula.column as usize) {
-                *dst = val;
             }
         }
 
@@ -404,34 +424,34 @@ impl Postsolve {
                         *dst = i128::from(value).to_f64().unwrap_or(0.0);
                     }
                 }
-                Fate::Merged { .. } | Fate::Substituted(_) => {}
+                Fate::Merged { .. } | Fate::MergedEliminated { .. } | Fate::Substituted(_) => {}
             }
         }
 
-        for run in &map.runs {
-            let mut rem = relaxed.value(run.reduced_rep).unwrap_or(0.0);
-            for &(m_col, m_hi) in &run.members {
-                let hi_f = i128::from(m_hi).to_f64().unwrap_or(0.0);
-                let take = rem.clamp(0.0, hi_f);
-                if let Some(dst) = out.get_mut(m_col.slot()) {
-                    *dst = take;
+        for step in map.transforms.iter().rev() {
+            match step {
+                working::Transform::Merge(m) => {
+                    let rem = out.get(m.rep as usize).copied().unwrap_or(0.0);
+                    let hi_f = i128::from(m.upper).to_f64().unwrap_or(0.0);
+                    let take = rem.clamp(0.0, hi_f);
+                    if let Some(dst) = out.get_mut(m.absorbed as usize) {
+                        *dst = take;
+                    }
+                    if let Some(dst) = out.get_mut(m.rep as usize) {
+                        *dst = rem - take;
+                    }
                 }
-                rem -= take;
-            }
-            if let Some(dst) = out.get_mut(run.orig_rep.slot()) {
-                *dst = rem;
-            }
-        }
-
-        for formula in map.substitutions.iter().rev() {
-            let denom = (i128::from(formula.denom)).to_f64().unwrap_or(1.0);
-            let mut num = formula.rhs.to_f64().unwrap_or(0.0);
-            for &(slot, coeff) in &formula.terms {
-                let v = out.get(slot as usize).copied().unwrap_or(0.0);
-                num += (i128::from(coeff)).to_f64().unwrap_or(0.0) * v;
-            }
-            if let Some(dst) = out.get_mut(formula.column as usize) {
-                *dst = num / denom;
+                working::Transform::Substitute(formula) => {
+                    let denom = (i128::from(formula.denom)).to_f64().unwrap_or(1.0);
+                    let mut num = formula.rhs.to_f64().unwrap_or(0.0);
+                    for &(slot, coeff) in &formula.terms {
+                        let v = out.get(slot as usize).copied().unwrap_or(0.0);
+                        num += (i128::from(coeff)).to_f64().unwrap_or(0.0) * v;
+                    }
+                    if let Some(dst) = out.get_mut(formula.column as usize) {
+                        *dst = num / denom;
+                    }
+                }
             }
         }
 
@@ -449,24 +469,23 @@ impl Postsolve {
                 expected: map.orig_cols,
             });
         }
-        let mut red = vec![0_i64; map.reduced_cols];
-        for (red_idx, &orig_col) in map.reduced_to_orig.iter().enumerate() {
-            let v = original.value(orig_col).unwrap_or(0);
-            if let Some(dst) = red.get_mut(red_idx) {
-                *dst = v;
+        let mut agg: Vec<i128> = original.values().iter().copied().map(i128::from).collect();
+        // Replay merges forward so transitive representative runs accumulate exact sums.
+        for step in &map.transforms {
+            if let working::Transform::Merge(m) = step {
+                let absorbed_v = agg.get(m.absorbed as usize).copied().unwrap_or(0);
+                if let Some(dst) = agg.get_mut(m.rep as usize) {
+                    *dst = dst.saturating_add(absorbed_v);
+                }
             }
         }
-        // Add absorbed run values onto reduced representatives.
-        for run in &map.runs {
-            let mut sum = i128::from(red.get(run.reduced_rep.slot()).copied().unwrap_or(0));
-            for &(m_col, _) in &run.members {
-                sum = sum.saturating_add(i128::from(original.value(m_col).unwrap_or(0)));
-            }
-            if let (Ok(v64), Some(dst)) = (i64::try_from(sum), red.get_mut(run.reduced_rep.slot()))
-            {
-                *dst = v64;
-            }
-        }
+        let red: Vec<i64> = map
+            .reduced_to_orig
+            .iter()
+            .map(|orig_col| {
+                i64::try_from(agg.get(orig_col.slot()).copied().unwrap_or(0)).unwrap_or(0)
+            })
+            .collect();
 
         Ok(space::Point::new(red))
     }

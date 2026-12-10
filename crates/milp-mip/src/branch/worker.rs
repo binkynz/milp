@@ -594,24 +594,7 @@ fn handle_optimal_node(
                 {
                     NodeStepKind::Branched { step, children }
                 } else {
-                    let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
-                    let mut updated = node.clone().with_basis(Some(pause_basis));
-                    if let Some(ref lb) = node_lb
-                        && updated.bound.lower.as_ref().is_none_or(|old| lb > old)
-                    {
-                        updated.bound.lower = Some(lb.clone());
-                    }
-                    NodeStepKind::Paused {
-                        task: store::PausedTask::new(
-                            worker.runtime.worker_id,
-                            node.id,
-                            updated.bound.lower.clone(),
-                            node.tree.depth,
-                            node.tree.generation,
-                            store::PausedTaskKind::NodeLp,
-                        ),
-                        updated_node: updated,
-                    }
+                    build_paused_step_kind(node, worker, node_lb.as_ref())
                 }
             }
             eval::IntegralNodeDisposition::CutoffRejected => NodeStepKind::IntegralRejected,
@@ -622,7 +605,7 @@ fn handle_optimal_node(
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
     let metrics_snapshot = metrics::Metrics::new();
-    let sel_out = worker.policies.branch_selector.select_with_lp(
+    let sel_out = match worker.policies.branch_selector.select_with_lp(
         branch::BranchInput {
             node_id: node.id,
             depth: node.tree.depth,
@@ -639,7 +622,15 @@ fn handle_optimal_node(
         &mut worker.relaxation.trail,
         tables.cancel,
         &mut worker.runtime.clock,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(branch::BranchError::Stopped { .. }) => {
+            return Ok(OptimalDisposition::Finished(Box::new(
+                build_paused_step_kind(node, worker, node_lb.as_ref()),
+            )));
+        }
+        Err(err) => return Err(err),
+    };
     worker.pending.metrics.record_phase_elapsed(
         metrics::Phase::Branching,
         br_before,
@@ -686,6 +677,32 @@ fn handle_optimal_node(
                 },
             )))
         }
+    }
+}
+
+fn build_paused_step_kind(
+    node: &store::StoredNode,
+    worker: &WorkerState,
+    node_lb: Option<&number::Rational>,
+) -> NodeStepKind {
+    let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
+    let mut updated = node.clone().with_basis(Some(pause_basis));
+    if let Some(lb) = node_lb
+        && updated.bound.lower.as_ref().is_none_or(|old| lb > old)
+    {
+        updated.bound.lower = Some(lb.clone());
+    }
+
+    NodeStepKind::Paused {
+        task: store::PausedTask::new(
+            worker.runtime.worker_id,
+            node.id,
+            updated.bound.lower.clone(),
+            node.tree.depth,
+            node.tree.generation,
+            store::PausedTaskKind::NodeLp,
+        ),
+        updated_node: updated,
     }
 }
 
@@ -752,6 +769,76 @@ mod tests {
             res.kind,
             worker::NodeStepKind::IntegralAccepted { ref incumbent, .. }
                 if incumbent.candidate.active_value == expected_obj
+        ));
+    }
+
+    #[test]
+    fn worker_pauses_cleanly_when_cancelled_during_strong_branching() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        // Fractional LP relaxation (0.5, 0.5, ...) without triggering LP pruning so SB runs.
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut cpool = pool::CutPool::with_capacity(64);
+        let root_id = space_node::NodeId::new(0, 0);
+        let root = store::StoredNode::root(root_id, 0);
+        let cancelled = AtomicBool::new(true);
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: Some(&mut cpool),
+            cancel: Some(&cancelled),
+        };
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+        };
+        let mut artifacts = super::StepArtifacts::default();
+        let disp = super::handle_optimal_node(
+            &spec,
+            &root,
+            &mut w,
+            &mut tables,
+            (
+                1.5,
+                Some(number::Rational::from(1_i128)),
+                &[0.5, 0.5, 0.5, 0.0],
+                None,
+            ),
+            &mut artifacts,
+        )
+        .expect("cancelled strong branching pauses cleanly instead of erroring");
+        assert!(matches!(
+            disp,
+            super::OptimalDisposition::Finished(kind)
+                if matches!(*kind, worker::NodeStepKind::Paused { .. })
         ));
     }
 }

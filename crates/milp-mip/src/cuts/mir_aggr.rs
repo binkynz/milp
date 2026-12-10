@@ -72,7 +72,11 @@ pub(super) fn collect_aggregated_bases(
         if *work >= env.control.budget {
             break;
         }
-        *work = work.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(0));
+        *work = work.saturating_add(
+            u64::try_from(base.derivation.len())
+                .unwrap_or(1)
+                .div_ceil(4),
+        );
         let mut act = 0.0_f64;
         let mut cont_count = 0_usize;
         let mut bad_cont = 0_usize;
@@ -682,13 +686,8 @@ fn continuous_penalty(
 ) -> Option<(bool, f64)> {
     let sides = env.relaxation.col_sides.get(col.slot())?;
     let (lo, hi) = (sides.exact_lower(), sides.exact_upper());
-    let has_vub = separate::vub_of_col(
-        &env.model.structure.vubs,
-        col,
-        env.scope.level,
-        env.scope.lineage,
-    )
-    .is_some();
+    let has_vub =
+        separate::vub_of_col(env.vubs(), col, env.scope.level, env.scope.lineage).is_some();
     if lo.is_none() && hi.is_none() && !has_vub {
         return Some((true, 100.0 + (coeff.abs() as f64)));
     }

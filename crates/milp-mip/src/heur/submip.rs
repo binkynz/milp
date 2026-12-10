@@ -98,6 +98,53 @@ fn shift_linear_terms_and_range(
     Some((mapped, shifted_range))
 }
 
+fn is_linear_row_implied_redundant(
+    km: &model::Model,
+    new_to_old: &[usize],
+    mapped: &[(problem::column::Id, i64)],
+    shifted: domain::Range,
+) -> bool {
+    let mut act_lo: Option<i128> = Some(0);
+    let mut act_hi: Option<i128> = Some(0);
+
+    for &(new_col, coeff) in mapped {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(&old_slot) = new_to_old.get(new_col.slot()) else {
+            return false;
+        };
+        let Some(spec) = km.columns().get(old_slot) else {
+            return false;
+        };
+
+        let c = i128::from(coeff);
+        let (min_bound, max_bound) = if coeff > 0 {
+            (spec.lower.finite(), spec.upper.finite())
+        } else {
+            (spec.upper.finite(), spec.lower.finite())
+        };
+
+        act_lo = act_lo.and_then(|acc| {
+            let b = i128::from(min_bound?);
+            c.checked_mul(b)?.checked_add(acc)
+        });
+        act_hi = act_hi.and_then(|acc| {
+            let b = i128::from(max_bound?);
+            c.checked_mul(b)?.checked_add(acc)
+        });
+
+        if act_lo.is_none() && act_hi.is_none() {
+            return false;
+        }
+    }
+
+    let (r_lo, r_hi) = shifted.bounds();
+    let lo_ok = r_lo.is_none_or(|lo| act_lo.is_some_and(|a| a >= i128::from(lo)));
+    let hi_ok = r_hi.is_none_or(|hi| act_hi.is_some_and(|a| a <= i128::from(hi)));
+    lo_ok && hi_ok
+}
+
 fn build_sub_model(
     km: &model::Model,
     spec: &SubMipSpec,
@@ -181,6 +228,9 @@ fn build_sub_model(
             if !shifted.contains(0) {
                 return Ok(None);
             }
+            continue;
+        }
+        if is_linear_row_implied_redundant(km, &new_to_old, &mapped, shifted) {
             continue;
         }
         let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
@@ -407,11 +457,12 @@ pub fn run_submip(
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let sub_ncols = proj.sub_km.num_cols();
+    let sub_nrows = proj.sub_km.linear_rows().len();
     let sub_pivots = lp_policy.max_node_pivots.get().min(
-        u32::try_from(sub_ncols)
+        u32::try_from(sub_ncols.max(sub_nrows))
             .unwrap_or(u32::MAX)
             .saturating_mul(2)
-            .max(64),
+            .max(256),
     );
     let lp_req = session::LpRequest::from_policy(lp_policy)
         .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
@@ -439,7 +490,7 @@ pub fn run_submip(
     let node_limit = usize::try_from(submip_pol.submip_node_limit.get()).unwrap_or(500);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
 
-    for _visited in 0..node_limit {
+    for _ in 0..node_limit {
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -726,7 +777,7 @@ fn pick_submip_branch(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
+    use milp_core::{clock, domain, problem};
     use milp_exact::number;
 
     use crate::kernel::model;
@@ -773,5 +824,37 @@ mod tests {
             .expect("ok")
             .expect("candidate");
         assert!(res.objective <= number::Rational::from(5_i64));
+    }
+
+    #[test]
+    fn linear_row_implied_redundancy_detects_always_satisfied_rows() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let new_to_old = [0_usize, 1_usize];
+        let sub0 = problem::column::Id::new(0);
+        let sub1 = problem::column::Id::new(1);
+
+        assert!(super::is_linear_row_implied_redundant(
+            &km,
+            &new_to_old,
+            &[(sub0, 1), (sub1, 1)],
+            domain::Range::AtMost(2),
+        ));
+        assert!(!super::is_linear_row_implied_redundant(
+            &km,
+            &new_to_old,
+            &[(sub0, 1), (sub1, 1)],
+            domain::Range::AtMost(1),
+        ));
     }
 }

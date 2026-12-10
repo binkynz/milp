@@ -134,6 +134,15 @@ pub struct ParallelMerge {
     pub upper: i64,
 }
 
+/// Chronological variable-elimination step replayed in reverse order during postsolve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transform {
+    /// Affine elimination formula `denom * column = rhs + sum c_j x_j`.
+    Substitute(Formula),
+    /// Parallel column run merge splitting `absorbed` (`[0, upper]`) out of `rep`.
+    Merge(ParallelMerge),
+}
+
 /// Complete mutable presolve workspace over a canonical [`problem::Problem`].
 pub struct Working {
     /// Reference column count of original problem.
@@ -174,6 +183,8 @@ pub struct Working {
     pub substitutions: Vec<Formula>,
     /// Parallel column merges in original slot coordinates.
     pub merges: Vec<ParallelMerge>,
+    /// Combined chronological variable-elimination transforms (substitutions and merges).
+    pub transforms: Vec<Transform>,
     /// Column fixing reason for eliminated fixed columns.
     pub col_fixings: Vec<Option<record::Fixing>>,
     /// Dominated fixed value assignment records `(col_slot, value)`.
@@ -214,17 +225,14 @@ impl Working {
         let mut kinds = Vec::with_capacity(num_cols);
         let mut col_fixings = vec![None; num_cols];
 
-        let steered = problem.steering_bounds();
         for (cid, col) in problem.columns().iter() {
             let slot = cid.slot();
-            let b = match steered.get(slot) {
-                Some(Ok(bounds)) => *bounds,
-                _ => col.bounds(),
-            };
-            let is_free_lo = matches!(col.lower(), problem::column::Side::Free)
-                && matches!(steered.get(slot), None | Some(Err(_)));
-            let is_free_hi = matches!(col.upper(), problem::column::Side::Free)
-                && matches!(steered.get(slot), None | Some(Err(_)));
+            // Never clamp free column endpoints to steering bounds during presolve:
+            // keep open infinities explicit via `Open` so activity spans and emitted
+            // columns never lose unbounded rays or true solution domains.
+            let is_free_lo = matches!(col.lower(), problem::column::Side::Free);
+            let is_free_hi = matches!(col.upper(), problem::column::Side::Free);
+            let b = col.bounds();
             boxes.push(b);
             opens.push(math::Open {
                 lower_open: is_free_lo,
@@ -436,6 +444,7 @@ impl Working {
             level_cols,
             substitutions: Vec::new(),
             merges: Vec::new(),
+            transforms: Vec::new(),
             col_fixings,
             dominated: Vec::new(),
             orig_row_map,

@@ -77,15 +77,31 @@ pub fn run(
     // Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
     let groups = cover::extract_covering_groups(ws);
     if !groups.is_empty() {
-        let cover_progress = cover::run_cardinality_covering_refutations(
-            ws,
-            &mut engine,
-            implications,
-            &groups,
-            cancel,
-            clock,
-        )?;
-        if cover_progress {
+        let mut fruitless_chunks = 0_usize;
+        let mut any_cover_progress = false;
+        for chunk in groups.chunks(32) {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
+            let chunk_progress = cover::run_cardinality_covering_refutations(
+                ws,
+                &mut engine,
+                implications,
+                chunk,
+                cancel,
+                clock,
+            )?;
+            if chunk_progress {
+                any_cover_progress = true;
+                fruitless_chunks = 0;
+            } else {
+                fruitless_chunks = fruitless_chunks.saturating_add(1);
+                if fruitless_chunks >= 6 {
+                    break;
+                }
+            }
+        }
+        if any_cover_progress {
             progress = true;
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return Ok(progress);

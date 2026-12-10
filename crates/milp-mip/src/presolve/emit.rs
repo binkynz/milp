@@ -166,13 +166,18 @@ pub fn emit_reduced(
         if orig_to_red.get(slot).copied().flatten().is_some() {
             continue;
         }
-        if let Some((orig_rep, upper)) = merged_info.get(slot).copied().flatten()
-            && let Some(red_rep) = orig_to_red.get(orig_rep as usize).copied().flatten()
-        {
+        if let Some((orig_rep, upper)) = merged_info.get(slot).copied().flatten() {
             if let Some(f) = col_fates.get_mut(slot) {
-                *f = postsolve::Fate::Merged {
-                    into: red_rep,
-                    upper,
+                *f = if let Some(red_rep) = orig_to_red.get(orig_rep as usize).copied().flatten() {
+                    postsolve::Fate::Merged {
+                        into: red_rep,
+                        upper,
+                    }
+                } else {
+                    postsolve::Fate::MergedEliminated {
+                        rep: problem::column::Id::new(orig_rep),
+                        upper,
+                    }
                 };
             }
             continue;
@@ -488,6 +493,7 @@ pub fn emit_reduced(
             row_fates,
             reduced_to_orig,
             substitutions: ws.substitutions.clone(),
+            transforms: ws.transforms.clone(),
             obj_offsets,
             runs,
         },
@@ -564,7 +570,7 @@ fn range_from_opt_i128(
     }
 }
 
-fn remap_tie(
+pub(super) fn remap_tie(
     orig: &problem::metadata::TieOrder,
     orig_to_red: &[Option<problem::column::Id>],
 ) -> problem::metadata::TieOrder {
@@ -584,7 +590,7 @@ fn remap_tie(
     problem::metadata::TieOrder::new(entries)
 }
 
-fn remap_priorities(
+pub(super) fn remap_priorities(
     orig: &problem::metadata::PriorityOrder,
     kept_orig_slots: &[usize],
 ) -> problem::metadata::PriorityOrder {
@@ -599,7 +605,7 @@ fn remap_priorities(
     problem::metadata::PriorityOrder::new(classes, orig.indicators())
 }
 
-fn remap_annotations(
+pub(super) fn remap_annotations(
     orig: &problem::metadata::Annotations,
     kept_orig_slots: &[usize],
     num_red_cons: usize,
@@ -638,7 +644,7 @@ fn remap_annotations(
     problem::metadata::Annotations::new(entries)
 }
 
-fn remap_keys(
+pub(super) fn remap_keys(
     orig: &problem::metadata::Keys,
     kept_orig_slots: &[usize],
     num_red_cons: usize,

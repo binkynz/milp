@@ -6,12 +6,12 @@ description: Run deep proptest sweeps, manage cargo-fuzz targets, and preserve d
 # Fuzzing and Property Testing
 
 `milp` combines seeded `proptest` suites (with committed `proptest-regressions/` seeds) and
-optional `cargo fuzz` targets under `fuzz/` (excluded from the root workspace in `Cargo.toml`).
+structure-aware `cargo fuzz` targets under `fuzz/` (excluded from the root workspace in `Cargo.toml`).
 
 ## 1. Deep `proptest` Sweeps
 
-Run the full property-test suite under `[profile.ci]` (release speed with debug assertions and
-overflow checks enabled) with an elevated case count:
+Run the full property-test suite under `[profile.ci]` (release optimization with debug assertions
+and overflow checks enabled) with an elevated case count:
 
 ```sh
 PROPTEST_CASES=10000 cargo nextest run --profile ci --cargo-profile ci --workspace --all-features
@@ -22,7 +22,7 @@ Target a single property suite while iterating:
 ```sh
 PROPTEST_CASES=5000 cargo test --profile ci -p milp-simplex --test properties
 PROPTEST_CASES=5000 cargo test --profile ci -p milp-format --test adversarial
-PROPTEST_CASES=5000 cargo test --profile ci -p milp-testkit --test testkit
+PROPTEST_CASES=5000 cargo test --profile ci -p milp-mip --test search
 ```
 
 ## 2. Regression Seeds (`proptest-regressions/`)
@@ -34,25 +34,17 @@ PROPTEST_CASES=5000 cargo test --profile ci -p milp-testkit --test testkit
 
 ## 3. Running `cargo fuzz` Targets
 
-`fuzz/` is excluded from the main workspace so `libfuzzer-sys` dependencies stay isolated, while the
-shared structure-aware harnesses live in `milp-testkit::fuzz` (`mps_parse`, `lp_exact`,
-`milp_exact`, `cut_validity`, `vipr_verify`):
+`fuzz/` defines five structure-aware targets (`mps_parse`, `lp_exact`, `milp_exact`,
+`cut_validity`, `vipr_verify`) with committed binary corpus seeds under `fuzz/corpus/<target>/`:
 
 ```sh
-# Replay committed corpus on stable Rust (identical to CI):
-cargo nextest run --profile ci --cargo-profile ci -p milp-testkit --test fuzz_corpus
-
-# List cargo-fuzz targets:
 cargo +nightly fuzz list
-
-# Time-boxed run (e.g., 5 minutes):
 cargo +nightly fuzz run milp_exact -- -max_total_time=300
 ```
 
 ## 4. Oracle Differential Invariants
 
 Every fuzzer or property test over generated LP/MILP instances must assert:
-- Exact feasibility and objective equality against `milp-testkit::checker` (and `oracle` for small
-  models).
-- Bit-for-bit identical trajectories across two fresh solves of the same input.
+- Exact feasibility and objective equality against `milp_core::check` / `milp::check`.
+- Bit-for-bit identical trajectories across repeated solves and doubled `DetClock` budgets.
 - Independent VIPR verification (`verify_vipr`) whenever certification is enabled.

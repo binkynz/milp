@@ -9,6 +9,7 @@ use crate::heur::{
     rounding, set_cover, shift, walk_sat,
 };
 use crate::kernel::{metrics, model, structure};
+use crate::lp_bridge::basis;
 use crate::{heur, policy};
 
 /// Per-rule [`heur::PrimalHeuristic`] adapter dispatching any [`ledger::RuleFamily`].
@@ -30,6 +31,18 @@ impl RuleAdapter {
         st: &structure::Structure,
         pool: &ledger::CandidatePool,
         input: heur::HeurRunInput<'_>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<heur::HeurOutcome, heur::HeurError> {
+        self.run_with_basis(st, pool, input, None, cancel, clock)
+    }
+
+    fn run_with_basis(
+        &self,
+        st: &structure::Structure,
+        pool: &ledger::CandidatePool,
+        input: heur::HeurRunInput<'_>,
+        warm_basis: Option<&basis::BasisState>,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurOutcome, heur::HeurError> {
@@ -156,6 +169,7 @@ impl RuleAdapter {
                     relaxation: input.relaxation,
                     heur_policy: input.policy,
                     lp_policy: &self.lp_policy,
+                    warm_basis,
                     cfg: pump::PumpConfig::default(),
                 },
                 cancel,
@@ -170,6 +184,7 @@ impl RuleAdapter {
                     incumbent_f64: inc_f64.as_deref(),
                     heur_policy: input.policy,
                     lp_policy: &self.lp_policy,
+                    warm_basis,
                     cfg: dive::DiveConfig::default(),
                 },
                 cancel,
@@ -361,6 +376,7 @@ pub struct HeurSuite {
     pub heur_policy: policy::HeurPolicy,
     /// Validated LP bridge policy for simplex dives and completions.
     pub lp_policy: policy::LpBridgePolicy,
+    warm_basis: Option<basis::BasisState>,
     lns_cursor: usize,
 }
 
@@ -374,8 +390,14 @@ impl HeurSuite {
             pool: ledger::CandidatePool::new(8),
             heur_policy,
             lp_policy,
+            warm_basis: None,
             lns_cursor: 0,
         }
+    }
+
+    /// Attaches an optional pre-cut warm LP basis used to initialize simplex dives and pumps.
+    pub fn set_warm_basis(&mut self, warm_basis: Option<basis::BasisState>) {
+        self.warm_basis = warm_basis;
     }
 
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
@@ -399,7 +421,9 @@ impl HeurSuite {
             return Ok(Vec::new());
         }
 
-        let has_incumbent = self.pool.best().is_some();
+        let has_local_inc = self.pool.best().is_some();
+        let has_incumbent = has_local_inc
+            || (req.stage == heur::ExecutionStage::Tree && req.gap != heur::GapStatus::NoIncumbent);
         if req.stage == heur::ExecutionStage::PreLp
             && (self.heur_policy.pre_lp_enabled == policy::Switch::Off
                 || (has_incumbent
@@ -413,6 +437,8 @@ impl HeurSuite {
             None => self.select_rules_for_stage(
                 req.stage,
                 has_incumbent,
+                has_local_inc,
+                req.gap,
                 req.relaxation.is_some(),
                 req.tree_nodes_explored,
             ),
@@ -455,6 +481,28 @@ impl HeurSuite {
                 },
                 &self.heur_policy,
             );
+            let is_jump_post_lp = req.stage == heur::ExecutionStage::Root
+                && req.relaxation.is_some()
+                && matches!(
+                    rule,
+                    ledger::RuleFamily::FeasibilityJump | ledger::RuleFamily::CutoffJump
+                );
+            let nnz = req.model.total_nnz().max(1);
+            let root_size_cap = if req.stage == heur::ExecutionStage::Root {
+                let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
+                let nnz_u64 = u64::try_from(nnz).unwrap_or(u64::MAX);
+                let nnz_sub = nnz_u64
+                    .saturating_mul(2_048)
+                    .saturating_add(nnz_u64.saturating_mul(nnz_u64))
+                    .max(524_288);
+                if is_jump_post_lp {
+                    Some(nnz_sub)
+                } else {
+                    Some(root_lp_sub.saturating_mul(2).max(nnz_sub.saturating_mul(2)))
+                }
+            } else {
+                None
+            };
             let allowance = if let Some(stage_cap) = req.stage_budget_sub_ticks {
                 let rem_stage = stage_cap.saturating_sub(stage_spent);
                 if rem_stage == 0 {
@@ -464,7 +512,10 @@ impl HeurSuite {
                     .unwrap_or(1)
                     .max(1);
                 let fair_cap = (rem_stage / rules_left).max(1);
-                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(fair_cap))
+                let combined = root_size_cap.map_or(fair_cap, |sc| fair_cap.min(sc));
+                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(combined))
+            } else if let Some(sc) = root_size_cap {
+                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(sc))
             } else {
                 raw_allowance
             };
@@ -491,6 +542,7 @@ impl HeurSuite {
                 &self.pool,
                 st,
                 run_input,
+                self.warm_basis.as_ref(),
                 req.cancel,
                 frame.clock_mut(),
             )?;
@@ -531,6 +583,8 @@ impl HeurSuite {
         &mut self,
         stage: heur::ExecutionStage,
         has_incumbent: bool,
+        has_local_inc: bool,
+        gap: heur::GapStatus,
         has_lp: bool,
         tree_nodes_explored: u64,
     ) -> Vec<ledger::RuleFamily> {
@@ -595,34 +649,45 @@ impl HeurSuite {
                 let run_rounding = has_lp
                     && (!has_incumbent
                         || tree_nodes_explored <= 8
-                        || tree_nodes_explored.is_multiple_of(2));
+                        || tree_nodes_explored.is_multiple_of(8));
                 if run_rounding {
                     out.push(ledger::RuleFamily::Rounding);
                 }
-                if tree_nodes_explored.is_multiple_of(4) {
+                let run_jump = if has_incumbent {
+                    gap == heur::GapStatus::Wide && tree_nodes_explored.is_multiple_of(16)
+                } else {
+                    tree_nodes_explored.is_multiple_of(8)
+                };
+                if run_jump {
                     out.push(if has_incumbent {
                         ledger::RuleFamily::CutoffJump
                     } else {
                         ledger::RuleFamily::FeasibilityJump
                     });
                 }
-                let run_dive = tree_nodes_explored == 0
-                    || tree_nodes_explored.is_multiple_of(8)
-                    || (!has_incumbent && tree_nodes_explored.is_multiple_of(4));
+                let run_dive = if has_incumbent {
+                    gap == heur::GapStatus::Wide && tree_nodes_explored.is_multiple_of(32)
+                } else {
+                    tree_nodes_explored == 0 || tree_nodes_explored.is_multiple_of(8)
+                };
                 if run_dive && let Some(arm) = self.bandit.select_arm(u8::MAX) {
                     out.push(ledger::RuleFamily::Dive(arm));
                 }
-                let run_lns = tree_nodes_explored > 0 && tree_nodes_explored.is_multiple_of(16);
+                let run_lns = tree_nodes_explored > 0 && tree_nodes_explored.is_multiple_of(32);
                 let lns_ring: &[ledger::RuleFamily] = if !run_lns {
                     &[]
                 } else if has_incumbent {
-                    &[
-                        ledger::RuleFamily::Rins,
-                        ledger::RuleFamily::Crossover,
-                        ledger::RuleFamily::Dins,
-                        ledger::RuleFamily::LocalBranching,
-                        ledger::RuleFamily::Proximity,
-                    ]
+                    if has_local_inc {
+                        &[
+                            ledger::RuleFamily::Rins,
+                            ledger::RuleFamily::Crossover,
+                            ledger::RuleFamily::Dins,
+                            ledger::RuleFamily::LocalBranching,
+                            ledger::RuleFamily::Proximity,
+                        ]
+                    } else {
+                        &[]
+                    }
                 } else if has_lp {
                     &[ledger::RuleFamily::Rens]
                 } else {
@@ -652,6 +717,7 @@ fn run_with_shared_structures(
     pool: &ledger::CandidatePool,
     st: &structure::Structure,
     input: heur::HeurRunInput<'_>,
+    warm_basis: Option<&basis::BasisState>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -676,7 +742,7 @@ fn run_with_shared_structures(
             None => heur::HeurOutcome::NoCandidate,
         }
     } else {
-        adapter.run_with_shared(st, pool, input, cancel, clock)?
+        adapter.run_with_basis(st, pool, input, warm_basis, cancel, clock)?
     };
 
     Ok(match outcome {
@@ -801,5 +867,75 @@ mod tests {
             )
             .expect("polish ok");
         assert!(suite.pool.best().is_some());
+    }
+
+    #[test]
+    fn pre_lp_ignores_wide_gap_while_tree_suppresses_empty_local_rens() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..5).map(|_| b.add_binary().expect("bin")).collect();
+        b.add_linear(
+            vars.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        let obj: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+            .collect();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let rel = space::Relaxed::new(vec![0.4, 0.4, 0.4, 0.4, 0.4]);
+
+        // PreLp carries GapStatus::Wide from callers when checking incumbents, yet must run when
+        // the suite has no local incumbent.
+        let m = metrics::Metrics::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let pre = suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::PreLp,
+                    model: &km,
+                    relaxation: None,
+                    structure: None,
+                    gap: heur::GapStatus::Wide,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: &m,
+                    stage_budget_sub_ticks: None,
+                    cancel: None,
+                    selected_rules: None,
+                },
+                &mut clk,
+            )
+            .expect("pre_lp wide gap ok");
+        assert!(!pre.is_empty());
+
+        // Tree with GapStatus::Wide and empty local pool treats incumbent as present globally and
+        // avoids launching Rens LNS sub-MIPs on an unseeded worker pool.
+        let tree_with_gap = suite.select_rules_for_stage(
+            heur::ExecutionStage::Tree,
+            true,
+            false,
+            heur::GapStatus::Wide,
+            true,
+            32,
+        );
+        assert!(!tree_with_gap.contains(&heur::ledger::RuleFamily::Rens));
+        assert!(rel.width() == 5);
     }
 }

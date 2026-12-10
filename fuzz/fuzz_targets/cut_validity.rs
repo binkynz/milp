@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use milp_testkit::fuzz;
+use milp_fuzz::harness;
 
 fn byte_at(data: &[u8], idx: usize, fallback: u8) -> u8 {
     data.get(idx).copied().unwrap_or(fallback)
@@ -91,11 +91,11 @@ fn encode_outflow_vub_case(data: &[u8]) -> Vec<u8> {
 }
 
 fuzz_target!(|data: &[u8]| {
-    if let Err(err) = fuzz::check_cut_validity(data) {
+    if let Err(err) = harness::check_cut_validity(data) {
         panic!("{err}");
     }
     let outflow_case = encode_outflow_vub_case(data);
-    if let Err(err) = fuzz::check_cut_validity(&outflow_case) {
+    if let Err(err) = harness::check_cut_validity(&outflow_case) {
         panic!("{err}");
     }
 });

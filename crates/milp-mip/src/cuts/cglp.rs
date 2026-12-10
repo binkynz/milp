@@ -104,7 +104,7 @@ pub fn separate(
     }
 
     let max_disj = env.control.settings.cglp.max_disjunctions.as_usize();
-    let stall_limit = max_disj.max(2);
+    let stall_limit = (max_disj / 4).clamp(2, 6);
     let mut cuts = Vec::new();
     let mut seen: BTreeSet<(Vec<(column::Id, i64)>, i64)> = BTreeSet::new();
     let mut zero_streak = 0_usize;
@@ -114,17 +114,21 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        let first_grace =
-            attempted == 0 && work < env.control.budget.saturating_add(env.control.budget / 2);
-        if (!first_grace && work >= env.control.budget) || zero_streak >= stall_limit {
+        let rem_work = env.control.budget.saturating_sub(work);
+        if rem_work == 0 || zero_streak >= stall_limit {
             break;
         }
+        let _ = attempted;
         attempted = attempted.saturating_add(1);
         let sub = extract_submatrix(env, disj.col, &rows, &col_to_rows, &mut work);
         if sub.rows.len() < 2 || sub.cols.len() < 2 {
             continue;
         }
-        let outcome = cglp_solve::solve_disjunction(env, disj, &sub);
+        let rem_for_lp = env.control.budget.saturating_sub(work);
+        if rem_for_lp < 64 {
+            break;
+        }
+        let outcome = cglp_solve::solve_disjunction(env, disj, &sub, rem_for_lp);
         work = work.saturating_add(outcome.work);
         if outcome.status == separate::SeparationStatus::Cancelled {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -150,6 +154,7 @@ fn collect_active_rows(
     let mut rows = Vec::new();
     let mut col_to_rows: BTreeMap<column::Id, Vec<usize>> = BTreeMap::new();
     let mut work = 0_u64;
+    let scan_budget = (env.control.budget / 2).max(1);
 
     for base in bases {
         if env.is_cancelled() {
@@ -160,7 +165,7 @@ fn collect_active_rows(
                 cancelled: true,
             };
         }
-        if work >= env.control.budget {
+        if work >= scan_budget {
             break;
         }
         let [(premise, 1)] = base.rows.as_slice() else {

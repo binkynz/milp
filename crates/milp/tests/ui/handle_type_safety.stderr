@@ -1,0 +1,35 @@
+error[E0308]: mismatched types
+  --> $DIR/handle_type_safety.rs:13:32
+   |
+13 |     let _bad_var: model::Var = c;
+   |                   ----------   ^ expected `Var`, found `Constraint`
+   |                   |
+   |                   expected due to this
+
+error[E0308]: mismatched types
+  --> $DIR/handle_type_safety.rs:14:38
+   |
+14 |     let _bad_level: model::LevelId = x;
+   |                     --------------   ^ expected `LevelId`, found `Var`
+   |                     |
+   |                     expected due to this
+
+error[E0308]: mismatched types
+  --> $DIR/handle_type_safety.rs:15:39
+   |
+15 |     let _bad_row: model::Constraint = l;
+   |                   -----------------   ^ expected `Constraint`, found `LevelId`
+   |                   |
+   |                   expected due to this
+
+error[E0308]: mismatched types
+  --> $DIR/handle_type_safety.rs:16:35
+   |
+16 |     let _bad_lp_mix: model::Var = lx;
+   |                      ----------   ^^ expected `milp::model::Var`, found `milp::lp::Var`
+   |                      |
+   |                      expected due to this
+
+error: aborting due to 4 previous errors
+
+For more information about this error, try `rustc --explain E0308`.

@@ -152,10 +152,6 @@ pub fn explain_linear_conflict(
             continue;
         }
         let col_spec = km.columns().get(term.column.slot())?;
-        if col_spec.integrality != column::Integrality::Integer {
-            // Only integer variables have discrete negated literals `x >= v + 1` or `x <= v - 1`.
-            continue;
-        }
         let cbox = branch_trail.box_of(term.column)?;
         let use_upper_bound = if lower_violated {
             term.coeff > 0
@@ -167,6 +163,21 @@ pub fn explain_linear_conflict(
         } else {
             (domain::Side::Lower, cbox.lower.finite()?)
         };
+        if col_spec.integrality != column::Integrality::Integer {
+            // Continuous bounds lack discrete negated literals `x >= v + 1` / `x <= v - 1`, so a
+            // continuous variable can be omitted ONLY if its active bound equals its global
+            // un-steered root model bound.
+            let root_ep = match side_used {
+                domain::Side::Lower => col_spec.lower,
+                domain::Side::Upper => col_spec.upper,
+            };
+            if root_ep != domain::Endpoint::Finite(bound_val)
+                || branch_trail.origin_of(term.column, side_used) == trail::BoxOrigin::Steered
+            {
+                return None;
+            }
+            continue;
+        }
         let neg_lit = match side_used {
             domain::Side::Upper => {
                 let next = bound_val.checked_add(1)?;
@@ -459,13 +470,21 @@ pub fn propagate_remaining_fixpoints(
 ) -> Result<bool, branch::BranchError> {
     let prop_before = clock.spent_sub_ticks();
     let entries_before_prop = st.trail.kernel().len();
-    let outcome = st.propagator.propagate(
-        st.trail.kernel_mut(),
-        &st.ctx.problems.structure,
-        st.ctx.objective.active_level,
-        Some(&st.node.tree.lineage),
-        clock,
-    );
+    let prop_cap = u64::try_from(st.ctx.problems.kernel_model.columns().len().max(256))
+        .unwrap_or(256)
+        .saturating_mul(1_024);
+    let outcome = {
+        let mut pframe = clock.push_frame_sub_ticks(prop_cap);
+        let out = st.propagator.propagate(
+            st.trail.kernel_mut(),
+            &st.ctx.problems.structure,
+            st.ctx.objective.active_level,
+            Some(&st.node.tree.lineage),
+            pframe.clock_mut(),
+        );
+        let _ = pframe.finish();
+        out
+    };
     st.trail
         .sync_propagated_entries_from(entries_before_prop, trail::BoxOrigin::Exact);
     st.metrics
@@ -518,8 +537,11 @@ pub fn propagate_remaining_fixpoints(
             None,
             clock,
         );
-        st.trail
-            .sync_propagated_entries_from(entries_before_sym, trail::BoxOrigin::Exact);
+        st.trail.sync_propagated_entries_with_taint(
+            entries_before_sym,
+            trail::BoxOrigin::Exact,
+            true,
+        );
         st.metrics
             .record_phase_elapsed(metrics::Phase::Symmetry, sym_before, clock);
         if matches!(sym_out, sym_prop::PropagationOutcome::Infeasible)
@@ -539,12 +561,17 @@ pub fn propagate_remaining_fixpoints(
     {
         let clause_before = clock.spent_sub_ticks();
         let entries_before_cl = st.trail.kernel().len();
-        let c_out = clauses.propagate(
-            st.trail.kernel_mut(),
-            st.ctx.objective.active_level,
-            Some(&st.node.tree.lineage),
-            clock,
-        );
+        let c_out = {
+            let mut cframe = clock.push_frame_sub_ticks(prop_cap);
+            let out = clauses.propagate(
+                st.trail.kernel_mut(),
+                st.ctx.objective.active_level,
+                Some(&st.node.tree.lineage),
+                cframe.clock_mut(),
+            );
+            let _ = cframe.finish();
+            out
+        };
         st.trail
             .sync_propagated_entries_from(entries_before_cl, trail::BoxOrigin::Exact);
         st.metrics
@@ -637,5 +664,94 @@ mod tests {
         assert!(!tainted);
         // Should derive x0 <= 0 OR x1 <= 0 OR x2 <= 0.
         assert_eq!(lits.len(), 3);
+    }
+
+    #[test]
+    fn continuous_tightened_column_aborts_linear_conflict_clause_learning() {
+        let mut mb = builder::Builder::new();
+        let c1 = mb.add_continuous(0, 100).unwrap();
+        let c2 = mb.add_continuous(0, 100).unwrap();
+        let b = mb.add_binary().unwrap();
+        // c1 - c2 + 60 b <= 44
+        mb.add_linear_domain(
+            vec![(c1, 1), (c2, -1), (b, 60)],
+            domain::Range::AtMost(44),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(b, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let mut tr = trail::BranchTrail::from_model(&km, prob.validity());
+        // Tighten c1 >= 39 and c2 <= 54 and decide b = 1 -> min activity 39 - 54 + 60 = 45 > 44.
+        let _ = tr
+            .push_decision(kernel_trail::Literal::lower(b, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let _ = tr
+            .tighten(
+                c1,
+                domain::Side::Lower,
+                39,
+                kernel_trail::TrailReason::Constraint {
+                    id: constraint::Id::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+        let _ = tr
+            .tighten(
+                c2,
+                domain::Side::Upper,
+                54,
+                kernel_trail::TrailReason::Constraint {
+                    id: constraint::Id::new(0),
+                },
+                trail::BoxOrigin::Exact,
+                false,
+            )
+            .unwrap();
+
+        assert!(
+            explain::explain_linear_conflict(&km, &tr, 0).is_none(),
+            "must NOT omit tightened continuous bounds and emit false unit [b <= 0]"
+        );
+
+        // When c1 remains at its global root lower bound 0 and c2 keeps global upper bound 100,
+        // wait: if row had c1 - c2 + 60 b <= 44, c1 >= 0 & c2 <= 54 wouldn't trigger unless c1=0,c2=0;
+        // check c1=0 (root), c2<=0 (tightened? no, let's test unmodified root continuous var!):
+        let mut mb2 = builder::Builder::new();
+        let rc = mb2.add_continuous(10, 20).unwrap();
+        let rb = mb2.add_binary().unwrap();
+        // rc + 10 rb <= 15 (violated iff rb = 1 since root rc >= 10 holds globally)
+        mb2.add_linear_domain(
+            vec![(rc, 1), (rb, 10)],
+            domain::Range::AtMost(15),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb2.add_level(
+            objective::Sense::Minimize,
+            vec![(rb, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob2 = mb2.build().unwrap();
+        let km2 = model::Model::from_problem(&prob2).unwrap();
+        let mut tr2 = trail::BranchTrail::from_model(&km2, prob2.validity());
+        let _ = tr2
+            .push_decision(kernel_trail::Literal::lower(rb, 1), trail::BoxOrigin::Exact)
+            .unwrap();
+        let (lits2, _) =
+            explain::explain_linear_conflict(&km2, &tr2, 0).expect("root continuous ok");
+        assert_eq!(lits2, vec![kernel_trail::Literal::upper(rb, 0)]);
     }
 }

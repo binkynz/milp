@@ -1,9 +1,18 @@
 //! Proof certification status, independent VIPR 1.0 verification, and artifact export.
-//!
-//! Certified solves requested through [`crate::model::BuiltModel::solve_certified`] record proof
-//! derivation status for every level. When feature `vipr` is enabled, proofs can be exported as
-//! VIPR 1.0 files via [`Certificate::write_vipr`] / [`Certificate::write_dir`] and verified in
-//! exact rational arithmetic via [`verify_vipr`] or [`verify_vipr_str`].
+#![cfg_attr(
+    feature = "vipr",
+    doc = "\n\nCertified solves requested through [`crate::model::BuiltModel::solve_certified`] record proof \
+derivation status for every level. Proofs can be exported as VIPR 1.0 files via \
+[`Certificate::write_vipr`] / [`Certificate::write_dir`] and verified in exact rational \
+arithmetic via [`verify_vipr`] or [`verify_vipr_str`]."
+)]
+#![cfg_attr(
+    not(feature = "vipr"),
+    doc = "\n\nCertified solves requested through [`crate::model::BuiltModel::solve_certified`] record proof \
+derivation status for every level. When feature `vipr` is enabled, proofs can be exported as \
+VIPR 1.0 files via `Certificate::write_vipr` / `Certificate::write_dir` and verified in \
+exact rational arithmetic via `verify_vipr` or `verify_vipr_str`."
+)]
 
 use std::fmt;
 #[cfg(feature = "vipr")]

@@ -83,13 +83,24 @@ pub fn run_lock_fixing(
         .first()
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    match prop.propagate(&mut base_trail, st, level_id, None, clock) {
-        propagation::PropagateOutcome::Consistent { .. } => {}
-        propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => {
-            return Ok(LockFixingOutcome::Unsolved);
+    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
+        .unwrap_or(512)
+        .saturating_mul(2_048);
+    let initial_prop_ok = {
+        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
+        let out = prop.propagate(&mut base_trail, st, level_id, None, pframe.clock_mut());
+        let _ = pframe.finish();
+        match out {
+            propagation::PropagateOutcome::Consistent { .. } => true,
+            propagation::PropagateOutcome::BudgetExpired { .. } => {
+                base_trail = trail::Trail::from_model(km);
+                false
+            }
+            propagation::PropagateOutcome::Conflict { .. } => {
+                return Ok(LockFixingOutcome::Unsolved);
+            }
         }
-    }
+    };
 
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut best_partial: Option<(usize, Vec<i64>)> = None;
@@ -130,7 +141,7 @@ pub fn run_lock_fixing(
             .unwrap_or(512)
             .saturating_mul(1_024);
         let mut prop_spent_sub_ticks = 0_u64;
-        let mut prop_active = true;
+        let mut prop_active = initial_prop_ok;
         clock.record(
             clock::CounterFamily::Polish,
             u64::try_from(ranked.len().div_ceil(16).max(1)).unwrap_or(1),
