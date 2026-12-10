@@ -10,12 +10,15 @@ use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool, round};
-use crate::heur::{self, suite};
+use crate::heur::{self, ledger, suite};
 use crate::kernel::{conflict, metrics};
 use crate::lp_bridge::session;
 use crate::policy;
 use crate::search;
 use crate::search::epoch;
+
+const MAX_LOCAL_NODES_WITH_INC: usize = 12;
+const MAX_LOCAL_NODES_PRE_INC: usize = 5;
 
 /// Output produced by one worker task execution within a barrier epoch.
 pub(crate) struct WorkerTaskResult {
@@ -38,6 +41,13 @@ pub(crate) struct WorkerSlot {
     pub(crate) heur_suite: suite::HeurSuite,
     pub(crate) worker_cuts: Vec<pool::WorkerCutRecord>,
     pub(crate) synced_cuts_rev: u64,
+    pub(crate) local_clauses: conflict::ConflictStore,
+    pub(crate) synced_clauses_rev: u64,
+    pub(crate) local_pool: pool::CutPool,
+    pub(crate) synced_local_pool_rev: u64,
+    pub(crate) synced_pseudocost_rev: u64,
+    pub(crate) synced_incumbent_rev: u64,
+    pub(crate) synced_heur_rev: u64,
 }
 
 impl WorkerSlot {
@@ -52,12 +62,23 @@ impl WorkerSlot {
         let state =
             worker::WorkerState::from_context(ctx, *mip_policy, worker_id, seed, epoch_gen)?;
         let heur_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+        let local_clauses = conflict::ConflictStore::from_policy(&mip_policy.kernel);
+        let local_pool = pool::CutPool::with_capacity(
+            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+        );
 
         Ok(Self {
             state,
             heur_suite,
             worker_cuts: Vec::new(),
             synced_cuts_rev: 0,
+            local_clauses,
+            synced_clauses_rev: 0,
+            local_pool,
+            synced_local_pool_rev: 0,
+            synced_pseudocost_rev: 0,
+            synced_incumbent_rev: 0,
+            synced_heur_rev: 0,
         })
     }
 }
@@ -69,10 +90,17 @@ pub(crate) struct EpochSharedView {
     pub(crate) shared_pool: Arc<pool::CutPool>,
     pub(crate) pool_rev: u64,
     pub(crate) shared_clauses: Arc<conflict::ConflictStore>,
+    pub(crate) clauses_rev: u64,
+    pub(crate) shared_pseudocosts: Arc<branch::PseudocostTable>,
+    pub(crate) pseudocost_rev: u64,
     pub(crate) global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
     pub(crate) incumbent_bound: Option<number::Rational>,
+    pub(crate) incumbent_kernel_cand: Option<Arc<heur::PrimalCandidate>>,
+    pub(crate) incumbent_rev: u64,
     pub(crate) incumbent_rank: Option<space::Rank>,
     pub(crate) held_limits: Arc<Vec<number::Rational>>,
+    pub(crate) heur_ledger: Arc<heur::HeuristicLedger>,
+    pub(crate) heur_ledger_rev: u64,
     pub(crate) topology: worker::ExecutionTopology,
     pub(crate) root_primals: Option<Arc<Vec<f64>>>,
     pub(crate) nodes_explored: u64,
@@ -84,7 +112,7 @@ pub(crate) struct EpochSharedView {
 }
 
 /// Executes a single worker's epoch assignment cleanly under `DetClock::push_frame_sub_ticks`,
-/// synchronizing generation-stamped cuts, delta learned clauses, and metered tree heuristics.
+/// synchronizing generation-stamped cuts, learned clauses, pseudocosts, and metered tree heuristics.
 pub(crate) fn execute_worker_assignment(
     slot: &mut WorkerSlot,
     assignment: &epoch::WorkerEpochAssignment,
@@ -109,6 +137,7 @@ pub(crate) fn execute_worker_assignment(
     let mut last_primals = None;
 
     sync_worker_pool_cuts(slot, view)?;
+    sync_worker_epoch_state(slot, view);
 
     let active_node_id = assignment.node.as_ref().map(|n| n.id);
     #[cfg(feature = "vipr")]
@@ -121,151 +150,223 @@ pub(crate) fn execute_worker_assignment(
 
     match assignment.kind {
         search::EpochTaskKind::NodeBatch | search::EpochTaskKind::StrongBranchProbe => {
-            if let Some(mut node) = assignment.node.clone() {
-                let mut local_clauses = (*view.shared_clauses).clone();
-                let tree_cuts_switch = if assignment.apply_tree_cuts
-                    && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-                {
-                    policy::Switch::On
+            if let Some(root_node) = assignment.node.clone() {
+                let use_batch = matches!(view.topology, worker::ExecutionTopology::Parallel)
+                    && assignment.kind == search::EpochTaskKind::NodeBatch
+                    && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr;
+                let max_local_nodes = if !use_batch {
+                    1
+                } else if view.incumbent_bound.is_some() {
+                    MAX_LOCAL_NODES_WITH_INC
                 } else {
-                    policy::Switch::Off
+                    MAX_LOCAL_NODES_PRE_INC
                 };
-                let spec = worker::NodeRunSpec {
-                    ctx: &view.ctx,
-                    global_fixings: view.global_fixings.as_slice(),
-                    incumbent_bound: view.incumbent_bound.as_ref(),
-                    incumbent_rank: view.incumbent_rank.as_ref(),
-                    held_limits: view.held_limits.as_slice(),
-                    topology: view.topology,
-                    tree_cuts_enabled: tree_cuts_switch,
-                };
-                let mut local_pool = (*view.shared_pool).clone();
-                let mut tables = worker::NodeStepTables {
-                    clauses: Some(&mut local_clauses),
-                    cut_pool: Some(&mut local_pool),
-                    cancel: cancel.map(clock::CancelToken::as_atomic),
-                };
+                let batch_start = slot.state.runtime.clock.spent_sub_ticks();
+                let mut local_queue = vec![root_node];
+                let mut local_nodes_run = 0_usize;
+                let mut tree_heur_ran = false;
 
-                let step_res =
-                    match worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables) {
-                        Ok(res) => res,
-                        Err(branch::BranchError::Stopped { .. }) => {
-                            paused_task = Some(epoch::PausedNodeRecord {
-                                task: store::PausedTask::new(
-                                    worker_id,
-                                    node.id,
-                                    node.bound.lower.clone(),
-                                    node.tree.depth,
-                                    node.tree.generation,
-                                    store::PausedTaskKind::NodeLp,
-                                ),
-                                node,
-                            });
-                            let epoch_delta = slot.state.flush_epoch_output();
-                            let clock_delta = slot.state.runtime.clock.take_delta();
-                            return Ok(WorkerTaskResult {
-                                worker_id,
-                                epoch_delta,
-                                spawned,
-                                paused_task,
-                                candidates,
-                                separated_cuts,
-                                heur_ledger,
-                                last_primals,
-                                clock_delta,
-                                #[cfg(feature = "vipr")]
-                                vipr_fragment: vipr_frag.map(stitch::FragmentBuilder::finish),
-                            });
+                while let Some(mut node) = local_queue.pop() {
+                    let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
+                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                        && node.tree.depth <= view.mip_policy.cuts.node_max_depth.get()
+                        && if local_nodes_run == 0 {
+                            assignment.apply_tree_cuts
+                        } else {
+                            let mut combined = view.metrics.clone();
+                            combined.merge_delta(&slot.state.pending.metrics);
+                            epoch::tree_cuts_budget_allows(&combined, &view.mip_policy.cuts)
+                        };
+                    let tree_cuts_switch = if cuts_on_node {
+                        if slot.synced_local_pool_rev != view.pool_rev {
+                            slot.local_pool = (*view.shared_pool).clone();
+                            slot.synced_local_pool_rev = view.pool_rev;
                         }
-                        Err(err) => return Err(err.into()),
+                        policy::Switch::On
+                    } else {
+                        policy::Switch::Off
                     };
-                let is_branched = matches!(step_res.kind, worker::NodeStepKind::Branched { .. });
+                    let spec = worker::NodeRunSpec {
+                        ctx: &view.ctx,
+                        global_fixings: view.global_fixings.as_slice(),
+                        incumbent_bound: view.incumbent_bound.as_ref(),
+                        incumbent_rank: view.incumbent_rank.as_ref(),
+                        held_limits: view.held_limits.as_slice(),
+                        topology: view.topology,
+                        tree_cuts_enabled: tree_cuts_switch,
+                        metrics: Some(&view.metrics),
+                    };
+                    let mut tables = worker::NodeStepTables {
+                        clauses: Some(&mut slot.local_clauses),
+                        cut_pool: tree_cuts_switch.is_on().then_some(&mut slot.local_pool),
+                        cancel: cancel.map(clock::CancelToken::as_atomic),
+                    };
 
-                if !step_res.emitted_cuts.is_empty() {
-                    separated_cuts.extend(step_res.emitted_cuts);
-                }
-                if step_res.last_primals.is_some() {
-                    last_primals = step_res.last_primals;
-                }
+                    let step_res =
+                        match worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables)
+                        {
+                            Ok(res) => res,
+                            Err(branch::BranchError::Stopped { .. }) => {
+                                if local_nodes_run == 0 {
+                                    paused_task = Some(epoch::PausedNodeRecord {
+                                        task: store::PausedTask::new(
+                                            worker_id,
+                                            node.id,
+                                            node.bound.lower.clone(),
+                                            node.tree.depth,
+                                            node.tree.generation,
+                                            store::PausedTaskKind::NodeLp,
+                                        ),
+                                        node,
+                                    });
+                                } else {
+                                    local_queue.push(node);
+                                }
+                                break;
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
+                    local_nodes_run = local_nodes_run.saturating_add(1);
+                    let is_branched =
+                        matches!(step_res.kind, worker::NodeStepKind::Branched { .. });
 
-                match step_res.kind {
-                    worker::NodeStepKind::IntegralAccepted {
-                        incumbent,
-                        children,
-                    } => {
-                        if let Some(rec) = incumbent_from_eval_candidate(
-                            &view.ctx,
-                            &incumbent.candidate,
-                            heur::CandidateSource::Rounding,
-                            policy::HeuristicSlot::GLOBAL,
-                            view.nodes_explored,
-                            view.level_sub_ticks_at_epoch_start,
-                        ) {
-                            candidates.push(rec);
+                    if !step_res.emitted_cuts.is_empty() {
+                        separated_cuts.extend(step_res.emitted_cuts);
+                    }
+                    if step_res.last_primals.is_some() {
+                        last_primals = step_res.last_primals;
+                    }
+
+                    let mut found_candidate = false;
+                    let mut step_paused = false;
+                    match step_res.kind {
+                        worker::NodeStepKind::IntegralAccepted {
+                            incumbent,
+                            children,
+                        } => {
+                            if let Some(rec) = incumbent_from_eval_candidate(
+                                &view.ctx,
+                                &incumbent.candidate,
+                                heur::CandidateSource::Rounding,
+                                policy::HeuristicSlot::GLOBAL,
+                                view.nodes_explored,
+                                view.level_sub_ticks_at_epoch_start,
+                            ) {
+                                candidates.push(rec);
+                                found_candidate = true;
+                            }
+                            for child in children.into_iter().rev() {
+                                local_queue.push(child);
+                            }
                         }
-                        spawned.extend(children);
+                        worker::NodeStepKind::LazyReenqueue { child } => {
+                            local_queue.push(child);
+                        }
+                        worker::NodeStepKind::Branched { children, .. } => {
+                            for child in children.into_iter().rev() {
+                                local_queue.push(child);
+                            }
+                        }
+                        worker::NodeStepKind::Paused { task, updated_node } => {
+                            step_paused = true;
+                            if local_nodes_run == 1 {
+                                paused_task = Some(epoch::PausedNodeRecord {
+                                    task,
+                                    node: updated_node,
+                                });
+                            } else {
+                                local_queue.push(updated_node);
+                            }
+                        }
+                        worker::NodeStepKind::DomainCrossed
+                        | worker::NodeStepKind::Narrowed
+                        | worker::NodeStepKind::ClosedInfeasible
+                        | worker::NodeStepKind::ClosedCutoff
+                        | worker::NodeStepKind::ClosedDominated
+                        | worker::NodeStepKind::IntegralRejected => {}
                     }
-                    worker::NodeStepKind::LazyReenqueue { child } => {
-                        spawned.push(child);
-                    }
-                    worker::NodeStepKind::Branched { children, .. } => {
-                        spawned.extend(children);
-                    }
-                    worker::NodeStepKind::Paused { task, updated_node } => {
-                        paused_task = Some(epoch::PausedNodeRecord {
-                            task,
-                            node: updated_node,
-                        });
-                    }
-                    worker::NodeStepKind::DomainCrossed
-                    | worker::NodeStepKind::Narrowed
-                    | worker::NodeStepKind::ClosedInfeasible
-                    | worker::NodeStepKind::ClosedCutoff
-                    | worker::NodeStepKind::ClosedDominated
-                    | worker::NodeStepKind::IntegralRejected => {}
-                }
 
-                // Execute lightweight metered tree heuristic pass on branched nodes when enabled.
-                if assignment.kind == search::EpochTaskKind::NodeBatch
-                    && is_branched
-                    && paused_task.is_none()
-                    && view.mip_policy.heur.enabled.is_on()
-                    && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-                {
-                    let tree_budget = (assignment.work_cap_sub_ticks / 8).max(256);
-                    let mut out = run_tree_heur_pass(
-                        slot,
-                        view,
-                        last_primals.as_deref(),
-                        node.tree.depth,
-                        tree_budget,
-                        cancel,
-                    )?;
-                    heur_ledger.merge_barrier_delta(&out.ledger);
-                    candidates.append(&mut out.candidates);
-                }
+                    if !tree_heur_ran
+                        && let Some(heur_slot) = assignment.tree_heur
+                        && is_branched
+                        && !step_paused
+                        && view.mip_policy.heur.enabled.is_on()
+                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                    {
+                        tree_heur_ran = true;
+                        let tree_budget =
+                            if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
+                                view.mip_policy
+                                    .heur
+                                    .submip
+                                    .submip_work_cap
+                                    .sub_ticks()
+                                    .min(assignment.work_cap_sub_ticks.saturating_mul(8))
+                            } else {
+                                assignment
+                                    .work_cap_sub_ticks
+                                    .saturating_mul(2)
+                                    .max(clock::DetClock::work_units_to_sub_ticks(16_384))
+                            };
+                        let mut out = run_tree_heur_pass(
+                            slot,
+                            view,
+                            heur_slot,
+                            last_primals.as_deref(),
+                            node.tree.depth,
+                            tree_budget,
+                            cancel,
+                        )?;
+                        heur_ledger.merge_barrier_delta(&out.ledger);
+                        candidates.append(&mut out.candidates);
+                    }
 
-                #[cfg(feature = "vipr")]
-                if let Some(ref mut frag) = vipr_frag
-                    && paused_task.is_none()
-                {
-                    record_node_step_vipr(
-                        frag,
-                        &view.ctx,
-                        &view.mip_policy,
-                        &node,
-                        &spawned,
-                        &mut slot.state.runtime.clock,
-                    )?;
+                    #[cfg(feature = "vipr")]
+                    if let Some(ref mut frag) = vipr_frag
+                        && paused_task.is_none()
+                    {
+                        record_node_step_vipr(
+                            frag,
+                            &view.ctx,
+                            &view.mip_policy,
+                            &node,
+                            &local_queue,
+                            &mut slot.state.runtime.clock,
+                        )?;
+                    }
+
+                    if !use_batch
+                        || found_candidate
+                        || step_paused
+                        || local_nodes_run >= max_local_nodes
+                        || slot
+                            .state
+                            .runtime
+                            .clock
+                            .spent_sub_ticks()
+                            .saturating_sub(batch_start)
+                            >= assignment.work_cap_sub_ticks
+                        || clock::CancelToken::any_cancelled(cancel)
+                    {
+                        break;
+                    }
                 }
+                spawned.extend(local_queue);
             }
         }
-        search::EpochTaskKind::HeuristicSlot(_heur_slot) => {
+        search::EpochTaskKind::HeuristicSlot(heur_slot) => {
             if view.mip_policy.heur.enabled.is_on()
                 && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
             {
-                let mut out =
-                    run_tree_heur_pass(slot, view, None, 0, assignment.work_cap_sub_ticks, cancel)?;
+                let mut out = run_tree_heur_pass(
+                    slot,
+                    view,
+                    heur_slot,
+                    None,
+                    0,
+                    assignment.work_cap_sub_ticks,
+                    cancel,
+                )?;
                 heur_ledger.merge_barrier_delta(&out.ledger);
                 candidates.append(&mut out.candidates);
             }
@@ -295,9 +396,34 @@ struct TreeHeurOutput {
     candidates: Vec<search::IncumbentRecord>,
 }
 
+fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
+    if slot.synced_clauses_rev != view.clauses_rev {
+        slot.local_clauses = (*view.shared_clauses).clone();
+        slot.synced_clauses_rev = view.clauses_rev;
+    }
+    if slot.synced_pseudocost_rev != view.pseudocost_rev {
+        *slot.state.policies.branch_selector.table_mut() = (*view.shared_pseudocosts).clone();
+        slot.synced_pseudocost_rev = view.pseudocost_rev;
+    }
+    if slot.synced_incumbent_rev != view.incumbent_rev {
+        if let Some(ref cand) = view.incumbent_kernel_cand {
+            let _ = slot
+                .heur_suite
+                .pool
+                .insert(&view.ctx.problems.kernel_model, (**cand).clone());
+        }
+        slot.synced_incumbent_rev = view.incumbent_rev;
+    }
+    if slot.synced_heur_rev != view.heur_ledger_rev {
+        slot.heur_suite.ledger = *view.heur_ledger;
+        slot.synced_heur_rev = view.heur_ledger_rev;
+    }
+}
+
 fn run_tree_heur_pass(
     slot: &mut WorkerSlot,
     view: &EpochSharedView,
+    heur_slot: policy::HeuristicSlot,
     node_primals: Option<&[f64]>,
     depth: u32,
     budget_sub_ticks: u64,
@@ -320,6 +446,8 @@ fn run_tree_heur_pass(
         (Some(_), _) => heur::GapStatus::Nominal,
     };
 
+    let selected_rule = ledger::rule_for_slot(heur_slot);
+    let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
     let mut h_frame = slot
         .state
@@ -337,7 +465,7 @@ fn run_tree_heur_pass(
         metrics: &view.metrics,
         stage_budget_sub_ticks: Some(budget_sub_ticks),
         cancel,
-        selected_rules: None,
+        selected_rules: selected_slice,
     };
     let cands = slot.heur_suite.run_stage(req, h_frame.clock_mut())?;
     let _ = h_frame.finish();
@@ -408,12 +536,8 @@ fn run_tree_heur_pass(
     } else {
         heur::SlotOutcome::FoundSolution
     };
-    out.ledger.record(heur::LedgerDelta::new(
-        policy::HeuristicSlot::GLOBAL,
-        spent,
-        delta_outcome,
-        0,
-    ));
+    out.ledger
+        .record(heur::LedgerDelta::new(heur_slot, spent, delta_outcome, 0));
 
     Ok(out)
 }
@@ -676,10 +800,17 @@ mod tests {
             shared_pool: pool_arc,
             pool_rev: rev,
             shared_clauses: Arc::new(conflict::ConflictStore::from_policy(&mip.kernel)),
+            clauses_rev: 1,
+            shared_pseudocosts: Arc::new(super::branch::PseudocostTable::new(1)),
+            pseudocost_rev: 1,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             incumbent_bound: None,
+            incumbent_kernel_cand: None,
+            incumbent_rev: 0,
             incumbent_rank: None,
             held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
             topology: worker::ExecutionTopology::SingleWorker,
             root_primals: None,
             nodes_explored: 0,

@@ -18,6 +18,7 @@ use crate::cuts::{cut, pool, scheduler};
 use crate::kernel::{conflict, metrics, propagation};
 use crate::lp_bridge::session;
 use crate::policy;
+use crate::symmetry::propagate as sym_prop;
 
 const MAX_FORCED_RESOLVE_PASSES: usize = 4;
 
@@ -51,6 +52,8 @@ pub struct WorkerRelaxation {
     pub lp: session::LpSession,
     /// Incremental activity/indicator/cardinality propagation engine.
     pub propagator: propagation::Propagation,
+    /// Worker-local symmetry propagator retaining orbital backoff state across nodes.
+    pub sym_prop: Option<sym_prop::SymmetryPropagator>,
 }
 
 /// Worker-local steering tables and policies owned by one worker across nodes within an epoch.
@@ -62,6 +65,8 @@ pub struct WorkerPolicies {
     pub cut_scheduler: scheduler::CutSchedulerState,
     /// Reliability / strong-branching candidate selector.
     pub branch_selector: select::ReliabilitySelector,
+    /// Worker-local conflict activity scores updated from resolved 1-UIP bumps.
+    pub conflict_scores: BTreeMap<milp_core::problem::column::Id, f64>,
 }
 
 /// Buffered worker-local discoveries queued for epoch-barrier synchronization (`learned_clauses`,
@@ -81,6 +86,8 @@ pub struct PendingWorkerOutput {
     pub emitted_cuts: Vec<cut::Cut>,
     /// Pool row references activated locally during this epoch.
     pub applied_cut_refs: Vec<row_origin::RowRef>,
+    /// Cursor of `pseudocosts.conflict_bumps` already folded into worker-local conflict scores.
+    pub conflict_bumps_synced: usize,
 }
 
 /// Immutable delta snapshot drained from a worker at an epoch barrier via [`WorkerState::flush_epoch_output`].
@@ -127,6 +134,12 @@ impl WorkerState {
         lp.activate_objective(ctx.objective.active_slot)
             .map_err(branch::BranchError::Session)?;
 
+        let trail =
+            trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let mut propagator =
+            propagation::Propagation::new_idle(Arc::clone(&ctx.problems.kernel_model));
+        propagator.sync_root_boxes_idle(trail.kernel());
+
         Ok(Self {
             runtime: WorkerRuntime {
                 worker_id,
@@ -134,17 +147,16 @@ impl WorkerState {
                 node_allocator: store::NodeAllocator::new(epoch, 1),
             },
             relaxation: WorkerRelaxation {
-                trail: trail::BranchTrail::from_model(
-                    &ctx.problems.kernel_model,
-                    ctx.objective.base_validity,
-                ),
+                trail,
                 lp,
-                propagator: propagation::Propagation::new(Arc::clone(&ctx.problems.kernel_model)),
+                propagator,
+                sym_prop: ctx.symmetry.as_deref().cloned(),
             },
             policies: WorkerPolicies {
                 mip,
                 cut_scheduler: scheduler::CutSchedulerState::new(mip.cuts.strategy),
                 branch_selector: select::ReliabilitySelector::new(seed),
+                conflict_scores: BTreeMap::new(),
             },
             pending: PendingWorkerOutput::default(),
         })
@@ -158,6 +170,7 @@ impl WorkerState {
         let mut ps_out = std::mem::take(&mut self.pending.pseudocosts);
         ps_out.merge_from(ps_sel);
         self.pending.applied_cut_refs.clear();
+        self.pending.conflict_bumps_synced = 0;
 
         WorkerEpochDelta {
             metrics: std::mem::take(&mut self.pending.metrics),
@@ -187,6 +200,8 @@ pub struct NodeRunSpec<'a> {
     pub topology: ExecutionTopology,
     /// Whether in-tree cut rounds should execute on optimal fractional relaxations.
     pub tree_cuts_enabled: policy::Switch,
+    /// Cumulative search metrics snapshot informing strong-branching reliability decisions.
+    pub metrics: Option<&'a metrics::Metrics>,
 }
 
 /// Mutable shared tables borrowed during a single [`run_node_step`] call.
@@ -280,11 +295,16 @@ pub fn run_node_step(
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
     let tr_mark = worker.relaxation.trail.mark();
+    let prop_mark = worker.relaxation.propagator.mark();
     let lp_mark = worker.relaxation.lp.mark();
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
     let res = run_node_step_inner(spec, node, worker, tables);
 
     worker.relaxation.trail.rollback_to(tr_mark);
+    worker
+        .relaxation
+        .propagator
+        .rollback_to(prop_mark, worker.relaxation.trail.kernel());
     if let Err(err) = worker.relaxation.lp.undo(lp_mark) {
         return Err(branch::BranchError::Session(err));
     }
@@ -503,6 +523,7 @@ fn build_propagate_state<'a>(
         trail: &mut relaxation.trail,
         lp: &mut relaxation.lp,
         propagator: &mut relaxation.propagator,
+        sym_prop: relaxation.sym_prop.as_mut(),
         clauses,
         metrics: &mut pending.metrics,
         pseudocosts: &mut pending.pseudocosts,
@@ -519,13 +540,22 @@ fn handle_optimal_node(
     artifacts: &mut StepArtifacts,
 ) -> Result<OptimalDisposition, branch::BranchError> {
     let (objective_approx, node_lb, primals, lp_cutoff) = view;
-    let conflict_scores = BTreeMap::new();
+    let new_bumps = worker
+        .pending
+        .pseudocosts
+        .conflict_bumps
+        .get(worker.pending.conflict_bumps_synced..)
+        .unwrap_or(&[]);
+    for &(col, bump) in new_bumps {
+        *worker.policies.conflict_scores.entry(col).or_insert(0.0) += bump;
+    }
+    worker.pending.conflict_bumps_synced = worker.pending.pseudocosts.conflict_bumps.len();
     let inference_gains = BTreeMap::new();
     let cands = eval::collect_fractional_candidates(
         &spec.ctx.problems.problem,
         &worker.relaxation.trail,
         primals,
-        &conflict_scores,
+        &worker.policies.conflict_scores,
         &inference_gains,
     );
 
@@ -604,14 +634,21 @@ fn handle_optimal_node(
     }
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
-    let metrics_snapshot = metrics::Metrics::new();
+    let default_metrics;
+    let metrics_snapshot = match spec.metrics {
+        Some(m) => m,
+        None => {
+            default_metrics = metrics::Metrics::new();
+            &default_metrics
+        }
+    };
     let sel_out = match worker.policies.branch_selector.select_with_lp(
         branch::BranchInput {
             node_id: node.id,
             depth: node.tree.depth,
             policy: &worker.policies.mip.branch,
             candidates: &cands,
-            metrics: &metrics_snapshot,
+            metrics: metrics_snapshot,
         },
         select::LpSelectContext {
             parent_obj: objective_approx,
@@ -625,6 +662,11 @@ fn handle_optimal_node(
     ) {
         Ok(outcome) => outcome,
         Err(branch::BranchError::Stopped { .. }) => {
+            worker.pending.metrics.record_phase_elapsed(
+                metrics::Phase::StrongBranching,
+                br_before,
+                &worker.runtime.clock,
+            );
             return Ok(OptimalDisposition::Finished(Box::new(
                 build_paused_step_kind(node, worker, node_lb.as_ref()),
             )));
@@ -762,6 +804,7 @@ mod tests {
             held_limits: &[],
             topology: worker::ExecutionTopology::SingleWorker,
             tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
         };
         let res = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
         let expected_obj = number::Rational::from(3_i128);
@@ -819,6 +862,7 @@ mod tests {
             held_limits: &[],
             topology: worker::ExecutionTopology::SingleWorker,
             tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
         };
         let mut artifacts = super::StepArtifacts::default();
         let disp = super::handle_optimal_node(

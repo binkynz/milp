@@ -14,7 +14,7 @@
 //! - James Ostrowski, Jeff Linderoth, Fabrizio Rossi, and Stefano Smriglio (2011).
 //!   Orbital branching. Mathematical Programming 126:147-178.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem};
 
@@ -191,6 +191,8 @@ pub struct SymmetryPropagator {
     pub orbitopes: Vec<orbitope::OrbitopalSpec>,
     /// Compiled `Omega`-lex and dynamic orbital structures.
     pub structure: factors::SymmetryStructure,
+    /// Columns appearing in any symmetry structure (for fast node-level skip when untouched).
+    active_cols: BTreeSet<problem::column::Id>,
     /// Exponential zero-yield backoff state for dynamic orbital traversal.
     pub backoff: SymmetryBackoff,
 }
@@ -205,10 +207,30 @@ impl SymmetryPropagator {
     ) -> Self {
         let orbitopes = orbitope::extract_orbitopes(problem, generators, clock);
         let structure = factors::compile_structure(problem, generators, clock);
+        let mut active_cols = BTreeSet::new();
+        for spec in &orbitopes {
+            for row in &spec.matrix {
+                for &slot in row {
+                    active_cols.insert(problem::column::Id::new(slot));
+                }
+            }
+        }
+        for lex in &structure.lex_factors {
+            for &slot in &lex.omega {
+                active_cols.insert(problem::column::Id::new(slot));
+            }
+        }
+        if let Some(group) = &structure.orbital_group {
+            for &(col, img) in &group.gen_moved_cols {
+                active_cols.insert(problem::column::Id::new(col));
+                active_cols.insert(problem::column::Id::new(img));
+            }
+        }
 
         Self {
             orbitopes,
             structure,
+            active_cols,
             backoff: SymmetryBackoff::new(),
         }
     }
@@ -343,6 +365,17 @@ impl SymmetryPropagator {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> PropagationOutcome {
+        if policy.enabled.is_off() || self.is_empty() {
+            return PropagationOutcome::Disabled;
+        }
+        if trail.depth() > 0
+            && !trail
+                .entries()
+                .iter()
+                .any(|e| self.active_cols.contains(&e.column))
+        {
+            return PropagationOutcome::SkippedGateOrCooldown;
+        }
         let n = trail.num_cols();
         let mut boxes = Vec::with_capacity(n);
         for slot in 0..n {

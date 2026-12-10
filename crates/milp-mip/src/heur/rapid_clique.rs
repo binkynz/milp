@@ -571,111 +571,182 @@ struct DfsState<'a> {
     backtracks_left: usize,
 }
 
+struct DfsFrame {
+    trail_mark: trail::TrailMark,
+    undo_mark: usize,
+    alt: Option<(usize, i64)>,
+}
+
+fn try_push_branch(
+    ctx: &DfsContext<'_>,
+    state: &mut DfsState<'_>,
+    col_idx: usize,
+    val: i64,
+    clock: &mut clock::DetClock,
+) -> Option<(trail::TrailMark, usize)> {
+    let col_spec = ctx.km.columns().get(col_idx)?;
+    let trail_mark = state.cur_trail.mark();
+    let undo_mark = state.tracker.undo_mark();
+    let side = if val == 1 {
+        domain::Side::Lower
+    } else {
+        domain::Side::Upper
+    };
+    let lit = trail::Literal {
+        column: col_spec.id,
+        side,
+        value: val,
+    };
+    if state.cur_trail.push_decision(lit) != Ok(trail::TightenOutcome::Conflict)
+        && matches!(
+            state
+                .prop
+                .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
+            propagation::PropagateOutcome::Consistent { .. }
+        )
+    {
+        return Some((trail_mark, undo_mark));
+    }
+
+    state.cur_trail.rollback_to(trail_mark);
+    state.prop.sync_from_trail(state.cur_trail);
+    state
+        .tracker
+        .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
+    state.tracker.reset_states_from_trail(state.cur_trail);
+    state.backtracks_left = state.backtracks_left.saturating_sub(1);
+
+    None
+}
+
+fn rollback_frame(state: &mut DfsState<'_>, trail_mark: trail::TrailMark, undo_mark: usize) {
+    state.cur_trail.rollback_to(trail_mark);
+    state.prop.sync_from_trail(state.cur_trail);
+    state
+        .tracker
+        .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
+    state.tracker.reset_states_from_trail(state.cur_trail);
+    state.backtracks_left = state.backtracks_left.saturating_sub(1);
+}
+
 fn dfs_clauses(
     ctx: &DfsContext<'_>,
     state: &mut DfsState<'_>,
     clock: &mut clock::DetClock,
 ) -> bool {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
-        return false;
-    }
+    let mut stack: Vec<DfsFrame> = Vec::new();
 
-    let next_cid = {
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if !state.tracker.sync_from_trail(state.cur_trail, &mut frame) {
-            let _ = frame.finish();
+    'dfs: loop {
+        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(ctx.cancel) {
             return false;
         }
-        let cid = state.tracker.next_open_clause(&mut frame);
-        let _ = frame.finish();
-        cid
-    };
 
-    let Some(cid) = next_cid else {
-        return true;
-    };
-
-    let Some(cl) = state.tracker.clauses.get(cid) else {
-        return true;
-    };
-
-    let mut branch_lits: Vec<(i64, usize, i64)> = cl
-        .lits
-        .iter()
-        .filter_map(|lit| {
-            let spec = ctx.km.columns().get(lit.col)?;
-            let cbox = state.cur_trail.box_of(spec.id)?;
-            let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
-            if lo >= hi || !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, lit.true_val) {
-                return None;
-            }
-            let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
-            let cost_score = if ctx.restart.is_multiple_of(2) {
-                obj_c.saturating_mul(lit.true_val)
+        let mut descend_pushed = false;
+        let next_cid = {
+            let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+            let synced = state.tracker.sync_from_trail(state.cur_trail, &mut frame);
+            let cid = if synced {
+                state.tracker.next_open_clause(&mut frame)
             } else {
-                -obj_c.saturating_mul(lit.true_val)
+                None
+            };
+            let _ = frame.finish();
+            if !synced {
+                None
+            } else if cid.is_none() {
+                return true;
+            } else {
+                cid
+            }
+        };
+
+        if let Some(cid) = next_cid {
+            let Some(cl) = state.tracker.clauses.get(cid) else {
+                return true;
             };
 
-            Some((cost_score, lit.col, lit.true_val))
-        })
-        .collect();
+            let mut branch_lits: Vec<(i64, usize, i64)> = cl
+                .lits
+                .iter()
+                .filter_map(|lit| {
+                    let spec = ctx.km.columns().get(lit.col)?;
+                    let cbox = state.cur_trail.box_of(spec.id)?;
+                    let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
+                    if lo >= hi
+                        || !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, lit.true_val)
+                    {
+                        return None;
+                    }
+                    let obj_c = ctx.obj_coeffs.get(lit.col).copied().unwrap_or(0);
+                    let cost_score = if ctx.restart.is_multiple_of(2) {
+                        obj_c.saturating_mul(lit.true_val)
+                    } else {
+                        -obj_c.saturating_mul(lit.true_val)
+                    };
 
-    if branch_lits.is_empty() {
-        return cl.kind == ClauseKind::Packing;
-    }
-    branch_lits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    Some((cost_score, lit.col, lit.true_val))
+                })
+                .collect();
 
-    let first = branch_lits.first().copied();
-    let second = if let Some((_, col, true_val)) = first {
-        let alt_val = if true_val == 1 { 0 } else { 1 };
-        Some((0_i64, col, alt_val))
-    } else {
-        None
-    };
+            if branch_lits.is_empty() {
+                if cl.kind == ClauseKind::Packing {
+                    return true;
+                }
+            } else {
+                branch_lits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for item in [first, second].into_iter().flatten() {
-        if state.backtracks_left == 0 || clock.is_frame_expired() {
-            return false;
+                let first = branch_lits.first().copied().map(|(_, c, v)| (c, v));
+                let second = first.map(|(col, true_val)| (col, if true_val == 1 { 0 } else { 1 }));
+
+                let candidates = [first, second];
+                for (pos, cand) in candidates.into_iter().enumerate() {
+                    let Some((col_idx, val)) = cand else {
+                        continue;
+                    };
+                    if state.backtracks_left == 0 || clock.is_frame_expired() {
+                        return false;
+                    }
+                    if let Some((trail_mark, undo_mark)) =
+                        try_push_branch(ctx, state, col_idx, val, clock)
+                    {
+                        let alt = if pos == 0 { second } else { None };
+                        stack.push(DfsFrame {
+                            trail_mark,
+                            undo_mark,
+                            alt,
+                        });
+                        descend_pushed = true;
+                        break;
+                    }
+                }
+            }
         }
-        let (_, col_idx, val) = item;
-        let Some(col_spec) = ctx.km.columns().get(col_idx) else {
-            continue;
-        };
 
-        let trail_mark = state.cur_trail.mark();
-        let undo_mark = state.tracker.undo_mark();
-        let side = if val == 1 {
-            domain::Side::Lower
-        } else {
-            domain::Side::Upper
-        };
-        let lit = trail::Literal {
-            column: col_spec.id,
-            side,
-            value: val,
-        };
-        if state.cur_trail.push_decision(lit) != Ok(trail::TightenOutcome::Conflict)
-            && matches!(
-                state
-                    .prop
-                    .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
-                propagation::PropagateOutcome::Consistent { .. }
-            )
-            && dfs_clauses(ctx, state, clock)
-        {
-            return true;
+        if descend_pushed {
+            continue 'dfs;
         }
 
-        state.cur_trail.rollback_to(trail_mark);
-        state.prop.sync_from_trail(state.cur_trail);
-        state
-            .tracker
-            .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
-        state.tracker.reset_states_from_trail(state.cur_trail);
-        state.backtracks_left = state.backtracks_left.saturating_sub(1);
-    }
+        while let Some(frame) = stack.pop() {
+            rollback_frame(state, frame.trail_mark, frame.undo_mark);
+            if let Some((alt_col, alt_val)) = frame.alt {
+                if state.backtracks_left == 0 || clock.is_frame_expired() {
+                    return false;
+                }
+                if let Some((trail_mark, undo_mark)) =
+                    try_push_branch(ctx, state, alt_col, alt_val, clock)
+                {
+                    stack.push(DfsFrame {
+                        trail_mark,
+                        undo_mark,
+                        alt: None,
+                    });
+                    continue 'dfs;
+                }
+            }
+        }
 
-    false
+        return false;
+    }
 }
 
 #[cfg(test)]

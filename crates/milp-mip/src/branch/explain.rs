@@ -409,6 +409,8 @@ pub struct PropagateNodeState<'a> {
     pub lp: &'a mut session::LpSession,
     /// Kernel propagation engine.
     pub propagator: &'a mut propagation::Propagation,
+    /// Worker-local symmetry propagator (if symmetry is enabled).
+    pub sym_prop: Option<&'a mut sym_prop::SymmetryPropagator>,
     /// Conflict clause store (if enabled).
     pub clauses: Option<&'a mut conflict::ConflictStore>,
     /// Accumulated worker metrics delta.
@@ -470,9 +472,13 @@ pub fn propagate_remaining_fixpoints(
 ) -> Result<bool, branch::BranchError> {
     let prop_before = clock.spent_sub_ticks();
     let entries_before_prop = st.trail.kernel().len();
-    let prop_cap = u64::try_from(st.ctx.problems.kernel_model.columns().len().max(256))
-        .unwrap_or(256)
-        .saturating_mul(1_024);
+    let prop_wu = if st.node.tree.depth == 0 {
+        65_536_u64
+    } else {
+        let d = u64::from(st.node.tree.depth);
+        1_024_u64.saturating_add(3_072_u64.saturating_mul(8) / d.saturating_add(8))
+    };
+    let prop_cap = clock::DetClock::work_units_to_sub_ticks(prop_wu);
     let outcome = {
         let mut pframe = clock.push_frame_sub_ticks(prop_cap);
         let out = st.propagator.propagate(
@@ -524,19 +530,23 @@ pub fn propagate_remaining_fixpoints(
 
     if !matches!(st.mip.cert.mode, policy::CertifiedMode::Vipr)
         && st.mip.symmetry.enabled.is_on()
-        && let Some(sym_arc) = &st.ctx.symmetry
+        && let Some(sym_prop_local) = st.sym_prop.as_deref_mut()
     {
-        let mut sym_prop_local = (**sym_arc).clone();
         let sym_before = clock.spent_sub_ticks();
         let entries_before_sym = st.trail.kernel().len();
-        let sym_out = sym_prop_local.propagate_trail(
-            &st.mip.symmetry,
-            st.trail.kernel_mut(),
-            &[],
-            0,
-            None,
-            clock,
-        );
+        let sym_out = {
+            let mut sframe = clock.push_frame_sub_ticks(prop_cap);
+            let out = sym_prop_local.propagate_trail(
+                &st.mip.symmetry,
+                st.trail.kernel_mut(),
+                &[],
+                0,
+                None,
+                sframe.clock_mut(),
+            );
+            let _ = sframe.finish();
+            out
+        };
         st.trail.sync_propagated_entries_with_taint(
             entries_before_sym,
             trail::BoxOrigin::Exact,

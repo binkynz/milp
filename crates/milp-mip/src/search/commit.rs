@@ -6,7 +6,7 @@ use std::sync::Arc;
 use milp_core::{check, clock, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch::{candidate, learn, pseudocost, reduced_costs, state, store};
+use crate::branch::{self, candidate, learn, pseudocost, reduced_costs, state, store};
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::cuts::pool;
@@ -20,14 +20,20 @@ use crate::search::{epoch, node_tasks};
 pub(crate) struct CoordinatorState {
     pub(crate) epoch_index: u64,
     pub(crate) pool_rev: u64,
+    pub(crate) clauses_rev: u64,
+    pub(crate) pseudocost_rev: u64,
+    pub(crate) incumbent_rev: u64,
+    pub(crate) heur_ledger_rev: u64,
     pub(crate) frontier: store::FrontierQueue,
     pub(crate) node_allocator: store::NodeAllocator,
-    pub(crate) cut_pool: pool::CutPool,
-    pub(crate) conflict_store: conflict::ConflictStore,
+    pub(crate) cut_pool: Arc<pool::CutPool>,
+    pub(crate) conflict_store: Arc<conflict::ConflictStore>,
     pub(crate) global_fixings: reduced_costs::GlobalFixingTable,
     pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
+    pub(crate) pseudocost_table: Arc<branch::PseudocostTable>,
     pub(crate) pseudocosts: pseudocost::PendingPseudocostUpdates,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) incumbent_kernel_cand: Option<Arc<heur::PrimalCandidate>>,
     pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) held_limits: Vec<number::Rational>,
     pub(crate) paused_tasks: Vec<epoch::PausedNodeRecord>,
@@ -43,18 +49,25 @@ impl CoordinatorState {
         let conflict_store = conflict::ConflictStore::from_policy(&init.mip_policy.kernel);
         let mut allocator = store::NodeAllocator::new(0, 1);
         allocator.reset_epoch(0, 1);
+        let inc_rev = u64::from(init.incumbent.is_some());
 
         Self {
             epoch_index: 0,
             pool_rev: 1,
+            clauses_rev: 1,
+            pseudocost_rev: 1,
+            incumbent_rev: inc_rev,
+            heur_ledger_rev: 1,
             frontier: init.frontier,
             node_allocator: allocator,
-            cut_pool: init.cut_pool,
-            conflict_store,
+            cut_pool: Arc::new(init.cut_pool),
+            conflict_store: Arc::new(conflict_store),
             global_fixings: init.fixings,
             orig_fixings: Vec::new(),
+            pseudocost_table: Arc::new(branch::PseudocostTable::new(0x9e37_79b9_7f4a_7c15)),
             pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             incumbent: init.incumbent,
+            incumbent_kernel_cand: init.incumbent_kernel_cand.map(Arc::new),
             best_dual_bound: init.best_dual_bound,
             held_limits: init.held_limits,
             paused_tasks: Vec::new(),
@@ -73,6 +86,7 @@ pub(crate) struct CoordinatorInit {
     pub(crate) cut_pool: pool::CutPool,
     pub(crate) fixings: reduced_costs::GlobalFixingTable,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) incumbent_kernel_cand: Option<heur::PrimalCandidate>,
     pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) held_limits: Vec<number::Rational>,
     pub(crate) root_primals: Option<Vec<f64>>,
@@ -114,14 +128,19 @@ pub(crate) fn commit_barrier_epoch(
 
     let mut clk_deltas = Vec::with_capacity(results.len());
     let mut learned_clauses_batch = Vec::new();
-    let mut new_cuts = false;
+    let mut separated_cuts_batch = Vec::new();
+    let mut ps_updated = false;
+    let mut ledger_updated = false;
     #[cfg(feature = "vipr")]
     let mut fragments = Vec::new();
 
     for res in results {
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
-        targets.heur_ledger.merge_barrier_delta(&res.heur_ledger);
+        if res.heur_ledger.global().calls > 0 || res.heur_ledger.global().work_spent_sub_ticks > 0 {
+            targets.heur_ledger.merge_barrier_delta(&res.heur_ledger);
+            ledger_updated = true;
+        }
 
         if res.last_primals.is_some() {
             coord.last_primals = res.last_primals;
@@ -142,6 +161,8 @@ pub(crate) fn commit_barrier_epoch(
                         objective: cand.point.objective.clone(),
                         source: cand.point.source,
                     });
+                coord.incumbent_kernel_cand = crush_incumbent_for_pool(ctx, &cand).map(Arc::new);
+                coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
                 coord.incumbent = Some(cand);
                 coord.frontier.set_incumbent_present(policy::Switch::On);
             }
@@ -166,12 +187,22 @@ pub(crate) fn commit_barrier_epoch(
                 .global_fixings
                 .merge_fixings(&res.epoch_delta.global_fixings);
         }
+        if !res.epoch_delta.pseudocosts.observations.is_empty()
+            || !res.epoch_delta.pseudocosts.sb_rounds.is_empty()
+            || res.epoch_delta.pseudocosts.cooldown_steps > 0
+        {
+            let mut batch = res.epoch_delta.pseudocosts.clone();
+            batch.flush_into(
+                Arc::make_mut(&mut coord.pseudocost_table),
+                mip_policy.branch.scoring,
+                mip_policy.branch.sb_backoff,
+            );
+            ps_updated = true;
+        }
         coord.pseudocosts.merge_from(res.epoch_delta.pseudocosts);
 
-        for c in res.separated_cuts {
-            if coord.cut_pool.insert(c).is_some() {
-                new_cuts = true;
-            }
+        if !res.separated_cuts.is_empty() {
+            separated_cuts_batch.extend(res.separated_cuts);
         }
 
         #[cfg(feature = "vipr")]
@@ -180,31 +211,47 @@ pub(crate) fn commit_barrier_epoch(
         }
     }
 
+    if ps_updated {
+        coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
+    }
+    if ledger_updated {
+        coord.heur_ledger_rev = coord.heur_ledger_rev.saturating_add(1);
+    }
+
     targets.global_clock.merge_deltas(clk_deltas);
 
     if !learned_clauses_batch.is_empty() {
         let mut dummy_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         learn::ConflictAnalyzer::apply_epoch_clauses(
-            &mut coord.conflict_store,
+            Arc::make_mut(&mut coord.conflict_store),
             &learned_clauses_batch,
             ctx.objective.active_level,
             None,
             &mut dummy_clk,
         );
+        coord.clauses_rev = coord.clauses_rev.saturating_add(1);
         let d = dummy_clk.take_delta();
         targets.global_clock.merge_deltas([d]);
     }
 
-    if new_cuts {
-        let max_age = mip_policy.cuts.stagnation_rounds.get().saturating_mul(4);
-        let _purged = coord.cut_pool.age_and_purge(max_age, |_| true);
-        let excess = coord
-            .cut_pool
-            .len()
-            .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
-        let _trimmed = coord.cut_pool.purge_oldest(excess);
-        coord.pool_rev = coord.pool_rev.saturating_add(1);
+    if !separated_cuts_batch.is_empty() {
+        let pool_mut = Arc::make_mut(&mut coord.cut_pool);
+        let mut inserted_any = false;
+        for c in separated_cuts_batch {
+            if pool_mut.insert(c).is_some() {
+                inserted_any = true;
+            }
+        }
+        if inserted_any {
+            let max_age = mip_policy.cuts.stagnation_rounds.get().saturating_mul(4);
+            let _purged = pool_mut.age_and_purge(max_age, |_| true);
+            let excess = pool_mut
+                .len()
+                .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
+            let _trimmed = pool_mut.purge_oldest(excess);
+            coord.pool_rev = coord.pool_rev.saturating_add(1);
+        }
     }
 
     let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
@@ -258,6 +305,24 @@ pub(crate) fn commit_barrier_epoch(
     Ok(CommitSummary {
         incumbent_improved,
         dual_bound_improved,
+    })
+}
+
+pub(crate) fn crush_incumbent_for_pool(
+    ctx: &state::LevelContext,
+    inc: &search::IncumbentRecord,
+) -> Option<heur::PrimalCandidate> {
+    let values = ctx
+        .problems
+        .postsolve
+        .crush_rational(&inc.point.values)
+        .ok()?;
+
+    Some(heur::PrimalCandidate {
+        values,
+        objective: inc.point.objective.clone(),
+        source: inc.point.source,
+        slot: inc.point.slot,
     })
 }
 

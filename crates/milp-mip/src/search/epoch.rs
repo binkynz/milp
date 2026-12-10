@@ -22,6 +22,7 @@ pub(crate) struct WorkerEpochAssignment {
     pub(crate) worker_id: clock::WorkerId,
     pub(crate) kind: search::EpochTaskKind,
     pub(crate) node: Option<store::StoredNode>,
+    pub(crate) tree_heur: Option<policy::HeuristicSlot>,
     pub(crate) apply_tree_cuts: bool,
     pub(crate) work_cap_sub_ticks: u64,
 }
@@ -43,6 +44,23 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) search_metrics: &'a metrics::Metrics,
     pub(crate) heur_ledger: &'a heur::HeuristicLedger,
     pub(crate) mip_policy: &'a policy::MipPolicy,
+}
+
+pub(crate) fn tree_cuts_budget_allows(
+    search_metrics: &metrics::Metrics,
+    cuts_policy: &policy::CutsPolicy,
+) -> bool {
+    let nodes = search_metrics.nodes_processed();
+    if nodes < 8 {
+        return false;
+    }
+    let tree_cuts_sub = search_metrics.phase_sub_ticks(metrics::Phase::TreeCuts);
+    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let lp_floor = clock::DetClock::work_units_to_sub_ticks(16_384);
+    let work_floor = clock::DetClock::work_units_to_sub_ticks(16_384);
+    let _ = cuts_policy;
+
+    tree_cuts_sub <= (node_lp_sub.max(lp_floor) / 8).saturating_add(work_floor)
 }
 
 /// Plans one epoch purely from deterministic coordinator state (`FrontierQueue`, `PausedTasks`,
@@ -68,7 +86,8 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 
     let cuts_enabled_in_tree = input.mip_policy.cuts.enabled.is_on()
         && input.mip_policy.cuts.node_rounds.get() > 0
-        && input.mip_policy.cuts.node_max_depth.get() > 0;
+        && input.mip_policy.cuts.node_max_depth.get() > 0
+        && tree_cuts_budget_allows(input.search_metrics, &input.mip_policy.cuts);
 
     let due_heur_slot = if input.mip_policy.heur.enabled.is_on()
         && input.mip_policy.cert.mode != policy::CertifiedMode::Vipr
@@ -103,12 +122,12 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
         {
             let paused = input.paused_tasks.remove(pos);
             let apply_cuts = cuts_enabled_in_tree
-                && paused.node.tree.depth <= input.mip_policy.cuts.node_max_depth.get()
-                && w == 0;
+                && paused.node.tree.depth <= input.mip_policy.cuts.node_max_depth.get();
             assignments.push(WorkerEpochAssignment {
                 worker_id: wid,
                 kind: search::EpochTaskKind::NodeBatch,
                 node: Some(paused.node),
+                tree_heur: None,
                 apply_tree_cuts: apply_cuts,
                 work_cap_sub_ticks: epoch_budget,
             });
@@ -126,6 +145,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
                 worker_id: wid,
                 kind: search::EpochTaskKind::HeuristicSlot(slot),
                 node: None,
+                tree_heur: Some(slot),
                 apply_tree_cuts: false,
                 work_cap_sub_ticks: epoch_budget,
             });
@@ -135,17 +155,24 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
         if let Some(node) = input.frontier.pop_next() {
             let apply_cuts = cuts_enabled_in_tree
-                && node.tree.depth <= input.mip_policy.cuts.node_max_depth.get()
-                && w == 0;
+                && node.tree.depth <= input.mip_policy.cuts.node_max_depth.get();
             let task_kind = if workers > 1 && input.frontier.is_empty() && node.tree.depth < 2 {
                 search::EpochTaskKind::StrongBranchProbe
             } else {
                 search::EpochTaskKind::NodeBatch
             };
+            let batch_heur =
+                if !heur_assigned && w == 0 && task_kind == search::EpochTaskKind::NodeBatch {
+                    heur_assigned = due_heur_slot.is_some();
+                    due_heur_slot
+                } else {
+                    None
+                };
             assignments.push(WorkerEpochAssignment {
                 worker_id: wid,
                 kind: task_kind,
                 node: Some(node),
+                tree_heur: batch_heur,
                 apply_tree_cuts: apply_cuts,
                 work_cap_sub_ticks: epoch_budget,
             });
@@ -158,6 +185,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
                 worker_id: wid,
                 kind: search::EpochTaskKind::HeuristicSlot(slot),
                 node: None,
+                tree_heur: Some(slot),
                 apply_tree_cuts: false,
                 work_cap_sub_ticks: epoch_budget,
             });
@@ -175,40 +203,107 @@ fn select_due_tree_slot(
     metrics: &metrics::Metrics,
     heur_pol: &policy::HeurPolicy,
 ) -> Option<policy::HeuristicSlot> {
-    let gap = match (best_incumbent, best_dual_bound) {
-        (None, _) => heur::GapStatus::NoIncumbent,
+    use crate::heur::ledger as h_ledger;
+
+    const NO_INC_RULES: &[h_ledger::RuleFamily] = &[
+        h_ledger::RuleFamily::Rounding,
+        h_ledger::RuleFamily::FeasibilityJump,
+        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional),
+        h_ledger::RuleFamily::Rens,
+        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Linesearch),
+        h_ledger::RuleFamily::FeasibilityPump,
+        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
+        h_ledger::RuleFamily::LockFixing,
+    ];
+    const INC_RULES: &[h_ledger::RuleFamily] = &[
+        h_ledger::RuleFamily::Rounding,
+        h_ledger::RuleFamily::Rins,
+        h_ledger::RuleFamily::CutoffJump,
+        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
+        h_ledger::RuleFamily::Crossover,
+        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
+        h_ledger::RuleFamily::Dins,
+        h_ledger::RuleFamily::LocalBranching,
+    ];
+
+    let (gap, tight_gap) = match (best_incumbent, best_dual_bound) {
+        (None, _) => (heur::GapStatus::NoIncumbent, false),
         (Some(inc), Some(lb)) => {
             let gap_val = &inc.point.objective - lb;
             let denom = inc.point.objective.abs().max(lb.abs());
             if gap_val <= number::Rational::zero() {
-                heur::GapStatus::ClosedOrOverSatisfied
+                (heur::GapStatus::ClosedOrOverSatisfied, true)
             } else if denom <= number::Rational::zero() {
-                heur::GapStatus::Wide
+                (heur::GapStatus::Wide, false)
             } else {
                 let rel_f = (gap_val.to_f64_lossy() / denom.to_f64_lossy().max(1e-9)) * 1_000.0;
-                heur::GapStatus::from_signed_gap_per_mille(rel_f.round() as i64, &heur_pol.ledger)
+                (
+                    heur::GapStatus::from_signed_gap_per_mille(
+                        rel_f.round() as i64,
+                        &heur_pol.ledger,
+                    ),
+                    rel_f < 50.0,
+                )
             }
         }
-        (Some(_), None) => heur::GapStatus::Wide,
+        (Some(_), None) => (heur::GapStatus::Wide, false),
     };
 
-    let idx = (epoch_index as usize) % usize::from(policy::HeuristicSlot::MAX).max(1) + 1;
-    let slot = policy::HeuristicSlot::const_clamped(u8::try_from(idx).unwrap_or(1));
+    let tree_heur_sub = metrics
+        .phase_sub_ticks(metrics::Phase::TreeHeuristics)
+        .saturating_add(metrics.phase_sub_ticks(metrics::Phase::SubMip));
+    let lp_ref = metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp)
+        .saturating_add(metrics.phase_sub_ticks(metrics::Phase::RootLp))
+        .max(clock::DetClock::work_units_to_sub_ticks(65_536));
+    let max_tree_heur = match gap {
+        heur::GapStatus::ClosedOrOverSatisfied => return None,
+        heur::GapStatus::NoIncumbent => {
+            (lp_ref / 2).saturating_add(clock::DetClock::work_units_to_sub_ticks(131_072))
+        }
+        heur::GapStatus::Wide => {
+            (lp_ref / 4).saturating_add(clock::DetClock::work_units_to_sub_ticks(65_536))
+        }
+        heur::GapStatus::Nominal if tight_gap => {
+            (lp_ref / 16).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384))
+        }
+        heur::GapStatus::Nominal => {
+            (lp_ref / 8).saturating_add(clock::DetClock::work_units_to_sub_ticks(32_768))
+        }
+    };
+    if tree_heur_sub > max_tree_heur {
+        return None;
+    }
 
-    let allowance = ledger.compute_allowance(
-        heur::AllowanceRequest {
-            slot,
-            stage: heur::ExecutionStage::Tree,
-            gap,
-            total_node_work_sub_ticks: metrics.total_phase_sub_ticks(),
-            cumulative_lp_work_sub_ticks: metrics.phase_sub_ticks(metrics::Phase::NodeLp),
-            tree_nodes_explored: metrics.nodes_processed(),
-            integer_density_per_mille: policy::PerMille::default(),
-            dual_stagnated: heur::DualStagnationState::Nominal,
-            lns_class: heur::ledger::slot_lns_class(slot),
-        },
-        heur_pol,
-    );
+    let ring = if best_incumbent.is_some() {
+        INC_RULES
+    } else {
+        NO_INC_RULES
+    };
+    let start_idx = (epoch_index as usize) % ring.len();
+    for offset in 0..ring.len() {
+        let Some(rule) = ring.get((start_idx + offset) % ring.len()).copied() else {
+            continue;
+        };
+        let slot = rule.slot();
+        let allowance = ledger.compute_allowance(
+            heur::AllowanceRequest {
+                slot,
+                stage: heur::ExecutionStage::Tree,
+                gap,
+                total_node_work_sub_ticks: metrics.total_phase_sub_ticks(),
+                cumulative_lp_work_sub_ticks: metrics.phase_sub_ticks(metrics::Phase::NodeLp),
+                tree_nodes_explored: metrics.nodes_processed(),
+                integer_density_per_mille: policy::PerMille::default(),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: h_ledger::slot_lns_class(slot),
+            },
+            heur_pol,
+        );
+        if allowance.sub_ticks() > 0 {
+            return Some(slot);
+        }
+    }
 
-    (allowance.sub_ticks() > 0).then_some(slot)
+    None
 }

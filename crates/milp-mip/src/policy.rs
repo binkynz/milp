@@ -1058,7 +1058,7 @@ impl Default for SymmetryPolicy {
         Self {
             enabled: Switch::On,
             trigger: SymmetryTrigger::FirstBranch,
-            detection_budget: DetBudget::from_ticks(1),
+            detection_budget: DetBudget::from_ticks(976),
             detection_nodes: PositiveCount::const_new(4_096),
             max_generators: PositiveCount::const_new(128),
             orbitopal: Switch::On,
@@ -1227,7 +1227,7 @@ impl Default for LpBridgePolicy {
             pivot_factor: PositiveCount::const_new(10),
             pivot_floor: PositiveCount::const_new(200),
             max_node_pivots: PositiveCount::const_new(50_000),
-            node_work_cap: DetBudget::from_ticks(16),
+            node_work_cap: DetBudget::from_ticks(4_096),
             aux_settle_adopt_settled: Switch::On,
             row_scale_max_shift: ShiftCap::const_clamped(20),
         }
@@ -1443,8 +1443,8 @@ impl Default for NodeSelectionPolicy {
     fn default() -> Self {
         Self {
             mode: NodeSelectionMode::HybridPlungeEstimate,
-            pre_incumbent_plunge_limit: PositiveCount::const_new(5),
-            post_incumbent_plunge_limit: PositiveCount::const_new(12),
+            pre_incumbent_plunge_limit: PositiveCount::const_new(16),
+            post_incumbent_plunge_limit: PositiveCount::const_new(2),
         }
     }
 }
@@ -1538,7 +1538,7 @@ impl Default for LedgerPolicy {
             priority_boost_slots: HeuristicMask::EMPTY,
             priority_boost_mult: ScalePerMille::DOUBLE,
             root_decay_nodes: PositiveCount::const_new(1_000),
-            root_base_budget: DetBudget::from_ticks(2_000),
+            root_base_budget: DetBudget::from_ticks(128),
             heavy_int_density_per_mille: PerMille::const_clamped(900),
             miss_backoff_max_shift: ShiftCap::const_clamped(5),
         }
@@ -1637,7 +1637,7 @@ impl Default for SubMipPolicy {
             rens_enabled: Switch::On,
             submip_strong_branching: Switch::Off,
             submip_node_limit: PositiveCount::const_new(500),
-            submip_work_cap: DetBudget::from_ticks(5_000),
+            submip_work_cap: DetBudget::from_ticks(128),
             min_fixing_ratio_per_mille: PerMille::const_clamped(500),
             lns_dual_reset_exempt: Switch::On,
         }
@@ -1789,11 +1789,11 @@ pub struct CutLoopPolicy {
 impl Default for CutLoopPolicy {
     fn default() -> Self {
         Self {
-            adaptive_root_pass_base: PositiveCount::const_new(2),
+            adaptive_root_pass_base: PositiveCount::const_new(16),
             adaptive_root_pass_restart_mult: PositiveCount::const_new(2),
             regime_eq_ratio_per_mille: PerMille::const_clamped(900),
             regime_int_ratio_per_mille: PerMille::const_clamped(300),
-            regime_nonfrac_mult: PositiveCount::const_new(10),
+            regime_nonfrac_mult: PositiveCount::const_new(1),
             zero_root_flags_on_branch_entry: Switch::On,
             defer_purge_to_next_round: Switch::On,
             lazy_cut_root_rounds_cap: PositiveCount::const_new(64),
