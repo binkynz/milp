@@ -1,0 +1,408 @@
+//! Exact 1-opt single-coordinate interval sweep heuristic and repair pass.
+//!
+//! Intersects exact row-feasible intervals along single integer coordinates in
+//! strictly `O(deg(col))` metered by [`clock::DetClock`], moving each variable
+//! monotonically toward zero violation and improving objective cost within its
+//! active feasible interval.
+
+use std::sync::Arc;
+
+use milp_core::{clock, problem, space};
+
+use crate::heur::{row_eval, verify};
+use crate::kernel::{model, propagation, structure, trail};
+use crate::{heur, policy};
+
+/// Tuning parameters for [`run_interval_sweep`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntervalSweepConfig {
+    /// Maximum full passes over violated or improvable integer columns.
+    pub max_passes: usize,
+    /// Maximum multi-seed initializations attempted when budget permits.
+    pub max_seeds: usize,
+}
+
+impl Default for IntervalSweepConfig {
+    fn default() -> Self {
+        Self {
+            max_passes: 4,
+            max_seeds: 3,
+        }
+    }
+}
+
+/// Computes the intersection of feasible integer intervals `[l, u]` across all
+/// linear rows incident to integer column `col`, returning `Some((lo, hi))`
+/// when `vals[col]` can satisfy all linear rows simultaneously, or `None` if no
+/// single value makes all incident linear rows feasible.
+#[must_use]
+pub fn feasible_linear_interval_for_col(
+    km: &model::Model,
+    col: usize,
+    cur_val: i64,
+    cbox: &trail::ColBox,
+    inc: &row_eval::IncrementalRows,
+    frame: &mut clock::ClockFrame<'_>,
+) -> Option<(i64, i64)> {
+    let spec = km.columns().get(col)?;
+    let (mut lo, mut hi) = verify::box_bounds_i64(cbox);
+
+    for entry in km.col_linear_entries(spec.id) {
+        if frame.is_expired() {
+            return None;
+        }
+        frame.record(clock::CounterFamily::Polish, 1);
+        let Some(row) = km.linear_rows().get(entry.row_slot) else {
+            continue;
+        };
+        let act = inc.linear_activity(entry.row_slot)?;
+        let a = i128::from(entry.coeff);
+        if a == 0 {
+            continue;
+        }
+        let residual = act.saturating_sub(a.saturating_mul(i128::from(cur_val)));
+        let (r_lo, r_hi) = row.range.bounds();
+
+        let (var_lo, var_hi) = match (r_lo, r_hi) {
+            (Some(rl), Some(rh)) => {
+                let lhs_min = i128::from(rl) - residual;
+                let lhs_max = i128::from(rh) - residual;
+                divide_interval(a, lhs_min, lhs_max)
+            }
+            (Some(rl), None) => {
+                let lhs_min = i128::from(rl) - residual;
+                if a > 0 {
+                    (ceil_div_i128(lhs_min, a), i128::from(hi))
+                } else {
+                    (i128::from(lo), floor_div_i128(lhs_min, a))
+                }
+            }
+            (None, Some(rh)) => {
+                let lhs_max = i128::from(rh) - residual;
+                if a > 0 {
+                    (i128::from(lo), floor_div_i128(lhs_max, a))
+                } else {
+                    (ceil_div_i128(lhs_max, a), i128::from(hi))
+                }
+            }
+            (None, None) => (i128::from(lo), i128::from(hi)),
+        };
+
+        if let Ok(vlo) = i64::try_from(var_lo) {
+            lo = lo.max(vlo);
+        } else if var_lo > i128::from(hi) {
+            return None;
+        }
+        if let Ok(vhi) = i64::try_from(var_hi) {
+            hi = hi.min(vhi);
+        } else if var_hi < i128::from(lo) {
+            return None;
+        }
+        if lo > hi {
+            return None;
+        }
+    }
+
+    Some((lo, hi))
+}
+
+fn divide_interval(a: i128, min_rhs: i128, max_rhs: i128) -> (i128, i128) {
+    if a > 0 {
+        (ceil_div_i128(min_rhs, a), floor_div_i128(max_rhs, a))
+    } else {
+        (ceil_div_i128(max_rhs, a), floor_div_i128(min_rhs, a))
+    }
+}
+
+fn floor_div_i128(num: i128, den: i128) -> i128 {
+    num.div_euclid(den)
+}
+
+fn ceil_div_i128(num: i128, den: i128) -> i128 {
+    let q = num.div_euclid(den);
+    let r = num.rem_euclid(den);
+    if r == 0 {
+        q
+    } else if den > 0 {
+        q + 1
+    } else {
+        q - 1
+    }
+}
+
+/// Repairs and polishes `vals` in place within `boxes` across up to
+/// `max_passes` coordinate sweeps metered onto `frame`, returning `true` if
+/// all integer-trackable constraints are satisfied at termination.
+pub fn sweep_in_place(
+    km: &model::Model,
+    boxes: &[trail::ColBox],
+    vals: &mut [i64],
+    inc: &mut row_eval::IncrementalRows,
+    obj_coeffs: &[i64],
+    max_passes: usize,
+    frame: &mut clock::ClockFrame<'_>,
+) -> bool {
+    let lin_weights = vec![1_u64; km.num_linear()];
+
+    for _pass in 0..max_passes.max(1) {
+        if frame.is_expired() {
+            return false;
+        }
+        let mut improved = false;
+
+        for (col, spec) in km.columns().iter().enumerate() {
+            if frame.is_expired() {
+                return false;
+            }
+            if spec.integrality != problem::column::Integrality::Integer {
+                continue;
+            }
+            let Some(cbox) = boxes.get(col) else {
+                continue;
+            };
+            let cur_v = vals.get(col).copied().unwrap_or(0);
+            let obj_c = obj_coeffs.get(col).copied().unwrap_or(0);
+
+            if let Some((ilo, ihi)) =
+                feasible_linear_interval_for_col(km, col, cur_v, cbox, inc, frame)
+            {
+                let target = if obj_c > 0 {
+                    ilo
+                } else if obj_c < 0 {
+                    ihi
+                } else if ilo <= cur_v && cur_v <= ihi {
+                    cur_v
+                } else if cur_v < ilo {
+                    ilo
+                } else {
+                    ihi
+                };
+                if target != cur_v {
+                    let net_v = inc.delta_weighted_violation(km, col, cur_v, target, &lin_weights);
+                    if net_v <= 0 {
+                        if let Some(slot) = vals.get_mut(col) {
+                            *slot = target;
+                        }
+                        inc.update_column(km, col, cur_v, target, vals, frame);
+                        improved = true;
+                        continue;
+                    }
+                }
+            }
+
+            let (blo, bhi) = verify::box_bounds_i64(cbox);
+            let step_cands = [blo, bhi, cur_v.saturating_sub(1), cur_v.saturating_add(1)];
+            let mut best_cand: Option<(i128, i128, i64)> = None;
+            for cand in step_cands {
+                let clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, cand);
+                if clamped == cur_v {
+                    continue;
+                }
+                let dv = inc.delta_weighted_violation(km, col, cur_v, clamped, &lin_weights);
+                let do_cost =
+                    row_eval::IncrementalRows::delta_objective(obj_coeffs, col, cur_v, clamped);
+                if dv < 0 || (dv == 0 && inc.total_violated() == 0 && do_cost < 0) {
+                    let score = (-dv, -do_cost);
+                    if best_cand.is_none_or(|(bv, bo, _)| score > (bv, bo)) {
+                        best_cand = Some((score.0, score.1, clamped));
+                    }
+                }
+            }
+            if let Some((_, _, next_v)) = best_cand {
+                if let Some(slot) = vals.get_mut(col) {
+                    *slot = next_v;
+                }
+                inc.update_column(km, col, cur_v, next_v, vals, frame);
+                improved = true;
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    inc.is_all_satisfied()
+}
+
+/// Runs multi-seed 1-opt coordinate interval sweep within `clock`'s active frame.
+pub fn run_interval_sweep(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    relaxation: Option<&space::Relaxed>,
+    lp_policy: &policy::LpBridgePolicy,
+    cfg: IntervalSweepConfig,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+        return Ok(None);
+    }
+    let slot = heur::ledger::RuleFamily::IntervalSweep.slot();
+    let owned_st;
+    let st = match st_opt {
+        Some(existing) => existing,
+        None => {
+            owned_st = structure::Structure::extract_from_model(km, clock);
+            if clock.is_frame_expired() {
+                return Ok(None);
+            }
+            &owned_st
+        }
+    };
+
+    let ncols = km.num_cols();
+    if ncols == 0 {
+        return Ok(None);
+    }
+
+    let obj_coeffs = verify::objective_coeffs_i64(km);
+    let relaxed = verify::relaxation_values(km, relaxation);
+    let km_arc = Arc::new(km.clone());
+    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    let mut base_trail = trail::Trail::from_model(km);
+    let level_id = km
+        .levels()
+        .first()
+        .map_or(problem::objective::LevelId::new(0), |l| l.id);
+
+    match prop.propagate(&mut base_trail, st, level_id, None, clock) {
+        propagation::PropagateOutcome::Consistent { .. } => {}
+        propagation::PropagateOutcome::Conflict { .. }
+        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+    }
+
+    let mut best: Option<heur::PrimalCandidate> = None;
+    let seeds = cfg.max_seeds.clamp(1, 3);
+
+    for seed_idx in 0..seeds {
+        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        let mut vals = vec![0_i64; ncols];
+
+        for (c, spec) in km.columns().iter().enumerate() {
+            if frame.is_expired() {
+                break;
+            }
+            frame.record(clock::CounterFamily::Setup, 1);
+            let cbox = base_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+                lower: spec.lower,
+                upper: spec.upper,
+                integrality: spec.integrality,
+            });
+            let init_v = match seed_idx {
+                0 => verify::round_f64_in_box(
+                    cbox.lower,
+                    cbox.upper,
+                    relaxed.get(c).copied().unwrap_or(0.0),
+                ),
+                1 => verify::initial_integer_seed_in_box(
+                    &cbox,
+                    obj_coeffs.get(c).copied().unwrap_or(0),
+                    st.locks.get(spec.id),
+                ),
+                _ => verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0),
+            };
+            if let Some(target) = vals.get_mut(c) {
+                *target = init_v;
+            }
+        }
+
+        let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame) else {
+            let _ = frame.finish();
+            break;
+        };
+
+        let ok = sweep_in_place(
+            km,
+            base_trail.boxes(),
+            &mut vals,
+            &mut inc,
+            &obj_coeffs,
+            cfg.max_passes,
+            &mut frame,
+        );
+        let expired = frame.is_expired();
+        let _ = frame.finish();
+
+        if expired || (!ok && !verify::has_continuous_columns(km)) {
+            continue;
+        }
+
+        if let Some(cand) = verify::complete_and_verify_i64(
+            km,
+            &vals,
+            lp_policy,
+            heur::CandidateSource::Rounding,
+            slot,
+            cancel,
+            clock,
+        )? {
+            let better = best
+                .as_ref()
+                .is_none_or(|prev| cand.objective < prev.objective);
+            if better {
+                best = Some(cand);
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+
+    use crate::kernel::model;
+    use crate::policy;
+
+    #[test]
+    fn interval_sweep_repairs_general_integer_packing_constraints() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 10).expect("x0");
+        let x1 = b.add_integer(0, 10).expect("x1");
+        let x2 = b.add_integer(0, 10).expect("x2");
+
+        b.add_linear(
+            [(x0, 2_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(8_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_linear(
+            [(x1, 1_i64), (x2, 3_i64)],
+            problem::scalar::LinearRange::ge(9_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("c1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 3_i64), (x1, 2_i64), (x2, 5_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let res = super::run_interval_sweep(
+            &km,
+            None,
+            None,
+            &policy::LpBridgePolicy::default(),
+            super::IntervalSweepConfig::default(),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(res.is_some());
+    }
+}

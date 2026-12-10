@@ -101,11 +101,14 @@ pub fn run(
             break;
         }
         let deg = members.len();
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(deg.saturating_mul(deg)).unwrap_or(u64::MAX),
-        );
         for (i, &lit_a) in members.iter().enumerate() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(deg).unwrap_or(u64::MAX),
+            );
             let trig = literal_node_id(lit_a);
             let trig_neg = trig ^ 1;
             for (j, &lit_b) in members.iter().enumerate() {

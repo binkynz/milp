@@ -1,476 +1,1201 @@
-//! Solver configuration, checked value types, execution policies, presets, and compile-time
-//! literal macros.
-//!
-//! Configuration structs expose transparent, checked public fields organized by role
-//! ([`Limits`], [`Strategy`], [`Runtime`], and per-level overrides) so every option is directly
-//! inspectable and invalid ranges are rejected at construction time (or at compile time via the
-//! literal macros).
-//!
-//! Use [`Options::default()`] for calibrated general-purpose solving, [`Options::search_only()`]
-//! for pure branch-and-cut without heuristics, or [`CertifiedOptions::new`] /
-//! [`Options::certified`] for independently checkable VIPR proof runs.
+//! Solver options, checked budgets/limits/tolerances, execution parallelism, per-level overrides,
+//! certified proof settings, compile-time literal macros, and pure policy derivation.
 
-mod builders;
-mod limits;
-#[cfg(test)]
-mod tests;
+#![deny(dead_code)]
 
 use std::collections::BTreeMap;
-use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
+use std::fmt;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::{exec, model};
+use milp_mip::policy as mip_policy;
+use milp_simplex::policy as simplex_policy;
 
-/// Error returned when constructing an out-of-range [`WorkUnits`].
+use crate::{exact, exec, model};
+
+#[doc(inline)]
+pub use crate::{proof_memory, time_limit, tolerance_ratio, tree_memory, work_units};
+
+/// Errors returned when validating numeric limits or option combinations.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum WorkUnitsError {
-    /// Unit count was zero.
-    #[error("work units must be at least 1")]
-    Zero,
-    /// Unit count exceeded [`WorkUnits::MAX`].
-    #[error("work units {0} exceeds WorkUnits::MAX")]
-    TooLarge(u64),
-}
-
-/// Checked positive deterministic work budget (`1 ..= i64::MAX`), counted 1:1 in raw
-/// deterministic work units matching [`crate::solve::WorkStats::work_units`] and
-/// [`crate::solve::ProgressEvent`] `work_units`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorkUnits(pub(super) NonZeroU64);
-
-/// Error returned when constructing an out-of-range [`TimeLimit`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum TimeLimitError {
-    /// Duration is shorter than [`TimeLimit::MIN`] (1 ms).
-    #[error("time limit {0:?} is below the 1 ms minimum")]
-    TooShort(Duration),
-    /// Duration exceeds [`TimeLimit::MAX`] (24 hours).
-    #[error("time limit {0:?} exceeds the 24 hour maximum")]
-    TooLong(Duration),
-}
-
-/// Checked wall-clock safety-net limit (`1 ms ..= 24 h`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TimeLimit(pub(super) Duration);
-
-/// Error returned when constructing an out-of-range [`TreeMemoryLimit`] or [`ProofMemoryLimit`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum MemoryLimitError {
-    /// Requested size is below the type's minimum.
-    #[error("memory limit {requested} bytes is below the {min} byte minimum")]
-    TooSmall {
-        /// Requested size in bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum OptionsError {
+    /// Work-unit budget was zero or exceeded `WorkUnits::MAX`.
+    #[error("work units {0} must lie in valid range")]
+    InvalidWorkUnits(u64),
+    /// Wall-clock duration fell outside `1 ms ..= 24 h`.
+    #[error("time limit {0:?} must lie in 1 ms ..= 24 h")]
+    InvalidTimeLimit(Duration),
+    /// Tree or proof memory limit fell outside allowed byte bounds.
+    #[error("memory limit {requested} bytes lies outside supported range {min}..={max}")]
+    InvalidMemoryLimit {
+        /// Requested bytes.
         requested: u64,
-        /// Minimum allowed size in bytes.
+        /// Inclusive minimum bytes.
         min: u64,
-    },
-    /// Requested size exceeds the type's maximum.
-    #[error("memory limit {requested} bytes exceeds the {max} byte maximum")]
-    TooLarge {
-        /// Requested size in bytes.
-        requested: u64,
-        /// Maximum allowed size in bytes.
+        /// Inclusive maximum bytes.
         max: u64,
     },
-}
-
-/// Checked memory limit for branch-and-bound tree storage (`16 MiB ..= 256 GiB`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TreeMemoryLimit(pub(super) u64);
-
-/// Checked memory limit for per-level proof storage (`1 MiB ..= 64 GiB`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProofMemoryLimit(pub(super) u64);
-
-/// Error returned when constructing an invalid [`ToleranceRatio`] or [`AbsoluteTolerance`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum ToleranceError {
-    /// Denominator was zero.
-    #[error("tolerance denominator must be non-zero")]
-    ZeroDenominator,
-    /// Numerator exceeded denominator (ratio outside `[0, 1]`).
-    #[error("tolerance ratio {numerator}/{denominator} exceeds 1")]
-    ExceedsOne {
-        /// Numerator that exceeded the denominator.
-        numerator: u32,
-        /// Denominator.
-        denominator: u32,
+    /// Hold tolerance ratio denominator was zero or ratio exceeded `1`.
+    #[error("invalid tolerance: {reason}")]
+    InvalidTolerance {
+        /// Diagnostic message.
+        reason: &'static str,
     },
-    /// Tolerance value was negative.
-    #[error("tolerance must be non-negative")]
-    Negative,
-    /// Reduced numerator or denominator exceeded `i128::MAX`.
-    #[error("tolerance exceeds the exact i128 range")]
-    OutOfRange,
+    /// Derived engine policy failed internal consistency validation.
+    #[error("derived solver policy rejected: {detail}")]
+    InvalidPolicy {
+        /// Diagnostic message.
+        detail: String,
+    },
 }
 
-/// Checked exact rational tolerance in `[0, 1]` for [`crate::model::HoldRule::RelativeTolerance`].
-///
-/// Stored in lowest terms using 32-bit unsigned numerator and positive denominator (`u32::MAX` max)
-/// so equivalent ratios such as `2 / 100` and `1 / 50` compare equal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Checked positive deterministic work-unit cap (`1 ..= i64::MAX`), counted in raw solver
+/// sub-ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkUnits(NonZeroU64);
+
+impl WorkUnits {
+    /// Minimum work budget (`1`).
+    pub const MIN: Self = Self(NonZeroU64::MIN);
+    /// Maximum work budget (`i64::MAX`).
+    pub const MAX: Self = match NonZeroU64::new(i64::MAX as u64) {
+        Some(v) => Self(v),
+        None => panic!("WorkUnits::MAX is non-zero"),
+    };
+
+    /// Constructs checked [`WorkUnits`] within `MIN..=MAX`.
+    pub const fn new(units: u64) -> Result<Self, OptionsError> {
+        match Self::const_new(units) {
+            Some(v) => Ok(v),
+            None => Err(OptionsError::InvalidWorkUnits(units)),
+        }
+    }
+
+    pub(crate) const fn const_new(units: u64) -> Option<Self> {
+        if units > i64::MAX as u64 {
+            return None;
+        }
+        match NonZeroU64::new(units) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Returns the raw work-unit count.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl TryFrom<u64> for WorkUnits {
+    type Error = OptionsError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl fmt::Display for WorkUnits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} units", self.get())
+    }
+}
+
+/// Checked wall-clock safety-net time limit (`1 ms ..= 24 h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimeLimit(Duration);
+
+impl TimeLimit {
+    /// Minimum allowed time limit (`1 ms`).
+    pub const MIN: Duration = Duration::from_millis(1);
+    /// Maximum allowed time limit (`24 hours`).
+    pub const MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Constructs a checked [`TimeLimit`] within `MIN..=MAX`.
+    pub const fn new(duration: Duration) -> Result<Self, OptionsError> {
+        match Self::const_new(duration) {
+            Some(tl) => Ok(tl),
+            None => Err(OptionsError::InvalidTimeLimit(duration)),
+        }
+    }
+
+    pub(crate) const fn const_new(duration: Duration) -> Option<Self> {
+        let nanos = duration.as_nanos();
+        if nanos < Self::MIN.as_nanos() || nanos > Self::MAX.as_nanos() {
+            return None;
+        }
+
+        Some(Self(duration))
+    }
+
+    /// Constructs a [`TimeLimit`] from milliseconds.
+    pub const fn from_millis(ms: u64) -> Result<Self, OptionsError> {
+        Self::new(Duration::from_millis(ms))
+    }
+
+    pub(crate) const fn const_from_millis(ms: u64) -> Option<Self> {
+        Self::const_new(Duration::from_millis(ms))
+    }
+
+    /// Constructs a [`TimeLimit`] from whole seconds.
+    pub const fn from_secs(secs: u64) -> Result<Self, OptionsError> {
+        Self::new(Duration::from_secs(secs))
+    }
+
+    pub(crate) const fn const_from_secs(secs: u64) -> Option<Self> {
+        Self::const_new(Duration::from_secs(secs))
+    }
+
+    /// Returns the validated [`Duration`].
+    #[must_use]
+    pub const fn as_duration(self) -> Duration {
+        self.0
+    }
+}
+
+/// Checked soft memory limit for branch-and-bound tree node storage (`16 MiB ..= 256 GiB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TreeMemoryLimit(u64);
+
+impl TreeMemoryLimit {
+    /// Minimum allowed tree memory (`16 MiB`).
+    pub const MIN: u64 = 16 * 1024 * 1024;
+    /// Maximum allowed tree memory (`256 GiB`).
+    pub const MAX: u64 = 256 * 1024 * 1024 * 1024;
+    /// Default tree memory limit (`4 GiB`).
+    pub const DEFAULT: Self = Self(4 * 1024 * 1024 * 1024);
+
+    /// Validates `bytes` within `MIN..=MAX`.
+    pub const fn from_bytes(bytes: u64) -> Result<Self, OptionsError> {
+        match Self::const_from_bytes(bytes) {
+            Some(v) => Ok(v),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: bytes,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_bytes(bytes: u64) -> Option<Self> {
+        if bytes < Self::MIN || bytes > Self::MAX {
+            return None;
+        }
+
+        Some(Self(bytes))
+    }
+
+    /// Constructs from mebibytes (`16..=262_144`).
+    pub const fn from_mib(mib: u64) -> Result<Self, OptionsError> {
+        match mib.checked_mul(1024 * 1024) {
+            Some(bytes) => Self::from_bytes(bytes),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: u64::MAX,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_mib(mib: u64) -> Option<Self> {
+        match mib.checked_mul(1024 * 1024) {
+            Some(bytes) => Self::const_from_bytes(bytes),
+            None => None,
+        }
+    }
+
+    /// Constructs from gibibytes (`1..=256`).
+    pub const fn from_gib(gib: u64) -> Result<Self, OptionsError> {
+        match gib.checked_mul(1024 * 1024 * 1024) {
+            Some(bytes) => Self::from_bytes(bytes),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: u64::MAX,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_gib(gib: u64) -> Option<Self> {
+        match gib.checked_mul(1024 * 1024 * 1024) {
+            Some(bytes) => Self::const_from_bytes(bytes),
+            None => None,
+        }
+    }
+
+    /// Returns the memory limit in bytes.
+    #[must_use]
+    pub const fn as_bytes(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for TreeMemoryLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Checked per-level proof buffer cap for certified solves (`1 MiB ..= 64 GiB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProofMemoryLimit(u64);
+
+impl ProofMemoryLimit {
+    /// Minimum proof buffer limit (`1 MiB`).
+    pub const MIN: u64 = 1024 * 1024;
+    /// Maximum proof buffer limit (`64 GiB`).
+    pub const MAX: u64 = 64 * 1024 * 1024 * 1024;
+    /// Default proof buffer limit (`256 MiB`).
+    pub const DEFAULT: Self = Self(256 * 1024 * 1024);
+
+    /// Validates `bytes` within `MIN..=MAX`.
+    pub const fn from_bytes(bytes: u64) -> Result<Self, OptionsError> {
+        match Self::const_from_bytes(bytes) {
+            Some(v) => Ok(v),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: bytes,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_bytes(bytes: u64) -> Option<Self> {
+        if bytes < Self::MIN || bytes > Self::MAX {
+            return None;
+        }
+
+        Some(Self(bytes))
+    }
+
+    /// Constructs from mebibytes (`1..=65_536`).
+    pub const fn from_mib(mib: u64) -> Result<Self, OptionsError> {
+        match mib.checked_mul(1024 * 1024) {
+            Some(bytes) => Self::from_bytes(bytes),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: u64::MAX,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_mib(mib: u64) -> Option<Self> {
+        match mib.checked_mul(1024 * 1024) {
+            Some(bytes) => Self::const_from_bytes(bytes),
+            None => None,
+        }
+    }
+
+    /// Constructs from gibibytes (`1..=64`).
+    pub const fn from_gib(gib: u64) -> Result<Self, OptionsError> {
+        match gib.checked_mul(1024 * 1024 * 1024) {
+            Some(bytes) => Self::from_bytes(bytes),
+            None => Err(OptionsError::InvalidMemoryLimit {
+                requested: u64::MAX,
+                min: Self::MIN,
+                max: Self::MAX,
+            }),
+        }
+    }
+
+    pub(crate) const fn const_from_gib(gib: u64) -> Option<Self> {
+        match gib.checked_mul(1024 * 1024 * 1024) {
+            Some(bytes) => Self::const_from_bytes(bytes),
+            None => None,
+        }
+    }
+
+    /// Returns the memory limit in bytes.
+    #[must_use]
+    pub const fn as_bytes(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for ProofMemoryLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Checked rational hold tolerance ratio in `[0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ToleranceRatio {
-    pub(super) numerator: u32,
-    pub(super) denominator: NonZeroU32,
+    numerator: u32,
+    denominator: NonZeroU32,
 }
 
-/// Checked non-negative exact rational tolerance for [`crate::model::HoldRule::AbsoluteTolerance`].
-///
-/// Stored in lowest terms with positive denominator (`denominator == 1` for integers) and both
-/// reduced numerator and denominator within `0..=i128::MAX`, so equivalent tolerances such as
-/// `1/4` and `0.25` compare equal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AbsoluteTolerance {
-    pub(super) numerator: u128,
-    pub(super) denominator: NonZeroU128,
+impl ToleranceRatio {
+    /// Zero relative tolerance (`0/1`).
+    pub const ZERO: Self = Self {
+        numerator: 0,
+        denominator: NonZeroU32::MIN,
+    };
+
+    /// Constructs a checked ratio `numerator / denominator` with `denominator > 0` and
+    /// `numerator <= denominator`.
+    pub const fn new(numerator: u32, denominator: u32) -> Result<Self, OptionsError> {
+        if denominator == 0 {
+            return Err(OptionsError::InvalidTolerance {
+                reason: "tolerance ratio denominator cannot be zero",
+            });
+        }
+        if numerator > denominator {
+            return Err(OptionsError::InvalidTolerance {
+                reason: "tolerance ratio numerator exceeds denominator (> 1)",
+            });
+        }
+        match Self::const_new(numerator, denominator) {
+            Some(r) => Ok(r),
+            None => Err(OptionsError::InvalidTolerance {
+                reason: "invalid tolerance ratio",
+            }),
+        }
+    }
+
+    pub(crate) const fn const_new(numerator: u32, denominator: u32) -> Option<Self> {
+        let Some(den) = NonZeroU32::new(denominator) else {
+            return None;
+        };
+        if numerator > denominator {
+            return None;
+        }
+        let g = gcd_u32(numerator, den.get());
+        let reduced_den = match NonZeroU32::new(den.get() / g) {
+            Some(v) => v,
+            None => den,
+        };
+
+        Some(Self {
+            numerator: numerator / g,
+            denominator: reduced_den,
+        })
+    }
+
+    /// Returns the reduced numerator.
+    #[must_use]
+    pub const fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    /// Returns the reduced non-zero denominator.
+    #[must_use]
+    pub const fn denominator(self) -> NonZeroU32 {
+        self.denominator
+    }
 }
 
-/// Deterministic work, wall-clock, and tree-memory limits for [`Options`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
-    /// Deterministic work budget for the solve.
-    pub budget: Budget,
-    /// Optional wall-clock safety-net limit (`None` preserves strict machine-independent determinism).
-    pub time_limit: Option<TimeLimit>,
-    /// Memory cap for branch-and-bound tree storage.
-    pub tree_memory: TreeMemoryLimit,
+impl Default for ToleranceRatio {
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
-/// Algorithmic presolve, cutting-plane, heuristic, warm-start, and pure-LP dispatch settings.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Strategy {
-    /// Exact primal presolve configuration.
-    pub presolve: Presolve,
-    /// Cutting-plane family configuration.
-    pub cuts: Cuts,
-    /// Primal heuristic pipeline configuration.
-    pub heuristics: Heuristics,
-    /// How caller-supplied warm starts are validated before search.
-    pub warm_start_policy: WarmStartPolicy,
-    /// Dispatch policy for pure-continuous single-level problems.
-    pub pure_lp_dispatch: PureLpDispatch,
+/// Checked non-negative exact rational hold tolerance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AbsoluteTolerance(exact::Rational);
+
+impl AbsoluteTolerance {
+    /// Zero absolute tolerance (`0`).
+    pub const ZERO: Self = Self(exact::Rational::ZERO);
+
+    /// Validates a non-negative rational tolerance amount.
+    pub fn new(value: exact::Rational) -> Result<Self, OptionsError> {
+        if value.is_negative() {
+            return Err(OptionsError::InvalidTolerance {
+                reason: "absolute hold tolerance cannot be negative",
+            });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Validates a non-negative [`exact::Decimal`] tolerance amount.
+    pub fn from_decimal(value: &exact::Decimal) -> Result<Self, OptionsError> {
+        Self::new(value.to_rational())
+    }
+
+    /// Returns a reference to the underlying non-negative [`exact::Rational`].
+    #[must_use]
+    pub const fn value(&self) -> &exact::Rational {
+        &self.0
+    }
 }
 
-/// Worker execution backend, deterministic seed, and cooperative cancellation configuration.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default)]
-pub struct Runtime {
-    /// Worker execution policy (`Inline`, `Dedicated`, or caller-owned `ThreadPool`).
-    pub execution: exec::Execution,
-    /// Deterministic pseudo-random steering seed.
-    pub seed: u64,
-    /// Optional cooperative cancellation token.
-    pub cancel: Option<exec::CancelToken>,
+/// Deterministic PRNG seed controlling reproducible tie perturbation and search diversification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Seed(u64);
+
+impl Seed {
+    /// Canonical default zero seed (`0`).
+    pub const ZERO: Self = Self(0);
+
+    /// Wraps a raw 64-bit deterministic seed.
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Returns the raw 64-bit seed value.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
-/// Standard solver options with transparent, checked public fields grouped into four cohesive
-/// records: [`Options::limits`], [`Options::strategy`], [`Options::runtime`], and
-/// [`Options::level_overrides`].
-///
-/// Setting `limits.time_limit` adds a wall-clock safety net that can make stopping points
-/// machine-dependent; with `limits.time_limit = None` and `runtime.cancel = None`, solving is
-/// strictly deterministic for a given `runtime.seed` and worker count.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default)]
-pub struct Options {
-    /// Deterministic work, time, and tree-memory limits.
-    pub limits: Limits,
-    /// Presolve, cuts, heuristics, warm-start, and pure-LP dispatch strategy.
-    pub strategy: Strategy,
-    /// Execution backend, deterministic seed, and cooperative cancellation token.
-    pub runtime: Runtime,
-    /// Per-level option overrides keyed by [`model::LevelId`].
-    ///
-    /// Unknown keys fail fast with [`crate::solve::SolveError::UnknownLevelOverride`]. Overrides
-    /// apply cleanly to both single-level and multi-level lexicographic models.
-    pub level_overrides: BTreeMap<model::LevelId, LevelOptions>,
+impl From<u64> for Seed {
+    fn from(value: u64) -> Self {
+        Self::new(value)
+    }
 }
 
-/// Dispatch policy for pure-continuous single-level models.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PureLpDispatch {
-    /// Dispatch pure-continuous single-level models directly to exact dual simplex (default).
-    #[default]
-    Auto,
-    /// Force execution through the full branch-and-cut solver even on pure LPs.
-    Off,
-}
-
-/// Policy when a lexicographic level with [`crate::model::HoldRule::Exact`] stops at a
-/// per-level work budget before proving optimality.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum UnsettledExactPolicy {
-    /// Stop the lexicographic solve at the unsettled `Exact` level instead of advancing (default).
-    #[default]
-    Stop,
-    /// Explicitly drop the `Exact` level's hold ([`crate::solve::HoldKind::Drop`]) and advance to
-    /// subsequent levels.
-    DropHold,
-}
-
-/// Per-level overrides applied on top of [`Options`] for a specific lexicographic level.
-///
-/// Any unknown [`model::LevelId`] key in [`Options::level_overrides`] is rejected before search
-/// starts with [`crate::solve::SolveError::UnknownLevelOverride`].
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LevelOptions {
-    /// Optional work budget override for this level.
-    pub budget: Option<Budget>,
-    /// Optional presolve override for this level.
-    pub presolve: Option<Presolve>,
-    /// Optional cutting-plane override for this level.
-    pub cuts: Option<Cuts>,
-    /// Optional heuristic override for this level.
-    pub heuristics: Option<Heuristics>,
-    /// Policy when an [`crate::model::HoldRule::Exact`] level stops unsettled at a per-level work
-    /// budget.
-    pub unsettled_exact: UnsettledExactPolicy,
-}
-
-/// Options for an independently checkable proof run (`Model::solve_certified`).
-///
-/// Supports both single-worker inline execution and deterministic parallel execution via
-/// [`CertifiedOptions::execution`] (`Dedicated` or `Pool`). Algorithmic modes that cannot emit
-/// checkable derivations (presolve, non-tableau cuts, and heuristics) are unrepresentable on this
-/// type by construction.
-#[non_exhaustive]
-#[derive(Clone, Debug)]
-pub struct CertifiedOptions {
-    /// Maximum memory/size budget per level for proof recording and writing.
-    pub proof_memory: ProofMemoryLimit,
-    /// Deterministic work budget for the certified solve.
-    pub budget: Budget,
-    /// Optional wall-clock safety-net limit.
-    pub time_limit: Option<TimeLimit>,
-    /// Memory cap for branch-and-bound tree storage.
-    pub tree_memory: TreeMemoryLimit,
-    /// Worker execution policy (`Inline`, `Dedicated`, or caller-owned `ThreadPool`).
-    pub execution: exec::Execution,
-    /// Deterministic pseudo-random steering seed.
-    pub seed: u64,
-    /// Optional cooperative cancellation token.
-    pub cancel: Option<exec::CancelToken>,
-}
-
-/// Deterministic work budget controlling how much work a solve may perform.
-///
-/// Identical budgets produce identical solve trajectories independent of CPU speed.
+/// Deterministic termination budget applied to a solve or individual priority level.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Budget {
-    /// No deterministic work cap; solves until proven or another limit fires.
+    /// Solve without a deterministic work, node, or solution cap (default).
     #[default]
     Unlimited,
-    /// Single deterministic work limit specified in checked [`WorkUnits`] (1:1 raw work units
-    /// matching [`crate::solve::WorkStats::work_units`]).
-    Units(WorkUnits),
+    /// Stop deterministically once cumulative solver sub-ticks reach `WorkUnits`.
+    Work(WorkUnits),
+    /// Stop after exploring at most `NonZeroU64` branch-and-bound nodes.
+    Nodes(NonZeroU64),
+    /// Stop after accepting at most `NonZeroU32` incumbent solutions.
+    Solutions(NonZeroU32),
 }
 
-/// Exact primal presolve mode.
+/// Primal presolve intensity setting.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Presolve {
-    /// Run exact primal presolve before search.
+    /// Disable presolve reductions.
+    Off,
+    /// Run balanced multi-phase presolve reductions (default).
     #[default]
     Enabled,
-    /// Disable presolve and search on the original formulation.
-    Disabled,
 }
 
-/// Cutting-plane separation mode.
+/// Cutting-plane generation intensity setting.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Cuts {
-    /// Disable all cutting planes.
+    /// Disable cutting-plane separation.
     Off,
-    /// Standard calibrated cutting planes (covers, MIR, cliques, `{0, 1/2}`, and stall-gated tableau cuts).
+    /// Conservative cut filtering and pass limits.
+    Conservative,
+    /// Balanced canonical cut separation (default).
     #[default]
     Standard,
-    /// Standard cutting planes plus implied-bound cuts.
+    /// Aggressive root and tree separation.
     Aggressive,
 }
 
-/// Primal heuristic pipeline mode.
+/// Primal heuristic pipeline intensity setting.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Heuristics {
-    /// Disable primal heuristics and post-member heuristic passes.
+    /// Disable all primal heuristics (pure exact branch-and-cut).
     Off,
-    /// Standard calibrated primal heuristic pipeline.
+    /// Lightweight rounding and diving heuristics only.
+    Light,
+    /// Balanced calibrated heuristic suite and ROI ledger (default).
     #[default]
     Standard,
+    /// Aggressive heuristic intensification and polishing.
+    Aggressive,
 }
 
-/// Policy for handling caller-supplied warm starts that violate constraints or bounds.
+/// High-level search effort regime mapping onto presolve, cuts, symmetry, branching, and
+/// heuristics.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WarmStartPolicy {
-    /// Return [`crate::solve::SolveError::InvalidWarmStart`] if any warm start is malformed or infeasible.
+pub enum Effort {
+    /// Light presolve and conservative cuts for fast exploratory runs.
+    Fast,
+    /// Calibrated balanced search effort (default).
     #[default]
-    Strict,
-    /// Skip infeasible warm starts cleanly while still rejecting unknown variables.
-    IgnoreInvalid,
+    Standard,
+    /// Aggressive presolve, cuts, strong-branching probes, and heuristics.
+    Thorough,
+    /// Pure exact branch-and-cut with all primal heuristics disabled.
+    SearchOnly,
+    /// Minimal simplex-only relaxation effort (no presolve, cuts, symmetry, or heuristics).
+    Minimal,
+    /// Explicit custom combination of presolve, cuts, and heuristic regimes.
+    Custom {
+        /// Primal presolve setting.
+        presolve: Presolve,
+        /// Cutting-plane intensity.
+        cuts: Cuts,
+        /// Primal heuristic intensity.
+        heuristics: Heuristics,
+    },
 }
 
-/// Compile-time checked [`WorkUnits`] literal.
-///
-/// Fails compilation if the work-unit count is zero or exceeds [`WorkUnits::MAX`].
-///
-/// ```
-/// use milp::options;
-///
-/// const BUDGET: options::WorkUnits = options::work_units!(10_000);
-/// assert_eq!(BUDGET.get(), 10_000);
-/// ```
-///
-/// ```compile_fail
-/// let _zero = milp::options::work_units!(0);
-/// ```
-#[macro_export]
-macro_rules! work_units {
-    ($units:expr) => {{
-        const VALUE: $crate::options::WorkUnits = $crate::__private::work_units($units);
-        VALUE
-    }};
+impl Effort {
+    /// Constructs [`Effort::Custom`] with explicit component settings.
+    #[must_use]
+    pub const fn custom(presolve: Presolve, cuts: Cuts, heuristics: Heuristics) -> Self {
+        Self::Custom {
+            presolve,
+            cuts,
+            heuristics,
+        }
+    }
 }
 
-/// Compile-time checked [`TimeLimit`] literal (`ms`, `s`, `min`, or `h`).
-///
-/// Fails compilation if the duration lies outside `1 ms ..= 24 h`.
-///
-/// ```
-/// use std::time::Duration;
-/// use milp::options;
-///
-/// assert_eq!(options::time_limit!(500 ms).as_duration(), Duration::from_millis(500));
-/// assert_eq!(options::time_limit!(10 s).as_duration(), Duration::from_secs(10));
-/// assert_eq!(options::time_limit!(2 min).as_duration(), Duration::from_secs(120));
-/// assert_eq!(options::time_limit!(24 h), options::TimeLimit::MAX);
-/// ```
-///
-/// ```compile_fail
-/// let _zero = milp::options::time_limit!(0 ms);
-/// ```
-///
-/// ```compile_fail
-/// let _too_long = milp::options::time_limit!(25 h);
-/// ```
-#[macro_export]
-macro_rules! time_limit {
-    ($ms:literal ms) => {{
-        const VALUE: $crate::options::TimeLimit = $crate::__private::time_limit_millis($ms);
-        VALUE
-    }};
-    ($secs:literal s) => {{
-        const VALUE: $crate::options::TimeLimit = $crate::__private::time_limit_secs($secs);
-        VALUE
-    }};
-    ($mins:literal min) => {{
-        const VALUE: $crate::options::TimeLimit = $crate::__private::time_limit_mins($mins);
-        VALUE
-    }};
-    ($hours:literal h) => {{
-        const VALUE: $crate::options::TimeLimit = $crate::__private::time_limit_hours($hours);
-        VALUE
-    }};
+/// Worker execution topology controlling single- or multi-worker determinism.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub enum Parallelism {
+    /// Single-threaded inline execution on the caller's thread (default).
+    #[default]
+    Sequential,
+    /// Dedicated scoped worker threads (`workers >= 1`).
+    Workers(exec::WorkerCount),
+    /// Reuse a caller-owned bounded [`exec::ThreadPool`].
+    Pool {
+        /// Persistent thread pool handle.
+        pool: exec::ThreadPool,
+        /// Logical workers scheduled per synchronization epoch.
+        workers: exec::WorkerCount,
+    },
 }
 
-/// Compile-time checked [`ProofMemoryLimit`] literal (`MiB` or `GiB`).
-///
-/// Fails compilation if the limit lies outside `1 MiB ..= 64 GiB`.
-///
-/// ```
-/// use milp::options;
-///
-/// assert_eq!(options::memory_limit!(64 MiB).as_bytes(), 64 << 20);
-/// assert_eq!(options::memory_limit!(1 GiB).as_bytes(), 1 << 30);
-/// ```
-///
-/// ```compile_fail
-/// let _zero = milp::options::memory_limit!(0 MiB);
-/// ```
-///
-/// ```compile_fail
-/// let _too_big = milp::options::memory_limit!(65 GiB);
-/// ```
-#[macro_export]
-macro_rules! memory_limit {
-    ($mib:literal MiB) => {{
-        const VALUE: $crate::options::ProofMemoryLimit = $crate::__private::proof_memory_mib($mib);
-        VALUE
-    }};
-    ($gib:literal GiB) => {{
-        const VALUE: $crate::options::ProofMemoryLimit = $crate::__private::proof_memory_gib($gib);
-        VALUE
-    }};
+impl Parallelism {
+    /// Single-threaded sequential execution.
+    #[must_use]
+    pub const fn sequential() -> Self {
+        Self::Sequential
+    }
+
+    /// Dedicated multi-worker execution with `workers` logical workers.
+    #[must_use]
+    pub const fn workers(workers: exec::WorkerCount) -> Self {
+        Self::Workers(workers)
+    }
+
+    /// Shared pool execution on `pool` with `workers` logical workers per epoch.
+    #[must_use]
+    pub const fn pool(pool: exec::ThreadPool, workers: exec::WorkerCount) -> Self {
+        Self::Pool { pool, workers }
+    }
+
+    /// Converts an [`exec::Execution`] directly into [`Parallelism`].
+    #[must_use]
+    pub fn from_execution(execution: &exec::Execution) -> Self {
+        match execution {
+            exec::Execution::Inline => Self::Sequential,
+            exec::Execution::Dedicated(w) => Self::Workers(*w),
+            exec::Execution::Pool { pool, workers } => Self::Pool {
+                pool: pool.clone(),
+                workers: *workers,
+            },
+        }
+    }
+
+    /// Returns the logical worker count configured by this mode.
+    #[must_use]
+    pub const fn worker_count(&self) -> exec::WorkerCount {
+        match self {
+            Self::Sequential => exec::WorkerCount::ONE,
+            Self::Workers(w) | Self::Pool { workers: w, .. } => *w,
+        }
+    }
+
+    /// Lowers this parallelism mode into an [`exec::Execution`].
+    #[must_use]
+    pub fn to_execution(&self) -> exec::Execution {
+        match self {
+            Self::Sequential => exec::Execution::Inline,
+            Self::Workers(w) => exec::Execution::Dedicated(*w),
+            Self::Pool { pool, workers } => exec::Execution::Pool {
+                pool: pool.clone(),
+                workers: *workers,
+            },
+        }
+    }
 }
 
-/// Compile-time checked [`TreeMemoryLimit`] literal (`MiB` or `GiB`).
-///
-/// Fails compilation if the limit lies outside `16 MiB ..= 256 GiB`.
-///
-/// ```
-/// use milp::options;
-///
-/// assert_eq!(options::tree_memory_limit!(64 MiB).as_bytes(), 64 << 20);
-/// assert_eq!(options::tree_memory_limit!(4 GiB), options::TreeMemoryLimit::DEFAULT);
-/// ```
-///
-/// ```compile_fail
-/// let _too_small = milp::options::tree_memory_limit!(8 MiB);
-/// ```
-///
-/// ```compile_fail
-/// let _too_big = milp::options::tree_memory_limit!(257 GiB);
-/// ```
-#[macro_export]
-macro_rules! tree_memory_limit {
-    ($mib:literal MiB) => {{
-        const VALUE: $crate::options::TreeMemoryLimit = $crate::__private::tree_memory_mib($mib);
-        VALUE
-    }};
-    ($gib:literal GiB) => {{
-        const VALUE: $crate::options::TreeMemoryLimit = $crate::__private::tree_memory_gib($gib);
-        VALUE
-    }};
+/// Lexicographic progression rule when an earlier objective level ends unsettled (without proving
+/// optimality or infeasibility).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnsettledPolicy {
+    /// Halt remaining lower-priority levels immediately to preserve exact held guarantees (default).
+    #[default]
+    Stop,
+    /// Drop remaining held bounds after an unsettled level so lower levels can continue and report
+    /// downgraded non-exact status.
+    DropHold,
 }
 
-/// Compile-time checked [`ToleranceRatio`] literal (`numerator / denominator`).
-///
-/// Fails compilation if `denominator == 0` or `numerator > denominator`.
-///
-/// ```
-/// use milp::options;
-///
-/// assert_eq!(options::tolerance_ratio!(2 / 100), options::tolerance_ratio!(1 / 50));
-/// ```
-///
-/// ```compile_fail
-/// let _div_zero = milp::options::tolerance_ratio!(1 / 0);
-/// ```
-///
-/// ```compile_fail
-/// let _gt_one = milp::options::tolerance_ratio!(3 / 2);
-/// ```
-#[macro_export]
-macro_rules! tolerance_ratio {
-    ($num:literal / $den:literal) => {{
-        const VALUE: $crate::options::ToleranceRatio =
-            $crate::__private::tolerance_ratio($num, $den);
-        VALUE
-    }};
+/// Per-level option overrides indexed by [`model::LevelId`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelOptions {
+    /// Optional deterministic budget override for this priority level.
+    pub budget: Option<Budget>,
+    /// Optional search effort override.
+    pub effort: Option<Effort>,
+    /// Lexicographic unsettled progression policy associated with this level.
+    pub unsettled: UnsettledPolicy,
 }
 
-#[doc(inline)]
-pub use crate::{memory_limit, time_limit, tolerance_ratio, tree_memory_limit, work_units};
+impl LevelOptions {
+    /// Creates default per-level overrides (`budget = None`, `effort = None`, `Stop`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the level-specific deterministic [`Budget`].
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Sets the level-specific [`Effort`].
+    #[must_use]
+    pub const fn with_effort(mut self, effort: Effort) -> Self {
+        self.effort = Some(effort);
+        self
+    }
+
+    /// Sets the [`UnsettledPolicy`] rule for this level.
+    #[must_use]
+    pub const fn with_unsettled(mut self, unsettled: UnsettledPolicy) -> Self {
+        self.unsettled = unsettled;
+        self
+    }
+}
+
+/// Minimal user-intent configuration for solving models via [`model::BuiltModel::solve`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Global deterministic budget across the solve.
+    pub budget: Budget,
+    /// Search intensification preset.
+    pub effort: Effort,
+    /// Execution parallelism topology.
+    pub parallelism: Parallelism,
+    /// Deterministic PRNG seed.
+    pub seed: Seed,
+    /// Global unsettled policy across lexicographic levels.
+    pub unsettled: UnsettledPolicy,
+    /// Optional wall-clock safety net.
+    pub time_limit: Option<TimeLimit>,
+    /// Soft branch-and-bound tree memory cap.
+    pub tree_memory: TreeMemoryLimit,
+    /// Optional per-level option overrides keyed by [`model::LevelId`].
+    pub level_overrides: BTreeMap<model::LevelId, LevelOptions>,
+    /// Optional cooperative cancellation signal.
+    pub cancel: Option<exec::CancelToken>,
+}
+
+impl Options {
+    /// Creates default calibrated solver options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Preset running pure exact branch-and-cut with all primal heuristics disabled.
+    #[must_use]
+    pub fn search_only() -> Self {
+        Self::default().with_effort(Effort::SearchOnly)
+    }
+
+    /// Sets the deterministic [`Budget`].
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Sets the [`Effort`] preset or custom configuration.
+    #[must_use]
+    pub const fn with_effort(mut self, effort: Effort) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    /// Sets execution [`Parallelism`] (`Sequential`, `Workers`, or `Pool`).
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
+    /// Convenience setter converting an [`exec::Execution`] into [`Parallelism`].
+    #[must_use]
+    pub fn with_execution(mut self, execution: &exec::Execution) -> Self {
+        self.parallelism = Parallelism::from_execution(execution);
+        self
+    }
+
+    /// Sets the deterministic [`Seed`].
+    #[must_use]
+    pub fn with_seed(mut self, seed: impl Into<Seed>) -> Self {
+        self.seed = seed.into();
+        self
+    }
+
+    /// Sets the [`UnsettledPolicy`] for lexicographic levels.
+    #[must_use]
+    pub const fn with_unsettled(mut self, unsettled: UnsettledPolicy) -> Self {
+        self.unsettled = unsettled;
+        self
+    }
+
+    /// Attaches a wall-clock safety-net [`TimeLimit`].
+    #[must_use]
+    pub const fn with_time_limit(mut self, limit: TimeLimit) -> Self {
+        self.time_limit = Some(limit);
+        self
+    }
+
+    /// Sets the branch-and-bound [`TreeMemoryLimit`].
+    #[must_use]
+    pub const fn with_tree_memory(mut self, limit: TreeMemoryLimit) -> Self {
+        self.tree_memory = limit;
+        self
+    }
+
+    /// Attaches a [`LevelOptions`] override for `level`.
+    #[must_use]
+    pub fn with_level_override(mut self, level: model::LevelId, opts: LevelOptions) -> Self {
+        self.level_overrides.insert(level, opts);
+        self
+    }
+
+    /// Attaches a cooperative [`exec::CancelToken`].
+    #[must_use]
+    pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+}
+
+/// Configuration for certified proof-checked solves via [`model::BuiltModel::solve_certified`].
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
+pub struct CertifiedOptions {
+    /// Maximum per-level proof buffer size retained in bytes.
+    pub proof_memory: ProofMemoryLimit,
+    /// Soft branch-and-bound tree memory cap.
+    pub tree_memory: TreeMemoryLimit,
+    /// Deterministic termination budget.
+    pub budget: Budget,
+    /// Optional wall-clock safety net.
+    pub time_limit: Option<TimeLimit>,
+    /// Execution parallelism topology.
+    pub parallelism: Parallelism,
+    /// Deterministic PRNG seed.
+    pub seed: Seed,
+    /// Lexicographic progression policy on unsettled levels.
+    pub unsettled: UnsettledPolicy,
+    /// Optional cooperative cancellation signal.
+    pub cancel: Option<exec::CancelToken>,
+}
+
+impl CertifiedOptions {
+    /// Creates default certified solver settings (`ProofMemoryLimit::DEFAULT`,
+    /// `TreeMemoryLimit::DEFAULT`, `Budget::Unlimited`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the per-level [`ProofMemoryLimit`].
+    #[must_use]
+    pub const fn with_proof_memory(mut self, limit: ProofMemoryLimit) -> Self {
+        self.proof_memory = limit;
+        self
+    }
+
+    /// Sets the branch-and-bound [`TreeMemoryLimit`].
+    #[must_use]
+    pub const fn with_tree_memory(mut self, limit: TreeMemoryLimit) -> Self {
+        self.tree_memory = limit;
+        self
+    }
+
+    /// Sets the deterministic [`Budget`].
+    #[must_use]
+    pub const fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Attaches a wall-clock safety-net [`TimeLimit`].
+    #[must_use]
+    pub const fn with_time_limit(mut self, limit: TimeLimit) -> Self {
+        self.time_limit = Some(limit);
+        self
+    }
+
+    /// Sets execution [`Parallelism`].
+    #[must_use]
+    pub fn with_parallelism(mut self, parallelism: Parallelism) -> Self {
+        self.parallelism = parallelism;
+        self
+    }
+
+    /// Sets the deterministic [`Seed`].
+    #[must_use]
+    pub fn with_seed(mut self, seed: impl Into<Seed>) -> Self {
+        self.seed = seed.into();
+        self
+    }
+
+    /// Sets the [`UnsettledPolicy`] rule.
+    #[must_use]
+    pub const fn with_unsettled(mut self, unsettled: UnsettledPolicy) -> Self {
+        self.unsettled = unsettled;
+        self
+    }
+
+    /// Attaches a cooperative [`exec::CancelToken`].
+    #[must_use]
+    pub fn with_cancel(mut self, token: exec::CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+}
+
+/// Complete low-level policies derived purely from user [`Options`] / [`CertifiedOptions`].
+#[derive(Clone, Debug)]
+pub(crate) struct DerivedPolicies {
+    pub(crate) mip: mip_policy::MipPolicy,
+    pub(crate) simplex: simplex_policy::SimplexPolicy,
+}
+
+/// Maps public user-intent [`Options`] (and optional [`CertifiedOptions`]) in one pure function
+/// onto validated exhaustive [`mip_policy::MipPolicy`] and [`simplex_policy::SimplexPolicy`].
+pub(crate) fn derive_policies(
+    options: &Options,
+    certified: Option<&CertifiedOptions>,
+) -> Result<DerivedPolicies, OptionsError> {
+    let primary_level = model::LevelId::from_slot(0);
+    let level_override = options.level_overrides.get(&primary_level);
+
+    let (budget, time_limit, tree_memory, parallelism, seed, unsettled, effort, cert_requested) =
+        match certified {
+            Some(cert) => (
+                cert.budget,
+                cert.time_limit,
+                cert.tree_memory,
+                &cert.parallelism,
+                cert.seed,
+                cert.unsettled,
+                Effort::Standard,
+                true,
+            ),
+            None => {
+                let effective_unsettled = if options.level_overrides.is_empty() {
+                    options.unsettled
+                } else if options
+                    .level_overrides
+                    .values()
+                    .any(|ov| ov.unsettled == UnsettledPolicy::DropHold)
+                {
+                    UnsettledPolicy::DropHold
+                } else {
+                    options.unsettled
+                };
+                let effective_effort = level_override
+                    .and_then(|ov| ov.effort)
+                    .unwrap_or(options.effort);
+                (
+                    options.budget,
+                    options.time_limit,
+                    options.tree_memory,
+                    &options.parallelism,
+                    options.seed,
+                    effective_unsettled,
+                    effective_effort,
+                    false,
+                )
+            }
+        };
+    let _ = time_limit;
+
+    let mut mip = mip_policy::MipPolicy::default();
+    apply_effort(&mut mip, effort);
+    apply_budget(&mut mip, budget, options.level_overrides.values());
+
+    mip.execution.seed = seed.get();
+    mip.execution.workers = mip_policy::WorkerCount::new(parallelism.worker_count().get())
+        .map_err(|e| OptionsError::InvalidPolicy {
+            detail: e.to_string(),
+        })?;
+    mip.search.epoch.tree_memory_limit = mip_policy::TreeMemoryBytes::new(tree_memory.as_bytes())
+        .map_err(|e| OptionsError::InvalidPolicy {
+        detail: e.to_string(),
+    })?;
+    mip.search.lex_hold.unsettled_exact = match unsettled {
+        UnsettledPolicy::Stop => mip_policy::UnsettledExactMode::Stop,
+        UnsettledPolicy::DropHold => mip_policy::UnsettledExactMode::DropHold,
+    };
+
+    if cert_requested {
+        mip.cert.mode = if cfg!(feature = "vipr") {
+            mip_policy::CertifiedMode::Vipr
+        } else {
+            mip_policy::CertifiedMode::Checked
+        };
+        mip.cert.verify_closed_leaves = mip_policy::Switch::On;
+        mip.cert.verify_incumbents = mip_policy::Switch::On;
+        mip.cert.farkas_conflict_proofs = mip_policy::Switch::On;
+        mip.lp_bridge.bound_evaluation = mip_policy::BoundEvalMode::Each;
+        if cfg!(feature = "vipr") {
+            mip.kernel.conflict_clauses = mip_policy::Switch::Off;
+            mip.presolve.enabled = mip_policy::Switch::Off;
+            mip.cuts.enabled = mip_policy::Switch::Off;
+            mip.symmetry.enabled = mip_policy::Switch::Off;
+        }
+    }
+
+    mip.validate().map_err(|e| OptionsError::InvalidPolicy {
+        detail: e.to_string(),
+    })?;
+
+    let mut simplex = mip.lp_bridge.to_simplex_policy();
+    simplex.perturbation.seed = seed.get();
+
+    Ok(DerivedPolicies { mip, simplex })
+}
+
+fn apply_effort(mip: &mut mip_policy::MipPolicy, effort: Effort) {
+    match effort {
+        Effort::Fast => {
+            mip.presolve.enabled = mip_policy::Switch::On;
+            mip.presolve.rounds = mip_policy::PositiveCount::const_new(3);
+            mip.cuts.enabled = mip_policy::Switch::On;
+            mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
+            mip.cuts.root_rounds = mip_policy::BoundCount::const_new(6);
+            mip.heur.enabled = mip_policy::Switch::On;
+            mip.heur.dive_and_pump.dive_max_depth = mip_policy::PositiveCount::const_new(4);
+        }
+        Effort::Standard => {}
+        Effort::Thorough => {
+            mip.presolve.enabled = mip_policy::Switch::On;
+            mip.presolve.rounds = mip_policy::PositiveCount::const_new(16);
+            mip.presolve.strengthen = mip_policy::Switch::On;
+            mip.presolve.structure = mip_policy::Switch::On;
+            mip.cuts.enabled = mip_policy::Switch::On;
+            mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
+            mip.cuts.root_rounds = mip_policy::BoundCount::const_new(24);
+            mip.cuts.node_rounds = mip_policy::BoundCount::const_new(2);
+            mip.heur.enabled = mip_policy::Switch::On;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::On;
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+        }
+        Effort::SearchOnly => {
+            mip.heur.enabled = mip_policy::Switch::Off;
+            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
+            mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+        }
+        Effort::Minimal => {
+            mip.presolve.enabled = mip_policy::Switch::Off;
+            mip.symmetry.enabled = mip_policy::Switch::Off;
+            mip.cuts.enabled = mip_policy::Switch::Off;
+            mip.heur.enabled = mip_policy::Switch::Off;
+            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
+            mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
+            mip.search.par_root.enabled = mip_policy::Switch::Off;
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+        }
+        Effort::Custom {
+            presolve,
+            cuts,
+            heuristics,
+        } => {
+            apply_presolve(mip, presolve);
+            apply_cuts(mip, cuts);
+            apply_heuristics(mip, heuristics);
+        }
+    }
+}
+
+fn apply_presolve(mip: &mut mip_policy::MipPolicy, presolve: Presolve) {
+    match presolve {
+        Presolve::Off => mip.presolve.enabled = mip_policy::Switch::Off,
+        Presolve::Enabled => mip.presolve.enabled = mip_policy::Switch::On,
+    }
+}
+
+fn apply_cuts(mip: &mut mip_policy::MipPolicy, cuts: Cuts) {
+    match cuts {
+        Cuts::Off => mip.cuts.enabled = mip_policy::Switch::Off,
+        Cuts::Conservative => {
+            mip.cuts.enabled = mip_policy::Switch::On;
+            mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
+        }
+        Cuts::Standard => {
+            mip.cuts.enabled = mip_policy::Switch::On;
+            mip.cuts.strategy = mip_policy::CutStrategy::Balanced;
+        }
+        Cuts::Aggressive => {
+            mip.cuts.enabled = mip_policy::Switch::On;
+            mip.cuts.strategy = mip_policy::CutStrategy::Aggressive;
+        }
+    }
+}
+
+fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
+    match heuristics {
+        Heuristics::Off => {
+            mip.heur.enabled = mip_policy::Switch::Off;
+            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
+            mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+        }
+        Heuristics::Light => {
+            mip.heur.enabled = mip_policy::Switch::On;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
+            mip.heur.dive_and_pump.dive_max_depth = mip_policy::PositiveCount::const_new(2);
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
+        }
+        Heuristics::Standard => {
+            mip.heur.enabled = mip_policy::Switch::On;
+        }
+        Heuristics::Aggressive => {
+            mip.heur.enabled = mip_policy::Switch::On;
+            mip.heur.polish_submip_enabled = mip_policy::Switch::On;
+            mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
+        }
+    }
+}
+
+fn apply_budget<'a>(
+    mip: &mut mip_policy::MipPolicy,
+    global_budget: Budget,
+    level_overrides: impl Iterator<Item = &'a LevelOptions>,
+) {
+    match global_budget {
+        Budget::Unlimited => {
+            mip.execution.work_limit = None;
+            mip.search.budgets.node_limit = None;
+            mip.search.budgets.solution_limit = None;
+        }
+        Budget::Work(units) => {
+            mip.execution.work_limit = Some(mip_policy::DetBudget::from_sub_ticks(units.get()));
+        }
+        Budget::Nodes(nodes) => {
+            mip.search.budgets.node_limit =
+                mip_policy::PositiveU64::new(nodes.get(), "node_limit").ok();
+        }
+        Budget::Solutions(sols) => {
+            mip.search.budgets.solution_limit =
+                mip_policy::PositiveCount::new(sols.get(), "solution_limit").ok();
+        }
+    }
+
+    for ov in level_overrides {
+        if let Some(level_budget) = ov.budget {
+            match level_budget {
+                Budget::Unlimited => {}
+                Budget::Work(units) => {
+                    let next = mip_policy::DetBudget::from_sub_ticks(units.get());
+                    let merged = match mip.search.budgets.level_work_limit {
+                        Some(prev) if prev < next => prev,
+                        _ => next,
+                    };
+                    mip.search.budgets.level_work_limit = Some(merged);
+                }
+                Budget::Nodes(nodes) => {
+                    mip.search.budgets.node_limit =
+                        mip_policy::PositiveU64::new(nodes.get(), "node_limit").ok();
+                }
+                Budget::Solutions(sols) => {
+                    mip.search.budgets.solution_limit =
+                        mip_policy::PositiveCount::new(sols.get(), "solution_limit").ok();
+                }
+            }
+        }
+    }
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+
+    if a == 0 { 1 } else { a }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use milp_mip::policy as mip_policy;
+
+    use crate::{exact, exec, model, options};
+
+    #[test]
+    fn options_derive_policies_validates_all_presets() {
+        let w2 = exec::WorkerCount::new(2).expect("2 workers");
+        let opts = options::Options::new()
+            .with_budget(options::Budget::Work(
+                options::WorkUnits::new(50_000).expect("50k"),
+            ))
+            .with_effort(options::Effort::custom(
+                options::Presolve::Enabled,
+                options::Cuts::Aggressive,
+                options::Heuristics::Light,
+            ))
+            .with_parallelism(options::Parallelism::workers(w2))
+            .with_seed(42_u64)
+            .with_unsettled(options::UnsettledPolicy::DropHold)
+            .with_tree_memory(options::TreeMemoryLimit::from_mib(64).expect("64 MiB"))
+            .with_level_override(
+                model::LevelId::from_slot(0),
+                options::LevelOptions::new()
+                    .with_budget(options::Budget::Nodes(NonZeroU64::new(100).expect("100"))),
+            );
+
+        let derived = options::derive_policies(&opts, None).expect("derives");
+        assert_eq!(derived.mip.execution.seed, 42);
+        assert_eq!(derived.mip.execution.workers.get(), 2);
+        assert_eq!(
+            derived.mip.cuts.strategy,
+            mip_policy::CutStrategy::Aggressive
+        );
+        assert_eq!(
+            derived.mip.search.lex_hold.unsettled_exact,
+            mip_policy::UnsettledExactMode::DropHold
+        );
+        assert_eq!(derived.simplex.perturbation.seed, 42);
+
+        let sol_opts = options::Options::search_only()
+            .with_budget(options::Budget::Solutions(NonZeroU32::new(3).expect("3")));
+        let sol_derived = options::derive_policies(&sol_opts, None).expect("sol derives");
+        assert!(sol_derived.mip.heur.enabled.is_off());
+
+        let cert = options::CertifiedOptions::new()
+            .with_proof_memory(options::ProofMemoryLimit::from_mib(32).expect("32 MiB"));
+        let cert_derived = options::derive_policies(&opts, Some(&cert)).expect("cert derives");
+        assert!(cert_derived.mip.cert.verify_closed_leaves.is_on());
+
+        let abs =
+            options::AbsoluteTolerance::from_decimal(&exact::Decimal::from_i64(2)).expect("abs");
+        assert_eq!(abs.value(), &exact::Rational::from_i64(2));
+        let ratio = options::ToleranceRatio::new(2, 100).expect("ratio");
+        assert_eq!((ratio.numerator(), ratio.denominator().get()), (1, 50));
+    }
+}

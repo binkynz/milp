@@ -1,41 +1,30 @@
-//! Independent exact rational feasibility and objective verification.
+//! Independent exact rational feasibility, integrality, objective, and recession ray verifier.
 //!
-//! Verifies candidate solutions and rational point slices directly against a [`model::Model`]
-#![cfg_attr(
-    feature = "mps",
-    doc = "(or an unscaled [`crate::mps::LoadedMps`]) in exact rational arithmetic with zero floating-point"
-)]
-#![cfg_attr(
-    not(feature = "mps"),
-    doc = "(or an unscaled `LoadedMps` when feature `mps` is enabled) in exact rational arithmetic with zero floating-point"
-)]
-//! tolerance, catching sub-tolerance violations and evaluating multi-level lexicographic
-//! objectives.
-//!
-//! # References
-//!
-//! - Sander Borst, Leon Eifler, Ambros Gleixner (2024). Certified constraint propagation and dual
-//!   proof analysis in a numerically exact MIP solver. arXiv:2403.13567.
+//! Verifies candidate solutions and solve [`outcome::Outcome`]s directly against [`model::BuiltModel`]
+#![cfg_attr(feature = "mps", doc = "(and optionally [`crate::mps::LoadedMps`])")]
+//! using exact rational arithmetic with zero floating-point tolerance.
 
 use std::fmt;
 
+use num_bigint::BigInt;
+use num_traits::Zero as _;
 use thiserror::Error;
 
-use milp_core::{check as core_check, scale};
+use milp_core::{check as core_check, problem, proof, space};
 use milp_exact::number;
 
 #[cfg(feature = "mps")]
 use crate::mps;
-use crate::{exact, model, solve};
+use crate::{exact, model, outcome};
 
 /// Whether integer-variable integrality is enforced during verification.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CheckMode {
-    /// Enforce both linear constraints/bounds and integer-variable integrality.
+    /// Enforce all bounds, rows, indicators, cardinalities, and integrality constraints (default).
     #[default]
     Integral,
-    /// Enforce linear constraints and bounds only (LP relaxation).
+    /// Check LP relaxation feasibility only (ignore integer-variable integrality).
     Relaxed,
 }
 
@@ -48,316 +37,408 @@ impl CheckMode {
     }
 }
 
-/// Details of a variable bound violation.
+/// Variable bound mismatch detail.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnMismatch {
     /// Zero-based variable index.
     pub column: usize,
-    /// Variable name.
+    /// Optional or default variable label.
     pub name: String,
     /// Candidate value.
     pub value: exact::Rational,
-    /// Violated bound value.
+    /// Violated bound limit.
     pub bound: exact::Rational,
 }
 
 impl fmt::Display for ColumnMismatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            formatter,
-            "column {} ({}) value {} vs bound {}",
+            f,
+            "variable {} ({}) value {} violated bound {}",
             self.column, self.name, self.value, self.bound
         )
     }
 }
 
-/// Details of an integrality violation.
+/// Integrality mismatch detail on a discrete variable.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntegralityMismatch {
     /// Zero-based variable index.
     pub column: usize,
-    /// Variable name.
+    /// Variable label.
     pub name: String,
-    /// Fractional candidate value.
+    /// Non-integral candidate value.
     pub value: exact::Rational,
 }
 
 impl fmt::Display for IntegralityMismatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            formatter,
-            "column {} ({}) value {} is not integral",
+            f,
+            "variable {} ({}) value {} is not integral",
             self.column, self.name, self.value
         )
     }
 }
 
-/// Details of a linear row activity violation.
+/// Linear constraint activity mismatch detail.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowMismatch {
-    /// Zero-based constraint row index.
+    /// Zero-based constraint index.
     pub row: usize,
-    /// Row name.
+    /// Constraint label.
     pub name: String,
-    /// Exact row activity.
+    /// Exact row activity `a^T x`.
     pub activity: exact::Rational,
-    /// Violated row limit.
+    /// Violated activity limit.
     pub bound: exact::Rational,
 }
 
 impl fmt::Display for RowMismatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
-            formatter,
-            "row {} ({}) activity {} vs limit {}",
+            f,
+            "constraint {} ({}) activity {} violated bound {}",
             self.row, self.name, self.activity, self.bound
         )
     }
 }
 
-/// Exact feasibility violation detected by [`check_model`] or [`check_point`],
-#[cfg_attr(feature = "mps", doc = "or [`check_mps`].")]
-#[cfg_attr(not(feature = "mps"), doc = "or `check_mps` (feature `mps`).")]
+/// Exact verification failure reported by `check_*` functions.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Violation {
-    /// Point slice length did not match the model's variable count.
-    #[error("point length {actual} does not match variable count {expected}")]
+    /// Vector length did not match model variable count.
+    #[error("point length {actual} does not match model variable count {expected}")]
     LengthMismatch {
-        /// Expected number of variables.
+        /// Expected variable count.
         expected: usize,
-        /// Provided slice length.
+        /// Provided point length.
         actual: usize,
     },
-    /// Variable value fell strictly below its lower bound.
+    /// Variable violated its lower bound.
     #[error("lower bound violated: {0}")]
     ColumnLower(Box<ColumnMismatch>),
-    /// Variable value lay strictly above its upper bound.
+    /// Variable violated its upper bound.
     #[error("upper bound violated: {0}")]
     ColumnUpper(Box<ColumnMismatch>),
-    /// Integer variable took a non-integral value under [`CheckMode::Integral`].
+    /// Discrete variable was assigned a fractional value in [`CheckMode::Integral`].
     #[error("integrality violated: {0}")]
     Integrality(Box<IntegralityMismatch>),
-    /// Linear row activity fell strictly below its lower limit.
-    #[error("row lower limit violated: {0}")]
+    /// Row violated its lower bound.
+    #[error("row lower bound violated: {0}")]
     RowLower(Box<RowMismatch>),
-    /// Linear row activity lay strictly above its upper limit.
-    #[error("row upper limit violated: {0}")]
+    /// Row violated its upper bound.
+    #[error("row upper bound violated: {0}")]
     RowUpper(Box<RowMismatch>),
-    /// Model constraint or objective referenced an out-of-range variable index.
-    #[error("expression references column {column} out of range (num_columns = {num_columns})")]
-    UnknownColumn {
-        /// Out-of-range column index.
-        column: usize,
-        /// Model variable count.
-        num_columns: usize,
+    /// Native indicator implication did not hold.
+    #[error("indicator constraint {constraint} payload violated while active")]
+    IndicatorViolated {
+        /// Zero-based constraint index.
+        constraint: usize,
     },
-    /// Lexicographic level referenced an unknown objective index.
-    #[error("level {level} references unknown objective {objective}")]
-    UnknownObjective {
+    /// Native cardinality constraint failed.
+    #[error("cardinality constraint {constraint} sum {sum} vs rhs {rhs}")]
+    CardinalityViolated {
+        /// Zero-based constraint index.
+        constraint: usize,
+        /// Exact active member count.
+        sum: u64,
+        /// Required rhs.
+        rhs: u32,
+    },
+    /// Evaluated objective values differed from those claimed by [`outcome::Outcome`].
+    #[error("reported objective at level {level} was {reported}, expected {computed}")]
+    ObjectiveMismatch {
         /// Level index.
         level: usize,
-        /// Missing objective index.
-        objective: usize,
+        /// Claimed objective.
+        reported: exact::Rational,
+        /// Independently computed objective.
+        computed: exact::Rational,
     },
-    /// Unscaled MPS check was requested on a trivially infeasible model with no lowered model.
-    #[error("loaded MPS model was proven trivially infeasible at load time")]
-    TriviallyInfeasible,
-    /// Unclassified core verification failure.
-    #[error("{0}")]
-    Other(String),
+    /// Exact recession ray verification failed.
+    #[error("recession ray failed exact verification: {detail}")]
+    InvalidRay {
+        /// Reason ray verification failed.
+        detail: String,
+    },
+    /// Verification could not proceed due to missing witness or unsupported structural index.
+    #[error("verification error: {detail}")]
+    InvalidInput {
+        /// Detail.
+        detail: String,
+    },
 }
 
-impl Violation {
-    fn from_core(err: core_check::Violation) -> Self {
-        match err {
-            core_check::Violation::LengthMismatch { expected, actual } => {
-                Self::LengthMismatch { expected, actual }
-            }
-            core_check::Violation::ColumnLower(m) => Self::ColumnLower(Box::new(ColumnMismatch {
-                column: m.column,
-                name: m.name,
-                value: exact::Rational::from_number(m.value),
-                bound: exact::Rational::from_number(m.bound),
-            })),
-            core_check::Violation::ColumnUpper(m) => Self::ColumnUpper(Box::new(ColumnMismatch {
-                column: m.column,
-                name: m.name,
-                value: exact::Rational::from_number(m.value),
-                bound: exact::Rational::from_number(m.bound),
-            })),
-            core_check::Violation::Integrality(m) => {
-                Self::Integrality(Box::new(IntegralityMismatch {
-                    column: m.column,
-                    name: m.name,
-                    value: exact::Rational::from_number(m.value),
-                }))
-            }
-            core_check::Violation::RowLower(m) => Self::RowLower(Box::new(RowMismatch {
-                row: m.row,
-                name: m.name,
-                activity: exact::Rational::from_number(m.activity),
-                bound: exact::Rational::from_number(m.bound),
-            })),
-            core_check::Violation::RowUpper(m) => Self::RowUpper(Box::new(RowMismatch {
-                row: m.row,
-                name: m.name,
-                activity: exact::Rational::from_number(m.activity),
-                bound: exact::Rational::from_number(m.bound),
-            })),
-            core_check::Violation::UnknownColumn {
-                column,
-                num_columns,
-            } => Self::UnknownColumn {
-                column,
-                num_columns,
-            },
-            core_check::Violation::UnknownObjective { level, objective } => {
-                Self::UnknownObjective { level, objective }
-            }
-            other => Self::Other(other.to_string()),
-        }
-    }
+/// Verified objective vector and check mode produced by [`check_model`] or [`check_point`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckReport {
+    /// Mode used during verification.
+    pub mode: CheckMode,
+    /// Exact evaluated objective values in priority order (in original model units and sense).
+    pub objectives: Vec<exact::Rational>,
 }
 
-/// Independently verifies `solution` in exact rational arithmetic against `model`.
-///
-/// On success, returns the exact objective value of each lexicographic level in priority order,
-/// oriented in `model`'s original [`model::Sense`].
+/// Independently verifies `solution` against `built` in exact rational arithmetic using
+/// [`CheckMode::Integral`].
 pub fn check_model(
-    model: &model::Model,
-    solution: &solve::Solution,
-    mode: CheckMode,
-) -> Result<Vec<exact::Rational>, Violation> {
-    check_point(model, solution.as_slice(), mode)
+    built: &model::BuiltModel,
+    solution: &outcome::Solution,
+) -> Result<CheckReport, Violation> {
+    check_point(built, solution.values(), CheckMode::Integral)
 }
 
-/// Independently verifies a dense rational `point` vector in exact arithmetic against `model`.
-///
-/// On success, returns the exact objective value of each lexicographic level in priority order,
-/// oriented in `model`'s original [`model::Sense`].
+/// Independently verifies raw rational coordinates `point` against `built` under `mode`.
 pub fn check_point(
-    model: &model::Model,
+    built: &model::BuiltModel,
     point: &[exact::Rational],
     mode: CheckMode,
-) -> Result<Vec<exact::Rational>, Violation> {
-    let raw_point: Vec<number::Rational> = point.iter().map(exact::Rational::to_number).collect();
-    let scaled_point = match model.rescale() {
-        Some(rescale) => rescale.scale_primal(&raw_point).map_err(|err| match err {
-            scale::ScaleError::ColumnCountMismatch { expected, actual } => {
-                Violation::LengthMismatch { expected, actual }
-            }
-            other => Violation::Other(other.to_string()),
-        })?,
-        None => raw_point,
-    };
-    let min_values = core_check::check_problem(model.base_problem(), &scaled_point, mode.to_core())
-        .map_err(|err| unscale_violation(err, model))?;
+) -> Result<CheckReport, Violation> {
+    let raw_point: Vec<number::Rational> = point
+        .iter()
+        .cloned()
+        .map(exact::Rational::into_number)
+        .collect();
+    let vals = core_check::check_problem_original(built.core_problem(), &raw_point, mode.to_core())
+        .map_err(map_core_violation)?;
+    let objectives = vals.into_iter().map(exact::Rational::from_number).collect();
 
-    Ok(min_values
-        .into_iter()
-        .enumerate()
-        .map(|(idx, val)| {
-            if let Some(rescale) = model.rescale()
-                && let Ok(unscaled) = rescale.unscale_objective(idx, &val)
-            {
-                return exact::Rational::from_number(unscaled);
-            }
-            let rat = exact::Rational::from_number(val);
-            match model
-                .senses()
-                .get(idx)
-                .copied()
-                .unwrap_or(model::Sense::Minimize)
-            {
-                model::Sense::Minimize => rat,
-                model::Sense::Maximize => rat.negated(),
-            }
-        })
-        .collect())
+    Ok(CheckReport { mode, objectives })
 }
 
-fn unscale_violation(err: core_check::Violation, model: &model::Model) -> Violation {
-    let unscale_col = |col_idx: usize, val: number::Rational| -> number::Rational {
-        if let Some(scale) = model
-            .rescale()
-            .and_then(|rs| rs.column_scales().get(col_idx))
-            && scale.as_ratio_i128() != Some((1, 1))
-        {
-            return val.checked_div(scale).unwrap_or(val);
-        }
+/// Independently verifies an exact integer recession `ray` (and optional `base` primal point)
+/// against `built`.
+pub fn check_ray(
+    built: &model::BuiltModel,
+    base: Option<&outcome::Solution>,
+    ray: &outcome::Ray,
+) -> Result<(), Violation> {
+    let prob = built.core_problem();
+    let num_vars = built.num_vars();
+    let lvl = ray.level().to_core();
 
-        val
+    let scaled_entries: Vec<(problem::column::Id, i128)> = match prob.rescale() {
+        Some(rs) => {
+            let mut scaled_rats = Vec::with_capacity(num_vars);
+            for slot in 0..num_vars {
+                let var = u32::try_from(slot)
+                    .map(model::Var::from_slot)
+                    .unwrap_or_else(|_| model::Var::from_slot(0));
+                let step = ray.step(var);
+                let col_scale =
+                    rs.column_scales()
+                        .get(slot)
+                        .ok_or_else(|| Violation::InvalidInput {
+                            detail: String::from("missing column scale during ray check"),
+                        })?;
+                scaled_rats.push((number::Rational::from(step) * col_scale).into_big_rational());
+            }
+            let lcm = milp_exact::rational::Rational::common_denom(scaled_rats.iter());
+            let mut entries = Vec::new();
+            for (slot, rat) in scaled_rats.into_iter().enumerate() {
+                let scaled_big: BigInt = milp_exact::rational::Rational::scale_to(&rat, &lcm);
+                if !scaled_big.is_zero() {
+                    let s128 = i128::try_from(&scaled_big).map_err(|_| Violation::InvalidRay {
+                        detail: String::from("scaled ray entry overflowed i128"),
+                    })?;
+                    let col = u32::try_from(slot)
+                        .map(problem::column::Id::new)
+                        .map_err(|_| Violation::InvalidInput {
+                            detail: String::from("column index overflowed u32"),
+                        })?;
+                    entries.push((col, s128));
+                }
+            }
+            entries
+        }
+        None => ray
+            .entries()
+            .iter()
+            .filter(|(_, s)| *s != 0)
+            .map(|&(v, s)| (v.to_column(), s))
+            .collect(),
     };
-    let unscale_row = |row_idx: usize, val: number::Rational| -> number::Rational {
-        if row_idx < model.num_rows()
-            && let Some(scale) = model.row_scales().and_then(|rs| rs.get(row_idx))
-            && scale.as_ratio_i128() != Some((1, 1))
+
+    let core_ray = proof::Ray::new(scaled_entries);
+    if let Some(sol) = base {
+        let _ = check_point(built, sol.values(), CheckMode::Integral)?;
+        let raw_ints: Option<Vec<i64>> = sol.values().iter().map(|r| r.as_i64()).collect();
+        if prob.rescale().is_none()
+            && let Some(ints) = raw_ints
         {
-            return val.checked_div(scale).unwrap_or(val);
+            let pt = space::Point::new(ints);
+            core_ray
+                .check_at(prob, &pt, lvl, &[], &[])
+                .map_err(|e| Violation::InvalidRay {
+                    detail: format!("{e:?}"),
+                })?;
+            return Ok(());
         }
+    }
 
-        val
-    };
+    core_ray
+        .check(prob, lvl, &[], &[])
+        .map_err(|e| Violation::InvalidRay {
+            detail: format!("{e:?}"),
+        })?;
 
-    match err {
-        core_check::Violation::ColumnLower(mut m) => {
-            m.value = unscale_col(m.column, m.value);
-            m.bound = unscale_col(m.column, m.bound);
-            Violation::from_core(core_check::Violation::ColumnLower(m))
+    Ok(())
+}
+
+/// Independently verifies every primal claim, objective vector, and recession ray in `out`
+/// against `built`.
+pub fn check_outcome(built: &model::BuiltModel, out: &outcome::Outcome) -> Result<(), Violation> {
+    match out {
+        outcome::Outcome::Optimal(opt) => {
+            let report = check_model(built, opt.solution())?;
+            verify_objectives(opt.objectives(), &report.objectives)
         }
-        core_check::Violation::ColumnUpper(mut m) => {
-            m.value = unscale_col(m.column, m.value);
-            m.bound = unscale_col(m.column, m.bound);
-            Violation::from_core(core_check::Violation::ColumnUpper(m))
+        outcome::Outcome::Feasible(feas) => {
+            let report = check_model(built, feas.solution())?;
+            verify_objectives(feas.objectives(), &report.objectives)
         }
-        core_check::Violation::RowLower(mut m) => {
-            m.activity = unscale_row(m.row, m.activity);
-            m.bound = unscale_row(m.row, m.bound);
-            Violation::from_core(core_check::Violation::RowLower(m))
+        outcome::Outcome::Unbounded(unb) => {
+            if let Some(base) = unb.base_solution() {
+                let _ = check_model(built, base)?;
+            }
+            if let Some(ray) = unb.ray() {
+                check_ray(built, unb.base_solution(), ray)?;
+            }
+            Ok(())
         }
-        core_check::Violation::RowUpper(mut m) => {
-            m.activity = unscale_row(m.row, m.activity);
-            m.bound = unscale_row(m.row, m.bound);
-            Violation::from_core(core_check::Violation::RowUpper(m))
-        }
-        other => Violation::from_core(other),
+        outcome::Outcome::Infeasible(_) | outcome::Outcome::Unknown(_) => Ok(()),
     }
 }
 
-/// Independently verifies `solution` in exact rational arithmetic against the original unscaled
-/// MPS formulation inside `loaded`.
-///
-/// On success, returns the exact unscaled objective values in the MPS file's original sense and
-/// units (including constant offset).
+/// Independently checks an unscaled MPS solve outcome directly against original MPS declarations.
 #[cfg(feature = "mps")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
-pub fn check_mps(
-    loaded: &mps::LoadedMps,
-    solution: &solve::Solution,
-    mode: CheckMode,
-) -> Result<Vec<exact::Rational>, Violation> {
-    check_mps_point(loaded, solution.as_slice(), mode)
+pub fn check_mps(loaded: &mps::LoadedMps, out: &outcome::Outcome) -> Result<(), Violation> {
+    if let Some(built) = loaded.model() {
+        check_outcome(built, out)?;
+    }
+    if let (Some(raw_mdl), Some(sol), Some(claimed_obj)) =
+        (loaded.raw_model(), out.solution(), out.objective())
+    {
+        let raw_pt: Vec<number::Rational> = sol
+            .values()
+            .iter()
+            .cloned()
+            .map(exact::Rational::into_number)
+            .collect();
+        let vals = core_check::check_raw(raw_mdl, &raw_pt, core_check::CheckMode::Integral)
+            .map_err(map_core_violation)?;
+        if let Some(computed) = vals.first().cloned().map(exact::Rational::from_number)
+            && &computed != claimed_obj
+        {
+            return Err(Violation::ObjectiveMismatch {
+                level: 0,
+                reported: claimed_obj.clone(),
+                computed,
+            });
+        }
+    }
+
+    Ok(())
 }
 
-/// Independently verifies a dense rational `point` vector (in canonical MPS variable order) in
-/// exact rational arithmetic against the original unscaled MPS formulation inside `loaded`.
-///
-/// On success, returns the exact unscaled objective values in the MPS file's original sense and
-/// units (including constant offset).
-#[cfg(feature = "mps")]
-#[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
-pub fn check_mps_point(
-    loaded: &mps::LoadedMps,
-    point: &[exact::Rational],
-    mode: CheckMode,
-) -> Result<Vec<exact::Rational>, Violation> {
-    let raw_point: Vec<number::Rational> = point.iter().map(exact::Rational::to_number).collect();
-    let vals = core_check::check_raw(loaded.raw_model(), &raw_point, mode.to_core())
-        .map_err(Violation::from_core)?;
+fn verify_objectives(
+    reported: &[exact::Rational],
+    computed: &[exact::Rational],
+) -> Result<(), Violation> {
+    for (idx, (rep, comp)) in reported.iter().zip(computed.iter()).enumerate() {
+        if rep != comp {
+            return Err(Violation::ObjectiveMismatch {
+                level: idx,
+                reported: rep.clone(),
+                computed: comp.clone(),
+            });
+        }
+    }
 
-    Ok(vals.into_iter().map(exact::Rational::from_number).collect())
+    Ok(())
+}
+
+fn map_core_violation(v: core_check::Violation) -> Violation {
+    match v {
+        core_check::Violation::LengthMismatch { expected, actual } => {
+            Violation::LengthMismatch { expected, actual }
+        }
+        core_check::Violation::ColumnLower(c) => Violation::ColumnLower(Box::new(ColumnMismatch {
+            column: c.column,
+            name: c.name,
+            value: exact::Rational::from_number(c.value),
+            bound: exact::Rational::from_number(c.bound),
+        })),
+        core_check::Violation::ColumnUpper(c) => Violation::ColumnUpper(Box::new(ColumnMismatch {
+            column: c.column,
+            name: c.name,
+            value: exact::Rational::from_number(c.value),
+            bound: exact::Rational::from_number(c.bound),
+        })),
+        core_check::Violation::Integrality(i) => {
+            Violation::Integrality(Box::new(IntegralityMismatch {
+                column: i.column,
+                name: i.name,
+                value: exact::Rational::from_number(i.value),
+            }))
+        }
+        core_check::Violation::RowLower(r) => Violation::RowLower(Box::new(RowMismatch {
+            row: r.row,
+            name: r.name,
+            activity: exact::Rational::from_number(r.activity),
+            bound: exact::Rational::from_number(r.bound),
+        })),
+        core_check::Violation::RowUpper(r) => Violation::RowUpper(Box::new(RowMismatch {
+            row: r.row,
+            name: r.name,
+            activity: exact::Rational::from_number(r.activity),
+            bound: exact::Rational::from_number(r.bound),
+        })),
+        core_check::Violation::Indicator(ind) => Violation::IndicatorViolated {
+            constraint: ind.constraint,
+        },
+        core_check::Violation::Cardinality(card) => Violation::CardinalityViolated {
+            constraint: card.constraint,
+            sum: card
+                .active_count
+                .as_i128()
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(u64::MAX),
+            rhs: card.rhs,
+        },
+        other => Violation::InvalidInput {
+            detail: other.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{check, exact, model, options, outcome};
+
+    #[test]
+    fn check_model_and_outcome_verify_exact_solution() {
+        let mut m = model::Model::new();
+        let x = m.int_var(0..=5).expect("x");
+        let y = m.real_var(0.0..=5.0).expect("y");
+        m.constrain((2 * x + y).le(7)).expect("c1");
+        m.maximize(3 * x + 2 * y).expect("obj");
+        let built = m.build().expect("builds");
+
+        let out = built.solve(&options::Options::default()).expect("solves");
+        assert!(matches!(out, outcome::Outcome::Optimal(_)));
+        check::check_outcome(&built, &out).expect("outcome checks");
+
+        let bad = outcome::Solution::new(vec![
+            exact::Rational::from_i64(4),
+            exact::Rational::from_i64(0),
+        ]);
+        assert!(check::check_model(&built, &bad).is_err());
+    }
 }

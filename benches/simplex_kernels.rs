@@ -20,9 +20,8 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use rand::{Rng as _, SeedableRng as _};
 use rand_chacha::ChaCha8Rng;
 
-use milp_simplex::engine::{self, settings};
 use milp_simplex::model::{builder, column, row, term};
-use milp_simplex::{bound, solve};
+use milp_simplex::{bound, policy, session, solve};
 
 struct BuiltLp {
     model: Arc<milp_simplex::model::Model>,
@@ -98,7 +97,12 @@ fn bench_cold_solve(c: &mut Criterion) {
 
         group.bench_function(format!("cold_{rows}x{cols}_safe_each"), |bencher| {
             bencher.iter_batched(
-                || engine::Engine::new(Arc::clone(&built.model), settings::Settings::default()),
+                || {
+                    session::Session::new(
+                        Arc::clone(&built.model),
+                        policy::SimplexPolicy::default(),
+                    )
+                },
                 |mut eng| {
                     let res = eng.solve(default_request(solve::Bound::Each));
                     let safe = match res {
@@ -122,7 +126,7 @@ fn bench_warm_branch_and_undo(c: &mut Criterion) {
         return;
     };
 
-    let mut eng = engine::Engine::new(Arc::clone(&built.model), settings::Settings::default());
+    let mut eng = session::Session::new(Arc::clone(&built.model), policy::SimplexPolicy::default());
     let req = default_request(solve::Bound::Each);
     let branch_target = built.cols.iter().copied().find_map(|col| {
         let bnd = eng.bounds(bound::Target::Column(col))?;
@@ -181,8 +185,10 @@ fn bench_cut_append_and_resolve(c: &mut Criterion) {
     c.bench_function("simplex_kernels/append_cut_and_resolve", |bencher| {
         bencher.iter_batched(
             || {
-                let mut eng =
-                    engine::Engine::new(Arc::clone(&built.model), settings::Settings::default());
+                let mut eng = session::Session::new(
+                    Arc::clone(&built.model),
+                    policy::SimplexPolicy::default(),
+                );
                 let _ = eng.solve(req);
                 eng
             },

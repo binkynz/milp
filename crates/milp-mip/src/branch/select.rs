@@ -1,0 +1,649 @@
+//! Candidate ranking and reliability strong-branching selection implementing both standalone
+//! [`branch::BranchSelector`] and LP-assisted probing selection.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use milp_core::clock;
+use milp_core::domain;
+use milp_core::problem::metadata;
+use milp_exact::number;
+
+use crate::branch::{self, probe, pseudocost, trail};
+use crate::lp_bridge::session;
+use crate::policy;
+
+const DEFAULT_SB_MAX_CANDIDATES: usize = 8;
+const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = 64_000;
+
+/// Outcome returned by [`ReliabilitySelector::select_with_lp`], capturing forced strong-branching
+/// fixings that require re-solving the node relaxation before choosing a branching variable.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LpSelectOutcome {
+    /// Selected two-child branching partition.
+    Branch(Box<branch::BranchStep>),
+    /// Proved node infeasibility or dominance during strong-branching probes.
+    PruneNode {
+        /// Exact pruning diagnosis.
+        reason: branch::PruneReason,
+    },
+    /// At least one probe arm proved infeasible/cutoff, tightening all active candidates and
+    /// requiring parent relaxation re-optimization after applying `fixings`.
+    TightenedResolve(Vec<branch::DomainBoundChange>),
+}
+
+/// Additional LP relaxation state bundled cleanly for strong-branching candidate selection.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct LpSelectContext {
+    /// Approximate relaxation objective at the current node.
+    pub parent_obj: f64,
+    /// Optional verified exact dual lower bound of the parent LP.
+    pub cutoff: Option<i64>,
+    /// Constant objective offset added when lifting simplex dual bounds to model space.
+    pub obj_offset: i128,
+}
+
+/// Deterministic reliability / strong / hybrid branching selector pairing
+/// [`branch::PseudocostTable`] with [`probe::probe_candidate`].
+#[derive(Clone, Debug)]
+pub struct ReliabilitySelector {
+    table: branch::PseudocostTable,
+    pending: pseudocost::PendingPseudocostUpdates,
+}
+
+impl ReliabilitySelector {
+    /// Creates a [`ReliabilitySelector`] initialized with deterministic seed `seed`.
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            table: branch::PseudocostTable::new(seed),
+            pending: pseudocost::PendingPseudocostUpdates::new(),
+        }
+    }
+
+    /// Borrows the internal [`branch::PseudocostTable`].
+    #[must_use]
+    pub const fn table(&self) -> &branch::PseudocostTable {
+        &self.table
+    }
+
+    /// Mutably borrows the internal [`branch::PseudocostTable`].
+    #[must_use]
+    pub fn table_mut(&mut self) -> &mut branch::PseudocostTable {
+        &mut self.table
+    }
+
+    /// Drains any accumulated pending pseudocost updates after epoch completion.
+    pub fn take_pending(&mut self) -> pseudocost::PendingPseudocostUpdates {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Advances node counter by one step (updating strong-branching zero-gain cooldown).
+    pub fn step_node(&mut self) {
+        self.table.step_node();
+    }
+
+    /// Selects the highest-scoring candidate using reliability strong-branching probes on `lp` and `trail`,
+    /// applying forced bound deductions directly onto `trail` and `lp`.
+    pub fn select_with_lp(
+        &mut self,
+        input: branch::BranchInput<'_>,
+        lp_ctx: LpSelectContext,
+        lp: &mut session::LpSession,
+        trail: &mut trail::BranchTrail,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Result<LpSelectOutcome, branch::BranchError> {
+        if input.candidates.is_empty() {
+            return Err(branch::BranchError::EmptyCandidateSet);
+        }
+
+        let top_priority = input
+            .candidates
+            .iter()
+            .map(|c| c.priority_class)
+            .min()
+            .unwrap_or_else(|| metadata::PriorityClass::new(0));
+        let mut eligible: Vec<&branch::BranchCandidate> = input
+            .candidates
+            .iter()
+            .filter(|c| c.priority_class == top_priority)
+            .collect();
+        eligible.sort_by_key(|c| c.col);
+
+        let allow_sb = input.policy.probe.max_pivots.get() > 0 && !self.table.in_cooldown();
+        let min_obs = input.policy.scoring.reliability_threshold.get();
+        let max_sb_cands = DEFAULT_SB_MAX_CANDIDATES;
+
+        let mut ranked_unreliable: Vec<(&branch::BranchCandidate, u64)> = eligible
+            .iter()
+            .copied()
+            .filter(|c| {
+                self.table
+                    .entry(c.col)
+                    .is_none_or(|e| !e.is_reliable(min_obs))
+            })
+            .map(|c| {
+                let (s, _) = pseudocost::score_candidate_ppm(
+                    c,
+                    self.table.entry(c.col),
+                    &input.policy.scoring,
+                );
+                (c, s)
+            })
+            .collect();
+        ranked_unreliable.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.col.cmp(&b.0.col)));
+
+        let mut extra_fixings: Vec<branch::DomainBoundChange> = Vec::new();
+        let mut probed_scores: Vec<(&branch::BranchCandidate, probe::StrongProbeOutcome)> =
+            Vec::new();
+        let mut sb_improved = false;
+        let sb_work_start = clock.spent_sub_ticks();
+        let sb_work_cap = DEFAULT_SB_WORK_CAP_SUB_TICKS
+            .max(u64::from(input.policy.probe.max_pivots.get()).saturating_mul(256));
+
+        if allow_sb {
+            for (cand, _) in ranked_unreliable.into_iter().take(max_sb_cands) {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(branch::BranchError::Stopped {
+                        reason: clock::StopReason::Cancelled,
+                    });
+                }
+                if clock.spent_sub_ticks().saturating_sub(sb_work_start) >= sb_work_cap {
+                    break;
+                }
+
+                let probe_out = probe::probe_candidate(
+                    lp,
+                    trail,
+                    probe::ProbeRequest {
+                        candidate: cand,
+                        parent_obj: lp_ctx.parent_obj,
+                        cutoff: lp_ctx.cutoff,
+                        probe_policy: &input.policy.probe,
+                        scoring_policy: &input.policy.scoring,
+                        cancel,
+                    },
+                    clock,
+                )?;
+
+                if probe_out.both_fathomed() {
+                    let reason = if matches!(probe_out.down, probe::ProbeArmOutcome::Cutoff { .. })
+                        && matches!(probe_out.up, probe::ProbeArmOutcome::Cutoff { .. })
+                    {
+                        branch::PruneReason::ObjectiveCutoff
+                    } else {
+                        branch::PruneReason::Infeasible
+                    };
+                    self.table.note_sb_round_outcome(
+                        branch::SbRoundOutcome::ImprovedBoundOrCutoff,
+                        input.policy.sb_backoff,
+                    );
+
+                    return Ok(LpSelectOutcome::PruneNode { reason });
+                }
+
+                if let Some((forced_side, forced_val)) = probe_out.single_forced_fixing() {
+                    sb_improved = true;
+                    let res = trail.tighten(
+                        cand.col,
+                        forced_side,
+                        forced_val,
+                        crate::kernel::trail::TrailReason::Decision,
+                        trail::BoxOrigin::Exact,
+                        false,
+                    );
+                    if matches!(res, Ok(crate::kernel::trail::TightenOutcome::Conflict)) {
+                        return Ok(LpSelectOutcome::PruneNode {
+                            reason: branch::PruneReason::Infeasible,
+                        });
+                    }
+                    if let Some(lp_b) = lp.column_bounds(cand.col) {
+                        let crosses = match forced_side {
+                            domain::Side::Lower => forced_val > lp_b.upper(),
+                            domain::Side::Upper => forced_val < lp_b.lower(),
+                        };
+                        if crosses {
+                            return Ok(LpSelectOutcome::PruneNode {
+                                reason: branch::PruneReason::Infeasible,
+                            });
+                        }
+                    }
+                    let _ = lp
+                        .tighten_column(cand.col, forced_side, forced_val)
+                        .map_err(branch::BranchError::Session)?;
+                    extra_fixings.push(branch::DomainBoundChange::new(
+                        cand.col,
+                        forced_side,
+                        forced_val,
+                    ));
+                }
+
+                record_probe_observations(
+                    &mut self.table,
+                    &mut self.pending,
+                    cand,
+                    lp_ctx.parent_obj,
+                    &probe_out,
+                    &input.policy.scoring,
+                );
+                if probe_out.combined_score_ppm > 0 {
+                    sb_improved = true;
+                }
+                probed_scores.push((cand, probe_out));
+            }
+
+            if !probed_scores.is_empty() {
+                let outcome = if sb_improved {
+                    branch::SbRoundOutcome::ImprovedBoundOrCutoff
+                } else {
+                    branch::SbRoundOutcome::ZeroGain
+                };
+                self.table
+                    .note_sb_round_outcome(outcome, input.policy.sb_backoff);
+                self.pending.sb_rounds.push(outcome);
+            }
+        }
+
+        let still_open = |col| trail.bounds(col).is_some_and(|b| !b.is_fixed());
+        let best_probed = probed_scores
+            .iter()
+            .filter(|(c, _)| still_open(c.col))
+            .max_by(|(a, oa), (b, ob)| {
+                oa.combined_score_ppm
+                    .cmp(&ob.combined_score_ppm)
+                    .then_with(|| b.col.cmp(&a.col))
+            });
+
+        let best_estimated = eligible
+            .iter()
+            .copied()
+            .filter(|c| still_open(c.col))
+            .map(|c| {
+                let (score, origin) = pseudocost::score_candidate_ppm(
+                    c,
+                    self.table.entry(c.col),
+                    &input.policy.scoring,
+                );
+                (c, score, origin)
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.col.cmp(&a.0.col)));
+
+        let Some((selected, score_ppm, score_origin)) = (match (best_probed, best_estimated) {
+            (Some((pc, po)), Some((ec, es, eo))) => {
+                if po.combined_score_ppm >= es {
+                    Some((
+                        *pc,
+                        po.combined_score_ppm,
+                        branch::BranchScoreOrigin::StrongBranchProbe,
+                    ))
+                } else {
+                    Some((ec, es, eo))
+                }
+            }
+            (Some((pc, po)), None) => Some((
+                *pc,
+                po.combined_score_ppm,
+                branch::BranchScoreOrigin::StrongBranchProbe,
+            )),
+            (None, Some((ec, es, eo))) => Some((ec, es, eo)),
+            (None, None) => None,
+        }) else {
+            return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
+        };
+
+        let cur_bounds = trail
+            .bounds(selected.col)
+            .unwrap_or(selected.current_bounds);
+        let (floor_val, ceil_val) = probe::split_bounds_around_lp(
+            selected.lp_value,
+            cur_bounds.lower(),
+            cur_bounds.upper(),
+        );
+
+        let (down_est, up_est) =
+            if let Some((_, po)) = probed_scores.iter().find(|(c, _)| c.col == selected.col) {
+                (
+                    probe_arm_estimate(&po.down, lp_ctx.obj_offset),
+                    probe_arm_estimate(&po.up, lp_ctx.obj_offset),
+                )
+            } else {
+                (number::Rational::zero(), number::Rational::zero())
+            };
+
+        let step = branch::BranchStep {
+            selected_col: selected.col,
+            score_ppm,
+            score_origin,
+            down: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Down,
+                branching_change: branch::DomainBoundChange::new(
+                    selected.col,
+                    domain::Side::Upper,
+                    floor_val,
+                ),
+                extra_fixings: extra_fixings.clone(),
+                dual_bound_estimate: down_est,
+                child_node_id: None,
+            },
+            up: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Up,
+                branching_change: branch::DomainBoundChange::new(
+                    selected.col,
+                    domain::Side::Lower,
+                    ceil_val,
+                ),
+                extra_fixings,
+                dual_bound_estimate: up_est,
+                child_node_id: None,
+            },
+        };
+
+        Ok(LpSelectOutcome::Branch(Box::new(step)))
+    }
+}
+
+impl branch::BranchSelector for ReliabilitySelector {
+    fn select_branch(
+        &mut self,
+        input: branch::BranchInput<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<branch::BranchDecision, branch::BranchError> {
+        if input.candidates.is_empty() {
+            return Err(branch::BranchError::EmptyCandidateSet);
+        }
+        clock.record(
+            clock::CounterFamily::Node,
+            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
+        );
+
+        let top_priority = input
+            .candidates
+            .iter()
+            .map(|c| c.priority_class)
+            .min()
+            .unwrap_or_else(|| metadata::PriorityClass::new(0));
+
+        let best = input
+            .candidates
+            .iter()
+            .filter(|c| c.priority_class == top_priority)
+            .map(|c| {
+                let (score, origin) = pseudocost::score_candidate_ppm(
+                    c,
+                    self.table.entry(c.col),
+                    &input.policy.scoring,
+                );
+                (c, score, origin)
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.col.cmp(&a.0.col)));
+
+        let Some((selected, score_ppm, score_origin)) = best else {
+            return Err(branch::BranchError::EmptyCandidateSet);
+        };
+
+        let (floor_val, ceil_val) = probe::split_bounds_around_lp(
+            selected.lp_value,
+            selected.current_bounds.lower(),
+            selected.current_bounds.upper(),
+        );
+        let step = branch::BranchStep {
+            selected_col: selected.col,
+            score_ppm,
+            score_origin,
+            down: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Down,
+                branching_change: branch::DomainBoundChange::new(
+                    selected.col,
+                    domain::Side::Upper,
+                    floor_val,
+                ),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+            up: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Up,
+                branching_change: branch::DomainBoundChange::new(
+                    selected.col,
+                    domain::Side::Lower,
+                    ceil_val,
+                ),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+        };
+
+        Ok(branch::BranchDecision::Branch(Box::new(step)))
+    }
+}
+
+fn record_probe_observations(
+    table: &mut branch::PseudocostTable,
+    pending: &mut pseudocost::PendingPseudocostUpdates,
+    cand: &branch::BranchCandidate,
+    parent_obj: f64,
+    probe: &probe::StrongProbeOutcome,
+    scoring: &policy::BranchScoringPolicy,
+) {
+    let half_work = probe.work_sub_ticks / 2;
+    if let probe::ProbeArmOutcome::Optimal {
+        objective_approx, ..
+    } = probe.down
+    {
+        let ppm = pseudocost::compute_unit_gain_ppm(
+            cand.lp_value,
+            parent_obj,
+            objective_approx,
+            branch::BranchDirection::Down,
+        );
+        table.record_observation(
+            cand.col,
+            branch::BranchDirection::Down,
+            ppm,
+            half_work,
+            *scoring,
+        );
+        pending
+            .observations
+            .push(pseudocost::PseudocostObservation {
+                col: cand.col,
+                dir: branch::BranchDirection::Down,
+                unit_gain_ppm: ppm,
+                probe_work_sub_ticks: half_work,
+            });
+    }
+    if let probe::ProbeArmOutcome::Optimal {
+        objective_approx, ..
+    } = probe.up
+    {
+        let ppm = pseudocost::compute_unit_gain_ppm(
+            cand.lp_value,
+            parent_obj,
+            objective_approx,
+            branch::BranchDirection::Up,
+        );
+        table.record_observation(
+            cand.col,
+            branch::BranchDirection::Up,
+            ppm,
+            probe.work_sub_ticks.saturating_sub(half_work),
+            *scoring,
+        );
+        pending
+            .observations
+            .push(pseudocost::PseudocostObservation {
+                col: cand.col,
+                dir: branch::BranchDirection::Up,
+                unit_gain_ppm: ppm,
+                probe_work_sub_ticks: probe.work_sub_ticks.saturating_sub(half_work),
+            });
+    }
+}
+
+fn probe_arm_estimate(arm: &probe::ProbeArmOutcome, obj_offset: i128) -> number::Rational {
+    match arm {
+        probe::ProbeArmOutcome::Optimal {
+            safe_bound: Some(sb),
+            ..
+        }
+        | probe::ProbeArmOutcome::Cutoff { safe_bound: sb } => {
+            sb.clone() + number::Rational::from(obj_offset)
+        }
+        _ => number::Rational::zero(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::problem::{column, metadata};
+    use milp_core::space::node as space_node;
+
+    use crate::branch::{self, BranchSelector as _, select};
+    use crate::policy;
+
+    #[test]
+    fn reliability_selector_respects_priority_and_deterministic_tiebreak() {
+        let mut sel = select::ReliabilitySelector::new(7);
+        let pol = policy::BranchPolicy::default();
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let candidates = vec![
+            branch::BranchCandidate {
+                col: column::Id::new(2),
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 100,
+                inference_gain_ppm: 100,
+                priority_class: metadata::PriorityClass::new(2),
+            },
+            branch::BranchCandidate {
+                col: column::Id::new(1),
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 0,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+            branch::BranchCandidate {
+                col: column::Id::new(0),
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 0,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+        ];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let decision = sel
+            .select_branch(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 0,
+                    policy: &pol,
+                    candidates: &candidates,
+                    metrics: &metrics,
+                },
+                &mut clk,
+            )
+            .unwrap();
+
+        let branch::BranchDecision::Branch(step) = decision else {
+            panic!("expected branch step");
+        };
+        // Priority 0 beats priority 2, and column 0 beats column 1 on equal scores.
+        assert_eq!(step.selected_col, column::Id::new(0));
+    }
+
+    #[test]
+    fn select_with_lp_probes_and_applies_forced_fixing_when_one_arm_fathoms() {
+        use crate::branch::trail;
+        use crate::lp_bridge::session;
+
+        let mut mb = milp_core::problem::builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        // 2 x0 + 2 x1 >= 3, min x0 + 2 x1 -> LP optimal (x0=1, x1=0.5); probing x1<=0 fathoms -> fixes x1>=1!
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(
+                milp_core::problem::constraint::Tag::new(0),
+            ),
+        )
+        .unwrap();
+        mb.add_level(
+            milp_core::problem::objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            milp_core::problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let parent_obj = match lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+            .unwrap()
+        {
+            session::LpOutcome::Optimal {
+                objective_approx, ..
+            } => objective_approx,
+            other => panic!("unexpected LP outcome {other:?}"),
+        };
+
+        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut sel = select::ReliabilitySelector::new(5);
+        let pol = policy::BranchPolicy::default();
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let cands = vec![branch::BranchCandidate {
+            col: x1,
+            lp_value: 0.5,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        }];
+        let before_ticks = clk.spent_sub_ticks();
+        let out = sel
+            .select_with_lp(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 0,
+                    policy: &pol,
+                    candidates: &cands,
+                    metrics: &metrics,
+                },
+                select::LpSelectContext {
+                    parent_obj,
+                    cutoff: None,
+                    obj_offset: 0,
+                },
+                &mut lp,
+                &mut tr,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+
+        assert!(clk.spent_sub_ticks() > before_ticks);
+        assert_eq!(
+            out,
+            select::LpSelectOutcome::TightenedResolve(vec![branch::DomainBoundChange::new(
+                x1,
+                domain::Side::Lower,
+                1,
+            )])
+        );
+        assert_eq!(tr.bounds(x1), Some(domain::Bounds::new(1, 1).unwrap()));
+        assert_eq!(
+            lp.column_bounds(x1),
+            Some(domain::Bounds::new(1, 1).unwrap())
+        );
+    }
+}

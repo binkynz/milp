@@ -1,137 +1,63 @@
 //! Exact, deterministic linear programming (LP) and mixed-integer linear programming (MILP)
-//! solver.
+//! solver (**Kernel v3**).
 //!
 //! `milp` solves pure linear programs, single-objective MILPs, and lexicographic multi-objective
 //! MILPs using exact integer and rational arithmetic for every feasibility check, dual bound, cut,
 //! pruning decision, ray, and solution witness. Floating point only steers basis and search
-//! choices; every returned claim rests on exact arithmetic.
+//! heuristics; every returned claim rests on exact arithmetic.
 //!
-//! Identical inputs and options without a wall-clock [`options::TimeLimit`] produce identical
-//! search trajectories and solutions across runs and machines. Pure LPs constructed through
-//! [`model::Builder`] automatically dispatch straight to the exact dual simplex engine with zero
-//! branch-and-bound overhead.
+//! Identical inputs and options without a wall-clock [`options::TimeLimit`] produce bit-identical
+//! search trajectories and solutions across runs and machines.
 //!
 //! # Modules
 //!
 //! | Module | Purpose |
 //! |---|---|
-//! | [`model`] | Unified [`Builder`](model::Builder), immutable [`Model`](model::Model), validated [`Bounds`](model::Bounds), [`Range`](model::Range), [`LinearRange`](model::LinearRange), exact [`Scalar`](exact::Scalar) (`i64`, [`Rational`](exact::Rational), [`Decimal`](exact::Decimal)) variable bounds, rows, indicators, objectives, and hold rules |
-//! | [`lp`] | Incremental warm-started exact LP [`Solver`](lp::Solver) over any [`Scalar`](exact::Scalar) with in-place row addition, trailed bound tightening, exact primals, duals, reduced costs, Farkas proofs, and recession rays |
-//! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), [`Scalar`](exact::Scalar), and lossless row-scaling helpers |
-//! | [`options`] | Grouped [`Options`](options::Options) (`limits`, `strategy`, `runtime`, `level_overrides`), fluent [`LevelOptions`](options::LevelOptions) ([`UnsettledExactPolicy`](options::UnsettledExactPolicy)), [`CertifiedOptions`](options::CertifiedOptions), [`Budget`](options::Budget), checked value types, and compile-time literal macros |
-//! | [`exec`] | Parallel execution policy ([`Execution`](exec::Execution), caller-owned [`ThreadPool`](exec::ThreadPool), [`CancelToken`](exec::CancelToken)) |
-//! | [`solve`] | [`Outcome`](solve::Outcome), [`Status`](solve::Status), [`Solution`](solve::Solution), [`Ray`](solve::Ray), [`Stats`](solve::Stats), [`WarmStart`](solve::WarmStart), [`Observer`](solve::Observer) |
-//! | [`check`] | Independent exact verification ([`check_model`](check::check_model), [`check_point`](check::check_point)) |
-//! | [`lazy`] | [`LazyFamily`](lazy::LazyFamily), [`LazyCut`](lazy::LazyCut), [`LazyVerdict`](lazy::LazyVerdict), [`Point`](lazy::Point), [`RelaxedPoint`](lazy::RelaxedPoint) |
-#![cfg_attr(
-    feature = "vipr",
-    doc = "| [`certificate`] | [`Certificate`](certificate::Certificate), [`LevelCertification`](certificate::LevelCertification), VIPR export (`write_vipr`, `write_dir`), and independent verifier (`verify_vipr`) |"
-)]
-#![cfg_attr(
-    not(feature = "vipr"),
-    doc = "| [`certificate`] | [`Certificate`](certificate::Certificate), [`LevelCertification`](certificate::LevelCertification) (enable feature `vipr` for `write_vipr`, `write_dir`, and `verify_vipr`) |"
-)]
+//! | [`model`] | Mutable [`Model`](model::Model) DSL (`int_var`, `bin_var`, `real_var`, `+`/`-`/`*` operators, `constrain`, `indicator`, `cardinality`, `minimize`/`maximize`/`add_level`), [`constraint!`], and immutable [`BuiltModel`](model::BuiltModel) |
+//! | [`outcome`] | Strongly typed [`Outcome`](outcome::Outcome) (`Optimal`, `Feasible`, `Infeasible`, `Unbounded`, `Unknown`), exact [`Solution`](outcome::Solution), [`Ray`](outcome::Ray), [`WarmStart`](outcome::WarmStart), [`Observer`](outcome::Observer), and [`Stats`](outcome::Stats) |
+//! | [`options`] | User-intent [`Options`](options::Options), [`Budget`](options::Budget), [`Effort`](options::Effort), [`Parallelism`](options::Parallelism), [`Seed`](options::Seed), [`LevelOptions`](options::LevelOptions), [`UnsettledPolicy`](options::UnsettledPolicy), [`CertifiedOptions`](options::CertifiedOptions), and compile-time macros |
+//! | [`lp`] | Incremental warm-started exact LP [`LpSolver`](lp::LpSolver) and [`LpModel`](lp::LpModel) over dual simplex + exact scaling |
+//! | [`exact`] | Exact [`Rational`](exact::Rational), [`Decimal`](exact::Decimal), [`Scalar`](exact::Scalar), and rational row scaling |
+//! | [`exec`] | Caller-owned bounded [`ThreadPool`](exec::ThreadPool), [`Execution`](exec::Execution), and [`CancelToken`](exec::CancelToken) |
+//! | [`lazy`] | Deterministic [`LazyCallback`](lazy::LazyCallback), [`LazyCut`](lazy::LazyCut), and [`LazyVerdict`](lazy::LazyVerdict) |
+//! | [`check`] | Independent exact verification ([`check_model`](check::check_model), [`check_point`](check::check_point), [`check_ray`](check::check_ray), [`check_outcome`](check::check_outcome)) |
+//! | [`certificate`] | Certification status ([`Certificate`](certificate::Certificate)) and optional VIPR 1.0 export/verifier (`vipr` feature) |
 #![cfg_attr(
     feature = "mps",
-    doc = "| [`mps`] | Exact `.mps` / `.mps.gz` parsing, scaling, solving, and rescaling (`load_str`, `load_file`, [`LoadedMps`](mps::LoadedMps)) |"
+    doc = "| [`mps`] | Exact `.mps` / `.mps.gz` loading, scaling, solving, and checking ([`LoadedMps`](mps::LoadedMps)) |"
 )]
 #![cfg_attr(
     not(feature = "mps"),
-    doc = "| `mps` | Enable feature `mps` for exact `.mps` / `.mps.gz` loading and solving |"
+    doc = "| `mps` | Enable Cargo feature `mps` for exact `.mps` / `.mps.gz` loading and solving |"
 )]
 //!
 //! # Quick Start
 //!
 //! ```
-//! use milp::{exact, model, options, solve};
+//! use milp::{exact, model, options, outcome};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut b = model::Builder::new();
-//!     let x = b.add_integer(0, 10)?;
-//!     let y = b.add_continuous(0, 10)?;
-//!     let z = b.add_binary()?;
+//!     let mut m = model::Model::new();
+//!     let x = m.int_var(0..=10)?;
+//!     let y = m.real_var(0.0..=10.0)?;
+//!     let z = m.bin_var()?;
 //!
-//!     b.add_le([(x, 2), (y, 1)], 14)?;
-//!     b.add_ge([(x, 1), (y, 2), (z, -4)], 3)?;
-//!     b.add_indicator(z, model::ActiveOn::Zero, [(x, 1)], model::LinearRange::le(0))?;
-//!     b.set_objective(model::Sense::Maximize, [(x, 5), (y, 3), (z, -4)])?;
+//!     m.constrain((2 * x + y).le(14))?;
+//!     m.constrain((x + 2 * y - 4 * z).ge(3))?;
+//!     m.indicator(z, model::ActiveOn::Zero, x.le(0))?;
+//!     m.maximize(5 * x + 3 * y - 4 * z)?;
 //!
-//!     let outcome = b.build()?.solve(&options::Options::default())?;
-//!     assert_eq!(outcome.status(), solve::Status::Optimal);
-//!     assert_eq!(outcome.objective(), Some(&exact::Rational::from(36)));
+//!     match m.build()?.solve(&options::Options::default())? {
+//!         outcome::Outcome::Optimal(opt) => {
+//!             assert_eq!(opt.objective(), &exact::Rational::from(36));
+//!             assert_eq!(opt[z], exact::Rational::ONE);
+//!         }
+//!         other => panic!("expected optimal outcome, got {other:?}"),
+//!     }
 //!     Ok(())
 //! }
 //! ```
-//!
-//! ## Exact Decimal, Rational, and Fluent Level Options
-//!
-//! ```
-//! use std::str::FromStr as _;
-//!
-//! use milp::{exact, model, options, solve};
-//!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let mut b = model::Builder::new();
-//!     let x = b.add_continuous(exact::Decimal::from_str("0.5")?, exact::Decimal::from_str("10.0")?)?;
-//!     let y = b.add_continuous(0, 10)?;
-//!
-//!     b.add_range(
-//!         [
-//!             (x, exact::Decimal::from_str("0.5")?),
-//!             (y, exact::Decimal::from_str("0.5")?),
-//!         ],
-//!         exact::Decimal::from_str("1.5")?,
-//!         exact::Decimal::from_str("4.0")?,
-//!     )?;
-//!     let l0 = b.add_level(
-//!         model::Sense::Minimize,
-//!         [(x, exact::Rational::new(1, 2)?), (y, exact::Rational::from(1))],
-//!         exact::Rational::zero(),
-//!         model::HoldRule::Exact,
-//!     )?;
-//!
-//!     let opts = options::Options::default().with_level_override(
-//!         l0,
-//!         options::LevelOptions::new()
-//!             .with_cuts(options::Cuts::Standard)
-//!             .with_unsettled_exact(options::UnsettledExactPolicy::Stop),
-//!     );
-//!     let outcome = b.build()?.solve(&opts)?;
-//!     assert_eq!(outcome.status(), solve::Status::Optimal);
-//!     assert_eq!(
-//!         outcome.objective().and_then(exact::Rational::to_decimal_string).as_deref(),
-//!         Some("1.5"),
-//!     );
-//!     Ok(())
-//! }
-//! ```
-//!
-//! # Features
-//!
-#![cfg_attr(
-    feature = "vipr",
-    doc = "- `vipr`: enables [`Certificate::write_vipr`](certificate::Certificate::write_vipr), [`Certificate::write_dir`](certificate::Certificate::write_dir), and [`certificate::verify_vipr`] for independently checkable VIPR 1.0 proofs."
-)]
-#![cfg_attr(
-    not(feature = "vipr"),
-    doc = "- `vipr`: enables `Certificate::write_vipr`, `Certificate::write_dir`, and `certificate::verify_vipr` for independently checkable VIPR 1.0 proofs."
-)]
-#![cfg_attr(
-    feature = "mps",
-    doc = "- `mps`: enables the [`mps`] module for exact `.mps` and `.mps.gz` parsing, solving, and rescaling."
-)]
-#![cfg_attr(
-    not(feature = "mps"),
-    doc = "- `mps`: enables the `mps` module for exact `.mps` and `.mps.gz` parsing, solving, and rescaling."
-)]
-#![cfg_attr(
-    feature = "num-rational-interop",
-    doc = "- `num-rational-interop`: enables lossless `From` conversions between [`exact::Rational`] and `num_rational::BigRational`."
-)]
-#![cfg_attr(
-    not(feature = "num-rational-interop"),
-    doc = "- `num-rational-interop`: enables lossless `From` conversions between `exact::Rational` and `num_rational::BigRational`."
-)]
+
 #![warn(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -148,8 +74,95 @@ pub mod model;
 #[cfg_attr(docsrs, doc(cfg(feature = "mps")))]
 pub mod mps;
 pub mod options;
-pub mod solve;
+pub mod outcome;
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+/// Builds a linear constraint from an infix comparison expression (`<=`, `>=`, or `==`).
+///
+/// ```
+/// use milp::{constraint, model};
+///
+/// let mut m = model::Model::new();
+/// let x = m.int_var(0..=10).unwrap();
+/// let y = m.real_var(0.0..=10.0).unwrap();
+/// m.constrain(constraint!(2 * x + y <= 14)).unwrap();
+/// ```
+#[macro_export]
+macro_rules! constraint {
+    (@split [$($lhs:tt)+] <= $($rhs:tt)+) => {
+        $crate::model::LinearExpr::from($($lhs)+).le($($rhs)+)
+    };
+    (@split [$($lhs:tt)+] >= $($rhs:tt)+) => {
+        $crate::model::LinearExpr::from($($lhs)+).ge($($rhs)+)
+    };
+    (@split [$($lhs:tt)+] == $($rhs:tt)+) => {
+        $crate::model::LinearExpr::from($($lhs)+).eq($($rhs)+)
+    };
+    (@split [$($lhs:tt)*] $head:tt $($tail:tt)*) => {
+        $crate::constraint!(@split [$($lhs)* $head] $($tail)*)
+    };
+    ($($tokens:tt)+) => {
+        $crate::constraint!(@split [] $($tokens)+)
+    };
+}
+
+/// Validates a deterministic work-unit literal (`1 ..= i64::MAX`) at compile time.
+#[macro_export]
+macro_rules! work_units {
+    ($units:literal) => {
+        $crate::__private::work_units($units)
+    };
+}
+
+/// Validates a wall-clock safety-net [`options::TimeLimit`] literal at compile time
+/// (`10 s`, `500 ms`, `2 m`, `1 h`).
+#[macro_export]
+macro_rules! time_limit {
+    ($ms:literal ms) => {
+        $crate::__private::time_limit_millis($ms)
+    };
+    ($secs:literal s) => {
+        $crate::__private::time_limit_secs($secs)
+    };
+    ($mins:literal m) => {
+        $crate::__private::time_limit_mins($mins)
+    };
+    ($hours:literal h) => {
+        $crate::__private::time_limit_hours($hours)
+    };
+}
+
+/// Validates a branch-and-bound [`options::TreeMemoryLimit`] literal at compile time
+/// (`64 MiB`, `2 GiB`).
+#[macro_export]
+macro_rules! tree_memory {
+    ($mib:literal MiB) => {
+        $crate::__private::tree_memory_mib($mib)
+    };
+    ($gib:literal GiB) => {
+        $crate::__private::tree_memory_gib($gib)
+    };
+}
+
+/// Validates a proof buffer [`options::ProofMemoryLimit`] literal at compile time
+/// (`32 MiB`, `1 GiB`).
+#[macro_export]
+macro_rules! proof_memory {
+    ($mib:literal MiB) => {
+        $crate::__private::proof_memory_mib($mib)
+    };
+    ($gib:literal GiB) => {
+        $crate::__private::proof_memory_gib($gib)
+    };
+}
+
+/// Validates a rational hold [`options::ToleranceRatio`] literal (`num / den`) at compile time.
+#[macro_export]
+macro_rules! tolerance_ratio {
+    ($num:literal / $den:literal) => {
+        $crate::__private::tolerance_ratio($num, $den)
+    };
+}

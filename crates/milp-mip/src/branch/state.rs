@@ -1,0 +1,347 @@
+//! Search-level immutable context, incumbent records, and exact cutoff helpers shared across
+//! branch-and-bound workers.
+
+use std::sync::Arc;
+
+use num_traits::ToPrimitive as _;
+
+use milp_core::problem::{self, column, objective};
+use milp_core::space::{self, lazy, validity};
+use milp_exact::{number, value};
+
+use crate::kernel::{model, structure};
+use crate::lp_bridge::session;
+use crate::presolve::postsolve;
+use crate::symmetry;
+
+/// Shared immutable problem representations for original and reduced spaces.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct ProblemBundle {
+    /// Active reduced/working problem solved at this level.
+    pub problem: Arc<problem::Problem>,
+    /// Original unpresolved problem for lazy callbacks and final exact checks.
+    pub original_problem: Arc<problem::Problem>,
+    /// Canonical CSR kernel model lowered from `problem`.
+    pub kernel_model: Arc<model::Model>,
+    /// Extracted clique, GUB, implication, and VUB tables for `problem`.
+    pub structure: Arc<structure::Structure>,
+    /// Bidirectional presolve/postsolve reconstruction map between original and reduced spaces.
+    pub postsolve: Arc<postsolve::Postsolve>,
+}
+
+impl ProblemBundle {
+    /// Creates a bundle assuming `problem` is unreduced (`original == problem`, identity postsolve).
+    pub fn unreduced(problem: Arc<problem::Problem>) -> Result<Self, model::ModelError> {
+        let km = Arc::new(model::Model::from_problem(&problem)?);
+        let mut clk = milp_core::clock::DetClock::new(
+            milp_core::clock::WorkerId::MAIN,
+            milp_core::clock::FamilyWeights::uniform(),
+        );
+        let st = Arc::new(structure::Structure::extract_from_model(&km, &mut clk));
+        let original = Arc::clone(&problem);
+
+        Ok(Self {
+            problem,
+            original_problem: original,
+            kernel_model: km,
+            structure: st,
+            postsolve: Arc::new(postsolve::Postsolve::identity()),
+        })
+    }
+
+    /// Creates a full bundle pairing presolved problem, original problem, kernel model,
+    /// structure tables, and postsolve mapping.
+    #[must_use]
+    pub const fn new(
+        problem: Arc<problem::Problem>,
+        original_problem: Arc<problem::Problem>,
+        kernel_model: Arc<model::Model>,
+        structure: Arc<structure::Structure>,
+        postsolve: Arc<postsolve::Postsolve>,
+    ) -> Self {
+        Self {
+            problem,
+            original_problem,
+            kernel_model,
+            structure,
+            postsolve,
+        }
+    }
+}
+
+/// Active lexicographic objective tier metadata and cutoff validity anchor.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectiveState {
+    /// Identifier of the lexicographic level being minimized.
+    pub active_level: objective::LevelId,
+    /// Zero-based dense level index matching LP bridge objective slots.
+    pub active_slot: usize,
+    /// Whether further lexicographic levels follow or this is the final level.
+    pub position: objective::Position,
+    /// Exact hold tolerance rule applied upon finishing this level.
+    pub hold_rule: objective::HoldRule,
+    /// Constant objective offset `c0` such that original objective equals `c^T x + offset`.
+    pub offset: i128,
+    /// Base validity scope anchored at `active_level`.
+    pub base_validity: validity::Validity,
+    /// `true` iff every nonzero objective term at this level lies on an integer column.
+    pub all_integer_objective: bool,
+}
+
+impl ObjectiveState {
+    /// Builds objective metadata from `prob` at level slot `active_slot`.
+    #[must_use]
+    pub fn from_problem(prob: &problem::Problem, active_slot: usize) -> Self {
+        let active_level = objective::LevelId::new(u32::try_from(active_slot).unwrap_or(0));
+        let (position, hold_rule, offset, obj_terms_all_int) =
+            if let Some(lvl) = prob.objectives().level(active_level) {
+                let obj = prob.objectives().objective(lvl.objective());
+                let all_int = obj.is_some_and(|o| {
+                    o.terms().iter().all(|(col, _)| {
+                        prob.columns()
+                            .get(*col)
+                            .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                    })
+                });
+                (lvl.position(), lvl.rule(), lvl.offset(), all_int)
+            } else {
+                let all_int = prob
+                    .objectives()
+                    .objectives()
+                    .get(active_slot)
+                    .is_some_and(|o| {
+                        o.terms().iter().all(|(col, _)| {
+                            prob.columns()
+                                .get(*col)
+                                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                        })
+                    });
+                (
+                    objective::Position::Last,
+                    objective::HoldRule::exact(),
+                    0_i128,
+                    all_int,
+                )
+            };
+
+        Self {
+            active_level,
+            active_slot,
+            position,
+            hold_rule,
+            offset,
+            base_validity: if active_slot == 0 {
+                prob.validity()
+            } else {
+                objective::View::new(active_level, position).after()
+            },
+            all_integer_objective: obj_terms_all_int,
+        }
+    }
+
+    /// Converts a low-level exact [`value::Value`] safe dual bound into canonical [`number::Rational`],
+    /// including this level's constant [`Self::offset`].
+    #[must_use]
+    pub fn bound_from_safe(&self, safe: value::Value) -> number::Rational {
+        number::Rational::from_value(safe) + number::Rational::from(self.offset)
+    }
+
+    /// Computes a conservative integer LP cutoff from `incumbent` such that any node whose
+    /// verified exact lower bound strictly exceeds the returned `i64` is provably dominated.
+    #[must_use]
+    pub fn safe_lp_cutoff(
+        &self,
+        prob: &problem::Problem,
+        incumbent: &number::Rational,
+    ) -> Option<i64> {
+        let can_prune_ties =
+            self.position == objective::Position::Last && prob.tie().entries().is_empty();
+        let ceil_int = integer_ceil_i128(incumbent)?;
+        let global_cut = if can_prune_ties && self.all_integer_objective {
+            // Every integral feasible point achieves an integer objective; safe_bound > k - 1
+            // proves no integer solution strictly improves upon incumbent `k` or ties at `< k`.
+            ceil_int.checked_sub(1)?
+        } else {
+            // Otherwise only strictly worse values (> ceil(incumbent)) can be cut safely.
+            ceil_int
+        };
+        let adj = global_cut.checked_sub(self.offset)?;
+
+        i64::try_from(adj).ok()
+    }
+}
+
+/// Complete immutable search context supplied to worker node execution at one level.
+#[non_exhaustive]
+#[derive(Clone)]
+pub struct LevelContext {
+    /// Reduced and original problem views plus kernel/postsolve tables.
+    pub problems: ProblemBundle,
+    /// Active objective level and cutoff conversion helpers.
+    pub objective: ObjectiveState,
+    /// Optional symmetry-breaking propagator shared across workers.
+    pub symmetry: Option<Arc<symmetry::propagate::SymmetryPropagator>>,
+}
+
+impl LevelContext {
+    /// Creates a [`LevelContext`] for `problems` targeting `active_slot`.
+    #[must_use]
+    pub fn new(
+        problems: ProblemBundle,
+        active_slot: usize,
+        symmetry: Option<Arc<symmetry::propagate::SymmetryPropagator>>,
+    ) -> Self {
+        let objective = ObjectiveState::from_problem(&problems.problem, active_slot);
+
+        Self {
+            problems,
+            objective,
+            symmetry,
+        }
+    }
+}
+
+/// Verified integral candidate solution with coordinates in both reduced and original spaces.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncumbentCandidate {
+    /// Exact integral primal assignment in working/reduced problem coordinates.
+    pub point: space::Point,
+    /// Exact integral primal assignment uncrushed into original problem coordinates.
+    pub original_point: space::Point,
+    /// Exact rational vector in working/reduced coordinates (`i64` for integers, `Rational` for continuous).
+    pub rational_values: Vec<number::Rational>,
+    /// Exact rational vector in original uncrushed coordinates (`Rational` for continuous).
+    pub original_rational_values: Vec<number::Rational>,
+    /// Exact reduced-space objective value at the active level.
+    pub active_value: number::Rational,
+    /// Full lexicographic rank (objective levels + tie coordinates) in original problem space.
+    pub rank: space::Rank,
+    /// Provenance category of this candidate (`Node`, `Heuristic`, etc.).
+    pub source: lazy::Source,
+}
+
+/// Incumbent holder wrapping a verified [`IncumbentCandidate`] and exactness flag.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncumbentState {
+    /// Candidate solution and exact rank.
+    pub candidate: IncumbentCandidate,
+    /// Whether all constraints, continuous completions, and integral lazy families held in exact arithmetic.
+    pub exact_proven: bool,
+}
+
+/// Accumulates monotonic best verified safe lower bounds across chunked LP steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkBoundTracker {
+    best_lower: Option<number::Rational>,
+}
+
+impl ChunkBoundTracker {
+    /// Updates the tracked best verified dual lower bound from a chunk `outcome`.
+    pub fn record(&mut self, obj: &ObjectiveState, outcome: &session::LpOutcome) {
+        let cand = match outcome {
+            session::LpOutcome::Optimal {
+                safe_bound: Some(sb),
+                ..
+            } => Some(obj.bound_from_safe(sb.value())),
+            session::LpOutcome::Cutoff { safe_bound } => {
+                Some(obj.bound_from_safe(safe_bound.value()))
+            }
+            session::LpOutcome::Unsolved {
+                bound: Some(sb), ..
+            } => Some(obj.bound_from_safe(sb.value())),
+            _ => None,
+        };
+        if let Some(next) = cand {
+            self.best_lower = Some(match &self.best_lower {
+                Some(cur) => cur.max(&next).clone(),
+                None => next,
+            });
+        }
+    }
+
+    /// Returns the tightest verified rational bound accumulated across chunks.
+    #[must_use]
+    pub fn best_lower(&self) -> Option<&number::Rational> {
+        self.best_lower.as_ref()
+    }
+}
+
+/// Returns the tighter lower bound between an existing optional bound and a paused LP chunk outcome.
+#[must_use]
+pub fn merge_unsolved_lower(
+    ctx: &LevelContext,
+    current_lower: Option<&number::Rational>,
+    unsolved: &session::LpOutcome,
+) -> Option<number::Rational> {
+    let mut tracker = ChunkBoundTracker::default();
+    tracker.record(&ctx.objective, unsolved);
+    if let session::LpOutcome::Unsolved {
+        bound: Some(sb), ..
+    } = unsolved
+    {
+        let rat = ctx.objective.bound_from_safe(sb.value());
+        return Some(current_lower.map_or(rat.clone(), |c| c.max(&rat).clone()));
+    }
+    tracker
+        .best_lower()
+        .cloned()
+        .or_else(|| current_lower.cloned())
+}
+
+fn integer_ceil_i128(q: &number::Rational) -> Option<i128> {
+    if let Some(whole) = q.as_i128() {
+        return Some(whole);
+    }
+    let big = q.to_big_rational();
+    let ceil_big = big.ceil().to_integer();
+
+    ceil_big.to_i128()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_exact::number;
+
+    use crate::branch::state;
+
+    #[test]
+    fn objective_state_computes_conservative_integer_cutoff() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 3), (x1, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        assert!(ctx.objective.all_integer_objective);
+
+        // At Last level with empty ties and integer objective, inc = 5 -> cutoff = 4 (lb > 4 implies lb >= 5).
+        let inc5 = number::Rational::from(5_i128);
+        assert_eq!(ctx.objective.safe_lp_cutoff(&prob, &inc5), Some(4));
+
+        // Fractional bound 5/2 -> ceil = 3 -> cutoff = 2 (lb > 2 => integer obj >= 3).
+        let frac = number::Rational::new(5, 2).unwrap();
+        assert_eq!(ctx.objective.safe_lp_cutoff(&prob, &frac), Some(2));
+    }
+}

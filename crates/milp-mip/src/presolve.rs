@@ -102,7 +102,7 @@ impl Presolve {
             });
         }
 
-        if clock::CancelToken::any_cancelled(cancel) {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(record::Outcome::Unchanged {
                 postsolve: Box::new(postsolve::Postsolve::identity()),
                 structure: Box::new(initial_struct),
@@ -113,11 +113,12 @@ impl Presolve {
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
-        let effort_base = u64::try_from(init_nnz).unwrap_or(1);
-        let mut round_budget_ops = effort_base
+        let effort_base = effective_presolve_nnz(init_nnz);
+        let mut round_budget_sub_ticks = effort_base
             .saturating_mul(u64::from(policy.effort_factor.get()))
-            .saturating_mul(64)
-            .max(8_192);
+            .saturating_mul(8)
+            .saturating_mul(1_024)
+            .max(67_108_864);
 
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
@@ -130,13 +131,12 @@ impl Presolve {
             }
             if round_idx > 0 {
                 let decay = u64::from(policy.effort_decay_per_mille.get());
-                round_budget_ops = round_budget_ops
+                round_budget_sub_ticks = round_budget_sub_ticks
                     .saturating_mul(decay)
                     .saturating_div(1_000)
-                    .max(4_096);
+                    .max(16_777_216);
             }
-            let frame_sub_ticks = round_budget_ops.saturating_mul(1_024);
-            let mut frame = clock.push_frame_sub_ticks(frame_sub_ticks);
+            let mut frame = clock.push_frame_sub_ticks(round_budget_sub_ticks);
             let prev_nnz = ws.total_live_nnz();
             let prev_recs = ws.records.len();
 
@@ -243,24 +243,35 @@ impl Presolve {
 
             // 4. Clique/GUB/implication graph + Tarjan SCC + generalized ranked switch/card probing.
             if policy.structure.is_on() {
-                let mut ca = match clique::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
-                    Ok(c) => c,
-                    Err(c) => {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
+                let cur_nnz = ws.total_live_nnz().max(1);
+                let clique_cap = presolve_pass_sub_ticks(cur_nnz, 2, policy.effort_factor.get());
+                let mut ca = {
+                    let mut cframe = frame.push_frame_sub_ticks(clique_cap);
+                    let res = clique::run(&mut ws, acceptance, cancel, cframe.clock_mut());
+                    let _ = cframe.finish();
+                    match res {
+                        Ok(c) => c,
+                        Err(c) => {
+                            return Ok(infeasible_outcome(
+                                &ws,
+                                c,
+                                frame.clock_mut().spent_sub_ticks(),
+                            ));
+                        }
                     }
                 };
-                if policy.strengthen.is_on() {
-                    match probing::run(
+                if policy.strengthen.is_on() && !frame.is_expired() {
+                    let probe_cap = presolve_pass_sub_ticks(cur_nnz, 4, policy.effort_factor.get());
+                    let mut pframe = frame.push_frame_sub_ticks(probe_cap);
+                    let res = probing::run(
                         &mut ws,
                         &mut ca.implications,
                         acceptance,
                         cancel,
-                        frame.clock_mut(),
-                    ) {
+                        pframe.clock_mut(),
+                    );
+                    let _ = pframe.finish();
+                    match res {
                         Ok(_) => {}
                         Err(c) => {
                             return Ok(infeasible_outcome(
@@ -382,6 +393,45 @@ impl Presolve {
             components: comp_report,
         })))
     }
+}
+
+fn integer_sqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut lo = 1_u64;
+    let mut hi = n.min(1_u64 << 32);
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
+        if mid.saturating_mul(mid) <= n {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+
+    lo
+}
+
+fn effective_presolve_nnz(nonzeros: usize) -> u64 {
+    const SATURATION_NNZ: u64 = 24_576;
+    const SUBLINEAR_SLOPE: u64 = 64;
+
+    let nnz = u64::try_from(nonzeros.max(1)).unwrap_or(u64::MAX);
+    if nnz <= SATURATION_NNZ {
+        return nnz;
+    }
+    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
+
+    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
+}
+
+fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
+    effective_presolve_nnz(nnz)
+        .saturating_mul(mult)
+        .saturating_mul(u64::from(effort_factor.max(1)))
+        .saturating_mul(1_024)
+        .max(mult.saturating_mul(8_388_608))
 }
 
 fn stop_reason_now(

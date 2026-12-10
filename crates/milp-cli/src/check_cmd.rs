@@ -1,8 +1,9 @@
 //! Exact solution checking (`milp check`) via `milp::check` + `milp_format::sol` and VIPR
-//! proof verification (`milp verify`) via `milp::certificate::verify_vipr`.
+//! proof verification (`milp verify`) via `milp::certificate::verify_vipr_str`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 use milp::{certificate, check, exact, mps as facade_mps};
@@ -12,8 +13,7 @@ use milp_format::{mps, sol};
 
 /// Executes `milp check <file> <solution>`.
 pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
-    let loaded =
-        facade_mps::load_file(&args.file).map_err(|e| crate::CliError::Mps(e.to_string()))?;
+    let loaded = load_mps_for_check(&args.file, args.relaxed)?;
     let record = sol::read_file(&args.solution).map_err(|e| {
         crate::CliError::Solution(format!("reading solution {}: {e}", args.solution.display()))
     })?;
@@ -47,15 +47,27 @@ pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
         .as_ref()
         .map(core_to_facade_rational)
         .transpose()?;
+    let Some(built) = loaded.model() else {
+        return finish_check(
+            &args,
+            None,
+            claimed.as_ref(),
+            Some("loaded MPS model is trivially infeasible at load time".to_owned()),
+        );
+    };
     let mode = if args.relaxed {
         check::CheckMode::Relaxed
     } else {
         check::CheckMode::Integral
     };
 
-    match check::check_mps_point(&loaded, &point, mode) {
-        Ok(objs) => {
-            let obj = objs.first().cloned().unwrap_or_else(exact::Rational::zero);
+    match check::check_point(built, &point, mode) {
+        Ok(report) => {
+            let obj = report
+                .objectives
+                .first()
+                .cloned()
+                .unwrap_or_else(exact::Rational::zero);
             if let Some(claimed_obj) = &claimed
                 && *claimed_obj != obj
             {
@@ -66,6 +78,27 @@ pub fn run_check(args: crate::CheckArgs) -> Result<ExitCode, crate::CliError> {
         }
         Err(violation) => finish_check(&args, None, claimed.as_ref(), Some(violation.to_string())),
     }
+}
+
+fn load_mps_for_check(
+    path: &Path,
+    relaxed: bool,
+) -> Result<facade_mps::LoadedMps, crate::CliError> {
+    if !relaxed {
+        return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
+    }
+
+    let parsed = mps::Mps::read(path)
+        .map_err(|e| crate::CliError::Mps(format!("reading MPS {}: {e}", path.display())))?;
+    if !parsed.has_integers() {
+        return facade_mps::load_file(path).map_err(|e| crate::CliError::Mps(e.to_string()));
+    }
+
+    let text = parsed.relax_integrality().text().map_err(|e| {
+        crate::CliError::Mps(format!("formatting relaxed MPS {}: {e}", path.display()))
+    })?;
+
+    facade_mps::load_str(&text).map_err(|e| crate::CliError::Mps(e.to_string()))
 }
 
 fn finish_check(
@@ -112,7 +145,7 @@ pub fn run_verify(args: crate::VerifyArgs) -> Result<ExitCode, crate::CliError> 
         source,
     })?;
 
-    let mut err = match certificate::verify_vipr(&proof_text) {
+    let mut err = match certificate::verify_vipr_str(&proof_text) {
         Ok(()) => None,
         Err(e) => Some(e.to_string()),
     };
@@ -337,7 +370,39 @@ fn core_to_facade_rational(val: &number::Rational) -> Result<exact::Rational, cr
             .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")));
     }
 
-    val.to_string()
-        .parse::<exact::Rational>()
-        .map_err(|e| crate::CliError::Solution(format!("converting rational {val}: {e}")))
+    Ok(exact::Rational::from_big(val.to_big_rational()))
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_exact::number;
+    use milp_format::mps;
+
+    use crate::check_cmd;
+
+    #[test]
+    fn rational_conversion_roundtrips_small_and_large_fractions() {
+        let small = number::Rational::new(7, 3).expect("7/3");
+        let converted = check_cmd::core_to_facade_rational(&small).expect("converts");
+        assert_eq!(converted.to_string(), "7/3");
+    }
+
+    #[test]
+    fn verify_vipr_matches_mps_rejects_mismatched_var_count() {
+        let raw = "\
+NAME          TINY
+ROWS
+ N  OBJ
+ L  R1
+COLUMNS
+    X         OBJ       1   R1        1
+RHS
+    RHS1      R1        2
+ENDATA
+";
+        let parsed = mps::Mps::parse(raw).expect("parses");
+        let bad_vipr = "VER 1.0\nVAR 2 x0 x1\nINT 0\nOBJ min\n1 0 1\nCON 0 0\n";
+        let err = check_cmd::verify_vipr_matches_mps(&parsed, bad_vipr);
+        assert!(err.is_some());
+    }
 }

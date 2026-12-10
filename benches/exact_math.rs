@@ -180,7 +180,7 @@ fn bench_dixon_padic(c: &mut Criterion) {
             rows,
             primal_rhs,
             dual_rhs,
-        } = sparse_basis_system(42 + size as u64, size);
+        } = sparse_basis_system(42 + u64::try_from(size).unwrap_or(0), size);
 
         group.bench_function(format!("solve_i64_scaled_{size}x{size}"), |bencher| {
             bencher.iter(|| {

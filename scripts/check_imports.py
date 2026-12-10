@@ -22,7 +22,7 @@ WORKSPACE_CRATES = {
     "milp_format": "milp-format",
     "milp_mip": "milp-mip",
     "milp_cli": "milp-cli",
-    "milp_bench": "milp-bench",
+    "milp_bench": "bench",
 }
 
 STD_ROOTS = {"std", "core", "alloc"}
@@ -398,8 +398,11 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
                 included.add(match.resolve())
 
     crates_root = (WORKSPACE_ROOT / "crates").resolve()
+    bench_dir = (WORKSPACE_ROOT / "bench").resolve()
     crate_dirs = sorted(
-        p for p in included if p.parent == crates_root and (p / "Cargo.toml").is_file()
+        p
+        for p in included
+        if (p.parent == crates_root or p == bench_dir) and (p / "Cargo.toml").is_file()
     )
     include_benches = (WORKSPACE_ROOT / "benches").resolve() in included
     fuzz_resolved = (WORKSPACE_ROOT / "fuzz").resolve()

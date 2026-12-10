@@ -1,32 +1,30 @@
-//! Lazy constraint callbacks, separation capabilities, column locks, exact cuts, and
-//! integral/relaxed point views.
+//! Deterministic lazy constraint callbacks, separation capabilities, cuts, and point views.
 //!
-//! A [`LazyFamily`] represents constraints that are too numerous or implicit to state up front.
-//! During search, the solver invokes [`LazyFamily::check`] on integral candidates (and
-//! [`LazyFamily::separate`] on fractional relaxation points when [`LazyFamily::capabilities`]
-//! returns [`Capabilities::Fractional`]).
+//! Implement [`LazyCallback`] for domain constraints that are impractical to enumerate statically
+//! (such as subtour elimination, path connectivity, or scheduling conflicts), and register it via
+//! [`model::Model::lazy_callback`].
 //!
-//! Every returned [`LazyCut`] is validated at runtime: empty cuts, variables outside
-//! `support() ∪ owned()`, arithmetic overflow, or cuts returned by `check` that are not violated
-//! by the candidate point abort the solve fail-closed with [`crate::solve::SolveError::InvalidLazyCut`].
+//! Every [`LazyCut`] emitted by [`LazyCallback::check`] or [`LazyCallback::separate`] is validated:
+//! cuts referencing variables outside `support() ∪ owned()`, empty constraints, overflows, or cuts
+//! returned from `check` that do not cut off the candidate point fail closed with
+//! [`crate::outcome::SolveError::InvalidLazyCut`].
 
-use crate::{exact, model};
+use std::ops::Index;
 
-/// Separation capability declared by a [`LazyFamily`].
+use crate::model;
+
+/// Separation capability declared by a [`LazyCallback`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Capabilities {
-    /// Family checks and separates only at integral assignments (default).
+    /// Callback checks and separates at integral candidate points only (default).
     #[default]
     IntegralOnly,
-    /// Family also separates globally valid linear cuts at fractional LP relaxation points.
+    /// Callback also separates globally valid linear cuts at fractional relaxation points.
     Fractional,
 }
 
-/// Conservative downward and upward variable lock counts reported by [`LazyFamily::locks`].
-///
-/// Reporting `None` disables dual presolve reductions on that variable; reporting
-/// `Some(Locks::NONE)` informs presolve that the variable is unconstrained by this family.
+/// Conservative downward and upward variable lock counts reported by [`LazyCallback::locks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Locks {
     down: u32,
@@ -34,7 +32,7 @@ pub struct Locks {
 }
 
 impl Locks {
-    /// Zero locks (`down = 0, up = 0`), allowing unrestricted dual reductions.
+    /// Zero locks (`down = 0, up = 0`), allowing full dual presolve reductions.
     pub const NONE: Self = Self { down: 0, up: 0 };
 
     /// Constructs lock counts `(down, up)`.
@@ -43,53 +41,68 @@ impl Locks {
         Self { down, up }
     }
 
-    /// Number of implicit constraints potentially violated by decreasing the variable.
+    /// Conservative lower-bound violation lock count.
     #[must_use]
     pub const fn down(self) -> u32 {
         self.down
     }
 
-    /// Number of implicit constraints potentially violated by increasing the variable.
+    /// Conservative upper-bound violation lock count.
     #[must_use]
     pub const fn up(self) -> u32 {
         self.up
     }
 }
 
-/// Read-only integral variable assignment handed to [`LazyFamily`].
+/// Read-only integral variable assignment passed to [`LazyCallback::check`] and
+/// [`LazyCallback::complete`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Point {
     values: Vec<i64>,
 }
 
 impl Point {
+    const ZERO: i64 = 0;
+
     pub(crate) fn from_raw(values: Vec<i64>) -> Self {
         Self { values }
     }
 
-    pub(crate) fn as_raw(&self) -> &[i64] {
-        &self.values
+    pub(crate) fn into_raw(self) -> Vec<i64> {
+        self.values
     }
 
-    /// Returns the integer value assigned to `var`, or `None` if `var` is unknown.
-    pub fn int_value(&self, var: model::Var) -> Option<i64> {
+    /// Returns the integer value assigned to `var`, or `None` if out of range.
+    #[must_use]
+    pub fn get(&self, var: model::Var) -> Option<i64> {
         self.values.get(var.index()).copied()
     }
 
-    /// Iterates over all `(Var, i64)` assignments in canonical variable order.
+    /// Alias for [`Point::get`] returning the integer assignment of `var`.
+    #[must_use]
+    pub fn int_value(&self, var: model::Var) -> Option<i64> {
+        self.get(var)
+    }
+
+    /// Returns the dense slice of integer assignments in canonical variable index order.
+    #[must_use]
+    pub fn values(&self) -> &[i64] {
+        &self.values
+    }
+
+    /// Iterates over all `(Var, i64)` pairs in canonical variable order.
     pub fn iter(&self) -> impl Iterator<Item = (model::Var, i64)> + '_ {
-        self.values.iter().enumerate().filter_map(|(slot, &val)| {
-            u32::try_from(slot)
+        self.values.iter().enumerate().filter_map(|(idx, &val)| {
+            u32::try_from(idx)
                 .ok()
-                .map(|s| (model::Var::from_slot(s), val))
+                .map(|slot| (model::Var::from_slot(slot), val))
         })
     }
 
-    /// Builds a new whole `Point` with updated values for the specified variables.
-    ///
-    /// Returns `None` if any `Var` is out of range for this model.
+    /// Returns a cloned [`Point`] with updated integer assignments for `updates`, or `None` if any
+    /// variable lies out of range.
     #[must_use]
-    pub fn with_values(
+    pub fn with_updates(
         &self,
         updates: impl IntoIterator<Item = (model::Var, i64)>,
     ) -> Option<Self> {
@@ -103,8 +116,16 @@ impl Point {
     }
 }
 
-/// Read-only fractional LP relaxation point handed to [`LazyFamily::separate`].
-#[derive(Clone, Debug)]
+impl Index<model::Var> for Point {
+    type Output = i64;
+
+    fn index(&self, var: model::Var) -> &Self::Output {
+        self.values.get(var.index()).unwrap_or(&Self::ZERO)
+    }
+}
+
+/// Steering-only floating-point relaxation point passed to [`LazyCallback::separate`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct RelaxedPoint {
     values: Vec<f64>,
 }
@@ -114,232 +135,153 @@ impl RelaxedPoint {
         Self { values }
     }
 
-    /// Returns the LP relaxation value of `var`, or `None` if `var` is unknown.
+    /// Returns the floating-point relaxation value of `var` for separation steering only.
+    #[must_use]
     pub fn value(&self, var: model::Var) -> Option<f64> {
         self.values.get(var.index()).copied()
     }
 
-    /// Iterates over all `(Var, f64)` relaxation values in canonical variable order.
-    pub fn iter(&self) -> impl Iterator<Item = (model::Var, f64)> + '_ {
-        self.values.iter().enumerate().filter_map(|(slot, &val)| {
-            u32::try_from(slot)
-                .ok()
-                .map(|s| (model::Var::from_slot(s), val))
-        })
+    /// Returns the dense slice of relaxation values in canonical variable order.
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        &self.values
     }
 }
 
-/// Outcome of fast in-place owned-variable evaluation in [`LazyFamily::evaluate_owned`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LazyEvaluated {
-    /// All `owned()` variable values were written into `owned_out`.
-    Evaluated,
-    /// The given `support()` assignment is infeasible under this family.
-    Infeasible,
-    /// This family does not implement in-place evaluation; fall back to `complete()`.
-    Unsupported,
-}
-
-/// Exact linear cut returned by a [`LazyFamily`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Globally valid linear cutting plane emitted by a [`LazyCallback`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LazyCut {
-    terms: Vec<(model::Var, i64)>,
-    range: model::Range,
+    constraint: model::LinearConstraint,
 }
 
 impl LazyCut {
-    /// Constructs a cut `range.lower <= sum(a_i * x_i) <= range.upper`.
-    pub fn new(terms: impl IntoIterator<Item = (model::Var, i64)>, range: model::Range) -> Self {
-        Self {
-            terms: terms.into_iter().collect(),
-            range,
-        }
+    /// Wraps a [`model::LinearConstraint`] as a globally valid lazy cut.
+    #[must_use]
+    pub fn from_constraint(constraint: model::LinearConstraint) -> Self {
+        Self { constraint }
     }
 
-    /// Constructs a cut `sum(a_i * x_i) <= rhs`.
-    pub fn le(terms: impl IntoIterator<Item = (model::Var, i64)>, rhs: i64) -> Self {
-        Self::new(terms, model::Range::at_most(rhs))
+    /// Constructs `lhs <= rhs` as a globally valid lazy cut.
+    #[must_use]
+    pub fn le(lhs: impl model::IntoLinearExpr, rhs: impl model::IntoRhs) -> Self {
+        Self::from_constraint(model::le(lhs, rhs))
     }
 
-    /// Constructs a cut `sum(a_i * x_i) >= rhs`.
-    pub fn ge(terms: impl IntoIterator<Item = (model::Var, i64)>, rhs: i64) -> Self {
-        Self::new(terms, model::Range::at_least(rhs))
+    /// Constructs `lhs >= rhs` as a globally valid lazy cut.
+    #[must_use]
+    pub fn ge(lhs: impl model::IntoLinearExpr, rhs: impl model::IntoRhs) -> Self {
+        Self::from_constraint(model::ge(lhs, rhs))
     }
 
-    /// Constructs a cut `sum(a_i * x_i) == rhs`.
-    pub fn eq(terms: impl IntoIterator<Item = (model::Var, i64)>, rhs: i64) -> Self {
-        Self::new(terms, model::Range::equal(rhs))
+    /// Constructs `lhs == rhs` as a globally valid lazy cut.
+    #[must_use]
+    pub fn eq(lhs: impl model::IntoLinearExpr, rhs: impl model::IntoRhs) -> Self {
+        Self::from_constraint(model::eq(lhs, rhs))
     }
 
-    /// Constructs a ranged cut `lower <= sum(a_i * x_i) <= upper`.
-    ///
-    /// Fails with [`model::BoundsError::Crossed`] if `lower > upper`.
-    pub fn between(
-        terms: impl IntoIterator<Item = (model::Var, i64)>,
-        lower: i64,
-        upper: i64,
-    ) -> Result<Self, model::BoundsError> {
-        let range = model::Range::between(lower, upper)?;
-        Ok(Self::new(terms, range))
+    /// Constructs `lhs in range` (`lo..=hi`, `lo..`, `..=hi`) as a globally valid lazy cut.
+    #[must_use]
+    pub fn range(lhs: impl model::IntoLinearExpr, bounds: impl model::ConstraintRange) -> Self {
+        Self::from_constraint(model::range(lhs, bounds))
     }
 
-    /// Constructs a cut `sum(a_i * x_i) <= rhs` over any [`exact::Scalar`] (`i64`,
-    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
-    /// integers.
-    pub fn try_le<T: exact::Scalar>(
-        terms: impl IntoIterator<Item = (model::Var, T)>,
-        rhs: T,
-    ) -> Result<Self, exact::ScalingError> {
-        Self::try_scalar_row(terms, None, Some(rhs))
-    }
-
-    /// Constructs a cut `sum(a_i * x_i) >= rhs` over any [`exact::Scalar`] (`i64`,
-    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
-    /// integers.
-    pub fn try_ge<T: exact::Scalar>(
-        terms: impl IntoIterator<Item = (model::Var, T)>,
-        rhs: T,
-    ) -> Result<Self, exact::ScalingError> {
-        Self::try_scalar_row(terms, Some(rhs), None)
-    }
-
-    /// Constructs a cut `sum(a_i * x_i) == rhs` over any [`exact::Scalar`] (`i64`,
-    /// [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal coprime
-    /// integers.
-    pub fn try_eq<T: exact::Scalar>(
-        terms: impl IntoIterator<Item = (model::Var, T)>,
-        rhs: T,
-    ) -> Result<Self, exact::ScalingError> {
-        Self::try_scalar_row(terms, Some(rhs.clone()), Some(rhs))
-    }
-
-    /// Constructs a ranged cut `lower <= sum(a_i * x_i) <= upper` over any [`exact::Scalar`]
-    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]), clearing denominators into minimal
-    /// coprime integers.
-    ///
-    /// Fails with [`exact::ScalingError::CrossedRange`] if `lower > upper`.
-    pub fn try_between<T: exact::Scalar>(
-        terms: impl IntoIterator<Item = (model::Var, T)>,
-        lower: T,
-        upper: T,
-    ) -> Result<Self, exact::ScalingError> {
-        Self::try_scalar_row(terms, Some(lower), Some(upper))
-    }
-
-    fn try_scalar_row<T: exact::Scalar>(
-        terms: impl IntoIterator<Item = (model::Var, T)>,
-        lower: Option<T>,
-        upper: Option<T>,
-    ) -> Result<Self, exact::ScalingError> {
-        match exact::collect_scalar_row(terms, lower, upper) {
-            exact::ScalarRow::Int {
-                terms,
-                lower,
-                upper,
-            } => {
-                let range = match (lower, upper) {
-                    (Some(lo), Some(hi)) => model::Range::between(lo, hi)
-                        .map_err(|_| exact::ScalingError::CrossedRange)?,
-                    (Some(lo), None) => model::Range::at_least(lo),
-                    (None, Some(hi)) => model::Range::at_most(hi),
-                    (None, None) => return Err(exact::ScalingError::CrossedRange),
-                };
-
-                Ok(Self::new(terms, range))
-            }
-            exact::ScalarRow::Rational {
-                terms,
-                lower,
-                upper,
-            } => {
-                let scaled = exact::scale_rational_row(terms, lower, upper)?;
-                let range = match (scaled.lower, scaled.upper) {
-                    (Some(lo), Some(hi)) => model::Range::between(lo, hi)
-                        .map_err(|_| exact::ScalingError::CrossedRange)?,
-                    (Some(lo), None) => model::Range::at_least(lo),
-                    (None, Some(hi)) => model::Range::at_most(hi),
-                    (None, None) => return Err(exact::ScalingError::CrossedRange),
-                };
-
-                Ok(Self::new(scaled.terms, range))
-            }
-        }
-    }
-
-    /// Returns the raw linear terms of this cut.
-    pub fn terms(&self) -> &[(model::Var, i64)] {
-        &self.terms
-    }
-
-    /// Returns the exact valid range of this cut.
-    pub const fn range(&self) -> model::Range {
-        self.range
+    pub(crate) fn into_constraint(self) -> model::LinearConstraint {
+        self.constraint
     }
 }
 
-/// Result of [`LazyFamily::check`] on an integral candidate point.
+impl From<model::LinearConstraint> for LazyCut {
+    fn from(constraint: model::LinearConstraint) -> Self {
+        Self::from_constraint(constraint)
+    }
+}
+
+/// Verdict returned by [`LazyCallback::check`] on an integral candidate point.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LazyVerdict {
-    /// The candidate satisfies every constraint of this family.
+    /// Candidate satisfies all implicit constraints of this callback.
     Accept,
-    /// The candidate violates this family; every returned cut must be violated by the candidate
-    /// and satisfied by every truly feasible point.
+    /// Candidate violates one or more implicit constraints; return globally valid violating cuts.
     Reject(Vec<LazyCut>),
 }
 
-/// Exact, deterministic lazy constraint callback.
-///
-/// # Contract
-///
-/// - Every variable in `support()` and `owned()` must be `VarKind::Integer` (validated at
-///   [`model::Builder::build`]). `support()` and `owned()` must be disjoint.
-/// - `check` must be deterministic and exact on integral points. Every cut returned in
-///   [`LazyVerdict::Reject`] must be non-empty, reference only `support() ∪ owned()`, be violated
-///   by `point`, and hold for every feasible solution.
-/// - `evaluate_owned` receives `support_vals` in the exact order of `support()` and an `owned_out`
-///   slice whose length equals `owned().len()`.
-pub trait LazyFamily: Send + Sync {
-    /// Declares whether this family supports fractional LP separation ([`Capabilities::Fractional`])
-    /// or integral-only checks ([`Capabilities::IntegralOnly`]).
+impl LazyVerdict {
+    /// Accepts the candidate point.
+    #[must_use]
+    pub const fn accept() -> Self {
+        Self::Accept
+    }
+
+    /// Rejects the candidate point with one or more violated global [`LazyCut`]s.
+    #[must_use]
+    pub fn reject(cuts: impl IntoIterator<Item = LazyCut>) -> Self {
+        Self::Reject(cuts.into_iter().collect())
+    }
+}
+
+/// Deterministic user-supplied lazy constraint separator and feasibility oracle.
+pub trait LazyCallback: Send + Sync {
+    /// Declares whether separation runs only on integral points or also on fractional relaxations.
     fn capabilities(&self) -> Capabilities {
         Capabilities::IntegralOnly
     }
 
-    /// Variables read by this family (all must be integer).
+    /// Returns the decision variables read by this callback to determine feasibility or cuts.
+    ///
+    /// Presolve disables dual reductions that ignore this callback across variables in `support()`.
     fn support(&self) -> &[model::Var];
 
-    /// Checks whether an integral point satisfies this family, returning violating cuts if not.
-    fn check(&self, point: &Point) -> LazyVerdict;
-
-    /// Variables whose values are determined by this family from `support()` (disjoint from `support()`).
+    /// Optional dependent variables uniquely determined by `support()` and computed via
+    /// [`LazyCallback::complete`]. Must be disjoint from [`LazyCallback::support`].
     fn owned(&self) -> &[model::Var] {
         &[]
     }
 
-    /// Completes a candidate point by filling in valid values for `owned()` variables, or returns
-    /// `None` if no valid completion exists.
+    /// Checks whether integral `point` satisfies this callback's implicit constraints.
+    ///
+    /// Must be deterministic and pure in the coordinates of `support() ∪ owned()`.
+    fn check(&self, point: &Point) -> LazyVerdict;
+
+    /// Optionally repairs or completes `owned()` coordinates from `support()` coordinates.
     fn complete(&self, _point: &Point) -> Option<Point> {
         None
     }
 
-    /// Fast, allocation-free evaluation of `owned()` variables from `support()` values in
-    /// `support()` order. The solver guarantees `support_vals.len() == self.support().len()` and
-    /// `owned_out.len() == self.owned().len()`.
-    fn evaluate_owned(&self, _support_vals: &[i64], _owned_out: &mut [i64]) -> LazyEvaluated {
-        LazyEvaluated::Unsupported
+    /// Separates globally valid [`LazyCut`]s violated by fractional `point` when
+    /// [`LazyCallback::capabilities`] is [`Capabilities::Fractional`].
+    fn separate(&self, _point: &RelaxedPoint) -> Vec<LazyCut> {
+        Vec::new()
     }
 
-    /// Optionally separates cuts from a fractional LP relaxation point when [`Self::capabilities`]
-    /// returns [`Capabilities::Fractional`].
-    fn separate(&self, _point: &RelaxedPoint, _out: &mut Vec<LazyCut>) {}
-
-    /// Conservative lock counts for `var` when `var` belongs to `support() ∪ owned()`.
-    ///
-    /// Returning `None` (the default) disables dual presolve reductions on `var`. Variables outside
-    /// `support() ∪ owned()` are automatically treated as unlocked (`Some(Locks::NONE)`).
+    /// Reports conservative `(down, up)` lock counts on `var`, or `None` to protect `var` from
+    /// dual presolve fixing.
     fn locks(&self, _var: model::Var) -> Option<Locks> {
         None
+    }
+
+    /// Returns `true` if this family commutes with all variable symmetries of its model.
+    fn is_equivariant(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{lazy, model};
+
+    #[test]
+    #[expect(clippy::indexing_slicing, reason = "verifies Index<Var> API")]
+    fn lazy_cut_and_point_helpers() {
+        let mut m = model::Model::new();
+        let x = m.bin_var().expect("x");
+        let y = m.bin_var().expect("y");
+        let pt = lazy::Point::from_raw(vec![1, 0]);
+        assert_eq!(pt[x], 1);
+        assert_eq!(pt.int_value(y), Some(0));
+
+        let cut = lazy::LazyCut::le(x + y, 1);
+        let verdict = lazy::LazyVerdict::reject([cut]);
+        assert!(matches!(verdict, lazy::LazyVerdict::Reject(c) if c.len() == 1));
     }
 }

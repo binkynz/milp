@@ -1,0 +1,298 @@
+//! Bounded end-of-search solution polishing LNS sub-MIP and local sweep.
+//!
+//! Executes deterministic neighborhood refinement around the active incumbent
+//! and ranked [`ledger::CandidatePool`] once search reaches termination or gap
+//! triggers under [`policy::PolishMode`], preserving exact verification on the
+//! full original model.
+//!
+//! Follows Rothberg (2007), *An Evolutionary Algorithm for Polishing Mixed Integer
+//! Programming Solutions*, INFORMS Journal on Computing 19(4):534-541.
+
+use milp_core::{clock, problem};
+use milp_exact::number;
+
+use crate::heur::{interval_sweep, ledger, row_eval, submip, verify};
+use crate::kernel::{model, trail};
+use crate::{heur, policy};
+
+/// Tuning parameters governing [`run_polish`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolishConfig {
+    /// Polishing activation mode (`Off`, `Auto`, or `On`).
+    pub mode: policy::PolishMode,
+    /// Target fraction of integer coordinates fixed during sub-MIP polishing (per-mille).
+    pub target_fixing_per_mille: u32,
+    /// Maximum outer LNS fixing rounds attempted inside budget.
+    pub max_passes: usize,
+}
+
+impl Default for PolishConfig {
+    fn default() -> Self {
+        Self {
+            mode: policy::PolishMode::Auto,
+            target_fixing_per_mille: 500,
+            max_passes: 2,
+        }
+    }
+}
+
+/// Bundled request parameters for [`run_polish`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct PolishRequest<'a> {
+    /// Ranked pool of known feasible incumbents supporting consensus fixings.
+    pub pool: &'a ledger::CandidatePool,
+    /// Optional fallback single incumbent coordinate vector when `pool` is empty.
+    pub incumbent: Option<&'a [number::Rational]>,
+    /// Heuristic suite policy governing polishing enable switches and LNS caps.
+    pub heur_policy: &'a policy::HeurPolicy,
+    /// LP bridge policy governing simplex tolerances and budgets.
+    pub lp_policy: &'a policy::LpBridgePolicy,
+    /// Polishing configuration controls (`mode`, `target_fixing_per_mille`, `max_passes`).
+    pub cfg: PolishConfig,
+}
+
+/// Runs bounded solution polishing over `req.pool` (or single `req.incumbent`)
+/// within `clock`'s active budget frame.
+pub fn run_polish(
+    km: &model::Model,
+    req: PolishRequest<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let pool = req.pool;
+    let incumbent = req.incumbent;
+    let heur_policy = req.heur_policy;
+    let lp_policy = req.lp_policy;
+    let cfg = req.cfg;
+    if clock.is_frame_expired()
+        || clock::CancelToken::any_cancelled(cancel)
+        || heur_policy.polish_submip_enabled == policy::Switch::Off
+        || cfg.mode == policy::PolishMode::Off
+    {
+        return Ok(None);
+    }
+
+    let base_vals = if let Some(best_entry) = pool.best() {
+        best_entry.candidate.values.as_slice()
+    } else if let Some(inc) = incumbent {
+        inc
+    } else {
+        return Ok(None);
+    };
+
+    let slot = ledger::RuleFamily::Polish.slot();
+    let obj_coeffs = verify::objective_coeffs_i64(km);
+    let mut best_obj = verify::evaluate_level_objective_exact(km, 0, base_vals);
+    let mut best_cand: Option<heur::PrimalCandidate> = None;
+
+    // 1. Fast local coordinate interval sweep polish over incumbent.
+    let all_int = base_vals.iter().enumerate().all(|(c, v)| {
+        km.columns().get(c).is_some_and(|s| {
+            s.integrality == problem::column::Integrality::Continuous || v.is_integer()
+        })
+    });
+    if all_int {
+        let mut int_seed: Vec<i64> = base_vals
+            .iter()
+            .map(|r| r.as_i128().and_then(|v| i64::try_from(v).ok()).unwrap_or(0))
+            .collect();
+        let boxes: Vec<trail::ColBox> = km
+            .columns()
+            .iter()
+            .map(|s| trail::ColBox {
+                lower: s.lower,
+                upper: s.upper,
+                integrality: s.integrality,
+            })
+            .collect();
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &int_seed, &mut frame) {
+            let _ = interval_sweep::sweep_in_place(
+                km,
+                &boxes,
+                &mut int_seed,
+                &mut inc,
+                &obj_coeffs,
+                2,
+                &mut frame,
+            );
+        }
+        let expired = frame.is_expired();
+        let _ = frame.finish();
+
+        if !expired
+            && let Some(cand) = verify::complete_and_verify_i64(
+                km,
+                &int_seed,
+                lp_policy,
+                heur::CandidateSource::Polish,
+                slot,
+                cancel,
+                clock,
+            )?
+            && cand.objective < best_obj
+        {
+            best_obj = cand.objective.clone();
+            best_cand = Some(cand);
+        }
+    }
+
+    // 2. Bounded pool-consensus / partial-fix polishing sub-MIP passes.
+    let partner_vals = pool
+        .diverse_partner(km)
+        .map(|p| p.candidate.values.as_slice());
+
+    for pass in 0..cfg.max_passes.max(1) {
+        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        let active_ref = best_cand
+            .as_ref()
+            .map_or(base_vals, |c| c.values.as_slice());
+
+        let mut int_candidates: Vec<(i64, usize, i64)> = Vec::new();
+        for (c, spec) in km.columns().iter().enumerate() {
+            clock.record(clock::CounterFamily::Setup, 1);
+            if spec.integrality != problem::column::Integrality::Integer {
+                continue;
+            }
+            let Some(v) = active_ref
+                .get(c)
+                .and_then(|r| r.as_i128())
+                .and_then(|iv| i64::try_from(iv).ok())
+            else {
+                continue;
+            };
+            let partner_match = partner_vals
+                .and_then(|pv| pv.get(c))
+                .and_then(|r| r.as_i128())
+                .is_some_and(|pv| pv == i128::from(v));
+            let obj_w = obj_coeffs.get(c).copied().unwrap_or(0).abs();
+            // Fix consensus coordinates first, or rotate free slices across passes.
+            let priority = if partner_match {
+                i64::MIN / 2
+            } else if (c + pass).is_multiple_of(2) {
+                -obj_w
+            } else {
+                obj_w
+            };
+            int_candidates.push((priority, c, v));
+        }
+
+        if int_candidates.len() < 2 {
+            break;
+        }
+        int_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let target_fix = (int_candidates
+            .len()
+            .saturating_mul(usize::try_from(cfg.target_fixing_per_mille.min(900)).unwrap_or(500)))
+            / 1_000;
+        let fix_count = target_fix
+            .max(1)
+            .min(int_candidates.len().saturating_sub(1));
+
+        let fixed: Vec<(problem::column::Id, i64)> = int_candidates
+            .iter()
+            .take(fix_count)
+            .filter_map(|&(_, c, v)| km.columns().get(c).map(|s| (s.id, v)))
+            .collect();
+
+        let spec = submip::SubMipSpec {
+            fixed_integers: fixed,
+            extra_rows: Vec::new(),
+            override_objective: None,
+            cutoff_objective_upper: Some(best_obj.clone()),
+            source: heur::CandidateSource::Polish,
+            slot,
+        };
+
+        if let Some(cand) = submip::run_submip(km, &spec, heur_policy, lp_policy, cancel, clock)?
+            && cand.objective < best_obj
+        {
+            best_obj = cand.objective.clone();
+            best_cand = Some(cand);
+        }
+    }
+
+    Ok(best_cand)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, problem};
+    use milp_exact::number;
+
+    use crate::heur::ledger;
+    use crate::kernel::model;
+    use crate::{heur, policy};
+
+    #[test]
+    fn polish_improves_suboptimal_incumbent_via_submip() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..5).map(|_| b.add_binary().expect("bin")).collect();
+        b.add_linear(
+            vars.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        let obj: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+            .collect();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut pool = ledger::CandidatePool::new(4);
+        let inc = vec![
+            number::Rational::zero(),
+            number::Rational::zero(),
+            number::Rational::zero(),
+            number::Rational::one(),
+            number::Rational::one(),
+        ];
+        pool.insert(
+            &km,
+            heur::PrimalCandidate {
+                values: inc.clone(),
+                objective: number::Rational::from(9_i64),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::const_clamped(1),
+            },
+        );
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let improved = super::run_polish(
+            &km,
+            super::PolishRequest {
+                pool: &pool,
+                incumbent: Some(&inc),
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+                cfg: super::PolishConfig {
+                    mode: policy::PolishMode::On,
+                    ..Default::default()
+                },
+            },
+            None,
+            &mut clk,
+        )
+        .expect("polish ok")
+        .expect("improved solution");
+        assert!(improved.objective < number::Rational::from(9_i64));
+    }
+}

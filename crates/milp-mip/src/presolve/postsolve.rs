@@ -189,6 +189,28 @@ impl Postsolve {
         self.map.as_ref().map(|m| m.orig_cols)
     }
 
+    /// Returns the original column identifier corresponding 1-to-1 to `reduced_col`
+    /// if it survived presolve unmerged (`Fate::Kept`), or `None` if merged or substituted.
+    #[must_use]
+    pub fn unmerged_original_column(
+        &self,
+        reduced_col: problem::column::Id,
+    ) -> Option<problem::column::Id> {
+        let Some(map) = &self.map else {
+            return Some(reduced_col);
+        };
+        let orig_col = *map.reduced_to_orig.get(reduced_col.slot())?;
+        let fate = map.col_fates.get(orig_col.slot())?;
+        if !matches!(fate, Fate::Kept(rc) if *rc == reduced_col) {
+            return None;
+        }
+        if map.runs.iter().any(|r| r.reduced_rep == reduced_col) {
+            return None;
+        }
+
+        Some(orig_col)
+    }
+
     /// Objective constant shifts `c_orig^T x_orig = c_red^T x_red + obj_offset`.
     #[must_use]
     pub fn objective_offsets(&self) -> Option<&[i128]> {

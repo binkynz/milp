@@ -23,8 +23,8 @@ use crate::kernel;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCandidateKey {
-    total_impact_inv: usize,
     ind_impact_inv: usize,
+    total_impact_inv: usize,
     card_count_inv: usize,
     col_slot: u32,
 }
@@ -46,10 +46,38 @@ pub fn run(
     let mut progress = false;
     let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
 
-    // Phase A: Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
+    // Rank all unfixed binary columns deterministically, partitioning explicit indicator
+    // triggers (`ind_impact > 0`) before general high-impact candidates so conditional
+    // mode switches trigger refutations before large global cover enumeration.
+    let (ind_triggers, rest_candidates) = rank_binary_probe_candidates(ws);
+    let root_val = kernel::structure::global_validity();
+    let probe_yield_base = u64::try_from(ws.total_live_nnz().clamp(1, 24_576))
+        .unwrap_or(1)
+        .saturating_mul(1_024)
+        .max(4_194_304);
+    let slice_opts = ProbeLoopOpts {
+        acceptance,
+        root_val,
+        probe_yield_base,
+        cancel,
+    };
+
+    if probe_candidate_slice(
+        ws,
+        &mut engine,
+        implications,
+        &ind_triggers,
+        slice_opts,
+        &mut progress,
+        clock,
+    )? {
+        return Ok(progress);
+    }
+
+    // Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
     let groups = cover::extract_covering_groups(ws);
     if !groups.is_empty() {
-        progress |= cover::run_cardinality_covering_refutations(
+        let cover_progress = cover::run_cardinality_covering_refutations(
             ws,
             &mut engine,
             implications,
@@ -57,30 +85,99 @@ pub fn run(
             cancel,
             clock,
         )?;
-        if progress {
+        if cover_progress {
+            progress = true;
             engine.refresh_base(ws, clock);
         }
     }
 
-    // Phase B: Rank ALL unfixed binary columns cleanly without arbitrary cutoff caps.
-    let candidates = rank_binary_probe_candidates(ws);
-    let root_val = kernel::structure::global_validity();
+    let _ = probe_candidate_slice(
+        ws,
+        &mut engine,
+        implications,
+        &rest_candidates,
+        slice_opts,
+        &mut progress,
+        clock,
+    )?;
 
-    for col_slot in candidates {
+    Ok(progress)
+}
+
+#[derive(Clone, Copy)]
+struct ProbeLoopOpts<'a> {
+    acceptance: space::Acceptance,
+    root_val: milp_core::space::validity::Validity,
+    probe_yield_base: u64,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+fn probe_candidate_slice(
+    ws: &mut working::Working,
+    engine: &mut disjunctive::SparseBranchEngine,
+    implications: &mut kernel::structure::ImplicationTable,
+    candidates: &[u32],
+    opts: ProbeLoopOpts<'_>,
+    progress: &mut bool,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let cancel = opts.cancel;
+    let mut last_yield_sub = clock.spent_sub_ticks();
+    let mut probes_since_yield = 0_u64;
+
+    for &col_slot in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(progress);
+            return Ok(true);
+        }
+        if probes_since_yield >= 32
+            && clock.spent_sub_ticks().saturating_sub(last_yield_sub) >= opts.probe_yield_base
+        {
+            break;
         }
         if !ws.is_binary(col_slot) {
             continue;
         }
         ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
+        probes_since_yield = probes_since_yield.saturating_add(1);
 
-        let out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
-        let out_1 = engine.probe_branch(ws, implications, col_slot, 1, cancel, clock);
+        let mut out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
+        if let disjunctive::BranchOutcome::Feasible { ref changes } = out_0
+            && let Some(wit) = cover::check_conditional_covering_refutation(
+                ws,
+                engine,
+                implications,
+                cover::ProbeRefutationContext {
+                    probe_col: col_slot,
+                    probe_val: 0,
+                    changes,
+                },
+                cancel,
+                clock,
+            )?
+        {
+            out_0 = disjunctive::BranchOutcome::Infeasible { witness: wit };
+        }
+        let mut out_1 = engine.probe_branch(ws, implications, col_slot, 1, cancel, clock);
+        if let disjunctive::BranchOutcome::Feasible { ref changes } = out_1
+            && let Some(wit) = cover::check_conditional_covering_refutation(
+                ws,
+                engine,
+                implications,
+                cover::ProbeRefutationContext {
+                    probe_col: col_slot,
+                    probe_val: 1,
+                    changes,
+                },
+                cancel,
+                clock,
+            )?
+        {
+            out_1 = disjunctive::BranchOutcome::Infeasible { witness: wit };
+        }
 
         match (out_0, out_1) {
             (disjunctive::BranchOutcome::Interrupted, _)
-            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(progress),
+            | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(true),
             (
                 disjunctive::BranchOutcome::Infeasible { witness: w0 },
                 disjunctive::BranchOutcome::Infeasible { witness: w1 },
@@ -97,62 +194,10 @@ pub fn run(
                 disjunctive::BranchOutcome::Infeasible { witness },
                 disjunctive::BranchOutcome::Feasible { changes },
             ) => {
-                ws.probe_observations.push(record::ProbeObservation {
-                    column: col_slot,
-                    value: 0,
-                    verdict: record::ProbeVerdict::Infeasible,
-                    implied: Vec::new(),
-                });
-                match ws.fix_column(col_slot, 1, record::Fixing::Probed, witness) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(col_slot),
-                                row: witness,
-                            },
-                        ));
-                    }
-                    working::BoundUpdate::Updated => {
-                        ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
-                        progress = true;
-                    }
-                    working::BoundUpdate::Unchanged => {}
-                }
-                // Apply surviving branch `col = 1` implied bounds directly!
-                for ch in changes {
-                    if ch.col == col_slot {
-                        continue;
-                    }
-                    if ws.tighten_bound(
-                        ch.col,
-                        domain::Side::Lower,
-                        ch.lower,
-                        record::Fixing::Probed,
-                        witness,
-                    ) == working::BoundUpdate::Infeasible
-                    {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ch.col),
-                                row: witness,
-                            },
-                        ));
-                    }
-                    if ws.tighten_bound(
-                        ch.col,
-                        domain::Side::Upper,
-                        ch.upper,
-                        record::Fixing::Probed,
-                        witness,
-                    ) == working::BoundUpdate::Infeasible
-                    {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ch.col),
-                                row: witness,
-                            },
-                        ));
-                    }
+                if apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)? {
+                    *progress = true;
+                    probes_since_yield = 0;
+                    last_yield_sub = clock.spent_sub_ticks();
                 }
                 engine.refresh_base(ws, clock);
             }
@@ -160,61 +205,10 @@ pub fn run(
                 disjunctive::BranchOutcome::Feasible { changes },
                 disjunctive::BranchOutcome::Infeasible { witness },
             ) => {
-                ws.probe_observations.push(record::ProbeObservation {
-                    column: col_slot,
-                    value: 1,
-                    verdict: record::ProbeVerdict::Infeasible,
-                    implied: Vec::new(),
-                });
-                match ws.fix_column(col_slot, 0, record::Fixing::Probed, witness) {
-                    working::BoundUpdate::Infeasible => {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(col_slot),
-                                row: witness,
-                            },
-                        ));
-                    }
-                    working::BoundUpdate::Updated => {
-                        ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
-                        progress = true;
-                    }
-                    working::BoundUpdate::Unchanged => {}
-                }
-                for ch in changes {
-                    if ch.col == col_slot {
-                        continue;
-                    }
-                    if ws.tighten_bound(
-                        ch.col,
-                        domain::Side::Lower,
-                        ch.lower,
-                        record::Fixing::Probed,
-                        witness,
-                    ) == working::BoundUpdate::Infeasible
-                    {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ch.col),
-                                row: witness,
-                            },
-                        ));
-                    }
-                    if ws.tighten_bound(
-                        ch.col,
-                        domain::Side::Upper,
-                        ch.upper,
-                        record::Fixing::Probed,
-                        witness,
-                    ) == working::BoundUpdate::Infeasible
-                    {
-                        return Err(ws.contradiction.clone().unwrap_or(
-                            record::Contradiction::Column {
-                                column: problem::column::Id::new(ch.col),
-                                row: witness,
-                            },
-                        ));
-                    }
+                if apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)? {
+                    *progress = true;
+                    probes_since_yield = 0;
+                    last_yield_sub = clock.spent_sub_ticks();
                 }
                 engine.refresh_base(ws, clock);
             }
@@ -222,21 +216,82 @@ pub fn run(
                 disjunctive::BranchOutcome::Feasible { changes: c0 },
                 disjunctive::BranchOutcome::Feasible { changes: c1 },
             ) => {
-                record_feasible_probe(ws, implications, col_slot, 0, &c0, root_val);
-                record_feasible_probe(ws, implications, col_slot, 1, &c1, root_val);
-                let harvested = harvest_common_and_equiv(ws, col_slot, &c0, &c1, acceptance)?;
+                record_feasible_probe(ws, implications, col_slot, 0, &c0, opts.root_val);
+                record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
+                let harvested = harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance)?;
                 if harvested {
-                    progress = true;
+                    *progress = true;
+                    probes_since_yield = 0;
+                    last_yield_sub = clock.spent_sub_ticks();
                     engine.refresh_base(ws, clock);
                 }
             }
         }
     }
 
-    Ok(progress)
+    Ok(false)
 }
 
-fn rank_binary_probe_candidates(ws: &working::Working) -> Vec<u32> {
+fn apply_implied_branch_fixing(
+    ws: &mut working::Working,
+    col_slot: u32,
+    fixed_val: i64,
+    infeasible_val: i64,
+    witness: Option<problem::constraint::Id>,
+    changes: &[disjunctive::BranchChange],
+) -> Result<bool, record::Contradiction> {
+    ws.probe_observations.push(record::ProbeObservation {
+        column: col_slot,
+        value: infeasible_val,
+        verdict: record::ProbeVerdict::Infeasible,
+        implied: Vec::new(),
+    });
+    let mut updated = false;
+    match ws.fix_column(col_slot, fixed_val, record::Fixing::Probed, witness) {
+        working::BoundUpdate::Infeasible => {
+            return Err(ws
+                .contradiction
+                .clone()
+                .unwrap_or(record::Contradiction::Column {
+                    column: problem::column::Id::new(col_slot),
+                    row: witness,
+                }));
+        }
+        working::BoundUpdate::Updated => {
+            ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
+            updated = true;
+        }
+        working::BoundUpdate::Unchanged => {}
+    }
+    for ch in changes {
+        if ch.col == col_slot {
+            continue;
+        }
+        for (side, val) in [
+            (domain::Side::Lower, ch.lower),
+            (domain::Side::Upper, ch.upper),
+        ] {
+            match ws.tighten_bound(ch.col, side, val, record::Fixing::Probed, witness) {
+                working::BoundUpdate::Infeasible => {
+                    return Err(ws.contradiction.clone().unwrap_or(
+                        record::Contradiction::Column {
+                            column: problem::column::Id::new(ch.col),
+                            row: witness,
+                        },
+                    ));
+                }
+                working::BoundUpdate::Updated => {
+                    updated = true;
+                }
+                working::BoundUpdate::Unchanged => {}
+            }
+        }
+    }
+
+    Ok(updated)
+}
+
+fn rank_binary_probe_candidates(ws: &working::Working) -> (Vec<u32>, Vec<u32>) {
     let mut keyed = Vec::new();
     for slot in 0..ws.boxes.len() {
         let Ok(col_slot) = u32::try_from(slot) else {
@@ -296,15 +351,25 @@ fn rank_binary_probe_candidates(ws: &working::Working) -> Vec<u32> {
         }
 
         keyed.push(ProbeCandidateKey {
-            total_impact_inv: usize::MAX.saturating_sub(total_impact),
             ind_impact_inv: usize::MAX.saturating_sub(ind_impact),
+            total_impact_inv: usize::MAX.saturating_sub(total_impact),
             card_count_inv: usize::MAX.saturating_sub(card_cnt),
             col_slot,
         });
     }
     keyed.sort_unstable();
+    let ind_triggers = keyed
+        .iter()
+        .filter(|k| k.ind_impact_inv < usize::MAX)
+        .map(|k| k.col_slot)
+        .collect();
+    let rest_candidates = keyed
+        .into_iter()
+        .filter(|k| k.ind_impact_inv == usize::MAX)
+        .map(|k| k.col_slot)
+        .collect();
 
-    keyed.into_iter().map(|k| k.col_slot).collect()
+    (ind_triggers, rest_candidates)
 }
 
 fn record_feasible_probe(

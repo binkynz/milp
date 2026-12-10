@@ -471,13 +471,13 @@ fn reconstruct_basis_rationals(
         if row_st == simplex_session::basis::Status::Basic {
             continue;
         }
-        let (lo, hi) = r.range.bounds();
-        let rhs_i64 = match row_st {
+        let (lo, hi) = clipped_row_bounds(&r.terms, km, cont_cols, r.range);
+        let rhs_i128 = match row_st {
             simplex_session::basis::Status::Lower => lo?,
             simplex_session::basis::Status::Upper => hi?,
             simplex_session::basis::Status::Basic => return None,
         };
-        let mut rhs = BigRational::from_integer(BigInt::from(rhs_i64));
+        let mut rhs = BigRational::from_integer(BigInt::from(rhs_i128));
         let mut row_map: BTreeMap<usize, BigRational> = BTreeMap::new();
         for &(c_idx, coeff) in &r.terms {
             match fixed.get(c_idx).copied().flatten() {
@@ -537,6 +537,70 @@ fn reconstruct_basis_rationals(
     }
 
     Some(out)
+}
+
+fn clipped_row_bounds(
+    terms: &[(usize, i64)],
+    km: &model::Model,
+    cont_cols: &[usize],
+    range: domain::Range,
+) -> (Option<i128>, Option<i128>) {
+    let mut act_lo: Option<i128> = Some(0);
+    let mut act_hi: Option<i128> = Some(0);
+    for &(c_idx, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let Some(spec) = cont_cols
+            .get(c_idx)
+            .and_then(|&orig_slot| km.columns().get(orig_slot))
+        else {
+            act_lo = None;
+            act_hi = None;
+            break;
+        };
+        let col_lo = match spec.lower {
+            domain::Endpoint::Finite(v) => Some(v),
+            domain::Endpoint::Free => None,
+        };
+        let col_hi = match spec.upper {
+            domain::Endpoint::Finite(v) => Some(v),
+            domain::Endpoint::Free => None,
+        };
+        let (min_end, max_end) = if coeff > 0 {
+            (col_lo, col_hi)
+        } else {
+            (col_hi, col_lo)
+        };
+        act_lo = match (act_lo, min_end) {
+            (Some(acc), Some(v)) => i128::from(coeff)
+                .checked_mul(i128::from(v))
+                .and_then(|t| acc.checked_add(t)),
+            _ => None,
+        };
+        act_hi = match (act_hi, max_end) {
+            (Some(acc), Some(v)) => i128::from(coeff)
+                .checked_mul(i128::from(v))
+                .and_then(|t| acc.checked_add(t)),
+            _ => None,
+        };
+    }
+
+    let (req_lo, req_hi) = range.bounds();
+    let eff_lo = match (req_lo.map(i128::from), act_lo) {
+        (Some(r), Some(a)) => Some(r.max(a)),
+        (Some(r), None) => Some(r),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    let eff_hi = match (req_hi.map(i128::from), act_hi) {
+        (Some(r), Some(a)) => Some(r.min(a)),
+        (Some(r), None) => Some(r),
+        (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    (eff_lo, eff_hi)
 }
 
 fn range_from_i128(lo: Option<i128>, hi: Option<i128>) -> Result<domain::Range, ()> {

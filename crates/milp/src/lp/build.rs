@@ -1,452 +1,605 @@
-//! Incremental [`lp::Builder`] construction and domain validation helpers.
+//! Model construction and pure-LP lowering onto [`milp_simplex::session::Session`].
 
-use std::fmt;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use milp_core::{domain, raw, scale};
-use milp_exact::number;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One as _, ToPrimitive as _, Zero as _};
 
-use crate::lp::runner;
-use crate::{exact, lp, model};
+use milp_core::problem::column;
+use milp_core::{domain, scale};
+use milp_exact::{integer, number, rational as exact_rational};
+use milp_simplex::{model as simplex_model, policy as simplex_policy, session as simplex_session};
 
-impl fmt::Debug for lp::Builder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("lp::Builder")
-            .field("vars", &self.col_scales.len())
-            .field("rows", &self.row_scales.len())
-            .finish_non_exhaustive()
-    }
+use crate::{exact, lp, model, options};
+
+struct PendingLpVar {
+    lower: Option<exact::Rational>,
+    upper: Option<exact::Rational>,
 }
 
-impl lp::Builder {
-    /// Creates an empty LP builder.
+struct PendingLpRow {
+    terms: Vec<(lp::Var, exact::Rational)>,
+    lower: Option<exact::Rational>,
+    upper: Option<exact::Rational>,
+}
+
+struct PendingLpObj {
+    sense: model::Sense,
+    terms: Vec<(lp::Var, exact::Rational)>,
+    constant: exact::Rational,
+}
+
+/// Incremental exact linear programming formulation builder.
+#[derive(Default)]
+pub struct LpModel {
+    vars: Vec<PendingLpVar>,
+    rows: Vec<PendingLpRow>,
+    objective: Option<PendingLpObj>,
+}
+
+impl LpModel {
+    /// Creates an empty incremental LP builder.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Adds a continuous variable with explicit [`model::Bounds`] over any [`exact::Scalar`]
-    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
-    pub fn add_var<T: exact::Scalar>(
-        &mut self,
-        bounds: model::Bounds<T>,
-    ) -> Result<lp::Var, lp::Error> {
-        let (scaled_bounds, col_scale) =
-            exact::scale_column_bounds(bounds, model::VarKind::Continuous).map_err(
-                |err| match err {
-                    exact::ColumnBoundsError::Bounds(b) => lp::Error::Bounds(b),
-                    exact::ColumnBoundsError::Overflow => lp::Error::Overflow,
-                },
-            )?;
-        let lo = endpoint_from_opt(scaled_bounds.lower())?;
-        let hi = endpoint_from_opt(scaled_bounds.upper())?;
-        let var = self
-            .inner
-            .add_var(lo, hi)
-            .map(lp::Var::from_inner)
-            .map_err(lp::Error::from)?;
-        self.col_scales.push(col_scale);
-        self.scaled_bounds
-            .push((scaled_bounds.lower(), scaled_bounds.upper()));
+    /// Adds a continuous variable with bounds (`0..=10`, `0..`, `0.0..=1.5`, `..`, etc.).
+    pub fn real_var(&mut self, bounds: impl model::RealBounds) -> Result<lp::Var, lp::LpError> {
+        let raw = model::extract_real_bounds(bounds)?;
+        let slot = u32::try_from(self.vars.len()).map_err(|_| lp::LpError::Overflow)?;
+        self.vars.push(PendingLpVar {
+            lower: raw.lower,
+            upper: raw.upper,
+        });
 
-        Ok(var)
+        Ok(lp::Var::from_slot(slot))
     }
 
-    /// Adds a bounded continuous variable `lower <= x <= upper` over any [`exact::Scalar`]
-    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
-    pub fn add_bounded<T: exact::Scalar>(
-        &mut self,
-        lower: T,
-        upper: T,
-    ) -> Result<lp::Var, lp::Error> {
-        let bounds = model::Bounds::between(lower, upper)?;
-        self.add_var(bounds)
+    /// Alias for [`LpModel::real_var`] adding a variable over `0..`, `0..=10`, etc.
+    pub fn var(&mut self, bounds: impl model::RealBounds) -> Result<lp::Var, lp::LpError> {
+        self.real_var(bounds)
     }
 
-    /// Adds a non-negative continuous variable `x >= 0`.
-    pub fn add_nonnegative(&mut self) -> Result<lp::Var, lp::Error> {
-        self.add_var(model::Bounds::nonnegative())
+    /// Adds a non-negative continuous variable (`x >= 0`).
+    pub fn nonneg_var(&mut self) -> Result<lp::Var, lp::LpError> {
+        self.real_var(0..)
     }
 
-    /// Adds a free continuous variable `-inf < x < +inf`.
-    pub fn add_free(&mut self) -> Result<lp::Var, lp::Error> {
-        self.add_var(model::Bounds::free())
+    /// Adds an unconstrained free continuous variable (`-∞ < x < +∞`).
+    pub fn free_var(&mut self) -> Result<lp::Var, lp::LpError> {
+        self.real_var(..)
     }
 
-    /// Adds a ranged linear constraint `range.lower <= sum(a_i * x_i) <= range.upper`.
-    pub fn add_row(
-        &mut self,
-        terms: impl IntoIterator<Item = (lp::Var, i64)>,
-        range: model::Range,
-    ) -> Result<lp::Row, lp::Error> {
-        let prepared = prepare_lp_int_row(&self.col_scales, terms, range)?;
-        self.push_scaled_row(prepared.terms, prepared.range, prepared.row_scale)
+    /// Adds a linear constraint constructed via `.le`, `.ge`, `.eq`, or `.between`.
+    pub fn constrain(&mut self, row: lp::LpRowSpec) -> Result<lp::Row, lp::LpError> {
+        let (terms, lower, upper) = row.into_parts()?;
+        let slot = u32::try_from(self.rows.len()).map_err(|_| lp::LpError::Overflow)?;
+        self.rows.push(PendingLpRow {
+            terms,
+            lower,
+            upper,
+        });
+
+        Ok(lp::Row::from_slot(slot))
     }
 
-    /// Adds `sum(a_i * x_i) <= rhs` over any [`exact::Scalar`] (`i64`, [`exact::Rational`], or
-    /// [`exact::Decimal`]).
-    ///
-    /// Fractional values are losslessly cleared to minimal coprime integers.
+    /// Adds `terms <= rhs`.
     pub fn add_le<T: exact::Scalar>(
         &mut self,
         terms: impl IntoIterator<Item = (lp::Var, T)>,
         rhs: T,
-    ) -> Result<lp::Row, lp::Error> {
-        self.add_scalar_row(terms, None, Some(rhs))
+    ) -> Result<lp::Row, lp::LpError> {
+        self.add_raw_row(terms, None, Some(rhs))
     }
 
-    /// Adds `sum(a_i * x_i) >= rhs` over any [`exact::Scalar`] (`i64`, [`exact::Rational`], or
-    /// [`exact::Decimal`]).
-    ///
-    /// Fractional values are losslessly cleared to minimal coprime integers.
+    /// Adds `terms >= rhs`.
     pub fn add_ge<T: exact::Scalar>(
         &mut self,
         terms: impl IntoIterator<Item = (lp::Var, T)>,
         rhs: T,
-    ) -> Result<lp::Row, lp::Error> {
-        self.add_scalar_row(terms, Some(rhs), None)
+    ) -> Result<lp::Row, lp::LpError> {
+        self.add_raw_row(terms, Some(rhs), None)
     }
 
-    /// Adds `sum(a_i * x_i) == rhs` over any [`exact::Scalar`] (`i64`, [`exact::Rational`], or
-    /// [`exact::Decimal`]).
-    ///
-    /// Fractional values are losslessly cleared to minimal coprime integers.
+    /// Adds `terms == rhs`.
     pub fn add_eq<T: exact::Scalar>(
         &mut self,
         terms: impl IntoIterator<Item = (lp::Var, T)>,
         rhs: T,
-    ) -> Result<lp::Row, lp::Error> {
-        self.add_scalar_row(terms, Some(rhs.clone()), Some(rhs))
+    ) -> Result<lp::Row, lp::LpError> {
+        self.add_raw_row(terms, Some(rhs.clone()), Some(rhs))
     }
 
-    /// Adds `lower <= sum(a_i * x_i) <= upper` over any [`exact::Scalar`] (`i64`,
-    /// [`exact::Rational`], or [`exact::Decimal`]).
-    ///
-    /// Fractional values are losslessly cleared to minimal coprime integers.
+    /// Adds `lower <= terms <= upper`.
     pub fn add_range<T: exact::Scalar>(
         &mut self,
         terms: impl IntoIterator<Item = (lp::Var, T)>,
         lower: T,
         upper: T,
-    ) -> Result<lp::Row, lp::Error> {
-        self.add_scalar_row(terms, Some(lower), Some(upper))
+    ) -> Result<lp::Row, lp::LpError> {
+        self.add_raw_row(terms, Some(lower), Some(upper))
     }
 
-    /// Sets the linear objective with zero constant offset over any [`exact::Scalar`] (`i64`,
-    /// [`exact::Rational`], or [`exact::Decimal`]).
-    pub fn set_objective<T: exact::Scalar>(
-        &mut self,
-        sense: model::Sense,
-        terms: impl IntoIterator<Item = (lp::Var, T)>,
-    ) -> Result<(), lp::Error> {
-        self.set_objective_with_offset(sense, terms, exact::zero_scalar())
-    }
-
-    /// Sets the linear objective with an exact constant `offset` over any [`exact::Scalar`]
-    /// (`i64`, [`exact::Rational`], or [`exact::Decimal`]).
-    pub fn set_objective_with_offset<T: exact::Scalar>(
-        &mut self,
-        sense: model::Sense,
-        terms: impl IntoIterator<Item = (lp::Var, T)>,
-        offset: T,
-    ) -> Result<(), lp::Error> {
-        let prepared = prepare_lp_scalar_objective(&self.col_scales, sense, terms, offset)?;
-        let raw_sense = raw_sense_from_model(sense);
-        let mapped = prepared.terms.iter().map(|&(v, c)| (v.to_inner(), c));
-
-        self.inner
-            .set_objective_with_offset(raw_sense, mapped, prepared.offset)
-            .map_err(lp::Error::from)?;
-        self.scaled_obj = Some(lp::MirrorObjective {
-            sense,
-            terms: prepared.terms,
-            offset: prepared.offset,
-        });
-        self.obj_scale = prepared.obj_scale;
-
-        Ok(())
-    }
-
-    /// Finalizes the LP and constructs a stateful warm-started [`lp::Solver`].
-    pub fn build(self) -> Result<lp::Solver, lp::Error> {
-        let inner = self.inner.build()?;
-        let obj = self.scaled_obj.unwrap_or_else(|| lp::MirrorObjective {
-            sense: model::Sense::Minimize,
-            terms: Vec::new(),
-            offset: 0,
-        });
-        let scaling = runner::ScalingState {
-            col_scales: self.col_scales,
-            row_scales: self.row_scales,
-            obj_scale: self.obj_scale,
-        };
-        let mirror = runner::SolverMirror::new(self.scaled_bounds, self.scaled_rows, obj);
-
-        Ok(lp::Solver::from_parts(inner, scaling, mirror))
-    }
-
-    fn add_scalar_row<T: exact::Scalar>(
+    fn add_raw_row<T: exact::Scalar>(
         &mut self,
         terms: impl IntoIterator<Item = (lp::Var, T)>,
         lower: Option<T>,
         upper: Option<T>,
-    ) -> Result<lp::Row, lp::Error> {
-        let prepared = prepare_lp_scalar_row(&self.col_scales, terms, lower, upper)?;
-        self.push_scaled_row(prepared.terms, prepared.range, prepared.row_scale)
-    }
-
-    fn push_scaled_row(
-        &mut self,
-        terms: Vec<(lp::Var, i64)>,
-        range: model::Range,
-        row_scale: number::Rational,
-    ) -> Result<lp::Row, lp::Error> {
-        let domain_range = domain_range_from_model(range)?;
-        let mapped = terms.iter().map(|&(v, c)| (v.to_inner(), c));
-        let row = self
-            .inner
-            .add_row(mapped, domain_range)
-            .map(lp::Row::from_inner)
-            .map_err(lp::Error::from)?;
-        self.row_scales.push(row_scale);
-        self.scaled_rows.push(lp::MirrorRow { terms, range });
-
-        Ok(row)
-    }
-}
-
-pub(super) struct PreparedLpRow {
-    pub(super) terms: Vec<(lp::Var, i64)>,
-    pub(super) range: model::Range,
-    pub(super) row_scale: number::Rational,
-}
-
-pub(super) struct PreparedLpObjective {
-    pub(super) terms: Vec<(lp::Var, i64)>,
-    pub(super) offset: i64,
-    pub(super) obj_scale: Option<scale::ObjectiveRescale>,
-}
-
-pub(super) fn raw_sense_from_model(sense: model::Sense) -> raw::RawSense {
-    match sense {
-        model::Sense::Minimize => raw::RawSense::Minimize,
-        model::Sense::Maximize => raw::RawSense::Maximize,
-    }
-}
-
-pub(super) fn divide_by_col_scale(
-    coeff: exact::Rational,
-    col_scale: &number::Rational,
-) -> Result<exact::Rational, lp::Error> {
-    if col_scale.as_ratio_i128() == Some((1, 1)) {
-        return Ok(coeff);
-    }
-
-    coeff
-        .checked_div(&exact::Rational::from_number(col_scale.clone()))
-        .ok_or(lp::Error::Overflow)
-}
-
-pub(super) fn prepare_lp_int_row(
-    col_scales: &[number::Rational],
-    terms: impl IntoIterator<Item = (lp::Var, i64)>,
-    range: model::Range,
-) -> Result<PreparedLpRow, lp::Error> {
-    let raw: Vec<(lp::Var, i64)> = terms.into_iter().collect();
-    let mut needs_col_scale = false;
-    for &(var, _) in &raw {
-        let col_scale = col_scales
-            .get(var.index())
-            .ok_or(lp::Error::UnknownVar(var))?;
-        if col_scale.as_ratio_i128() != Some((1, 1)) {
-            needs_col_scale = true;
-        }
-    }
-    if needs_col_scale {
-        let rat_terms = raw
+    ) -> Result<lp::Row, lp::LpError> {
+        let rat_terms: Vec<(lp::Var, exact::Rational)> = terms
             .into_iter()
-            .map(|(v, c)| (v, exact::Rational::from(c)))
+            .map(|(v, c)| (v, exact::into_scalar_value(c).into_rational()))
             .collect();
-        let lower = range.lower().map(exact::Rational::from);
-        let upper = range.upper().map(exact::Rational::from);
+        let lo = lower.map(|l| exact::into_scalar_value(l).into_rational());
+        let hi = upper.map(|u| exact::into_scalar_value(u).into_rational());
+        if let (Some(l), Some(h)) = (&lo, &hi)
+            && l > h
+        {
+            return Err(lp::LpError::Build(model::BuildError::EmptyBounds));
+        }
+        let slot = u32::try_from(self.rows.len()).map_err(|_| lp::LpError::Overflow)?;
+        self.rows.push(PendingLpRow {
+            terms: rat_terms,
+            lower: lo,
+            upper: hi,
+        });
 
-        return scale_lp_rational_row(col_scales, rat_terms, lower, upper);
+        Ok(lp::Row::from_slot(slot))
     }
 
-    Ok(PreparedLpRow {
-        terms: raw,
-        range,
-        row_scale: number::Rational::one(),
-    })
-}
-
-pub(super) fn prepare_lp_scalar_row<T: exact::Scalar>(
-    col_scales: &[number::Rational],
-    terms: impl IntoIterator<Item = (lp::Var, T)>,
-    lower: Option<T>,
-    upper: Option<T>,
-) -> Result<PreparedLpRow, lp::Error> {
-    match exact::collect_scalar_row(terms, lower, upper) {
-        exact::ScalarRow::Int {
+    /// Sets the minimization objective from an [`lp::LpExpr`].
+    pub fn minimize(&mut self, expr: impl Into<lp::LpExpr>) -> Result<(), lp::LpError> {
+        let (terms, constant) = expr.into().into_parts()?;
+        self.objective = Some(PendingLpObj {
+            sense: model::Sense::Minimize,
             terms,
-            lower,
-            upper,
-        } => {
-            let range = scaled_bounds_to_model_range(lower, upper)?;
-            prepare_lp_int_row(col_scales, terms, range)
-        }
-        exact::ScalarRow::Rational {
+            constant,
+        });
+
+        Ok(())
+    }
+
+    /// Sets the maximization objective from an [`lp::LpExpr`].
+    pub fn maximize(&mut self, expr: impl Into<lp::LpExpr>) -> Result<(), lp::LpError> {
+        let (terms, constant) = expr.into().into_parts()?;
+        self.objective = Some(PendingLpObj {
+            sense: model::Sense::Maximize,
             terms,
-            lower,
-            upper,
-        } => scale_lp_rational_row(col_scales, terms, lower, upper),
+            constant,
+        });
+
+        Ok(())
+    }
+
+    /// Sets the LP objective from explicit sense and scalar `(var, coeff)` terms.
+    pub fn set_objective<T: exact::Scalar>(
+        &mut self,
+        sense: model::Sense,
+        terms: impl IntoIterator<Item = (lp::Var, T)>,
+    ) -> Result<(), lp::LpError> {
+        let rat_terms = terms
+            .into_iter()
+            .map(|(v, c)| (v, exact::into_scalar_value(c).into_rational()))
+            .collect();
+        self.objective = Some(PendingLpObj {
+            sense,
+            terms: rat_terms,
+            constant: exact::Rational::ZERO,
+        });
+
+        Ok(())
+    }
+
+    /// Validates all bounds, rows, and objective and creates an incremental [`lp::LpSolver`].
+    pub fn build(self) -> Result<lp::LpSolver, lp::LpError> {
+        build_from_parts(self.vars, self.rows, self.objective)
     }
 }
 
-fn scale_lp_rational_row(
-    col_scales: &[number::Rational],
-    terms: Vec<(lp::Var, exact::Rational)>,
-    lower: Option<exact::Rational>,
-    upper: Option<exact::Rational>,
-) -> Result<PreparedLpRow, lp::Error> {
-    let mut scaled_in = Vec::with_capacity(terms.len());
-    for (var, coeff) in terms {
-        let col_scale = col_scales
-            .get(var.index())
-            .ok_or(lp::Error::UnknownVar(var))?;
-        scaled_in.push((var, divide_by_col_scale(coeff, col_scale)?));
+fn build_from_parts(
+    vars: Vec<PendingLpVar>,
+    rows: Vec<PendingLpRow>,
+    objective: Option<PendingLpObj>,
+) -> Result<lp::LpSolver, lp::LpError> {
+    let num_vars = vars.len();
+    let mut col_scales = Vec::with_capacity(num_vars);
+    let mut prime_bounds = Vec::with_capacity(num_vars);
+
+    for v in &vars {
+        if let (Some(l), Some(h)) = (&v.lower, &v.upper)
+            && l > h
+        {
+            return Err(lp::LpError::Build(model::BuildError::EmptyBounds));
+        }
+        let lo_big = v.lower.as_ref().map(exact::Rational::to_big);
+        let hi_big = v.upper.as_ref().map(exact::Rational::to_big);
+        let lcm = exact_rational::Rational::common_denom(lo_big.iter().chain(hi_big.iter()));
+        let lo_i64 = lo_big
+            .as_ref()
+            .map(|r| big_to_domain_bound(&exact_rational::Rational::scale_to(r, &lcm)))
+            .transpose()?;
+        let hi_i64 = hi_big
+            .as_ref()
+            .map(|r| big_to_domain_bound(&exact_rational::Rational::scale_to(r, &lcm)))
+            .transpose()?;
+        col_scales.push(number::Rational::from_big(BigRational::from_integer(lcm)));
+        prime_bounds.push((lo_i64, hi_i64));
     }
-    let (scaled, row_scale) = exact::scale_rational_row_with_scale(scaled_in, lower, upper)
-        .map_err(|err| match err {
-            exact::ScalingError::CrossedRange => lp::Error::CrossedRange,
-            exact::ScalingError::Overflow => lp::Error::Overflow,
-            exact::ScalingError::CoefficientLimitExceeded { coefficient } => {
-                lp::Error::CoefficientLimitExceeded { coefficient }
+
+    let mut mirror_rows = Vec::with_capacity(rows.len());
+    let mut empty_row_ok = true;
+    for r in rows {
+        let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
+        for (v, c) in r.terms {
+            if v.index() >= num_vars {
+                return Err(lp::LpError::UnknownVar(v));
             }
-        })?;
-    if scaled.terms.is_empty() {
-        return Err(lp::Error::EmptyRow);
-    }
-    let range = scaled_bounds_to_model_range(scaled.lower, scaled.upper)?;
-
-    Ok(PreparedLpRow {
-        terms: scaled.terms,
-        range,
-        row_scale,
-    })
-}
-
-fn prepare_lp_scalar_objective<T: exact::Scalar>(
-    col_scales: &[number::Rational],
-    sense: model::Sense,
-    terms: impl IntoIterator<Item = (lp::Var, T)>,
-    offset: T,
-) -> Result<PreparedLpObjective, lp::Error> {
-    match exact::collect_scalar_level(terms, offset) {
-        exact::ScalarLevel::Int { terms, offset } => {
-            let mut needs_col_scale = false;
-            for &(var, _) in &terms {
-                let col_scale = col_scales
-                    .get(var.index())
-                    .ok_or(lp::Error::UnknownVar(var))?;
-                if col_scale.as_ratio_i128() != Some((1, 1)) {
-                    needs_col_scale = true;
-                }
+            if c.is_zero() {
+                continue;
             }
-            if needs_col_scale {
-                let rat_terms = terms
-                    .into_iter()
-                    .map(|(v, c)| (v, exact::Rational::from(c)))
-                    .collect();
-
-                scale_lp_rational_objective(
-                    col_scales,
-                    sense,
-                    rat_terms,
-                    exact::Rational::from(offset),
-                )
-            } else {
-                Ok(PreparedLpObjective {
-                    terms,
-                    offset,
-                    obj_scale: None,
-                })
+            let cs = col_scales
+                .get(v.index())
+                .ok_or(lp::LpError::UnknownVar(v))?;
+            let term_rat = c.into_big() / cs.to_big_rational();
+            let next = match combined.remove(&v.index()) {
+                Some(prev) => prev + term_rat,
+                None => term_rat,
+            };
+            if !next.is_zero() {
+                combined.insert(v.index(), next);
             }
         }
-        exact::ScalarLevel::Rational { terms, offset } => {
-            scale_lp_rational_objective(col_scales, sense, terms, offset)
+        if combined.is_empty() {
+            if let Some(ref lo) = r.lower
+                && lo.is_positive()
+            {
+                empty_row_ok = false;
+            }
+            if let Some(ref hi) = r.upper
+                && hi.is_negative()
+            {
+                empty_row_ok = false;
+            }
+            if !empty_row_ok {
+                return Err(lp::LpError::Build(model::BuildError::UnreachableRow));
+            }
+            mirror_rows.push(lp::session::MirrorRow {
+                terms: Vec::new(),
+                range: None,
+                scale: number::Rational::one(),
+            });
+            continue;
         }
+        let scaled_terms_rat = combined
+            .into_iter()
+            .map(|(idx, big)| (idx, exact::Rational::from_big(big)));
+        let (scaled, factor) =
+            exact::scale::scale_rational_row_with_scale(scaled_terms_rat, r.lower, r.upper)?;
+        let range = opt_bounds_to_domain_range(scaled.lower, scaled.upper)?;
+        mirror_rows.push(lp::session::MirrorRow {
+            terms: scaled.terms,
+            range: Some(range),
+            scale: factor,
+        });
     }
-}
 
-fn scale_lp_rational_objective(
-    col_scales: &[number::Rational],
-    sense: model::Sense,
-    terms: Vec<(lp::Var, exact::Rational)>,
-    offset: exact::Rational,
-) -> Result<PreparedLpObjective, lp::Error> {
-    let mut scaled_in = Vec::with_capacity(terms.len());
-    for (var, coeff) in terms {
-        let col_scale = col_scales
-            .get(var.index())
-            .ok_or(lp::Error::UnknownVar(var))?;
-        scaled_in.push((var, divide_by_col_scale(coeff, col_scale)?));
-    }
-    let scaled = exact::scale_rational_level(scaled_in, offset).map_err(|err| match err {
-        exact::ScalingError::CrossedRange => lp::Error::CrossedRange,
-        exact::ScalingError::Overflow => lp::Error::Overflow,
-        exact::ScalingError::CoefficientLimitExceeded { coefficient } => {
-            lp::Error::CoefficientLimitExceeded { coefficient }
+    let pending_obj = objective.unwrap_or(PendingLpObj {
+        sense: model::Sense::Minimize,
+        terms: Vec::new(),
+        constant: exact::Rational::ZERO,
+    });
+    let mirror_obj = scale_lp_objective(&pending_obj, &col_scales, num_vars)?;
+
+    let derived = options::derive_policies(&options::Options::default(), None).map_err(|e| {
+        lp::LpError::Simplex {
+            detail: e.to_string(),
         }
     })?;
-    let identity_scale = scaled.sigma.as_ratio_i128() == Some((1, 1));
-    let exact_offset = scaled
-        .constant
-        .as_i128()
-        .and_then(|v| i64::try_from(v).ok());
-    match (identity_scale, exact_offset) {
-        (true, Some(off)) => Ok(PreparedLpObjective {
-            terms: scaled.terms,
-            offset: off,
-            obj_scale: None,
-        }),
-        _ => Ok(PreparedLpObjective {
-            terms: scaled.terms,
-            offset: 0,
-            obj_scale: Some(scale::ObjectiveRescale::new(
-                raw_sense_from_model(sense),
-                scaled.sigma,
-                scaled.constant,
-            )),
-        }),
-    }
+
+    lp::session::build_solver(
+        prime_bounds,
+        mirror_rows,
+        mirror_obj,
+        col_scales,
+        derived.simplex,
+    )
 }
 
-pub(super) fn scaled_bounds_to_model_range(
+pub(crate) fn scale_lp_objective_from_public(
+    sense: model::Sense,
+    terms: Vec<(lp::Var, exact::Rational)>,
+    constant: exact::Rational,
+    col_scales: &[number::Rational],
+) -> Result<lp::session::MirrorObjective, lp::LpError> {
+    let pending = PendingLpObj {
+        sense,
+        terms,
+        constant,
+    };
+
+    scale_lp_objective(&pending, col_scales, col_scales.len())
+}
+
+fn scale_lp_objective(
+    obj: &PendingLpObj,
+    col_scales: &[number::Rational],
+    num_vars: usize,
+) -> Result<lp::session::MirrorObjective, lp::LpError> {
+    let mut combined: BTreeMap<usize, BigRational> = BTreeMap::new();
+    for &(v, ref c) in &obj.terms {
+        if v.index() >= num_vars {
+            return Err(lp::LpError::UnknownVar(v));
+        }
+        if c.is_zero() {
+            continue;
+        }
+        let cs = col_scales
+            .get(v.index())
+            .ok_or(lp::LpError::UnknownVar(v))?;
+        let mut rat = c.to_big() / cs.to_big_rational();
+        if obj.sense == model::Sense::Maximize {
+            rat = -rat;
+        }
+        let next = match combined.remove(&v.index()) {
+            Some(prev) => prev + rat,
+            None => rat,
+        };
+        if !next.is_zero() {
+            combined.insert(v.index(), next);
+        }
+    }
+
+    let common_den = exact_rational::Rational::common_denom(combined.values());
+    let scaled_terms: Vec<(usize, BigInt)> = combined
+        .into_iter()
+        .map(|(k, r)| (k, exact_rational::Rational::scale_to(&r, &common_den)))
+        .collect();
+    let mut gcd = BigInt::zero();
+    for (_, val) in &scaled_terms {
+        gcd = integer::gcd_bigint(&gcd, val);
+    }
+    let (divisor, sigma) = if gcd.is_zero() {
+        (BigInt::one(), number::Rational::one())
+    } else {
+        (
+            gcd.clone(),
+            number::Rational::from_big(BigRational::new(common_den, gcd)),
+        )
+    };
+
+    let mut out_terms = Vec::with_capacity(scaled_terms.len());
+    for (idx, val) in scaled_terms {
+        let coeff = (val / &divisor).to_i64().ok_or(lp::LpError::Overflow)?;
+        if !domain::Coefficient::admits(i128::from(coeff)) {
+            return Err(lp::LpError::Overflow);
+        }
+        if coeff != 0 {
+            out_terms.push((idx, coeff));
+        }
+    }
+
+    let raw_sense = match obj.sense {
+        model::Sense::Minimize => milp_core::raw::RawSense::Minimize,
+        model::Sense::Maximize => milp_core::raw::RawSense::Maximize,
+    };
+    let obj_rescale =
+        scale::ObjectiveRescale::new(raw_sense, sigma, obj.constant.clone().into_number());
+
+    Ok(lp::session::MirrorObjective {
+        sense: obj.sense,
+        terms: out_terms,
+        rescale: obj_rescale,
+    })
+}
+
+pub(crate) fn build_from_built(built: &model::BuiltModel) -> Result<lp::LpSolver, lp::LpError> {
+    if built.num_levels() != 1 {
+        return Err(lp::LpError::NotPureLp {
+            reason: "model defines multiple objective levels; incremental LP supports a single objective",
+        });
+    }
+    if !built.lazy_callbacks().is_empty() {
+        return Err(lp::LpError::NotPureLp {
+            reason: "model registers dynamic lazy callbacks",
+        });
+    }
+    let prob = built.core_problem();
+    if !prob
+        .constraints()
+        .iter()
+        .all(|(_, item)| item.as_linear().is_some())
+    {
+        return Err(lp::LpError::NotPureLp {
+            reason: "model contains indicator or cardinality constraints",
+        });
+    }
+    for (_, col) in prob.columns().iter() {
+        if col.integrality() != column::Integrality::Continuous {
+            return Err(lp::LpError::NotPureLp {
+                reason: "model contains integer variables",
+            });
+        }
+    }
+
+    let num_vars = built.num_vars();
+    let mut prime_bounds = Vec::with_capacity(num_vars);
+    for (_, col) in prob.columns().iter() {
+        let lo = match col.lower() {
+            column::Side::Finite(v) => Some(v),
+            column::Side::Free => None,
+        };
+        let hi = match col.upper() {
+            column::Side::Finite(v) => Some(v),
+            column::Side::Free => None,
+        };
+        prime_bounds.push((lo, hi));
+    }
+
+    let col_scales = match prob.rescale() {
+        Some(rs) => rs.column_scales().to_vec(),
+        None => vec![number::Rational::one(); num_vars],
+    };
+
+    let mut mirror_rows = Vec::with_capacity(built.num_rows());
+    for (_, item) in prob.constraints().iter().take(built.num_rows()) {
+        let Some(lin) = item.as_linear() else {
+            return Err(lp::LpError::NotPureLp {
+                reason: "non-linear constraint encountered during LP lowering",
+            });
+        };
+        let terms: Vec<(usize, i64)> = lin
+            .terms()
+            .iter()
+            .map(|&(cid, coeff)| (cid.slot(), coeff))
+            .collect();
+        mirror_rows.push(lp::session::MirrorRow {
+            terms,
+            range: Some(lin.range()),
+            scale: number::Rational::one(),
+        });
+    }
+
+    let (_, lvl0) = prob
+        .objectives()
+        .levels()
+        .next()
+        .ok_or(lp::LpError::NotPureLp {
+            reason: "model has no objective level",
+        })?;
+    let core_obj = prob
+        .objectives()
+        .objective(lvl0.objective())
+        .ok_or(lp::LpError::NotPureLp {
+            reason: "missing primary objective terms",
+        })?;
+    let obj_terms: Vec<(usize, i64)> = core_obj
+        .terms()
+        .iter()
+        .map(|&(cid, c)| (cid.slot(), c))
+        .collect();
+    let sense = built
+        .sense(model::LevelId::from_slot(0))
+        .unwrap_or(model::Sense::Minimize);
+    let obj_rescale = match prob.rescale().and_then(|rs| rs.objectives().first()) {
+        Some(or) => or.clone(),
+        None => scale::ObjectiveRescale::new(
+            milp_core::raw::RawSense::Minimize,
+            number::Rational::one(),
+            number::Rational::from(lvl0.offset()),
+        ),
+    };
+
+    let derived = options::derive_policies(&options::Options::default(), None).map_err(|e| {
+        lp::LpError::Simplex {
+            detail: e.to_string(),
+        }
+    })?;
+
+    lp::session::build_solver(
+        prime_bounds,
+        mirror_rows,
+        lp::session::MirrorObjective {
+            sense,
+            terms: obj_terms,
+            rescale: obj_rescale,
+        },
+        col_scales,
+        derived.simplex,
+    )
+}
+
+pub(crate) type RebuiltSimplexSession = (
+    simplex_session::Session,
+    Vec<simplex_model::column::Id>,
+    Vec<Option<simplex_model::row::Id>>,
+);
+
+pub(crate) fn rebuild_simplex_session(
+    prime_bounds: &[(Option<i64>, Option<i64>)],
+    rows: &[lp::session::MirrorRow],
+    obj: &lp::session::MirrorObjective,
+    policy: simplex_policy::SimplexPolicy,
+) -> Result<RebuiltSimplexSession, lp::LpError> {
+    let mut pb = simplex_model::builder::Builder::new();
+    let mut col_ids = Vec::with_capacity(prime_bounds.len());
+    for &(lo, hi) in prime_bounds {
+        let bounds = lp::check_domain_bounds(lo, hi)?;
+        let steering = lp::steering_from_bounds(lo, hi);
+        let sid = pb
+            .steered(bounds, steering)
+            .map_err(lp::map_simplex_build_err)?;
+        col_ids.push(sid);
+    }
+
+    let obj_terms = simplex_terms(&obj.terms, &col_ids)?;
+    let (mut ob, _) = pb
+        .objective(obj_terms)
+        .map_err(|rej| lp::map_simplex_build_err(rej.error()))?;
+
+    let mut row_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.terms.is_empty() {
+            row_ids.push(None);
+            continue;
+        }
+        let Some(range) = row.range else {
+            row_ids.push(None);
+            continue;
+        };
+        let st = simplex_terms(&row.terms, &col_ids)?;
+        if st.is_empty() {
+            row_ids.push(None);
+            continue;
+        }
+        let rid = ob.row(st, range).map_err(lp::map_simplex_build_err)?;
+        row_ids.push(Some(rid));
+    }
+
+    let built_model = Arc::new(ob.build());
+    let sess = simplex_session::Session::new(built_model, policy);
+
+    Ok((sess, col_ids, row_ids))
+}
+
+fn simplex_terms(
+    terms: &[(usize, i64)],
+    col_ids: &[simplex_model::column::Id],
+) -> Result<simplex_model::term::Terms, lp::LpError> {
+    let mapped = terms
+        .iter()
+        .filter_map(|&(slot, coeff)| col_ids.get(slot).copied().map(|sid| (sid, coeff)));
+
+    simplex_model::term::Terms::from_values(mapped).map_err(|e| lp::LpError::Simplex {
+        detail: e.to_string(),
+    })
+}
+
+pub(crate) fn opt_bounds_to_domain_range(
     lower: Option<i64>,
     upper: Option<i64>,
-) -> Result<model::Range, lp::Error> {
+) -> Result<domain::Range, lp::LpError> {
     match (lower, upper) {
-        (Some(lo), Some(hi)) => model::Range::between(lo, hi).map_err(lp::Error::from),
-        (Some(lo), None) => Ok(model::Range::at_least(lo)),
-        (None, Some(hi)) => Ok(model::Range::at_most(hi)),
-        (None, None) => Err(lp::Error::CrossedRange),
-    }
-}
-
-pub(super) fn endpoint_from_opt(value: Option<i64>) -> Result<domain::Endpoint, lp::Error> {
-    match value {
-        Some(v) => domain::Endpoint::finite_checked(v)
-            .map_err(|_| lp::Error::Bounds(model::BoundsError::LimitExceeded { bound: v })),
-        None => Ok(domain::Endpoint::Free),
-    }
-}
-
-pub(super) fn domain_range_from_model(range: model::Range) -> Result<domain::Range, lp::Error> {
-    match (range.lower(), range.upper()) {
-        (Some(lo), Some(hi)) if lo == hi => Ok(domain::Range::Equal(lo)),
-        (Some(lo), Some(hi)) => domain::Range::between(lo, hi).map_err(|_| lp::Error::CrossedRange),
+        (Some(lo), Some(hi)) => {
+            if lo == hi {
+                Ok(domain::Range::Equal(lo))
+            } else {
+                domain::Range::between(lo, hi).map_err(|_| lp::LpError::Overflow)
+            }
+        }
         (Some(lo), None) => Ok(domain::Range::AtLeast(lo)),
         (None, Some(hi)) => Ok(domain::Range::AtMost(hi)),
-        (None, None) => Err(lp::Error::CrossedRange),
+        (None, None) => Err(lp::LpError::Build(model::BuildError::InfiniteConstraint)),
     }
+}
+
+fn big_to_domain_bound(val: &BigInt) -> Result<i64, lp::LpError> {
+    let v128 = val.to_i128().ok_or(lp::LpError::Overflow)?;
+    if !domain::Bounds::admits(v128) {
+        return Err(lp::LpError::Overflow);
+    }
+
+    i64::try_from(v128).map_err(|_| lp::LpError::Overflow)
 }

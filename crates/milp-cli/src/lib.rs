@@ -2,11 +2,12 @@
 //!
 //! Provides three subcommands:
 //! - `milp solve <file>`: solves `.mps` or `.mps.gz` LP/MILP instances via `milp::mps` and
-//!   `milp::solve` with optional VIPR proof export, exact solution writing, and JSON reporting.
+//!   `milp::model::BuiltModel` with optional VIPR proof export, exact solution writing, and JSON
+//!   reporting.
 //! - `milp check <file> <solution>`: independently verifies any solution in 100% exact arithmetic
 //!   using `milp::check` and `milp_format::sol`.
 //! - `milp verify <file> <proof.vipr>`: independently verifies a VIPR 1.0 proof certificate using
-//!   `milp::certificate::verify_vipr`.
+//!   `milp::certificate::verify_vipr_str` and `milp_format::vipr`.
 
 pub mod check_cmd;
 pub mod solve_cmd;

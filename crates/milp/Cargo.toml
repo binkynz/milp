@@ -32,48 +32,44 @@ num-rational-interop = []
 milp-core = { workspace = true, features = ["bigint"] }
 milp-exact = { workspace = true, features = ["bigint"] }
 milp-format = { workspace = true, optional = true }
-milp-lp.workspace = true
 milp-mip.workspace = true
+milp-simplex.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true
 num-traits.workspace = true
 sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 
-[dev-dependencies]
-milp-format = { workspace = true, features = ["vipr"] }
-trybuild.workspace = true
+[[example]]
+name = "quickstart"
+path = "examples/quickstart.rs"
 
 [[example]]
-name = "lp"
-path = "examples/lp.rs"
+name = "indicators"
+path = "examples/indicators.rs"
 
 [[example]]
-name = "milp"
-path = "examples/milp.rs"
+name = "multi_objective"
+path = "examples/multi_objective.rs"
 
 [[example]]
-name = "lexicographic"
-path = "examples/lexicographic.rs"
+name = "incremental_lp"
+path = "examples/incremental_lp.rs"
 
 [[example]]
-name = "lazy"
-path = "examples/lazy.rs"
+name = "parallel"
+path = "examples/parallel.rs"
 
 [[example]]
-name = "certified"
-path = "examples/certified.rs"
+name = "lazy_constraints"
+path = "examples/lazy_constraints.rs"
+
+[[example]]
+name = "vipr_proof"
+path = "examples/vipr_proof.rs"
 required-features = ["vipr"]
 
 [[example]]
-name = "mps"
-path = "examples/mps.rs"
+name = "mps_solve"
+path = "examples/mps_solve.rs"
 required-features = ["mps"]
-
-[[example]]
-name = "check"
-path = "examples/check.rs"
-
-[[example]]
-name = "warm_start"
-path = "examples/warm_start.rs"

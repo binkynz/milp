@@ -1,0 +1,516 @@
+//! Deterministic parallel Node 0 portfolio, initial sequential LP gate, and AuxSettlement adoption.
+
+use std::sync::Arc;
+
+use milp_core::{clock, exec, proof};
+use milp_exact::number;
+
+use crate::branch::{reduced_costs, state};
+use crate::cuts::pool;
+use crate::heur;
+use crate::kernel::metrics;
+use crate::lp_bridge::{basis, completion, session};
+use crate::policy;
+use crate::search;
+use crate::search::{node_tasks, pure_lp, root_cuts, root_tasks};
+
+/// Bundled inputs calling [`run_par_root`].
+pub(crate) struct ParRootRequest<'a> {
+    pub(crate) ctx: &'a Arc<state::LevelContext>,
+    pub(crate) mip_policy: &'a policy::MipPolicy,
+    pub(crate) execution: &'a exec::Execution,
+    pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
+    pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Mutable targets updated during [`run_par_root`].
+pub(crate) struct ParRootTargets<'a> {
+    pub(crate) primary_lp: &'a mut session::LpSession,
+    pub(crate) cut_pool: &'a mut pool::CutPool,
+    pub(crate) fixings: &'a mut reduced_costs::GlobalFixingTable,
+    pub(crate) global_clock: &'a mut clock::GlobalClock,
+    pub(crate) det_clock: &'a mut clock::DetClock,
+    pub(crate) delta: &'a mut metrics::MetricsDelta,
+    pub(crate) ledger: &'a mut heur::HeuristicLedger,
+}
+
+/// Cut/branch transition payload carried inside [`ParRootOutcome::ContinueToCuts`].
+pub(crate) struct ParRootContinuation {
+    pub(crate) primals: Option<Vec<f64>>,
+    pub(crate) basis: Option<basis::BasisState>,
+    pub(crate) safe_bound: Option<number::Rational>,
+    pub(crate) incumbent: Option<search::IncumbentRecord>,
+    pub(crate) should_restart_root: bool,
+}
+
+/// Outcome of the initial root LP + parallel root portfolio phase prior to root cuts.
+pub(crate) enum ParRootOutcome {
+    /// Root relaxation settled infeasible.
+    Infeasible,
+    /// Root relaxation proved unbounded with an optional verified recession ray.
+    Unbounded { ray: Option<proof::Ray> },
+    /// Cut/branch transition ready with accumulated bounds, primals, warm basis, and cuts.
+    ContinueToCuts(Box<ParRootContinuation>),
+    /// Work limit or external cancellation stopped Node 0 early.
+    Stopped {
+        reason: clock::StopReason,
+        best_dual_bound: Option<number::Rational>,
+        incumbent: Option<search::IncumbentRecord>,
+    },
+}
+
+/// Runs sequential opening root LP (when configured or single-worker) followed by deterministic
+/// parallel root portfolio rounds (`CutLoop`, `AuxLp`, `DiveWorker`), adopting settled auxiliary
+/// LP outcomes (`aux_settle_adopt_settled`) and merging strictly in canonical `WorkerId` order.
+pub(crate) fn run_par_root(
+    req_in: ParRootRequest<'_>,
+    targets: ParRootTargets<'_>,
+) -> Result<ParRootOutcome, search::SearchError> {
+    let ctx = req_in.ctx;
+    let mip_policy = req_in.mip_policy;
+    let execution = req_in.execution;
+    let cancel = req_in.cancel;
+    let primary_lp = targets.primary_lp;
+    let cut_pool = targets.cut_pool;
+    let fixings = targets.fixings;
+    let global_clock = targets.global_clock;
+    let det_clock = targets.det_clock;
+    let delta = targets.delta;
+    let ledger = targets.ledger;
+
+    let par_pol = &mip_policy.search.par_root;
+    let mut best_incumbent = req_in.carried_incumbent;
+    let mut best_safe_bound: Option<number::Rational> = None;
+    let mut best_basis: Option<basis::BasisState> = None;
+    let mut best_primals: Option<Vec<f64>> = None;
+    let mut last_lp_outcome: Option<session::LpOutcome> = None;
+
+    let effective_workers = execution.workers().get() as usize;
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let prob = &ctx.problems.problem;
+
+    // Sequential opening root LP pass before spawning helper workers when enabled or single-worker.
+    if par_pol.initial_lp_before_spawn.is_on() || par_pol.enabled.is_off() || effective_workers == 1
+    {
+        if let clock::CheckOutcome::Stop(reason) =
+            search::check_budget(mip_policy, global_clock, cancel)
+        {
+            return Ok(ParRootOutcome::Stopped {
+                reason,
+                best_dual_bound: best_safe_bound,
+                incumbent: best_incumbent,
+            });
+        }
+
+        let t0 = det_clock.spent_sub_ticks();
+        let req = root_cuts::root_lp_request(
+            mip_policy,
+            search::remaining_work_sub_ticks(mip_policy, global_clock),
+        );
+        let out = primary_lp.solve(req, cancel_atomic, det_clock)?;
+        delta.record_phase_elapsed(metrics::Phase::RootLp, t0, det_clock);
+        let lp_clk = det_clock.take_delta();
+        global_clock.merge_deltas([lp_clk]);
+        best_basis = Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
+
+        match out {
+            session::LpOutcome::Infeasible { .. } => return Ok(ParRootOutcome::Infeasible),
+            session::LpOutcome::Cutoff { safe_bound } => {
+                let lb = ctx.objective.bound_from_safe(safe_bound.value());
+                if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
+                    best_safe_bound = Some(lb);
+                }
+                last_lp_outcome = Some(out);
+            }
+            session::LpOutcome::Optimal {
+                ref safe_bound,
+                ref primal,
+                ..
+            } => {
+                if let Some(sb) = safe_bound {
+                    best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+                } else if !prob.boxed()
+                    && let Some(ray) = pure_lp::detect_unbounded_ray(
+                        prob,
+                        ctx.objective.active_level,
+                        primary_lp.lowered(),
+                        mip_policy,
+                        cancel,
+                        det_clock,
+                    )
+                {
+                    return Ok(ParRootOutcome::Unbounded { ray: Some(ray) });
+                }
+                best_primals = Some(primal.clone());
+                if par_pol.enabled.is_off() || effective_workers == 1 {
+                    return Ok(ParRootOutcome::ContinueToCuts(Box::new(
+                        ParRootContinuation {
+                            primals: Some(primal.clone()),
+                            basis: best_basis,
+                            safe_bound: best_safe_bound,
+                            incumbent: best_incumbent,
+                            should_restart_root: root_tasks::should_trigger_root_fixing_restart(
+                                prob, fixings, par_pol,
+                            ),
+                        },
+                    )));
+                }
+                last_lp_outcome = Some(out);
+            }
+            session::LpOutcome::Unsolved { cause, bound } => {
+                if let Some(sb) = bound {
+                    let r = ctx.objective.bound_from_safe(sb.value());
+                    if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                        best_safe_bound = Some(r);
+                    }
+                }
+                if cause == milp_simplex::solve::Cause::Cancelled {
+                    return Ok(ParRootOutcome::Stopped {
+                        reason: clock::StopReason::Cancelled,
+                        best_dual_bound: best_safe_bound,
+                        incumbent: best_incumbent,
+                    });
+                }
+                last_lp_outcome = Some(session::LpOutcome::Unsolved { cause, bound });
+            }
+        }
+    }
+
+    if par_pol.enabled.is_off() || effective_workers <= 1 {
+        return Ok(ParRootOutcome::ContinueToCuts(Box::new(
+            ParRootContinuation {
+                primals: best_primals,
+                basis: best_basis,
+                safe_bound: best_safe_bound,
+                incumbent: best_incumbent,
+                should_restart_root: root_tasks::should_trigger_root_fixing_restart(
+                    prob, fixings, par_pol,
+                ),
+            },
+        )));
+    }
+
+    // Parallel root rounds (CutLoop + AuxLp + DiveWorker) metered strictly via DetClock.
+    let lowered_arc = Arc::clone(primary_lp.lowered());
+    let num_rounds = par_pol.max_rounds.get().max(1);
+    let root_cap_sub_ticks = mip_policy.search.budgets.root_stage_cap.map_or(
+        policy::DetBudget::from_ticks(4_096).sub_ticks(),
+        policy::DetBudget::sub_ticks,
+    );
+
+    for round_idx in 0..num_rounds {
+        if let clock::CheckOutcome::Stop(reason) =
+            search::check_budget(mip_policy, global_clock, cancel)
+        {
+            return Ok(ParRootOutcome::Stopped {
+                reason,
+                best_dual_bound: best_safe_bound,
+                incumbent: best_incumbent,
+            });
+        }
+
+        let base_worker_budget = (root_cap_sub_ticks
+            / u64::from(num_rounds)
+                .saturating_mul(effective_workers as u64)
+                .max(1))
+        .max(policy::DetBudget::from_ticks(64).sub_ticks());
+        let global_rem_sub_ticks = search::remaining_work_sub_ticks(mip_policy, global_clock);
+
+        let role_plan = build_role_plan(effective_workers, par_pol);
+        let env = Arc::new(root_tasks::ParRootEnv {
+            ctx: Arc::clone(ctx),
+            mip_policy: *mip_policy,
+            lowered: Arc::clone(&lowered_arc),
+            initial_basis: best_basis.clone(),
+            root_primals: best_primals.clone(),
+            incumbent_bound: best_incumbent
+                .as_ref()
+                .map(|inc| inc.point.objective.clone()),
+            sync_cut_pool: Arc::new(cut_pool.clone()),
+            round_index: round_idx,
+            worker_stage_budget_sub_ticks: base_worker_budget,
+            global_rem_sub_ticks,
+        });
+
+        let solve_id = exec::SolveId::new(u64::from(round_idx) + 1);
+        let env_ref = Arc::clone(&env);
+        let roles_ref = Arc::new(role_plan);
+        let cancel_owned = cancel.cloned();
+        let exec_res = execution.execute_epoch(solve_id, cancel, move |wid| {
+            let role = roles_ref
+                .get(wid.index())
+                .copied()
+                .unwrap_or(search::RootTaskRole::DiveWorker);
+            root_tasks::run_root_worker_task(wid, role, &env_ref, cancel_owned.as_ref())
+        });
+
+        let mut worker_outputs: Vec<root_tasks::RootTaskOutput> = match exec_res {
+            Ok(list) => list.into_iter().collect::<Result<Vec<_>, _>>()?,
+            Err(exec::ExecError::Cancelled { .. }) => {
+                return Ok(ParRootOutcome::Stopped {
+                    reason: clock::StopReason::Cancelled,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                });
+            }
+            Err(source) => return Err(search::SearchError::Exec { source }),
+        };
+
+        if par_pol.canonical_ordinal_merge.is_on() {
+            worker_outputs.sort_by_key(|o| o.worker_id);
+        }
+
+        let mut clock_deltas = Vec::with_capacity(worker_outputs.len());
+        let mut aux_settlement: Option<basis::AuxSettlement> = None;
+
+        for wout in worker_outputs {
+            clock_deltas.push(wout.clock_delta);
+            add_metrics_delta(delta, &wout.metrics_delta);
+            ledger.merge_barrier_delta(&wout.ledger);
+
+            for cand in wout.candidates {
+                if let Some(rec) = node_tasks::incumbent_from_heur_candidate(
+                    node_tasks::HeurEvalInput {
+                        ctx,
+                        mip_policy,
+                        incumbent_bound: best_incumbent.as_ref().map(|b| &b.point.objective),
+                        held_limits: &[],
+                        found_at_node: 0,
+                        found_work_sub_ticks: global_clock.level_sub_ticks(),
+                        cancel,
+                    },
+                    cand,
+                    det_clock,
+                ) {
+                    let eval_clk = det_clock.take_delta();
+                    global_clock.merge_deltas([eval_clk]);
+                    let replace = best_incumbent
+                        .as_ref()
+                        .is_none_or(|prev| rec.point.objective < prev.point.objective);
+                    if replace {
+                        best_incumbent = Some(rec);
+                    }
+                }
+            }
+
+            if !wout.fixings.is_empty() {
+                let _ = fixings.merge_fixings(&wout.fixings);
+            }
+            for c in wout.separated_cuts {
+                let _ = cut_pool.insert(c);
+            }
+
+            match wout.role {
+                search::RootTaskRole::CutLoop => {
+                    if let Some(out) = wout.lp_outcome {
+                        if let Some(sb) = outcome_safe_bound(&out) {
+                            let r = ctx.objective.bound_from_safe(sb.value());
+                            if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                                best_safe_bound = Some(r);
+                            }
+                        }
+                        if matches!(out, session::LpOutcome::Infeasible { .. }) {
+                            global_clock.merge_deltas(clock_deltas);
+                            return Ok(ParRootOutcome::Infeasible);
+                        }
+                        if wout.primals.is_some() {
+                            best_primals = wout.primals;
+                        }
+                        if wout.basis.is_some() {
+                            best_basis = wout.basis;
+                        }
+                        let is_terminal = matches!(
+                            out,
+                            session::LpOutcome::Optimal { .. }
+                                | session::LpOutcome::Infeasible { .. }
+                                | session::LpOutcome::Cutoff { .. }
+                        );
+                        if is_terminal || last_lp_outcome.is_none() {
+                            last_lp_outcome = Some(out);
+                        }
+                    }
+                }
+                search::RootTaskRole::AuxLp => {
+                    if let Some(settle) = wout.aux_settlement
+                        && aux_settlement.is_none()
+                    {
+                        aux_settlement = Some(settle);
+                    }
+                }
+                search::RootTaskRole::DiveWorker => {}
+            }
+        }
+        global_clock.merge_deltas(clock_deltas);
+
+        // Adopt settled AuxSettlement cleanly if primary was unsettled (`aux_settle_adopt_settled`).
+        let primary_settled = last_lp_outcome.as_ref().is_some_and(|out| {
+            matches!(
+                out,
+                session::LpOutcome::Optimal { .. }
+                    | session::LpOutcome::Infeasible { .. }
+                    | session::LpOutcome::Cutoff { .. }
+            )
+        });
+        if !primary_settled
+            && let Some(settlement) = aux_settlement
+            && mip_policy.lp_bridge.aux_settle_adopt_settled.is_on()
+        {
+            if let clock::CheckOutcome::Stop(reason) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                return Ok(ParRootOutcome::Stopped {
+                    reason,
+                    best_dual_bound: best_safe_bound,
+                    incumbent: best_incumbent,
+                });
+            }
+            let base_cap = mip_policy
+                .search
+                .budgets
+                .root_stage_cap
+                .unwrap_or(policy::DetBudget::from_ticks(1_024));
+            let settle_cap = search::remaining_work_sub_ticks(mip_policy, global_clock)
+                .map_or(base_cap, |rem| {
+                    policy::DetBudget::from_sub_ticks(rem.max(1).min(base_cap.sub_ticks()))
+                });
+            let decision = completion::settle_primary_or_adopt_aux(
+                primary_lp,
+                policy::PositiveCount::const_new(1),
+                settle_cap,
+                Some(settlement),
+                mip_policy.lp_bridge.aux_settle_adopt_settled,
+                cancel_atomic,
+                det_clock,
+            )?;
+            let extra_delta = det_clock.take_delta();
+            global_clock.merge_deltas([extra_delta]);
+
+            match decision {
+                completion::SettleDecision::AdoptedAux(adopted) => {
+                    let bas = adopted.basis;
+                    let _ = primary_lp.load_basis(&bas);
+                    best_basis = Some(bas);
+                    match adopted.outcome {
+                        basis::SettledOutcome::Infeasible { .. } => {
+                            return Ok(ParRootOutcome::Infeasible);
+                        }
+                        basis::SettledOutcome::Cutoff { bound } => {
+                            let r = ctx.objective.bound_from_safe(bound.value());
+                            if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                                best_safe_bound = Some(r);
+                            }
+                            last_lp_outcome =
+                                Some(session::LpOutcome::Cutoff { safe_bound: bound });
+                        }
+                        basis::SettledOutcome::Optimal {
+                            safe_bound,
+                            objective_approx,
+                            primal_values,
+                        } => {
+                            if let Some(sb) = safe_bound {
+                                let r = ctx.objective.bound_from_safe(sb.value());
+                                if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                                    best_safe_bound = Some(r);
+                                }
+                            }
+                            let mut dense_p = vec![0.0_f64; prob.columns().len()];
+                            for (slot_u32, val) in primal_values {
+                                if let Some(d) = dense_p.get_mut(slot_u32 as usize) {
+                                    *d = val;
+                                }
+                            }
+                            best_primals = Some(dense_p.clone());
+                            last_lp_outcome = Some(session::LpOutcome::Optimal {
+                                objective_approx,
+                                safe_bound,
+                                primal_dual_verified: safe_bound.is_some(),
+                                primal: dense_p,
+                            });
+                        }
+                    }
+                }
+                completion::SettleDecision::PrimaryOptimal {
+                    safe_bound, basis, ..
+                } => {
+                    if let Some(sb) = safe_bound {
+                        let r = ctx.objective.bound_from_safe(sb.value());
+                        if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                            best_safe_bound = Some(r);
+                        }
+                    }
+                    best_basis = Some(basis);
+                }
+                completion::SettleDecision::PrimaryInfeasible { .. } => {
+                    return Ok(ParRootOutcome::Infeasible);
+                }
+                completion::SettleDecision::PrimaryCutoff { safe_bound } => {
+                    let r = ctx.objective.bound_from_safe(safe_bound.value());
+                    if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
+                        best_safe_bound = Some(r);
+                    }
+                }
+                completion::SettleDecision::Unsolved(_) => {}
+            }
+        }
+    }
+
+    let should_restart_root =
+        root_tasks::should_trigger_root_fixing_restart(prob, fixings, par_pol);
+
+    Ok(ParRootOutcome::ContinueToCuts(Box::new(
+        ParRootContinuation {
+            primals: best_primals,
+            basis: best_basis,
+            safe_bound: best_safe_bound,
+            incumbent: best_incumbent,
+            should_restart_root,
+        },
+    )))
+}
+
+fn outcome_safe_bound(out: &session::LpOutcome) -> Option<milp_simplex::bound::Safe> {
+    match out {
+        session::LpOutcome::Optimal { safe_bound, .. } => *safe_bound,
+        session::LpOutcome::Cutoff { safe_bound } => Some(*safe_bound),
+        session::LpOutcome::Unsolved { bound, .. } => *bound,
+        session::LpOutcome::Infeasible { .. } => None,
+    }
+}
+
+fn build_role_plan(workers: usize, par_pol: &policy::ParRootPolicy) -> Vec<search::RootTaskRole> {
+    let mut roles = Vec::with_capacity(workers);
+    let mut dive_assigned = 0_u16;
+    let max_dives = par_pol.dive_max_workers.get();
+
+    for idx in 0..workers {
+        if idx == 0 {
+            roles.push(search::RootTaskRole::CutLoop);
+        } else if idx == 1 && par_pol.aux_lp_enabled.is_on() {
+            roles.push(search::RootTaskRole::AuxLp);
+        } else if dive_assigned < max_dives {
+            dive_assigned = dive_assigned.saturating_add(1);
+            roles.push(search::RootTaskRole::DiveWorker);
+        } else {
+            roles.push(search::RootTaskRole::CutLoop);
+        }
+    }
+
+    roles
+}
+
+fn add_metrics_delta(dst: &mut metrics::MetricsDelta, src: &metrics::MetricsDelta) {
+    for (d, &s) in dst
+        .phase_sub_ticks
+        .iter_mut()
+        .zip(src.phase_sub_ticks.iter())
+    {
+        *d = d.saturating_add(s);
+    }
+    dst.nodes_processed = dst.nodes_processed.saturating_add(src.nodes_processed);
+    dst.lp_solves = dst.lp_solves.saturating_add(src.lp_solves);
+    dst.simplex_pivots = dst.simplex_pivots.saturating_add(src.simplex_pivots);
+    dst.cuts_applied = dst.cuts_applied.saturating_add(src.cuts_applied);
+    dst.clauses_learned = dst.clauses_learned.saturating_add(src.clauses_learned);
+    dst.tightenings = dst.tightenings.saturating_add(src.tightenings);
+    dst.restarts = dst.restarts.saturating_add(src.restarts);
+}
