@@ -283,8 +283,7 @@ fn solve_lp_mps(
     let mut lp_opts = lp::LpOptions::new();
     lp_opts.seed = args.seed;
     if let options::Budget::Work(units) = facade_opts.budget {
-        let pivots = u32::try_from(units.get()).unwrap_or(u32::MAX);
-        lp_opts = lp_opts.with_pivot_limit(pivots);
+        lp_opts = lp_opts.with_work_limit(units);
     }
 
     let cancel = exec::CancelToken::new();
@@ -345,7 +344,7 @@ fn solve_lp_mps(
             solution,
         },
         metrics: SolveMetrics {
-            work: lp_sol.pivots(),
+            work: lp_sol.work_units(),
             nodes: 0,
             wall_ms: started.elapsed().as_millis(),
         },

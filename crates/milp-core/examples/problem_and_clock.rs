@@ -44,9 +44,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         global.merge_deltas(guard.drain(..));
     }
     println!(
-        "Epoch {} merged {} sub-ticks across workers {:?} (outcome={:?})",
+        "Epoch {} merged {} sub-ticks ({} work units) across workers {:?} (outcome={:?})",
         global.epoch(),
         global.level_sub_ticks(),
+        clock::DetClock::sub_ticks_to_work_units(global.level_sub_ticks()),
         worker_totals,
         global.check(
             Some(clock::QuantizedCap::from_ticks(10_000).sub_ticks()),

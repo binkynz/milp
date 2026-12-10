@@ -465,8 +465,8 @@ pub fn complete_and_verify_i64(
     }
 
     clock.record(
-        clock::CounterFamily::Setup,
-        u64::try_from(fixed.len()).unwrap_or(0),
+        clock::CounterFamily::Scan,
+        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
     let req = completion::CompletionRequest::new(km, &fixed, lp_policy).with_objective(0);
@@ -503,8 +503,8 @@ pub fn complete_fixed_integers(
     }
 
     clock.record(
-        clock::CounterFamily::Setup,
-        u64::try_from(fixed.len()).unwrap_or(0),
+        clock::CounterFamily::Scan,
+        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
     let req = completion::CompletionRequest::new(km, fixed, lp_policy).with_objective(0);

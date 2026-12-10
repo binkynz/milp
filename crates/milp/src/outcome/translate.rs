@@ -278,7 +278,7 @@ fn translate_level_outcome(
         dual_bound,
         hold,
         nodes: raw.nodes_explored,
-        work_units: raw.work_spent_sub_ticks,
+        work_units: clock::DetClock::sub_ticks_to_work_units(raw.work_spent_sub_ticks),
     }
 }
 
@@ -381,7 +381,7 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
         clauses_learned: out.metrics.clauses_learned(),
         tightenings: out.metrics.tightenings(),
         restarts: out.metrics.restarts(),
-        work_units: out.metrics.total_phase_sub_ticks(),
+        work_units: clock::DetClock::sub_ticks_to_work_units(out.metrics.total_phase_sub_ticks()),
     }
 }
 

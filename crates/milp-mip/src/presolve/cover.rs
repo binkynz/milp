@@ -335,7 +335,14 @@ fn evaluate_covering_group_conditional(
             }
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(row.terms.len().saturating_add(surviving.len())).unwrap_or(u64::MAX),
+                u64::try_from(
+                    row.terms
+                        .len()
+                        .saturating_add(surviving.len())
+                        .div_ceil(8)
+                        .max(1),
+                )
+                .unwrap_or(1),
             );
             for goal_opt in [
                 row.lower.map(SideGoal::AtLeast),
@@ -605,8 +612,14 @@ pub fn run_cardinality_covering_refutations(
             }
             clock.record(
                 clock::CounterFamily::Propagation,
-                u64::try_from(row.terms.len().saturating_add(active_switches.len()))
-                    .unwrap_or(u64::MAX),
+                u64::try_from(
+                    row.terms
+                        .len()
+                        .saturating_add(active_switches.len())
+                        .div_ceil(8)
+                        .max(1),
+                )
+                .unwrap_or(1),
             );
 
             // Check `lower` side (`a^T x >= L` via maximizing contributions) and `upper` side (`<= U`).

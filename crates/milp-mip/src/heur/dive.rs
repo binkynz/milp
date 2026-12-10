@@ -423,7 +423,8 @@ fn tail_complete(
         .collect();
 
     let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-    if let Some(mut inc) = row_eval::IncrementalRows::from_model(inp.km, &vals, &mut frame)
+    if let Some(mut inc) =
+        row_eval::IncrementalRows::from_model_widened_continuous(inp.km, &vals, &mut frame)
         && !inc.is_all_satisfied()
     {
         let _ = interval_sweep::sweep_in_place(

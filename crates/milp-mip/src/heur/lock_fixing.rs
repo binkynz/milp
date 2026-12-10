@@ -126,13 +126,21 @@ pub fn run_lock_fixing(
         let mut cur_trail = base_trail.clone();
         prop.sync_from_trail(&cur_trail);
         let mut aborted = false;
+        let prop_budget_sub_ticks = u64::try_from(ranked.len().clamp(512, 4_096))
+            .unwrap_or(512)
+            .saturating_mul(1_024);
+        let mut prop_spent_sub_ticks = 0_u64;
+        let mut prop_active = true;
+        clock.record(
+            clock::CounterFamily::Polish,
+            u64::try_from(ranked.len().div_ceil(16).max(1)).unwrap_or(1),
+        );
 
         for &(_, col) in &ranked {
             if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
                 aborted = true;
                 break;
             }
-            clock.record(clock::CounterFamily::Polish, 1);
 
             let Some(spec) = km.columns().get(col) else {
                 continue;
@@ -142,6 +150,9 @@ pub fn run_lock_fixing(
             };
             let (lo, hi) = verify::box_bounds_i64(&cbox);
             if lo >= hi {
+                continue;
+            }
+            if !prop_active || prop_spent_sub_ticks >= prop_budget_sub_ticks {
                 continue;
             }
 
@@ -169,7 +180,12 @@ pub fn run_lock_fixing(
                     value: val,
                 };
                 if cur_trail.push_decision(lit) != Ok(trail::TightenOutcome::Conflict) {
-                    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
+                    let rem_prop = prop_budget_sub_ticks.saturating_sub(prop_spent_sub_ticks);
+                    let mut pframe = clock.push_frame_sub_ticks(rem_prop.max(1));
+                    let prop_out =
+                        prop.propagate(&mut cur_trail, st, level_id, None, pframe.clock_mut());
+                    prop_spent_sub_ticks = prop_spent_sub_ticks.saturating_add(pframe.finish());
+                    match prop_out {
                         propagation::PropagateOutcome::Consistent { .. } => {
                             fixed_ok = true;
                             break;
@@ -181,7 +197,8 @@ pub fn run_lock_fixing(
                         propagation::PropagateOutcome::BudgetExpired { .. } => {
                             cur_trail.rollback_to(mark);
                             prop.sync_from_trail(&cur_trail);
-                            aborted = true;
+                            prop_active = false;
+                            fixed_ok = true;
                             break;
                         }
                     }
@@ -211,7 +228,9 @@ pub fn run_lock_fixing(
         }
 
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame) {
+        if let Some(mut inc) =
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+        {
             if !inc.is_all_satisfied() {
                 let _ = interval_sweep::sweep_in_place(
                     km,

@@ -2,8 +2,9 @@
 //!
 //! Supports scalar-variable multiplication (`2 * x`, `x * 2`, `Rational * x`, `Decimal * x`,
 //! `0.5 * x`), linear addition and subtraction (`2 * x + y`, `-x`, `expr + 5`), slice/iterator
-//! sums (`[(x, 2), (y, 1)]`, `vars.iter().copied()`), and exact constraint comparisons via
-//! `.le(rhs)`, `.ge(rhs)`, `.eq(rhs)`, `.between(lo, hi)` (plus the [`crate::constraint!`] macro).
+//! sums (`[(x, 2), (y, 1)]`, `vars.iter().copied()`), exact linear comparisons via `.le`/`.ge`/`.eq`/`.between`,
+//! native [`Trigger`] implications (`z.is_zero().implies(x.le(0))`, [`IndicatorConstraint`]),
+//! native binary cardinality constraints ([`CardinalityConstraint`]), and the [`crate::constraint!`] macro.
 
 use std::collections::BTreeMap;
 use std::iter::Sum;
@@ -1010,3 +1011,233 @@ pub fn range(lhs: impl IntoLinearExpr, bounds: impl bounds::ConstraintRange) -> 
 pub fn sum(input: impl IntoLinearExpr) -> LinearExpr {
     LinearExpr::sum(input)
 }
+
+/// Binary literal activation trigger (`var == 0` or `var == 1`) for an indicator constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Trigger {
+    literal: model::Var,
+    active_on: model::ActiveOn,
+}
+
+impl Trigger {
+    /// Constructs an activation trigger matching `literal == active_on`.
+    #[must_use]
+    pub const fn new(literal: model::Var, active_on: model::ActiveOn) -> Self {
+        Self { literal, active_on }
+    }
+
+    /// Returns the trigger binary variable.
+    #[must_use]
+    pub const fn literal(self) -> model::Var {
+        self.literal
+    }
+
+    /// Returns the required polarity ([`ActiveOn::Zero`](model::ActiveOn::Zero) or
+    /// [`ActiveOn::One`](model::ActiveOn::One)).
+    #[must_use]
+    pub const fn active_on(self) -> model::ActiveOn {
+        self.active_on
+    }
+
+    /// Builds a forward indicator constraint `self => consequence`
+    /// ([`IndicatorMode::If`](model::IndicatorMode::If)).
+    #[must_use]
+    pub const fn implies(self, consequence: LinearConstraint) -> IndicatorConstraint {
+        IndicatorConstraint::new(self, model::IndicatorMode::If, consequence)
+    }
+
+    /// Builds a reverse indicator constraint `consequence => self`
+    /// ([`IndicatorMode::OnlyIf`](model::IndicatorMode::OnlyIf)).
+    #[must_use]
+    pub const fn only_if(self, consequence: LinearConstraint) -> IndicatorConstraint {
+        IndicatorConstraint::new(self, model::IndicatorMode::OnlyIf, consequence)
+    }
+
+    /// Builds a biconditional indicator constraint `self <=> consequence`
+    /// ([`IndicatorMode::Iff`](model::IndicatorMode::Iff)).
+    #[must_use]
+    pub const fn iff(self, consequence: LinearConstraint) -> IndicatorConstraint {
+        IndicatorConstraint::new(self, model::IndicatorMode::Iff, consequence)
+    }
+}
+
+impl From<(model::Var, model::ActiveOn)> for Trigger {
+    fn from((literal, active_on): (model::Var, model::ActiveOn)) -> Self {
+        Self::new(literal, active_on)
+    }
+}
+
+/// Conditional indicator constraint linking a binary [`Trigger`] to a [`LinearConstraint`]
+/// consequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndicatorConstraint {
+    trigger: Trigger,
+    mode: model::IndicatorMode,
+    consequence: LinearConstraint,
+}
+
+impl IndicatorConstraint {
+    /// Constructs an indicator constraint linking `trigger` to `consequence` under `mode`.
+    #[must_use]
+    pub const fn new(
+        trigger: Trigger,
+        mode: model::IndicatorMode,
+        consequence: LinearConstraint,
+    ) -> Self {
+        Self {
+            trigger,
+            mode,
+            consequence,
+        }
+    }
+
+    /// Overrides the logical implication [`IndicatorMode`](model::IndicatorMode).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: model::IndicatorMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns the binary trigger.
+    #[must_use]
+    pub const fn trigger(&self) -> Trigger {
+        self.trigger
+    }
+
+    /// Returns the logical implication mode.
+    #[must_use]
+    pub const fn mode(&self) -> model::IndicatorMode {
+        self.mode
+    }
+
+    /// Returns the consequence linear constraint.
+    #[must_use]
+    pub const fn consequence(&self) -> &LinearConstraint {
+        &self.consequence
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> Result<(Trigger, model::IndicatorMode, LinearConstraintParts), model::BuildError> {
+        let parts = self.consequence.into_parts()?;
+
+        Ok((self.trigger, self.mode, parts))
+    }
+}
+
+/// Native binary cardinality constraint `Σ vars ⋛ rhs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardinalityConstraint {
+    vars: Vec<model::Var>,
+    sense: model::CardinalitySense,
+    rhs: u32,
+}
+
+impl CardinalityConstraint {
+    /// Constructs a native binary cardinality constraint over `vars`.
+    #[must_use]
+    pub fn new(
+        vars: impl IntoIterator<Item = model::Var>,
+        sense: model::CardinalitySense,
+        rhs: u32,
+    ) -> Self {
+        Self {
+            vars: vars.into_iter().collect(),
+            sense,
+            rhs,
+        }
+    }
+
+    /// Constructs `Σ vars <= rhs`.
+    #[must_use]
+    pub fn at_most(vars: impl IntoIterator<Item = model::Var>, rhs: u32) -> Self {
+        Self::new(vars, model::CardinalitySense::AtMost, rhs)
+    }
+
+    /// Constructs `Σ vars >= rhs`.
+    #[must_use]
+    pub fn at_least(vars: impl IntoIterator<Item = model::Var>, rhs: u32) -> Self {
+        Self::new(vars, model::CardinalitySense::AtLeast, rhs)
+    }
+
+    /// Constructs `Σ vars == rhs`.
+    #[must_use]
+    pub fn equal(vars: impl IntoIterator<Item = model::Var>, rhs: u32) -> Self {
+        Self::new(vars, model::CardinalitySense::Equal, rhs)
+    }
+
+    /// Returns the participating binary variables.
+    #[must_use]
+    pub fn vars(&self) -> &[model::Var] {
+        &self.vars
+    }
+
+    /// Returns the cardinality comparison sense.
+    #[must_use]
+    pub const fn sense(&self) -> model::CardinalitySense {
+        self.sense
+    }
+
+    /// Returns the integer right-hand side bound.
+    #[must_use]
+    pub const fn rhs(&self) -> u32 {
+        self.rhs
+    }
+}
+
+/// Sealed constraint representation accepted by [`Model::constrain`](model::Model::constrain) and
+/// [`Model::constrain_all`](model::Model::constrain_all).
+pub trait IntoConstraint: sealed_constraint::Sealed {}
+
+mod sealed_constraint {
+    use crate::model;
+
+    pub trait Sealed {
+        fn into_pending(self) -> Result<model::LoweredConstraint, model::BuildError>;
+    }
+
+    impl Sealed for super::LinearConstraint {
+        fn into_pending(self) -> Result<model::LoweredConstraint, model::BuildError> {
+            let (terms, lower, upper) = self.into_parts()?;
+
+            Ok(model::LoweredConstraint(model::PendingConstraint::Linear {
+                terms,
+                lower,
+                upper,
+            }))
+        }
+    }
+
+    impl Sealed for super::IndicatorConstraint {
+        fn into_pending(self) -> Result<model::LoweredConstraint, model::BuildError> {
+            let (trigger, mode, (terms, lower, upper)) = self.into_parts()?;
+
+            Ok(model::LoweredConstraint(
+                model::PendingConstraint::Indicator {
+                    literal: trigger.literal(),
+                    active_on: trigger.active_on(),
+                    mode,
+                    terms,
+                    lower,
+                    upper,
+                },
+            ))
+        }
+    }
+
+    impl Sealed for super::CardinalityConstraint {
+        fn into_pending(self) -> Result<model::LoweredConstraint, model::BuildError> {
+            Ok(model::LoweredConstraint(
+                model::PendingConstraint::Cardinality {
+                    vars: self.vars,
+                    sense: self.sense,
+                    rhs: self.rhs,
+                },
+            ))
+        }
+    }
+}
+
+impl IntoConstraint for LinearConstraint {}
+impl IntoConstraint for IndicatorConstraint {}
+impl IntoConstraint for CardinalityConstraint {}

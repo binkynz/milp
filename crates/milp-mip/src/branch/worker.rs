@@ -254,12 +254,15 @@ pub struct NodeStepResult {
     pub emitted_cuts: Vec<cut::Cut>,
     /// Pool row references activated during this step.
     pub applied_cut_refs: Vec<row_origin::RowRef>,
+    /// Optimal LP primal iterate from this node when branching continued.
+    pub last_primals: Option<Vec<f64>>,
 }
 
 #[derive(Default)]
 struct StepArtifacts {
     emitted_cuts: Vec<cut::Cut>,
     applied_cut_refs: Vec<row_origin::RowRef>,
+    last_primals: Option<Vec<f64>>,
 }
 
 enum OptimalDisposition {
@@ -321,6 +324,7 @@ fn run_node_step_inner(
             kind,
             emitted_cuts: Vec::new(),
             applied_cut_refs: Vec::new(),
+            last_primals: None,
         });
     }
 
@@ -436,6 +440,9 @@ fn run_node_step_inner(
                     &mut artifacts,
                 )? {
                     OptimalDisposition::Finished(finished) => {
+                        if matches!(finished.as_ref(), NodeStepKind::Branched { .. }) {
+                            artifacts.last_primals = Some(primal);
+                        }
                         kind = *finished;
                         break;
                     }
@@ -476,6 +483,7 @@ fn run_node_step_inner(
         kind,
         emitted_cuts: artifacts.emitted_cuts,
         applied_cut_refs: artifacts.applied_cut_refs,
+        last_primals: artifacts.last_primals,
     })
 }
 

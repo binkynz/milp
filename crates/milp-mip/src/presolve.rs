@@ -87,42 +87,38 @@ impl Presolve {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<record::Outcome, record::PresolveError> {
-        let initial_km = kernel::model::Model::from_problem(problem)
-            .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
-        let initial_struct = kernel::structure::Structure::extract_from_model(&initial_km, clock);
+        const MAX_CLIQUE_REBUILDS: usize = 2;
 
         if policy.enabled.is_off() {
-            return Ok(record::Outcome::Unchanged {
-                postsolve: Box::new(postsolve::Postsolve::identity()),
-                structure: Box::new(initial_struct),
-                counts: record::Counts {
+            return unchanged_outcome(
+                problem,
+                record::Counts {
                     work_sub_ticks: clock.spent_sub_ticks(),
                     ..record::Counts::default()
                 },
-            });
+                clock,
+            );
         }
 
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(record::Outcome::Unchanged {
-                postsolve: Box::new(postsolve::Postsolve::identity()),
-                structure: Box::new(initial_struct),
-                counts: record::Counts::default(),
-            });
+            return unchanged_outcome(problem, record::Counts::default(), clock);
         }
 
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
         let effort_base = effective_presolve_nnz(init_nnz);
+        // Scale default `effort_factor = 16` to 16 * eff_nnz WorkUnits (16,384 WU floor) for round 0,
+        // decaying smoothly toward a 4,096 WU floor on subsequent rounds.
         let mut round_budget_sub_ticks = effort_base
             .saturating_mul(u64::from(policy.effort_factor.get()))
-            .saturating_mul(8)
             .saturating_mul(1_024)
-            .max(67_108_864);
+            .max(16_777_216);
 
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
         let mut any_modification = false;
+        let mut clique_rebuilds = 0_usize;
 
         for round_idx in 0..max_rounds {
             if clock::CancelToken::any_cancelled(cancel) {
@@ -134,10 +130,11 @@ impl Presolve {
                 round_budget_sub_ticks = round_budget_sub_ticks
                     .saturating_mul(decay)
                     .saturating_div(1_000)
-                    .max(16_777_216);
+                    .max(4_194_304);
             }
             let mut frame = clock.push_frame_sub_ticks(round_budget_sub_ticks);
             let prev_nnz = ws.total_live_nnz();
+            let prev_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
             let prev_recs = ws.records.len();
 
             // 1. Clean + activity + cardinality fixpoint.
@@ -242,7 +239,12 @@ impl Presolve {
             }
 
             // 4. Clique/GUB/implication graph + Tarjan SCC + generalized ranked switch/card probing.
-            if policy.structure.is_on() {
+            if policy.structure.is_on()
+                && (round_idx == 0 || ws.binary_dirty)
+                && clique_rebuilds < MAX_CLIQUE_REBUILDS
+            {
+                ws.binary_dirty = false;
+                clique_rebuilds = clique_rebuilds.saturating_add(1);
                 let cur_nnz = ws.total_live_nnz().max(1);
                 let clique_cap = presolve_pass_sub_ticks(cur_nnz, 2, policy.effort_factor.get());
                 let mut ca = {
@@ -303,20 +305,24 @@ impl Presolve {
                 any_modification = true;
             }
             let now_nnz = ws.total_live_nnz();
+            let now_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
             let removed_nnz = prev_nnz.saturating_sub(now_nnz);
+            let removed_cols = prev_live_cols.saturating_sub(now_live_cols);
             let removed_per_mille = removed_nnz
                 .saturating_mul(1_000)
                 .checked_div(prev_nnz)
                 .unwrap_or(0);
+            let removed_cols_per_mille = removed_cols
+                .saturating_mul(1_000)
+                .checked_div(prev_live_cols)
+                .unwrap_or(0);
 
-            if removed_nnz == 0 && round_recs == 0 {
+            if removed_nnz == 0 && removed_cols == 0 && round_recs == 0 {
                 break;
             }
             // Terminate gracefully if reduction tail drops below configured threshold after round 0.
-            if round_idx > 0
-                && removed_per_mille < policy.least_removed_per_mille.get() as usize
-                && round_recs == 0
-            {
+            let least = policy.least_removed_per_mille.get() as usize;
+            if round_idx > 0 && removed_per_mille < least && removed_cols_per_mille < least {
                 break;
             }
         }
@@ -347,11 +353,7 @@ impl Presolve {
 
         if let Some(reason) = stopped_reason {
             if policy.partial_crush_no_rollback.is_off() && !any_modification {
-                return Ok(record::Outcome::Unchanged {
-                    postsolve: Box::new(postsolve::Postsolve::identity()),
-                    structure: Box::new(initial_struct),
-                    counts: ws.counts,
-                });
+                return unchanged_outcome(problem, ws.counts, clock);
             }
             let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
             let partial = record::Reduced {
@@ -374,11 +376,7 @@ impl Presolve {
             && ws.substitutions.is_empty()
             && ws.merges.is_empty()
         {
-            return Ok(record::Outcome::Unchanged {
-                postsolve: Box::new(postsolve::Postsolve::identity()),
-                structure: Box::new(initial_struct),
-                counts: ws.counts,
-            });
+            return unchanged_outcome(problem, ws.counts, clock);
         }
 
         let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
@@ -426,12 +424,28 @@ fn effective_presolve_nnz(nonzeros: usize) -> u64 {
     SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
 }
 
+fn unchanged_outcome(
+    problem: &problem::Problem,
+    counts: record::Counts,
+    clock: &mut clock::DetClock,
+) -> Result<record::Outcome, record::PresolveError> {
+    let initial_km = kernel::model::Model::from_problem(problem)
+        .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+    let initial_struct = kernel::structure::Structure::extract_from_model(&initial_km, clock);
+
+    Ok(record::Outcome::Unchanged {
+        postsolve: Box::new(postsolve::Postsolve::identity()),
+        structure: Box::new(initial_struct),
+        counts,
+    })
+}
+
 fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
     effective_presolve_nnz(nnz)
         .saturating_mul(mult)
         .saturating_mul(u64::from(effort_factor.max(1)))
-        .saturating_mul(1_024)
-        .max(mult.saturating_mul(8_388_608))
+        .saturating_mul(64)
+        .max(mult.saturating_mul(1_048_576))
 }
 
 fn stop_reason_now(

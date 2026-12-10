@@ -21,7 +21,7 @@ use milp_simplex::{cert as simplex_cert, model as simplex_model, solve as simple
 
 pub use self::build::LpModel;
 pub use self::session::LpSolver;
-use crate::{exact, exec, model, outcome};
+use crate::{exact, exec, model, options, outcome};
 
 /// Opaque variable handle minted by [`LpModel`] or mapped via [`LpSolver::var_for`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -185,6 +185,8 @@ impl LpRay {
 pub struct LpOptions {
     /// Optional dual simplex pivot cap per solve call.
     pub pivot_limit: Option<u32>,
+    /// Optional deterministic work-unit cap per solve call (`1` work unit = `1,024` sub-ticks).
+    pub work_limit: Option<options::WorkUnits>,
     /// Optional exact original-space objective cutoff bound.
     pub cutoff: Option<exact::Rational>,
     /// Optional cooperative cancellation signal.
@@ -204,6 +206,13 @@ impl LpOptions {
     #[must_use]
     pub const fn with_pivot_limit(mut self, pivots: u32) -> Self {
         self.pivot_limit = Some(pivots);
+        self
+    }
+
+    /// Sets the deterministic work-unit cap (`1` work unit = `1,024` sub-ticks).
+    #[must_use]
+    pub const fn with_work_limit(mut self, work_units: options::WorkUnits) -> Self {
+        self.work_limit = Some(work_units);
         self
     }
 
@@ -236,6 +245,7 @@ pub struct LpSolution {
     farkas: Option<FarkasProof>,
     ray: Option<LpRay>,
     pivots: u64,
+    work_units: u64,
 }
 
 impl LpSolution {
@@ -309,6 +319,13 @@ impl LpSolution {
     #[must_use]
     pub const fn pivots(&self) -> u64 {
         self.pivots
+    }
+
+    /// Returns cumulative deterministic work units expended by the session
+    /// (`1` work unit = `1,024` sub-ticks).
+    #[must_use]
+    pub const fn work_units(&self) -> u64 {
+        self.work_units
     }
 }
 

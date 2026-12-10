@@ -441,7 +441,7 @@ impl Structure {
             let terms = km.linear_terms(slot);
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len()).unwrap_or(u64::MAX),
+                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             for term in terms {
                 out.locks.lock_term(term.column, term.coeff, row.range);
@@ -462,7 +462,7 @@ impl Structure {
             let terms = km.indicator_terms(slot);
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().saturating_add(1)).unwrap_or(u64::MAX),
+                u64::try_from(terms.len().saturating_add(1).div_ceil(8).max(1)).unwrap_or(1),
             );
             out.locks.lock_both(ind.literal);
             for term in terms {
@@ -505,7 +505,7 @@ impl Structure {
             let cols_slice = km.cardinality_columns(slot);
             clock.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(cols_slice.len()).unwrap_or(u64::MAX),
+                u64::try_from(cols_slice.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             let card_range = card.sense.to_domain_range(card.rhs);
             for &col in cols_slice {

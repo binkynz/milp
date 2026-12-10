@@ -121,12 +121,15 @@ fn build_sub_model(
     let mut b = problem::builder::Builder::new();
     let mut old_to_new: Vec<Option<problem::column::Id>> = vec![None; ncols];
     let mut new_to_old: Vec<usize> = Vec::new();
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+    );
 
     for (c, col_spec) in km.columns().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
-        frame.record(clock::CounterFamily::Setup, 1);
         if fixed_dense.get(c).copied().flatten().is_some() {
             continue;
         }
@@ -163,8 +166,8 @@ fn build_sub_model(
         }
         let raw_terms = km.linear_terms(r);
         frame.record(
-            clock::CounterFamily::Setup,
-            u64::try_from(raw_terms.len().max(1)).unwrap_or(1),
+            clock::CounterFamily::Scan,
+            u64::try_from(raw_terms.len().div_ceil(8).max(1)).unwrap_or(1),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
@@ -192,8 +195,8 @@ fn build_sub_model(
             return Ok(None);
         }
         frame.record(
-            clock::CounterFamily::Setup,
-            u64::try_from(extra.terms.len().max(1)).unwrap_or(1),
+            clock::CounterFamily::Scan,
+            u64::try_from(extra.terms.len().div_ceil(8).max(1)).unwrap_or(1),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             extra.terms.iter().map(|&(c, w)| (c.slot(), w)),
@@ -216,11 +219,14 @@ fn build_sub_model(
         }
     }
 
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.indicators().len().div_ceil(16).max(1)).unwrap_or(1),
+    );
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
-        frame.record(clock::CounterFamily::Setup, 1);
         let payload = km.indicator_terms(ind_slot);
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             payload.iter().map(|t| (t.column.slot(), t.coeff)),
@@ -253,11 +259,14 @@ fn build_sub_model(
         }
     }
 
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.cardinalities().len().div_ceil(16).max(1)).unwrap_or(1),
+    );
     for (card_slot, card) in km.cardinalities().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
-        frame.record(clock::CounterFamily::Setup, 1);
         let members = km.cardinality_columns(card_slot);
         let mut fixed_ones: u32 = 0;
         let mut open_cols = Vec::new();

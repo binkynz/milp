@@ -153,8 +153,11 @@ pub fn run_polish(
             .map_or(base_vals, |c| c.values.as_slice());
 
         let mut int_candidates: Vec<(i64, usize, i64)> = Vec::new();
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+        );
         for (c, spec) in km.columns().iter().enumerate() {
-            clock.record(clock::CounterFamily::Setup, 1);
             if spec.integrality != problem::column::Integrality::Integer {
                 continue;
             }

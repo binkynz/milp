@@ -53,25 +53,24 @@ pub fn feasible_linear_interval_for_col(
             return None;
         }
         frame.record(clock::CounterFamily::Polish, 1);
-        let Some(row) = km.linear_rows().get(entry.row_slot) else {
+        let Some(act) = inc.linear_activity(entry.row_slot) else {
             continue;
         };
-        let act = inc.linear_activity(entry.row_slot)?;
         let a = i128::from(entry.coeff);
         if a == 0 {
             continue;
         }
         let residual = act.saturating_sub(a.saturating_mul(i128::from(cur_val)));
-        let (r_lo, r_hi) = row.range.bounds();
+        let (r_lo, r_hi) = inc.linear_range(entry.row_slot);
 
         let (var_lo, var_hi) = match (r_lo, r_hi) {
             (Some(rl), Some(rh)) => {
-                let lhs_min = i128::from(rl) - residual;
-                let lhs_max = i128::from(rh) - residual;
+                let lhs_min = rl.saturating_sub(residual);
+                let lhs_max = rh.saturating_sub(residual);
                 divide_interval(a, lhs_min, lhs_max)
             }
             (Some(rl), None) => {
-                let lhs_min = i128::from(rl) - residual;
+                let lhs_min = rl.saturating_sub(residual);
                 if a > 0 {
                     (ceil_div_i128(lhs_min, a), i128::from(hi))
                 } else {
@@ -79,7 +78,7 @@ pub fn feasible_linear_interval_for_col(
                 }
             }
             (None, Some(rh)) => {
-                let lhs_max = i128::from(rh) - residual;
+                let lhs_max = rh.saturating_sub(residual);
                 if a > 0 {
                     (i128::from(lo), floor_div_i128(lhs_max, a))
                 } else {
@@ -281,13 +280,16 @@ pub fn run_interval_sweep(
             break;
         }
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+        );
         let mut vals = vec![0_i64; ncols];
 
         for (c, spec) in km.columns().iter().enumerate() {
             if frame.is_expired() {
                 break;
             }
-            frame.record(clock::CounterFamily::Setup, 1);
             let cbox = base_trail.box_of(spec.id).unwrap_or(trail::ColBox {
                 lower: spec.lower,
                 upper: spec.upper,
@@ -311,7 +313,9 @@ pub fn run_interval_sweep(
             }
         }
 
-        let Some(mut inc) = row_eval::IncrementalRows::from_model(km, &vals, &mut frame) else {
+        let Some(mut inc) =
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+        else {
             let _ = frame.finish();
             break;
         };

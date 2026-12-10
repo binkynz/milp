@@ -71,10 +71,12 @@ impl SurrogateCover {
         let mut is_bin = vec![false; ncols];
 
         for (c, spec) in cols.iter().enumerate() {
-            if frame.is_expired() {
-                return None;
+            if (c & 63) == 0 {
+                if frame.is_expired() {
+                    return None;
+                }
+                frame.record(clock::CounterFamily::Detection, 8);
             }
-            frame.record(clock::CounterFamily::Detection, 1);
             if spec.binary {
                 binary_cols.push(c);
                 if let Some(b) = is_bin.get_mut(c) {
@@ -101,7 +103,7 @@ impl SurrogateCover {
             }
             frame.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(raw_terms.len()).unwrap_or(1),
+                u64::try_from(raw_terms.len().div_ceil(8)).unwrap_or(1),
             );
 
             let (r_lo, r_hi) = spec.range.bounds();
@@ -199,7 +201,7 @@ impl SurrogateCover {
             let cols_slice = km.cardinality_columns(slot);
             frame.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(cols_slice.len().max(1)).unwrap_or(1),
+                u64::try_from(cols_slice.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             let terms: Vec<CoverTerm> = cols_slice
                 .iter()

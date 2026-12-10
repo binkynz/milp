@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     m.constrain(milp::constraint!(2 * x + y <= 14))?;
     m.constrain((x + 2 * y - 4 * z).ge(3))?;
-    m.indicator(z, model::ActiveOn::Zero, x.le(0))?;
+    m.constrain(z.is_zero().implies(x.le(0)))?;
     m.maximize(5 * x + 3 * y - 4 * z)?;
 
     let built = m.build()?;
@@ -108,7 +108,7 @@ exact rational checking (`milp::check`), and caller-owned bounded `ThreadPool` p
   dependency graph, exact-vs-steering boundary, determinism guarantees, and module conventions.
 - [examples/](https://github.com/binkynz/milp/tree/main/crates/milp/examples) — runnable v3 examples:
   - `quickstart` — operator DSL, indicators, cardinality, solving, and exact checking
-  - `indicators` — `ActiveOn::{Zero, One}` and `IndicatorMode::{If, OnlyIf, Iff}`
+  - `indicators` — `Trigger` (`is_zero`/`is_one`), `constraint!(z == 0 => ...)`, `IndicatorMode::{If, OnlyIf, Iff}`, and cardinality rows
   - `multi_objective` — lexicographic levels, `HoldRule::{Exact, Relative, Absolute}`, and tie-breaking
   - `incremental_lp` — `LpModel`, `add_le`, `mark`, `tighten_lower`, `FarkasProof`, and `undo`
   - `parallel` — caller-owned bounded `ThreadPool` and bit-exact determinism across runs

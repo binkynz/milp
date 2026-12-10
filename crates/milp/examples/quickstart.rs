@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     m.constrain(milp::constraint!(2 * x + y <= 14))?;
     m.constrain((x + 2 * y - 4 * z).ge(3))?;
     m.constrain((exact::Decimal::from_str("0.5")? * x + y).in_range(0.0..=12.0))?;
-    m.indicator(z, model::ActiveOn::Zero, x.le(0))?;
+    m.constrain(z.is_zero().implies(x.le(0)))?;
     m.cardinality([z, w], model::CardinalitySense::AtMost, 1)?;
     m.maximize(5 * x + 3 * y - 4 * z)?;
 

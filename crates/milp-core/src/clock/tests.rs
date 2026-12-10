@@ -107,8 +107,29 @@ fn strict_prefix_invariance_holds_across_l_and_2l_including_l_equals_1() {
 fn sub_tick_shift_20_and_shift_increments_are_exact() {
     assert_eq!(clock::DetClock::SUB_TICK_SHIFT, 20);
     assert_eq!(clock::DetClock::SUB_TICKS_PER_TICK, 1_048_576);
+    assert_eq!(clock::DetClock::WORK_UNIT_SHIFT, 10);
+    assert_eq!(clock::DetClock::SUB_TICKS_PER_WORK_UNIT, 1_024);
     assert_eq!(clock::WorkTicks::TICK_SHIFT, 20);
     assert_eq!(clock::WorkTicks::UNITS_PER_TICK, 1_048_576);
+    assert_eq!(
+        clock::DetClock::sub_ticks_to_work_units(clock::DetClock::SUB_TICKS_PER_TICK),
+        1_024
+    );
+    assert_eq!(clock::DetClock::work_units_to_sub_ticks(1), 1_024);
+    assert_eq!(
+        clock::DetClock::work_units_to_sub_ticks(500_000),
+        512_000_000
+    );
+    assert_eq!(clock::DetClock::work_units_to_sub_ticks(u64::MAX), u64::MAX);
+
+    let pivot_sub_ticks =
+        u64::from(clock::FamilyWeights::default().rate(clock::CounterFamily::Engine))
+            * clock::SIMPLEX_PIVOT_OPS;
+    assert_eq!(pivot_sub_ticks, 91_136);
+    assert_eq!(
+        clock::DetClock::sub_ticks_to_work_units(pivot_sub_ticks),
+        89
+    );
 
     let mut clk = clock::DetClock::new(
         clock::WorkerId::MAIN,

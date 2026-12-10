@@ -330,6 +330,28 @@ fn run_pre_lp_worker(
     let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
     let m_snap = metrics::Metrics::new();
 
+    let slice: Option<&'static [heur::ledger::RuleFamily]> = if worker == clock::WorkerId::MAIN {
+        None
+    } else {
+        let rules: &'static [heur::ledger::RuleFamily] = match worker.index() % 4 {
+            0 => &[
+                heur::ledger::RuleFamily::Rounding,
+                heur::ledger::RuleFamily::LockFixing,
+                heur::ledger::RuleFamily::SetCover,
+            ],
+            1 => &[
+                heur::ledger::RuleFamily::DepGraph,
+                heur::ledger::RuleFamily::RapidClique,
+            ],
+            2 => &[
+                heur::ledger::RuleFamily::Shift,
+                heur::ledger::RuleFamily::IntervalSweep,
+            ],
+            _ => &[heur::ledger::RuleFamily::FeasibilityJump],
+        };
+        Some(rules)
+    };
+
     let mut frame = clk.push_frame_sub_ticks(frame_cap_sub_ticks);
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::PreLp,
@@ -342,6 +364,7 @@ fn run_pre_lp_worker(
         metrics: &m_snap,
         stage_budget_sub_ticks: Some(stage_budget_sub_ticks),
         cancel,
+        selected_rules: slice,
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();

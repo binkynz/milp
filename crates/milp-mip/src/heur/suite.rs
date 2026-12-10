@@ -326,9 +326,19 @@ pub struct SuiteStageRequest<'a> {
     pub stage_budget_sub_ticks: Option<u64>,
     /// Optional cooperative cancellation signal.
     pub cancel: Option<&'a clock::CancelToken>,
+    /// Optional explicit rule subset overriding stage portfolio selection.
+    pub selected_rules: Option<&'a [ledger::RuleFamily]>,
 }
 
 impl<'a> SuiteStageRequest<'a> {
+    /// Overrides the stage heuristic portfolio with an explicit rule slice.
+    #[must_use]
+    pub const fn with_rules(mut self, rules: &'a [ledger::RuleFamily]) -> Self {
+        self.selected_rules = Some(rules);
+
+        self
+    }
+
     /// Bounds total work distributed across active portfolio rules in this stage cleanly.
     #[must_use]
     pub const fn with_stage_budget(mut self, sub_ticks: u64) -> Self {
@@ -398,7 +408,15 @@ impl HeurSuite {
             return Ok(Vec::new());
         }
 
-        let rules = self.select_rules_for_stage(req.stage, has_incumbent, req.relaxation.is_some());
+        let rules = match req.selected_rules {
+            Some(explicit) => explicit.to_vec(),
+            None => self.select_rules_for_stage(
+                req.stage,
+                has_incumbent,
+                req.relaxation.is_some(),
+                req.tree_nodes_explored,
+            ),
+        };
         let owned_st;
         let st = match req.structure {
             Some(existing) => existing,
@@ -514,6 +532,7 @@ impl HeurSuite {
         stage: heur::ExecutionStage,
         has_incumbent: bool,
         has_lp: bool,
+        tree_nodes_explored: u64,
     ) -> Vec<ledger::RuleFamily> {
         let mut out = Vec::new();
         match stage {
@@ -533,34 +552,70 @@ impl HeurSuite {
                 if has_lp {
                     out.push(ledger::RuleFamily::Rounding);
                 }
-                out.push(ledger::RuleFamily::FeasibilityPump);
-                if let Some(arm) = self.bandit.select_arm(u8::MAX) {
-                    out.push(ledger::RuleFamily::Dive(arm));
-                }
-                out.push(if has_incumbent {
-                    ledger::RuleFamily::CutoffJump
-                } else {
-                    ledger::RuleFamily::FeasibilityJump
-                });
                 if has_incumbent {
                     out.extend_from_slice(&[
+                        ledger::RuleFamily::LockFixing,
+                        ledger::RuleFamily::Shift,
+                        ledger::RuleFamily::DepGraph,
+                        ledger::RuleFamily::RapidClique,
+                        ledger::RuleFamily::SetCover,
+                        ledger::RuleFamily::FeasibilityPump,
+                    ]);
+                    if let Some(arm) = self.bandit.select_arm(u8::MAX) {
+                        out.push(ledger::RuleFamily::Dive(arm));
+                    }
+                    out.extend_from_slice(&[
+                        ledger::RuleFamily::CutoffJump,
                         ledger::RuleFamily::Rins,
                         ledger::RuleFamily::Crossover,
                         ledger::RuleFamily::Dins,
                         ledger::RuleFamily::LocalBranching,
                     ]);
-                } else if has_lp {
-                    out.push(ledger::RuleFamily::Rens);
+                } else {
+                    out.extend_from_slice(&[
+                        ledger::RuleFamily::LockFixing,
+                        ledger::RuleFamily::FeasibilityJump,
+                        ledger::RuleFamily::FeasibilityPump,
+                    ]);
+                    if let Some(arm) = self.bandit.select_arm(u8::MAX) {
+                        out.push(ledger::RuleFamily::Dive(arm));
+                    }
+                    if has_lp {
+                        out.push(ledger::RuleFamily::Rens);
+                    }
+                    out.extend_from_slice(&[
+                        ledger::RuleFamily::Shift,
+                        ledger::RuleFamily::DepGraph,
+                        ledger::RuleFamily::RapidClique,
+                        ledger::RuleFamily::SetCover,
+                    ]);
                 }
             }
             heur::ExecutionStage::Tree => {
-                if has_lp {
+                let run_rounding = has_lp
+                    && (!has_incumbent
+                        || tree_nodes_explored <= 8
+                        || tree_nodes_explored.is_multiple_of(2));
+                if run_rounding {
                     out.push(ledger::RuleFamily::Rounding);
                 }
-                if let Some(arm) = self.bandit.select_arm(u8::MAX) {
+                if tree_nodes_explored.is_multiple_of(4) {
+                    out.push(if has_incumbent {
+                        ledger::RuleFamily::CutoffJump
+                    } else {
+                        ledger::RuleFamily::FeasibilityJump
+                    });
+                }
+                let run_dive = tree_nodes_explored == 0
+                    || tree_nodes_explored.is_multiple_of(8)
+                    || (!has_incumbent && tree_nodes_explored.is_multiple_of(4));
+                if run_dive && let Some(arm) = self.bandit.select_arm(u8::MAX) {
                     out.push(ledger::RuleFamily::Dive(arm));
                 }
-                let lns_ring: &[ledger::RuleFamily] = if has_incumbent {
+                let run_lns = tree_nodes_explored > 0 && tree_nodes_explored.is_multiple_of(16);
+                let lns_ring: &[ledger::RuleFamily] = if !run_lns {
+                    &[]
+                } else if has_incumbent {
                     &[
                         ledger::RuleFamily::Rins,
                         ledger::RuleFamily::Crossover,
@@ -699,6 +754,7 @@ mod tests {
                     metrics: &m,
                     stage_budget_sub_ticks: None,
                     cancel: None,
+                    selected_rules: None,
                 },
                 &mut clk,
             )
@@ -719,6 +775,7 @@ mod tests {
                     metrics: &m,
                     stage_budget_sub_ticks: None,
                     cancel: None,
+                    selected_rules: None,
                 },
                 &mut clk,
             )
@@ -738,6 +795,7 @@ mod tests {
                     metrics: &m,
                     stage_budget_sub_ticks: None,
                     cancel: None,
+                    selected_rules: None,
                 },
                 &mut clk,
             )

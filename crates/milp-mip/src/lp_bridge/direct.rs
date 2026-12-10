@@ -822,7 +822,7 @@ mod tests {
         let req = direct::DirectRequest::from_policy(&lp_pol)
             .with_budget(
                 policy::PositiveCount::const_new(500),
-                policy::DetBudget::from_ticks(4),
+                policy::DetBudget::from_ticks(256),
             )
             .with_bound_mode(policy::BoundEvalMode::Direct);
         let out = direct::solve_direct(&lowered, &lp_pol, req, None, &mut clk).unwrap();
