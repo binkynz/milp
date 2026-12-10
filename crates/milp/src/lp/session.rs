@@ -16,6 +16,7 @@ use milp_simplex::{
     session as simplex_session, solve as simplex_solve,
 };
 
+use crate::lp::verify_exact as ve;
 use crate::{exact, lp, model, outcome};
 
 static NEXT_LP_SOLVER_ID: AtomicU64 = AtomicU64::new(1);
@@ -40,16 +41,6 @@ pub(crate) struct MirrorView<'a> {
     pub(crate) objective: &'a MirrorObjective,
     pub(crate) col_scales: &'a [number::Rational],
     pub(crate) col_ids: &'a [simplex_model::column::Id],
-    pub(crate) row_ids: &'a [Option<simplex_model::row::Id>],
-}
-
-pub(crate) enum ExtractedView {
-    Unbounded(lp::LpRay),
-    Optimal {
-        safe_dual: Option<exact::Rational>,
-        duals: Vec<exact::Rational>,
-        reduced_costs: Vec<exact::Rational>,
-    },
 }
 
 #[derive(Clone)]
@@ -281,7 +272,7 @@ impl LpSolver {
         }
 
         let mut req = simplex_solve::Request::new(budget)
-            .with_bound(simplex_policy::BoundEvaluationPolicy::Each);
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
         if let Some(ref cutoff) = opts.cutoff {
             let scaled = self.objective.rescale.scale(cutoff.as_number());
             let cutoff_i64 = scaled.ceil_bigint().to_i64();
@@ -299,17 +290,37 @@ impl LpSolver {
 
         match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
-                let mirror = MirrorView {
-                    prime_bounds: &self.prime_bounds,
-                    rows: &self.rows,
-                    objective: &self.objective,
-                    col_scales: &self.col_scales,
-                    col_ids: &self.col_ids,
-                    row_ids: &self.row_ids,
-                };
-                let extracted = extract_from_view(&mirror, &view)?;
+                let has_free_side = self
+                    .prime_bounds
+                    .iter()
+                    .any(|&(lo, hi)| lo.is_none() || hi.is_none());
+                if has_free_side {
+                    let mirror = MirrorView {
+                        prime_bounds: &self.prime_bounds,
+                        rows: &self.rows,
+                        objective: &self.objective,
+                        col_scales: &self.col_scales,
+                        col_ids: &self.col_ids,
+                    };
+                    if let Some(ray) = extract_unbounded_ray_mirror(&mirror, &view) {
+                        return Ok(lp::LpSolution {
+                            status: lp::Status::Unbounded,
+                            stop_reason: Some(outcome::StopReason::Completed),
+                            objective: None,
+                            safe_dual_bound: None,
+                            primals: Vec::new(),
+                            duals: Vec::new(),
+                            reduced_costs: Vec::new(),
+                            basis: Vec::new(),
+                            farkas: None,
+                            ray: Some(ray),
+                            pivots: self.pivots(),
+                            work_units,
+                        });
+                    }
+                }
                 let _ = view;
-                self.finish_optimal(extracted, cancel_atomic)
+                self.finish_optimal(cancel_atomic)
             }
             simplex_solve::Outcome::Infeasible(farkas) => {
                 let (raw_mults, margin) = lp::multiplier_to_rational(farkas);
@@ -850,18 +861,22 @@ impl LpSolver {
 
     fn finish_optimal(
         &mut self,
-        extracted: ExtractedView,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<lp::LpSolution, lp::LpError> {
         let mut polish_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut costs_min = vec![0_i64; self.prime_bounds.len()];
+        for &(slot, coeff) in &self.objective.terms {
+            if let Some(dst) = costs_min.get_mut(slot) {
+                *dst = coeff;
+            }
+        }
         let mirror = MirrorView {
             prime_bounds: &self.prime_bounds,
             rows: &self.rows,
             objective: &self.objective,
             col_scales: &self.col_scales,
             col_ids: &self.col_ids,
-            row_ids: &self.row_ids,
         };
         let polish_ctx = lp::verify::PolishContext {
             target: lp::verify::VerifyTarget {
@@ -869,6 +884,8 @@ impl LpSolver {
                 rows: &self.rows,
                 col_ids: &self.col_ids,
                 row_ids: &self.row_ids,
+                costs_min: &costs_min,
+                need_duals: ve::NeedDuals::Yes,
             },
             mirror: Some(&mirror),
             base_policy: self.policy,
@@ -876,7 +893,6 @@ impl LpSolver {
         let verified = lp::verify::verify_or_polish_optimal(
             &polish_ctx,
             &mut self.session,
-            Some(extracted),
             cancel,
             &mut polish_clock,
         )?;
@@ -884,7 +900,7 @@ impl LpSolver {
             .work_sub_ticks
             .saturating_add(polish_clock.spent_sub_ticks());
 
-        let (scaled_primals, basis_snap, verified_extracted, extra_pivots) = match verified {
+        let (reconstructed, basis_snap, extra_pivots) = match verified {
             lp::verify::VerifiedBasis::Unbounded { ray, extra_pivots } => {
                 self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
                 return Ok(lp::LpSolution {
@@ -903,34 +919,87 @@ impl LpSolver {
                 });
             }
             lp::verify::VerifiedBasis::Optimal {
-                scaled_primals,
+                reconstructed,
                 basis_snap,
-                extracted,
                 extra_pivots,
-            } => (scaled_primals, basis_snap, extracted, extra_pivots),
+            } => (reconstructed, basis_snap, extra_pivots),
         };
         self.pivots_offset = self.pivots_offset.saturating_add(extra_pivots);
 
-        let (safe_dual, duals, reduced_costs) = match verified_extracted {
-            Some(ExtractedView::Optimal {
-                safe_dual,
-                duals,
-                reduced_costs,
-            }) => (safe_dual, duals, reduced_costs),
-            _ => (None, Vec::new(), Vec::new()),
+        let (scaled_primals, scaled_obj) = match reconstructed.primal {
+            ve::PrimalCheck::Exact {
+                scaled_primals,
+                objective_min,
+            } => (scaled_primals, objective_min),
+            ve::PrimalCheck::Scaled {
+                primal_nums,
+                objective_min_num,
+                common_den,
+            } => {
+                let obj = ve::rational_from_owned_big_pair(objective_min_num, &common_den);
+                let primals = primal_nums
+                    .into_iter()
+                    .map(|n| ve::rational_from_owned_big_pair(n, &common_den))
+                    .collect();
+                (primals, obj)
+            }
+        };
+
+        let sign = match self.objective.sense {
+            model::Sense::Minimize => number::Rational::one(),
+            model::Sense::Maximize => number::Rational::from(-1_i128),
+        };
+        let sigma = self.objective.rescale.sigma();
+        let scale_dual_val = |val: number::Rational, scale_factor: &number::Rational| {
+            if val.is_zero() {
+                return exact::Rational::ZERO;
+            }
+            let signed_scale = &sign * scale_factor;
+            let ratio = signed_scale
+                .checked_div(sigma)
+                .unwrap_or_else(number::Rational::zero);
+            match ratio.as_i128() {
+                Some(1) => exact::Rational::from_number(val),
+                Some(-1) => exact::Rational::from_number(val.negated()),
+                _ => exact::Rational::from_number(val) * exact::Rational::from_number(ratio),
+            }
+        };
+        let duals = if reconstructed.duals_min.is_empty() {
+            Vec::new()
+        } else {
+            reconstructed
+                .duals_min
+                .into_iter()
+                .zip(&self.rows)
+                .map(|(y, row)| scale_dual_val(y, &row.scale))
+                .collect()
+        };
+        let reduced_costs = if reconstructed.reduced_costs_min.is_empty() {
+            Vec::new()
+        } else {
+            reconstructed
+                .reduced_costs_min
+                .into_iter()
+                .zip(&self.col_scales)
+                .map(|(rc, cs)| scale_dual_val(rc, cs))
+                .collect()
         };
 
         let unscaled_primals: Vec<exact::Rational> = scaled_primals
-            .iter()
+            .into_iter()
             .zip(&self.col_scales)
             .map(|(x_s, cs)| {
-                let ratio = x_s.checked_div(cs).unwrap_or_else(number::Rational::zero);
-                exact::Rational::from_number(ratio)
+                if cs.as_i128() == Some(1) {
+                    exact::Rational::from_number(x_s)
+                } else {
+                    let ratio = x_s.checked_div(cs).unwrap_or_else(number::Rational::zero);
+                    exact::Rational::from_number(ratio)
+                }
             })
             .collect();
 
-        let scaled_obj = self.compute_scaled_objective(&scaled_primals);
         let orig_obj = exact::Rational::from_number(self.objective.rescale.unscale(&scaled_obj));
+        let safe_dual = Some(orig_obj.clone());
 
         let mut basis = Vec::with_capacity(self.num_vars());
         for &sid in &self.col_ids {
@@ -957,106 +1026,9 @@ impl LpSolver {
         })
     }
 
-    fn compute_scaled_objective(&self, scaled_primals: &[number::Rational]) -> number::Rational {
-        let mut total = number::Rational::from(0_i128);
-        for &(c_idx, coeff) in &self.objective.terms {
-            if let Some(x) = scaled_primals.get(c_idx) {
-                total = total + number::Rational::from(i128::from(coeff)) * x;
-            }
-        }
-
-        total
-    }
-
     fn find_user_row(&self, rid: simplex_model::row::Id) -> Option<usize> {
         self.row_ids.iter().position(|opt| *opt == Some(rid))
     }
-}
-
-pub(crate) fn extract_from_view(
-    mirror: &MirrorView<'_>,
-    view: &simplex_solve::solution::View<'_>,
-) -> Result<ExtractedView, lp::LpError> {
-    let safe_opt = view.safe().map_err(|e| lp::LpError::Simplex {
-        detail: e.to_string(),
-    })?;
-
-    let has_free_side = mirror
-        .prime_bounds
-        .iter()
-        .any(|&(lo, hi)| lo.is_none() || hi.is_none());
-    if has_free_side
-        && safe_opt.is_none()
-        && let Some(ray) = extract_unbounded_ray_mirror(mirror, view)
-    {
-        return Ok(ExtractedView::Unbounded(ray));
-    }
-
-    let safe_dual = safe_opt.map(|sb| {
-        exact::Rational::from_number(
-            mirror
-                .objective
-                .rescale
-                .unscale(&number::Rational::from_value(sb.value())),
-        )
-    });
-
-    let sign = match mirror.objective.sense {
-        model::Sense::Minimize => number::Rational::one(),
-        model::Sense::Maximize => number::Rational::from(-1_i128),
-    };
-    let sigma = mirror.objective.rescale.sigma();
-
-    let mut duals = vec![exact::Rational::ZERO; mirror.rows.len()];
-    if let Ok(Some((_, mults))) = view.safe_multipliers() {
-        for &(rid, m) in mults.iter() {
-            if let Some(user_slot) = mirror.row_ids.iter().position(|opt| *opt == Some(rid)) {
-                let row_scale = mirror
-                    .rows
-                    .get(user_slot)
-                    .map(|r| r.scale.clone())
-                    .unwrap_or_else(number::Rational::one);
-                let raw_y = lp::dyadic_parts_to_rational(m.numerator(), m.exponent());
-                let signed_row = &sign * &row_scale;
-                let ratio = signed_row
-                    .checked_div(sigma)
-                    .unwrap_or_else(number::Rational::zero);
-                let factor = exact::Rational::from_number(ratio);
-                if let Some(dst) = duals.get_mut(user_slot) {
-                    *dst = raw_y * factor;
-                }
-            }
-        }
-    }
-
-    let mut reduced_costs = Vec::with_capacity(mirror.prime_bounds.len());
-    for (idx, &sid) in mirror.col_ids.iter().enumerate() {
-        let cs = mirror
-            .col_scales
-            .get(idx)
-            .ok_or(lp::LpError::UnknownVar(lp::Var::from_slot(
-                u32::try_from(idx).unwrap_or(u32::MAX),
-            )))?;
-        let rc_val = match view.safe_reduced_cost(sid) {
-            Ok(Some(rc)) => {
-                let d = exact::Rational::from_number(number::Rational::from_value(rc.value()));
-                let signed_cs = &sign * cs;
-                let ratio = signed_cs
-                    .checked_div(sigma)
-                    .unwrap_or_else(number::Rational::zero);
-                let factor = exact::Rational::from_number(ratio);
-                d * factor
-            }
-            _ => exact::Rational::ZERO,
-        };
-        reduced_costs.push(rc_val);
-    }
-
-    Ok(ExtractedView::Optimal {
-        safe_dual,
-        duals,
-        reduced_costs,
-    })
 }
 
 pub(crate) fn extract_unbounded_ray_mirror(

@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::{One as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 
-use milp_core::{clock, raw, scale};
-use milp_exact::{number, rational as exact_rational};
+use milp_core::{clock, domain, raw, scale};
+use milp_exact::number;
 use milp_simplex::{
     model as simplex_model, policy as simplex_policy, presolve as simplex_presolve,
     session as simplex_session, solve as simplex_solve,
 };
 
+use crate::lp::verify_exact as ve;
 use crate::{exact, lp, model, outcome};
 
 /// Outcome of attempting an exact presolved solve before direct unpresolved fallback.
@@ -94,12 +94,22 @@ pub(crate) fn try_solve_presolved(
     }
 
     if presolved.model().columns() == 0 && presolved.model().rows() == 0 {
-        let Some(scaled_primals) = postsolve_and_verify(input, presolved.stack(), &[], &[]) else {
+        let one = BigInt::one();
+        let zero = BigInt::zero();
+        let Some((scaled_obj, scaled_primals)) =
+            postsolve_and_verify(input, presolved.stack(), &[], &zero, &one)
+        else {
             return Ok(PresolvedRun::Fallback { extra_pivots: 0 });
         };
         let work_units = clock::DetClock::sub_ticks_to_work_units(work_clock.spent_sub_ticks());
         return Ok(done_run(
-            build_presolved_optimal_solution(input, &scaled_primals, prior_pivots, work_units),
+            build_presolved_optimal_solution(
+                input,
+                &scaled_obj,
+                &scaled_primals,
+                prior_pivots,
+                work_units,
+            ),
             0,
         ));
     }
@@ -229,7 +239,7 @@ pub(crate) fn try_solve_presolved(
                 .iter()
                 .any(|&(lo, hi)| lo.is_none() || hi.is_none());
             let mut found_unbounded_ray = false;
-            if has_free_side && view.safe().ok().flatten().is_none() {
+            if has_free_side {
                 let red_col_scales = vec![number::Rational::one(); red_bounds.len()];
                 let red_obj_terms: Vec<(usize, i64)> = red_costs
                     .iter()
@@ -252,7 +262,6 @@ pub(crate) fn try_solve_presolved(
                     objective: &red_objective,
                     col_scales: &red_col_scales,
                     col_ids: &red_col_ids,
-                    row_ids: &red_row_ids,
                 };
                 found_unbounded_ray =
                     lp::session::extract_unbounded_ray_mirror(&red_mirror, &view).is_some();
@@ -271,35 +280,51 @@ pub(crate) fn try_solve_presolved(
                     rows: &red_rows,
                     col_ids: &red_col_ids,
                     row_ids: &red_row_ids,
+                    costs_min: &red_costs,
+                    need_duals: ve::NeedDuals::ScaledOnly,
                 },
                 mirror: None,
                 base_policy: red_policy,
             };
-            let verified = match lp::verify::verify_or_polish_optimal(
-                &polish_ctx,
-                &mut red_sess,
-                None,
-                cancel,
-                work_clock,
-            ) {
-                Ok(lp::verify::VerifiedBasis::Optimal {
-                    scaled_primals,
-                    extra_pivots,
-                    ..
-                }) => {
-                    red_pivots = red_pivots.saturating_add(extra_pivots);
-                    scaled_primals
-                }
-                _ => {
-                    return Ok(PresolvedRun::Fallback {
-                        extra_pivots: red_pivots,
-                    });
-                }
-            };
+            let (red_primal_nums, red_obj_num, common_den) =
+                match lp::verify::verify_or_polish_optimal(
+                    &polish_ctx,
+                    &mut red_sess,
+                    cancel,
+                    work_clock,
+                ) {
+                    Ok(lp::verify::VerifiedBasis::Optimal {
+                        reconstructed,
+                        extra_pivots,
+                        ..
+                    }) => {
+                        let ve::PrimalCheck::Scaled {
+                            primal_nums,
+                            objective_min_num,
+                            common_den,
+                        } = reconstructed.primal
+                        else {
+                            return Ok(PresolvedRun::Fallback {
+                                extra_pivots: red_pivots,
+                            });
+                        };
+                        red_pivots = red_pivots.saturating_add(extra_pivots);
+                        (primal_nums, objective_min_num, common_den)
+                    }
+                    _ => {
+                        return Ok(PresolvedRun::Fallback {
+                            extra_pivots: red_pivots,
+                        });
+                    }
+                };
 
-            let Some(orig_scaled_primals) =
-                postsolve_and_verify(input, presolved.stack(), &red_costs, &verified)
-            else {
+            let Some((orig_scaled_obj, orig_scaled_primals)) = postsolve_and_verify(
+                input,
+                presolved.stack(),
+                &red_primal_nums,
+                &red_obj_num,
+                &common_den,
+            ) else {
                 return Ok(PresolvedRun::Fallback {
                     extra_pivots: red_pivots,
                 });
@@ -308,6 +333,7 @@ pub(crate) fn try_solve_presolved(
             Ok(done_run(
                 build_presolved_optimal_solution(
                     input,
+                    &orig_scaled_obj,
                     &orig_scaled_primals,
                     prior_pivots.saturating_add(red_pivots),
                     work_units,
@@ -323,6 +349,7 @@ pub(crate) fn try_solve_presolved(
 
 fn build_presolved_optimal_solution(
     input: &PresolveInput<'_>,
+    scaled_obj: &number::Rational,
     scaled_primals: &[number::Rational],
     total_pivots: u64,
     work_units: u64,
@@ -331,18 +358,16 @@ fn build_presolved_optimal_solution(
         .iter()
         .zip(input.col_scales)
         .map(|(x_s, cs)| {
-            let ratio = x_s.checked_div(cs).unwrap_or_else(number::Rational::zero);
-            exact::Rational::from_number(ratio)
+            if cs.as_i128() == Some(1) {
+                exact::Rational::from_number(x_s.clone())
+            } else {
+                let ratio = x_s.checked_div(cs).unwrap_or_else(number::Rational::zero);
+                exact::Rational::from_number(ratio)
+            }
         })
         .collect();
 
-    let mut scaled_obj = number::Rational::zero();
-    for &(c_idx, coeff) in &input.objective.terms {
-        if let Some(x) = scaled_primals.get(c_idx) {
-            scaled_obj = scaled_obj + number::Rational::from(i128::from(coeff)) * x;
-        }
-    }
-    let orig_obj = exact::Rational::from_number(input.objective.rescale.unscale(&scaled_obj));
+    let orig_obj = exact::Rational::from_number(input.objective.rescale.unscale(scaled_obj));
 
     lp::LpSolution::optimal_primals_only(orig_obj, unscaled_primals, total_pivots, work_units)
 }
@@ -350,42 +375,31 @@ fn build_presolved_optimal_solution(
 fn postsolve_and_verify(
     input: &PresolveInput<'_>,
     stack: &simplex_presolve::PostsolveStack,
-    red_costs: &[i64],
-    red_primals: &[number::Rational],
-) -> Option<Vec<number::Rational>> {
+    red_primal_nums: &[BigInt],
+    red_obj_num: &BigInt,
+    common_den: &BigInt,
+) -> Option<(number::Rational, Vec<number::Rational>)> {
+    if !common_den.is_positive() {
+        return None;
+    }
     let n_orig = usize::try_from(stack.orig_columns()).ok()?;
-    if input.prime_bounds.len() != n_orig || red_costs.len() != red_primals.len() {
+    if input.prime_bounds.len() != n_orig {
         return None;
     }
     let expected_red = stack.col_map().iter().filter(|m| m.is_some()).count();
-    if red_primals.len() != expected_red {
+    if red_primal_nums.len() != expected_red {
         return None;
     }
 
-    let red_big: Vec<BigRational> = red_primals
-        .iter()
-        .map(number::Rational::to_big_rational)
-        .collect();
-    let mut red_obj_rat = BigRational::zero();
-    for (&cost, val) in red_costs.iter().zip(&red_big) {
-        if cost != 0 && !val.is_zero() {
-            red_obj_rat += val * BigInt::from(cost);
-        }
-    }
-    let mut common_den = exact_rational::Rational::common_denom(red_big.iter());
-    if common_den.is_zero() {
-        return None;
-    }
-    let red_obj_num = exact_rational::Rational::scale_to(&red_obj_rat, &common_den);
-
+    let mut common_den = common_den.clone();
     let mut primals = vec![BigInt::zero(); n_orig];
     for (orig_slot, mapped) in stack.col_map().iter().enumerate() {
         if let Some(red_col) = mapped
             && let Ok(red_slot) = usize::try_from(red_col.get())
-            && let Some(val_big) = red_big.get(red_slot)
+            && let Some(val) = red_primal_nums.get(red_slot)
             && let Some(dst) = primals.get_mut(orig_slot)
         {
-            *dst = exact_rational::Rational::scale_to(val_big, &common_den);
+            *dst = val.clone();
         }
     }
 
@@ -506,11 +520,15 @@ fn postsolve_and_verify(
         }
     }
 
+    if !verify_orig_primals_fast(input.prime_bounds, input.rows, &primals, &common_den) {
+        return None;
+    }
+
     let mut orig_obj_num = BigInt::zero();
     for &(c_idx, cost) in &input.objective.terms {
         let val = primals.get(c_idx)?;
         if cost != 0 && !val.is_zero() {
-            orig_obj_num += val * BigInt::from(cost);
+            orig_obj_num += val * cost;
         }
     }
     let expected = red_obj_num * obj_scale * BigInt::from(stack.objective_gcd())
@@ -519,14 +537,123 @@ fn postsolve_and_verify(
         return None;
     }
 
+    let scaled_obj = ve::rational_from_owned_big_pair(orig_obj_num, &common_den);
     let scaled_primals = primals
         .into_iter()
-        .map(|num| number::Rational::from_bigint_parts(num, common_den.clone()).ok())
-        .collect::<Option<Vec<_>>>()?;
+        .map(|num| ve::rational_from_owned_big_pair(num, &common_den))
+        .collect();
 
-    if !lp::verify::verify_scaled_primals(input.prime_bounds, input.rows, &scaled_primals) {
-        return None;
+    Some((scaled_obj, scaled_primals))
+}
+
+fn verify_orig_primals_fast(
+    prime_bounds: &[(Option<i64>, Option<i64>)],
+    rows: &[lp::session::MirrorRow],
+    primals: &[BigInt],
+    common_den: &BigInt,
+) -> bool {
+    if let Some(den_i128) = common_den.to_i128()
+        && let Some(p_i128) = primals
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(ok) = verify_orig_primals_i128(prime_bounds, rows, &p_i128, den_i128)
+    {
+        return ok;
     }
 
-    Some(scaled_primals)
+    verify_orig_primals_big(prime_bounds, rows, primals, common_den)
+}
+
+fn verify_orig_primals_i128(
+    prime_bounds: &[(Option<i64>, Option<i64>)],
+    rows: &[lp::session::MirrorRow],
+    primals: &[i128],
+    den: i128,
+) -> Option<bool> {
+    for (&(lo, hi), &x) in prime_bounds.iter().zip(primals) {
+        if let Some(l) = lo
+            && x < i128::from(l).checked_mul(den)?
+        {
+            return Some(false);
+        }
+        if let Some(u) = hi
+            && x > i128::from(u).checked_mul(den)?
+        {
+            return Some(false);
+        }
+    }
+
+    for row in rows {
+        let Some(range) = row.range else {
+            continue;
+        };
+        let mut act = 0_i128;
+        for &(c_idx, coeff) in &row.terms {
+            let x = *primals.get(c_idx)?;
+            if coeff != 0 && x != 0 {
+                act = act.checked_add(x.checked_mul(i128::from(coeff))?)?;
+            }
+        }
+        let ok = match range {
+            domain::Range::Equal(v) => act == i128::from(v).checked_mul(den)?,
+            domain::Range::AtLeast(v) => act >= i128::from(v).checked_mul(den)?,
+            domain::Range::AtMost(v) => act <= i128::from(v).checked_mul(den)?,
+            domain::Range::Between(b) => {
+                act >= i128::from(b.lower()).checked_mul(den)?
+                    && act <= i128::from(b.upper()).checked_mul(den)?
+            }
+        };
+        if !ok {
+            return Some(false);
+        }
+    }
+
+    Some(true)
+}
+
+fn verify_orig_primals_big(
+    prime_bounds: &[(Option<i64>, Option<i64>)],
+    rows: &[lp::session::MirrorRow],
+    primals: &[BigInt],
+    den: &BigInt,
+) -> bool {
+    for (&(lo, hi), x) in prime_bounds.iter().zip(primals) {
+        if let Some(l) = lo
+            && *x < den * l
+        {
+            return false;
+        }
+        if let Some(u) = hi
+            && *x > den * u
+        {
+            return false;
+        }
+    }
+
+    for row in rows {
+        let Some(range) = row.range else {
+            continue;
+        };
+        let mut act = BigInt::zero();
+        for &(c_idx, coeff) in &row.terms {
+            let Some(x) = primals.get(c_idx) else {
+                return false;
+            };
+            if coeff != 0 && !x.is_zero() {
+                act += x * coeff;
+            }
+        }
+        let ok = match range {
+            domain::Range::Equal(v) => act == den * v,
+            domain::Range::AtLeast(v) => act >= den * v,
+            domain::Range::AtMost(v) => act <= den * v,
+            domain::Range::Between(b) => act >= den * b.lower() && act <= den * b.upper(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+
+    true
 }

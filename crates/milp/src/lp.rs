@@ -10,6 +10,7 @@ mod build;
 mod presolve;
 mod session;
 mod verify;
+mod verify_exact;
 
 use std::collections::BTreeMap;
 use std::ops::{Add, Index, Mul, Neg, Sub};
