@@ -1,0 +1,507 @@
+//! Linear, Chvátal-Gomory rounded, and disjunctive split VIPR derivation rules for cutting
+//! planes.
+
+use std::collections::BTreeMap;
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed as _, Zero as _};
+
+use milp_core::domain;
+use milp_core::problem::{column, constraint};
+
+use crate::cert::{self, basis, derive};
+use crate::cuts::cut;
+
+pub(crate) struct LinearCutSpec<'a> {
+    pub(crate) origin_id: Option<constraint::Id>,
+    pub(crate) cut_terms: &'a [(column::Id, i64)],
+    pub(crate) cut_upper: i64,
+    pub(crate) rounded: bool,
+    pub(crate) divisor: i128,
+    pub(crate) rows: &'a [(cut::RowPremise, i128)],
+}
+
+pub(crate) fn derive_linear_or_rounded_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
+    basis: &basis::ProblemBasis,
+    active: &B,
+    spec: &LinearCutSpec<'_>,
+    sink: &mut S,
+) -> Result<S::Ref, cert::ViprError> {
+    if spec.divisor <= 0 || spec.cut_terms.is_empty() {
+        return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+    }
+
+    let mut base_terms: BTreeMap<usize, BigRational> = BTreeMap::new();
+    let mut base_row_refs: BTreeMap<u32, BigRational> = BTreeMap::new();
+    let mut base_rhs = BigRational::zero();
+
+    for (rp, weight) in spec.rows {
+        if *weight == 0 {
+            continue;
+        }
+        if *weight < 0 {
+            return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+        }
+        match *rp {
+            cut::RowPremise::Problem {
+                constraint,
+                side,
+                divisor: row_div,
+                ..
+            } => {
+                if row_div <= 0 {
+                    return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+                }
+                let raw_mult = BigRational::from_integer(BigInt::from(*weight))
+                    / BigRational::from_integer(BigInt::from(row_div));
+                let signed = match side {
+                    domain::Side::Upper => raw_mult,
+                    domain::Side::Lower => -raw_mult,
+                };
+                let (step, axiom_rhs) = basis.pick_row_axiom_for_side(constraint.slot(), side)?;
+                let con = basis
+                    .vipr_problem()
+                    .constraints()
+                    .get(step.index())
+                    .ok_or(cert::ViprError::UnknownReference)?;
+                let Some(terms) = con.terms() else {
+                    return Err(cert::ViprError::UnknownReference);
+                };
+                let r_entry = base_row_refs
+                    .entry(step.get())
+                    .or_insert_with(BigRational::zero);
+                *r_entry += &signed;
+                base_rhs += &signed * axiom_rhs;
+                for (col_slot, coeff) in terms {
+                    let c_entry = base_terms
+                        .entry(*col_slot)
+                        .or_insert_with(BigRational::zero);
+                    *c_entry += &signed * coeff;
+                }
+            }
+            cut::RowPremise::Cut { .. } => {
+                return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+            }
+        }
+    }
+
+    let div_rat = BigRational::from_integer(BigInt::from(spec.divisor));
+    let mut target_by_col: BTreeMap<usize, BigRational> = BTreeMap::new();
+    let mut final_terms: Vec<(usize, BigRational)> = Vec::with_capacity(spec.cut_terms.len());
+    for &(col, coeff) in spec.cut_terms {
+        let rat = BigRational::from_integer(BigInt::from(coeff));
+        if !rat.is_zero() {
+            target_by_col.insert(col.slot(), rat.clone());
+            final_terms.push((col.slot(), rat));
+        }
+    }
+
+    let mut all_cols: BTreeMap<usize, ()> = BTreeMap::new();
+    for &c in base_terms.keys() {
+        all_cols.insert(c, ());
+    }
+    for &c in target_by_col.keys() {
+        all_cols.insert(c, ());
+    }
+
+    let mut ref_terms: Vec<(S::Ref, BigRational)> = base_row_refs
+        .into_iter()
+        .filter(|(_, m)| !m.is_zero())
+        .map(|(idx, m)| (S::global_ref(basis::ProofStepId::new(idx)), m / &div_rat))
+        .collect();
+    let mut rhs_acc = base_rhs / &div_rat;
+
+    for col_slot in all_cols.into_keys() {
+        let base_c = base_terms
+            .get(&col_slot)
+            .cloned()
+            .unwrap_or_else(BigRational::zero);
+        let targ_c = target_by_col
+            .get(&col_slot)
+            .cloned()
+            .unwrap_or_else(BigRational::zero);
+        let scaled_delta = (&targ_c * &div_rat) - base_c;
+        if scaled_delta.is_zero() {
+            continue;
+        }
+        let mult = scaled_delta / &div_rat;
+        let (b_ref, b_val) = if mult.is_positive() {
+            active
+                .upper_bound(col_slot)
+                .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?
+        } else {
+            active
+                .lower_bound(col_slot)
+                .ok_or(cert::ViprError::MissingBoundAxiom { col: col_slot })?
+        };
+        rhs_acc += &mult * b_val;
+        ref_terms.push((b_ref, mult));
+    }
+
+    let cut_upper_rat = BigRational::from_integer(BigInt::from(spec.cut_upper));
+    if spec.rounded || spec.divisor > 1 {
+        let integer_cols = derive::integer_col_set(basis);
+        let all_int_coeffs = final_terms
+            .iter()
+            .all(|(col, val)| integer_cols.get(*col).copied().unwrap_or(false) && val.is_integer());
+        if !all_int_coeffs {
+            return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+        }
+        let rounded_rhs = rhs_acc.floor();
+        if rounded_rhs > cut_upper_rat {
+            return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+        }
+        let c_spec = basis::ViprConstraintSpec::new(
+            basis::ViprSense::AtMost,
+            rounded_rhs,
+            Some(final_terms),
+        );
+        sink.push_rounded(c_spec, ref_terms)
+    } else {
+        if rhs_acc > cut_upper_rat {
+            return Err(cert::ViprError::UnsupportedCutProof(spec.origin_id));
+        }
+        let c_spec =
+            basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, rhs_acc, Some(final_terms));
+        sink.push_linear(c_spec, ref_terms)
+    }
+}
+
+pub(crate) fn derive_split_cut<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
+    basis: &basis::ProblemBasis,
+    active: &B,
+    origin_id: Option<constraint::Id>,
+    disjunction: &[(column::Id, i128)],
+    floor: i128,
+    arms: &[cut::SplitArm; 2],
+    sink: &mut S,
+) -> Result<S::Ref, cert::ViprError> {
+    if disjunction.is_empty() {
+        return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+    }
+
+    let integer_cols = derive::integer_col_set(basis);
+    let mut split_terms = Vec::with_capacity(disjunction.len());
+    for &(col, coeff) in disjunction {
+        if coeff == 0 {
+            continue;
+        }
+        if !integer_cols.get(col.slot()).copied().unwrap_or(false) {
+            return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+        }
+        split_terms.push((col.slot(), BigRational::from_integer(BigInt::from(coeff))));
+    }
+    if split_terms.is_empty() {
+        return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+    }
+
+    let floor_rat = BigRational::from_integer(BigInt::from(floor));
+    let ceil_rat = BigRational::from_integer(BigInt::from(floor.saturating_add(1)));
+
+    let arm0_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
+        basis::ViprSense::AtMost,
+        floor_rat.clone(),
+        Some(split_terms.clone()),
+    ))?;
+    let arm1_asm = sink.push_assumption(basis::ViprConstraintSpec::new(
+        basis::ViprSense::AtLeast,
+        ceil_rat.clone(),
+        Some(split_terms.clone()),
+    ))?;
+
+    let arm0_ctx = SplitArmInput {
+        origin_id,
+        arm: &arms[0],
+        split_terms: &split_terms,
+        asm_rhs: &floor_rat,
+        asm_ref: &arm0_asm,
+        asm_side: domain::Side::Upper,
+    };
+    let arm0 = combine_split_arm::<S, B>(basis, active, &arm0_ctx)?;
+
+    let arm1_ctx = SplitArmInput {
+        origin_id,
+        arm: &arms[1],
+        split_terms: &split_terms,
+        asm_rhs: &ceil_rat,
+        asm_ref: &arm1_asm,
+        asm_side: domain::Side::Lower,
+    };
+    let arm1 = combine_split_arm::<S, B>(basis, active, &arm1_ctx)?;
+
+    if arm0.terms != arm1.terms {
+        return Err(cert::ViprError::UnsupportedCutProof(origin_id));
+    }
+
+    let arm0_derived = sink.push_linear(
+        basis::ViprConstraintSpec::new(
+            basis::ViprSense::AtMost,
+            arm0.rhs.clone(),
+            Some(arm0.terms.clone()),
+        ),
+        arm0.refs,
+    )?;
+    let arm1_derived = sink.push_linear(
+        basis::ViprConstraintSpec::new(
+            basis::ViprSense::AtMost,
+            arm1.rhs.clone(),
+            Some(arm1.terms.clone()),
+        ),
+        arm1.refs,
+    )?;
+
+    let final_rhs = arm0.rhs.max(arm1.rhs);
+    sink.push_unsplit(
+        basis::ViprConstraintSpec::new(basis::ViprSense::AtMost, final_rhs, Some(arm0.terms)),
+        arm0_derived,
+        arm0_asm,
+        arm1_derived,
+        arm1_asm,
+    )
+}
+
+struct SplitArmInput<'a, R> {
+    origin_id: Option<constraint::Id>,
+    arm: &'a cut::SplitArm,
+    split_terms: &'a [(usize, BigRational)],
+    asm_rhs: &'a BigRational,
+    asm_ref: &'a R,
+    asm_side: domain::Side,
+}
+
+struct CombinedArm<R> {
+    terms: Vec<(usize, BigRational)>,
+    refs: Vec<(R, BigRational)>,
+    rhs: BigRational,
+}
+
+fn combine_split_arm<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
+    basis: &basis::ProblemBasis,
+    active: &B,
+    input: &SplitArmInput<'_, S::Ref>,
+) -> Result<CombinedArm<S::Ref>, cert::ViprError> {
+    if input.arm.divisor <= 0 {
+        return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
+    }
+
+    let div_rat = BigRational::from_integer(BigInt::from(input.arm.divisor));
+    let mut acc = CutCombinationAcc::<S::Ref>::new();
+    let mut asm_net = BigRational::zero();
+
+    for (premise, weight) in &input.arm.premises {
+        if *weight == 0 {
+            continue;
+        }
+        if *weight < 0 {
+            return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
+        }
+        let mag = BigRational::from_integer(BigInt::from(*weight)) / &div_rat;
+        match *premise {
+            cut::SplitPremise::Assumed => {
+                let signed = match input.asm_side {
+                    domain::Side::Upper => mag,
+                    domain::Side::Lower => -mag,
+                };
+                asm_net += &signed;
+                for (col_slot, coeff) in input.split_terms {
+                    acc.add_term(*col_slot, &signed * coeff);
+                }
+                acc.rhs += &signed * input.asm_rhs;
+            }
+            cut::SplitPremise::Row(cut::RowPremise::Problem {
+                constraint,
+                side,
+                divisor: row_div,
+                ..
+            }) => {
+                if row_div <= 0 {
+                    return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
+                }
+                let r_mult = mag / BigRational::from_integer(BigInt::from(row_div));
+                let signed = match side {
+                    domain::Side::Upper => r_mult,
+                    domain::Side::Lower => -r_mult,
+                };
+                acc.add_problem_row(basis, constraint, side, signed)?;
+            }
+            cut::SplitPremise::Row(cut::RowPremise::Cut { .. }) => {
+                return Err(cert::ViprError::UnsupportedCutProof(input.origin_id));
+            }
+            cut::SplitPremise::Column(cp) => {
+                acc.add_column_premise(basis, active, cp, mag)?;
+            }
+        }
+    }
+
+    let mut out = acc.finish::<S>();
+    if !asm_net.is_zero() {
+        out.refs.push((input.asm_ref.clone(), asm_net));
+    }
+
+    Ok(out)
+}
+
+#[derive(Default)]
+struct CutCombinationAcc<R> {
+    col_terms: BTreeMap<usize, BigRational>,
+    global_refs: BTreeMap<u32, BigRational>,
+    table_refs: Vec<(R, BigRational)>,
+    rhs: BigRational,
+}
+
+impl<R: Clone> CutCombinationAcc<R> {
+    fn new() -> Self {
+        Self {
+            col_terms: BTreeMap::new(),
+            global_refs: BTreeMap::new(),
+            table_refs: Vec::new(),
+            rhs: BigRational::zero(),
+        }
+    }
+
+    fn add_term(&mut self, col_slot: usize, delta: BigRational) {
+        if delta.is_zero() {
+            return;
+        }
+        let entry = self
+            .col_terms
+            .entry(col_slot)
+            .or_insert_with(BigRational::zero);
+        *entry += delta;
+    }
+
+    fn add_problem_row(
+        &mut self,
+        basis: &basis::ProblemBasis,
+        cid: constraint::Id,
+        side: domain::Side,
+        signed_mult: BigRational,
+    ) -> Result<(), cert::ViprError> {
+        let (step, axiom_rhs) = basis.pick_row_axiom_for_side(cid.slot(), side)?;
+        let line_idx = step.index();
+        let con = basis
+            .vipr_problem()
+            .constraints()
+            .get(line_idx)
+            .ok_or(cert::ViprError::UnknownReference)?;
+        let Some(terms) = con.terms() else {
+            return Err(cert::ViprError::UnknownReference);
+        };
+        let r_entry = self
+            .global_refs
+            .entry(step.get())
+            .or_insert_with(BigRational::zero);
+        *r_entry += &signed_mult;
+        self.rhs += &signed_mult * axiom_rhs;
+        for (col_slot, coeff) in terms {
+            self.add_term(*col_slot, &signed_mult * coeff);
+        }
+
+        Ok(())
+    }
+
+    fn add_column_premise<B: basis::BoundTable<R>>(
+        &mut self,
+        basis: &basis::ProblemBasis,
+        active: &B,
+        cp: cut::ColumnPremise,
+        pos_weight: BigRational,
+    ) -> Result<(), cert::ViprError> {
+        let col_slot = cp.column.slot();
+        let wanted = BigRational::from_integer(BigInt::from(cp.value));
+
+        let (signed, val, step_ref) = match cp.side {
+            domain::Side::Upper => {
+                if let Some((b_ref, b_val)) = active.upper_bound(col_slot)
+                    && *b_val == wanted
+                {
+                    (pos_weight, b_val.clone(), BoundRefKind::Table(b_ref))
+                } else if let Some(global) = basis
+                    .axioms
+                    .col_upper
+                    .get(col_slot)
+                    .and_then(|o| o.as_ref())
+                    && global.value == wanted
+                {
+                    (
+                        pos_weight,
+                        global.value.clone(),
+                        BoundRefKind::Global(global.step),
+                    )
+                } else if let Some((b_ref, b_val)) = active.upper_bound(col_slot) {
+                    (pos_weight, b_val.clone(), BoundRefKind::Table(b_ref))
+                } else {
+                    return Err(cert::ViprError::MissingBoundAxiom { col: col_slot });
+                }
+            }
+            domain::Side::Lower => {
+                let neg = -pos_weight;
+                if let Some((b_ref, b_val)) = active.lower_bound(col_slot)
+                    && *b_val == wanted
+                {
+                    (neg, b_val.clone(), BoundRefKind::Table(b_ref))
+                } else if let Some(global) = basis
+                    .axioms
+                    .col_lower
+                    .get(col_slot)
+                    .and_then(|o| o.as_ref())
+                    && global.value == wanted
+                {
+                    (neg, global.value.clone(), BoundRefKind::Global(global.step))
+                } else if let Some((b_ref, b_val)) = active.lower_bound(col_slot) {
+                    (neg, b_val.clone(), BoundRefKind::Table(b_ref))
+                } else {
+                    return Err(cert::ViprError::MissingBoundAxiom { col: col_slot });
+                }
+            }
+        };
+
+        self.add_term(col_slot, signed.clone());
+        self.rhs += &signed * val;
+        match step_ref {
+            BoundRefKind::Global(id) => {
+                let entry = self
+                    .global_refs
+                    .entry(id.get())
+                    .or_insert_with(BigRational::zero);
+                *entry += signed;
+            }
+            BoundRefKind::Table(r) => {
+                self.table_refs.push((r, signed));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn finish<S: basis::ProofSink<Ref = R>>(self) -> CombinedArm<R> {
+        let terms = self
+            .col_terms
+            .into_iter()
+            .filter(|(_, v)| !v.is_zero())
+            .collect();
+        let mut refs: Vec<(R, BigRational)> = self
+            .global_refs
+            .into_iter()
+            .filter(|(_, m)| !m.is_zero())
+            .map(|(idx, m)| (S::global_ref(basis::ProofStepId::new(idx)), m))
+            .collect();
+        for (r, m) in self.table_refs {
+            if !m.is_zero() {
+                refs.push((r, m));
+            }
+        }
+
+        CombinedArm {
+            terms,
+            refs,
+            rhs: self.rhs,
+        }
+    }
+}
+
+enum BoundRefKind<R> {
+    Global(basis::ProofStepId),
+    Table(R),
+}

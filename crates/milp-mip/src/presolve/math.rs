@@ -1,0 +1,765 @@
+//! Exact `i128` row arithmetic, activity spans, implied bounds, GCD scaling, and coefficient tightening.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
+//!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
+//!   Journal on Computing 32(2):473-506.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
+//!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
+
+use milp_core::{domain, problem};
+
+/// Side boundedness tracking open lower/upper infinity counts on columns and spans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Open {
+    /// Column lower bound is free (infinite `-oo`).
+    pub lower_open: bool,
+    /// Column upper bound is free (infinite `+oo`).
+    pub upper_open: bool,
+}
+
+impl Open {
+    /// Returns both lower and upper endpoints bounded finitely.
+    #[must_use]
+    pub const fn both_bounded(self) -> bool {
+        !self.lower_open && !self.upper_open
+    }
+
+    /// Returns whether lower endpoint is open (`-oo`).
+    #[must_use]
+    pub const fn is_lower_open(self) -> bool {
+        self.lower_open
+    }
+
+    /// Returns whether upper endpoint is open (`+oo`).
+    #[must_use]
+    pub const fn is_upper_open(self) -> bool {
+        self.upper_open
+    }
+}
+
+/// Exact row activity interval `[least, most]` together with open-infinity counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Minimum reachable activity computed from finite bounded contributions.
+    pub least: i128,
+    /// Maximum reachable activity computed from finite bounded contributions.
+    pub most: i128,
+    /// Count of terms contributing `-oo` to `least`.
+    pub open_least: usize,
+    /// Count of terms contributing `+oo` to `most`.
+    pub open_most: usize,
+}
+
+impl Span {
+    /// Zero empty span.
+    pub const ZERO: Self = Self {
+        least: 0,
+        most: 0,
+        open_least: 0,
+        open_most: 0,
+    };
+
+    /// Computes exact `(least, most)` and open-infinity counts over `terms`.
+    #[must_use]
+    pub fn over(terms: &[(u32, i64)], boxes: &[domain::Bounds], opens: &[Open]) -> Option<Self> {
+        let mut least = 0_i128;
+        let mut most = 0_i128;
+        let mut open_least = 0_usize;
+        let mut open_most = 0_usize;
+
+        for &(slot, a) in terms {
+            if a == 0 {
+                continue;
+            }
+            let idx = usize::try_from(slot).ok()?;
+            let bounds = *boxes.get(idx)?;
+            let open = *opens.get(idx)?;
+            let coeff = i128::from(a);
+
+            if a > 0 {
+                if open.lower_open {
+                    open_least = open_least.saturating_add(1);
+                } else {
+                    least = least.checked_add(coeff.checked_mul(i128::from(bounds.lower()))?)?;
+                }
+                if open.upper_open {
+                    open_most = open_most.saturating_add(1);
+                } else {
+                    most = most.checked_add(coeff.checked_mul(i128::from(bounds.upper()))?)?;
+                }
+            } else {
+                if open.upper_open {
+                    open_least = open_least.saturating_add(1);
+                } else {
+                    least = least.checked_add(coeff.checked_mul(i128::from(bounds.upper()))?)?;
+                }
+                if open.lower_open {
+                    open_most = open_most.saturating_add(1);
+                } else {
+                    most = most.checked_add(coeff.checked_mul(i128::from(bounds.lower()))?)?;
+                }
+            }
+        }
+
+        Some(Self {
+            least,
+            most,
+            open_least,
+            open_most,
+        })
+    }
+
+    /// Returns `(open_least, open_most)` pair.
+    #[must_use]
+    pub const fn open(self) -> (usize, usize) {
+        (self.open_least, self.open_most)
+    }
+
+    /// Returns true if current domain bounds violate `[lower, upper]`.
+    #[must_use]
+    pub fn is_infeasible(self, lower: Option<i128>, upper: Option<i128>) -> bool {
+        if let Some(lo) = lower
+            && self.open_most == 0
+            && self.most < lo
+        {
+            return true;
+        }
+        if let Some(hi) = upper
+            && self.open_least == 0
+            && self.least > hi
+        {
+            return true;
+        }
+
+        false
+    }
+
+    /// Returns true if EVERY assignment in the active column box satisfies `[lower, upper]`.
+    #[must_use]
+    pub fn always_satisfied(self, lower: Option<i128>, upper: Option<i128>) -> bool {
+        let lower_ok = match lower {
+            Some(lo) => self.open_least == 0 && self.least >= lo,
+            None => true,
+        };
+        let upper_ok = match upper {
+            Some(hi) => self.open_most == 0 && self.most <= hi,
+            None => true,
+        };
+
+        lower_ok && upper_ok
+    }
+}
+
+/// Output of one GCD scaling normalization pass over a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScaleResult {
+    /// Row GCD is 1 or row cannot be divided losslessly.
+    Unchanged,
+    /// Terms and sides cleanly divided by `gcd > 1`.
+    Scaled {
+        /// Exact divided `(slot, coeff)` terms.
+        terms: Vec<(u32, i64)>,
+        /// Updated exact lower side.
+        lower: Option<i128>,
+        /// Updated exact upper side.
+        upper: Option<i128>,
+        /// GCD divisor applied.
+        gcd: u64,
+    },
+    /// Fixed terms satisfy the row tautologically.
+    Tautological,
+    /// Fixed terms violate `[lower, upper]`.
+    Infeasible,
+    /// Arithmetic or limit boundary prevents scaling cleanly.
+    Invalid,
+}
+
+/// Exact bound implied on one column from row activity slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImpliedBound {
+    /// Target column slot.
+    pub col: u32,
+    /// Bound side implied (`Lower` or `Upper`).
+    pub side: domain::Side,
+    /// Tightened exact integer bound value.
+    pub value: i64,
+}
+
+/// Intermediate state emitted by unit-span integer coefficient tightening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TightenStep {
+    /// Updated smaller-magnitude coefficient.
+    pub new_coeff: i64,
+    /// Updated lower side.
+    pub next_lower: Option<i128>,
+    /// Updated upper side.
+    pub next_upper: Option<i128>,
+}
+
+/// Folded row sides `(lower, upper)` after removing fixed variable sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoldedSides {
+    /// Residual lower limit.
+    pub lower: Option<i128>,
+    /// Residual upper limit.
+    pub upper: Option<i128>,
+}
+
+/// Namespace of exact rational-free `i128` row arithmetic operations.
+pub struct RowMath;
+
+/// Borrowed view of column domain slices needed by exact row propagation.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnDomains<'a> {
+    /// Column bounds.
+    pub boxes: &'a [domain::Bounds],
+    /// Open-infinity descriptors per column.
+    pub opens: &'a [Open],
+    /// Column integrality specifications.
+    pub kinds: &'a [problem::column::Integrality],
+}
+
+impl RowMath {
+    /// Exact Euclidean GCD for unsigned 64-bit magnitudes.
+    #[must_use]
+    pub const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+
+        a
+    }
+
+    /// Exact Euclidean GCD for unsigned 128-bit magnitudes.
+    #[must_use]
+    pub fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            if let (Ok(a64), Ok(b64)) = (u64::try_from(a), u64::try_from(b)) {
+                return u128::from(Self::gcd_u64(a64, b64));
+            }
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+
+        a
+    }
+
+    /// Exact overflow-checked LCM for unsigned 128-bit magnitudes.
+    #[must_use]
+    pub fn lcm_u128(a: u128, b: u128) -> Option<u128> {
+        if a == 0 || b == 0 {
+            return Some(0);
+        }
+        let g = Self::gcd_u128(a, b);
+
+        (a / g).checked_mul(b)
+    }
+
+    /// Exact integer floor `floor(numerator / denominator)` for `denominator != 0`.
+    #[must_use]
+    pub fn floor_div(numerator: i128, denominator: i128) -> Option<i128> {
+        if denominator == 0 {
+            return None;
+        }
+        if denominator > 0 {
+            numerator.checked_div_euclid(denominator)
+        } else {
+            numerator
+                .checked_neg()?
+                .checked_div_euclid(denominator.checked_neg()?)
+        }
+    }
+
+    /// Exact integer ceiling `ceil(numerator / denominator)` for `denominator != 0`.
+    #[must_use]
+    pub fn ceil_div(numerator: i128, denominator: i128) -> Option<i128> {
+        if denominator == 0 {
+            return None;
+        }
+        if denominator > 0 {
+            numerator
+                .checked_neg()?
+                .checked_div_euclid(denominator)?
+                .checked_neg()
+        } else {
+            numerator
+                .checked_div_euclid(denominator.checked_neg()?)?
+                .checked_neg()
+        }
+    }
+
+    /// Returns true if column `idx` is an integer with `[l, l + 1]` unit domain.
+    #[must_use]
+    pub fn is_unit_span_integer(
+        idx: usize,
+        boxes: &[domain::Bounds],
+        opens: &[Open],
+        kinds: &[problem::column::Integrality],
+    ) -> bool {
+        let (Some(&bounds), Some(&open), Some(&kind)) =
+            (boxes.get(idx), opens.get(idx), kinds.get(idx))
+        else {
+            return false;
+        };
+
+        matches!(kind, problem::column::Integrality::Integer)
+            && open.both_bounded()
+            && bounds.lower().checked_add(1) == Some(bounds.upper())
+    }
+
+    /// Sums constant contribution `a_j * v_j` over all fixed columns in `terms`.
+    #[must_use]
+    pub fn fixed_sum(
+        terms: &[(u32, i64)],
+        boxes: &[domain::Bounds],
+        opens: &[Open],
+    ) -> Option<i128> {
+        let mut sum = 0_i128;
+        for &(slot, a) in terms {
+            let idx = usize::try_from(slot).ok()?;
+            let bounds = *boxes.get(idx)?;
+            let open = *opens.get(idx)?;
+            if open.both_bounded() && bounds.is_fixed() {
+                sum = sum.checked_add(i128::from(a).checked_mul(i128::from(bounds.lower()))?)?;
+            }
+        }
+
+        Some(sum)
+    }
+
+    /// Computes residual sides `(lower - fixed, upper - fixed)`.
+    #[must_use]
+    pub fn fold_sides(
+        terms: &[(u32, i64)],
+        lower: Option<i128>,
+        upper: Option<i128>,
+        boxes: &[domain::Bounds],
+        opens: &[Open],
+    ) -> Option<FoldedSides> {
+        let fixed = Self::fixed_sum(terms, boxes, opens)?;
+        let folded_lower = match lower {
+            Some(lo) => Some(lo.checked_sub(fixed)?),
+            None => None,
+        };
+        let folded_upper = match upper {
+            Some(hi) => Some(hi.checked_sub(fixed)?),
+            None => None,
+        };
+
+        Some(FoldedSides {
+            lower: folded_lower,
+            upper: folded_upper,
+        })
+    }
+
+    /// Divides an all-integer row by `gcd(|a_j|)` (tightening integer sides via
+    /// ceil/floor), or divides mixed rows when `gcd` divides every finite side evenly.
+    #[must_use]
+    pub fn scale_row(
+        terms: &[(u32, i64)],
+        lower: Option<i128>,
+        upper: Option<i128>,
+        boxes: &[domain::Bounds],
+        opens: &[Open],
+        kinds: &[problem::column::Integrality],
+    ) -> ScaleResult {
+        if terms.is_empty() {
+            return ScaleResult::Unchanged;
+        }
+        let mut g = 0_u64;
+        let mut unfixed_count = 0_usize;
+        let mut all_integral = true;
+        let mut unfixed_terms = Vec::with_capacity(terms.len());
+
+        for &(slot, coeff) in terms {
+            if coeff == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(slot) else {
+                return ScaleResult::Invalid;
+            };
+            let (Some(&bounds), Some(&open), Some(&kind)) =
+                (boxes.get(idx), opens.get(idx), kinds.get(idx))
+            else {
+                return ScaleResult::Invalid;
+            };
+            if open.both_bounded() && bounds.is_fixed() {
+                continue;
+            }
+            if !matches!(kind, problem::column::Integrality::Integer) {
+                all_integral = false;
+            }
+            unfixed_count = unfixed_count.saturating_add(1);
+            g = Self::gcd_u64(g, coeff.unsigned_abs());
+            unfixed_terms.push((slot, coeff));
+        }
+
+        if unfixed_count == 0 {
+            let Some(folded) = Self::fold_sides(terms, lower, upper, boxes, opens) else {
+                return ScaleResult::Invalid;
+            };
+            if folded.lower.is_some_and(|lo| lo > 0) || folded.upper.is_some_and(|hi| hi < 0) {
+                return ScaleResult::Infeasible;
+            }
+            return ScaleResult::Tautological;
+        }
+        if g <= 1 {
+            return ScaleResult::Unchanged;
+        }
+
+        let d_i128 = i128::from(g);
+        let Some(folded) = Self::fold_sides(terms, lower, upper, boxes, opens) else {
+            return ScaleResult::Invalid;
+        };
+        if !all_integral
+            && (folded.lower.is_some_and(|lo| lo % d_i128 != 0)
+                || folded.upper.is_some_and(|hi| hi % d_i128 != 0))
+        {
+            return ScaleResult::Unchanged;
+        }
+
+        let new_lower = match folded.lower {
+            Some(v) => match Self::ceil_div(v, d_i128) {
+                Some(d) => Some(d),
+                None => return ScaleResult::Invalid,
+            },
+            None => None,
+        };
+        let new_upper = match folded.upper {
+            Some(v) => match Self::floor_div(v, d_i128) {
+                Some(d) => Some(d),
+                None => return ScaleResult::Invalid,
+            },
+            None => None,
+        };
+        if let (Some(lo), Some(hi)) = (new_lower, new_upper)
+            && lo > hi
+        {
+            return ScaleResult::Infeasible;
+        }
+        if new_lower.is_some_and(|v| !side_fits(v)) || new_upper.is_some_and(|v| !side_fits(v)) {
+            return ScaleResult::Invalid;
+        }
+
+        let mut scaled = Vec::with_capacity(unfixed_terms.len());
+        for (slot, coeff) in unfixed_terms {
+            let Ok(new_c) = i64::try_from(i128::from(coeff) / d_i128) else {
+                return ScaleResult::Invalid;
+            };
+            scaled.push((slot, new_c));
+        }
+
+        ScaleResult::Scaled {
+            terms: scaled,
+            lower: new_lower,
+            upper: new_upper,
+            gcd: g,
+        }
+    }
+
+    /// Derives exact implied column bounds over a row given its current `span`.
+    pub fn collect_implied_bounds(
+        terms: &[(u32, i64)],
+        lower: Option<i128>,
+        upper: Option<i128>,
+        span: Span,
+        cols: ColumnDomains<'_>,
+        out: &mut Vec<ImpliedBound>,
+    ) {
+        let (boxes, opens, kinds) = (cols.boxes, cols.opens, cols.kinds);
+        out.clear();
+        for &(slot, a) in terms {
+            if a == 0 {
+                continue;
+            }
+            let Ok(idx) = usize::try_from(slot) else {
+                continue;
+            };
+            let (Some(&bounds), Some(&open), Some(&kind)) =
+                (boxes.get(idx), opens.get(idx), kinds.get(idx))
+            else {
+                continue;
+            };
+            if open.both_bounded() && bounds.is_fixed() {
+                continue;
+            }
+            let coeff = i128::from(a);
+            let is_int = matches!(kind, problem::column::Integrality::Integer);
+
+            // Upper side constraint a^T x <= U:
+            if let Some(u) = upper {
+                if a > 0 && (span.open_least == 0 || (span.open_least == 1 && open.lower_open)) {
+                    let min_rest = if open.lower_open {
+                        span.least
+                    } else {
+                        let Some(diff) = coeff
+                            .checked_mul(i128::from(bounds.lower()))
+                            .and_then(|c| span.least.checked_sub(c))
+                        else {
+                            continue;
+                        };
+                        diff
+                    };
+                    if let Some(rem) = u.checked_sub(min_rest)
+                        && let Some(raw_ub) = Self::floor_div(rem, coeff)
+                        && let Some(clamped) = clamp_implied_endpoint(
+                            raw_ub,
+                            is_int,
+                            domain::Side::Upper,
+                            bounds,
+                            open,
+                        )
+                    {
+                        out.push(ImpliedBound {
+                            col: slot,
+                            side: domain::Side::Upper,
+                            value: clamped,
+                        });
+                    }
+                } else if a < 0
+                    && (span.open_least == 0 || (span.open_least == 1 && open.upper_open))
+                {
+                    let min_rest = if open.upper_open {
+                        span.least
+                    } else {
+                        let Some(diff) = coeff
+                            .checked_mul(i128::from(bounds.upper()))
+                            .and_then(|c| span.least.checked_sub(c))
+                        else {
+                            continue;
+                        };
+                        diff
+                    };
+                    if let Some(rem) = u.checked_sub(min_rest)
+                        && let Some(raw_lb) = Self::ceil_div(rem, coeff)
+                        && let Some(clamped) = clamp_implied_endpoint(
+                            raw_lb,
+                            is_int,
+                            domain::Side::Lower,
+                            bounds,
+                            open,
+                        )
+                    {
+                        out.push(ImpliedBound {
+                            col: slot,
+                            side: domain::Side::Lower,
+                            value: clamped,
+                        });
+                    }
+                }
+            }
+
+            // Lower side constraint a^T x >= L:
+            if let Some(l) = lower {
+                if a > 0 && (span.open_most == 0 || (span.open_most == 1 && open.upper_open)) {
+                    let max_rest = if open.upper_open {
+                        span.most
+                    } else {
+                        let Some(diff) = coeff
+                            .checked_mul(i128::from(bounds.upper()))
+                            .and_then(|c| span.most.checked_sub(c))
+                        else {
+                            continue;
+                        };
+                        diff
+                    };
+                    if let Some(rem) = l.checked_sub(max_rest)
+                        && let Some(raw_lb) = Self::ceil_div(rem, coeff)
+                        && let Some(clamped) = clamp_implied_endpoint(
+                            raw_lb,
+                            is_int,
+                            domain::Side::Lower,
+                            bounds,
+                            open,
+                        )
+                    {
+                        out.push(ImpliedBound {
+                            col: slot,
+                            side: domain::Side::Lower,
+                            value: clamped,
+                        });
+                    }
+                } else if a < 0 && (span.open_most == 0 || (span.open_most == 1 && open.lower_open))
+                {
+                    let max_rest = if open.lower_open {
+                        span.most
+                    } else {
+                        let Some(diff) = coeff
+                            .checked_mul(i128::from(bounds.lower()))
+                            .and_then(|c| span.most.checked_sub(c))
+                        else {
+                            continue;
+                        };
+                        diff
+                    };
+                    if let Some(rem) = l.checked_sub(max_rest)
+                        && let Some(raw_ub) = Self::floor_div(rem, coeff)
+                        && let Some(clamped) = clamp_implied_endpoint(
+                            raw_ub,
+                            is_int,
+                            domain::Side::Upper,
+                            bounds,
+                            open,
+                        )
+                    {
+                        out.push(ImpliedBound {
+                            col: slot,
+                            side: domain::Side::Upper,
+                            value: clamped,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes exact unit-span coefficient reduction `(new_coeff, new_lo, new_hi)`.
+    ///
+    /// Applies Savelsbergh's coefficient tightening identity on integer variables with `[l, l+1]`
+    /// inside a one-sided row whenever the slack of forcing the variable to its active endpoint
+    /// is smaller than `|a|`.
+    #[must_use]
+    pub fn try_step_unit_span_tighten(
+        (cur_lower, cur_upper): (Option<i128>, Option<i128>),
+        span: Span,
+        col_lower: i64,
+        a: i64,
+    ) -> Option<TightenStep> {
+        if a == 0 {
+            return None;
+        }
+        let abs_a = i128::from(a).abs();
+        if abs_a <= 1 {
+            return None;
+        }
+        let l = i128::from(col_lower);
+        let lp1 = l.checked_add(1)?;
+
+        match (cur_lower, cur_upper) {
+            (None, Some(u)) if span.open_most == 0 => {
+                // Maximum residual activity when x takes its tight (least-contributing) value:
+                let m_slack = if a > 0 {
+                    span.most.checked_sub(i128::from(a))?
+                } else {
+                    span.most.checked_add(i128::from(a))?
+                };
+                if m_slack >= u {
+                    return None;
+                }
+                let raw = u.checked_sub(m_slack)?;
+                let d = raw.min(abs_a.checked_sub(1)?);
+                if d <= 0 {
+                    return None;
+                }
+                let (new_a, new_u) = if a > 0 {
+                    let shift = d.checked_mul(lp1)?;
+                    (
+                        i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
+                        u.checked_sub(shift)?,
+                    )
+                } else {
+                    let shift = d.checked_mul(l)?;
+                    (
+                        i64::try_from(i128::from(a).checked_add(d)?).ok()?,
+                        u.checked_add(shift)?,
+                    )
+                };
+                if new_a == 0 || !side_fits(new_u) {
+                    return None;
+                }
+
+                Some(TightenStep {
+                    new_coeff: new_a,
+                    next_lower: None,
+                    next_upper: Some(new_u),
+                })
+            }
+            (Some(lo), None) if span.open_least == 0 => {
+                let m_slack = if a < 0 {
+                    span.least.checked_sub(i128::from(a))?
+                } else {
+                    span.least.checked_add(i128::from(a))?
+                };
+                if m_slack <= lo {
+                    return None;
+                }
+                let raw = m_slack.checked_sub(lo)?;
+                let d = raw.min(abs_a.checked_sub(1)?);
+                if d <= 0 {
+                    return None;
+                }
+                let (new_a, new_l) = if a < 0 {
+                    let shift = d.checked_mul(lp1)?;
+                    (
+                        i64::try_from(i128::from(a).checked_add(d)?).ok()?,
+                        lo.checked_add(shift)?,
+                    )
+                } else {
+                    let shift = d.checked_mul(l)?;
+                    (
+                        i64::try_from(i128::from(a).checked_sub(d)?).ok()?,
+                        lo.checked_sub(shift)?,
+                    )
+                };
+                if new_a == 0 || !side_fits(new_l) {
+                    return None;
+                }
+
+                Some(TightenStep {
+                    new_coeff: new_a,
+                    next_lower: Some(new_l),
+                    next_upper: None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn clamp_implied_endpoint(
+    raw: i128,
+    is_int: bool,
+    side: domain::Side,
+    cur: domain::Bounds,
+    open: Open,
+) -> Option<i64> {
+    if !is_int {
+        // Fractional continuous bound propagation using exact integers requires integrality or exactness.
+        // Integer floor/ceil derived above IS valid when row activity bound is integral AND continuous:
+        // Wait: floor_div is ONLY sound upper bound when RHS / coeff for continuous if integer OR exact floor?
+        // Continuous `2x <= 5` allows `x = 2.5`; integer `floor_div(5, 2) = 2` is TOO TIGHT for continuous!
+        return None;
+    }
+    let val = i64::try_from(raw).ok()?;
+    if !domain::Bounds::admits(i128::from(val)) {
+        return None;
+    }
+    match side {
+        domain::Side::Lower => {
+            if open.lower_open || val > cur.lower() {
+                Some(val)
+            } else {
+                None
+            }
+        }
+        domain::Side::Upper => {
+            if open.upper_open || val < cur.upper() {
+                Some(val)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Checks whether `value` fits within solver row side bounds.
+#[must_use]
+pub fn side_fits(value: i128) -> bool {
+    i64::try_from(value)
+        .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
+}

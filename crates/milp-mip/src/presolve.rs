@@ -1,0 +1,467 @@
+//! Exact deterministic primal presolve coordinator.
+//!
+//! Coordinates primal fixpoint cleaning, six-phase native indicator handling,
+//! clique/implication graph extraction, ranked probing and generalized `O(k log k)`
+//! cardinality covering refutation, equality substitution, parallel row/column merging,
+//! dual lock fixing, connected component decomposition, LP-free trivial block solving,
+//! lossless bidirectional [`postsolve::Postsolve`] emission, and replay verification.
+//!
+//! All execution is strictly deterministic and metered via [`milp_core::clock::DetClock`]
+//! governed by [`crate::policy::PresolvePolicy`] without any simplex LP solver dependency.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
+//!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
+//!   Journal on Computing 32(2):473-506.
+//! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
+//!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
+
+pub mod clean;
+pub mod clique;
+pub mod component;
+pub mod cover;
+pub mod disjunctive;
+pub(crate) mod disjunctive_eval;
+pub mod emit;
+pub mod indicator;
+pub mod math;
+pub mod postsolve;
+pub mod probing;
+pub mod record;
+pub mod reduce;
+pub mod replay;
+pub mod trivial;
+pub mod working;
+
+use milp_core::{clock, problem, space};
+
+use crate::{kernel, policy};
+
+/// Summary configuration binding presolve reductions to [`policy::PresolvePolicy`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PresolveContext {
+    /// Active presolve policy.
+    pub policy: policy::PresolvePolicy,
+}
+
+/// Primal presolve execution driver governed by [`policy::PresolvePolicy`].
+pub struct Presolve;
+
+impl PresolveContext {
+    /// Creates a [`PresolveContext`] wrapping `policy`.
+    #[must_use]
+    pub const fn new(policy: policy::PresolvePolicy) -> Self {
+        Self { policy }
+    }
+
+    /// Runs primal presolve over `problem` under `acceptance`, optional `hold_lowering`,
+    /// cancellation token, and deterministic `clock`.
+    pub fn run(
+        &self,
+        problem: &problem::Problem,
+        acceptance: space::Acceptance,
+        hold_lowering: Option<&dyn space::hold::HoldLowering>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<record::Outcome, record::PresolveError> {
+        Presolve::run(
+            problem,
+            self.policy,
+            acceptance,
+            hold_lowering,
+            cancel,
+            clock,
+        )
+    }
+}
+
+impl Presolve {
+    /// Executes multi-round primal presolve with smooth effort decay and partial-crush safety.
+    pub fn run(
+        problem: &problem::Problem,
+        policy: policy::PresolvePolicy,
+        acceptance: space::Acceptance,
+        hold_lowering: Option<&dyn space::hold::HoldLowering>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<record::Outcome, record::PresolveError> {
+        let initial_km = kernel::model::Model::from_problem(problem)
+            .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
+        let initial_struct = kernel::structure::Structure::extract_from_model(&initial_km, clock);
+
+        if policy.enabled.is_off() {
+            return Ok(record::Outcome::Unchanged {
+                postsolve: Box::new(postsolve::Postsolve::identity()),
+                structure: Box::new(initial_struct),
+                counts: record::Counts {
+                    work_sub_ticks: clock.spent_sub_ticks(),
+                    ..record::Counts::default()
+                },
+            });
+        }
+
+        if clock::CancelToken::any_cancelled(cancel) {
+            return Ok(record::Outcome::Unchanged {
+                postsolve: Box::new(postsolve::Postsolve::identity()),
+                structure: Box::new(initial_struct),
+                counts: record::Counts::default(),
+            });
+        }
+
+        let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
+        let init_nnz = ws.total_live_nnz().max(1);
+        let max_rounds = policy.rounds.as_usize();
+        let effort_base = u64::try_from(init_nnz).unwrap_or(1);
+        let mut round_budget_ops = effort_base
+            .saturating_mul(u64::from(policy.effort_factor.get()))
+            .saturating_mul(64)
+            .max(8_192);
+
+        let mut last_cliques: Option<clique::CliqueAnalysis> = None;
+        let mut stopped_reason: Option<clock::StopReason> = None;
+        let mut any_modification = false;
+
+        for round_idx in 0..max_rounds {
+            if clock::CancelToken::any_cancelled(cancel) {
+                stopped_reason = Some(clock::StopReason::Cancelled);
+                break;
+            }
+            if round_idx > 0 {
+                let decay = u64::from(policy.effort_decay_per_mille.get());
+                round_budget_ops = round_budget_ops
+                    .saturating_mul(decay)
+                    .saturating_div(1_000)
+                    .max(4_096);
+            }
+            let frame_sub_ticks = round_budget_ops.saturating_mul(1_024);
+            let mut frame = clock.push_frame_sub_ticks(frame_sub_ticks);
+            let prev_nnz = ws.total_live_nnz();
+            let prev_recs = ws.records.len();
+
+            // 1. Clean + activity + cardinality fixpoint.
+            match clean::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
+                Ok(cont) => {
+                    if !cont {
+                        stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                        break;
+                    }
+                }
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+
+            // 2. Native six-phase indicator pass.
+            match indicator::run(
+                &mut ws,
+                problem,
+                policy.indicator,
+                policy.big_m_numeric_limit.get(),
+                acceptance,
+                cancel,
+                frame.clock_mut(),
+            ) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+
+            if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                break;
+            }
+
+            // 3. Linear matrix reductions: coeff tightening, parallel rows, equality subs, parallel cols, dual fix.
+            if policy.strengthen.is_on() {
+                match reduce::tighten_coefficients(&mut ws, cancel, frame.clock_mut()) {
+                    Ok(_) => {}
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
+            }
+            match reduce::merge_parallel_rows(&mut ws, cancel, frame.clock_mut()) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+            match reduce::substitute_equalities(&mut ws, acceptance, cancel, frame.clock_mut()) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+            match reduce::merge_parallel_cols(&mut ws, acceptance, cancel, frame.clock_mut()) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+            match reduce::dual_fix(&mut ws, problem, acceptance, cancel, frame.clock_mut()) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+
+            if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                break;
+            }
+
+            // 4. Clique/GUB/implication graph + Tarjan SCC + generalized ranked switch/card probing.
+            if policy.structure.is_on() {
+                let mut ca = match clique::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
+                    Ok(c) => c,
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                };
+                if policy.strengthen.is_on() {
+                    match probing::run(
+                        &mut ws,
+                        &mut ca.implications,
+                        acceptance,
+                        cancel,
+                        frame.clock_mut(),
+                    ) {
+                        Ok(_) => {}
+                        Err(c) => {
+                            return Ok(infeasible_outcome(
+                                &ws,
+                                c,
+                                frame.clock_mut().spent_sub_ticks(),
+                            ));
+                        }
+                    }
+                }
+                last_cliques = Some(ca);
+            }
+
+            // Post-round cleanup to fold any newly fixed values/rows cleanly.
+            match clean::run(&mut ws, acceptance, cancel, frame.clock_mut()) {
+                Ok(_) => {}
+                Err(c) => {
+                    return Ok(infeasible_outcome(
+                        &ws,
+                        c,
+                        frame.clock_mut().spent_sub_ticks(),
+                    ));
+                }
+            }
+
+            ws.counts.rounds = ws.counts.rounds.saturating_add(1);
+            let round_recs = ws.records.len().saturating_sub(prev_recs);
+            if round_recs > 0 {
+                any_modification = true;
+            }
+            let now_nnz = ws.total_live_nnz();
+            let removed_nnz = prev_nnz.saturating_sub(now_nnz);
+            let removed_per_mille = removed_nnz
+                .saturating_mul(1_000)
+                .checked_div(prev_nnz)
+                .unwrap_or(0);
+
+            if removed_nnz == 0 && round_recs == 0 {
+                break;
+            }
+            // Terminate gracefully if reduction tail drops below configured threshold after round 0.
+            if round_idx > 0
+                && removed_per_mille < policy.least_removed_per_mille.get() as usize
+                && round_recs == 0
+            {
+                break;
+            }
+        }
+
+        // 5. O(N+M+nnz) connected-component decomposition + LP-free trivial block solving.
+        let decomp = if stopped_reason.is_none() {
+            let d = component::decompose(&ws, clock);
+            match trivial::solve_trivial_components(&mut ws, problem, &d, acceptance, cancel, clock)
+            {
+                Ok(rep) => {
+                    if rep.solved_trivial > 0 {
+                        any_modification = true;
+                    }
+                }
+                Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
+            }
+            component::decompose(&ws, clock)
+        } else {
+            component::decompose(&ws, clock)
+        };
+
+        let comp_report = record::ComponentReport {
+            total_components: decomp.components.len(),
+            solved_trivial: ws.counts.trivial_blocks_solved,
+        };
+
+        ws.counts.work_sub_ticks = clock.spent_sub_ticks();
+
+        if let Some(reason) = stopped_reason {
+            if policy.partial_crush_no_rollback.is_off() && !any_modification {
+                return Ok(record::Outcome::Unchanged {
+                    postsolve: Box::new(postsolve::Postsolve::identity()),
+                    structure: Box::new(initial_struct),
+                    counts: ws.counts,
+                });
+            }
+            let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
+            let partial = record::Reduced {
+                problem: emitted.problem,
+                postsolve: emitted.postsolve,
+                structure: emitted.structure,
+                probe_observations: emitted.probe_observations,
+                records: ws.records,
+                counts: ws.counts,
+                components: comp_report,
+            };
+            return Ok(record::Outcome::Stopped(Box::new(record::Stopped {
+                reason,
+                partial,
+            })));
+        }
+
+        if !any_modification
+            && ws.records.is_empty()
+            && ws.substitutions.is_empty()
+            && ws.merges.is_empty()
+        {
+            return Ok(record::Outcome::Unchanged {
+                postsolve: Box::new(postsolve::Postsolve::identity()),
+                structure: Box::new(initial_struct),
+                counts: ws.counts,
+            });
+        }
+
+        let emitted = emit::emit_reduced(&ws, problem, last_cliques.as_ref(), clock)?;
+
+        Ok(record::Outcome::Reduced(Box::new(record::Reduced {
+            problem: emitted.problem,
+            postsolve: emitted.postsolve,
+            structure: emitted.structure,
+            probe_observations: emitted.probe_observations,
+            records: ws.records,
+            counts: ws.counts,
+            components: comp_report,
+        })))
+    }
+}
+
+fn stop_reason_now(
+    cancel: Option<&clock::CancelToken>,
+    clock: &clock::DetClock,
+) -> clock::StopReason {
+    if clock::CancelToken::any_cancelled(cancel) {
+        clock::StopReason::Cancelled
+    } else if clock.is_frame_expired() {
+        clock::StopReason::WorkLimit
+    } else {
+        clock::StopReason::Cancelled
+    }
+}
+
+fn infeasible_outcome(
+    ws: &working::Working,
+    contradiction: record::Contradiction,
+    sub_ticks: u64,
+) -> record::Outcome {
+    let mut counts = ws.counts;
+    counts.work_sub_ticks = sub_ticks;
+    record::Outcome::Infeasible {
+        contradiction,
+        records: ws.records.clone(),
+        counts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{check, clock, domain, problem, space};
+    use milp_exact::number;
+
+    use super::record;
+    use crate::policy;
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn presolve_fixes_trivial_and_checks_postsolve() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_integer(0, 5).unwrap();
+        let y = b.add_integer(0, 5).unwrap();
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2)],
+            domain::Range::AtLeast(10),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .unwrap();
+        b.objective(vec![(x, 1), (y, 3)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let out = super::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert_eq!(red.problem.columns().len(), 0);
+        let orig = red
+            .postsolve
+            .try_uncrush(&space::Point::new(vec![]))
+            .unwrap();
+        assert_eq!(orig.values(), &[5, 0]);
+        let rats: Vec<number::Rational> = orig
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        check::check_problem(&prob, &rats, check::CheckMode::Integral).unwrap();
+    }
+}

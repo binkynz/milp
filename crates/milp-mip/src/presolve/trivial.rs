@@ -1,0 +1,432 @@
+//! Exact `i128` LP-free trivial component solver (unconstrained variables & bounded tiny integer blocks).
+//!
+//! Solves disconnected zero-constraint variables to exact lexicographic optimality
+//! and resolves tiny finite-domain pure-integer blocks (`linear + indicator + cardinality`)
+//! cleanly when objective levels use exact holds and domains contain `<= 256` combinations.
+//!
+//! # References
+//!
+//! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
+//!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
+//!   Journal on Computing 32(2):473-506.
+
+use milp_core::{clock, problem, space};
+
+use super::{component, record, working};
+
+const TINY_BLOCK_MAX_COLS: usize = 4;
+const TINY_BLOCK_MAX_ENUM_POINTS: usize = 256;
+
+/// Attempts to solve all eligible trivial disconnected components in `ws` directly
+/// without calling any simplex LP solver.
+pub fn solve_trivial_components(
+    ws: &mut working::Working,
+    problem: &problem::Problem,
+    decomp: &component::Decomposition,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<record::ComponentReport, record::Contradiction> {
+    let mut solved_trivial = 0_usize;
+    let exact_holds = problem
+        .objectives()
+        .levels()
+        .all(|(_, lvl)| lvl.rule() == problem::objective::HoldRule::exact());
+    let single_obj = ws.objectives.len() <= 1;
+
+    if matches!(acceptance, space::Acceptance::Refusing) {
+        return Ok(record::ComponentReport {
+            total_components: decomp.components.len(),
+            solved_trivial: 0,
+        });
+    }
+
+    for comp in &decomp.components {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        if !component_eligible(ws, comp) {
+            continue;
+        }
+
+        if comp.rows.is_empty() && comp.indicators.is_empty() && comp.cardinalities.is_empty() {
+            if solve_zero_constraint_component(ws, comp, exact_holds || single_obj, clock)? {
+                solved_trivial = solved_trivial.saturating_add(1);
+                ws.counts.trivial_blocks_solved = ws.counts.trivial_blocks_solved.saturating_add(1);
+            }
+            continue;
+        }
+
+        if (exact_holds || single_obj)
+            && comp.cols.len() <= TINY_BLOCK_MAX_COLS
+            && solve_tiny_integer_component(ws, comp, clock)?
+        {
+            solved_trivial = solved_trivial.saturating_add(1);
+            ws.counts.trivial_blocks_solved = ws.counts.trivial_blocks_solved.saturating_add(1);
+        }
+    }
+
+    Ok(record::ComponentReport {
+        total_components: decomp.components.len(),
+        solved_trivial,
+    })
+}
+
+fn component_eligible(ws: &working::Working, comp: &component::Component) -> bool {
+    if comp.cols.is_empty() {
+        return false;
+    }
+    for &slot in &comp.cols {
+        let idx = slot as usize;
+        if ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
+            || ws.level_cols.get(idx).copied().unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    for &r_idx in &comp.rows {
+        if ws
+            .rows
+            .get(r_idx)
+            .is_some_and(|r| r.guard == working::Guard::Protected)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn solve_zero_constraint_component(
+    ws: &mut working::Working,
+    comp: &component::Component,
+    exact_levels: bool,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    if !exact_levels && ws.objectives.len() > 1 {
+        return Ok(false);
+    }
+
+    for &slot in &comp.cols {
+        let idx = slot as usize;
+        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            continue;
+        };
+        clock.record(clock::CounterFamily::Scan, 1);
+
+        // Lexicographic sign of column across objectives: first non-zero objective coefficient fixes direction!
+        let mut first_sign: i128 = 0;
+        for obj in &ws.objectives {
+            let c = obj.terms.get(&slot).copied().unwrap_or(0);
+            if c != 0 {
+                first_sign = c;
+                break;
+            }
+        }
+
+        let target = if first_sign > 0 {
+            if o.lower_open {
+                continue; // Unbounded ray candidate: keep column so downstream solver proves unbounded!
+            }
+            b.lower()
+        } else if first_sign < 0 {
+            if o.upper_open {
+                continue;
+            }
+            b.upper()
+        } else if !o.lower_open && !o.upper_open {
+            if b.lower() <= 0 && 0 <= b.upper() {
+                0
+            } else {
+                b.lower()
+            }
+        } else if !o.lower_open {
+            b.lower()
+        } else if !o.upper_open {
+            b.upper()
+        } else {
+            0
+        };
+
+        match ws.fix_column(slot, target, record::Fixing::TrivialBlock, None) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(slot),
+                        row: None,
+                    }));
+            }
+            working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
+        }
+        if let Some(elim) = ws.eliminated.get_mut(idx)
+            && !*elim
+        {
+            *elim = true;
+            ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+        }
+    }
+
+    Ok(comp.cols.iter().all(|&s| ws.fixed_value(s).is_some()))
+}
+
+fn solve_tiny_integer_component(
+    ws: &mut working::Working,
+    comp: &component::Component,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let mut domain_sizes = 1_usize;
+    let mut ranges = Vec::with_capacity(comp.cols.len());
+    for &slot in &comp.cols {
+        let idx = slot as usize;
+        let (Some(&b), Some(&o), Some(&kind)) =
+            (ws.boxes.get(idx), ws.opens.get(idx), ws.kinds.get(idx))
+        else {
+            return Ok(false);
+        };
+        if !matches!(kind, problem::column::Integrality::Integer) || !o.both_bounded() {
+            return Ok(false);
+        }
+        let span = i128::from(b.upper())
+            .saturating_sub(i128::from(b.lower()))
+            .saturating_add(1);
+        let Ok(span_usize) = usize::try_from(span) else {
+            return Ok(false);
+        };
+        domain_sizes = domain_sizes.saturating_mul(span_usize);
+        if domain_sizes > TINY_BLOCK_MAX_ENUM_POINTS {
+            return Ok(false);
+        }
+        ranges.push((slot, b.lower(), b.upper()));
+    }
+
+    clock.record(
+        clock::CounterFamily::Polish,
+        u64::try_from(domain_sizes).unwrap_or(u64::MAX),
+    );
+
+    let mut current = vec![0_i64; ranges.len()];
+    let mut best_rank: Option<Vec<i128>> = None;
+    let mut best_point: Option<Vec<i64>> = None;
+
+    enum_block_dfs(
+        ws,
+        comp,
+        &ranges,
+        0,
+        &mut current,
+        &mut best_rank,
+        &mut best_point,
+    );
+
+    let Some(opt_point) = best_point else {
+        let witness = comp
+            .rows
+            .first()
+            .and_then(|&r| ws.rows.get(r).and_then(|rw| rw.orig_id))
+            .or_else(|| {
+                comp.indicators
+                    .first()
+                    .and_then(|&i| ws.indicators.get(i).and_then(|ind| ind.orig_id))
+            })
+            .or_else(|| {
+                comp.cardinalities
+                    .first()
+                    .and_then(|&k| ws.cardinalities.get(k).and_then(|c| c.orig_id))
+            })
+            .unwrap_or_else(|| problem::constraint::Id::new(0));
+        let c = record::Contradiction::Row {
+            row: witness,
+            least: 0,
+            most: 0,
+        };
+        ws.record_contradiction(c.clone());
+        return Err(c);
+    };
+
+    for (pos, &(slot, _, _)) in ranges.iter().enumerate() {
+        let val = opt_point.get(pos).copied().unwrap_or(0);
+        match ws.fix_column(slot, val, record::Fixing::TrivialBlock, None) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(slot),
+                        row: None,
+                    }));
+            }
+            working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
+        }
+        if let Some(elim) = ws.eliminated.get_mut(slot as usize)
+            && !*elim
+        {
+            *elim = true;
+            ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+        }
+    }
+
+    for &r_idx in &comp.rows {
+        if let Some(row) = ws.rows.get_mut(r_idx)
+            && row.live
+        {
+            row.live = false;
+            ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
+        }
+    }
+    for &i_idx in &comp.indicators {
+        if let Some(ind) = ws.indicators.get_mut(i_idx)
+            && ind.live
+        {
+            ind.live = false;
+            ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);
+        }
+    }
+    for &k_idx in &comp.cardinalities {
+        if let Some(card) = ws.cardinalities.get_mut(k_idx)
+            && card.live
+        {
+            card.live = false;
+            ws.counts.cardinalities_reduced = ws.counts.cardinalities_reduced.saturating_add(1);
+        }
+    }
+
+    Ok(true)
+}
+
+fn enum_block_dfs(
+    ws: &working::Working,
+    comp: &component::Component,
+    ranges: &[(u32, i64, i64)],
+    depth: usize,
+    current: &mut [i64],
+    best_rank: &mut Option<Vec<i128>>,
+    best_point: &mut Option<Vec<i64>>,
+) {
+    if depth == ranges.len() {
+        if !block_point_feasible(ws, comp, ranges, current) {
+            return;
+        }
+        let rank = eval_lex_rank(ws, ranges, current);
+        if best_rank.as_ref().is_none_or(|b| &rank < b) {
+            *best_rank = Some(rank);
+            *best_point = Some(current.to_vec());
+        }
+        return;
+    }
+    let Some(&(_, lo, hi)) = ranges.get(depth) else {
+        return;
+    };
+    for v in lo..=hi {
+        if let Some(slot) = current.get_mut(depth) {
+            *slot = v;
+        }
+        enum_block_dfs(
+            ws,
+            comp,
+            ranges,
+            depth.saturating_add(1),
+            current,
+            best_rank,
+            best_point,
+        );
+    }
+}
+
+fn block_point_feasible(
+    ws: &working::Working,
+    comp: &component::Component,
+    ranges: &[(u32, i64, i64)],
+    vals: &[i64],
+) -> bool {
+    let val_of = |slot: u32| -> i64 {
+        if let Ok(pos) = ranges.binary_search_by_key(&slot, |&(s, _, _)| s) {
+            vals.get(pos).copied().unwrap_or(0)
+        } else {
+            ws.fixed_value(slot).unwrap_or(0)
+        }
+    };
+
+    for &r_idx in &comp.rows {
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live {
+            continue;
+        }
+        let act: i128 = row
+            .terms
+            .iter()
+            .map(|&(s, a)| i128::from(a).saturating_mul(i128::from(val_of(s))))
+            .sum();
+        if row.lower.is_some_and(|lo| act < lo) || row.upper.is_some_and(|hi| act > hi) {
+            return false;
+        }
+    }
+
+    for &i_idx in &comp.indicators {
+        let Some(ind) = ws.indicators.get(i_idx) else {
+            continue;
+        };
+        if !ind.live {
+            continue;
+        }
+        let lit_active = ind.active_on.matches_i64(val_of(ind.literal));
+        let act: i128 = ind
+            .terms
+            .iter()
+            .map(|&(s, a)| i128::from(a).saturating_mul(i128::from(val_of(s))))
+            .sum();
+        let payload_sat =
+            ind.lower.is_none_or(|lo| act >= lo) && ind.upper.is_none_or(|hi| act <= hi);
+        if ind.mode.includes_if() && lit_active && !payload_sat {
+            return false;
+        }
+        if ind.mode.includes_only_if() && payload_sat && !lit_active {
+            return false;
+        }
+    }
+
+    for &k_idx in &comp.cardinalities {
+        let Some(card) = ws.cardinalities.get(k_idx) else {
+            continue;
+        };
+        if !card.live {
+            continue;
+        }
+        let mut sum = 0_u32;
+        for &s in &card.columns {
+            if val_of(s) != 0 {
+                sum = sum.saturating_add(1);
+            }
+        }
+        let ok = match card.sense {
+            problem::constraint::CardinalitySense::AtMost => sum <= card.rhs,
+            problem::constraint::CardinalitySense::AtLeast => sum >= card.rhs,
+            problem::constraint::CardinalitySense::Equal => sum == card.rhs,
+        };
+        if !ok {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn eval_lex_rank(ws: &working::Working, ranges: &[(u32, i64, i64)], vals: &[i64]) -> Vec<i128> {
+    ws.objectives
+        .iter()
+        .map(|obj| {
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(i, &(slot, _, _))| {
+                    let c = obj.terms.get(&slot).copied().unwrap_or(0);
+                    let v = i128::from(vals.get(i).copied().unwrap_or(0));
+                    c.saturating_mul(v)
+                })
+                .sum()
+        })
+        .collect()
+}
