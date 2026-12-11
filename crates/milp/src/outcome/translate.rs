@@ -282,6 +282,15 @@ fn translate_level_outcome(
     }
 }
 
+fn translate_attribution(raw: mip_search::IncumbentAttribution) -> outcome::IncumbentAttribution {
+    outcome::IncumbentAttribution {
+        source: raw.source_label(),
+        stage: raw.discovery.stage_label(),
+        work_units: raw.work_units(),
+        node: raw.found_at_node,
+    }
+}
+
 fn unscale_objective(
     val: &number::Rational,
     level_index: usize,
@@ -373,6 +382,7 @@ fn translate_ray(
 }
 
 fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
+    let trail = out.incumbent_trail();
     let phase_wu = |p: mip_metrics::Phase| {
         clock::DetClock::sub_ticks_to_work_units(out.metrics.phase_sub_ticks(p))
     };
@@ -405,6 +415,8 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
                 out.metrics.node_lp_sub_ticks(),
             ),
         },
+        first_incumbent: trail.first.map(translate_attribution),
+        final_incumbent: trail.last.map(translate_attribution),
     }
 }
 

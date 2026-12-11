@@ -28,6 +28,18 @@ Key `run` flags: `--data <dir>`, `--netlib-data <dir>`, `--only`, `--workers <N>
 
 ## Gates & Telemetry
 
-Every row records 21-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
-(`wrong`/`error` fail unconditionally). Paired `diff` gates (`--gate-netlib`, `--gate-miplib`,
-`--gate-panel`, `--gate-low-budget`) enforce zero soundness regressions and non-regressing gap/work.
+Every row records 25-column anytime telemetry (`BenchRow`/`BenchAnytime`) and exact rational checks
+(`wrong`/`error` fail unconditionally). The last four `--out` columns attribute incumbents (`-` when
+none was found; earlier 16- and 21-column files still parse):
+
+| Column | Meaning |
+|---|---|
+| `first_inc_source` | Producer of the first verified incumbent: `node_lp` (integral relaxation), `start` (warm start), `caller`, or the heuristic rule name (for example `feasibility_jump`, `dive_guided`, `rins`) |
+| `first_inc_stage` | Stage that found it: `pre_lp`, `root_lp`, `root_cuts`, `root_heuristics`, `tree`, or `sub_mip` |
+| `first_inc_work` | Cumulative deterministic work units at which it was verified (compare with `work`) |
+| `final_inc_source` | Producer of the final reported incumbent (same vocabulary as `first_inc_source`) |
+
+Attribution is pure telemetry: recording it charges no work and never steers search.
+
+Paired `diff` gates (`--gate-netlib`, `--gate-miplib`, `--gate-panel`, `--gate-low-budget`)
+enforce zero soundness regressions and non-regressing gap/work.

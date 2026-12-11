@@ -1,4 +1,35 @@
-//! Pre-LP implied/probing pass and deterministic parallel/ring primal race (`BeforeLpGate`).
+//! Pre-LP primal pipeline (`BeforeLpGate`) run before the root LP while no incumbent exists.
+//!
+//! The gate first propagates the root domains to collect implied integer fixings (and to
+//! detect infeasibility), then runs a fixed canonical sequence of primal stages:
+//!
+//! 1. [`PreLpStage::BoxRepair`]: cheap box/lock rounding points followed by one-opt
+//!    interval repair;
+//! 2. [`PreLpStage::FixPropagate`]: fix-and-propagate along several priority orders (with
+//!    a partial-fixing sub-MIP) and implication-graph constructive fixing. The number of
+//!    fixing orders tried scales with the integer fraction of the columns instead of an
+//!    absolute cap, so mostly continuous models spend fewer attempts;
+//! 3. [`PreLpStage::Constructive`]: rapid clique/cover depth-first search, set-cover
+//!    construction, and shift-and-propagate;
+//! 4. [`PreLpStage::WalkRepair`]: weighted-violation jump/walk local search.
+//!
+//! The sequential phase stops at the first verified incumbent. Every stage owns its own
+//! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
+//! columns), split evenly across the stage's jobs and charged honestly to the
+//! deterministic clock; global work limits and the optional root stage cap are checked
+//! between stages and hard-clip every job frame. There is no fixed pre-LP ceiling and no
+//! shaping by the remaining budget.
+//!
+//! With several workers, the jobs of one stage run concurrently from the same stage-start
+//! seed, merge at a barrier in canonical job order, and the global clock advances by the
+//! sum of all worker deltas, so no worker effort is discarded. Every job receives the same
+//! budget, frame cap (fixed at stage start from an even split of the hard limit), and inputs
+//! as in the sequential schedule, and its clock (hence its random streams) is keyed by the
+//! canonical job index rather than the executing thread. Verification walks jobs in the same
+//! canonical order, so one and many workers accept the same incumbent.
+//!
+//! Stage design follows Berthold (2014), *Primal Heuristics in Mixed Integer Programming*,
+//! Springer, and Achterberg (2007), *Constraint Integer Programming*, PhD thesis, TU Berlin.
 
 use std::sync::Arc;
 
@@ -12,20 +43,90 @@ use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
 
-const MAX_GATE_RING_FLOOR: usize = 1;
+/// Canonical pre-LP primal stages, executed in declaration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PreLpStage {
+    /// Box/lock rounding points with one-opt interval repair.
+    BoxRepair,
+    /// Fix-and-propagate along priority orders plus implication-graph fixing.
+    FixPropagate,
+    /// Rapid clique/cover search, set-cover construction, and shift-and-propagate.
+    Constructive,
+    /// Weighted-violation jump/walk repair.
+    WalkRepair,
+}
+
+impl PreLpStage {
+    /// Every stage in canonical execution order.
+    pub(crate) const CANONICAL: [Self; 4] = [
+        Self::BoxRepair,
+        Self::FixPropagate,
+        Self::Constructive,
+        Self::WalkRepair,
+    ];
+
+    /// Jobs (one rule family each) of this stage in canonical job order.
+    pub(crate) const fn jobs(self) -> &'static [heur::ledger::RuleFamily] {
+        match self {
+            Self::BoxRepair => &[
+                heur::ledger::RuleFamily::Rounding,
+                heur::ledger::RuleFamily::IntervalSweep,
+            ],
+            Self::FixPropagate => &[
+                heur::ledger::RuleFamily::LockFixing,
+                heur::ledger::RuleFamily::DepGraph,
+            ],
+            Self::Constructive => &[
+                heur::ledger::RuleFamily::RapidClique,
+                heur::ledger::RuleFamily::SetCover,
+                heur::ledger::RuleFamily::Shift,
+            ],
+            Self::WalkRepair => &[heur::ledger::RuleFamily::FeasibilityJump],
+        }
+    }
+
+    const fn limit(self, gate_policy: &policy::BeforeLpGatePolicy) -> policy::PreLpStageLimit {
+        match self {
+            Self::BoxRepair => gate_policy.box_repair,
+            Self::FixPropagate => gate_policy.fix_propagate,
+            Self::Constructive => gate_policy.constructive,
+            Self::WalkRepair => gate_policy.walk_repair,
+        }
+    }
+}
+
+/// Size-relative work limit assigned to one stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreLpStagePlan {
+    pub(crate) stage: PreLpStage,
+    pub(crate) limit_sub_ticks: u64,
+}
+
+impl PreLpStagePlan {
+    /// Equal per-job share of the stage limit.
+    pub(crate) fn job_budget_sub_ticks(self) -> u64 {
+        let jobs = u64::try_from(self.stage.jobs().len()).unwrap_or(1).max(1);
+
+        (self.limit_sub_ticks / jobs).max(1)
+    }
+}
+
+/// Complete pre-LP schedule computed by [`BeforeLpGate::decide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreLpPlan {
+    pub(crate) propagation_sub_ticks: u64,
+    pub(crate) stages: [PreLpStagePlan; 4],
+    pub(crate) fix_propagate_attempts: usize,
+    pub(crate) race_workers: usize,
+}
 
 /// Decision returned by [`BeforeLpGate::decide`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GateDecision {
-    /// Skip pre-LP primal passes (disabled or carried incumbent present).
+    /// Skip the pre-LP pipeline (disabled, no integer columns, or incumbent present).
     Skip,
-    /// Execute pre-LP probing and bounded primal race up to `stage_cap_sub_ticks`, hard-stopped by `global_cap_sub_ticks`.
-    Run {
-        stage_cap_sub_ticks: u64,
-        global_cap_sub_ticks: Option<u64>,
-        race_workers: usize,
-        ring_capacity: usize,
-    },
+    /// Execute propagation and the staged primal pipeline under the given plan.
+    Run(PreLpPlan),
 }
 
 /// Output accumulated from [`BeforeLpGate::execute`].
@@ -37,6 +138,22 @@ pub(crate) struct BeforeLpOutcome {
     pub(crate) proved_infeasible: bool,
 }
 
+impl BeforeLpOutcome {
+    fn empty(
+        suite_ledger: heur::HeuristicLedger,
+        delta: metrics::MetricsDelta,
+        implied_fixings: Vec<(problem::column::Id, bool, i64)>,
+    ) -> Self {
+        Self {
+            best_candidate: None,
+            suite_ledger,
+            delta,
+            implied_fixings,
+            proved_infeasible: false,
+        }
+    }
+}
+
 /// Bundled inputs executing [`BeforeLpGate::execute`] cleanly.
 pub(crate) struct BeforeLpExecRequest<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
@@ -44,20 +161,21 @@ pub(crate) struct BeforeLpExecRequest<'a> {
     pub(crate) execution: &'a exec::Execution,
     pub(crate) decision: GateDecision,
     pub(crate) exact_held: &'a [number::Rational],
+    /// Optional root stage cap bounding the whole pre-LP block (an outer limit frame).
+    pub(crate) outer_cap_sub_ticks: Option<u64>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
-/// Deterministic controller deciding pre-LP gating, budget scaling, and bounded worker racing.
+/// Deterministic controller deciding and executing the pre-LP primal pipeline.
 pub(crate) struct BeforeLpGate;
 
 impl BeforeLpGate {
-    /// Evaluates whether the pre-LP gate runs and computes smooth frame budgets without dimension cliffs.
+    /// Decides whether the pre-LP pipeline runs and sizes each stage from the model size.
     pub(crate) fn decide(
         gate_policy: &policy::BeforeLpGatePolicy,
         km: &crate::kernel::model::Model,
         has_incumbent: bool,
         available_workers: usize,
-        remaining_global_cap: Option<u64>,
     ) -> GateDecision {
         if gate_policy.enabled.is_off() {
             return GateDecision::Skip;
@@ -65,52 +183,42 @@ impl BeforeLpGate {
         if gate_policy.skip_when_incumbent_present.is_on() && has_incumbent {
             return GateDecision::Skip;
         }
-
-        let total_cols = km.num_cols().max(1);
-        let unfixed_int_cols = km
-            .columns()
-            .iter()
-            .filter(|col| {
-                col.integrality == problem::column::Integrality::Integer && col.lower != col.upper
-            })
-            .count();
-
-        let density_pm =
-            u64::try_from(unfixed_int_cols.saturating_mul(1_000) / total_cols).unwrap_or(1_000);
-        let target_pm = u64::from(gate_policy.heavy_int_density_per_mille.get().max(1));
-
-        let scale_min_pm = u64::from(gate_policy.scale_min.get());
-        let scale_max_pm = u64::from(gate_policy.scale_max.get()).max(scale_min_pm);
-        let weighted_pm = scale_min_pm.saturating_add(
-            scale_max_pm
-                .saturating_sub(scale_min_pm)
-                .saturating_mul(density_pm.min(target_pm))
-                / target_pm,
-        );
-        let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
-        let nnz_base = clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(2));
-        let scaled = nnz_base.saturating_mul(weighted_pm) / 1_000;
-        let stage_cap = scaled.min(gate_policy.work_ceiling.sub_ticks()).max(1);
-        if let Some(0) = remaining_global_cap {
+        // Exact integer count (not the per-mille density, which rounds a handful of integer
+        // columns in a large continuous model down to zero).
+        let integers = u64::try_from(km.num_integer_cols()).unwrap_or(u64::MAX);
+        if integers == 0 {
             return GateDecision::Skip;
         }
 
+        let cols = u64::try_from(km.num_cols())
+            .unwrap_or(u64::MAX)
+            .max(integers);
+        let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
+        let stages = PreLpStage::CANONICAL.map(|stage| PreLpStagePlan {
+            stage,
+            limit_sub_ticks: stage.limit(gate_policy).sub_ticks(nnz, integers).max(1),
+        });
+        let max_attempts = u64::from(gate_policy.fix_propagate_max_attempts.get());
+        let fix_propagate_attempts = usize::try_from(
+            max_attempts
+                .saturating_mul(integers)
+                .div_ceil(cols)
+                .clamp(1, max_attempts.max(1)),
+        )
+        .unwrap_or(1);
         let race_workers = available_workers
             .min(usize::from(gate_policy.max_race_workers.get()))
             .max(1);
-        let ring_capacity = usize::try_from(gate_policy.ring_capacity.get())
-            .unwrap_or(MAX_GATE_RING_FLOOR)
-            .max(MAX_GATE_RING_FLOOR);
 
-        GateDecision::Run {
-            stage_cap_sub_ticks: stage_cap,
-            global_cap_sub_ticks: remaining_global_cap,
+        GateDecision::Run(PreLpPlan {
+            propagation_sub_ticks: gate_policy.propagation.sub_ticks(nnz, integers).max(1),
+            stages,
+            fix_propagate_attempts,
             race_workers,
-            ring_capacity,
-        }
+        })
     }
 
-    /// Executes pre-LP propagation and bounded ring race cleanly under `DetClock` frames.
+    /// Executes propagation and the canonical stage sequence until the first incumbent.
     pub(crate) fn execute(
         req: BeforeLpExecRequest<'_>,
         global_clock: &mut clock::GlobalClock,
@@ -118,50 +226,31 @@ impl BeforeLpGate {
         let mut ledger = heur::HeuristicLedger::new();
         let mut delta = metrics::MetricsDelta::new();
         let mip_policy = req.mip_policy;
-        let active_level = req.ctx.objective.active_level;
         let km = &req.ctx.problems.kernel_model;
         let structure = &req.ctx.problems.structure;
         let cancel = req.cancel;
-        let GateDecision::Run {
-            stage_cap_sub_ticks,
-            global_cap_sub_ticks,
-            race_workers,
-            ring_capacity,
-        } = req.decision
-        else {
-            return Ok(BeforeLpOutcome {
-                best_candidate: None,
-                suite_ledger: ledger,
-                delta,
-                implied_fixings: Vec::new(),
-                proved_infeasible: false,
-            });
+        let GateDecision::Run(plan) = req.decision else {
+            return Ok(BeforeLpOutcome::empty(ledger, delta, Vec::new()));
         };
-
         if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(BeforeLpOutcome {
-                best_candidate: None,
-                suite_ledger: ledger,
-                delta,
-                implied_fixings: Vec::new(),
-                proved_infeasible: false,
-            });
+            return Ok(BeforeLpOutcome::empty(ledger, delta, Vec::new()));
         }
 
         let mut main_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut root_trail = trail::Trail::from_model(km);
         let mut prop = propagation::Propagation::new(Arc::clone(km));
-
-        let prop_cap = (stage_cap_sub_ticks / 4).max(1);
-        let prop_frame_cap = global_cap_sub_ticks.map_or(prop_cap, |rem| prop_cap.min(rem.max(1)));
+        let prop_cap = clip_to_limits(
+            plan.propagation_sub_ticks,
+            hard_cap(mip_policy, global_clock, req.outer_cap_sub_ticks, 0),
+        );
         let prop_res = {
             let t0 = main_clk.spent_sub_ticks();
-            let mut frame = main_clk.push_frame_sub_ticks(prop_frame_cap);
+            let mut frame = main_clk.push_frame_sub_ticks(prop_cap);
             let out = prop.propagate(
                 &mut root_trail,
                 structure,
-                active_level,
+                req.ctx.objective.active_level,
                 None,
                 frame.clock_mut(),
             );
@@ -169,16 +258,12 @@ impl BeforeLpGate {
             delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
             out
         };
-
+        let mut pipeline_spent = main_clk.spent_sub_ticks();
+        global_clock.merge_deltas([main_clk.take_delta()]);
         if matches!(prop_res, propagation::PropagateOutcome::Conflict { .. }) {
-            let clk_delta = main_clk.take_delta();
-            global_clock.merge_deltas([clk_delta]);
             return Ok(BeforeLpOutcome {
-                best_candidate: None,
-                suite_ledger: ledger,
-                delta,
-                implied_fixings: Vec::new(),
                 proved_infeasible: true,
+                ..BeforeLpOutcome::empty(ledger, delta, Vec::new())
             });
         }
 
@@ -192,398 +277,377 @@ impl BeforeLpGate {
             }
         }
 
-        let pre_clk_spent = main_clk.spent_sub_ticks();
-        let rem_heur_budget =
-            stage_cap_sub_ticks.saturating_sub(pre_clk_spent.min(stage_cap_sub_ticks));
-        let rem_global_after_prop =
-            global_cap_sub_ticks.map(|rem| rem.saturating_sub(pre_clk_spent));
-        let main_delta = main_clk.take_delta();
-        global_clock.merge_deltas([main_delta]);
-
-        let pre_lp_enabled =
-            mip_policy.heur.enabled.is_on() && mip_policy.heur.pre_lp_enabled.is_on();
-        if rem_heur_budget == 0 || !pre_lp_enabled || rem_global_after_prop == Some(0) {
-            return Ok(BeforeLpOutcome {
-                best_candidate: None,
-                suite_ledger: ledger,
-                delta,
-                implied_fixings,
-                proved_infeasible: false,
-            });
+        if mip_policy.heur.enabled.is_off() || mip_policy.heur.pre_lp_enabled.is_off() {
+            return Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings));
         }
 
-        let pre_lp_metrics = metrics::Metrics::new();
-        let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-        let lock_budget = clock::DetClock::work_units_to_sub_ticks(
-            nnz_u64.saturating_mul(2).clamp(4_096, 131_072),
-        )
-        .min((rem_heur_budget / 2).max(1))
-        .max(1);
-        let lock_stage_cap = lock_budget;
-        let lock_comp_headroom = if crate::heur::verify::has_continuous_columns(km) {
-            suite::sibling_completion_cap_sub(
-                km,
-                heur::ExecutionStage::PreLp,
-                &pre_lp_metrics,
-                &mip_policy.lp_bridge,
-            )
-            .min(clock::DetClock::work_units_to_sub_ticks(65_536))
-        } else {
-            0
-        };
-        let lock_unclipped = lock_stage_cap.saturating_add(lock_comp_headroom).max(1);
-        let lock_frame_cap = rem_global_after_prop
-            .map_or(lock_unclipped, |rem| lock_unclipped.min(rem))
-            .max(1);
-        let lock_out = run_pre_lp_rule_slice(PreLpSliceRequest {
-            worker: clock::WorkerId::MAIN,
-            km,
-            structure,
-            active_slot: req.ctx.objective.active_slot,
-            mip_policy,
-            stage_budget_sub_ticks: lock_stage_cap,
-            frame_cap_sub_ticks: lock_frame_cap,
-            slice: Some(&[heur::ledger::RuleFamily::LockFixing]),
-            pre_lp_seed: None,
-            cancel,
-        })?;
-        let pre_lp_seed = lock_out.pre_lp_seed;
-        global_clock.merge_deltas([lock_out.clock_delta]);
-        let lock_sub_mip_ticks = lock_out.sub_mip_sub_ticks.min(lock_out.spent_sub_ticks);
-        let lock_heur_ticks = lock_out.spent_sub_ticks.saturating_sub(lock_sub_mip_ticks);
-        delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, lock_heur_ticks);
-        if lock_sub_mip_ticks > 0 {
-            delta.add_phase_sub_ticks(metrics::Phase::SubMip, lock_sub_mip_ticks);
-        }
-        delta.heur_lp_sub_ticks = delta
-            .heur_lp_sub_ticks
-            .saturating_add(lock_out.heur_lp_sub_ticks);
-        ledger.merge_barrier_delta(&lock_out.ledger);
-
-        let mut ring: Vec<heur::PrimalCandidate> = Vec::with_capacity(ring_capacity);
-        for cand in lock_out.candidates {
-            insert_into_ring(&mut ring, cand, ring_capacity);
-        }
-        if !ring.is_empty() {
-            let mut eval_clk =
-                clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-            let mut lock_ring = Vec::new();
-            std::mem::swap(&mut lock_ring, &mut ring);
-            let best_candidate = lock_ring.into_iter().find_map(|cand| {
-                node_tasks::incumbent_from_heur_candidate(
-                    node_tasks::HeurEvalInput {
-                        ctx: req.ctx,
-                        mip_policy,
-                        incumbent_bound: None,
-                        held_limits: req.exact_held,
-                        found_at_node: 0,
-                        found_work_sub_ticks: global_clock.level_sub_ticks(),
-                        cancel,
-                    },
-                    cand,
-                    &mut eval_clk,
-                )
-            });
-            let eval_delta = eval_clk.take_delta();
-            global_clock.merge_deltas([eval_delta]);
-            if best_candidate.is_some() {
+        let mut seed: Option<Arc<[i64]>> = None;
+        for stage_plan in plan.stages {
+            if let clock::CheckOutcome::Stop(_) =
+                search::check_budget(mip_policy, global_clock, cancel)
+            {
+                break;
+            }
+            if hard_cap(
+                mip_policy,
+                global_clock,
+                req.outer_cap_sub_ticks,
+                pipeline_spent,
+            ) == Some(0)
+            {
+                break;
+            }
+            let stage_req = StageRunRequest {
+                ctx: req.ctx,
+                mip_policy,
+                execution: req.execution,
+                plan: &plan,
+                stage_plan,
+                seed: seed.clone(),
+                outer_cap_sub_ticks: req.outer_cap_sub_ticks,
+                exact_held: req.exact_held,
+                cancel,
+            };
+            let stage_out = run_stage(
+                stage_req,
+                global_clock,
+                (&mut ledger, &mut delta, &mut pipeline_spent),
+            )?;
+            if stage_out.seed.is_some() {
+                seed = stage_out.seed;
+            }
+            if let Some(best) = stage_out.incumbent {
                 return Ok(BeforeLpOutcome {
-                    best_candidate,
-                    suite_ledger: ledger,
-                    delta,
-                    implied_fixings,
-                    proved_infeasible: false,
+                    best_candidate: Some(best),
+                    ..BeforeLpOutcome::empty(ledger, delta, implied_fixings)
                 });
             }
         }
 
-        let rem_heur_after_lock = rem_heur_budget.saturating_sub(lock_out.spent_sub_ticks);
-        let rem_global_after_lock =
-            rem_global_after_prop.map(|rem| rem.saturating_sub(lock_out.spent_sub_ticks));
-        if rem_heur_after_lock == 0
-            || rem_global_after_lock == Some(0)
-            || clock::CancelToken::any_cancelled(cancel)
-        {
-            return Ok(BeforeLpOutcome {
-                best_candidate: None,
-                suite_ledger: ledger,
-                delta,
-                implied_fixings,
-                proved_infeasible: false,
-            });
-        }
-
-        let shared_worker_budget =
-            (rem_heur_after_lock / u64::try_from(race_workers).unwrap_or(1)).max(1);
-        let comp_headroom = if crate::heur::verify::has_continuous_columns(km) {
-            suite::sibling_completion_cap_sub(
-                km,
-                heur::ExecutionStage::PreLp,
-                &pre_lp_metrics,
-                &mip_policy.lp_bridge,
-            )
-            .min(clock::DetClock::work_units_to_sub_ticks(65_536))
-        } else {
-            0
-        };
-
-        if race_workers == 1 {
-            let worker_search_budget = rem_heur_after_lock.max(1);
-            let worker_unclipped = worker_search_budget.saturating_add(comp_headroom);
-            let worker_frame_cap =
-                rem_global_after_lock.map_or(worker_unclipped, |rem| worker_unclipped.min(rem));
-            let worker_out = run_pre_lp_worker(
-                PreLpSliceRequest {
-                    worker: clock::WorkerId::MAIN,
-                    km,
-                    structure,
-                    active_slot: req.ctx.objective.active_slot,
-                    mip_policy,
-                    stage_budget_sub_ticks: worker_search_budget,
-                    frame_cap_sub_ticks: worker_frame_cap,
-                    slice: None,
-                    pre_lp_seed: pre_lp_seed.as_deref(),
-                    cancel,
-                },
-                race_workers,
-            )?;
-            global_clock.merge_deltas([worker_out.clock_delta]);
-            let sub_mip_ticks = worker_out.sub_mip_sub_ticks.min(worker_out.spent_sub_ticks);
-            let heur_ticks = worker_out.spent_sub_ticks.saturating_sub(sub_mip_ticks);
-            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, heur_ticks);
-            if sub_mip_ticks > 0 {
-                delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip_ticks);
-            }
-            delta.heur_lp_sub_ticks = delta
-                .heur_lp_sub_ticks
-                .saturating_add(worker_out.heur_lp_sub_ticks);
-            ledger.merge_barrier_delta(&worker_out.ledger);
-            for cand in worker_out.candidates {
-                insert_into_ring(&mut ring, cand, ring_capacity);
-            }
-        } else {
-            let wcount = exec::WorkerCount::new(u16::try_from(race_workers).unwrap_or(1))
-                .map_err(|source| search::SearchError::Exec { source })?;
-            let race_exec = match req.execution {
-                exec::Execution::Pool { pool, .. } => exec::Execution::Pool {
-                    pool: pool.clone(),
-                    workers: wcount,
-                },
-                _ => {
-                    let cfg = exec::ThreadPoolConfig::new(wcount);
-                    let pool = exec::ThreadPool::new(cfg)
-                        .map_err(|source| search::SearchError::Exec { source })?;
-                    exec::Execution::Pool {
-                        pool,
-                        workers: wcount,
-                    }
-                }
-            };
-            let solve_id = exec::SolveId::new(1);
-            let km_arc = Arc::clone(km);
-            let struct_arc = Arc::clone(structure);
-            let active_slot = req.ctx.objective.active_slot;
-            let policy_copy = *mip_policy;
-            let cancel_owned = cancel.cloned();
-            let seed_arc = pre_lp_seed.map(Arc::<[i64]>::from);
-
-            let raw_res = race_exec.execute_epoch(solve_id, cancel, move |wid| {
-                let (_, horizon) = pre_lp_worker_slice_for(wid, race_workers);
-                let worker_search_budget = match horizon {
-                    PreLpWorkerHorizon::FullStage => rem_heur_after_lock.max(1),
-                    PreLpWorkerHorizon::SharedSlice => shared_worker_budget,
-                };
-                let worker_unclipped = worker_search_budget.saturating_add(comp_headroom);
-                let worker_frame_cap = rem_global_after_lock
-                    .map_or(worker_unclipped, |rem| worker_unclipped.min(rem))
-                    .max(1);
-                run_pre_lp_worker(
-                    PreLpSliceRequest {
-                        worker: wid,
-                        km: &km_arc,
-                        structure: &struct_arc,
-                        active_slot,
-                        mip_policy: &policy_copy,
-                        stage_budget_sub_ticks: worker_search_budget,
-                        frame_cap_sub_ticks: worker_frame_cap,
-                        slice: None,
-                        pre_lp_seed: seed_arc.as_deref(),
-                        cancel: cancel_owned.as_ref(),
-                    },
-                    race_workers,
-                )
-            });
-
-            let worker_results: Vec<WorkerRaceOutput> = match raw_res {
-                Ok(list) => list.into_iter().collect::<Result<Vec<_>, _>>()?,
-                Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
-                Err(source) => return Err(search::SearchError::Exec { source }),
-            };
-
-            let mut sorted = worker_results;
-            sorted.sort_by_key(|w| w.worker);
-            let mut clk_deltas = Vec::with_capacity(sorted.len());
-            for w in sorted {
-                clk_deltas.push(w.clock_delta);
-                let sub_mip_ticks = w.sub_mip_sub_ticks.min(w.spent_sub_ticks);
-                let heur_ticks = w.spent_sub_ticks.saturating_sub(sub_mip_ticks);
-                delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, heur_ticks);
-                if sub_mip_ticks > 0 {
-                    delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip_ticks);
-                }
-                delta.heur_lp_sub_ticks =
-                    delta.heur_lp_sub_ticks.saturating_add(w.heur_lp_sub_ticks);
-                ledger.merge_barrier_delta(&w.ledger);
-                for cand in w.candidates {
-                    insert_into_ring(&mut ring, cand, ring_capacity);
-                }
-            }
-            global_clock.merge_deltas(clk_deltas);
-        }
-
-        let mut eval_clk =
-            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-        let best_candidate = ring.into_iter().find_map(|cand| {
-            node_tasks::incumbent_from_heur_candidate(
-                node_tasks::HeurEvalInput {
-                    ctx: req.ctx,
-                    mip_policy,
-                    incumbent_bound: None,
-                    held_limits: req.exact_held,
-                    found_at_node: 0,
-                    found_work_sub_ticks: global_clock.level_sub_ticks(),
-                    cancel,
-                },
-                cand,
-                &mut eval_clk,
-            )
-        });
-        let eval_delta = eval_clk.take_delta();
-        global_clock.merge_deltas([eval_delta]);
-
-        Ok(BeforeLpOutcome {
-            best_candidate,
-            suite_ledger: ledger,
-            delta,
-            implied_fixings,
-            proved_infeasible: false,
-        })
+        Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings))
     }
 }
 
-struct WorkerRaceOutput {
-    worker: clock::WorkerId,
+/// Tightest of the remaining global work and the remaining outer (root stage) cap.
+fn hard_cap(
+    mip_policy: &policy::MipPolicy,
+    global_clock: &clock::GlobalClock,
+    outer_cap_sub_ticks: Option<u64>,
+    pipeline_spent: u64,
+) -> Option<u64> {
+    let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    let outer_rem = outer_cap_sub_ticks.map(|cap| cap.saturating_sub(pipeline_spent));
+
+    match (global_rem, outer_rem) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn clip_to_limits(cap: u64, hard: Option<u64>) -> u64 {
+    hard.map_or(cap, |rem| cap.min(rem)).max(1)
+}
+
+struct StageRunRequest<'a> {
+    ctx: &'a Arc<state::LevelContext>,
+    mip_policy: &'a policy::MipPolicy,
+    execution: &'a exec::Execution,
+    plan: &'a PreLpPlan,
+    stage_plan: PreLpStagePlan,
+    seed: Option<Arc<[i64]>>,
+    outer_cap_sub_ticks: Option<u64>,
+    exact_held: &'a [number::Rational],
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+struct StageRunOutput {
+    incumbent: Option<search::IncumbentRecord>,
+    seed: Option<Arc<[i64]>>,
+}
+
+/// Runs the jobs of one stage, sequentially (stopping at the first verified incumbent) or
+/// concurrently (merging at a barrier in canonical job order).
+fn run_stage(
+    req: StageRunRequest<'_>,
+    global_clock: &mut clock::GlobalClock,
+    accounting: (
+        &mut heur::HeuristicLedger,
+        &mut metrics::MetricsDelta,
+        &mut u64,
+    ),
+) -> Result<StageRunOutput, search::SearchError> {
+    let (ledger, delta, pipeline_spent) = accounting;
+    let km = &req.ctx.problems.kernel_model;
+    let jobs = req.stage_plan.stage.jobs();
+    let job_budget = req.stage_plan.job_budget_sub_ticks();
+    let completion_headroom = if km.has_continuous_columns() {
+        let floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
+        suite::sibling_completion_cap_sub(
+            km,
+            heur::ExecutionStage::PreLp,
+            &metrics::Metrics::new(),
+            &req.mip_policy.lp_bridge,
+        )
+        .min(job_budget.max(floor))
+    } else {
+        0
+    };
+    let job_spec = JobSpec {
+        stage: req.stage_plan.stage,
+        budget_sub_ticks: job_budget,
+        frame_sub_ticks: job_budget.saturating_add(completion_headroom),
+        fix_propagate_attempts: req.plan.fix_propagate_attempts,
+    };
+    let mut out = StageRunOutput {
+        incumbent: None,
+        seed: None,
+    };
+
+    // Every job's frame is fixed at stage start from an even split of the hard limit, so the
+    // sequential and concurrent schedules hand each job identical caps and the stage as a
+    // whole never overshoots the remaining global or outer limit.
+    let job_count_u64 = u64::try_from(jobs.len()).unwrap_or(1).max(1);
+    let frame_cap = clip_to_limits(
+        job_spec.frame_sub_ticks,
+        hard_cap(
+            req.mip_policy,
+            global_clock,
+            req.outer_cap_sub_ticks,
+            *pipeline_spent,
+        )
+        .map(|rem| rem / job_count_u64),
+    );
+
+    if req.plan.race_workers <= 1 || jobs.len() <= 1 {
+        for job_index in 0..jobs.len() {
+            if clock::CancelToken::any_cancelled(req.cancel) {
+                break;
+            }
+            let job_out = run_pre_lp_job(JobRequest {
+                job_index,
+                spec: job_spec,
+                frame_cap_sub_ticks: frame_cap,
+                km,
+                structure: &req.ctx.problems.structure,
+                active_slot: req.ctx.objective.active_slot,
+                mip_policy: req.mip_policy,
+                seed: req.seed.as_deref(),
+                cancel: req.cancel,
+            })?;
+            let candidates = absorb_job(
+                job_out,
+                req.seed.as_deref(),
+                (ledger, delta, pipeline_spent),
+                &mut out.seed,
+                global_clock,
+            );
+            out.incumbent = verify_first(&req, candidates, global_clock);
+            if out.incumbent.is_some() {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    let workers = req.plan.race_workers.min(jobs.len()).max(1);
+    let wcount = exec::WorkerCount::new(u16::try_from(workers).unwrap_or(1))
+        .map_err(|source| search::SearchError::Exec { source })?;
+    let race_exec = match req.execution {
+        exec::Execution::Pool { pool, .. } => exec::Execution::Pool {
+            pool: pool.clone(),
+            workers: wcount,
+        },
+        _ => exec::Execution::Dedicated(wcount),
+    };
+    let km_arc = Arc::clone(km);
+    let struct_arc = Arc::clone(&req.ctx.problems.structure);
+    let active_slot = req.ctx.objective.active_slot;
+    let policy_copy = *req.mip_policy;
+    let cancel_owned = req.cancel.cloned();
+    let seed_arc = req.seed.clone();
+    let job_count = jobs.len();
+    let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
+        let mut outs = Vec::new();
+        for job_index in (wid.index()..job_count).step_by(workers) {
+            outs.push(run_pre_lp_job(JobRequest {
+                job_index,
+                spec: job_spec,
+                frame_cap_sub_ticks: frame_cap,
+                km: &km_arc,
+                structure: &struct_arc,
+                active_slot,
+                mip_policy: &policy_copy,
+                seed: seed_arc.as_deref(),
+                cancel: cancel_owned.as_ref(),
+            })?);
+        }
+        Ok::<_, search::SearchError>(outs)
+    });
+    let mut job_outs: Vec<JobOutput> = match raw_res {
+        Ok(list) => {
+            let mut flat = Vec::new();
+            for worker_outs in list {
+                flat.extend(worker_outs?);
+            }
+            flat
+        }
+        Err(exec::ExecError::Cancelled { .. }) => Vec::new(),
+        Err(source) => return Err(search::SearchError::Exec { source }),
+    };
+    job_outs.sort_by_key(|j| j.job_index);
+
+    let mut staged_candidates = Vec::with_capacity(job_outs.len());
+    for job_out in job_outs {
+        staged_candidates.push(absorb_job(
+            job_out,
+            req.seed.as_deref(),
+            (ledger, delta, pipeline_spent),
+            &mut out.seed,
+            global_clock,
+        ));
+    }
+    for candidates in staged_candidates {
+        out.incumbent = verify_first(&req, candidates, global_clock);
+        if out.incumbent.is_some() {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Charges one finished job to the ledger, metrics, global clock, and pipeline total, keeps
+/// the first new seed in canonical job order, and returns its candidates ranked by objective.
+fn absorb_job(
+    job_out: JobOutput,
+    stage_seed: Option<&[i64]>,
+    accounting: (
+        &mut heur::HeuristicLedger,
+        &mut metrics::MetricsDelta,
+        &mut u64,
+    ),
+    stage_out_seed: &mut Option<Arc<[i64]>>,
+    global_clock: &mut clock::GlobalClock,
+) -> Vec<heur::PrimalCandidate> {
+    let (ledger, delta, pipeline_spent) = accounting;
+    global_clock.merge_deltas([job_out.clock_delta]);
+    *pipeline_spent = pipeline_spent.saturating_add(job_out.spent_sub_ticks);
+    let sub_mip = job_out.sub_mip_sub_ticks.min(job_out.spent_sub_ticks);
+    delta.add_phase_sub_ticks(
+        metrics::Phase::RootHeuristics,
+        job_out.spent_sub_ticks.saturating_sub(sub_mip),
+    );
+    if sub_mip > 0 {
+        delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip);
+    }
+    delta.heur_lp_sub_ticks = delta
+        .heur_lp_sub_ticks
+        .saturating_add(job_out.heur_lp_sub_ticks);
+    ledger.merge_barrier_delta(&job_out.ledger);
+    if stage_out_seed.is_none()
+        && let Some(new_seed) = job_out.seed
+        && stage_seed != Some(new_seed.as_slice())
+    {
+        *stage_out_seed = Some(Arc::from(new_seed));
+    }
+    let mut candidates = job_out.candidates;
+    candidates.sort_by(|a, b| {
+        a.objective
+            .cmp(&b.objective)
+            .then_with(|| a.slot.cmp(&b.slot))
+    });
+
+    candidates
+}
+
+/// Verifies `candidates` in order against the original model and returns the first accepted.
+fn verify_first(
+    req: &StageRunRequest<'_>,
+    candidates: Vec<heur::PrimalCandidate>,
+    global_clock: &mut clock::GlobalClock,
+) -> Option<search::IncumbentRecord> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut eval_clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        req.mip_policy.execution.family_weights(),
+    );
+    let found = candidates.into_iter().find_map(|cand| {
+        node_tasks::incumbent_from_heur_candidate(
+            node_tasks::HeurEvalInput {
+                ctx: req.ctx,
+                mip_policy: req.mip_policy,
+                incumbent_bound: None,
+                held_limits: req.exact_held,
+                found_at_node: 0,
+                found_work_sub_ticks: global_clock.level_sub_ticks(),
+                discovery: search::Discovery::new(
+                    heur::ExecutionStage::PreLp,
+                    metrics::Phase::RootHeuristics,
+                    global_clock.cumulative_sub_ticks(),
+                ),
+                cancel: req.cancel,
+            },
+            cand,
+            &mut eval_clk,
+        )
+    });
+    global_clock.merge_deltas([eval_clk.take_delta()]);
+
+    found
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JobSpec {
+    stage: PreLpStage,
+    budget_sub_ticks: u64,
+    frame_sub_ticks: u64,
+    fix_propagate_attempts: usize,
+}
+
+struct JobRequest<'a> {
+    job_index: usize,
+    spec: JobSpec,
+    frame_cap_sub_ticks: u64,
+    km: &'a Arc<crate::kernel::model::Model>,
+    structure: &'a Arc<structure::Structure>,
+    active_slot: usize,
+    mip_policy: &'a policy::MipPolicy,
+    seed: Option<&'a [i64]>,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+struct JobOutput {
+    job_index: usize,
     candidates: Vec<heur::PrimalCandidate>,
     ledger: heur::HeuristicLedger,
     spent_sub_ticks: u64,
     sub_mip_sub_ticks: u64,
     heur_lp_sub_ticks: u64,
     clock_delta: clock::ClockDelta,
-    pre_lp_seed: Option<Vec<i64>>,
+    seed: Option<Vec<i64>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreLpWorkerHorizon {
-    FullStage,
-    SharedSlice,
-}
-
-fn pre_lp_worker_slice_for(
-    worker: clock::WorkerId,
-    race_workers: usize,
-) -> (&'static [heur::ledger::RuleFamily], PreLpWorkerHorizon) {
-    const MAIN_SLICE: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::FeasibilityJump,
-        heur::ledger::RuleFamily::RapidClique,
-        heur::ledger::RuleFamily::DepGraph,
-        heur::ledger::RuleFamily::SetCover,
-        heur::ledger::RuleFamily::Shift,
-    ];
-    const JUMP_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
-
-    if race_workers <= 1 {
-        return (MAIN_SLICE, PreLpWorkerHorizon::FullStage);
-    }
-
-    let idx = worker.index();
-    let jump_idx = race_workers.saturating_sub(1).min(3);
-    if idx == jump_idx {
-        return (JUMP_ONLY, PreLpWorkerHorizon::FullStage);
-    }
-
-    let slice: &'static [heur::ledger::RuleFamily] = match race_workers {
-        2 => &[
-            heur::ledger::RuleFamily::RapidClique,
-            heur::ledger::RuleFamily::DepGraph,
-            heur::ledger::RuleFamily::SetCover,
-            heur::ledger::RuleFamily::Shift,
-            heur::ledger::RuleFamily::IntervalSweep,
-        ],
-        3 => match idx {
-            0 => &[
-                heur::ledger::RuleFamily::SetCover,
-                heur::ledger::RuleFamily::IntervalSweep,
-            ],
-            _ => &[
-                heur::ledger::RuleFamily::RapidClique,
-                heur::ledger::RuleFamily::DepGraph,
-                heur::ledger::RuleFamily::Shift,
-            ],
-        },
-        _ => match idx % 3 {
-            0 => &[
-                heur::ledger::RuleFamily::SetCover,
-                heur::ledger::RuleFamily::IntervalSweep,
-            ],
-            1 => &[heur::ledger::RuleFamily::RapidClique],
-            _ => &[
-                heur::ledger::RuleFamily::DepGraph,
-                heur::ledger::RuleFamily::Shift,
-                heur::ledger::RuleFamily::IntervalSweep,
-            ],
-        },
-    };
-
-    (slice, PreLpWorkerHorizon::SharedSlice)
-}
-
-fn run_pre_lp_worker(
-    req: PreLpSliceRequest<'_>,
-    race_workers: usize,
-) -> Result<WorkerRaceOutput, search::SearchError> {
-    let (slice, _) = pre_lp_worker_slice_for(req.worker, race_workers);
-
-    run_pre_lp_rule_slice(PreLpSliceRequest {
-        slice: Some(slice),
-        ..req
-    })
-}
-
-struct PreLpSliceRequest<'a> {
-    worker: clock::WorkerId,
-    km: &'a Arc<crate::kernel::model::Model>,
-    structure: &'a Arc<structure::Structure>,
-    active_slot: usize,
-    mip_policy: &'a policy::MipPolicy,
-    stage_budget_sub_ticks: u64,
-    frame_cap_sub_ticks: u64,
-    slice: Option<&'static [heur::ledger::RuleFamily]>,
-    pre_lp_seed: Option<&'a [i64]>,
-    cancel: Option<&'a clock::CancelToken>,
-}
-
-fn run_pre_lp_rule_slice(
-    req: PreLpSliceRequest<'_>,
-) -> Result<WorkerRaceOutput, search::SearchError> {
-    let worker = req.worker;
+/// Runs one stage job (a single rule family) in a fresh suite on its own clock.
+fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError> {
     let mip_policy = req.mip_policy;
-    let mut clk = clock::DetClock::new(worker, mip_policy.execution.family_weights());
+    let rule_slice = req
+        .spec
+        .stage
+        .jobs()
+        .get(req.job_index..=req.job_index)
+        .unwrap_or(&[]);
+    // The job clock is labelled by the canonical job index rather than the executing thread:
+    // rules seed their random streams from the clock's worker id, so a job draws the same
+    // stream whether it runs on the main thread or on any concurrent worker.
+    let job_worker = clock::WorkerId::new(u16::try_from(req.job_index).unwrap_or(u16::MAX));
+    let mut clk = clock::DetClock::new(job_worker, mip_policy.execution.family_weights());
     let t0 = clk.spent_sub_ticks();
     let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
-    if let Some(seed) = req.pre_lp_seed {
-        suite_driver.set_pre_lp_seed(Some(seed.to_vec()));
-    }
+    suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
+    suite_driver.set_fix_propagate_attempts(Some(req.spec.fix_propagate_attempts));
     let m_snap = metrics::Metrics::new();
 
     let mut frame = clk.push_frame_sub_ticks(req.frame_cap_sub_ticks);
@@ -597,131 +661,446 @@ fn run_pre_lp_rule_slice(
         dual_stagnated: heur::DualStagnationState::Nominal,
         tree_nodes_explored: 0,
         metrics: &m_snap,
-        stage_budget_sub_ticks: Some(req.stage_budget_sub_ticks),
+        stage_budget_sub_ticks: Some(req.spec.budget_sub_ticks),
         cancel: req.cancel,
-        selected_rules: req.slice,
+        selected_rules: Some(rule_slice),
     };
     let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
     let _ = frame.finish();
-    let pre_lp_seed = suite_driver.take_pre_lp_seed();
 
     let spent = clk.spent_sub_ticks().saturating_sub(t0);
     let sw = suite_driver.last_stage_work();
-    let sub_mip_sub_ticks = sw.sub_mip_sub_ticks.min(spent);
-    let heur_lp_sub_ticks = sw.heur_lp_sub_ticks;
-    let clock_delta = clk.take_delta();
-    let outcome = if candidates.is_empty() {
-        heur::SlotOutcome::NoSolution
-    } else {
-        heur::SlotOutcome::FoundSolution
-    };
-    let mut ledger = suite_driver.ledger;
-    ledger.record(heur::LedgerDelta::new(
-        policy::HeuristicSlot::GLOBAL,
-        spent,
-        outcome,
-        0,
-    ));
+    let seed = suite_driver.take_pre_lp_seed();
 
-    Ok(WorkerRaceOutput {
-        worker,
+    Ok(JobOutput {
+        job_index: req.job_index,
         candidates,
-        ledger,
+        ledger: suite_driver.ledger,
         spent_sub_ticks: spent,
-        sub_mip_sub_ticks,
-        heur_lp_sub_ticks,
-        clock_delta,
-        pre_lp_seed,
+        sub_mip_sub_ticks: sw.sub_mip_sub_ticks.min(spent),
+        heur_lp_sub_ticks: sw.heur_lp_sub_ticks,
+        clock_delta: clk.take_delta(),
+        seed,
     })
-}
-
-fn insert_into_ring(
-    ring: &mut Vec<heur::PrimalCandidate>,
-    cand: heur::PrimalCandidate,
-    cap: usize,
-) {
-    ring.push(cand);
-    ring.sort_by(|a, b| {
-        a.objective
-            .cmp(&b.objective)
-            .then_with(|| a.slot.cmp(&b.slot))
-    });
-    if ring.len() > cap {
-        ring.truncate(cap);
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use milp_core::{clock, domain, exec, problem};
 
+    use crate::branch::state;
     use crate::kernel::model;
     use crate::policy;
     use crate::search::before_lp;
 
-    #[test]
-    fn before_lp_gate_scales_smoothly_with_nnz_and_preserves_prefix_determinism() {
-        let gate_pol = policy::BeforeLpGatePolicy::default();
-        let mut prev_cap = 0_u64;
+    /// Binary covering model with `nrows` three-term cover rows over `nbin` binaries plus
+    /// `ncont` continuous columns, each linked to one binary by `y_k <= 4 x_k`.
+    fn cover_model(nrows: usize, nbin: usize, ncont: usize) -> problem::Problem {
+        let mut mb = problem::builder::Builder::new();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let vars: Vec<_> = (0..nbin).map(|_| mb.add_binary().unwrap()).collect();
+        for r in 0..nrows {
+            let a = (r * 3) % nbin;
+            let terms = vec![
+                (vars.get(a).copied().unwrap(), 1),
+                (vars.get((a + 1) % nbin).copied().unwrap(), 1),
+                (vars.get((a + 2) % nbin).copied().unwrap(), 1),
+            ];
+            mb.add_linear_domain(terms, domain::Range::AtLeast(1), origin)
+                .unwrap();
+        }
+        for k in 0..ncont {
+            let y = mb.add_continuous(0, 4).unwrap();
+            let x = vars.get(k % nbin).copied().unwrap();
+            mb.add_linear_domain(vec![(y, 1), (x, -4)], domain::Range::AtMost(0), origin)
+                .unwrap();
+        }
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1)),
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb.build().unwrap()
+    }
 
-        for (nrows, ncols) in [(10_usize, 40_usize), (40, 400), (200, 1_200)] {
-            let mut mb = problem::builder::Builder::new();
-            let tag = problem::constraint::Tag::new(0);
-            let origin = problem::constraint::Origin::Model(tag);
-            let mut vars = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                vars.push(mb.add_binary().unwrap());
-            }
-            for r in 0..nrows {
-                let a = (r * 3) % ncols;
-                let b = (a + 1) % ncols;
-                let c = (a + 2) % ncols;
-                let terms = vec![
-                    (vars.get(a).copied().unwrap(), 1),
-                    (vars.get(b).copied().unwrap(), 1),
-                    (vars.get(c).copied().unwrap(), 1),
-                ];
-                mb.add_linear_domain(terms, domain::Range::AtLeast(1), origin)
-                    .unwrap();
-            }
-            mb.add_level(
-                problem::objective::Sense::Minimize,
-                vars.iter().map(|&v| (v, 1)),
-                0_i64,
-                problem::objective::HoldRule::exact(),
+    fn run_plan(nrows: usize, nbin: usize, ncont: usize, workers: usize) -> before_lp::PreLpPlan {
+        let km = model::Model::from_problem(&cover_model(nrows, nbin, ncont)).unwrap();
+        match before_lp::BeforeLpGate::decide(
+            &policy::BeforeLpGatePolicy::default(),
+            &km,
+            false,
+            workers,
+        ) {
+            before_lp::GateDecision::Run(plan) => plan,
+            before_lp::GateDecision::Skip => panic!("expected a pre-LP plan"),
+        }
+    }
+
+    fn level_ctx(
+        prob: problem::Problem,
+        mip_policy: &policy::MipPolicy,
+    ) -> Arc<state::LevelContext> {
+        let mut pre_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        let (pre_out, _) = crate::search::restart::run_bounded_presolve(
+            &prob,
+            mip_policy.presolve,
+            milp_core::space::Acceptance::Every,
+            mip_policy,
+            (&mut g_clk, &mut pre_clk),
+            None,
+        )
+        .expect("presolve ok");
+        let prob_arc = Arc::new(prob);
+        match pre_out {
+            crate::presolve::record::Outcome::Reduced(red) => Arc::new(
+                crate::search::restart::build_level_ctx(
+                    Arc::new(red.problem),
+                    prob_arc,
+                    red.postsolve,
+                    red.structure,
+                    0,
+                )
+                .expect("ctx"),
+            ),
+            crate::presolve::record::Outcome::Unchanged {
+                postsolve,
+                structure,
+                ..
+            } => Arc::new(
+                crate::search::restart::build_level_ctx(
+                    Arc::clone(&prob_arc),
+                    prob_arc,
+                    *postsolve,
+                    *structure,
+                    0,
+                )
+                .expect("ctx"),
+            ),
+            other => panic!("unexpected presolve outcome: {other:?}"),
+        }
+    }
+
+    fn pool_execution(workers: u16) -> exec::Execution {
+        if workers <= 1 {
+            return exec::Execution::Inline;
+        }
+        let count = exec::WorkerCount::new(workers).expect("workers");
+        exec::Execution::Pool {
+            pool: exec::ThreadPool::new(exec::ThreadPoolConfig::new(count)).expect("pool"),
+            workers: count,
+        }
+    }
+
+    fn execute_gate(
+        ctx: &Arc<state::LevelContext>,
+        mip_policy: &policy::MipPolicy,
+        workers: u16,
+        has_incumbent: bool,
+    ) -> Option<before_lp::BeforeLpOutcome> {
+        execute_gate_capped(ctx, mip_policy, workers, has_incumbent, None)
+    }
+
+    fn execute_gate_capped(
+        ctx: &Arc<state::LevelContext>,
+        mip_policy: &policy::MipPolicy,
+        workers: u16,
+        has_incumbent: bool,
+        outer_cap_sub_ticks: Option<u64>,
+    ) -> Option<before_lp::BeforeLpOutcome> {
+        let execution = pool_execution(workers);
+        let decision = before_lp::BeforeLpGate::decide(
+            &mip_policy.search.before_lp_gate,
+            &ctx.problems.kernel_model,
+            has_incumbent,
+            usize::from(workers),
+        );
+        if decision == before_lp::GateDecision::Skip {
+            return None;
+        }
+        let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        Some(
+            before_lp::BeforeLpGate::execute(
+                before_lp::BeforeLpExecRequest {
+                    ctx,
+                    mip_policy,
+                    execution: &execution,
+                    decision,
+                    exact_held: &[],
+                    outer_cap_sub_ticks,
+                    cancel: None,
+                },
+                &mut g_clk,
             )
-            .unwrap();
-            let prob = mb.build().unwrap();
-            let km = model::Model::from_problem(&prob).unwrap();
+            .expect("gate ok"),
+        )
+    }
 
-            let dec_unlim = before_lp::BeforeLpGate::decide(&gate_pol, &km, false, 4, None);
-            let dec_500k = before_lp::BeforeLpGate::decide(
-                &gate_pol,
+    #[test]
+    fn stage_limits_grow_smoothly_with_model_size_without_a_ceiling() {
+        let gate = policy::BeforeLpGatePolicy::default();
+        for limit in [
+            gate.propagation,
+            gate.box_repair,
+            gate.fix_propagate,
+            gate.constructive,
+            gate.walk_repair,
+        ] {
+            let mut prev = 0_u64;
+            for nnz in [10_u64, 1_000, 100_000, 10_000_000, 1_000_000_000] {
+                let cur = limit.sub_ticks(nnz, nnz / 4);
+                assert!(cur > prev, "stage limit must grow strictly with size");
+                let expected_wu = u64::from(limit.base_work_units.get())
+                    + u64::from(limit.work_per_nnz.get()) * nnz
+                    + u64::from(limit.work_per_integer.get()) * (nnz / 4);
+                assert_eq!(cur, clock::DetClock::work_units_to_sub_ticks(expected_wu));
+                prev = cur;
+            }
+        }
+    }
+
+    #[test]
+    fn plan_ladder_scales_stage_budgets_and_is_identical_for_one_and_four_workers() {
+        let mut prev: Option<before_lp::PreLpPlan> = None;
+        for (nrows, nbin) in [(10_usize, 40_usize), (40, 400), (200, 1_200), (800, 4_000)] {
+            let one = run_plan(nrows, nbin, 0, 1);
+            let four = run_plan(nrows, nbin, 0, 4);
+            assert_eq!(one.race_workers, 1);
+            assert_eq!(four.race_workers, 4);
+            assert_eq!(
+                one.stages, four.stages,
+                "per-job effort must not depend on threads"
+            );
+            assert_eq!(one.propagation_sub_ticks, four.propagation_sub_ticks);
+            for (idx, stage_plan) in one.stages.iter().enumerate() {
+                assert_eq!(
+                    Some(&stage_plan.stage),
+                    before_lp::PreLpStage::CANONICAL.get(idx)
+                );
+                assert!(stage_plan.job_budget_sub_ticks() > 0);
+            }
+            if let Some(p) = prev {
+                for (a, b) in p.stages.iter().zip(one.stages.iter()) {
+                    assert!(b.limit_sub_ticks > a.limit_sub_ticks);
+                }
+            }
+            prev = Some(one);
+        }
+    }
+
+    #[test]
+    fn fix_propagate_attempts_follow_the_integer_fraction() {
+        let max_attempts = policy::BeforeLpGatePolicy::default()
+            .fix_propagate_max_attempts
+            .as_usize();
+        let mut prev = usize::MAX;
+        for ncont in [0_usize, 40, 200, 800, 4_000] {
+            let plan = run_plan(40, 200, ncont, 1);
+            if ncont == 0 {
+                assert_eq!(plan.fix_propagate_attempts, max_attempts);
+            }
+            assert!(plan.fix_propagate_attempts >= 1);
+            assert!(plan.fix_propagate_attempts <= prev);
+            prev = plan.fix_propagate_attempts;
+        }
+        assert!(
+            prev < max_attempts,
+            "mostly continuous models try fewer orders"
+        );
+    }
+
+    #[test]
+    fn gate_skips_with_incumbent_disabled_policy_or_no_integer_columns() {
+        let gate = policy::BeforeLpGatePolicy::default();
+        let km = model::Model::from_problem(&cover_model(10, 40, 0)).unwrap();
+        assert_eq!(
+            before_lp::BeforeLpGate::decide(&gate, &km, true, 4),
+            before_lp::GateDecision::Skip
+        );
+        let mut off = gate;
+        off.enabled = policy::Switch::Off;
+        assert_eq!(
+            before_lp::BeforeLpGate::decide(&off, &km, false, 4),
+            before_lp::GateDecision::Skip
+        );
+
+        let mut mb = problem::builder::Builder::new();
+        let y = mb.add_continuous(0, 3).unwrap();
+        mb.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(y, 1)],
+            0_i64,
+            problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let lp_only = model::Model::from_problem(&mb.build().unwrap()).unwrap();
+        assert_eq!(
+            before_lp::BeforeLpGate::decide(&gate, &lp_only, false, 4),
+            before_lp::GateDecision::Skip
+        );
+    }
+
+    #[test]
+    fn pipeline_stops_at_first_incumbent_across_sizes_and_workers() {
+        let mip_policy = policy::MipPolicy::default();
+        for (nrows, nbin, k_cap) in [(30_usize, 12_usize, 2_usize), (60, 25, 2), (100, 30, 3)] {
+            let prob = build_cond_card_cover_level0_problem(nrows, nbin, k_cap, 1);
+            let ctx = level_ctx(prob, &mip_policy);
+            assert!(
+                execute_gate(&ctx, &mip_policy, 1, true).is_none(),
+                "a carried incumbent skips the pre-LP block"
+            );
+            let mut objectives = Vec::new();
+            for workers in [1_u16, 4] {
+                let Some(out) = execute_gate(&ctx, &mip_policy, workers, false) else {
+                    continue;
+                };
+                let best = out
+                    .best_candidate
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("no pre-LP incumbent ({nrows}x{nbin}, w={workers})"));
+                objectives.push((best.point.objective.clone(), best.point.values.clone()));
+                let stage_calls: Vec<u64> = before_lp::PreLpStage::CANONICAL
+                    .iter()
+                    .map(|stage| {
+                        stage
+                            .jobs()
+                            .iter()
+                            .map(|rule| out.suite_ledger.slot(rule.slot()).calls)
+                            .sum()
+                    })
+                    .collect();
+                let last_run = stage_calls
+                    .iter()
+                    .rposition(|&c| c > 0)
+                    .expect("a stage ran");
+                let found_stage = before_lp::PreLpStage::CANONICAL
+                    .iter()
+                    .position(|stage| {
+                        stage
+                            .jobs()
+                            .iter()
+                            .any(|rule| out.suite_ledger.slot(rule.slot()).successes > 0)
+                    })
+                    .expect("a stage reported the incumbent");
+                assert_eq!(
+                    last_run, found_stage,
+                    "stages after the first incumbent must not run ({nrows}x{nbin}, w={workers})"
+                );
+                if workers == 1 {
+                    let found_jobs =
+                        before_lp::PreLpStage::CANONICAL
+                            .get(found_stage)
+                            .map_or(0, |stage| {
+                                stage
+                                    .jobs()
+                                    .iter()
+                                    .filter(|rule| out.suite_ledger.slot(rule.slot()).successes > 0)
+                                    .count()
+                            });
+                    assert_eq!(found_jobs, 1, "sequential jobs stop at the first incumbent");
+                }
+            }
+            assert_eq!(
+                objectives.len(),
+                2,
+                "both worker counts must run the pipeline"
+            );
+            if let [a, b] = objectives.as_slice() {
+                assert_eq!(a, b, "1 and 4 workers must accept the same incumbent");
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_spend_stays_within_stage_limits() {
+        let mip_policy = policy::MipPolicy::default();
+        for (items, groups, k_cap) in [(30_usize, 12_usize, 2_usize), (100, 30, 3)] {
+            let prob = build_cond_card_cover_level0_problem(items, groups, k_cap, 0);
+            let ctx = level_ctx(prob, &mip_policy);
+            let out = execute_gate(&ctx, &mip_policy, 1, false).expect("gate runs");
+            let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
+                &mip_policy.search.before_lp_gate,
+                &ctx.problems.kernel_model,
+                false,
+                1,
+            ) else {
+                panic!("expected a plan");
+            };
+            let total_limit: u64 = plan.stages.iter().map(|s| s.limit_sub_ticks).sum();
+            let spent = out.suite_ledger.global().work_spent_sub_ticks;
+            assert!(
+                spent <= total_limit.saturating_mul(2),
+                "pre-LP spend {spent} far exceeded stage limits {total_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn few_integer_columns_in_a_large_continuous_model_still_run_the_pipeline() {
+        // A handful of integer columns among thousands of continuous ones round the per-mille
+        // integer density to zero; the gate must still run on the exact integer count.
+        let mut prev_limit = 0_u64;
+        for (nbin, ncont) in [(3_usize, 6_000_usize), (4, 8_000), (5, 10_000)] {
+            let km = model::Model::from_problem(&cover_model(1, nbin, ncont)).unwrap();
+            assert_eq!(km.num_integer_cols(), nbin);
+            assert_eq!(
+                km.integer_density_per_mille().get(),
+                0,
+                "density rounds to zero"
+            );
+            let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
+                &policy::BeforeLpGatePolicy::default(),
                 &km,
                 false,
-                4,
-                Some(clock::DetClock::work_units_to_sub_ticks(500_000)),
-            );
-            match (dec_unlim, dec_500k) {
-                (
-                    before_lp::GateDecision::Run {
-                        stage_cap_sub_ticks: cap_a,
-                        ..
-                    },
-                    before_lp::GateDecision::Run {
-                        stage_cap_sub_ticks: cap_b,
-                        ..
-                    },
-                ) => {
-                    assert_eq!(cap_a, cap_b);
-                    assert!(cap_a <= gate_pol.work_ceiling.sub_ticks());
+                1,
+            ) else {
+                panic!("a model with integer columns must run the pre-LP pipeline");
+            };
+            assert_eq!(plan.fix_propagate_attempts, 1);
+            let limit = plan.stages.first().map_or(0, |s| s.limit_sub_ticks);
+            assert!(limit > prev_limit);
+            prev_limit = limit;
+        }
+    }
+
+    #[test]
+    fn outer_cap_bounds_the_pipeline_and_keeps_worker_parity() {
+        let mip_policy = policy::MipPolicy::default();
+        for (items, groups, k_cap) in [(30_usize, 12_usize, 2_usize), (60, 25, 2), (100, 30, 3)] {
+            let prob = build_cond_card_cover_level0_problem(items, groups, k_cap, 2);
+            let ctx = level_ctx(prob, &mip_policy);
+            for cap in [
+                clock::DetClock::work_units_to_sub_ticks(2_048),
+                clock::DetClock::work_units_to_sub_ticks(4_096),
+                clock::DetClock::work_units_to_sub_ticks(65_536),
+            ] {
+                let mut found = Vec::new();
+                for workers in [1_u16, 2, 4] {
+                    let out = execute_gate_capped(&ctx, &mip_policy, workers, false, Some(cap))
+                        .expect("gate runs");
+                    let spent = out.suite_ledger.global().work_spent_sub_ticks;
+                    assert!(spent > 0, "the capped pipeline still runs its jobs");
                     assert!(
-                        cap_a >= prev_cap,
-                        "stage_cap must scale monotonically with nnz ({cap_a} < {prev_cap})"
+                        spent <= cap,
+                        "pre-LP jobs spent {spent} past the outer cap {cap} (w={workers})"
                     );
-                    prev_cap = cap_a;
+                    found.push(
+                        out.best_candidate
+                            .as_ref()
+                            .map(|b| (b.point.objective.clone(), b.point.values.clone())),
+                    );
                 }
-                _ => panic!("expected Run decisions"),
+                assert!(
+                    found.windows(2).all(|w| w.first() == w.get(1)),
+                    "1, 2 and 4 workers must accept the same incumbent under cap {cap} \
+                     ({items}x{groups}, K={k_cap})"
+                );
             }
         }
     }
@@ -925,138 +1304,15 @@ mod tests {
         for &(items, groups, k_cap) in &[(60_usize, 25_usize, 2_usize), (100, 30, 3)] {
             for perm_idx in [0_u64, 1, 2] {
                 let prob = build_cond_card_cover_level0_problem(items, groups, k_cap, perm_idx);
-                let mut pre_clk = clock::DetClock::new(
-                    clock::WorkerId::MAIN,
-                    mip_policy.execution.family_weights(),
-                );
-                let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
-                let (pre_out, _) = crate::search::restart::run_bounded_presolve(
-                    &prob,
-                    mip_policy.presolve,
-                    milp_core::space::Acceptance::Every,
-                    &mip_policy,
-                    (&mut g_clk, &mut pre_clk),
-                    None,
-                )
-                .expect("presolve ok");
-                let prob_arc = std::sync::Arc::new(prob);
-                let ctx = match pre_out {
-                    crate::presolve::record::Outcome::Reduced(red) => std::sync::Arc::new(
-                        crate::search::restart::build_level_ctx(
-                            std::sync::Arc::new(red.problem),
-                            prob_arc,
-                            red.postsolve,
-                            red.structure,
-                            0,
-                        )
-                        .expect("ctx"),
-                    ),
-                    crate::presolve::record::Outcome::Unchanged {
-                        postsolve,
-                        structure,
-                        ..
-                    } => std::sync::Arc::new(
-                        crate::search::restart::build_level_ctx(
-                            std::sync::Arc::clone(&prob_arc),
-                            prob_arc,
-                            *postsolve,
-                            *structure,
-                            0,
-                        )
-                        .expect("ctx"),
-                    ),
-                    other => panic!("unexpected presolve outcome: {other:?}"),
-                };
-
-                let gate_decision = before_lp::BeforeLpGate::decide(
-                    &mip_policy.search.before_lp_gate,
-                    &ctx.problems.kernel_model,
-                    false,
-                    1,
-                    None,
-                );
-                let gate_out = before_lp::BeforeLpGate::execute(
-                    before_lp::BeforeLpExecRequest {
-                        ctx: &ctx,
-                        mip_policy: &mip_policy,
-                        execution: &exec::Execution::Inline,
-                        decision: gate_decision,
-                        exact_held: &[],
-                        cancel: None,
-                    },
-                    &mut g_clk,
-                )
-                .expect("gate ok");
-                assert!(
-                    gate_out.best_candidate.is_some(),
-                    "BeforeLpGate (Inline) missed feasibility on ({items}x{groups}, K={k_cap}, perm={perm_idx})"
-                );
-
-                let pool_cfg =
-                    exec::ThreadPoolConfig::new(exec::WorkerCount::new(4).expect("4 workers"));
-                let pool = exec::ThreadPool::new(pool_cfg).expect("pool");
-                let pool_exec = exec::Execution::Pool {
-                    pool,
-                    workers: exec::WorkerCount::new(4).expect("4 workers"),
-                };
-                let mut g_clk_pool = clock::GlobalClock::new(mip_policy.execution.family_weights());
-                let gate_dec_pool = before_lp::BeforeLpGate::decide(
-                    &mip_policy.search.before_lp_gate,
-                    &ctx.problems.kernel_model,
-                    false,
-                    4,
-                    None,
-                );
-                let gate_out_pool = before_lp::BeforeLpGate::execute(
-                    before_lp::BeforeLpExecRequest {
-                        ctx: &ctx,
-                        mip_policy: &mip_policy,
-                        execution: &pool_exec,
-                        decision: gate_dec_pool,
-                        exact_held: &[],
-                        cancel: None,
-                    },
-                    &mut g_clk_pool,
-                )
-                .expect("pool gate ok");
-                assert!(
-                    gate_out_pool.best_candidate.is_some(),
-                    "BeforeLpGate (Pool 4w) missed feasibility on ({items}x{groups}, K={k_cap}, perm={perm_idx})"
-                );
+                let ctx = level_ctx(prob, &mip_policy);
+                for workers in [1_u16, 4] {
+                    let out = execute_gate(&ctx, &mip_policy, workers, false).expect("gate runs");
+                    assert!(
+                        out.best_candidate.is_some(),
+                        "pre-LP pipeline (w={workers}) missed feasibility on ({items}x{groups}, K={k_cap}, perm={perm_idx})"
+                    );
+                }
             }
-        }
-    }
-
-    #[test]
-    fn main_pre_lp_worker_orders_feasibility_jump_before_rapid_clique() {
-        let (main_slice, horizon) = super::pre_lp_worker_slice_for(clock::WorkerId::MAIN, 1);
-        assert_eq!(horizon, super::PreLpWorkerHorizon::FullStage);
-        let jump_pos = main_slice
-            .iter()
-            .position(|rule| *rule == crate::heur::ledger::RuleFamily::FeasibilityJump)
-            .expect("FeasibilityJump must be in MAIN pre-LP slice");
-        let clique_pos = main_slice
-            .iter()
-            .position(|rule| *rule == crate::heur::ledger::RuleFamily::RapidClique)
-            .expect("RapidClique must be in MAIN pre-LP slice");
-        assert!(jump_pos < clique_pos);
-    }
-
-    #[test]
-    fn parallel_pre_lp_worker_preserves_full_stage_horizon_for_feasibility_jump() {
-        for workers in [1_usize, 2, 3, 4] {
-            let has_full_jump = (0..workers).any(|idx| {
-                let (slice, horizon) = super::pre_lp_worker_slice_for(
-                    clock::WorkerId::new(u16::try_from(idx).unwrap_or(0)),
-                    workers,
-                );
-                horizon == super::PreLpWorkerHorizon::FullStage
-                    && slice.contains(&crate::heur::ledger::RuleFamily::FeasibilityJump)
-            });
-            assert!(
-                has_full_jump,
-                "workers={workers} must retain a FullStage FeasibilityJump worker"
-            );
         }
     }
 }

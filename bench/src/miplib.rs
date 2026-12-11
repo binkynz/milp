@@ -412,6 +412,7 @@ fn evaluate_miplib_outcome(
             root_heur_pct,
             root_lp_pct,
             rel_gap,
+            incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
         },
         phases: Some(phases),
     }
@@ -504,6 +505,7 @@ fn judge_trivial_infeasible(
             root_heur_pct: None,
             root_lp_pct: None,
             rel_gap: None,
+            incumbent_trail: crate::BenchIncumbentTrail::default(),
         },
         phases: None,
     }

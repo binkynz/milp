@@ -183,6 +183,7 @@ pub(crate) fn solve_pure_lp(
                         hold_state: search::HoldState::None,
                         nodes_explored: 1,
                         work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                        incumbent_trail: search::IncumbentTrail::default(),
                     },
                     incumbent: None,
                     ray: Some(ray),
@@ -237,12 +238,18 @@ pub(crate) fn solve_pure_lp(
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             };
-            let inc = search::IncumbentRecord {
-                rank_objectives: vec![exact_obj.clone()],
-                point: point_candidate,
-                found_at_node: 0,
-                found_work_sub_ticks: global_clock.level_sub_ticks(),
-            };
+            let inc = search::IncumbentRecord::new(
+                point_candidate,
+                0,
+                global_clock.level_sub_ticks(),
+                vec![exact_obj.clone()],
+                inc_state.candidate.source,
+                search::Discovery::new(
+                    heur::ExecutionStage::Root,
+                    metrics::Phase::RootLp,
+                    global_clock.cumulative_sub_ticks(),
+                ),
+            );
 
             if verified_dual_gap {
                 let opt_witness = build_optimality_witness(
@@ -270,6 +277,7 @@ pub(crate) fn solve_pure_lp(
                         hold_state: search::HoldState::None,
                         nodes_explored: 1,
                         work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                        incumbent_trail: search::IncumbentTrail::default(),
                     },
                     incumbent: Some(inc),
                     ray: None,
@@ -289,6 +297,7 @@ pub(crate) fn solve_pure_lp(
                     hold_state: search::HoldState::None,
                     nodes_explored: 1,
                     work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                    incumbent_trail: search::IncumbentTrail::default(),
                 },
                 incumbent: Some(inc),
                 ray: None,
@@ -306,6 +315,7 @@ pub(crate) fn solve_pure_lp(
                 hold_state: search::HoldState::None,
                 nodes_explored: 1,
                 work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                incumbent_trail: search::IncumbentTrail::default(),
             },
             incumbent: None,
             ray: None,
@@ -429,6 +439,7 @@ fn stopped_result(
             hold_state: search::HoldState::None,
             nodes_explored: 1,
             work_spent_sub_ticks,
+            incumbent_trail: search::IncumbentTrail::default(),
         },
         incumbent: None,
         ray: None,

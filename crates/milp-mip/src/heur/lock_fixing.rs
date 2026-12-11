@@ -45,6 +45,8 @@ pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
+    /// Number of fixing orders (attempts) to try; `None` tries every applicable order.
+    pub(crate) max_orders: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -163,6 +165,7 @@ pub(crate) fn run_lock_fixing_in_frame(
         frame_budget_sub_ticks,
         defer_completion: false,
         active_slot: 0,
+        max_orders: None,
     };
     let res = run_lock_fixing_in_suite(km, st_opt, lp_policy, opts, cancel, clock)?;
     if let Some(cand) = res.candidate {
@@ -395,6 +398,7 @@ pub(crate) fn run_lock_fixing_in_suite(
         .filter(|cfg| {
             !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
         })
+        .take(opts.max_orders.unwrap_or(usize::MAX))
         .collect();
     let total_orders = active_orders.len();
     let total_search_cap = mixed_split.map(|(cap, _)| cap).or(frame_budget_sub_ticks);
@@ -2095,6 +2099,82 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         assert!(matches!(out, super::LockFixingOutcome::Candidate(_)));
+    }
+
+    fn pigeonhole_model(pigeons: usize, holes: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<Vec<_>> = (0..pigeons)
+            .map(|_| (0..holes).map(|_| b.add_binary().expect("x")).collect())
+            .collect();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        for row in &x {
+            b.add_linear(
+                row.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::eq(1_i64),
+                origin,
+            )
+            .expect("assign");
+        }
+        for h in 0..holes {
+            b.add_linear(
+                x.iter().filter_map(|row| row.get(h).map(|&c| (c, 1_i64))),
+                problem::scalar::LinearRange::le(1_i64),
+                origin,
+            )
+            .expect("capacity");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            x.iter().flatten().map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        model::Model::from_problem(&b.build().expect("prob")).expect("km")
+    }
+
+    #[test]
+    fn max_orders_limits_fixing_attempts_on_failing_models() {
+        for (pigeons, holes) in [(3_usize, 2_usize), (5, 4), (8, 7)] {
+            let km = pigeonhole_model(pigeons, holes);
+            let spent_for = |max_orders: Option<usize>| {
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+                let res = super::run_lock_fixing_in_suite(
+                    &km,
+                    None,
+                    &policy::LpBridgePolicy::default(),
+                    super::LockFixingSuiteOpts {
+                        local_boxes: None,
+                        frame_budget_sub_ticks: None,
+                        defer_completion: false,
+                        active_slot: 0,
+                        max_orders,
+                    },
+                    None,
+                    frame.clock_mut(),
+                )
+                .expect("ok");
+                let _ = frame.finish();
+                assert!(
+                    res.candidate.is_none(),
+                    "pigeonhole instances are infeasible"
+                );
+                clk.spent_sub_ticks()
+            };
+            let one = spent_for(Some(1));
+            let two = spent_for(Some(2));
+            let all = spent_for(None);
+            assert!(
+                one < two,
+                "a second attempt must cost work ({pigeons}x{holes})"
+            );
+            assert!(
+                two <= all,
+                "attempt limit must bound work ({pigeons}x{holes})"
+            );
+        }
     }
 
     #[test]

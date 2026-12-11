@@ -381,17 +381,15 @@ pub(crate) fn run_root_stage(
                                 root_heur_spent: prior_heur,
                             }) => (before_lp_fixings, lowered, root_basis, root_lb, prior_heur),
                             _ => {
-                                let remaining_cap =
-                                    search::remaining_work_sub_ticks(mip_policy, global_clock);
                                 let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
                                 let mut blf_heur_spent = 0_u64;
-                                // Stage 1: BeforeLpGate (fast propagation + bounded ring race, skipped when incumbent carried).
+                                // Stage 1: BeforeLpGate (implied-fixing propagation + staged
+                                // no-incumbent primal pipeline, skipped when an incumbent exists).
                                 let gate_decision = before_lp::BeforeLpGate::decide(
                                     &mip_policy.search.before_lp_gate,
                                     km,
                                     best_incumbent.is_some(),
-                                    execution.workers().get() as usize,
-                                    remaining_cap,
+                                    usize::from(execution.workers().get()),
                                 );
                                 if !matches!(gate_decision, before_lp::GateDecision::Skip) {
                                     observer.on_event(&search::SearchEvent::StageEntered {
@@ -405,6 +403,9 @@ pub(crate) fn run_root_stage(
                                             execution,
                                             decision: gate_decision,
                                             exact_held: req_in.exact_held,
+                                            outer_cap_sub_ticks: effective_root_stage_cap_sub(
+                                                mip_policy,
+                                            ),
                                             cancel,
                                         },
                                         global_clock,
@@ -430,7 +431,7 @@ pub(crate) fn run_root_stage(
                                                     source: inc.point.source,
                                                 },
                                             );
-                                            best_incumbent = Some(inc);
+                                            search::adopt_incumbent(&mut best_incumbent, inc);
                                         }
                                     }
                                 }
@@ -636,6 +637,11 @@ pub(crate) fn run_root_stage(
                                     policy::HeuristicSlot::GLOBAL,
                                     0,
                                     global_clock.level_sub_ticks(),
+                                    search::Discovery::new(
+                                        heur::ExecutionStage::Root,
+                                        metrics::Phase::RootLp,
+                                        global_clock.cumulative_sub_ticks(),
+                                    ),
                                 ) {
                                     let obj_rat = inc.point.objective.clone();
                                     record_verified_incumbent(
@@ -650,7 +656,7 @@ pub(crate) fn run_root_stage(
                                                 source: inc.point.source,
                                             },
                                         );
-                                        best_incumbent = Some(inc);
+                                        search::adopt_incumbent(&mut best_incumbent, inc);
                                     }
                                     let mut polish_delta2 = metrics::MetricsDelta::new();
                                     root_cuts::polish_root_lp_dual_bound(
@@ -873,6 +879,7 @@ pub(crate) fn run_root_stage(
                     if let Some(rc_box) = reduced_costs {
                         root_rc_raw = Some(*rc_box);
                     }
+                    let incumbent = incumbent.succeeding(best_incumbent.as_ref());
                     observer.on_event(&search::SearchEvent::IncumbentAccepted {
                         level: active_level,
                         objective: incumbent.point.objective.clone(),
@@ -1067,38 +1074,7 @@ pub(crate) fn run_root_stage(
                 .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
             let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
             let min_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&mip_policy.heur.submip);
-            let pass0_rules = stage4_pass0_rules(has_lp);
-            let jump_rule: &[heur::ledger::RuleFamily] =
-                &[heur::ledger::RuleFamily::FeasibilityJump];
-            let cutoff_jump_rule: &[heur::ledger::RuleFamily] =
-                &[heur::ledger::RuleFamily::CutoffJump];
-            let pump_rule: &[heur::ledger::RuleFamily] =
-                &[heur::ledger::RuleFamily::FeasibilityPump];
-            let dive_frac_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-                heur::ledger::DiveArm::Fractional,
-            )];
-            let dive_line_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-                heur::ledger::DiveArm::Linesearch,
-            )];
-            let dive_coeff_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-                heur::ledger::DiveArm::Coefficient,
-            )];
-            let rens_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rens];
-            let rens_rins_prox_rules: &[heur::ledger::RuleFamily] = &[
-                heur::ledger::RuleFamily::Rens,
-                heur::ledger::RuleFamily::Rins,
-                heur::ledger::RuleFamily::Proximity,
-            ];
-            let rins_prox_rules: &[heur::ledger::RuleFamily] = &[
-                heur::ledger::RuleFamily::Rins,
-                heur::ledger::RuleFamily::Proximity,
-            ];
-            let crossover_dins_rules: &[heur::ledger::RuleFamily] = &[
-                heur::ledger::RuleFamily::Crossover,
-                heur::ledger::RuleFamily::Dins,
-            ];
-            let dins_rule: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dins];
-
+            let pass0_rules = stage4_pass0_rules(IncumbentPresence::of(best_incumbent.as_ref()));
             let mut run_stage4_pass =
                 |pass_cap_raw: u64,
                  comp_cap_for_pass: u64,
@@ -1141,18 +1117,6 @@ pub(crate) fn run_root_stage(
                 };
 
             let lns_cap = mip_policy.heur.submip.submip_work_cap.sub_ticks();
-            let dive_frac_cap = clock::DetClock::work_units_to_sub_ticks(786_432);
-            let pump_cap = if best_incumbent.is_none() {
-                clock::DetClock::work_units_to_sub_ticks(2_097_152)
-            } else {
-                clock::DetClock::work_units_to_sub_ticks(524_288)
-            };
-            let jump_cap = if best_incumbent.is_none() {
-                clock::DetClock::work_units_to_sub_ticks(1_048_576)
-            } else {
-                clock::DetClock::work_units_to_sub_ticks(524_288)
-            };
-            let dive_other_cap = clock::DetClock::work_units_to_sub_ticks(393_216);
             let constructive_cap = clock::DetClock::work_units_to_sub_ticks(262_144);
             let rounding_cap = clock::DetClock::work_units_to_sub_ticks(65_536);
             let mut completed_mask = resume_completed_mask;
@@ -1160,55 +1124,16 @@ pub(crate) fn run_root_stage(
             let mut stage4_comp_used = resume_comp_used;
             let mut parallel_pass_done = resume_parallel_done;
 
-            // Smooth continuous gap-and-ROI-scaled Stage 4 pass schedule:
-            // Constructive group [Rounding, Shift, SetCover] (or LP-free constructive set without LP)
-            // first in Pass 0. When no incumbent is present, fast primal finders (Jump,
-            // DiveFractional, Pump) run before expensive pre-incumbent RENS; once an incumbent is
-            // available, RINS/Proximity run early, dynamically re-budgeted as the gap contracts.
+            // Smooth continuous gap-and-ROI-scaled Stage 4 role schedule: the constructive group
+            // runs first; without an incumbent, fast primal finders (Jump, DiveFractional, Pump)
+            // precede RENS, and with one, RINS/Proximity run early. Every role is sized from the
+            // same phase anchor whether it runs here or on a concurrent worker.
             let num_workers = usize::from(execution.workers().get()).max(1);
-            let stage4_passes = if best_incumbent.is_none() {
-                [
-                    (
-                        Stage4PassKind::Constructive,
-                        false,
-                        12_u64,
-                        rounding_cap.saturating_add(constructive_cap),
-                    ),
-                    (Stage4PassKind::Jump, false, 14_u64, jump_cap),
-                    (Stage4PassKind::DiveFractional, true, 18_u64, dive_frac_cap),
-                    (Stage4PassKind::Pump, true, 18_u64, pump_cap),
-                    (Stage4PassKind::LnsRens, true, 12_u64, lns_cap),
-                    (Stage4PassKind::DiveSecondary, true, 6_u64, dive_other_cap),
-                    (
-                        Stage4PassKind::CrossoverDins,
-                        true,
-                        5_u64,
-                        lns_cap.saturating_mul(2),
-                    ),
-                ]
-            } else {
-                [
-                    (
-                        Stage4PassKind::Constructive,
-                        false,
-                        12_u64,
-                        rounding_cap.saturating_add(constructive_cap),
-                    ),
-                    (Stage4PassKind::LnsRens, true, 12_u64, lns_cap),
-                    (Stage4PassKind::Jump, false, 14_u64, jump_cap),
-                    (Stage4PassKind::DiveFractional, true, 18_u64, dive_frac_cap),
-                    (Stage4PassKind::Pump, true, 18_u64, pump_cap),
-                    (Stage4PassKind::DiveSecondary, true, 6_u64, dive_other_cap),
-                    (
-                        Stage4PassKind::CrossoverDins,
-                        true,
-                        5_u64,
-                        lns_cap.saturating_mul(2),
-                    ),
-                ]
-            };
+            let role_policy = &mip_policy.search.root_roles;
+            let stage4_roles = stage4_role_order(IncumbentPresence::of(best_incumbent.as_ref()));
 
-            for (pass_kind, needs_lp, weight_pct, max_cap) in stage4_passes {
+            for role in stage4_roles {
+                let pass_kind = role.kind;
                 if (completed_mask & pass_kind.mask_bit()) != 0 {
                     continue;
                 }
@@ -1240,7 +1165,7 @@ pub(crate) fn run_root_stage(
                         ),
                     });
                 }
-                if needs_lp && !has_lp {
+                if role.needs_lp && !has_lp {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
                 }
@@ -1287,11 +1212,17 @@ pub(crate) fn run_root_stage(
                         completed_mask |= pass_kind.mask_bit();
                         continue;
                     }
-                    let pass0_share = (phase_cap.saturating_mul(weight_pct) / 100)
-                        .max(eff_pass0_min)
-                        .min(max_cap)
-                        .min(rem_phase0)
-                        .max(1);
+                    let pass0_share = stage4_role_share(Stage4ShareInput {
+                        roles: role_policy,
+                        kind: pass_kind,
+                        incumbent: IncumbentPresence::of(best_incumbent.as_ref()),
+                        phase_cap,
+                        w_ref: budgets.w_ref,
+                        lns_cap,
+                    })
+                    .max(eff_pass0_min)
+                    .min(rem_phase0)
+                    .max(1);
                     if has_lp {
                         let (rounding_slice, constructive_slice) = pass0_rules.split_at(1);
                         let rounding_floor = clock::DetClock::work_units_to_sub_ticks(
@@ -1376,7 +1307,7 @@ pub(crate) fn run_root_stage(
                         let (_, c_spent) = run_stage4_pass(
                             p0_cap,
                             pass_comp_cap,
-                            pass0_rules,
+                            pass0_rules.get(1..).unwrap_or(&[]),
                             &mut suite_driver,
                             &mut best_incumbent,
                             &mut verified_incumbents,
@@ -1427,8 +1358,8 @@ pub(crate) fn run_root_stage(
                             break;
                         }
 
-                        // Dispatch parallel Stage 4 purely from deterministic work spent and stage
-                        // caps; active DetClock frames stop workers when global budget hits zero.
+                        // Dispatch the independent roles concurrently, each with exactly the share
+                        // it would receive on the main thread; the remaining roles continue below.
                         if should_dispatch_parallel_stage4(
                             best_incumbent.is_some(),
                             rem_after_p0,
@@ -1441,7 +1372,19 @@ pub(crate) fn run_root_stage(
                                     suite_driver.pool.insert(km, crushed);
                                 }
                             }
-                            let had_inc_before_p0 = best_incumbent.is_some();
+                            let roles = stage4_concurrent_roles(Stage4ConcurrentRoleInput {
+                                order: &stage4_roles,
+                                roles: role_policy,
+                                incumbent: IncumbentPresence::of(best_incumbent.as_ref()),
+                                completed_mask,
+                                lns_cap,
+                                gap_scale: post_p0_scale,
+                                pool_len: suite_driver.pool.entries().len(),
+                                phase_cap: post_p0_phase_cap,
+                                rem_phase: rem_after_p0,
+                                w_ref: post_p0_budgets.w_ref,
+                                min_lns_sub,
+                            });
                             let pool_snapshot: Vec<heur::PrimalCandidate> = suite_driver
                                 .pool
                                 .entries()
@@ -1462,8 +1405,7 @@ pub(crate) fn run_root_stage(
                                     root_lb: root_lb.as_ref(),
                                     best_incumbent: best_inc_snap.as_ref(),
                                     pool_entries: &pool_snapshot,
-                                    pass: Stage4ParallelPass::Primary,
-                                    phase_cap: rem_after_p0,
+                                    roles: &roles,
                                     w_ref: post_p0_budgets.w_ref,
                                     remaining_root_cap,
                                     cancel,
@@ -1476,6 +1418,9 @@ pub(crate) fn run_root_stage(
                                 (global_clock, global_metrics, heur_ledger),
                             )?;
                             stage_used = stage_used.saturating_add(spent_p0);
+                            for role in &roles {
+                                completed_mask |= role.kind.mask_bit();
+                            }
                             parallel_pass_done = true;
                             if let clock::CheckOutcome::Stop(reason) =
                                 search::check_budget(mip_policy, global_clock, cancel)
@@ -1505,63 +1450,6 @@ pub(crate) fn run_root_stage(
                                     ),
                                 });
                             }
-
-                            let closed_after_p1 = matches!(
-                                (&root_lb, &best_incumbent),
-                                (Some(lb), Some(inc)) if *lb >= inc.point.objective
-                            );
-                            let rem_after_p1 = post_p0_phase_cap.saturating_sub(stage_used);
-                            if !closed_after_p1 && !had_inc_before_p0 && rem_after_p1 >= min_lns_sub
-                            {
-                                let followup_cap =
-                                    rem_after_p1.min(post_p0_budgets.w_ref.saturating_mul(4));
-                                let pool_snapshot2: Vec<heur::PrimalCandidate> = suite_driver
-                                    .pool
-                                    .entries()
-                                    .iter()
-                                    .map(|e| e.candidate.clone())
-                                    .collect();
-                                let best_inc_snap2 = best_incumbent.clone();
-                                let spent_p1 = run_parallel_stage4_workers(
-                                    Stage4ParallelContext {
-                                        ctx,
-                                        mip_policy,
-                                        execution,
-                                        lowered: &lowered,
-                                        warm_basis: warm_b.as_ref(),
-                                        final_primals: final_primals.as_ref(),
-                                        exact_held: req_in.exact_held,
-                                        root_lb: root_lb.as_ref(),
-                                        best_incumbent: best_inc_snap2.as_ref(),
-                                        pool_entries: &pool_snapshot2,
-                                        pass: Stage4ParallelPass::Followup,
-                                        phase_cap: followup_cap,
-                                        w_ref: post_p0_budgets.w_ref,
-                                        remaining_root_cap,
-                                        cancel,
-                                    },
-                                    (
-                                        &mut suite_driver,
-                                        &mut best_incumbent,
-                                        &mut verified_incumbents,
-                                    ),
-                                    (global_clock, global_metrics, heur_ledger),
-                                )?;
-                                stage_used = stage_used.saturating_add(spent_p1);
-                                if let clock::CheckOutcome::Stop(reason) =
-                                    search::check_budget(mip_policy, global_clock, cancel)
-                                {
-                                    stage4_stop = Some((
-                                        reason,
-                                        completed_mask,
-                                        stage_used,
-                                        stage4_comp_used,
-                                        parallel_pass_done,
-                                    ));
-                                    break;
-                                }
-                            }
-                            break;
                         }
                     }
                     continue;
@@ -1572,62 +1460,26 @@ pub(crate) fn run_root_stage(
                     break;
                 }
 
-                let is_lns_pass = matches!(
+                let incumbent_now = IncumbentPresence::of(best_incumbent.as_ref());
+                let Some(rules) = stage4_role_rules(
                     pass_kind,
-                    Stage4PassKind::LnsRens | Stage4PassKind::CrossoverDins
-                );
-                let selected_rules: Option<&[heur::ledger::RuleFamily]> = match pass_kind {
-                    Stage4PassKind::Jump => Some(if best_incumbent.is_none() {
-                        jump_rule
-                    } else {
-                        cutoff_jump_rule
-                    }),
-                    Stage4PassKind::LnsRens => Some(if best_incumbent.is_none() {
-                        rens_rule
-                    } else if gap_scale >= 0.5 {
-                        rens_rins_prox_rules
-                    } else {
-                        rins_prox_rules
-                    }),
-                    Stage4PassKind::DiveFractional => Some(dive_frac_rule),
-                    Stage4PassKind::Pump => Some(pump_rule),
-                    Stage4PassKind::DiveSecondary => Some(if best_incumbent.is_none() {
-                        dive_coeff_rule
-                    } else {
-                        dive_line_rule
-                    }),
-                    Stage4PassKind::Constructive | Stage4PassKind::CrossoverDins => {
-                        if suite_driver.pool.entries().len() >= 2 {
-                            Some(crossover_dins_rules)
-                        } else if suite_driver.pool.best().is_some() {
-                            Some(dins_rule)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                let Some(rules) = selected_rules else {
+                    incumbent_now,
+                    gap_scale,
+                    suite_driver.pool.entries().len(),
+                ) else {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
                 };
-                let no_inc_rens = pass_kind == Stage4PassKind::LnsRens && best_incumbent.is_none();
-                let raw_share = if no_inc_rens {
-                    stage4_rens_cap(phase_cap, budgets.w_ref, true).min(rem_phase)
-                } else {
-                    let eff_max_cap = if best_incumbent.is_some()
-                        && matches!(pass_kind, Stage4PassKind::Pump | Stage4PassKind::Jump)
-                    {
-                        clock::DetClock::work_units_to_sub_ticks(524_288)
-                    } else if pass_kind == Stage4PassKind::LnsRens {
-                        stage4_rens_cap(phase_cap, budgets.w_ref, false)
-                    } else {
-                        max_cap
-                    };
-                    (phase_cap.saturating_mul(weight_pct) / 100)
-                        .min(eff_max_cap)
-                        .min(rem_phase)
-                };
-                if is_lns_pass && raw_share < min_lns_sub {
+                let raw_share = stage4_role_share(Stage4ShareInput {
+                    roles: role_policy,
+                    kind: pass_kind,
+                    incumbent: incumbent_now,
+                    phase_cap,
+                    w_ref: budgets.w_ref,
+                    lns_cap,
+                })
+                .min(rem_phase);
+                if pass_kind.is_lns() && raw_share < min_lns_sub {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
                 }
@@ -1929,6 +1781,11 @@ fn run_root_heur_pass(
                 held_limits: pass.exact_held,
                 found_at_node: 0,
                 found_work_sub_ticks: global_clock.level_sub_ticks(),
+                discovery: search::Discovery::new(
+                    heur::ExecutionStage::Root,
+                    metrics::Phase::RootHeuristics,
+                    global_clock.cumulative_sub_ticks(),
+                ),
                 cancel: pass.cancel,
             },
             cand,
@@ -1942,7 +1799,7 @@ fn run_root_heur_pass(
             }
             if is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {
                 improved = true;
-                *best_incumbent = Some(rec);
+                search::adopt_incumbent(best_incumbent, rec);
             }
         }
     }
@@ -1975,12 +1832,265 @@ impl Stage4PassKind {
             Self::CrossoverDins => 1 << 6,
         }
     }
+
+    /// Roles that only read the post-constructive snapshot and may run on concurrent workers;
+    /// the remaining roles depend on incumbents found earlier in the schedule.
+    const fn runs_concurrently(self) -> bool {
+        matches!(
+            self,
+            Self::Jump | Self::DiveFractional | Self::Pump | Self::LnsRens
+        )
+    }
+
+    const fn is_lns(self) -> bool {
+        matches!(self, Self::LnsRens | Self::CrossoverDins)
+    }
 }
 
+/// Whether a primal incumbent is known, selecting the rule set of each root role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage4ParallelPass {
-    Primary,
-    Followup,
+enum IncumbentPresence {
+    Absent,
+    Present,
+}
+
+impl IncumbentPresence {
+    const fn of<T>(incumbent: Option<&T>) -> Self {
+        match incumbent {
+            Some(_) => Self::Present,
+            None => Self::Absent,
+        }
+    }
+
+    const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+/// One stage-4 role in schedule order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stage4Role {
+    kind: Stage4PassKind,
+    needs_lp: bool,
+}
+
+/// Canonical stage-4 role order for the incumbent state at stage entry.
+const fn stage4_role_order(incumbent: IncumbentPresence) -> [Stage4Role; 7] {
+    const fn role(kind: Stage4PassKind, needs_lp: bool) -> Stage4Role {
+        Stage4Role { kind, needs_lp }
+    }
+    match incumbent {
+        IncumbentPresence::Absent => [
+            role(Stage4PassKind::Constructive, false),
+            role(Stage4PassKind::Jump, false),
+            role(Stage4PassKind::DiveFractional, true),
+            role(Stage4PassKind::Pump, true),
+            role(Stage4PassKind::LnsRens, true),
+            role(Stage4PassKind::DiveSecondary, true),
+            role(Stage4PassKind::CrossoverDins, true),
+        ],
+        IncumbentPresence::Present => [
+            role(Stage4PassKind::Constructive, false),
+            role(Stage4PassKind::LnsRens, true),
+            role(Stage4PassKind::Jump, false),
+            role(Stage4PassKind::DiveFractional, true),
+            role(Stage4PassKind::Pump, true),
+            role(Stage4PassKind::DiveSecondary, true),
+            role(Stage4PassKind::CrossoverDins, true),
+        ],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage4ShareInput<'a> {
+    roles: &'a policy::RootRolePolicy,
+    kind: Stage4PassKind,
+    incumbent: IncumbentPresence,
+    phase_cap: u64,
+    w_ref: u64,
+    lns_cap: u64,
+}
+
+/// Share of the phase anchor granted to one role, identical on the main thread and on
+/// concurrent workers (never divided by the worker count).
+fn stage4_role_share(input: Stage4ShareInput<'_>) -> u64 {
+    let has_incumbent = input.incumbent.is_present();
+    let weighted = |weight: policy::PerMille| {
+        input
+            .phase_cap
+            .saturating_mul(u64::from(weight.get()))
+            .checked_div(1_000)
+            .unwrap_or(0)
+    };
+    let roles = input.roles;
+    match input.kind {
+        Stage4PassKind::Constructive => roles
+            .constructive
+            .share_sub_ticks(input.phase_cap, has_incumbent),
+        Stage4PassKind::Jump => roles.jump.share_sub_ticks(input.phase_cap, has_incumbent),
+        Stage4PassKind::DiveFractional => roles
+            .dive_fractional
+            .share_sub_ticks(input.phase_cap, has_incumbent),
+        Stage4PassKind::Pump => roles.pump.share_sub_ticks(input.phase_cap, has_incumbent),
+        Stage4PassKind::DiveSecondary => roles
+            .dive_secondary
+            .share_sub_ticks(input.phase_cap, has_incumbent),
+        Stage4PassKind::LnsRens => {
+            if has_incumbent {
+                weighted(roles.lns_weight_per_mille).min(stage4_rens_cap(
+                    input.phase_cap,
+                    input.w_ref,
+                    false,
+                ))
+            } else {
+                stage4_rens_cap(input.phase_cap, input.w_ref, true)
+            }
+        }
+        Stage4PassKind::CrossoverDins => {
+            weighted(roles.crossover_weight_per_mille).min(input.lns_cap.saturating_mul(2))
+        }
+    }
+}
+
+const JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
+const CUTOFF_JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::CutoffJump];
+const PUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityPump];
+const DIVE_FRACTIONAL_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+    heur::ledger::DiveArm::Fractional,
+)];
+const DIVE_LINESEARCH_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+    heur::ledger::DiveArm::Linesearch,
+)];
+const DIVE_COEFFICIENT_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
+    heur::ledger::DiveArm::Coefficient,
+)];
+const RENS_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rens];
+const RENS_RINS_PROXIMITY_RULES: &[heur::ledger::RuleFamily] = &[
+    heur::ledger::RuleFamily::Rens,
+    heur::ledger::RuleFamily::Rins,
+    heur::ledger::RuleFamily::Proximity,
+];
+const RINS_PROXIMITY_RULES: &[heur::ledger::RuleFamily] = &[
+    heur::ledger::RuleFamily::Rins,
+    heur::ledger::RuleFamily::Proximity,
+];
+const CROSSOVER_DINS_RULES: &[heur::ledger::RuleFamily] = &[
+    heur::ledger::RuleFamily::Crossover,
+    heur::ledger::RuleFamily::Dins,
+];
+const DINS_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dins];
+
+/// Rule set of a non-constructive role for the current incumbent state; `None` when the role
+/// has nothing to run (crossover/DINS without pooled solutions).
+fn stage4_role_rules(
+    kind: Stage4PassKind,
+    incumbent: IncumbentPresence,
+    gap_scale: f64,
+    pool_len: usize,
+) -> Option<&'static [heur::ledger::RuleFamily]> {
+    let has_incumbent = incumbent.is_present();
+    match kind {
+        Stage4PassKind::Jump => Some(if has_incumbent {
+            CUTOFF_JUMP_RULES
+        } else {
+            JUMP_RULES
+        }),
+        Stage4PassKind::LnsRens => Some(if !has_incumbent {
+            RENS_RULES
+        } else if gap_scale >= 0.5 {
+            RENS_RINS_PROXIMITY_RULES
+        } else {
+            RINS_PROXIMITY_RULES
+        }),
+        Stage4PassKind::DiveFractional => Some(DIVE_FRACTIONAL_RULES),
+        Stage4PassKind::Pump => Some(PUMP_RULES),
+        Stage4PassKind::DiveSecondary => Some(if has_incumbent {
+            DIVE_LINESEARCH_RULES
+        } else {
+            DIVE_COEFFICIENT_RULES
+        }),
+        Stage4PassKind::Constructive | Stage4PassKind::CrossoverDins => {
+            if pool_len >= 2 {
+                Some(CROSSOVER_DINS_RULES)
+            } else if pool_len == 1 {
+                Some(DINS_RULES)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// One concurrently dispatched role with its rule set and share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stage4WorkerRole {
+    kind: Stage4PassKind,
+    rules: &'static [heur::ledger::RuleFamily],
+    budget_sub_ticks: u64,
+}
+
+struct Stage4ConcurrentRoleInput<'a> {
+    order: &'a [Stage4Role],
+    roles: &'a policy::RootRolePolicy,
+    incumbent: IncumbentPresence,
+    completed_mask: u8,
+    lns_cap: u64,
+    gap_scale: f64,
+    pool_len: usize,
+    phase_cap: u64,
+    rem_phase: u64,
+    w_ref: u64,
+    min_lns_sub: u64,
+}
+
+/// Concurrent roles still pending, in schedule order, each with the share it would receive
+/// on the main thread.
+fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4WorkerRole> {
+    // Shares are drawn from the remaining phase budget in schedule order, exactly as the
+    // sequential loop would if every earlier role spent its full share, so the batch as a
+    // whole never exceeds the remaining phase budget.
+    let mut rem_phase = input.rem_phase;
+    let mut out = Vec::new();
+    for role in input.order {
+        if !role.kind.runs_concurrently() || (input.completed_mask & role.kind.mask_bit()) != 0 {
+            continue;
+        }
+        let Some(rules) =
+            stage4_role_rules(role.kind, input.incumbent, input.gap_scale, input.pool_len)
+        else {
+            continue;
+        };
+        let budget_sub_ticks = stage4_role_share(Stage4ShareInput {
+            roles: input.roles,
+            kind: role.kind,
+            incumbent: input.incumbent,
+            phase_cap: input.phase_cap,
+            w_ref: input.w_ref,
+            lns_cap: input.lns_cap,
+        })
+        .min(rem_phase);
+        let admitted =
+            budget_sub_ticks > 0 && (!role.kind.is_lns() || budget_sub_ticks >= input.min_lns_sub);
+        if admitted {
+            rem_phase = rem_phase.saturating_sub(budget_sub_ticks);
+            out.push(Stage4WorkerRole {
+                kind: role.kind,
+                rules,
+                budget_sub_ticks,
+            });
+        }
+    }
+
+    out
+}
+
+/// Role indices (into the dispatched role list) executed by `worker`, round-robin.
+fn stage4_worker_role_indices(
+    worker: clock::WorkerId,
+    num_workers: usize,
+    role_count: usize,
+) -> impl Iterator<Item = usize> {
+    (worker.index()..role_count).step_by(num_workers.max(1))
 }
 
 fn stage4_rens_cap(phase_cap: u64, w_ref: u64, no_incumbent: bool) -> u64 {
@@ -1993,21 +2103,28 @@ fn stage4_rens_cap(phase_cap: u64, w_ref: u64, no_incumbent: bool) -> u64 {
     }
 }
 
-fn stage4_pass0_rules(has_lp: bool) -> &'static [heur::ledger::RuleFamily] {
-    const WITH_LP: &[heur::ledger::RuleFamily] = &[
+/// Pass-0 constructive rules chosen by incumbent state: while no incumbent is known the
+/// fix-and-propagate, implication-graph, and rapid constructive rules keep running after the
+/// root LP. `Rounding` leads and runs only when an LP point exists.
+const fn stage4_pass0_rules(incumbent: IncumbentPresence) -> &'static [heur::ledger::RuleFamily] {
+    const WITHOUT_INCUMBENT: &[heur::ledger::RuleFamily] = &[
         heur::ledger::RuleFamily::Rounding,
-        heur::ledger::RuleFamily::Shift,
-        heur::ledger::RuleFamily::SetCover,
-    ];
-    const WITHOUT_LP: &[heur::ledger::RuleFamily] = &[
         heur::ledger::RuleFamily::LockFixing,
         heur::ledger::RuleFamily::DepGraph,
         heur::ledger::RuleFamily::RapidClique,
         heur::ledger::RuleFamily::Shift,
         heur::ledger::RuleFamily::SetCover,
     ];
+    const WITH_INCUMBENT: &[heur::ledger::RuleFamily] = &[
+        heur::ledger::RuleFamily::Rounding,
+        heur::ledger::RuleFamily::Shift,
+        heur::ledger::RuleFamily::SetCover,
+    ];
 
-    if has_lp { WITH_LP } else { WITHOUT_LP }
+    match incumbent {
+        IncumbentPresence::Absent => WITHOUT_INCUMBENT,
+        IncumbentPresence::Present => WITH_INCUMBENT,
+    }
 }
 
 fn rel_gap_ratio(
@@ -2169,9 +2286,9 @@ fn merge_best_incumbent_for_ctx(
         (Some(x), None) | (None, Some(x)) => Some(x),
         (Some(x), Some(y)) => {
             if is_better_incumbent(ctx, &y, Some(&x)) {
-                Some(y)
+                Some(y.succeeding(Some(&x)))
             } else {
-                Some(x)
+                Some(x.succeeding(Some(&y)))
             }
         }
     }
@@ -2221,8 +2338,7 @@ struct Stage4ParallelContext<'a> {
     root_lb: Option<&'a number::Rational>,
     best_incumbent: Option<&'a search::IncumbentRecord>,
     pool_entries: &'a [heur::PrimalCandidate],
-    pass: Stage4ParallelPass,
-    phase_cap: u64,
+    roles: &'a [Stage4WorkerRole],
     w_ref: u64,
     remaining_root_cap: Option<u64>,
     cancel: Option<&'a clock::CancelToken>,
@@ -2237,214 +2353,6 @@ struct Stage4WorkerOutput {
     sub_mip_sub_ticks: u64,
     heur_lp_sub_ticks: u64,
     clock_delta: clock::ClockDelta,
-}
-
-#[derive(Clone, Copy)]
-struct Stage4WorkerSpecInput {
-    wid: clock::WorkerId,
-    num_workers: usize,
-    has_incumbent: bool,
-    gap_status: heur::GapStatus,
-    pool_len: usize,
-    pass: Stage4ParallelPass,
-    phase_cap: u64,
-    w_ref: u64,
-}
-
-fn stage4_worker_spec(spec: Stage4WorkerSpecInput) -> (&'static [heur::ledger::RuleFamily], u64) {
-    let wid = spec.wid;
-    let num_workers = spec.num_workers.max(1);
-    let has_incumbent = spec.has_incumbent;
-    let gap_status = spec.gap_status;
-    let pool_len = spec.pool_len;
-    let phase_cap = spec.phase_cap;
-    let w_ref = spec.w_ref;
-
-    const DIVE_FRAC_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::Fractional,
-    )];
-    const DIVE_GUIDED_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::Guided,
-    )];
-    const DIVE_LINE_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::Linesearch,
-    )];
-    const DIVE_COEFF_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::Coefficient,
-    )];
-    const DIVE_VECLEN_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::VectorLength,
-    )];
-    const DIVE_CONFLICT_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-        heur::ledger::DiveArm::Conflict,
-    )];
-    const JUMP_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
-    const CUTOFF_JUMP_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::CutoffJump];
-    const PUMP_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityPump];
-    const RENS_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rens];
-    const RINS_ONLY: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rins];
-    const RINS_PROX: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::Rins,
-        heur::ledger::RuleFamily::Proximity,
-    ];
-    const CROSS_DINS: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::Crossover,
-        heur::ledger::RuleFamily::Dins,
-    ];
-    const LOCAL_DINS: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::LocalBranching,
-        heur::ledger::RuleFamily::Dins,
-    ];
-    const TWO_W_NO_INC_W1: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::FeasibilityJump,
-        heur::ledger::RuleFamily::FeasibilityPump,
-    ];
-    const TWO_W_INC_W1: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::CutoffJump,
-        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Linesearch),
-    ];
-
-    let per_worker_cap = (phase_cap / u64::try_from(num_workers).unwrap_or(1)).max(1);
-    let dive_frac_cap = clock::DetClock::work_units_to_sub_ticks(786_432);
-    let dive_other_cap = clock::DetClock::work_units_to_sub_ticks(393_216);
-    let jump_cap_no_inc = clock::DetClock::work_units_to_sub_ticks(1_048_576);
-    let jump_cap_inc = clock::DetClock::work_units_to_sub_ticks(524_288);
-    let pump_cap_no_inc = clock::DetClock::work_units_to_sub_ticks(2_097_152);
-    let pump_cap_inc = clock::DetClock::work_units_to_sub_ticks(524_288);
-    let lns_cap = clock::DetClock::work_units_to_sub_ticks(1_048_576);
-
-    let (rules, desired_budget) = match spec.pass {
-        Stage4ParallelPass::Primary => {
-            if num_workers == 2 {
-                if wid.index() == 0 {
-                    if !has_incumbent {
-                        (DIVE_FRAC_ONLY, w_ref.min(dive_frac_cap))
-                    } else {
-                        (RINS_PROX, w_ref.min(lns_cap))
-                    }
-                } else if !has_incumbent {
-                    (
-                        TWO_W_NO_INC_W1,
-                        w_ref.saturating_mul(2).min(pump_cap_no_inc),
-                    )
-                } else {
-                    (TWO_W_INC_W1, w_ref.min(jump_cap_inc))
-                }
-            } else if num_workers == 3 {
-                match wid.index() {
-                    0 => {
-                        if !has_incumbent || gap_status == heur::GapStatus::Wide {
-                            (DIVE_FRAC_ONLY, w_ref.min(dive_frac_cap))
-                        } else {
-                            (RINS_PROX, w_ref.min(lns_cap))
-                        }
-                    }
-                    1 => {
-                        if !has_incumbent {
-                            (JUMP_ONLY, w_ref.min(jump_cap_no_inc))
-                        } else {
-                            (CUTOFF_JUMP_ONLY, w_ref.min(jump_cap_inc))
-                        }
-                    }
-                    _ => {
-                        if !has_incumbent {
-                            (PUMP_ONLY, w_ref.saturating_mul(2).min(pump_cap_no_inc))
-                        } else if pool_len >= 2 {
-                            (CROSS_DINS, w_ref.min(lns_cap))
-                        } else {
-                            (RENS_ONLY, w_ref.min(lns_cap))
-                        }
-                    }
-                }
-            } else {
-                match wid.index() % 4 {
-                    0 => {
-                        if !has_incumbent || gap_status == heur::GapStatus::Wide {
-                            (DIVE_FRAC_ONLY, w_ref.min(dive_frac_cap))
-                        } else {
-                            (RINS_ONLY, w_ref.min(lns_cap))
-                        }
-                    }
-                    1 => {
-                        if !has_incumbent {
-                            (JUMP_ONLY, w_ref.min(jump_cap_no_inc))
-                        } else {
-                            (CUTOFF_JUMP_ONLY, w_ref.min(jump_cap_inc))
-                        }
-                    }
-                    2 => {
-                        if !has_incumbent {
-                            (PUMP_ONLY, w_ref.saturating_mul(2).min(pump_cap_no_inc))
-                        } else if gap_status == heur::GapStatus::Wide {
-                            (PUMP_ONLY, w_ref.min(pump_cap_inc))
-                        } else {
-                            (DIVE_GUIDED_ONLY, w_ref.min(dive_other_cap))
-                        }
-                    }
-                    _ => {
-                        if !has_incumbent {
-                            (RENS_ONLY, w_ref.min(lns_cap))
-                        } else if pool_len >= 2 {
-                            (CROSS_DINS, w_ref.min(lns_cap))
-                        } else if gap_status == heur::GapStatus::Wide {
-                            (RENS_ONLY, w_ref.min(lns_cap))
-                        } else {
-                            (RINS_PROX, w_ref.min(lns_cap))
-                        }
-                    }
-                }
-            }
-        }
-        Stage4ParallelPass::Followup => {
-            if has_incumbent {
-                if num_workers == 2 {
-                    if wid.index() == 0 {
-                        if pool_len >= 2 {
-                            (CROSS_DINS, w_ref.min(lns_cap))
-                        } else {
-                            (RINS_PROX, w_ref.min(lns_cap))
-                        }
-                    } else {
-                        (TWO_W_INC_W1, w_ref.min(jump_cap_inc))
-                    }
-                } else if num_workers == 3 {
-                    match wid.index() {
-                        0 => (RINS_PROX, w_ref.min(lns_cap)),
-                        1 => (CUTOFF_JUMP_ONLY, w_ref.min(jump_cap_inc)),
-                        _ => {
-                            if pool_len >= 2 {
-                                (CROSS_DINS, w_ref.min(lns_cap))
-                            } else {
-                                (LOCAL_DINS, w_ref.min(lns_cap))
-                            }
-                        }
-                    }
-                } else {
-                    match wid.index() % 4 {
-                        0 => (RINS_PROX, w_ref.min(lns_cap)),
-                        1 => (CUTOFF_JUMP_ONLY, w_ref.min(jump_cap_inc)),
-                        2 => (DIVE_LINE_ONLY, w_ref.min(dive_other_cap)),
-                        _ => {
-                            if pool_len >= 2 {
-                                (CROSS_DINS, w_ref.min(lns_cap))
-                            } else {
-                                (LOCAL_DINS, w_ref.min(lns_cap))
-                            }
-                        }
-                    }
-                }
-            } else {
-                match wid.index() % 4 {
-                    0 => (DIVE_COEFF_ONLY, w_ref.min(dive_other_cap)),
-                    1 => (DIVE_LINE_ONLY, w_ref.min(dive_other_cap)),
-                    2 => (DIVE_VECLEN_ONLY, w_ref.min(dive_other_cap)),
-                    _ => (DIVE_CONFLICT_ONLY, w_ref.min(dive_other_cap)),
-                }
-            }
-        }
-    };
-
-    (rules, desired_budget.max(1).min(per_worker_cap))
 }
 
 fn run_parallel_stage4_workers(
@@ -2463,7 +2371,7 @@ fn run_parallel_stage4_workers(
     let (suite_driver, best_incumbent, verified_pool) = targets;
     let (global_clock, global_metrics, heur_ledger) = accounting;
     let num_workers = usize::from(par.execution.workers().get()).max(1);
-    if par.phase_cap == 0 || clock::CancelToken::any_cancelled(par.cancel) {
+    if par.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
         return Ok(0);
     }
     let global_rem = search::remaining_work_sub_ticks(par.mip_policy, global_clock);
@@ -2499,49 +2407,23 @@ fn run_parallel_stage4_workers(
     let mip_policy = *par.mip_policy;
     let metrics_snap = global_metrics.clone();
     let cancel_owned = par.cancel.cloned();
-    let has_incumbent = par.best_incumbent.is_some();
-    let pool_len = par.pool_entries.len();
     let gap = classify_heur_gap(par.root_lb, par.best_incumbent, &par.mip_policy.heur.ledger);
-    let par_pass = par.pass;
-    let phase_cap = par.phase_cap;
+    let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.roles);
+    let workers = num_workers.min(roles.len()).max(1);
     let w_ref = par.w_ref;
     let no_root_stage_cap = par.remaining_root_cap.is_none();
     let found_work_sub_ticks = global_clock.level_sub_ticks();
+    let discovery = search::Discovery::new(
+        heur::ExecutionStage::Root,
+        metrics::Phase::RootHeuristics,
+        global_clock.cumulative_sub_ticks(),
+    );
 
     let raw_res = par.execution.execute_epoch(
         exec::SolveId::new(1),
         par.cancel,
         move |wid| -> Result<Stage4WorkerOutput, search::SearchError> {
-            let (rules, stage_budget) = stage4_worker_spec(Stage4WorkerSpecInput {
-                wid,
-                num_workers,
-                has_incumbent,
-                gap_status: gap,
-                pool_len,
-                pass: par_pass,
-                phase_cap,
-                w_ref,
-            });
             let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());
-            if stage_budget == 0 {
-                return Ok(Stage4WorkerOutput {
-                    worker: wid,
-                    candidates: Vec::new(),
-                    ledger: heur::HeuristicLedger::new(),
-                    search_spent_sub_ticks: 0,
-                    root_heur_sub_ticks: 0,
-                    sub_mip_sub_ticks: 0,
-                    heur_lp_sub_ticks: 0,
-                    clock_delta: clk.take_delta(),
-                });
-            }
-            let search_budget = stage_budget.max(1);
-            let worker_comp = if no_root_stage_cap { comp_headroom } else { 0 };
-            let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-            let frame_cap = global_rem
-                .map_or(unclipped_frame_cap, |rem| unclipped_frame_cap.min(rem))
-                .max(1);
-
             let mut worker_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
             worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
             worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
@@ -2559,34 +2441,56 @@ fn run_parallel_stage4_workers(
                     .pool
                     .insert(&ctx_arc.problems.kernel_model, cand.clone());
             }
-
             let relaxed = final_primals
                 .as_ref()
                 .map(|prims| space::Relaxed::new(prims.clone()));
-            let t0 = clk.spent_sub_ticks();
-            let mut frame = clk.push_frame_sub_ticks(frame_cap);
-            let req = suite::SuiteStageRequest {
-                stage: heur::ExecutionStage::Root,
-                model: &ctx_arc.problems.kernel_model,
-                active_slot: ctx_arc.objective.active_slot,
-                relaxation: relaxed.as_ref(),
-                structure: Some(&ctx_arc.problems.structure),
-                gap,
-                dual_stagnated: heur::DualStagnationState::Nominal,
-                tree_nodes_explored: 0,
-                metrics: &metrics_snap,
-                stage_budget_sub_ticks: Some(search_budget),
-                cancel: cancel_owned.as_ref(),
-                selected_rules: Some(rules),
-            };
-            let cands = worker_suite.run_stage(req, frame.clock_mut())?;
-            let _ = frame.finish();
 
-            let spent = clk.spent_sub_ticks().saturating_sub(t0);
-            let sw = worker_suite.last_stage_work();
-            let sub_mip_sub_ticks = sw.sub_mip_sub_ticks.min(spent);
+            let mut cands = Vec::new();
+            let mut spent = 0_u64;
+            let mut search_spent_sub_ticks = 0_u64;
+            let mut sub_mip_sub_ticks = 0_u64;
+            let mut heur_lp_sub_ticks = 0_u64;
+            for role_idx in stage4_worker_role_indices(wid, workers, roles.len()) {
+                let Some(role) = roles.get(role_idx).copied() else {
+                    continue;
+                };
+                let search_budget = role.budget_sub_ticks.max(1);
+                let worker_comp = if no_root_stage_cap { comp_headroom } else { 0 };
+                let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
+                let frame_cap = global_rem
+                    .map(|rem| rem.saturating_sub(spent))
+                    .map_or(unclipped_frame_cap, |rem| unclipped_frame_cap.min(rem));
+                if frame_cap == 0 || clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
+                    break;
+                }
+                let t0 = clk.spent_sub_ticks();
+                let mut frame = clk.push_frame_sub_ticks(frame_cap);
+                let req = suite::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: &ctx_arc.problems.kernel_model,
+                    active_slot: ctx_arc.objective.active_slot,
+                    relaxation: relaxed.as_ref(),
+                    structure: Some(&ctx_arc.problems.structure),
+                    gap,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: &metrics_snap,
+                    stage_budget_sub_ticks: Some(search_budget),
+                    cancel: cancel_owned.as_ref(),
+                    selected_rules: Some(role.rules),
+                };
+                cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
+                let _ = frame.finish();
+                let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
+                let sw = worker_suite.last_stage_work();
+                spent = spent.saturating_add(role_spent);
+                search_spent_sub_ticks =
+                    search_spent_sub_ticks.saturating_add(role_spent.min(search_budget));
+                sub_mip_sub_ticks =
+                    sub_mip_sub_ticks.saturating_add(sw.sub_mip_sub_ticks.min(role_spent));
+                heur_lp_sub_ticks = heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
+            }
             let root_heur_sub_ticks = spent.saturating_sub(sub_mip_sub_ticks);
-            let search_spent_sub_ticks = spent.min(search_budget);
 
             let mut verified = Vec::new();
             let mut local_bound = inc_bound.clone();
@@ -2599,6 +2503,7 @@ fn run_parallel_stage4_workers(
                         held_limits: &exact_held,
                         found_at_node: 0,
                         found_work_sub_ticks,
+                        discovery,
                         cancel: cancel_owned.as_ref(),
                     },
                     cand,
@@ -2621,7 +2526,7 @@ fn run_parallel_stage4_workers(
                 search_spent_sub_ticks,
                 root_heur_sub_ticks,
                 sub_mip_sub_ticks,
-                heur_lp_sub_ticks: sw.heur_lp_sub_ticks,
+                heur_lp_sub_ticks,
                 clock_delta: clk.take_delta(),
             })
         },
@@ -2655,7 +2560,7 @@ fn run_parallel_stage4_workers(
                     .insert(&par.ctx.problems.kernel_model, crushed);
             }
             if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
-                *best_incumbent = Some(rec);
+                search::adopt_incumbent(best_incumbent, rec);
             }
         }
     }
@@ -2695,17 +2600,15 @@ mod tests {
 
     fn dummy_incumbent(obj: i64, n_cols: usize) -> search::IncumbentRecord {
         let rat = number::Rational::from(obj);
-        search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: vec![number::Rational::zero(); n_cols],
                 objective: rat.clone(),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: vec![rat],
-        }
+            vec![rat],
+        )
     }
 
     #[test]
@@ -3075,23 +2978,27 @@ mod tests {
     #[test]
     fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
         assert_eq!(
-            super::stage4_pass0_rules(true),
+            super::stage4_pass0_rules(super::IncumbentPresence::Present),
             &[
                 heur::ledger::RuleFamily::Rounding,
                 heur::ledger::RuleFamily::Shift,
                 heur::ledger::RuleFamily::SetCover,
             ]
         );
-        assert_eq!(
-            super::stage4_pass0_rules(false),
-            &[
-                heur::ledger::RuleFamily::LockFixing,
-                heur::ledger::RuleFamily::DepGraph,
-                heur::ledger::RuleFamily::RapidClique,
-                heur::ledger::RuleFamily::Shift,
-                heur::ledger::RuleFamily::SetCover,
-            ]
-        );
+        // Without an incumbent, fix-and-propagate, implication-graph, and rapid constructive
+        // rules keep running after the root LP.
+        let without = super::stage4_pass0_rules(super::IncumbentPresence::Absent);
+        assert_eq!(without.first(), Some(&heur::ledger::RuleFamily::Rounding));
+        for rule in [
+            heur::ledger::RuleFamily::LockFixing,
+            heur::ledger::RuleFamily::DepGraph,
+            heur::ledger::RuleFamily::RapidClique,
+        ] {
+            assert!(
+                without.contains(&rule),
+                "{rule:?} must run without an incumbent"
+            );
+        }
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let w_ref = wu(1_048_576);
         let phase_cap = wu(10_000_000);
@@ -3106,117 +3013,184 @@ mod tests {
         );
     }
 
+    fn concurrent_roles(
+        incumbent: super::IncumbentPresence,
+        phase_cap: u64,
+        w_ref: u64,
+    ) -> Vec<super::Stage4WorkerRole> {
+        let roles = policy::RootRolePolicy::default();
+        let order = super::stage4_role_order(incumbent);
+        super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+            order: &order,
+            roles: &roles,
+            incumbent,
+            completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
+            lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+            gap_scale: 1.0,
+            pool_len: 1,
+            phase_cap,
+            rem_phase: phase_cap,
+            w_ref,
+            min_lns_sub: 0,
+        })
+    }
+
     #[test]
-    fn stage4_worker_spec_sum_never_exceeds_phase_cap() {
+    fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        for num_workers in [2_usize, 3, 4, 8] {
+        let roles_policy = policy::RootRolePolicy::default();
+        for incumbent in [
+            super::IncumbentPresence::Absent,
+            super::IncumbentPresence::Present,
+        ] {
+            let mut prev_total = 0_u64;
             for phase_cap in [wu(65_536), wu(500_000), wu(2_097_152), wu(12_000_000)] {
-                for w_ref in [wu(32_768), wu(524_288), wu(2_097_152)] {
-                    for pass in [
-                        super::Stage4ParallelPass::Primary,
-                        super::Stage4ParallelPass::Followup,
-                    ] {
-                        let mut sum = 0_u64;
-                        for w in 0..num_workers {
-                            let (rules, budget) =
-                                super::stage4_worker_spec(super::Stage4WorkerSpecInput {
-                                    wid: clock::WorkerId::new(u16::try_from(w).unwrap_or(0)),
-                                    num_workers,
-                                    has_incumbent: pass == super::Stage4ParallelPass::Followup,
-                                    gap_status: heur::GapStatus::Nominal,
-                                    pool_len: 2,
-                                    pass,
-                                    phase_cap,
-                                    w_ref,
-                                });
-                            assert!(!rules.is_empty());
-                            assert!(
-                                budget
-                                    <= (phase_cap / u64::try_from(num_workers).unwrap_or(1)).max(1)
-                            );
-                            sum = sum.saturating_add(budget);
+                let w_ref = phase_cap / 4;
+                let roles = concurrent_roles(incumbent, phase_cap, w_ref);
+                assert!(!roles.is_empty());
+                let total: u64 = roles.iter().map(|r| r.budget_sub_ticks).sum();
+                assert!(
+                    total <= phase_cap,
+                    "role shares {total} exceed anchor {phase_cap}"
+                );
+                assert!(total >= prev_total, "role shares must grow with the anchor");
+                prev_total = total;
+                for role in &roles {
+                    assert!(role.kind.runs_concurrently());
+                    let sequential = super::stage4_role_share(super::Stage4ShareInput {
+                        roles: &roles_policy,
+                        kind: role.kind,
+                        incumbent,
+                        phase_cap,
+                        w_ref,
+                        lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                    });
+                    assert_eq!(
+                        role.budget_sub_ticks,
+                        sequential.min(phase_cap),
+                        "a concurrent role must get its main-thread share"
+                    );
+                }
+                for num_workers in [1_usize, 2, 3, 4, 8] {
+                    let mut seen = vec![0_u32; roles.len()];
+                    for w in 0..num_workers {
+                        let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
+                        for idx in super::stage4_worker_role_indices(
+                            wid,
+                            num_workers.min(roles.len()),
+                            roles.len(),
+                        ) {
+                            if let Some(slot) = seen.get_mut(idx) {
+                                *slot += 1;
+                            }
                         }
-                        assert!(
-                            sum <= phase_cap,
-                            "worker sum {sum} exceeded phase_cap {phase_cap} (w={num_workers}, w_ref={w_ref})"
-                        );
                     }
+                    assert!(
+                        seen.iter().all(|&c| c == 1),
+                        "every role must run exactly once with {num_workers} workers"
+                    );
                 }
             }
+            // Sequential-only roles remain for the main thread after the concurrent batch.
+            assert!(
+                super::stage4_role_order(incumbent)
+                    .iter()
+                    .any(|r| !r.kind.runs_concurrently()
+                        && r.kind != super::Stage4PassKind::Constructive)
+            );
         }
 
-        // With 4 workers and no incumbent, Primary assigns single deep rules per worker.
-        let expected_primary = [
-            (
-                0_u16,
-                &[heur::ledger::RuleFamily::Dive(
-                    heur::ledger::DiveArm::Fractional,
-                )][..],
-            ),
-            (1_u16, &[heur::ledger::RuleFamily::FeasibilityJump][..]),
-            (2_u16, &[heur::ledger::RuleFamily::FeasibilityPump][..]),
-            (3_u16, &[heur::ledger::RuleFamily::Rens][..]),
-        ];
-        for (idx, exp_rules) in expected_primary {
-            let (rules, budget) = super::stage4_worker_spec(super::Stage4WorkerSpecInput {
-                wid: clock::WorkerId::new(idx),
-                num_workers: 4,
-                has_incumbent: false,
-                gap_status: heur::GapStatus::NoIncumbent,
-                pool_len: 0,
-                pass: super::Stage4ParallelPass::Primary,
-                phase_cap: wu(8_388_608),
-                w_ref: wu(2_097_152),
-            });
-            assert_eq!(rules, exp_rules);
-            assert!(budget >= wu(786_432));
-        }
-
-        // Followup swaps to RINS / CutoffJump / Linesearch / Crossover+DINS once pool populates.
-        let (f0, _) = super::stage4_worker_spec(super::Stage4WorkerSpecInput {
-            wid: clock::WorkerId::new(0),
-            num_workers: 4,
-            has_incumbent: true,
-            gap_status: heur::GapStatus::Wide,
-            pool_len: 2,
-            pass: super::Stage4ParallelPass::Followup,
-            phase_cap: wu(4_194_304),
-            w_ref: wu(1_048_576),
-        });
-        let (f1, _) = super::stage4_worker_spec(super::Stage4WorkerSpecInput {
-            wid: clock::WorkerId::new(1),
-            num_workers: 4,
-            has_incumbent: true,
-            gap_status: heur::GapStatus::Wide,
-            pool_len: 2,
-            pass: super::Stage4ParallelPass::Followup,
-            phase_cap: wu(4_194_304),
-            w_ref: wu(1_048_576),
-        });
-        let (f3, _) = super::stage4_worker_spec(super::Stage4WorkerSpecInput {
-            wid: clock::WorkerId::new(3),
-            num_workers: 4,
-            has_incumbent: true,
-            gap_status: heur::GapStatus::Wide,
-            pool_len: 2,
-            pass: super::Stage4ParallelPass::Followup,
-            phase_cap: wu(4_194_304),
-            w_ref: wu(1_048_576),
-        });
+        let absent = concurrent_roles(
+            super::IncumbentPresence::Absent,
+            wu(8_388_608),
+            wu(2_097_152),
+        );
+        let kinds: Vec<_> = absent.iter().map(|r| r.kind).collect();
         assert_eq!(
-            f0,
-            &[
-                heur::ledger::RuleFamily::Rins,
-                heur::ledger::RuleFamily::Proximity
+            kinds,
+            [
+                super::Stage4PassKind::Jump,
+                super::Stage4PassKind::DiveFractional,
+                super::Stage4PassKind::Pump,
+                super::Stage4PassKind::LnsRens,
             ]
         );
-        assert_eq!(f1, &[heur::ledger::RuleFamily::CutoffJump]);
         assert_eq!(
-            f3,
-            &[
-                heur::ledger::RuleFamily::Crossover,
-                heur::ledger::RuleFamily::Dins
-            ]
+            absent.first().map(|r| r.rules),
+            Some(&[heur::ledger::RuleFamily::FeasibilityJump][..])
+        );
+        let present = concurrent_roles(
+            super::IncumbentPresence::Present,
+            wu(8_388_608),
+            wu(2_097_152),
+        );
+        assert_eq!(
+            present.first().map(|r| r.kind),
+            Some(super::Stage4PassKind::LnsRens)
+        );
+        assert!(present.iter().any(|r| r.rules == super::CUTOFF_JUMP_RULES));
+    }
+
+    #[test]
+    fn stage4_concurrent_batch_never_exceeds_the_remaining_phase_budget() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let roles = policy::RootRolePolicy::default();
+        for incumbent in [
+            super::IncumbentPresence::Absent,
+            super::IncumbentPresence::Present,
+        ] {
+            let order = super::stage4_role_order(incumbent);
+            let phase_cap = wu(8_388_608);
+            let full: u64 = concurrent_roles(incumbent, phase_cap, wu(2_097_152))
+                .iter()
+                .map(|r| r.budget_sub_ticks)
+                .sum();
+            // Ladder of remaining budgets from ample down to tighter than one role's share.
+            for rem_phase in [full, full / 2, full / 4, full / 16] {
+                let batch = super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+                    order: &order,
+                    roles: &roles,
+                    incumbent,
+                    completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
+                    lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                    gap_scale: 1.0,
+                    pool_len: 1,
+                    phase_cap,
+                    rem_phase,
+                    w_ref: wu(2_097_152),
+                    min_lns_sub: 0,
+                });
+                assert!(!batch.is_empty());
+                let total: u64 = batch.iter().map(|r| r.budget_sub_ticks).sum();
+                assert!(
+                    total <= rem_phase,
+                    "batch {total} exceeds remaining phase {rem_phase} ({incumbent:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_role_policy_shares_respect_weights_and_incumbent_caps() {
+        let roles = policy::RootRolePolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let small = wu(100_000);
+        assert_eq!(
+            roles.jump.share_sub_ticks(small, false),
+            small * u64::from(roles.jump.weight_per_mille.get()) / 1_000
+        );
+        let huge = wu(1_000_000_000);
+        assert_eq!(
+            roles.pump.share_sub_ticks(huge, false),
+            roles.pump.cap_without_incumbent.sub_ticks()
+        );
+        assert_eq!(
+            roles.pump.share_sub_ticks(huge, true),
+            roles.pump.cap_with_incumbent.sub_ticks()
+        );
+        assert!(
+            roles.pump.cap_with_incumbent.sub_ticks()
+                < roles.pump.cap_without_incumbent.sub_ticks()
         );
     }
 

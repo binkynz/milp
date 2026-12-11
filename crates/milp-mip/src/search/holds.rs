@@ -515,6 +515,7 @@ mod tests {
             hold_state: search::HoldState::None,
             nodes_explored: 5,
             work_spent_sub_ticks: 100,
+            incumbent_trail: search::IncumbentTrail::default(),
         };
         let pol_stop = policy::LexHoldPolicy::default();
         assert!(

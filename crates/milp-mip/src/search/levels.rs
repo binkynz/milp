@@ -168,6 +168,7 @@ pub(crate) fn solve_all_levels_with_overrides(
                 hold_state: search::HoldState::None,
                 nodes_explored: 0,
                 work_spent_sub_ticks: 0,
+                incumbent_trail: search::IncumbentTrail::default(),
             };
             observer.on_event(&search::SearchEvent::LexLevelSettled {
                 outcome: lo.clone(),
@@ -175,6 +176,17 @@ pub(crate) fn solve_all_levels_with_overrides(
             level_outcomes.push(lo);
             final_status = search::SolveStatus::Infeasible;
             break;
+        }
+
+        if lvl_idx > 0 {
+            // Telemetry only: the carried point is this level's first incumbent.
+            for b in &mut blocks {
+                b.working.carried_incumbent = b
+                    .working
+                    .carried_incumbent
+                    .take()
+                    .map(search::IncumbentRecord::with_fresh_lineage);
+            }
         }
 
         blocks.sort_by_key(|b| {
@@ -498,6 +510,12 @@ pub(crate) fn solve_all_levels_with_overrides(
             combine_with_fixed_offset(fixed_offset_here, &block_readings, blocks.is_empty());
         let comb_dual =
             combine_with_fixed_offset(fixed_offset_here, &block_duals, blocks.is_empty());
+        let level_trail = level_incumbent_trail(
+            &blocks,
+            level_outcomes
+                .last()
+                .and_then(|l: &search::LevelOutcome| l.incumbent_trail.last),
+        );
 
         if level_infeasible {
             let lo = search::LevelOutcome {
@@ -508,6 +526,7 @@ pub(crate) fn solve_all_levels_with_overrides(
                 hold_state: search::HoldState::None,
                 nodes_explored: level_nodes,
                 work_spent_sub_ticks: level_work,
+                incumbent_trail: search::IncumbentTrail::default(),
             };
             observer.on_event(&search::SearchEvent::LexLevelSettled {
                 outcome: lo.clone(),
@@ -530,6 +549,7 @@ pub(crate) fn solve_all_levels_with_overrides(
                 hold_state: search::HoldState::None,
                 nodes_explored: level_nodes,
                 work_spent_sub_ticks: level_work,
+                incumbent_trail: level_trail,
             };
             observer.on_event(&search::SearchEvent::LexLevelSettled {
                 outcome: lo.clone(),
@@ -818,6 +838,7 @@ pub(crate) fn solve_all_levels_with_overrides(
             hold_state: hold_state_reported,
             nodes_explored: level_nodes,
             work_spent_sub_ticks: level_work,
+            incumbent_trail: level_trail,
         };
         if level_all_optimal || lex_pol.unsettled_exact == policy::UnsettledExactMode::DropHold {
             let _ =
@@ -841,6 +862,10 @@ pub(crate) fn solve_all_levels_with_overrides(
         &blocks,
         &fixed_parent_cols,
         global_lex_pol.fail_closed_cancel_reassembly.is_on(),
+        level_outcomes
+            .last()
+            .map(|l: &search::LevelOutcome| l.incumbent_trail)
+            .unwrap_or_default(),
     );
 
     if final_status == search::SolveStatus::Optimal
@@ -1346,17 +1371,22 @@ fn project_incumbent_to_slice(
         .cloned()
         .unwrap_or_else(number::Rational::zero);
 
-    Some(search::IncumbentRecord {
-        rank_objectives: lvls,
-        point: heur::PrimalCandidate {
-            values: vals,
-            objective: next_obj,
-            source: inc.point.source,
-            slot: inc.point.slot,
-        },
-        found_at_node: 0,
-        found_work_sub_ticks: 0,
-    })
+    Some(
+        search::IncumbentRecord::new(
+            heur::PrimalCandidate {
+                values: vals,
+                objective: next_obj,
+                source: inc.point.source,
+                slot: inc.point.slot,
+            },
+            0,
+            0,
+            lvls,
+            inc.found().origin,
+            inc.found().discovery,
+        )
+        .with_attribution_of(inc),
+    )
 }
 
 struct HoldProjectionInput<'a> {
@@ -1773,6 +1803,7 @@ fn reassemble_parent_incumbent(
     blocks: &[ActiveBlock],
     fixed_parent_cols: &[Option<i64>],
     fail_closed: bool,
+    trail: search::IncumbentTrail,
 ) -> Option<search::IncumbentRecord> {
     if blocks.len() == 1
         && let Some(only) = blocks.first()
@@ -1835,17 +1866,47 @@ fn reassemble_parent_incumbent(
     let lvls = check::check_problem(parent_problem, &full, check::CheckMode::Integral).ok()?;
     let active_obj = lvls.last().cloned().unwrap_or_else(number::Rational::zero);
 
-    Some(search::IncumbentRecord {
-        point: heur::PrimalCandidate {
+    let rebuilt = search::IncumbentRecord::new(
+        heur::PrimalCandidate {
             values: full,
             objective: active_obj,
             source: heur::CandidateSource::PreLpTrivial,
             slot: policy::HeuristicSlot::GLOBAL,
         },
-        found_at_node: 0,
-        found_work_sub_ticks: 0,
-        rank_objectives: lvls,
+        0,
+        0,
+        lvls,
+        space::lazy::Source::Heuristic,
+        search::Discovery::new(heur::ExecutionStage::PreLp, metrics::Phase::Presolve, 0),
+    );
+    Some(match (trail.first, trail.last) {
+        (Some(first), Some(last)) => rebuilt.with_lineage(first, last),
+        _ => rebuilt,
     })
+}
+
+/// First/final incumbent attribution of one level's parent-model incumbent.
+///
+/// The parent holds a complete incumbent only once every block has one, so block stamps combine
+/// by the latest. From the second level on, the point carried from the previous level (whose
+/// final attribution is `carried`) is the level's first incumbent and also covers columns fixed
+/// or folded out of the remaining blocks. `O(blocks)` telemetry per level; charges no work.
+fn level_incumbent_trail(
+    blocks: &[ActiveBlock],
+    carried: Option<search::IncumbentAttribution>,
+) -> search::IncumbentTrail {
+    let mut first = carried;
+    let mut last = carried;
+    for b in blocks {
+        let Some(inc) = b.working.carried_incumbent.as_ref() else {
+            return search::IncumbentTrail::default();
+        };
+        if carried.is_none() {
+            first = Some(first.map_or(inc.first_found(), |f| f.later(inc.first_found())));
+        }
+        last = Some(last.map_or(inc.found(), |l| l.later(inc.found())));
+    }
+    search::IncumbentTrail { first, last }
 }
 
 fn combine_with_fixed_offset(
@@ -1880,6 +1941,7 @@ fn cancelled_early_outcome(first_id: problem::objective::LevelId) -> search::Sol
             hold_state: search::HoldState::None,
             nodes_explored: 0,
             work_spent_sub_ticks: 0,
+            incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
         heuristics: heur::HeuristicLedger::new(),
@@ -1909,6 +1971,7 @@ fn infeasible_outcome(
             hold_state: search::HoldState::None,
             nodes_explored,
             work_spent_sub_ticks,
+            incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
         heuristics: heur::HeuristicLedger::new(),

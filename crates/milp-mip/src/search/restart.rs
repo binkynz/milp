@@ -565,6 +565,7 @@ pub(crate) fn finalize_early_result(
             hold_state: search::HoldState::None,
             nodes_explored: 0,
             work_spent_sub_ticks: global_clock.level_sub_ticks(),
+            incumbent_trail: search::IncumbentTrail::default(),
         },
         incumbent: None,
         ray: None,
@@ -809,6 +810,7 @@ pub(crate) fn finalize_tree_search(
             hold_state: search::HoldState::None,
             nodes_explored: global_metrics.nodes_processed().max(1),
             work_spent_sub_ticks: global_clock.level_sub_ticks(),
+            incumbent_trail: search::IncumbentTrail::default(),
         },
         incumbent: polished_inc,
         ray: None,
@@ -897,17 +899,15 @@ mod tests {
             frontier,
             cut_pool: pool,
             fixings,
-            incumbent: Some(search::IncumbentRecord {
-                point: heur::PrimalCandidate {
+            incumbent: Some(search::IncumbentRecord::for_test(
+                heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(3_i64),
                     source: heur::CandidateSource::Rounding,
                     slot: policy::HeuristicSlot::GLOBAL,
                 },
-                found_at_node: 0,
-                found_work_sub_ticks: 0,
-                rank_objectives: vec![number::Rational::from(3_i64)],
-            }),
+                vec![number::Rational::from(3_i64)],
+            )),
             incumbent_kernel_pool: Vec::new(),
             best_dual_bound: Some(number::Rational::from(1_i64)),
             held_limits: Vec::new(),

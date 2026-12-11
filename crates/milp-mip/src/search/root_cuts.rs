@@ -880,6 +880,11 @@ pub(crate) fn run_root_cut_loop(
                             policy::HeuristicSlot::GLOBAL,
                             0,
                             global_clock.level_sub_ticks(),
+                            search::Discovery::new(
+                                crate::heur::ExecutionStage::Root,
+                                metrics::Phase::RootCuts,
+                                global_clock.cumulative_sub_ticks(),
+                            ),
                         )
                     {
                         let obj_rat = inc.point.objective.clone();

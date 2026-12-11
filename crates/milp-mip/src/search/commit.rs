@@ -289,7 +289,7 @@ pub(crate) fn commit_barrier_epoch(
                         source: cand.point.source,
                     });
                 coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
-                coord.incumbent = Some(cand);
+                search::adopt_incumbent(&mut coord.incumbent, cand);
                 coord.frontier.set_incumbent_present(policy::Switch::On);
             }
         }
@@ -535,9 +535,9 @@ pub(crate) fn merge_inc(
         (Some(x), None) | (None, Some(x)) => Some(x),
         (Some(x), Some(y)) => {
             if y.point.objective < x.point.objective {
-                Some(y)
+                Some(y.succeeding(Some(&x)))
             } else {
-                Some(x)
+                Some(x.succeeding(Some(&y)))
             }
         }
     }
@@ -713,6 +713,11 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                 cand.slot,
                 call.global_metrics.nodes_processed(),
                 call.global_clock.level_sub_ticks(),
+                search::Discovery::new(
+                    heur::ExecutionStage::Polish,
+                    metrics::Phase::SubMip,
+                    call.global_clock.cumulative_sub_ticks(),
+                ),
             )
             && (new_inc.point.objective < inc_obj
                 || (call.ctx.objective.position == problem::objective::Position::Earlier
@@ -725,7 +730,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                     objective: new_inc.point.objective.clone(),
                     source: new_inc.point.source,
                 });
-            current = Some(new_inc);
+            search::adopt_incumbent(&mut current, new_inc);
             outcome = heur::SlotOutcome::FoundSolution;
         }
         call.heur_ledger
@@ -742,19 +747,32 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     current
 }
 
+/// Carried incumbent and caller warm starts offered to [`verify_carried_or_warm_incumbent`].
+pub(crate) struct StartOffers<'a> {
+    /// Incumbent carried from an earlier pass, restart, or level, if any.
+    pub(crate) carried: Option<search::IncumbentRecord>,
+    /// Caller-supplied warm-start points in original column order.
+    pub(crate) warm_starts: &'a [Vec<number::Rational>],
+    /// Attribution stamp for warm starts verified now (telemetry only).
+    pub(crate) discovery: search::Discovery,
+}
+
 /// Verifies carried incumbents and warm starts strictly against original problem and holds.
+///
+/// A re-verified carried point keeps the attribution of the record it was carried from.
 pub(crate) fn verify_carried_or_warm_incumbent(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
-    carried: Option<search::IncumbentRecord>,
-    warm_starts: &[Vec<number::Rational>],
+    offers: StartOffers<'_>,
     exact_held: &[number::Rational],
     cancel: Option<&clock::CancelToken>,
     clk: &mut clock::DetClock,
 ) -> Option<search::IncumbentRecord> {
     let mut best: Option<search::IncumbentRecord> = None;
     let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
-    let mut offer_rat = |pts: &[number::Rational], src_tag: space::lazy::Source| {
+    let mut offer_rat = |pts: &[number::Rational],
+                         src_tag: space::lazy::Source,
+                         prior: Option<&search::IncumbentRecord>| {
         if pts.len() != ctx.problems.original_problem.columns().len() {
             return;
         }
@@ -781,6 +799,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
                 policy::HeuristicSlot::GLOBAL,
                 0,
                 0,
+                offers.discovery,
             )
             && best.as_ref().is_none_or(|b| {
                 rec.point.objective < b.point.objective
@@ -789,15 +808,19 @@ pub(crate) fn verify_carried_or_warm_incumbent(
                         && rec.rank_objectives < b.rank_objectives)
             })
         {
-            best = Some(rec);
+            let rec = match prior {
+                Some(p) => rec.with_attribution_of(p),
+                None => rec,
+            };
+            search::adopt_incumbent(&mut best, rec);
         }
     };
 
-    if let Some(prev) = carried {
-        offer_rat(&prev.point.values, space::lazy::Source::Start);
+    if let Some(prev) = offers.carried.as_ref() {
+        offer_rat(&prev.point.values, space::lazy::Source::Start, Some(prev));
     }
-    for ws in warm_starts {
-        offer_rat(ws, space::lazy::Source::Start);
+    for ws in offers.warm_starts {
+        offer_rat(ws, space::lazy::Source::Start, None);
     }
 
     best
@@ -934,17 +957,15 @@ mod tests {
             frontier: store::FrontierQueue::new(mip.branch.node_selection),
             cut_pool: pool::CutPool::with_capacity(4),
             fixings: reduced_costs::GlobalFixingTable::new(),
-            incumbent: Some(search::IncumbentRecord {
-                point: heur::PrimalCandidate {
+            incumbent: Some(search::IncumbentRecord::for_test(
+                heur::PrimalCandidate {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(12_i64),
                     source: heur::CandidateSource::Rounding,
                     slot: policy::HeuristicSlot::GLOBAL,
                 },
-                found_at_node: 0,
-                found_work_sub_ticks: 0,
-                rank_objectives: vec![number::Rational::from(12_i64)],
-            }),
+                vec![number::Rational::from(12_i64)],
+            )),
             incumbent_kernel_pool: Vec::new(),
             best_dual_bound: Some(number::Rational::from(2_i64)),
             held_limits: Vec::new(),
@@ -956,17 +977,15 @@ mod tests {
         );
 
         // Improved incumbent (obj = 9, gap = 7 < 8) fixes x1 <= 0 globally.
-        coord.incumbent = Some(search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        coord.incumbent = Some(search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(0_i64)],
                 objective: number::Rational::from(9_i64),
                 source: heur::CandidateSource::Rins,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 5,
-            found_work_sub_ticks: 1_000,
-            rank_objectives: vec![number::Rational::from(9_i64)],
-        });
+            vec![number::Rational::from(9_i64)],
+        ));
         let added =
             super::apply_incumbent_reduced_cost_fixings(&mut coord, &ctx, &mip, Some(&rc_table));
         assert_eq!(added, 1);
@@ -1038,17 +1057,15 @@ mod tests {
             }
             other => panic!("expected Reduced presolve outcome, got {other:?}"),
         };
-        let inc = search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                 objective: number::Rational::from(105_i64),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: vec![number::Rational::from(105_i64)],
-        };
+            vec![number::Rational::from(105_i64)],
+        );
         let crushed = super::crush_incumbent_for_pool(&ctx, &inc).expect("crushed");
         let expected_reduced = crate::heur::verify::evaluate_level_objective_exact(
             &ctx.problems.kernel_model,

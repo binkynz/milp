@@ -160,6 +160,31 @@ impl RuleFamily {
         policy::HeuristicSlot::const_clamped(idx)
     }
 
+    /// Stable snake-case rule identifier for diagnostics and telemetry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rounding => "rounding",
+            Self::LockFixing => "lock_fixing",
+            Self::Shift => "shift",
+            Self::DepGraph => "dep_graph",
+            Self::RapidClique => "rapid_clique",
+            Self::IntervalSweep => "interval_sweep",
+            Self::SetCover => "set_cover",
+            Self::FeasibilityJump => "feasibility_jump",
+            Self::CutoffJump => "cutoff_jump",
+            Self::FeasibilityPump => "feasibility_pump",
+            Self::Dive(arm) => arm.name(),
+            Self::Rens => "rens",
+            Self::Rins => "rins",
+            Self::Crossover => "crossover",
+            Self::Dins => "dins",
+            Self::LocalBranching => "local_branching",
+            Self::Proximity => "proximity",
+            Self::Polish => "polish",
+        }
+    }
+
     /// Maps this rule uniformly to its [`heur::CandidateSource`].
     #[must_use]
     pub const fn source(self) -> heur::CandidateSource {

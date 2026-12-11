@@ -1698,45 +1698,118 @@ impl Default for HeurPolicy {
     }
 }
 
-/// Pre-LP construction race gate controlling early primal heuristic diversification.
+/// Size-relative deterministic work limit of one pre-LP pipeline stage.
+///
+/// The limit is the affine function `base + per_nnz * nnz + per_integer * integers` in
+/// deterministic work units, so a stage's effort grows smoothly with the model instead of
+/// stopping at an absolute ceiling or a dimension cutoff.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PreLpStageLimit {
+    /// Work units granted independent of size, covering each stage's fixed setup cost.
+    pub base_work_units: BoundCount,
+    /// Work units granted per structural nonzero.
+    pub work_per_nnz: BoundCount,
+    /// Work units granted per integer column.
+    pub work_per_integer: BoundCount,
+}
+
+impl PreLpStageLimit {
+    /// Builds a stage limit from its fixed, per-nonzero, and per-integer work terms.
+    #[must_use]
+    pub const fn new(base_work_units: u32, work_per_nnz: u32, work_per_integer: u32) -> Self {
+        Self {
+            base_work_units: BoundCount::const_new(base_work_units),
+            work_per_nnz: BoundCount::const_new(work_per_nnz),
+            work_per_integer: BoundCount::const_new(work_per_integer),
+        }
+    }
+
+    /// Returns the stage limit in deterministic sub-ticks for a model with `nnz` structural
+    /// nonzeros and `integers` integer columns.
+    #[must_use]
+    pub const fn sub_ticks(self, nnz: u64, integers: u64) -> u64 {
+        let work_units = (self.base_work_units.get() as u64)
+            .saturating_add((self.work_per_nnz.get() as u64).saturating_mul(nnz))
+            .saturating_add((self.work_per_integer.get() as u64).saturating_mul(integers));
+
+        clock::DetClock::work_units_to_sub_ticks(work_units)
+    }
+
+    const fn validate(self, field: &'static str) -> Result<(), PolicyError> {
+        if self.base_work_units.get() == 0
+            && self.work_per_nnz.get() == 0
+            && self.work_per_integer.get() == 0
+        {
+            return Err(PolicyError::ZeroCount { field });
+        }
+
+        Ok(())
+    }
+}
+
+/// Pre-LP primal pipeline run while no incumbent is known.
+///
+/// Stages run in a fixed canonical order (cheap box/lock rounding points with one-opt
+/// repair, fix-and-propagate, rapid constructive search, then jump/walk repair) and the
+/// sequential phase stops at the first verified incumbent. Each stage owns a size-relative
+/// [`PreLpStageLimit`]; global work limits are checked between stages.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct BeforeLpGatePolicy {
-    /// Enable the parallel pre-LP heuristic race gate.
+    /// Enable the pre-LP primal pipeline.
     pub enabled: Switch,
-    /// Skip pre-LP heuristic racing whenever a valid incumbent already exists.
+    /// Skip the pre-LP pipeline whenever a valid incumbent already exists.
     pub skip_when_incumbent_present: Switch,
-    /// Maximum concurrent workers participating in the pre-LP race.
+    /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: WorkerCount,
-    /// Bounded message-ring capacity between pre-LP workers and coordinator.
-    pub ring_capacity: PositiveCount,
-    /// Minimum adaptive race budget scale (`1_000 == 1.0x`).
-    pub scale_min: ScalePerMille,
-    /// Maximum adaptive race budget scale (`1_000 == 1.0x`).
-    pub scale_max: ScalePerMille,
-    /// Hard deterministic work ceiling for the pre-LP gate stage.
-    pub work_ceiling: DetBudget,
-    /// Integer density threshold amplifying early pre-LP allocation.
-    pub heavy_int_density_per_mille: PerMille,
+    /// Limit of the initial root bound propagation that derives implied fixings.
+    pub propagation: PreLpStageLimit,
+    /// Limit of the box/lock rounding and one-opt repair stage.
+    pub box_repair: PreLpStageLimit,
+    /// Limit of the fix-and-propagate stage (including its partial-fixing sub-MIP).
+    pub fix_propagate: PreLpStageLimit,
+    /// Limit of the rapid constructive search stage.
+    pub constructive: PreLpStageLimit,
+    /// Limit of the jump/walk repair stage.
+    pub walk_repair: PreLpStageLimit,
+    /// Fix-and-propagate attempts on an all-integer model; the attempts actually made scale
+    /// with the integer fraction of the columns (fewer on mostly continuous models).
+    pub fix_propagate_max_attempts: PositiveCount,
 }
 
 impl BeforeLpGatePolicy {
-    /// Validates scaling range and deterministic gate work cap.
+    /// Validates that every stage limit grants positive work.
     pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.scale_min.get() > self.scale_max.get() {
-            return Err(PolicyError::InconsistentRange {
-                field: "search.before_lp_gate scale_min..=scale_max",
-                min: self.scale_min.get() as u64,
-                max: self.scale_max.get() as u64,
-            });
+        if let Err(err) = self
+            .propagation
+            .validate("search.before_lp_gate.propagation")
+        {
+            return Err(err);
         }
-
-        if self.enabled.is_on() && self.work_ceiling.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "search.before_lp_gate.work_ceiling",
-            });
+        if let Err(err) = self.box_repair.validate("search.before_lp_gate.box_repair") {
+            return Err(err);
+        }
+        if let Err(err) = self
+            .fix_propagate
+            .validate("search.before_lp_gate.fix_propagate")
+        {
+            return Err(err);
+        }
+        if let Err(err) = self
+            .constructive
+            .validate("search.before_lp_gate.constructive")
+        {
+            return Err(err);
+        }
+        if let Err(err) = self
+            .walk_repair
+            .validate("search.before_lp_gate.walk_repair")
+        {
+            return Err(err);
         }
 
         Ok(())
@@ -1749,11 +1822,94 @@ impl Default for BeforeLpGatePolicy {
             enabled: Switch::On,
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
-            ring_capacity: PositiveCount::const_new(16),
-            scale_min: ScalePerMille::HALF,
-            scale_max: ScalePerMille::DOUBLE,
-            work_ceiling: DetBudget::from_ticks(512),
-            heavy_int_density_per_mille: PerMille::const_clamped(900),
+            propagation: PreLpStageLimit::new(1_024, 1, 0),
+            box_repair: PreLpStageLimit::new(2_048, 1, 1),
+            fix_propagate: PreLpStageLimit::new(16_384, 2, 4),
+            constructive: PreLpStageLimit::new(8_192, 1, 2),
+            walk_repair: PreLpStageLimit::new(8_192, 2, 2),
+            fix_propagate_max_attempts: PositiveCount::const_new(5),
+        }
+    }
+}
+
+/// Share of the root heuristic phase anchor granted to one root heuristic role.
+///
+/// A role receives `phase_anchor * weight_per_mille / 1000`, bounded by the cap matching the
+/// incumbent state. The same share is used whether the role runs on the main thread or on a
+/// concurrent worker, so one and many threads give every role the same effort.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RootRoleShare {
+    /// Fraction of the root heuristic phase anchor granted to the role.
+    pub weight_per_mille: PerMille,
+    /// Upper bound on the role's share while no incumbent is known.
+    pub cap_without_incumbent: DetBudget,
+    /// Upper bound on the role's share once an incumbent is known.
+    pub cap_with_incumbent: DetBudget,
+}
+
+impl RootRoleShare {
+    /// Builds a role share from a per-mille weight and incumbent-state caps in whole ticks.
+    #[must_use]
+    pub const fn new(weight_per_mille: u32, cap_without_ticks: u64, cap_with_ticks: u64) -> Self {
+        Self {
+            weight_per_mille: PerMille::const_clamped(weight_per_mille),
+            cap_without_incumbent: DetBudget::from_ticks(cap_without_ticks),
+            cap_with_incumbent: DetBudget::from_ticks(cap_with_ticks),
+        }
+    }
+
+    /// Returns the role's share of `phase_anchor_sub_ticks` under the given incumbent state.
+    #[must_use]
+    pub const fn share_sub_ticks(self, phase_anchor_sub_ticks: u64, has_incumbent: bool) -> u64 {
+        let weighted =
+            phase_anchor_sub_ticks.saturating_mul(self.weight_per_mille.get() as u64) / 1_000;
+        let cap = if has_incumbent {
+            self.cap_with_incumbent.sub_ticks()
+        } else {
+            self.cap_without_incumbent.sub_ticks()
+        };
+        if weighted < cap { weighted } else { cap }
+    }
+}
+
+/// Root (stage-4) primal heuristic roles run after the root LP.
+///
+/// Every role is sized from one anchor (the gap-scaled root heuristic phase budget), never
+/// by dividing a phase budget across worker threads.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct RootRolePolicy {
+    /// LP rounding plus constructive rules (including the fix-and-propagate and rapid
+    /// constructive rules while no incumbent is known).
+    pub constructive: RootRoleShare,
+    /// Feasibility jump (no incumbent) or objective-cutoff jump (incumbent).
+    pub jump: RootRoleShare,
+    /// Fractional LP diving.
+    pub dive_fractional: RootRoleShare,
+    /// Feasibility pump.
+    pub pump: RootRoleShare,
+    /// Fraction of the anchor granted to the RENS/RINS/proximity sub-MIP role.
+    pub lns_weight_per_mille: PerMille,
+    /// Secondary LP diving (coefficient without incumbent, line search with incumbent).
+    pub dive_secondary: RootRoleShare,
+    /// Fraction of the anchor granted to the crossover/DINS sub-MIP role.
+    pub crossover_weight_per_mille: PerMille,
+}
+
+impl Default for RootRolePolicy {
+    fn default() -> Self {
+        Self {
+            constructive: RootRoleShare::new(120, 320, 320),
+            jump: RootRoleShare::new(140, 1_024, 512),
+            dive_fractional: RootRoleShare::new(180, 768, 768),
+            pump: RootRoleShare::new(180, 2_048, 512),
+            lns_weight_per_mille: PerMille::const_clamped(120),
+            dive_secondary: RootRoleShare::new(60, 384, 384),
+            crossover_weight_per_mille: PerMille::const_clamped(50),
         }
     }
 }
@@ -2038,8 +2194,10 @@ impl SearchBudgetPolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct SearchPolicy {
-    /// Pre-LP parallel construction race gate settings.
+    /// Pre-LP no-incumbent primal pipeline settings.
     pub before_lp_gate: BeforeLpGatePolicy,
+    /// Root primal heuristic role shares after the root LP.
+    pub root_roles: RootRolePolicy,
     /// Root cut-loop and Node-0-to-tree handoff controls.
     pub cut_loop: CutLoopPolicy,
     /// Parallel root cut/dive/aux-LP coordination controls.
@@ -2218,8 +2376,8 @@ mod tests {
         assert!(mip.heur.submip.submip_strong_branching.is_on());
         assert!(mip.heur.submip.lns_dual_reset_exempt.is_on());
         assert_eq!(
-            mip.search.before_lp_gate.work_ceiling,
-            policy::DetBudget::from_ticks(512)
+            mip.search.before_lp_gate.fix_propagate_max_attempts.get(),
+            5
         );
         assert!(mip.search.par_root.aux_lp_enabled.is_on());
         assert!(mip.search.epoch.delta_sync_cuts_and_clauses.is_on());
@@ -2247,15 +2405,7 @@ mod tests {
         ));
 
         mip = policy::MipPolicy::default();
-        mip.search.before_lp_gate.scale_min = policy::ScalePerMille::DOUBLE;
-        mip.search.before_lp_gate.scale_max = policy::ScalePerMille::ONE;
-        assert!(matches!(
-            mip.validate(),
-            Err(policy::PolicyError::InconsistentRange { .. })
-        ));
-
-        mip = policy::MipPolicy::default();
-        mip.search.before_lp_gate.work_ceiling = policy::DetBudget::ZERO;
+        mip.search.before_lp_gate.walk_repair = policy::PreLpStageLimit::new(0, 0, 0);
         assert!(matches!(
             mip.validate(),
             Err(policy::PolicyError::ZeroCount { .. })

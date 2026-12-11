@@ -136,6 +136,25 @@ pub enum CandidateSource {
     Polish,
 }
 
+impl CandidateSource {
+    /// Stable snake-case source identifier for diagnostics and telemetry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PreLpTrivial => "pre_lp_trivial",
+            Self::Rounding => "rounding",
+            Self::Diving => "diving",
+            Self::FeasibilityPump => "feasibility_pump",
+            Self::Rens => "rens",
+            Self::Rins => "rins",
+            Self::Crossover => "crossover",
+            Self::Dins => "dins",
+            Self::LocalBranching => "local_branching",
+            Self::Polish => "polish",
+        }
+    }
+}
+
 /// Signed optimality gap bucket steering heuristic budget amplification.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

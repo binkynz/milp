@@ -660,6 +660,27 @@ pub struct LevelOutcome {
     pub work_units: u64,
 }
 
+/// Deterministic attribution of one verified incumbent: what produced it, in which search
+/// stage, and at what cumulative deterministic work.
+///
+/// Pure telemetry copied from counters the solver already maintains; reading it never changes
+/// the search path, work, or result.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IncumbentAttribution {
+    /// Producer label: `node_lp` (integral relaxation), `start` (warm start or carried point),
+    /// `caller`, or the snake-case heuristic rule name (for example `feasibility_jump`,
+    /// `dive_guided`, `rins`, `polish`).
+    pub source: &'static str,
+    /// Search stage label: `pre_lp`, `root_lp`, `root_cuts`, `root_heuristics`, `tree`, or
+    /// `sub_mip`.
+    pub stage: &'static str,
+    /// Cumulative deterministic solve work units when the incumbent was verified.
+    pub work_units: u64,
+    /// Search node sequence when the incumbent was verified.
+    pub node: u64,
+}
+
 /// Per-phase deterministic work-unit breakdown reported on [`Stats::phases`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -715,6 +736,10 @@ pub struct Stats {
     pub work_units: u64,
     /// Per-phase deterministic work-unit breakdown across all 11 canonical search phases.
     pub phases: PhaseWork,
+    /// Attribution of the first verified incumbent of the solve, if any.
+    pub first_incumbent: Option<IncumbentAttribution>,
+    /// Attribution of the final reported incumbent of the solve, if any.
+    pub final_incumbent: Option<IncumbentAttribution>,
 }
 
 /// Caller-supplied exact variable assignment seeded into search for feasibility checking.

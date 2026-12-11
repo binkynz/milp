@@ -7,7 +7,7 @@
 
 use thiserror::Error;
 
-use milp_core::{clock, exec, invariant, problem, proof};
+use milp_core::{clock, exec, invariant, problem, proof, space};
 use milp_exact::number;
 
 use crate::branch;
@@ -141,6 +141,142 @@ pub enum EpochTaskKind {
     HeuristicSlot(policy::HeuristicSlot),
 }
 
+/// Search stage, work phase, and cumulative solve work at which an incumbent was verified.
+///
+/// Pure telemetry: values are copied from counters the search already maintains and are never
+/// read by any algorithmic decision, so recording them cannot perturb the search path.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Discovery {
+    /// Lifecycle stage that produced the incumbent.
+    pub stage: heur::ExecutionStage,
+    /// Work phase charged while the incumbent was produced.
+    pub phase: metrics::Phase,
+    /// Cumulative deterministic solve sub-ticks (all levels, passes, and restarts) at discovery.
+    pub cumulative_sub_ticks: u64,
+}
+
+impl Discovery {
+    /// Builds a discovery stamp from its stage, phase, and cumulative solve sub-ticks.
+    #[must_use]
+    pub const fn new(
+        stage: heur::ExecutionStage,
+        phase: metrics::Phase,
+        cumulative_sub_ticks: u64,
+    ) -> Self {
+        Self {
+            stage,
+            phase,
+            cumulative_sub_ticks,
+        }
+    }
+
+    /// Returns a copy re-attributed to [`metrics::Phase::SubMip`] when `slot` names an LNS rule.
+    #[must_use]
+    pub fn refined_for_slot(self, slot: policy::HeuristicSlot) -> Self {
+        match heur::ledger::slot_lns_class(slot) {
+            heur::LnsClass::Lns => Self {
+                phase: metrics::Phase::SubMip,
+                ..self
+            },
+            heur::LnsClass::Standard => self,
+        }
+    }
+
+    /// Stable search-stage label: `pre_lp`, `root_lp`, `root_cuts`, `root_heuristics`, `tree`,
+    /// or `sub_mip` (root phases outside these report their [`metrics::Phase::name`]).
+    #[must_use]
+    pub const fn stage_label(self) -> &'static str {
+        match (self.stage, self.phase) {
+            (heur::ExecutionStage::PreLp, _) => "pre_lp",
+            (heur::ExecutionStage::Polish, _) | (_, metrics::Phase::SubMip) => "sub_mip",
+            (heur::ExecutionStage::Tree, _) => "tree",
+            (heur::ExecutionStage::Root, phase) => phase.name(),
+        }
+    }
+}
+
+/// Path-neutral attribution of one verified incumbent: provenance, generating rule, and the
+/// stage and deterministic work at which it was found.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IncumbentAttribution {
+    /// Provenance category (integral node LP, heuristic, warm start/carry, or caller).
+    pub origin: space::lazy::Source,
+    /// Candidate source family reported by the producing heuristic.
+    pub source: heur::CandidateSource,
+    /// Heuristic ledger slot of the producing rule ([`policy::HeuristicSlot::GLOBAL`] when none).
+    pub slot: policy::HeuristicSlot,
+    /// Search stage, work phase, and cumulative solve work at discovery.
+    pub discovery: Discovery,
+    /// Search node sequence at which the incumbent was verified.
+    pub found_at_node: u64,
+}
+
+impl IncumbentAttribution {
+    /// Returns the heuristic [`heur::ledger::RuleFamily`] owning [`Self::slot`], if any.
+    #[must_use]
+    pub fn rule(&self) -> Option<heur::ledger::RuleFamily> {
+        heur::ledger::rule_for_slot(self.slot)
+    }
+
+    /// Stable source label: `node_lp`, `start`, `caller`, the producing rule name (for example
+    /// `feasibility_jump` or `dive_guided`), or the candidate source name when no rule slot is set.
+    #[must_use]
+    pub fn source_label(&self) -> &'static str {
+        match self.origin {
+            space::lazy::Source::Node => "node_lp",
+            space::lazy::Source::Start => "start",
+            space::lazy::Source::Caller => "caller",
+            space::lazy::Source::Heuristic => self
+                .rule()
+                .map_or_else(|| self.source.name(), heur::ledger::RuleFamily::name),
+        }
+    }
+
+    /// Cumulative deterministic solve work units (`1` work unit = `1,024` sub-ticks) at discovery.
+    #[must_use]
+    pub const fn work_units(&self) -> u64 {
+        clock::DetClock::sub_ticks_to_work_units(self.discovery.cumulative_sub_ticks)
+    }
+
+    /// Returns whichever attribution was found first (smaller cumulative work, then node;
+    /// ties keep `self`).
+    #[must_use]
+    pub const fn earlier(self, other: Self) -> Self {
+        let a = (self.discovery.cumulative_sub_ticks, self.found_at_node);
+        let b = (other.discovery.cumulative_sub_ticks, other.found_at_node);
+        if b.0 < a.0 || (b.0 == a.0 && b.1 < a.1) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Returns whichever attribution was found last (larger cumulative work, then node;
+    /// ties keep `self`).
+    #[must_use]
+    pub const fn later(self, other: Self) -> Self {
+        let a = (self.discovery.cumulative_sub_ticks, self.found_at_node);
+        let b = (other.discovery.cumulative_sub_ticks, other.found_at_node);
+        if b.0 > a.0 || (b.0 == a.0 && b.1 > a.1) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// First and final incumbent attribution recorded for one level or a whole solve.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IncumbentTrail {
+    /// Attribution of the first verified incumbent, if any was found.
+    pub first: Option<IncumbentAttribution>,
+    /// Attribution of the final (best) verified incumbent, if any was found.
+    pub last: Option<IncumbentAttribution>,
+}
+
 /// Verified incumbent point paired with deterministic search discovery metadata.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +289,123 @@ pub struct IncumbentRecord {
     pub found_work_sub_ticks: u64,
     /// Exact rational values across all problem objective levels.
     pub rank_objectives: Vec<number::Rational>,
+    /// Boxed telemetry lineage (never read by search decisions); boxed to keep records compact.
+    lineage: Box<Lineage>,
+}
+
+/// Own and lineage-first attribution carried by an [`IncumbentRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lineage {
+    found: IncumbentAttribution,
+    first_found: IncumbentAttribution,
+}
+
+impl IncumbentRecord {
+    /// Builds a record whose attribution lineage starts at itself.
+    #[must_use]
+    pub fn new(
+        point: heur::PrimalCandidate,
+        found_at_node: u64,
+        found_work_sub_ticks: u64,
+        rank_objectives: Vec<number::Rational>,
+        origin: space::lazy::Source,
+        discovery: Discovery,
+    ) -> Self {
+        let found = IncumbentAttribution {
+            origin,
+            source: point.source,
+            slot: point.slot,
+            discovery,
+            found_at_node,
+        };
+        Self {
+            point,
+            found_at_node,
+            found_work_sub_ticks,
+            rank_objectives,
+            lineage: Box::new(Lineage {
+                found,
+                first_found: found,
+            }),
+        }
+    }
+
+    /// Attribution of how this point itself was found (telemetry only).
+    #[must_use]
+    pub fn found(&self) -> IncumbentAttribution {
+        self.lineage.found
+    }
+
+    /// Attribution of the first incumbent in the lineage this record superseded (telemetry only).
+    #[must_use]
+    pub fn first_found(&self) -> IncumbentAttribution {
+        self.lineage.first_found
+    }
+
+    /// Returns this record with its lineage extended by `prev` (the incumbent it supersedes or is
+    /// merged with), keeping the earliest first-found attribution. `O(1)` telemetry bookkeeping.
+    #[must_use]
+    pub fn succeeding(mut self, prev: Option<&Self>) -> Self {
+        if let Some(p) = prev {
+            self.lineage.first_found = p.lineage.first_found.earlier(self.lineage.first_found);
+        }
+        self
+    }
+
+    /// Copies the telemetry attribution (own and lineage) of `origin_rec` onto this record, used
+    /// when a record is rebuilt from the same point (projection, re-verification, reassembly).
+    #[must_use]
+    pub fn with_attribution_of(mut self, origin_rec: &Self) -> Self {
+        *self.lineage = *origin_rec.lineage;
+        self
+    }
+
+    /// Overrides both lineage ends (used when one record is assembled from several lineages).
+    #[must_use]
+    pub(crate) fn with_lineage(
+        mut self,
+        first_found: IncumbentAttribution,
+        found: IncumbentAttribution,
+    ) -> Self {
+        *self.lineage = Lineage { found, first_found };
+        self
+    }
+
+    /// Restarts the attribution lineage at this record (used when a new lexicographic level
+    /// begins, so the carried point becomes that level's first incumbent).
+    #[must_use]
+    pub fn with_fresh_lineage(mut self) -> Self {
+        self.lineage.first_found = self.lineage.found;
+        self
+    }
+}
+
+#[cfg(test)]
+impl IncumbentRecord {
+    /// Test-only record with neutral heuristic attribution at zero work.
+    pub(crate) fn for_test(
+        point: heur::PrimalCandidate,
+        rank_objectives: Vec<number::Rational>,
+    ) -> Self {
+        Self::new(
+            point,
+            0,
+            0,
+            rank_objectives,
+            space::lazy::Source::Heuristic,
+            Discovery::new(
+                heur::ExecutionStage::Tree,
+                metrics::Phase::TreeHeuristics,
+                0,
+            ),
+        )
+    }
+}
+
+/// Stores `rec` into `best`, extending the attribution lineage of the incumbent it replaces.
+pub(crate) fn adopt_incumbent(best: &mut Option<IncumbentRecord>, rec: IncumbentRecord) {
+    let rec = rec.succeeding(best.as_ref());
+    *best = Some(rec);
 }
 
 /// Settled result summary for one objective level inside [`SolveOutcome`].
@@ -173,6 +426,8 @@ pub struct LevelOutcome {
     pub nodes_explored: u64,
     /// Deterministic sub-ticks expended on this level.
     pub work_spent_sub_ticks: u64,
+    /// First and final incumbent attribution on this level (telemetry only).
+    pub incumbent_trail: IncumbentTrail,
 }
 
 /// Exact verification witnesses and optional VIPR proof emitted by a solve.
@@ -219,6 +474,21 @@ impl SolveOutcome {
     #[must_use]
     pub const fn has_incumbent(&self) -> bool {
         self.incumbent.is_some()
+    }
+
+    /// First and final incumbent attribution for the whole solve: the first incumbent of the
+    /// earliest level that found one, and the attribution of the reported final incumbent.
+    #[must_use]
+    pub fn incumbent_trail(&self) -> IncumbentTrail {
+        let last = self.incumbent.as_ref().map(IncumbentRecord::found);
+        IncumbentTrail {
+            first: self
+                .levels
+                .iter()
+                .find_map(|l| l.incumbent_trail.first)
+                .or(last),
+            last,
+        }
     }
 }
 
