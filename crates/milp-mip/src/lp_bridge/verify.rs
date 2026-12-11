@@ -95,6 +95,13 @@ pub fn extract_safe_reduced_costs(
 
     let guard = clock.enter_dummy();
     let res = (|| -> Result<Option<RawReducedCostBundle>, VerifyError> {
+        if view
+            .safe_direct()
+            .map_err(|_| VerifyError::SimplexInvariant)?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let Some(lp_bound) = view.safe().map_err(|_| VerifyError::SimplexInvariant)? else {
             return Ok(None);
         };
@@ -147,51 +154,57 @@ pub fn extract_safe_reduced_costs(
 /// Extracts exact safe lower bounds from `view` honoring [`policy::BoundEvalMode`]:
 ///
 /// - [`policy::BoundEvalMode::SteeringOnly`] skips exact safe reconstruction completely.
-/// - [`policy::BoundEvalMode::Direct`] uses `view.safe_direct()` (never iterative `safe()`)
-///   inside [`clock::DummyClockGuard`].
-/// - [`policy::BoundEvalMode::Each`] and [`policy::BoundEvalMode::Asked`] extract `view.safe()`
-///   plus owned `view.primal_dual()` inside [`clock::DummyClockGuard`].
+/// - [`policy::BoundEvalMode::Direct`] uses `view.safe_direct()` inside [`clock::DummyClockGuard`]
+///   first and falls back to metered `view.safe_with_clock(clock)` when free-column correction or
+///   wide widening is needed.
+/// - [`policy::BoundEvalMode::Each`] and [`policy::BoundEvalMode::Asked`] extract metered
+///   `view.safe_with_clock(clock)` plus owned `view.primal_dual()` inside
+///   [`clock::DummyClockGuard`].
 pub fn extract_safe_bounds(
     view: &solve::solution::View<'_>,
     eval_mode: policy::BoundEvalMode,
     clock: &mut clock::DetClock,
 ) -> Result<VerifiedBounds, VerifyError> {
-    if eval_mode == policy::BoundEvalMode::SteeringOnly {
-        return Ok(VerifiedBounds {
+    match eval_mode {
+        policy::BoundEvalMode::SteeringOnly => Ok(VerifiedBounds {
             safe_bound: None,
             primal_dual: None,
-        });
-    }
-
-    let guard = clock.enter_dummy();
-    let res = match eval_mode {
+        }),
         policy::BoundEvalMode::Direct => {
-            let safe_bound = view
+            let guard = clock.enter_dummy();
+            let direct = view
                 .safe_direct()
                 .map_err(|_| VerifyError::SimplexInvariant)?;
+            let _ = guard.finish();
+
+            let safe_bound = match direct {
+                Some(bound) => Some(bound),
+                None => view
+                    .safe_with_clock(clock)
+                    .map_err(|_| VerifyError::SimplexInvariant)?,
+            };
+
             Ok(VerifiedBounds {
                 safe_bound,
                 primal_dual: None,
             })
         }
         policy::BoundEvalMode::Each | policy::BoundEvalMode::Asked => {
-            let safe_bound = view.safe().map_err(|_| VerifyError::SimplexInvariant)?;
+            let safe_bound = view
+                .safe_with_clock(clock)
+                .map_err(|_| VerifyError::SimplexInvariant)?;
+            let guard = clock.enter_dummy();
             let primal_dual = view
                 .primal_dual()
                 .map_err(|_| VerifyError::SimplexInvariant)?;
+            let _ = guard.finish();
+
             Ok(VerifiedBounds {
                 safe_bound,
                 primal_dual,
             })
         }
-        policy::BoundEvalMode::SteeringOnly => Ok(VerifiedBounds {
-            safe_bound: None,
-            primal_dual: None,
-        }),
-    };
-    let _ = guard.finish();
-
-    res
+    }
 }
 
 /// Verifies an extracted [`cert::PrimalDual`] certificate against `session`
@@ -510,5 +523,77 @@ mod tests {
         let r1 = number::Rational::from_value(value::Value::from_i128(1));
         verify::verify_exact_rational_candidate(&km, &[r2, r1], &mut clk).unwrap();
         assert_eq!(clk.spent_sub_ticks(), 0);
+    }
+
+    #[test]
+    fn direct_mode_meters_correction_fallback_and_skips_reduced_cost_correction() {
+        let mut sb = simplex_model::builder::Builder::new();
+        let w = sb
+            .steered(
+                simplex_model::column::Bounds::new(-(1 << 20), 1 << 20).unwrap(),
+                simplex_model::column::Steering::BOTH,
+            )
+            .unwrap();
+        let x0 = sb
+            .column(simplex_model::column::Bounds::new(0, 4).unwrap())
+            .unwrap();
+        sb.row(
+            simplex_model::term::Terms::from_values([(w, 3), (x0, 1)]).unwrap(),
+            domain::Range::Equal(0),
+        )
+        .unwrap();
+        let (sb, _) = sb
+            .objective(simplex_model::term::Terms::from_values([(w, 1), (x0, 1)]).unwrap())
+            .unwrap();
+        let sm = Arc::new(sb.build());
+
+        let mut sess = session::Session::new(
+            Arc::clone(&sm),
+            simplex_policy::SimplexPolicy {
+                bound: simplex_policy::BoundEvaluationPolicy::Direct,
+                ..Default::default()
+            },
+        );
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)))
+            .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+
+        let view = match sess.solve_with_clock(req, None, &mut clk).unwrap() {
+            solve::Outcome::Optimal(view) => view,
+            other => panic!("expected optimal steered LP, got {other:?}"),
+        };
+        assert_eq!(view.safe_direct().unwrap(), None);
+
+        // extract_safe_reduced_costs returns None immediately when safe_direct() is None,
+        // never triggering unmetered free-column correction inside DummyClockGuard.
+        let t_before_rc = clk.spent_sub_ticks();
+        let rc = verify::extract_safe_reduced_costs(
+            &view,
+            &[w, x0],
+            policy::BoundEvalMode::Direct,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(rc.is_none());
+        assert_eq!(clk.spent_sub_ticks(), t_before_rc);
+        assert_eq!(clk.family_count(clock::CounterFamily::Correction384), 0);
+        assert_eq!(clk.family_count(clock::CounterFamily::CorrectionWide), 0);
+
+        // extract_safe_bounds under Direct meters the fallback correction once onto DetClock.
+        let extracted =
+            verify::extract_safe_bounds(&view, policy::BoundEvalMode::Direct, &mut clk).unwrap();
+        assert!(extracted.safe_bound.is_some());
+        let t_after = clk.spent_sub_ticks();
+        assert!(t_after > t_before_rc);
+        assert!(
+            clk.family_count(clock::CounterFamily::Correction384) > 0
+                || clk.family_count(clock::CounterFamily::CorrectionWide) > 0
+        );
+
+        // A second extract_safe_bounds on the same View does not double-charge DetClock.
+        let extracted2 =
+            verify::extract_safe_bounds(&view, policy::BoundEvalMode::Direct, &mut clk).unwrap();
+        assert_eq!(extracted2.safe_bound, extracted.safe_bound);
+        assert_eq!(clk.spent_sub_ticks(), t_after);
     }
 }

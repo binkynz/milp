@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use milp_core::{clock, problem};
+use milp_core::{clock, domain, problem};
 
-use super::{disjunctive, record, working};
+use super::{disjunctive, disjunctive_eval, math, record, working};
 use crate::kernel;
 
 /// Cardinality covering group `sum_{i=0..k} literal_i <= budget_k` (`budget_k >= 1`).
@@ -128,6 +128,8 @@ pub fn check_conditional_covering_refutation(
     candidate_rows.sort_unstable();
     candidate_rows.dedup();
 
+    let mut prober: Option<SwitchProber> = None;
+
     for r_idx in candidate_rows {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(None);
@@ -141,9 +143,11 @@ pub fn check_conditional_covering_refutation(
         let Some(group) = extract_linear_covering_group(ws, row, Some(&overrides)) else {
             continue;
         };
+        let sp = prober.get_or_insert_with(|| SwitchProber::new(ws));
+        let _ = engine;
         match evaluate_covering_group_conditional(
             ws,
-            engine,
+            sp,
             implications,
             &group,
             &overrides,
@@ -227,7 +231,7 @@ enum GroupEvalOutcome {
 
 fn evaluate_covering_group_conditional(
     ws: &working::Working,
-    engine: &mut disjunctive::SparseBranchEngine,
+    prober: &mut SwitchProber,
     implications: &kernel::structure::ImplicationTable,
     group: &CoveringGroup,
     overrides: &BTreeMap<u32, (i64, i64)>,
@@ -252,8 +256,8 @@ fn evaluate_covering_group_conditional(
             continue;
         }
         let off_val = 1 - trig;
-        let off_res = engine.probe_branch(ws, implications, col, off_val, cancel, clock);
-        let on_res = engine.probe_branch(ws, implications, col, trig, cancel, clock);
+        let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
+        let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);
 
         match (off_res, on_res) {
             (disjunctive::BranchOutcome::Interrupted, _)
@@ -304,15 +308,30 @@ fn evaluate_covering_group_conditional(
         return GroupEvalOutcome::NoRefutation;
     }
 
+    let (col_effects, mut eval_rows, setup_ops) =
+        build_col_switch_effects(ws, &active_switches, &off_maps, &on_maps);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(setup_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
+
     let mut local_overrides = overrides.clone();
     let mut surviving = active_switches;
+    let mut surviving_pos: Vec<Option<usize>> = vec![None; k];
+    for (pos, &(s_idx, _, _)) in surviving.iter().enumerate() {
+        if let Some(slot) = surviving_pos.get_mut(s_idx) {
+            *slot = Some(pos);
+        }
+    }
     let mut budget_rem = budget;
-    let mut candidate_rows = collect_candidate_rows(ws, &surviving, &off_maps, &on_maps);
+    let mut row_cache: BTreeMap<usize, CachedCoverRow> = BTreeMap::new();
 
     loop {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return GroupEvalOutcome::NoRefutation;
         }
+        let mut force_on = vec![false; surviving.len()];
+        let mut force_off = vec![false; surviving.len()];
         let switch_table = CoverSwitchTable {
             budget_k: budget_rem,
             active_switches: &surviving,
@@ -320,10 +339,8 @@ fn evaluate_covering_group_conditional(
             on_maps: &on_maps,
             cover_source: group.source,
         };
-        let mut force_on = vec![false; surviving.len()];
-        let mut force_off = vec![false; surviving.len()];
 
-        for &r_idx in &candidate_rows {
+        for &r_idx in &eval_rows {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
                 return GroupEvalOutcome::NoRefutation;
             }
@@ -333,17 +350,21 @@ fn evaluate_covering_group_conditional(
             if !row.live {
                 continue;
             }
-            clock.record(
-                clock::CounterFamily::Propagation,
-                u64::try_from(
-                    row.terms
-                        .len()
-                        .saturating_add(surviving.len())
-                        .div_ceil(8)
-                        .max(1),
-                )
-                .unwrap_or(1),
-            );
+            if let std::collections::btree_map::Entry::Vacant(entry) = row_cache.entry(r_idx) {
+                clock.record(
+                    clock::CounterFamily::Propagation,
+                    u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
+                if let Some(built) = build_cached_cover_row(ws, row, &col_effects, &local_overrides)
+                {
+                    entry.insert(built);
+                }
+            }
+
+            if let Some(cached) = row_cache.get_mut(&r_idx) {
+                cached.dirty = false;
+            }
+
             for goal_opt in [
                 row.lower.map(SideGoal::AtLeast),
                 row.upper.map(SideGoal::AtMost),
@@ -351,9 +372,49 @@ fn evaluate_covering_group_conditional(
                 let Some(goal) = goal_opt else {
                     continue;
                 };
-                let Some(summary) =
+                let summary_opt = if let Some(cached) = row_cache.get(&r_idx) {
+                    if span_always_satisfies(cached.span, goal) {
+                        continue;
+                    }
+                    if span_is_violated(cached.span, goal) {
+                        return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
+                    }
+                    if surviving.is_empty() || cached.affected_terms.is_empty() {
+                        continue;
+                    }
+                    let (summary, ops) = compute_cover_margins_cached(
+                        ws,
+                        cached,
+                        &CachedMarginCtx {
+                            col_effects: &col_effects,
+                            surviving_pos: &surviving_pos,
+                            surviving_len: surviving.len(),
+                            budget_k: budget_rem,
+                            overrides: &local_overrides,
+                        },
+                        goal,
+                    );
+                    clock.record(
+                        clock::CounterFamily::Propagation,
+                        u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                    );
+                    summary
+                } else {
+                    clock.record(
+                        clock::CounterFamily::Propagation,
+                        u64::try_from(
+                            row.terms
+                                .len()
+                                .saturating_add(surviving.len())
+                                .div_ceil(8)
+                                .max(1),
+                        )
+                        .unwrap_or(1),
+                    );
                     compute_cover_margins(ws, row, &switch_table, Some(&local_overrides), goal)
-                else {
+                };
+
+                let Some(summary) = summary_opt else {
                     continue;
                 };
                 if is_violated(summary.overall_reachable, goal) {
@@ -369,6 +430,11 @@ fn evaluate_covering_group_conditional(
                     if need_off && let Some(slot) = force_off.get_mut(pos) {
                         *slot = true;
                     }
+                    if force_on.get(pos).copied().unwrap_or(false)
+                        && force_off.get(pos).copied().unwrap_or(false)
+                    {
+                        return GroupEvalOutcome::Refuted(row.orig_id.or(group.source));
+                    }
                 }
             }
         }
@@ -378,7 +444,9 @@ fn evaluate_covering_group_conditional(
             return GroupEvalOutcome::NoRefutation;
         }
 
+        let prev_budget = budget_rem;
         let mut next_surviving = Vec::with_capacity(surviving.len());
+        let mut pending_rows = Vec::new();
         for (pos, &(s_idx, col, trig)) in surviving.iter().enumerate() {
             let f_on = force_on.get(pos).copied().unwrap_or(false);
             let f_off = force_off.get(pos).copied().unwrap_or(false);
@@ -390,31 +458,49 @@ fn evaluate_covering_group_conditional(
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 budget_rem -= 1;
-                if !merge_override(&mut local_overrides, col, trig, trig) {
+                if !merge_override_and_touch(
+                    ws,
+                    &mut local_overrides,
+                    &mut row_cache,
+                    &mut pending_rows,
+                    (col, trig, trig),
+                ) {
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 if let Some(mp) = on_maps.get(s_idx) {
                     for (&m_col, &(m_lo, m_hi)) in mp {
-                        if !merge_override(&mut local_overrides, m_col, m_lo, m_hi) {
+                        if !merge_override_and_touch(
+                            ws,
+                            &mut local_overrides,
+                            &mut row_cache,
+                            &mut pending_rows,
+                            (m_col, m_lo, m_hi),
+                        ) {
                             return GroupEvalOutcome::Refuted(group.source);
-                        }
-                        if let Some(r_inc) = ws.row_inc.get(m_col as usize) {
-                            candidate_rows.extend_from_slice(r_inc);
                         }
                     }
                 }
             } else if f_off {
                 let off_val = 1 - trig;
-                if !merge_override(&mut local_overrides, col, off_val, off_val) {
+                if !merge_override_and_touch(
+                    ws,
+                    &mut local_overrides,
+                    &mut row_cache,
+                    &mut pending_rows,
+                    (col, off_val, off_val),
+                ) {
                     return GroupEvalOutcome::Refuted(group.source);
                 }
                 if let Some(mp) = off_maps.get(s_idx) {
                     for (&m_col, &(m_lo, m_hi)) in mp {
-                        if !merge_override(&mut local_overrides, m_col, m_lo, m_hi) {
+                        if !merge_override_and_touch(
+                            ws,
+                            &mut local_overrides,
+                            &mut row_cache,
+                            &mut pending_rows,
+                            (m_col, m_lo, m_hi),
+                        ) {
                             return GroupEvalOutcome::Refuted(group.source);
-                        }
-                        if let Some(r_inc) = ws.row_inc.get(m_col as usize) {
-                            candidate_rows.extend_from_slice(r_inc);
                         }
                     }
                 }
@@ -422,10 +508,329 @@ fn evaluate_covering_group_conditional(
                 next_surviving.push((s_idx, col, trig));
             }
         }
-        candidate_rows.sort_unstable();
-        candidate_rows.dedup();
+
+        surviving_pos.fill(None);
+        for (new_pos, &(s_idx, _, _)) in next_surviving.iter().enumerate() {
+            if let Some(slot) = surviving_pos.get_mut(s_idx) {
+                *slot = Some(new_pos);
+            }
+        }
         surviving = next_surviving;
+
+        let budget_shrank = budget_rem < prev_budget;
+        eval_rows.clear();
+        eval_rows.extend(pending_rows);
+        for (&r_idx, cached) in &row_cache {
+            if cached.dirty
+                || (!surviving.is_empty() && budget_shrank && !cached.affected_terms.is_empty())
+            {
+                eval_rows.push(r_idx);
+            }
+        }
+        eval_rows.sort_unstable();
+        eval_rows.dedup();
     }
+}
+
+#[derive(Clone, Copy)]
+struct ColSwitchEffect {
+    switch_slot: usize,
+    off_bounds: Option<(i64, i64)>,
+    on_bounds: Option<(i64, i64)>,
+}
+
+struct CachedCoverRow {
+    span: math::Span,
+    affected_terms: Vec<(u32, i64)>,
+    dirty: bool,
+}
+
+struct CachedMarginCtx<'a> {
+    col_effects: &'a BTreeMap<u32, Vec<ColSwitchEffect>>,
+    surviving_pos: &'a [Option<usize>],
+    surviving_len: usize,
+    budget_k: usize,
+    overrides: &'a BTreeMap<u32, (i64, i64)>,
+}
+
+type SwitchBoundOverride = Option<(i64, i64)>;
+
+fn build_col_switch_effects(
+    ws: &working::Working,
+    active_switches: &[(usize, u32, i64)],
+    off_maps: &[BTreeMap<u32, (i64, i64)>],
+    on_maps: &[BTreeMap<u32, (i64, i64)>],
+) -> (BTreeMap<u32, Vec<ColSwitchEffect>>, Vec<usize>, usize) {
+    let mut per_col_switch: BTreeMap<(u32, usize), (SwitchBoundOverride, SwitchBoundOverride)> =
+        BTreeMap::new();
+    let mut ops = 0_usize;
+
+    for &(s_idx, _, _) in active_switches {
+        if let Some(off_m) = off_maps.get(s_idx) {
+            for (&col, &bounds) in off_m {
+                ops = ops.saturating_add(1);
+                per_col_switch.entry((col, s_idx)).or_insert((None, None)).0 = Some(bounds);
+            }
+        }
+        if let Some(on_m) = on_maps.get(s_idx) {
+            for (&col, &bounds) in on_m {
+                ops = ops.saturating_add(1);
+                per_col_switch.entry((col, s_idx)).or_insert((None, None)).1 = Some(bounds);
+            }
+        }
+    }
+
+    let mut col_effects: BTreeMap<u32, Vec<ColSwitchEffect>> = BTreeMap::new();
+    let mut candidate_rows = Vec::new();
+    for ((col, switch_slot), (off_bounds, on_bounds)) in per_col_switch {
+        col_effects.entry(col).or_default().push(ColSwitchEffect {
+            switch_slot,
+            off_bounds,
+            on_bounds,
+        });
+    }
+    for &col in col_effects.keys() {
+        if let Some(r_inc) = ws.row_inc.get(col as usize) {
+            ops = ops.saturating_add(r_inc.len());
+            candidate_rows.extend_from_slice(r_inc);
+        }
+    }
+    candidate_rows.sort_unstable();
+    candidate_rows.dedup();
+
+    (col_effects, candidate_rows, ops)
+}
+
+fn build_cached_cover_row(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+    col_effects: &BTreeMap<u32, Vec<ColSwitchEffect>>,
+    overrides: &BTreeMap<u32, (i64, i64)>,
+) -> Option<CachedCoverRow> {
+    let mut least = 0_i128;
+    let mut most = 0_i128;
+    let mut open_least = 0_usize;
+    let mut open_most = 0_usize;
+    let mut affected_terms = Vec::new();
+
+    for &(col, a) in &row.terms {
+        if a == 0 {
+            continue;
+        }
+        let idx = col as usize;
+        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            continue;
+        };
+        let (eff_lo, eff_hi, lo_open, hi_open) =
+            effective_col_box(b, o, overrides.get(&col).copied());
+        let coeff = i128::from(a);
+        if a > 0 {
+            if lo_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(coeff.checked_mul(i128::from(eff_lo))?)?;
+            }
+            if hi_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(coeff.checked_mul(i128::from(eff_hi))?)?;
+            }
+        } else {
+            if hi_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(coeff.checked_mul(i128::from(eff_hi))?)?;
+            }
+            if lo_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(coeff.checked_mul(i128::from(eff_lo))?)?;
+            }
+        }
+        if col_effects.contains_key(&col) {
+            affected_terms.push((col, a));
+        }
+    }
+
+    Some(CachedCoverRow {
+        span: math::Span {
+            least,
+            most,
+            open_least,
+            open_most,
+        },
+        affected_terms,
+        dirty: false,
+    })
+}
+
+fn effective_col_box(
+    b: milp_core::domain::Bounds,
+    o: super::math::Open,
+    ov: Option<(i64, i64)>,
+) -> (i64, i64, bool, bool) {
+    match ov {
+        Some((ol, oh)) => (
+            if o.lower_open { ol } else { b.lower().max(ol) },
+            if o.upper_open { oh } else { b.upper().min(oh) },
+            false,
+            false,
+        ),
+        None => (b.lower(), b.upper(), o.lower_open, o.upper_open),
+    }
+}
+
+const fn span_always_satisfies(span: math::Span, goal: SideGoal) -> bool {
+    match goal {
+        SideGoal::AtLeast(lo) => span.open_least == 0 && span.least >= lo,
+        SideGoal::AtMost(hi) => span.open_most == 0 && span.most <= hi,
+    }
+}
+
+const fn span_is_violated(span: math::Span, goal: SideGoal) -> bool {
+    match goal {
+        SideGoal::AtLeast(lo) => span.open_most == 0 && span.most < lo,
+        SideGoal::AtMost(hi) => span.open_least == 0 && span.least > hi,
+    }
+}
+
+fn compute_cover_margins_cached(
+    ws: &working::Working,
+    cached: &CachedCoverRow,
+    ctx: &CachedMarginCtx<'_>,
+    goal: SideGoal,
+) -> (Option<CoverMarginSummary>, usize) {
+    let is_open_side = match goal {
+        SideGoal::AtLeast(_) => cached.span.open_most > 0,
+        SideGoal::AtMost(_) => cached.span.open_least > 0,
+    };
+    if is_open_side {
+        return (None, 1);
+    }
+
+    let mut base_bound = match goal {
+        SideGoal::AtLeast(_) => cached.span.most,
+        SideGoal::AtMost(_) => cached.span.least,
+    };
+    let mut switch_deltas = vec![0_i128; ctx.surviving_len];
+    let mut ops = cached.affected_terms.len();
+    let mut tight_off_list: Vec<(usize, i128, i128)> = Vec::new();
+
+    for &(col, a) in &cached.affected_terms {
+        let idx = col as usize;
+        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            continue;
+        };
+        let (eff_lo, eff_hi, _, _) = effective_col_box(b, o, ctx.overrides.get(&col).copied());
+        let global_extreme = term_bound(a, (eff_lo, eff_hi), goal);
+
+        let Some(effects) = ctx.col_effects.get(&col) else {
+            continue;
+        };
+        tight_off_list.clear();
+        for eff in effects {
+            let Some(pos) = ctx.surviving_pos.get(eff.switch_slot).copied().flatten() else {
+                continue;
+            };
+            ops = ops.saturating_add(1);
+            let off_b = eff
+                .off_bounds
+                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
+                .unwrap_or((eff_lo, eff_hi));
+            let on_b = eff
+                .on_bounds
+                .map(|(lo, hi)| (lo.max(eff_lo), hi.min(eff_hi)))
+                .unwrap_or((eff_lo, eff_hi));
+            let off_val = term_bound(a, off_b, goal);
+            let on_val = term_bound(a, on_b, goal);
+            if strictly_tighter(off_val, global_extreme, goal) {
+                tight_off_list.push((pos, off_val, on_val));
+            }
+        }
+
+        if tight_off_list.is_empty() {
+            continue;
+        }
+        if tight_off_list.len() == 1 {
+            let (pos, off_val, on_val) = tight_off_list.first().copied().unwrap_or((0, 0, 0));
+            base_bound = base_bound
+                .saturating_sub(global_extreme)
+                .saturating_add(off_val);
+            let gain = beneficial_delta(off_val, on_val, goal);
+            if let Some(sd) = switch_deltas.get_mut(pos) {
+                *sd = (*sd).saturating_add(gain);
+            }
+        } else if tight_off_list.len() > ctx.budget_k {
+            let mut offs: Vec<i128> = tight_off_list.iter().map(|&(_, off_v, _)| off_v).collect();
+            match goal {
+                SideGoal::AtLeast(_) => offs.sort_unstable_by(|x, y| y.cmp(x)),
+                SideGoal::AtMost(_) => offs.sort_unstable(),
+            }
+            let safe_idx = offs.len().saturating_sub(1).saturating_sub(ctx.budget_k);
+            let kth_safe = offs.get(safe_idx).copied().unwrap_or(global_extreme);
+            base_bound = base_bound
+                .saturating_sub(global_extreme)
+                .saturating_add(kth_safe);
+        }
+    }
+
+    (
+        Some(summarize_cover_margins(
+            base_bound,
+            switch_deltas,
+            ctx.budget_k,
+            goal,
+        )),
+        ops,
+    )
+}
+
+fn merge_override_and_touch(
+    ws: &working::Working,
+    map: &mut BTreeMap<u32, (i64, i64)>,
+    row_cache: &mut BTreeMap<usize, CachedCoverRow>,
+    pending_rows: &mut Vec<usize>,
+    (col, lo, hi): (u32, i64, i64),
+) -> bool {
+    let idx = col as usize;
+    let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        return merge_override(map, col, lo, hi);
+    };
+    let prev_ov = map.get(&col).copied();
+    let old_box = effective_col_box(b, o, prev_ov);
+    if !merge_override(map, col, lo, hi) {
+        return false;
+    }
+    let new_box = effective_col_box(b, o, map.get(&col).copied());
+    if old_box == new_box {
+        return true;
+    }
+    if let Some(r_inc) = ws.row_inc.get(idx) {
+        for &r_idx in r_inc {
+            let Some(row) = ws.rows.get(r_idx) else {
+                continue;
+            };
+            if !row.live {
+                continue;
+            }
+            if let Some(cached) = row_cache.get_mut(&r_idx) {
+                if let Some(coeff) = row
+                    .terms
+                    .binary_search_by_key(&col, |&(s, _)| s)
+                    .ok()
+                    .and_then(|pos| row.terms.get(pos))
+                    .map(|&(_, a)| a)
+                {
+                    disjunctive_eval::apply_coeff_delta(&mut cached.span, coeff, old_box, new_box);
+                    cached.dirty = true;
+                }
+            } else {
+                pending_rows.push(r_idx);
+            }
+        }
+    }
+
+    true
 }
 
 fn collect_candidate_rows(
@@ -474,6 +879,8 @@ pub fn run_cardinality_covering_refutations(
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
+    let mut prober = SwitchProber::new(ws);
+    let _ = engine;
 
     for group in groups {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -498,8 +905,8 @@ pub fn run_cardinality_covering_refutations(
                 continue;
             }
             let off_val = 1 - trig;
-            let off_res = engine.probe_branch(ws, implications, col, off_val, cancel, clock);
-            let on_res = engine.probe_branch(ws, implications, col, trig, cancel, clock);
+            let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
+            let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);
 
             match (off_res, on_res) {
                 (disjunctive::BranchOutcome::Interrupted, _)
@@ -543,7 +950,7 @@ pub fn run_cardinality_covering_refutations(
                         working::BoundUpdate::Updated => {
                             ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
                             progress = true;
-                            engine.refresh_base(ws, clock);
+                            prober.invalidate_base_spans(ws);
                         }
                         working::BoundUpdate::Unchanged => {}
                     }
@@ -565,7 +972,7 @@ pub fn run_cardinality_covering_refutations(
                         working::BoundUpdate::Updated => {
                             ws.counts.probing_fixings = ws.counts.probing_fixings.saturating_add(1);
                             progress = true;
-                            engine.refresh_base(ws, clock);
+                            prober.invalidate_base_spans(ws);
                         }
                         working::BoundUpdate::Unchanged => {}
                     }
@@ -608,6 +1015,7 @@ pub fn run_cardinality_covering_refutations(
             on_maps: &on_maps,
             cover_source: group.source,
         };
+        let mut group_progress = false;
         // Evaluate every candidate linear row in exact `i128` `O(k log k)` (zero row-length cutoff!).
         for r_idx in candidate_rows {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -633,17 +1041,18 @@ pub fn run_cardinality_covering_refutations(
 
             // Check `lower` side (`a^T x >= L` via maximizing contributions) and `upper` side (`<= U`).
             if let Some(lo_target) = row.lower {
-                progress |=
+                group_progress |=
                     evaluate_cover_side(ws, &row, &switch_table, SideGoal::AtLeast(lo_target))?;
             }
             if let Some(hi_target) = row.upper {
-                progress |=
+                group_progress |=
                     evaluate_cover_side(ws, &row, &switch_table, SideGoal::AtMost(hi_target))?;
             }
         }
 
-        if progress {
-            engine.refresh_base(ws, clock);
+        if group_progress {
+            progress = true;
+            prober.invalidate_base_spans(ws);
         }
     }
 
@@ -766,6 +1175,20 @@ fn compute_cover_margins(
         }
     }
 
+    Some(summarize_cover_margins(
+        base_bound,
+        switch_deltas,
+        budget_k,
+        goal,
+    ))
+}
+
+fn summarize_cover_margins(
+    base_bound: i128,
+    switch_deltas: Vec<i128>,
+    budget_k: usize,
+    goal: SideGoal,
+) -> CoverMarginSummary {
     let mut ranked: Vec<(i128, usize)> = switch_deltas
         .iter()
         .copied()
@@ -787,7 +1210,7 @@ fn compute_cover_margins(
         SideGoal::AtMost(_) => base_bound.saturating_sub(top_k_sum),
     };
 
-    Some(CoverMarginSummary {
+    CoverMarginSummary {
         base_bound,
         switch_deltas,
         ranked,
@@ -795,7 +1218,7 @@ fn compute_cover_margins(
         top_k_minus_1,
         k1th_delta,
         overall_reachable,
-    })
+    }
 }
 
 fn build_rank_of_pos(ranked: &[(i128, usize)], m: usize) -> Vec<usize> {
@@ -946,6 +1369,670 @@ fn evaluate_cover_side(
     }
 
     Ok(progress)
+}
+
+struct SwitchProber {
+    base_row_spans: Vec<Option<Option<math::Span>>>,
+    col_stamp: Vec<u32>,
+    cur_col_stamp: u32,
+    lo_override: Vec<i64>,
+    hi_override: Vec<i64>,
+    lo_open_override: Vec<bool>,
+    hi_open_override: Vec<bool>,
+    touched_cols: Vec<u32>,
+    queued: Vec<u32>,
+    queue: Vec<u32>,
+    row_stamp: Vec<u32>,
+    cur_row_stamp: u32,
+    row_least: Vec<i128>,
+    row_most: Vec<i128>,
+    row_open_lo: Vec<usize>,
+    row_open_hi: Vec<usize>,
+    wave_row_stamp: Vec<u32>,
+    cur_wave_stamp: u32,
+    wave_rows: Vec<usize>,
+    flushed_lo: Vec<i64>,
+    flushed_hi: Vec<i64>,
+    flushed_lo_open: Vec<bool>,
+    flushed_hi_open: Vec<bool>,
+    implied_buf: Vec<(u32, domain::Side, i64)>,
+}
+
+impl SwitchProber {
+    fn new(ws: &working::Working) -> Self {
+        let num_cols = ws.boxes.len();
+        let num_rows = ws.rows.len();
+
+        Self {
+            base_row_spans: vec![None; num_rows],
+            col_stamp: vec![0; num_cols],
+            cur_col_stamp: 0,
+            lo_override: vec![0; num_cols],
+            hi_override: vec![0; num_cols],
+            lo_open_override: vec![false; num_cols],
+            hi_open_override: vec![false; num_cols],
+            touched_cols: Vec::new(),
+            queued: vec![0; num_cols],
+            queue: Vec::new(),
+            row_stamp: vec![0; num_rows],
+            cur_row_stamp: 0,
+            row_least: vec![0; num_rows],
+            row_most: vec![0; num_rows],
+            row_open_lo: vec![0; num_rows],
+            row_open_hi: vec![0; num_rows],
+            wave_row_stamp: vec![0; num_rows],
+            cur_wave_stamp: 0,
+            wave_rows: Vec::new(),
+            flushed_lo: vec![0; num_cols],
+            flushed_hi: vec![0; num_cols],
+            flushed_lo_open: vec![false; num_cols],
+            flushed_hi_open: vec![false; num_cols],
+            implied_buf: Vec::new(),
+        }
+    }
+
+    fn invalidate_base_spans(&mut self, ws: &working::Working) {
+        if self.base_row_spans.len() < ws.rows.len() {
+            self.base_row_spans.resize(ws.rows.len(), None);
+        }
+        self.base_row_spans.fill(None);
+    }
+
+    fn begin_branch(&mut self) {
+        if self.cur_col_stamp >= u32::MAX - 2 {
+            self.col_stamp.fill(0);
+            self.queued.fill(0);
+            self.cur_col_stamp = 0;
+        }
+        self.cur_col_stamp = self.cur_col_stamp.saturating_add(1);
+        self.touched_cols.clear();
+        self.queue.clear();
+
+        if self.cur_row_stamp >= u32::MAX - 2 {
+            self.row_stamp.fill(0);
+            self.cur_row_stamp = 0;
+        }
+        self.cur_row_stamp = self.cur_row_stamp.saturating_add(1);
+    }
+
+    fn boxes_view<'a>(&'a self, ws: &'a working::Working) -> disjunctive_eval::BranchBoxes<'a> {
+        disjunctive_eval::BranchBoxes {
+            ws,
+            col_stamp: &self.col_stamp,
+            cur_col_stamp: self.cur_col_stamp,
+            lo_override: &self.lo_override,
+            hi_override: &self.hi_override,
+            lo_open_override: &self.lo_open_override,
+            hi_open_override: &self.hi_open_override,
+        }
+    }
+
+    fn cur_box(&self, ws: &working::Working, slot: u32) -> Option<(i64, i64, bool, bool)> {
+        self.boxes_view(ws).cur_box(slot)
+    }
+
+    fn tighten_branch_col(
+        &mut self,
+        ws: &working::Working,
+        slot: u32,
+        side: domain::Side,
+        val: i64,
+    ) -> Option<bool> {
+        let idx = slot as usize;
+        let (cur_lo, cur_hi, cur_lo_open, cur_hi_open) = self.cur_box(ws, slot)?;
+        let (new_lo, new_lo_open) = match side {
+            domain::Side::Lower => {
+                if !cur_lo_open && val <= cur_lo {
+                    (cur_lo, false)
+                } else {
+                    (val, false)
+                }
+            }
+            domain::Side::Upper => (cur_lo, cur_lo_open),
+        };
+        let (new_hi, new_hi_open) = match side {
+            domain::Side::Upper => {
+                if !cur_hi_open && val >= cur_hi {
+                    (cur_hi, false)
+                } else {
+                    (val, false)
+                }
+            }
+            domain::Side::Lower => (cur_hi, cur_hi_open),
+        };
+
+        if !new_lo_open && !new_hi_open && new_lo > new_hi {
+            return None;
+        }
+        let changed = (new_lo_open != cur_lo_open)
+            || (new_hi_open != cur_hi_open)
+            || (!new_lo_open && new_lo != cur_lo)
+            || (!new_hi_open && new_hi != cur_hi);
+        if !changed {
+            return Some(false);
+        }
+
+        if self.col_stamp.get(idx).copied() != Some(self.cur_col_stamp) {
+            if let Some(st) = self.col_stamp.get_mut(idx) {
+                *st = self.cur_col_stamp;
+            }
+            if let Some(fl) = self.flushed_lo.get_mut(idx) {
+                *fl = cur_lo;
+            }
+            if let Some(fh) = self.flushed_hi.get_mut(idx) {
+                *fh = cur_hi;
+            }
+            if let Some(flo) = self.flushed_lo_open.get_mut(idx) {
+                *flo = cur_lo_open;
+            }
+            if let Some(fho) = self.flushed_hi_open.get_mut(idx) {
+                *fho = cur_hi_open;
+            }
+            self.touched_cols.push(slot);
+        }
+
+        if let Some(slot_lo) = self.lo_override.get_mut(idx) {
+            *slot_lo = new_lo;
+        }
+        if let Some(slot_hi) = self.hi_override.get_mut(idx) {
+            *slot_hi = new_hi;
+        }
+        if let Some(slot_lo_o) = self.lo_open_override.get_mut(idx) {
+            *slot_lo_o = new_lo_open;
+        }
+        if let Some(slot_hi_o) = self.hi_open_override.get_mut(idx) {
+            *slot_hi_o = new_hi_open;
+        }
+
+        if self.queued.get(idx).copied() != Some(self.cur_col_stamp) {
+            if let Some(q) = self.queued.get_mut(idx) {
+                *q = self.cur_col_stamp;
+            }
+            self.queue.push(slot);
+        }
+
+        Some(true)
+    }
+
+    fn ensure_row_span(
+        &mut self,
+        ws: &working::Working,
+        r_idx: usize,
+        clock: &mut clock::DetClock,
+    ) -> Option<math::Span> {
+        if self.row_stamp.get(r_idx).copied() == Some(self.cur_row_stamp) {
+            return Some(math::Span {
+                least: *self.row_least.get(r_idx)?,
+                most: *self.row_most.get(r_idx)?,
+                open_least: *self.row_open_lo.get(r_idx)?,
+                open_most: *self.row_open_hi.get(r_idx)?,
+            });
+        }
+        let cached = match self.base_row_spans.get(r_idx).copied()? {
+            Some(span_opt) => span_opt?,
+            None => {
+                let row = ws.rows.get(r_idx)?;
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
+                let computed = math::Span::over(&row.terms, &ws.boxes, &ws.opens);
+                if let Some(slot) = self.base_row_spans.get_mut(r_idx) {
+                    *slot = Some(computed);
+                }
+                computed?
+            }
+        };
+        if let Some(st) = self.row_stamp.get_mut(r_idx) {
+            *st = self.cur_row_stamp;
+        }
+        if let Some(rl) = self.row_least.get_mut(r_idx) {
+            *rl = cached.least;
+        }
+        if let Some(rm) = self.row_most.get_mut(r_idx) {
+            *rm = cached.most;
+        }
+        if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
+            *ol = cached.open_least;
+        }
+        if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
+            *oh = cached.open_most;
+        }
+
+        Some(cached)
+    }
+
+    fn propagate_row_bounds(
+        &mut self,
+        ws: &working::Working,
+        row: disjunctive_eval::RowSpec<'_>,
+        span: math::Span,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let mut implied = std::mem::take(&mut self.implied_buf);
+        disjunctive_eval::collect_row_implied(self.boxes_view(ws), row, span, &mut implied, clock);
+        let mut ok = true;
+        for i in 0..implied.len() {
+            let Some(&(col, side, val)) = implied.get(i) else {
+                continue;
+            };
+            if self.tighten_branch_col(ws, col, side, val).is_none() {
+                ok = false;
+                break;
+            }
+        }
+        self.implied_buf = implied;
+        ok
+    }
+
+    fn probe_branch(
+        &mut self,
+        ws: &working::Working,
+        implications: &kernel::structure::ImplicationTable,
+        col: u32,
+        val: i64,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> disjunctive::BranchOutcome {
+        self.begin_branch();
+        if self
+            .tighten_branch_col(ws, col, domain::Side::Lower, val)
+            .is_none()
+            || self
+                .tighten_branch_col(ws, col, domain::Side::Upper, val)
+                .is_none()
+        {
+            return disjunctive::BranchOutcome::Infeasible { witness: None };
+        }
+
+        let mut head = 0_usize;
+        while head < self.queue.len() {
+            let wave_end = self.queue.len();
+            if self.cur_wave_stamp >= u32::MAX - 2 {
+                self.wave_row_stamp.fill(0);
+                self.cur_wave_stamp = 0;
+            }
+            self.cur_wave_stamp = self.cur_wave_stamp.saturating_add(1);
+            self.wave_rows.clear();
+
+            while head < wave_end {
+                let Some(&c_slot) = self.queue.get(head) else {
+                    break;
+                };
+                head = head.saturating_add(1);
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    return disjunctive::BranchOutcome::Interrupted;
+                }
+                let c_idx = c_slot as usize;
+                if let Some(q) = self.queued.get_mut(c_idx) {
+                    *q = 0;
+                }
+                let Some((new_lo, new_hi, new_lo_o, new_hi_o)) = self.cur_box(ws, c_slot) else {
+                    continue;
+                };
+                let (Some(&old_lo), Some(&old_hi), Some(&old_lo_o), Some(&old_hi_o)) = (
+                    self.flushed_lo.get(c_idx),
+                    self.flushed_hi.get(c_idx),
+                    self.flushed_lo_open.get(c_idx),
+                    self.flushed_hi_open.get(c_idx),
+                ) else {
+                    continue;
+                };
+                if let Some(fl) = self.flushed_lo.get_mut(c_idx) {
+                    *fl = new_lo;
+                }
+                if let Some(fh) = self.flushed_hi.get_mut(c_idx) {
+                    *fh = new_hi;
+                }
+                if let Some(flo) = self.flushed_lo_open.get_mut(c_idx) {
+                    *flo = new_lo_o;
+                }
+                if let Some(fho) = self.flushed_hi_open.get_mut(c_idx) {
+                    *fho = new_hi_o;
+                }
+
+                if !new_lo_o && !new_hi_o && new_lo == new_hi {
+                    let cid = problem::column::Id::new(c_slot);
+                    for &edge_idx in implications.edges_of(cid) {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return disjunctive::BranchOutcome::Interrupted;
+                        }
+                        let Some(edge) = implications.edges().get(edge_idx) else {
+                            continue;
+                        };
+                        if edge.trigger.value == new_lo {
+                            clock.record(clock::CounterFamily::Propagation, 1);
+                            if self
+                                .tighten_branch_col(
+                                    ws,
+                                    edge.implied.column.get(),
+                                    edge.implied.side,
+                                    edge.implied.value,
+                                )
+                                .is_none()
+                            {
+                                return disjunctive::BranchOutcome::Infeasible {
+                                    witness: edge.support,
+                                };
+                            }
+                        }
+                    }
+                }
+
+                if let Some(inc_rows) = ws.row_inc.get(c_idx) {
+                    for &r_idx in inc_rows {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return disjunctive::BranchOutcome::Interrupted;
+                        }
+                        let Some(row) = ws.rows.get(r_idx) else {
+                            continue;
+                        };
+                        if !row.live {
+                            continue;
+                        }
+                        let Some(coeff) = row
+                            .terms
+                            .binary_search_by_key(&c_slot, |&(s, _)| s)
+                            .ok()
+                            .and_then(|pos| row.terms.get(pos))
+                            .map(|&(_, a)| a)
+                        else {
+                            continue;
+                        };
+                        let Some(mut span) = self.ensure_row_span(ws, r_idx, clock) else {
+                            continue;
+                        };
+                        if !disjunctive_eval::apply_coeff_delta(
+                            &mut span,
+                            coeff,
+                            (old_lo, old_hi, old_lo_o, old_hi_o),
+                            (new_lo, new_hi, new_lo_o, new_hi_o),
+                        ) {
+                            continue;
+                        }
+                        if let Some(rl) = self.row_least.get_mut(r_idx) {
+                            *rl = span.least;
+                        }
+                        if let Some(rm) = self.row_most.get_mut(r_idx) {
+                            *rm = span.most;
+                        }
+                        if let Some(ol) = self.row_open_lo.get_mut(r_idx) {
+                            *ol = span.open_least;
+                        }
+                        if let Some(oh) = self.row_open_hi.get_mut(r_idx) {
+                            *oh = span.open_most;
+                        }
+                        clock.record(clock::CounterFamily::Propagation, 1);
+                        if span.is_infeasible(row.lower, row.upper) {
+                            return disjunctive::BranchOutcome::Infeasible {
+                                witness: row.orig_id,
+                            };
+                        }
+                        if self.wave_row_stamp.get(r_idx).copied() != Some(self.cur_wave_stamp) {
+                            if let Some(wst) = self.wave_row_stamp.get_mut(r_idx) {
+                                *wst = self.cur_wave_stamp;
+                            }
+                            self.wave_rows.push(r_idx);
+                        }
+                    }
+                }
+
+                if !new_lo_o
+                    && !new_hi_o
+                    && new_lo == new_hi
+                    && let Some(lit_inds) = ws.ind_lit_inc.get(c_idx)
+                {
+                    for &i_idx in lit_inds {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return disjunctive::BranchOutcome::Interrupted;
+                        }
+                        let Some(ind) = ws.indicators.get(i_idx) else {
+                            continue;
+                        };
+                        if !ind.live {
+                            continue;
+                        }
+                        let row_spec = disjunctive_eval::RowSpec {
+                            terms: &ind.terms,
+                            lower: ind.lower,
+                            upper: ind.upper,
+                        };
+                        if ind.active_on.matches_i64(new_lo) && ind.mode.includes_if() {
+                            if let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms)
+                            {
+                                clock.record(
+                                    clock::CounterFamily::Propagation,
+                                    u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                                );
+                                if span.is_infeasible(ind.lower, ind.upper)
+                                    || !self.propagate_row_bounds(ws, row_spec, span, clock)
+                                    || !disjunctive_eval::check_activated_indicator_against_rows(
+                                        self.boxes_view(ws),
+                                        row_spec,
+                                        cancel,
+                                        clock,
+                                    )
+                                {
+                                    return disjunctive::BranchOutcome::Infeasible {
+                                        witness: ind.orig_id,
+                                    };
+                                }
+                            }
+                        } else if !ind.active_on.matches_i64(new_lo)
+                            && ind.mode.includes_only_if()
+                            && let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms)
+                            && span.always_satisfied(ind.lower, ind.upper)
+                        {
+                            return disjunctive::BranchOutcome::Infeasible {
+                                witness: ind.orig_id,
+                            };
+                        }
+                    }
+                }
+
+                if let Some(pay_inds) = ws.ind_pay_inc.get(c_idx) {
+                    for &i_idx in pay_inds {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return disjunctive::BranchOutcome::Interrupted;
+                        }
+                        let Some(ind) = ws.indicators.get(i_idx) else {
+                            continue;
+                        };
+                        if !ind.live {
+                            continue;
+                        }
+                        let row_spec = disjunctive_eval::RowSpec {
+                            terms: &ind.terms,
+                            lower: ind.lower,
+                            upper: ind.upper,
+                        };
+                        let Some(span) = self.boxes_view(ws).compute_branch_span(&ind.terms) else {
+                            continue;
+                        };
+                        clock.record(
+                            clock::CounterFamily::Propagation,
+                            u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                        );
+                        if span.is_infeasible(ind.lower, ind.upper) && ind.mode.includes_if() {
+                            let off = ind.active_on.other().value();
+                            if self
+                                .tighten_branch_col(ws, ind.literal, domain::Side::Lower, off)
+                                .is_none()
+                                || self
+                                    .tighten_branch_col(ws, ind.literal, domain::Side::Upper, off)
+                                    .is_none()
+                            {
+                                return disjunctive::BranchOutcome::Infeasible {
+                                    witness: ind.orig_id,
+                                };
+                            }
+                        } else if span.always_satisfied(ind.lower, ind.upper)
+                            && ind.mode.includes_only_if()
+                        {
+                            let on = ind.active_on.value();
+                            if self
+                                .tighten_branch_col(ws, ind.literal, domain::Side::Lower, on)
+                                .is_none()
+                                || self
+                                    .tighten_branch_col(ws, ind.literal, domain::Side::Upper, on)
+                                    .is_none()
+                            {
+                                return disjunctive::BranchOutcome::Infeasible {
+                                    witness: ind.orig_id,
+                                };
+                            }
+                        } else if let Some((lit_lo, lit_hi, false, false)) =
+                            self.cur_box(ws, ind.literal)
+                            && lit_lo == lit_hi
+                            && ind.active_on.matches_i64(lit_lo)
+                            && ind.mode.includes_if()
+                            && (span.is_infeasible(ind.lower, ind.upper)
+                                || !self.propagate_row_bounds(ws, row_spec, span, clock)
+                                || !disjunctive_eval::check_activated_indicator_against_rows(
+                                    self.boxes_view(ws),
+                                    row_spec,
+                                    cancel,
+                                    clock,
+                                ))
+                        {
+                            return disjunctive::BranchOutcome::Infeasible {
+                                witness: ind.orig_id,
+                            };
+                        }
+                    }
+                }
+
+                if let Some(cards) = ws.card_inc.get(c_idx) {
+                    for &k_idx in cards {
+                        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                            return disjunctive::BranchOutcome::Interrupted;
+                        }
+                        let Some(card) = ws.cardinalities.get(k_idx) else {
+                            continue;
+                        };
+                        if !card.live {
+                            continue;
+                        }
+                        clock.record(
+                            clock::CounterFamily::Propagation,
+                            u64::try_from(card.columns.len().div_ceil(8).max(1)).unwrap_or(1),
+                        );
+                        let mut ones = 0_u32;
+                        let mut free_cols = Vec::new();
+                        for &member in &card.columns {
+                            if let Some((mlo, mhi, false, false)) = self.cur_box(ws, member) {
+                                if mlo == 1 && mhi == 1 {
+                                    ones = ones.saturating_add(1);
+                                } else if mlo == 0 && mhi == 1 {
+                                    free_cols.push(member);
+                                }
+                            }
+                        }
+                        let free_u32 = u32::try_from(free_cols.len()).unwrap_or(u32::MAX);
+                        let (force_lo, force_hi) = match card.sense {
+                            problem::constraint::CardinalitySense::AtMost => {
+                                if ones > card.rhs {
+                                    return disjunctive::BranchOutcome::Infeasible {
+                                        witness: card.orig_id,
+                                    };
+                                }
+                                (false, ones == card.rhs)
+                            }
+                            problem::constraint::CardinalitySense::AtLeast => {
+                                if ones.saturating_add(free_u32) < card.rhs {
+                                    return disjunctive::BranchOutcome::Infeasible {
+                                        witness: card.orig_id,
+                                    };
+                                }
+                                (ones.saturating_add(free_u32) == card.rhs, false)
+                            }
+                            problem::constraint::CardinalitySense::Equal => {
+                                if ones > card.rhs || ones.saturating_add(free_u32) < card.rhs {
+                                    return disjunctive::BranchOutcome::Infeasible {
+                                        witness: card.orig_id,
+                                    };
+                                }
+                                (ones.saturating_add(free_u32) == card.rhs, ones == card.rhs)
+                            }
+                        };
+                        if (force_lo || force_hi) && !free_cols.is_empty() {
+                            let side = if force_hi {
+                                domain::Side::Upper
+                            } else {
+                                domain::Side::Lower
+                            };
+                            let val_to_set = i64::from(!force_hi);
+                            for m in free_cols {
+                                if self.tighten_branch_col(ws, m, side, val_to_set).is_none() {
+                                    return disjunctive::BranchOutcome::Infeasible {
+                                        witness: card.orig_id,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let wave_count = self.wave_rows.len();
+            for wi in 0..wave_count {
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    return disjunctive::BranchOutcome::Interrupted;
+                }
+                let Some(&r_idx) = self.wave_rows.get(wi) else {
+                    continue;
+                };
+                let Some(row) = ws.rows.get(r_idx) else {
+                    continue;
+                };
+                let Some(span) = self.ensure_row_span(ws, r_idx, clock) else {
+                    continue;
+                };
+                if span.is_infeasible(row.lower, row.upper) {
+                    return disjunctive::BranchOutcome::Infeasible {
+                        witness: row.orig_id,
+                    };
+                }
+                let need_u = row
+                    .upper
+                    .is_some_and(|u| span.open_most > 0 || span.most > u)
+                    && span.open_least <= 1;
+                let need_l = row
+                    .lower
+                    .is_some_and(|l| span.open_least > 0 || span.least < l)
+                    && span.open_most <= 1;
+                if need_u || need_l {
+                    let eff_spec = disjunctive_eval::RowSpec {
+                        terms: row.terms.as_slice(),
+                        lower: if need_l { row.lower } else { None },
+                        upper: if need_u { row.upper } else { None },
+                    };
+                    if !self.propagate_row_bounds(ws, eff_spec, span, clock) {
+                        return disjunctive::BranchOutcome::Infeasible {
+                            witness: row.orig_id,
+                        };
+                    }
+                }
+            }
+        }
+
+        let changes: Vec<disjunctive::BranchChange> = self
+            .touched_cols
+            .iter()
+            .filter_map(|&slot| {
+                let (lo, hi, false, false) = self.cur_box(ws, slot)? else {
+                    return None;
+                };
+                Some(disjunctive::BranchChange {
+                    col: slot,
+                    lower: lo,
+                    upper: hi,
+                })
+            })
+            .collect();
+
+        disjunctive::BranchOutcome::Feasible { changes }
+    }
 }
 
 fn term_bound(a: i64, bounds: (i64, i64), goal: SideGoal) -> i128 {

@@ -123,7 +123,7 @@ pub(crate) fn run_root_cut_loop(
         scheduler::ContextMode::Root,
         prob.constraints().len(),
         prob.columns().len(),
-        det_clock.spent_sub_ticks().max(1),
+        lp_sub_ticks_from_clock(det_clock).max(1),
         initial_node.bound.lower.clone(),
     )
     .with_max_rounds(max_rounds);
@@ -844,4 +844,24 @@ fn compute_regime_round_cap(
     };
 
     base.min(round_cap).max(1)
+}
+
+fn lp_sub_ticks_from_clock(det_clock: &clock::DetClock) -> u64 {
+    let stats = det_clock.stats();
+    let weights = det_clock.weights();
+    let lp_sub = [
+        clock::CounterFamily::Engine,
+        clock::CounterFamily::Factorisation,
+        clock::CounterFamily::Update,
+        clock::CounterFamily::Correction384,
+        clock::CounterFamily::CorrectionWide,
+    ]
+    .into_iter()
+    .map(|fam| weights.charge_for(fam, stats.get(fam)))
+    .fold(0_u64, u64::saturating_add);
+    if lp_sub > 0 {
+        lp_sub
+    } else {
+        det_clock.spent_sub_ticks()
+    }
 }

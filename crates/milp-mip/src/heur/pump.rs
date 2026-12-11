@@ -10,11 +10,13 @@
 //! Mathematical Programming 104:91-104, and Achterberg and Berthold (2007),
 //! *Improving the Feasibility Pump*, Discrete Optimization 4(1):77-86.
 
+use std::sync::Arc;
+
 use milp_core::{clock, problem, space};
 
 use crate::heur::{interval_sweep, pump_lp, row_eval, verify};
 use crate::kernel::{model, structure, trail};
-use crate::lp_bridge::basis;
+use crate::lp_bridge::{basis, direct};
 use crate::{heur, policy};
 
 /// Tuning parameters controlling [`run_feasibility_pump`].
@@ -54,6 +56,8 @@ pub struct PumpRequest<'a> {
     pub lp_policy: &'a policy::LpBridgePolicy,
     /// Optional pre-cut warm basis matching `km` to avoid cold-starting projection LPs.
     pub warm_basis: Option<&'a basis::BasisState>,
+    /// Optional shared lowered LP model avoiding redundant simplex lowering.
+    pub lowered: Option<&'a Arc<direct::LoweredModel>>,
     /// Tuning parameters for objective blending and cycle perturbation.
     pub cfg: PumpConfig,
 }
@@ -95,9 +99,12 @@ pub fn run_feasibility_pump(
         return Ok(None);
     }
 
-    let mut lp_engine = pump_lp::ProjectionLp::new(km, *lp_policy)?;
+    let mut lp_engine = match req.lowered {
+        Some(lowered) => pump_lp::ProjectionLp::from_lowered(Arc::clone(lowered), *lp_policy),
+        None => pump_lp::ProjectionLp::new(km, *lp_policy)?,
+    };
     if let Some(basis_state) = req.warm_basis {
-        lp_engine.load_basis(basis_state);
+        lp_engine.load_basis_or_adapt(basis_state);
     }
     let pivots_cap = lp_policy.max_node_pivots.get().min(
         u32::try_from(ncols)
@@ -551,6 +558,7 @@ mod tests {
                 heur_policy: &heur_pol,
                 lp_policy: &lp_pol,
                 warm_basis: None,
+                lowered: None,
                 cfg: super::PumpConfig::default(),
             },
             None,

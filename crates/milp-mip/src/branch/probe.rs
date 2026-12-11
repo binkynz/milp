@@ -88,6 +88,10 @@ impl StrongProbeOutcome {
     }
 }
 
+const DEFAULT_ARM_WORK_PER_PIVOT_WU: u64 = 64;
+const DEFAULT_MIN_ARM_WORK_CAP_WU: u64 = 2_048;
+const MIN_ARM_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(512);
+
 /// Parameter bundle passed into [`probe_candidate`] for symmetric two-arm probing.
 #[non_exhaustive]
 #[derive(Clone, Copy)]
@@ -104,6 +108,17 @@ pub struct ProbeRequest<'a> {
     pub scoring_policy: &'a policy::BranchScoringPolicy,
     /// Optional cooperative atomic cancellation flag.
     pub cancel: Option<&'a AtomicBool>,
+    /// Optional per-arm deterministic sub-tick ceiling derived from the remaining node budget.
+    pub arm_work_cap_sub_ticks: Option<u64>,
+}
+
+impl<'a> ProbeRequest<'a> {
+    /// Attaches an optional per-arm deterministic work ceiling in sub-ticks.
+    #[must_use]
+    pub const fn with_arm_work_cap_sub_ticks(mut self, cap_sub_ticks: Option<u64>) -> Self {
+        self.arm_work_cap_sub_ticks = cap_sub_ticks;
+        self
+    }
 }
 
 /// Executes a symmetric two-arm strong-branching probe using `lp` and `trail`,
@@ -138,13 +153,18 @@ pub fn probe_candidate(
         clock,
     )?;
 
+    let down_spent = clock.spent_sub_ticks().saturating_sub(before_sub);
+    let up_req = req.with_arm_work_cap_sub_ticks(req.arm_work_cap_sub_ticks.map(|cap| {
+        cap.saturating_sub(down_spent)
+            .max(MIN_ARM_WORK_CAP_SUB_TICKS)
+    }));
     let up = probe_single_arm(
         lp,
         trail,
         cand.col,
         domain::Side::Lower,
         ceil_val,
-        &req,
+        &up_req,
         clock,
     )?;
 
@@ -243,11 +263,16 @@ fn run_arm_inner(
 
     let lp_pol = lp.policy();
     let probe_pivots = probe_policy.base_pivots;
-    let work_cap = policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(
+    let default_arm_cap = clock::DetClock::work_units_to_sub_ticks(
         u64::from(probe_policy.max_pivots.get())
-            .saturating_mul(128)
-            .max(4_096),
-    ));
+            .saturating_mul(DEFAULT_ARM_WORK_PER_PIVOT_WU)
+            .max(DEFAULT_MIN_ARM_WORK_CAP_WU),
+    );
+    let capped_arm_sub = match probe_req.arm_work_cap_sub_ticks {
+        Some(cap) => default_arm_cap.min(cap.max(MIN_ARM_WORK_CAP_SUB_TICKS)),
+        None => default_arm_cap,
+    };
+    let work_cap = policy::DetBudget::from_sub_ticks(capped_arm_sub);
     let req = session::LpRequest::from_policy(&lp_pol)
         .with_bound_mode(probe_policy.bound_mode)
         .with_cutoff(cutoff)
@@ -409,6 +434,7 @@ mod tests {
                 probe_policy: &probe_pol,
                 scoring_policy: &score_pol,
                 cancel: None,
+                arm_work_cap_sub_ticks: None,
             },
             &mut clk,
         )

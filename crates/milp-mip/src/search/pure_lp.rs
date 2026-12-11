@@ -104,7 +104,7 @@ pub(crate) fn solve_pure_lp(
         lp.activate_objective(active_level.slot())?;
     }
     if let Some(bas) = warm_basis {
-        let _ = lp.load_basis(bas);
+        let _ = lp.load_basis_or_adapt(bas);
     }
 
     if let clock::CheckOutcome::Stop(reason) =

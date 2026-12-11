@@ -17,7 +17,7 @@ use milp_core::{clock, domain, problem, space};
 
 use crate::heur::{interval_sweep, ledger, row_eval, verify};
 use crate::kernel::{model, propagation, structure, trail};
-use crate::lp_bridge::{basis, session};
+use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
 
 /// Tuning parameters controlling [`run_dive`] depth, backtracks, and tail repair.
@@ -55,6 +55,8 @@ pub struct DiveRequest<'a> {
     pub lp_policy: &'a policy::LpBridgePolicy,
     /// Optional warm LP basis matching `km` to accelerate dive re-optimization.
     pub warm_basis: Option<&'a basis::BasisState>,
+    /// Optional shared lowered LP model avoiding redundant simplex lowering.
+    pub lowered: Option<&'a Arc<direct::LoweredModel>>,
     /// Backtrack and batch configuration.
     pub cfg: DiveConfig,
 }
@@ -97,9 +99,12 @@ pub fn run_dive(
         return Ok(None);
     }
 
-    let mut lp = session::LpSession::from_kernel_model(km, *lp_policy)?;
+    let mut lp = match req.lowered {
+        Some(lowered) => session::LpSession::from_lowered(Arc::clone(lowered), *lp_policy),
+        None => session::LpSession::from_kernel_model(km, *lp_policy)?,
+    };
     if let Some(basis_state) = req.warm_basis {
-        let _ = lp.load_basis(basis_state);
+        let _ = lp.load_basis_or_adapt(basis_state);
     }
     let pivots_cap = lp_policy.max_node_pivots.get().min(
         u32::try_from(ncols)
@@ -529,6 +534,7 @@ mod tests {
                     heur_policy: &heur_pol,
                     lp_policy: &lp_pol,
                     warm_basis: None,
+                    lowered: None,
                     cfg: super::DiveConfig::default(),
                 },
                 None,

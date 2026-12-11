@@ -8,12 +8,13 @@ use milp_core::{check, clock, domain, exec, problem, space};
 use milp_exact::number;
 
 use crate::branch::reduced_costs;
+use crate::cuts::pool;
 use crate::heur;
-use crate::kernel::metrics;
+use crate::kernel::{conflict, metrics};
 use crate::policy;
 use crate::presolve::{component, postsolve};
 use crate::search;
-use crate::search::{commit, coordinator, holds, holds_apply, tie_passes};
+use crate::search::{commit, coordinator, holds, holds_apply, restart, tie_passes};
 
 /// Decomposed or full-problem block tracked across all objective levels.
 struct ActiveBlock {
@@ -24,7 +25,15 @@ struct ActiveBlock {
     last_postsolve: Option<Arc<postsolve::Postsolve>>,
     last_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     last_reading: Option<number::Rational>,
+    cached_reduced: Option<coordinator::CachedReducedState>,
+    resumable: Option<coordinator::ResumableBlockState>,
     settled_optimal: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockPass {
+    RootInit,
+    TreeQuantum(Option<u64>),
 }
 
 enum InitialBlocks {
@@ -171,24 +180,55 @@ pub(crate) fn solve_all_levels(
             && blocks.first().is_some_and(|b| b.orig_col_map.is_none())
             && fixed_parent_cols.iter().all(Option::is_none);
 
+        let level_start_sub_ticks = cumulative_sub_ticks;
+        let level_cap_sub = mip_policy
+            .search
+            .budgets
+            .level_work_limit
+            .map(|lim| level_start_sub_ticks.saturating_add(lim.sub_ticks()));
+        let exec_cap_sub = mip_policy
+            .execution
+            .work_limit
+            .map(policy::DetBudget::sub_ticks);
+        let hard_cap_sub = match (exec_cap_sub, level_cap_sub) {
+            (Some(e), Some(l)) => Some(e.min(l)),
+            (Some(e), None) => Some(e),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        };
+
         for block in &mut blocks {
             block.settled_optimal = false;
             block.last_reading = None;
             block.last_postsolve = None;
             block.last_reduced_costs = None;
+            block.cached_reduced = None;
+            block.resumable = None;
         }
 
-        // Fixed work-limit-independent geometric quantum schedule across decoupled blocks ensures
-        // strict L / 2*L / Unlimited prefix determinism without starving later blocks.
-        const BLOCK_QUANTUM_TICKS: [Option<u64>; 6] =
-            [Some(64), Some(128), Some(256), Some(512), Some(1_024), None];
-        let passes: &[Option<u64>] = if num_blocks > 1 {
-            &BLOCK_QUANTUM_TICKS
+        // Fixed work-limit-independent RootInit + geometric tree quantum schedule across decoupled
+        // blocks ensures strict L / 2*L / Unlimited prefix determinism without starving later blocks.
+        const MULTI_BLOCK_PASSES: [BlockPass; 11] = [
+            BlockPass::RootInit,
+            BlockPass::TreeQuantum(Some(4)),
+            BlockPass::TreeQuantum(Some(8)),
+            BlockPass::TreeQuantum(Some(16)),
+            BlockPass::TreeQuantum(Some(32)),
+            BlockPass::TreeQuantum(Some(64)),
+            BlockPass::TreeQuantum(Some(128)),
+            BlockPass::TreeQuantum(Some(256)),
+            BlockPass::TreeQuantum(Some(512)),
+            BlockPass::TreeQuantum(Some(1_024)),
+            BlockPass::TreeQuantum(None),
+        ];
+        const SINGLE_BLOCK_PASSES: [BlockPass; 1] = [BlockPass::TreeQuantum(None)];
+        let passes: &[BlockPass] = if num_blocks > 1 {
+            &MULTI_BLOCK_PASSES
         } else {
-            &[None]
+            &SINGLE_BLOCK_PASSES
         };
 
-        for &quantum_ticks in passes {
+        for &pass in passes {
             let mut fatal_stop = false;
 
             for b_idx in 0..num_blocks {
@@ -204,28 +244,54 @@ pub(crate) fn solve_all_levels(
                     fatal_stop = true;
                     break;
                 }
-                if search::execution_limit_reached(mip_policy, cumulative_sub_ticks) {
+                let hard_reached_before =
+                    search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
+                        || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
+                if hard_reached_before {
                     level_stop_reason = level_stop_reason.or(Some(clock::StopReason::WorkLimit));
                     fatal_stop = true;
                     break;
                 }
 
-                let (slice_policy, global_hit_possible) = if let Some(q_ticks) = quantum_ticks {
-                    let quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
-                    let target_sub = cumulative_sub_ticks.saturating_add(quantum_sub);
-                    let capped_at_global = mip_policy
-                        .execution
-                        .work_limit
-                        .is_some_and(|lim| target_sub > lim.sub_ticks());
-                    let bounded_sub = mip_policy
-                        .execution
-                        .work_limit
-                        .map_or(target_sub, |lim| target_sub.min(lim.sub_ticks()));
-                    let mut p = *mip_policy;
-                    p.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(bounded_sub));
-                    (p, capped_at_global)
-                } else {
-                    (*mip_policy, mip_policy.execution.work_limit.is_some())
+                let (phase_mode, slice_policy, hard_hit_possible) = match pass {
+                    BlockPass::RootInit => {
+                        let mut p = *mip_policy;
+                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
+                            policy::DetBudget::from_sub_ticks(
+                                cap.saturating_sub(cumulative_sub_ticks).max(1),
+                            )
+                        });
+                        (
+                            coordinator::SolvePhaseMode::RootInit,
+                            p,
+                            hard_cap_sub.is_some(),
+                        )
+                    }
+                    BlockPass::TreeQuantum(Some(q_ticks)) => {
+                        let quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
+                        let target_sub = cumulative_sub_ticks.saturating_add(quantum_sub);
+                        let hit_possible = hard_cap_sub.is_some_and(|cap| target_sub >= cap);
+                        let exec_bounded =
+                            exec_cap_sub.map_or(target_sub, |cap| target_sub.min(cap));
+                        let mut p = *mip_policy;
+                        p.execution.work_limit =
+                            Some(policy::DetBudget::from_sub_ticks(exec_bounded));
+                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
+                            policy::DetBudget::from_sub_ticks(
+                                cap.saturating_sub(cumulative_sub_ticks).max(1),
+                            )
+                        });
+                        (coordinator::SolvePhaseMode::TreeQuantum, p, hit_possible)
+                    }
+                    BlockPass::TreeQuantum(None) => {
+                        let mut p = *mip_policy;
+                        p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
+                            policy::DetBudget::from_sub_ticks(
+                                cap.saturating_sub(cumulative_sub_ticks).max(1),
+                            )
+                        });
+                        (coordinator::SolvePhaseMode::Full, p, hard_cap_sub.is_some())
+                    }
                 };
 
                 let held_limits: Vec<space::hold::Hold> = block
@@ -251,13 +317,21 @@ pub(crate) fn solve_all_levels(
                     historical_stats: cumulative_stats,
                 };
 
-                let res = coordinator::solve_single_level(
+                let controlled = coordinator::solve_single_level_with_control(
                     input,
+                    coordinator::SliceControl {
+                        mode: phase_mode,
+                        cached_reduced: block.cached_reduced.take(),
+                        table_retention: restart::TableRetention::PreserveWorkingSpace,
+                        resumable: block.resumable.take(),
+                    },
                     &slice_policy,
                     execution,
                     cancel,
                     observer,
                 )?;
+                block.resumable = controlled.resumable;
+                let res = controlled.result;
                 cumulative_sub_ticks = res.cumulative_sub_ticks;
                 cumulative_stats = res.cumulative_stats;
                 let delta = metrics::MetricsDelta {
@@ -282,6 +356,7 @@ pub(crate) fn solve_all_levels(
                 block.working.carried_clauses = res.surviving_clauses;
                 block.working.carried_fixings = res.surviving_fixings;
                 block.working.carried_pseudocosts = res.surviving_pseudocosts;
+                block.cached_reduced = res.cached_reduced;
                 if res.incumbent.is_some() {
                     block.working.carried_incumbent = res.incumbent;
                 }
@@ -337,13 +412,21 @@ pub(crate) fn solve_all_levels(
                     }
                     search::SolveStatus::FeasibleStopped { reason }
                     | search::SolveStatus::UnsettledStopped { reason } => {
-                        let global_reached =
-                            search::execution_limit_reached(mip_policy, cumulative_sub_ticks);
-                        let is_quantum_slice = quantum_ticks.is_some()
-                            && matches!(reason, clock::StopReason::WorkLimit)
-                            && !global_hit_possible
-                            && !global_reached;
-                        if !is_quantum_slice {
+                        let hard_reached =
+                            search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
+                                || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
+                        let continue_next_slice = match pass {
+                            BlockPass::RootInit => {
+                                matches!(reason, clock::StopReason::WorkLimit) && !hard_reached
+                            }
+                            BlockPass::TreeQuantum(Some(_)) => {
+                                matches!(reason, clock::StopReason::WorkLimit)
+                                    && !hard_hit_possible
+                                    && !hard_reached
+                            }
+                            BlockPass::TreeQuantum(None) => false,
+                        };
+                        if !continue_next_slice {
                             level_stop_reason = Some(reason);
                             fatal_stop = true;
                             break;
@@ -477,6 +560,20 @@ pub(crate) fn solve_all_levels(
                 let mut next_blocks = Vec::with_capacity(blocks.len());
 
                 for mut block in blocks {
+                    if let Some(resumable) = block.resumable.take() {
+                        resumable
+                            .extract_working_tables(&mut block.working, &mut block.cached_reduced);
+                    }
+                    let postsolve_is_identity = block.cached_reduced.as_ref().map_or_else(
+                        || {
+                            block
+                                .last_postsolve
+                                .as_ref()
+                                .is_none_or(|ps| ps.is_identity())
+                        },
+                        |cached| cached.ctx.problems.postsolve.is_identity(),
+                    );
+                    block.cached_reduced = None;
                     let next_limit = if single_block_mode {
                         installed_parent_lim
                             .as_ref()
@@ -528,6 +625,16 @@ pub(crate) fn solve_all_levels(
                         lex_pol,
                         &mut trans_clk,
                     )?;
+                    if !postsolve_is_identity {
+                        block.working.carried_basis = None;
+                        block.working.carried_pseudocosts = None;
+                        block.working.carried_fixings.clear();
+                        block.working.carried_clauses =
+                            conflict::ConflictStore::from_policy(&mip_policy.kernel);
+                        block.working.carried_cuts = pool::CutPool::with_capacity(
+                            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+                        );
+                    }
                     block
                         .working
                         .filter_for_next_level(next_lvl_id, &hold_table, lex_pol);
@@ -786,6 +893,8 @@ fn build_initial_blocks(
                             last_postsolve: None,
                             last_reduced_costs: None,
                             last_reading: None,
+                            cached_reduced: None,
+                            resumable: None,
                             settled_optimal: false,
                         });
                     }
@@ -813,6 +922,8 @@ fn build_initial_blocks(
         last_postsolve: None,
         last_reduced_costs: None,
         last_reading: None,
+        cached_reduced: None,
+        resumable: None,
         settled_optimal: false,
     };
 
@@ -956,6 +1067,8 @@ fn try_split_block_after_level(
                     last_postsolve: None,
                     last_reduced_costs: None,
                     last_reading: None,
+                    cached_reduced: None,
+                    resumable: None,
                     settled_optimal: false,
                 });
             }
@@ -1702,6 +1815,279 @@ mod tests {
                 number::Rational::from(-8_i64),
                 number::Rational::from(-40_i64),
             ]
+        );
+    }
+
+    struct RecordingObserver {
+        events: Vec<search::SearchEvent>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self { events: Vec::new() }
+        }
+    }
+
+    impl search::SearchObserver for RecordingObserver {
+        fn on_event(&mut self, event: &search::SearchEvent) {
+            self.events.push(event.clone());
+        }
+    }
+
+    fn build_disjoint_odd_cycle_blocks(
+        num_blocks: usize,
+        cycle_len: usize,
+        num_levels: usize,
+    ) -> milp_core::problem::Problem {
+        let mut mb = builder::Builder::new();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let mut obj0_terms = Vec::new();
+        let mut obj1_terms = Vec::new();
+
+        for b in 0..num_blocks {
+            let mut vars = Vec::with_capacity(cycle_len);
+            for _ in 0..cycle_len {
+                vars.push(mb.add_binary().unwrap());
+            }
+            let fixed_aux = mb.add_binary().unwrap();
+            // Force non-identity presolve reduction per block (`fixed_aux == 0`).
+            mb.add_linear_domain(
+                vec![(fixed_aux, 1)],
+                domain::Range::AtMost(0),
+                milp_core::problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+
+            for i in 0..cycle_len {
+                let u = vars.get(i).copied().unwrap();
+                let v = vars.get((i + 1) % cycle_len).copied().unwrap();
+                let terms = if i == 0 {
+                    vec![(u, 1), (v, 1), (fixed_aux, 1)]
+                } else {
+                    vec![(u, 1), (v, 1)]
+                };
+                mb.add_linear_domain(
+                    terms,
+                    domain::Range::AtLeast(1),
+                    milp_core::problem::constraint::Origin::Model(tag),
+                )
+                .unwrap();
+            }
+
+            for (i, &v) in vars.iter().enumerate() {
+                obj0_terms.push((v, 2));
+                let tie_w = if i % 2 == 0 { 1 } else { 3 };
+                obj1_terms.push((v, tie_w + i64::try_from(b % 2).unwrap_or(0)));
+            }
+            obj0_terms.push((fixed_aux, 1));
+        }
+
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj0_terms,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        if num_levels > 1 {
+            mb.add_level(
+                objective::Sense::Minimize,
+                obj1_terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        }
+        mb.build().unwrap()
+    }
+
+    #[test]
+    fn multi_block_root_init_evaluates_all_blocks_without_starvation() {
+        for num_blocks in [12_usize, 16_usize] {
+            let prob = build_disjoint_odd_cycle_blocks(num_blocks, 5, 1);
+            let mut mip_policy = policy::MipPolicy::default();
+            // Tight budget that would starve later blocks under large Pass-0 quanta, yet lets
+            // RootInit evaluate root bounds and incumbents across every disjoint block.
+            mip_policy.execution.work_limit = Some(policy::DetBudget::from_ticks(16));
+            let execution = exec::Execution::Inline;
+            let mut obs = NoopObserver;
+
+            let outcome =
+                super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+                    .expect("tight multi-block solve succeeds");
+
+            let lvl0 = outcome.levels.first().expect("level 0 outcome");
+            assert!(
+                lvl0.best_dual_bound.is_some(),
+                "all {num_blocks} blocks must produce root dual bounds without starving later blocks"
+            );
+            assert!(
+                outcome.incumbent.is_some() && lvl0.best_incumbent.is_some(),
+                "all {num_blocks} blocks must produce initial incumbents for fail-closed reassembly"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_block_quantum_passes_preserve_strict_prefix_determinism() {
+        let prob = build_disjoint_odd_cycle_blocks(12, 7, 1);
+        let mut base_policy = policy::MipPolicy::default();
+        // Force branching across quantum slices with non-identity presolve reductions active.
+        base_policy.cuts.enabled = policy::Switch::Off;
+        base_policy.execution.restart_rule = policy::RestartRule::Off;
+
+        let mut pol_l = base_policy;
+        pol_l.execution.work_limit = Some(policy::DetBudget::from_ticks(12));
+        let mut pol_2l = base_policy;
+        pol_2l.execution.work_limit = Some(policy::DetBudget::from_ticks(24));
+        let pol_unlim = base_policy;
+
+        let execution = exec::Execution::Inline;
+        let mut obs_l = RecordingObserver::new();
+        let mut obs_2l = RecordingObserver::new();
+        let mut obs_unlim = RecordingObserver::new();
+
+        let out_l = super::solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
+            .expect("L solve succeeds");
+        let out_2l = super::solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
+            .expect("2L solve succeeds");
+        let out_unlim =
+            super::solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
+                .expect("unlimited solve succeeds");
+
+        let prefix_len = obs_l
+            .events
+            .iter()
+            .position(|e| matches!(e, search::SearchEvent::LexLevelSettled { .. }))
+            .unwrap_or(obs_l.events.len());
+        assert!(prefix_len > 0, "expected pre-stop search events under L");
+        assert!(
+            obs_2l.events.len() >= prefix_len && obs_unlim.events.len() >= prefix_len,
+            "2L and unlimited must cover L prefix"
+        );
+        assert_eq!(
+            obs_l.events.get(..prefix_len),
+            obs_2l.events.get(..prefix_len),
+            "2L diverged from L prefix"
+        );
+        assert_eq!(
+            obs_l.events.get(..prefix_len),
+            obs_unlim.events.get(..prefix_len),
+            "Unlimited diverged from L prefix"
+        );
+        assert_eq!(out_unlim.status, search::SolveStatus::Optimal);
+        let opt_inc = out_unlim.incumbent.expect("optimal incumbent");
+        // Each 7-cycle block has IP vertex cover size 4 with coeff 2 -> 8 per block -> 96 total.
+        assert_eq!(
+            opt_inc.rank_objectives.first().cloned(),
+            Some(number::Rational::from(96_i64))
+        );
+        let _ = out_l;
+        let _ = out_2l;
+    }
+
+    #[test]
+    fn multi_block_suspend_resume_avoids_root_thrashing_and_quantum_polish() {
+        let num_blocks = 12_usize;
+        let prob = build_disjoint_odd_cycle_blocks(num_blocks, 7, 1);
+        let mut base_policy = policy::MipPolicy::default();
+        // Enable PolishMode::On to prove quantum slice timeouts never invoke maybe_run_polish.
+        base_policy.search.epoch.polish_mode = policy::PolishMode::On;
+        base_policy.execution.restart_rule = policy::RestartRule::Off;
+
+        let mut pol_l = base_policy;
+        pol_l.execution.work_limit = Some(policy::DetBudget::from_ticks(6));
+        let mut pol_2l = base_policy;
+        pol_2l.execution.work_limit = Some(policy::DetBudget::from_ticks(12));
+        let pol_unlim = base_policy;
+
+        let execution = exec::Execution::Inline;
+        let mut obs_l = RecordingObserver::new();
+        let mut obs_2l = RecordingObserver::new();
+        let mut obs_unlim = RecordingObserver::new();
+
+        let out_l = super::solve_all_levels(&prob, &pol_l, &execution, &[], None, &mut obs_l)
+            .expect("L solve succeeds");
+        let out_2l = super::solve_all_levels(&prob, &pol_2l, &execution, &[], None, &mut obs_2l)
+            .expect("2L solve succeeds");
+        let out_unlim =
+            super::solve_all_levels(&prob, &pol_unlim, &execution, &[], None, &mut obs_unlim)
+                .expect("unlimited solve succeeds");
+
+        let prefix_len = obs_l
+            .events
+            .iter()
+            .position(|e| matches!(e, search::SearchEvent::LexLevelSettled { .. }))
+            .unwrap_or(obs_l.events.len());
+        assert!(prefix_len > 0);
+        assert_eq!(
+            obs_l.events.get(..prefix_len),
+            obs_2l.events.get(..prefix_len)
+        );
+        assert_eq!(
+            obs_l.events.get(..prefix_len),
+            obs_unlim.events.get(..prefix_len)
+        );
+
+        let par_root_count = obs_unlim
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::ParRoot,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            par_root_count <= num_blocks,
+            "ParRoot re-entered across quantum slices: {par_root_count} > {num_blocks}"
+        );
+
+        let polish_in_l = obs_l
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::Polish,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            polish_in_l, 0,
+            "TreeQuantum slice timeout must never run maybe_run_polish"
+        );
+        assert_eq!(out_unlim.status, search::SolveStatus::Optimal);
+        let _ = out_l;
+        let _ = out_2l;
+    }
+
+    #[test]
+    fn multi_block_level_work_limit_does_not_reset_per_slice() {
+        let prob = build_disjoint_odd_cycle_blocks(12, 7, 2);
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.cuts.enabled = policy::Switch::Off;
+        mip_policy.search.budgets.level_work_limit = Some(policy::DetBudget::from_ticks(16));
+        let execution = exec::Execution::Inline;
+        let mut obs = NoopObserver;
+
+        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+            .expect("level_work_limit multi-block solve succeeds");
+        let lvl0 = outcome.levels.first().expect("level 0");
+        // Level 0 must stop near level_work_limit rather than multiplying it by 12+ slices.
+        let max_expected_sub = policy::DetBudget::from_ticks(32).sub_ticks();
+        assert!(
+            lvl0.work_spent_sub_ticks <= max_expected_sub,
+            "level_work_limit leaked across block slices: spent {} sub-ticks (limit {})",
+            lvl0.work_spent_sub_ticks,
+            max_expected_sub
         );
     }
 }

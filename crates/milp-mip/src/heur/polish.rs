@@ -205,6 +205,7 @@ pub fn run_polish(
 
         let spec = submip::SubMipSpec {
             fixed_integers: fixed,
+            tightened_bounds: Vec::new(),
             extra_rows: Vec::new(),
             override_objective: None,
             cutoff_objective_upper: Some(best_obj.clone()),

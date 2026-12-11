@@ -342,9 +342,10 @@ fn run_pre_lp_worker(
 
     let slice: Option<&'static [heur::ledger::RuleFamily]> = if worker == clock::WorkerId::MAIN {
         Some(&[
-            heur::ledger::RuleFamily::SetCover,
-            heur::ledger::RuleFamily::FeasibilityJump,
             heur::ledger::RuleFamily::LockFixing,
+            heur::ledger::RuleFamily::RapidClique,
+            heur::ledger::RuleFamily::FeasibilityJump,
+            heur::ledger::RuleFamily::SetCover,
             heur::ledger::RuleFamily::Shift,
         ])
     } else {

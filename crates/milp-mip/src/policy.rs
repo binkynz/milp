@@ -1120,7 +1120,7 @@ impl Default for CutsPolicy {
         Self {
             enabled: Switch::On,
             strategy: CutStrategy::Balanced,
-            family_bits: 0x1_ffff,
+            family_bits: 0x0ff,
             root_fixing: Switch::On,
             root_rounds: BoundCount::const_new(16),
             node_rounds: BoundCount::const_new(1),
@@ -1528,10 +1528,10 @@ impl LedgerPolicy {
 impl Default for LedgerPolicy {
     fn default() -> Self {
         Self {
-            global_share_per_mille: PerMille::const_clamped(50),
-            first_call_min_surplus: DetBudget::from_ticks(10),
+            global_share_per_mille: PerMille::const_clamped(150),
+            first_call_min_surplus: DetBudget::from_ticks(12),
             repeat_avg_mult: ScalePerMille::DOUBLE,
-            invocation_share_per_mille: PerMille::const_clamped(100),
+            invocation_share_per_mille: PerMille::const_clamped(200),
             closed_gap_neg_per_mille: PerMille::const_clamped(100),
             wide_gap_per_mille: PerMille::const_clamped(200),
             wide_gap_mult: ScalePerMille::DOUBLE,
@@ -1637,8 +1637,9 @@ impl Default for SubMipPolicy {
             rens_enabled: Switch::On,
             submip_strong_branching: Switch::Off,
             submip_node_limit: PositiveCount::const_new(500),
-            submip_work_cap: DetBudget::from_ticks(128),
-            min_fixing_ratio_per_mille: PerMille::const_clamped(500),
+            // 1 tick = 1,024 WU, so 256 ticks = 262,144 WU.
+            submip_work_cap: DetBudget::from_ticks(256),
+            min_fixing_ratio_per_mille: PerMille::const_clamped(250),
             lns_dual_reset_exempt: Switch::On,
         }
     }

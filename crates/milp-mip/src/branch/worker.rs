@@ -7,16 +7,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use milp_core::space;
-use milp_core::{clock, row_origin};
+use milp_core::problem::{column, objective};
+use milp_core::space::{self, node as space_node, validity};
+use milp_core::{clock, domain, row_origin};
 use milp_exact::number;
 
 use crate::branch::{
     self, eval, explain, learn, pseudocost, reduced_costs, select, spawn, state, store, trail,
 };
 use crate::cuts::{cut, pool, scheduler};
-use crate::kernel::{conflict, metrics, propagation};
-use crate::lp_bridge::session;
+use crate::kernel::{conflict, metrics, model, propagation};
+use crate::lp_bridge::{direct, session};
 use crate::policy;
 use crate::symmetry::propagate as sym_prop;
 
@@ -117,6 +118,174 @@ pub struct WorkerState {
     pub policies: WorkerPolicies,
     /// Epoch-scoped outputs queued for delta synchronization (`pending.learned_clauses`, etc.).
     pub pending: PendingWorkerOutput,
+    active_path: ActivePathCache,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActivePathFrame {
+    deltas_len: usize,
+    node_id: space_node::NodeId,
+    trail_mark: trail::BranchTrailMark,
+    prop_mark: usize,
+    prop_synced_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ActivePathCache {
+    model: Arc<model::Model>,
+    root_trail_mark: trail::BranchTrailMark,
+    active_level: Option<objective::LevelId>,
+    global_fixings: Vec<(column::Id, domain::Side, i64)>,
+    deltas: Vec<(column::Id, domain::Side, i64, trail::BoxOrigin)>,
+    frames: Vec<ActivePathFrame>,
+}
+
+impl ActivePathCache {
+    fn new(model: Arc<model::Model>, root_trail_mark: trail::BranchTrailMark) -> Self {
+        Self {
+            model,
+            root_trail_mark,
+            active_level: None,
+            global_fixings: Vec::new(),
+            deltas: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn rewind_to_lca(
+        &mut self,
+        trail: &mut trail::BranchTrail,
+        propagator: &mut propagation::Propagation,
+        spec: &NodeRunSpec<'_>,
+        incoming_global: &[(column::Id, domain::Side, i64)],
+        node: &store::StoredNode,
+    ) {
+        let active_level = spec.ctx.objective.active_level;
+        let same_context = Arc::ptr_eq(&self.model, &spec.ctx.problems.kernel_model)
+            && self.active_level == Some(active_level)
+            && self.global_fixings == incoming_global;
+
+        let keep_len = if same_context {
+            let mut matched = 0_usize;
+            for idx in (0..self.frames.len()).rev() {
+                let Some(frame) = self.frames.get(idx).copied() else {
+                    continue;
+                };
+                if node.payload.deltas.len() >= frame.deltas_len
+                    && node.tree.lineage.holds(frame.node_id)
+                    && deltas_match_prefix(&self.deltas, &node.payload.deltas, frame.deltas_len)
+                {
+                    matched = idx.saturating_add(1);
+                    break;
+                }
+            }
+            matched
+        } else {
+            0
+        };
+
+        if keep_len == 0 {
+            if !self.frames.is_empty() {
+                trail.rollback_to(self.root_trail_mark);
+                propagator.rollback_to_checkpoint(0, 0);
+                self.frames.clear();
+            }
+            self.deltas.clear();
+            self.global_fixings.clear();
+            self.active_level = None;
+            self.model = Arc::clone(&spec.ctx.problems.kernel_model);
+        } else if keep_len < self.frames.len()
+            && let Some(lca) = self.frames.get(keep_len.saturating_sub(1)).copied()
+        {
+            trail.rollback_to(lca.trail_mark);
+            propagator.rollback_to_checkpoint(lca.prop_mark, lca.prop_synced_len);
+            self.frames.truncate(keep_len);
+            self.deltas.truncate(lca.deltas_len);
+        }
+    }
+
+    fn restore_active_tip(
+        &self,
+        trail: &mut trail::BranchTrail,
+        propagator: &mut propagation::Propagation,
+    ) {
+        match self.frames.last().copied() {
+            Some(top) => {
+                trail.rollback_to(top.trail_mark);
+                propagator.rollback_to_checkpoint(top.prop_mark, top.prop_synced_len);
+            }
+            None => {
+                trail.rollback_to(self.root_trail_mark);
+                propagator.rollback_to_checkpoint(0, 0);
+            }
+        }
+    }
+
+    fn push_frame(
+        &mut self,
+        spec: &NodeRunSpec<'_>,
+        incoming_global: &[(column::Id, domain::Side, i64)],
+        node: &store::StoredNode,
+        checkpoint: (usize, trail::BranchTrailMark, usize, usize),
+    ) {
+        let (deltas_len, trail_mark, prop_mark, prop_synced_len) = checkpoint;
+        if self
+            .frames
+            .last()
+            .is_some_and(|top| top.node_id == node.id && top.deltas_len == deltas_len)
+        {
+            return;
+        }
+        if self.frames.is_empty() {
+            self.model = Arc::clone(&spec.ctx.problems.kernel_model);
+            self.active_level = Some(spec.ctx.objective.active_level);
+            self.global_fixings.clear();
+            self.global_fixings.extend_from_slice(incoming_global);
+            self.deltas.clear();
+        }
+        if let Some(suffix) = node.payload.deltas.get(self.deltas.len()..deltas_len) {
+            for d in suffix {
+                self.deltas.push((d.column, d.side, d.value, d.origin));
+            }
+        }
+        self.frames.push(ActivePathFrame {
+            deltas_len,
+            node_id: node.id,
+            trail_mark,
+            prop_mark,
+            prop_synced_len,
+        });
+    }
+}
+
+fn deltas_match_prefix(
+    cached: &[(column::Id, domain::Side, i64, trail::BoxOrigin)],
+    incoming: &[trail::PendingBoundDelta],
+    len: usize,
+) -> bool {
+    let (Some(c_slice), Some(i_slice)) = (cached.get(..len), incoming.get(..len)) else {
+        return false;
+    };
+    c_slice
+        .iter()
+        .zip(i_slice.iter())
+        .all(|(&(cc, cs, cv, co), d)| {
+            cc == d.column && cs == d.side && cv == d.value && co == d.origin
+        })
+}
+
+fn collect_valid_global_fixings(spec: &NodeRunSpec<'_>) -> Vec<(column::Id, domain::Side, i64)> {
+    spec.global_fixings
+        .iter()
+        .filter(|fixing| {
+            fixing
+                .validity
+                .reach()
+                .holds_at(spec.ctx.objective.active_level)
+                && fixing.validity.region() == validity::Region::Global
+        })
+        .map(|fixing| (fixing.column, fixing.side, fixing.value))
+        .collect()
 }
 
 impl WorkerState {
@@ -128,14 +297,31 @@ impl WorkerState {
         seed: u64,
         epoch: u32,
     ) -> Result<Self, branch::BranchError> {
-        let mut lp =
-            session::LpSession::from_kernel_model(&ctx.problems.kernel_model, mip.lp_bridge)
-                .map_err(branch::BranchError::Session)?;
+        let lowered = Arc::new(
+            direct::lower_kernel_model(&ctx.problems.kernel_model).map_err(|err| {
+                branch::BranchError::Session(session::SessionError::Direct { error: err })
+            })?,
+        );
+
+        Self::from_context_with_lowered(ctx, lowered, mip, worker_id, seed, epoch)
+    }
+
+    /// Initializes a [`WorkerState`] reusing a shared pre-lowered [`direct::LoweredModel`].
+    pub fn from_context_with_lowered(
+        ctx: &state::LevelContext,
+        lowered: Arc<direct::LoweredModel>,
+        mip: policy::MipPolicy,
+        worker_id: clock::WorkerId,
+        seed: u64,
+        epoch: u32,
+    ) -> Result<Self, branch::BranchError> {
+        let mut lp = session::LpSession::from_lowered(lowered, mip.lp_bridge);
         lp.activate_objective(ctx.objective.active_slot)
             .map_err(branch::BranchError::Session)?;
 
         let trail =
             trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let root_trail_mark = trail.mark();
         let mut propagator =
             propagation::Propagation::new_idle(Arc::clone(&ctx.problems.kernel_model));
         propagator.sync_root_boxes_idle(trail.kernel());
@@ -159,6 +345,10 @@ impl WorkerState {
                 conflict_scores: BTreeMap::new(),
             },
             pending: PendingWorkerOutput::default(),
+            active_path: ActivePathCache::new(
+                Arc::clone(&ctx.problems.kernel_model),
+                root_trail_mark,
+            ),
         })
     }
 
@@ -287,24 +477,30 @@ enum OptimalDisposition {
 
 /// Executes the unified search-node pipeline (`fixings` -> `deltas` -> `kernel propagation` ->
 /// `symmetry propagation` -> `conflict clauses + 1-UIP export` -> `lp_bridge solve` -> `cuts` ->
-/// `fathom` / `evaluate` / `branch`) while strictly preserving trail and LP marks on every exit.
+/// `fathom` / `evaluate` / `branch`) while strictly preserving LP marks and maintaining
+/// incremental LCA propagation/trail checkpoints across plunging transitions.
 pub fn run_node_step(
     spec: &NodeRunSpec<'_>,
     node: &mut store::StoredNode,
     worker: &mut WorkerState,
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
-    let tr_mark = worker.relaxation.trail.mark();
-    let prop_mark = worker.relaxation.propagator.mark();
+    let incoming_global = collect_valid_global_fixings(spec);
+    worker.active_path.rewind_to_lca(
+        &mut worker.relaxation.trail,
+        &mut worker.relaxation.propagator,
+        spec,
+        &incoming_global,
+        node,
+    );
     let lp_mark = worker.relaxation.lp.mark();
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
-    let res = run_node_step_inner(spec, node, worker, tables);
+    let res = run_node_step_inner(spec, &incoming_global, node, worker, tables);
 
-    worker.relaxation.trail.rollback_to(tr_mark);
-    worker
-        .relaxation
-        .propagator
-        .rollback_to(prop_mark, worker.relaxation.trail.kernel());
+    worker.active_path.restore_active_tip(
+        &mut worker.relaxation.trail,
+        &mut worker.relaxation.propagator,
+    );
     if let Err(err) = worker.relaxation.lp.undo(lp_mark) {
         return Err(branch::BranchError::Session(err));
     }
@@ -317,10 +513,35 @@ pub fn run_node_step(
 
 fn run_node_step_inner(
     spec: &NodeRunSpec<'_>,
+    incoming_global: &[(column::Id, domain::Side, i64)],
     node: &mut store::StoredNode,
     worker: &mut WorkerState,
     tables: &mut NodeStepTables<'_>,
 ) -> Result<NodeStepResult, branch::BranchError> {
+    if !worker.relaxation.trail.kernel().is_empty() {
+        let mut replayed_tightenings = 0_u64;
+        if !trail::sync_trail_entries_to_lp(
+            &worker.relaxation.trail,
+            0,
+            &mut worker.relaxation.lp,
+            &mut replayed_tightenings,
+        )? {
+            worker.pending.metrics.nodes_processed =
+                worker.pending.metrics.nodes_processed.saturating_add(1);
+            let kind = if node.tree.depth == 0 {
+                NodeStepKind::DomainCrossed
+            } else {
+                NodeStepKind::Narrowed
+            };
+            return Ok(NodeStepResult {
+                kind,
+                emitted_cuts: Vec::new(),
+                applied_cut_refs: Vec::new(),
+                last_primals: None,
+            });
+        }
+    }
+
     let propagated_ok = {
         let mut prop_st = build_propagate_state(
             spec,
@@ -348,8 +569,17 @@ fn run_node_step_inner(
         });
     }
 
+    let mut cached_checkpoint = (!worker.relaxation.propagator.has_pending_work()).then(|| {
+        (
+            node.payload.deltas.len(),
+            worker.relaxation.trail.mark(),
+            worker.relaxation.propagator.mark(),
+            worker.relaxation.propagator.synced_trail_len(),
+        )
+    });
+
     if let Some(snap) = &node.payload.basis {
-        let _ = worker.relaxation.lp.load_basis(snap);
+        let _ = worker.relaxation.lp.load_basis_or_adapt(snap);
     }
 
     let lp_cutoff = spec.incumbent_bound.and_then(|inc| {
@@ -360,7 +590,7 @@ fn run_node_step_inner(
     let mut artifacts = StepArtifacts::default();
     let mut kind = NodeStepKind::ClosedInfeasible;
 
-    for _pass in 0..MAX_FORCED_RESOLVE_PASSES {
+    for pass in 0..MAX_FORCED_RESOLVE_PASSES {
         let mut lp_outcome = eval::solve_relaxation_with_optional_cuts(
             eval::RelaxSolveRequest {
                 ctx: spec.ctx,
@@ -457,6 +687,7 @@ fn run_node_step_inner(
                     worker,
                     tables,
                     (objective_approx, node_lb, &primal, lp_cutoff),
+                    pass,
                     &mut artifacts,
                 )? {
                     OptimalDisposition::Finished(finished) => {
@@ -482,10 +713,32 @@ fn run_node_step_inner(
                             kind = NodeStepKind::ClosedInfeasible;
                             break;
                         }
+                        cached_checkpoint = (!worker.relaxation.propagator.has_pending_work())
+                            .then(|| {
+                                (
+                                    node.payload.deltas.len(),
+                                    worker.relaxation.trail.mark(),
+                                    worker.relaxation.propagator.mark(),
+                                    worker.relaxation.propagator.synced_trail_len(),
+                                )
+                            });
                     }
                 }
             }
         }
+    }
+
+    let spawns_children = matches!(
+        kind,
+        NodeStepKind::Branched { .. } | NodeStepKind::LazyReenqueue { .. }
+    ) || matches!(
+        kind,
+        NodeStepKind::IntegralAccepted { ref children, .. } if !children.is_empty()
+    );
+    if spawns_children && let Some(checkpoint) = cached_checkpoint {
+        worker
+            .active_path
+            .push_frame(spec, incoming_global, node, checkpoint);
     }
 
     worker.pending.metrics.nodes_processed =
@@ -533,10 +786,11 @@ fn build_propagate_state<'a>(
 
 fn handle_optimal_node(
     spec: &NodeRunSpec<'_>,
-    node: &store::StoredNode,
+    node: &mut store::StoredNode,
     worker: &mut WorkerState,
     tables: &mut NodeStepTables<'_>,
     view: (f64, Option<number::Rational>, &[f64], Option<i64>),
+    resolve_pass: usize,
     artifacts: &mut StepArtifacts,
 ) -> Result<OptimalDisposition, branch::BranchError> {
     let (objective_approx, node_lb, primals, lp_cutoff) = view;
@@ -634,27 +888,18 @@ fn handle_optimal_node(
     }
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
-    let default_metrics;
-    let metrics_snapshot = match spec.metrics {
-        Some(m) => m,
-        None => {
-            default_metrics = metrics::Metrics::new();
-            &default_metrics
-        }
-    };
+    let mut combined_metrics = spec.metrics.cloned().unwrap_or_default();
+    combined_metrics.merge_delta(&worker.pending.metrics);
     let sel_out = match worker.policies.branch_selector.select_with_lp(
         branch::BranchInput {
             node_id: node.id,
             depth: node.tree.depth,
             policy: &worker.policies.mip.branch,
             candidates: &cands,
-            metrics: metrics_snapshot,
+            metrics: &combined_metrics,
         },
-        select::LpSelectContext {
-            parent_obj: objective_approx,
-            cutoff: lp_cutoff,
-            obj_offset: spec.ctx.objective.offset,
-        },
+        select::LpSelectContext::new(objective_approx, lp_cutoff, spec.ctx.objective.offset)
+            .with_resolve_pass(resolve_pass),
         &mut worker.relaxation.lp,
         &mut worker.relaxation.trail,
         tables.cancel,
@@ -687,6 +932,12 @@ fn handle_optimal_node(
             })))
         }
         select::LpSelectOutcome::TightenedResolve(fixings) => {
+            for f in &fixings {
+                node.payload.deltas.push(
+                    trail::PendingBoundDelta::new(f.col, f.side, f.bound, trail::BoxOrigin::Exact)
+                        .with_depth(node.tree.depth),
+                );
+            }
             worker.pending.metrics.tightenings = worker
                 .pending
                 .metrics
@@ -847,7 +1098,7 @@ mod tests {
         let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
         let mut cpool = pool::CutPool::with_capacity(64);
         let root_id = space_node::NodeId::new(0, 0);
-        let root = store::StoredNode::root(root_id, 0);
+        let mut root = store::StoredNode::root(root_id, 0);
         let cancelled = AtomicBool::new(true);
         let mut tables = worker::NodeStepTables {
             clauses: Some(&mut clauses),
@@ -867,7 +1118,7 @@ mod tests {
         let mut artifacts = super::StepArtifacts::default();
         let disp = super::handle_optimal_node(
             &spec,
-            &root,
+            &mut root,
             &mut w,
             &mut tables,
             (
@@ -876,6 +1127,7 @@ mod tests {
                 &[0.5, 0.5, 0.5, 0.0],
                 None,
             ),
+            0,
             &mut artifacts,
         )
         .expect("cancelled strong branching pauses cleanly instead of erroring");
@@ -884,5 +1136,350 @@ mod tests {
             super::OptimalDisposition::Finished(kind)
                 if matches!(*kind, worker::NodeStepKind::Paused { .. })
         ));
+    }
+
+    #[test]
+    fn incremental_lca_plunging_matches_fresh_depth_zero_boxes_and_avoids_replay() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        let x4 = mb.add_binary().unwrap();
+        let tag = constraint::Tag::new(0);
+        // Chain of constraints forcing propagations down a plunge:
+        // x0 + x1 <= 1, x1 + x2 == 1, 2 x0 + 2 x3 + 2 x4 >= 3
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x1, 1), (x2, 1)],
+            domain::Range::Equal(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x3, 2), (x4, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2), (x2, 3), (x3, 4), (x4, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+
+        let mut inc_w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        let mut inc_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut inc_pool = pool::CutPool::with_capacity(64);
+
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let root_res = {
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut inc_clauses),
+                cut_pool: Some(&mut inc_pool),
+                cancel: None,
+            };
+            worker::run_node_step(&spec, &mut root, &mut inc_w, &mut tables).unwrap()
+        };
+        let worker::NodeStepKind::Branched {
+            children: root_children,
+            ..
+        } = root_res.kind
+        else {
+            panic!("expected root branch");
+        };
+        assert_eq!(root_children.len(), 2);
+
+        // Plunge down child 0, then jump to sibling child 1, verifying exact agreement on
+        // propagated boxes and NodeStepKind against a fresh depth-0 worker at every step.
+        let mut plunge_node = root_children.first().cloned().unwrap();
+        let sibling_node = root_children.get(1).cloned().unwrap();
+
+        let prop_before_child0 = inc_w
+            .pending
+            .metrics
+            .phase_sub_ticks
+            .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+            .copied()
+            .unwrap_or(0);
+        let child0_res = {
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut inc_clauses),
+                cut_pool: Some(&mut inc_pool),
+                cancel: None,
+            };
+            worker::run_node_step(&spec, &mut plunge_node, &mut inc_w, &mut tables).unwrap()
+        };
+        let prop_after_child0 = inc_w
+            .pending
+            .metrics
+            .phase_sub_ticks
+            .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+            .copied()
+            .unwrap_or(0);
+        let inc_child0_prop_ticks = prop_after_child0.saturating_sub(prop_before_child0);
+        let inc_child0_boxes = inc_w.relaxation.trail.all_finite_bounds();
+
+        let mut fresh_w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        let mut fresh_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut fresh_pool = pool::CutPool::with_capacity(64);
+        let mut fresh_tables = worker::NodeStepTables {
+            clauses: Some(&mut fresh_clauses),
+            cut_pool: Some(&mut fresh_pool),
+            cancel: None,
+        };
+        let mut fresh_child0 = root_children.first().cloned().unwrap();
+        let fresh_child0_res =
+            worker::run_node_step(&spec, &mut fresh_child0, &mut fresh_w, &mut fresh_tables)
+                .unwrap();
+        assert_eq!(
+            std::mem::discriminant(&child0_res.kind),
+            std::mem::discriminant(&fresh_child0_res.kind)
+        );
+        if matches!(child0_res.kind, worker::NodeStepKind::Branched { .. }) {
+            assert_eq!(
+                inc_child0_boxes,
+                fresh_w.relaxation.trail.all_finite_bounds()
+            );
+        }
+        let fresh_child0_prop_ticks = fresh_w
+            .pending
+            .metrics
+            .phase_sub_ticks
+            .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            inc_child0_prop_ticks <= fresh_child0_prop_ticks,
+            "incremental prop ({inc_child0_prop_ticks}) exceeded fresh ({fresh_child0_prop_ticks})"
+        );
+
+        // If child 0 branched, plunge one level deeper and compare against fresh depth-0 worker.
+        if let worker::NodeStepKind::Branched {
+            children: grand_children,
+            ..
+        } = child0_res.kind
+        {
+            let mut gc0 = grand_children.first().cloned().unwrap();
+            let prop_before_gc0 = inc_w
+                .pending
+                .metrics
+                .phase_sub_ticks
+                .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+                .copied()
+                .unwrap_or(0);
+            let gc0_res = {
+                let mut tables = worker::NodeStepTables {
+                    clauses: Some(&mut inc_clauses),
+                    cut_pool: Some(&mut inc_pool),
+                    cancel: None,
+                };
+                worker::run_node_step(&spec, &mut gc0, &mut inc_w, &mut tables).unwrap()
+            };
+            let prop_after_gc0 = inc_w
+                .pending
+                .metrics
+                .phase_sub_ticks
+                .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+                .copied()
+                .unwrap_or(0);
+            let inc_gc0_prop = prop_after_gc0.saturating_sub(prop_before_gc0);
+
+            let mut fresh_gc_w =
+                worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+            let mut fgc_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+            let mut fgc_pool = pool::CutPool::with_capacity(64);
+            let mut fgc_tables = worker::NodeStepTables {
+                clauses: Some(&mut fgc_clauses),
+                cut_pool: Some(&mut fgc_pool),
+                cancel: None,
+            };
+            let mut fresh_gc0 = grand_children.first().cloned().unwrap();
+            let fresh_gc0_res =
+                worker::run_node_step(&spec, &mut fresh_gc0, &mut fresh_gc_w, &mut fgc_tables)
+                    .unwrap();
+            assert_eq!(
+                std::mem::discriminant(&gc0_res.kind),
+                std::mem::discriminant(&fresh_gc0_res.kind)
+            );
+            if matches!(gc0_res.kind, worker::NodeStepKind::Branched { .. }) {
+                assert_eq!(
+                    inc_w.relaxation.trail.all_finite_bounds(),
+                    fresh_gc_w.relaxation.trail.all_finite_bounds()
+                );
+            }
+            let fresh_gc0_prop = fresh_gc_w
+                .pending
+                .metrics
+                .phase_sub_ticks
+                .get(crate::kernel::metrics::Phase::PropagationConflict.index())
+                .copied()
+                .unwrap_or(0);
+            assert!(inc_gc0_prop <= fresh_gc0_prop);
+        }
+
+        // Now jump back to sibling_node (child 1 of root) on inc_w and compare against fresh!
+        let mut sib = sibling_node.clone();
+        let sib_res = {
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut inc_clauses),
+                cut_pool: Some(&mut inc_pool),
+                cancel: None,
+            };
+            worker::run_node_step(&spec, &mut sib, &mut inc_w, &mut tables).unwrap()
+        };
+        let mut fresh_sib_w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        let mut fsib_clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut fsib_pool = pool::CutPool::with_capacity(64);
+        let mut fsib_tables = worker::NodeStepTables {
+            clauses: Some(&mut fsib_clauses),
+            cut_pool: Some(&mut fsib_pool),
+            cancel: None,
+        };
+        let mut fresh_sib = sibling_node;
+        let fresh_sib_res =
+            worker::run_node_step(&spec, &mut fresh_sib, &mut fresh_sib_w, &mut fsib_tables)
+                .unwrap();
+        assert_eq!(
+            std::mem::discriminant(&sib_res.kind),
+            std::mem::discriminant(&fresh_sib_res.kind)
+        );
+        if matches!(sib_res.kind, worker::NodeStepKind::Branched { .. }) {
+            assert_eq!(
+                inc_w.relaxation.trail.all_finite_bounds(),
+                fresh_sib_w.relaxation.trail.all_finite_bounds()
+            );
+        }
+    }
+
+    #[test]
+    fn worker_combines_live_pending_metrics_for_sb_budget() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        // Saturate intra-epoch StrongBranching work inside worker.pending.metrics while spec.metrics
+        // is None: at depth >= 2, live pending SB must throttle strong branching to 0 probes.
+        w.pending.metrics.add_phase_sub_ticks(
+            crate::kernel::metrics::Phase::StrongBranching,
+            clock::DetClock::work_units_to_sub_ticks(16_384),
+        );
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut cpool = pool::CutPool::with_capacity(64);
+        let nid = space_node::NodeId::new(0, 5);
+        let mut node = store::StoredNode::new(
+            nid,
+            store::NodeTreeMeta {
+                depth: 2,
+                generation: 0,
+                lineage: space_node::Lineage::root(nid),
+                parent: None,
+                last_branch_col: None,
+            },
+            store::NodeBoundMeta {
+                lower: None,
+                estimate: number::Rational::zero(),
+                parent_lp_obj: None,
+            },
+            Vec::new(),
+        );
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: Some(&mut cpool),
+            cancel: None,
+        };
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let mut artifacts = super::StepArtifacts::default();
+        let sb_before = w
+            .pending
+            .metrics
+            .phase_sub_ticks
+            .get(crate::kernel::metrics::Phase::StrongBranching.index())
+            .copied()
+            .unwrap_or(0);
+        let disp = super::handle_optimal_node(
+            &spec,
+            &mut node,
+            &mut w,
+            &mut tables,
+            (
+                1.5,
+                Some(number::Rational::from(1_i128)),
+                &[0.5, 0.5, 0.5, 0.0],
+                None,
+            ),
+            0,
+            &mut artifacts,
+        )
+        .unwrap();
+        assert!(matches!(disp, super::OptimalDisposition::Finished(_)));
+        let sb_after = w
+            .pending
+            .metrics
+            .phase_sub_ticks
+            .get(crate::kernel::metrics::Phase::StrongBranching.index())
+            .copied()
+            .unwrap_or(0);
+        // Zero probes executed (only negligible pseudocost scoring ticks).
+        assert!(
+            sb_after.saturating_sub(sb_before) < clock::DetClock::work_units_to_sub_ticks(64),
+            "expected SB throttled by pending metrics, spent {}",
+            sb_after.saturating_sub(sb_before)
+        );
     }
 }

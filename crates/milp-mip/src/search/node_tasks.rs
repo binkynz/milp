@@ -12,7 +12,7 @@ use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool, round};
 use crate::heur::{self, ledger, suite};
 use crate::kernel::{conflict, metrics};
-use crate::lp_bridge::session;
+use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
 use crate::search::epoch;
@@ -37,6 +37,7 @@ pub(crate) struct WorkerTaskResult {
 
 /// Persistent worker-local synchronization cursor and solver state across epochs.
 pub(crate) struct WorkerSlot {
+    pub(crate) lowered: Arc<direct::LoweredModel>,
     pub(crate) state: worker::WorkerState,
     pub(crate) heur_suite: suite::HeurSuite,
     pub(crate) worker_cuts: Vec<pool::WorkerCutRecord>,
@@ -48,26 +49,57 @@ pub(crate) struct WorkerSlot {
     pub(crate) synced_pseudocost_rev: u64,
     pub(crate) synced_incumbent_rev: u64,
     pub(crate) synced_heur_rev: u64,
+    pub(crate) last_dual_bound_f64: Option<f64>,
 }
 
 impl WorkerSlot {
     /// Initializes a worker slot from shared level context and policy.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience wrapper used in tests when no pre-lowered LP exists"
+        )
+    )]
     pub(crate) fn new(
         worker_id: clock::WorkerId,
         ctx: &state::LevelContext,
         mip_policy: &policy::MipPolicy,
         epoch_gen: u32,
     ) -> Result<Self, search::SearchError> {
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
+
+        Self::new_with_lowered(worker_id, ctx, lowered, None, mip_policy, epoch_gen)
+    }
+
+    /// Initializes a worker slot reusing a shared pre-lowered LP model and optional warm root basis.
+    pub(crate) fn new_with_lowered(
+        worker_id: clock::WorkerId,
+        ctx: &state::LevelContext,
+        lowered: Arc<direct::LoweredModel>,
+        warm_basis: Option<&basis::BasisState>,
+        mip_policy: &policy::MipPolicy,
+        epoch_gen: u32,
+    ) -> Result<Self, search::SearchError> {
         let seed = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(worker_id.get());
-        let state =
-            worker::WorkerState::from_context(ctx, *mip_policy, worker_id, seed, epoch_gen)?;
-        let heur_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+        let state = worker::WorkerState::from_context_with_lowered(
+            ctx,
+            Arc::clone(&lowered),
+            *mip_policy,
+            worker_id,
+            seed,
+            epoch_gen,
+        )?;
+        let mut heur_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+        heur_suite.set_lowered_model(Some(Arc::clone(&lowered)));
+        heur_suite.set_warm_basis(warm_basis.cloned());
         let local_clauses = conflict::ConflictStore::from_policy(&mip_policy.kernel);
         let local_pool = pool::CutPool::with_capacity(
             usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
         );
 
         Ok(Self {
+            lowered,
             state,
             heur_suite,
             worker_cuts: Vec::new(),
@@ -79,6 +111,7 @@ impl WorkerSlot {
             synced_pseudocost_rev: 0,
             synced_incumbent_rev: 0,
             synced_heur_rev: 0,
+            last_dual_bound_f64: None,
         })
     }
 }
@@ -252,6 +285,14 @@ pub(crate) fn execute_worker_assignment(
                                 view.nodes_explored,
                                 view.level_sub_ticks_at_epoch_start,
                             ) {
+                                if let Some(crushed) =
+                                    super::commit::crush_incumbent_for_pool(&view.ctx, &rec)
+                                {
+                                    let _ = slot
+                                        .heur_suite
+                                        .pool
+                                        .insert(&view.ctx.problems.kernel_model, crushed);
+                                }
                                 candidates.push(rec);
                                 found_candidate = true;
                             }
@@ -286,6 +327,14 @@ pub(crate) fn execute_worker_assignment(
                         | worker::NodeStepKind::IntegralRejected => {}
                     }
 
+                    if let Some(ref lb) = node.bound.lower {
+                        let lb_f = lb.to_f64_lossy();
+                        if lb_f.is_finite() {
+                            slot.last_dual_bound_f64 =
+                                Some(slot.last_dual_bound_f64.map_or(lb_f, |prev| prev.max(lb_f)));
+                        }
+                    }
+
                     if !tree_heur_ran
                         && let Some(heur_slot) = assignment.tree_heur
                         && is_branched
@@ -294,26 +343,13 @@ pub(crate) fn execute_worker_assignment(
                         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
                     {
                         tree_heur_ran = true;
-                        let tree_budget =
-                            if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
-                                view.mip_policy
-                                    .heur
-                                    .submip
-                                    .submip_work_cap
-                                    .sub_ticks()
-                                    .min(assignment.work_cap_sub_ticks.saturating_mul(8))
-                            } else {
-                                assignment
-                                    .work_cap_sub_ticks
-                                    .saturating_mul(2)
-                                    .max(clock::DetClock::work_units_to_sub_ticks(16_384))
-                            };
+                        let tree_budget = compute_tree_heur_budget(view, heur_slot);
                         let mut out = run_tree_heur_pass(
                             slot,
                             view,
                             heur_slot,
                             last_primals.as_deref(),
-                            node.tree.depth,
+                            node.bound.lower.as_ref(),
                             tree_budget,
                             cancel,
                         )?;
@@ -358,15 +394,9 @@ pub(crate) fn execute_worker_assignment(
             if view.mip_policy.heur.enabled.is_on()
                 && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
             {
-                let mut out = run_tree_heur_pass(
-                    slot,
-                    view,
-                    heur_slot,
-                    None,
-                    0,
-                    assignment.work_cap_sub_ticks,
-                    cancel,
-                )?;
+                let tree_budget = compute_tree_heur_budget(view, heur_slot);
+                let mut out =
+                    run_tree_heur_pass(slot, view, heur_slot, None, None, tree_budget, cancel)?;
                 heur_ledger.merge_barrier_delta(&out.ledger);
                 candidates.append(&mut out.candidates);
             }
@@ -405,7 +435,9 @@ fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
         *slot.state.policies.branch_selector.table_mut() = (*view.shared_pseudocosts).clone();
         slot.synced_pseudocost_rev = view.pseudocost_rev;
     }
-    if slot.synced_incumbent_rev != view.incumbent_rev {
+    if slot.synced_incumbent_rev != view.incumbent_rev
+        || (slot.heur_suite.pool.best().is_none() && view.incumbent_kernel_cand.is_some())
+    {
         if let Some(ref cand) = view.incumbent_kernel_cand {
             let _ = slot
                 .heur_suite
@@ -414,10 +446,62 @@ fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
         }
         slot.synced_incumbent_rev = view.incumbent_rev;
     }
+    if slot.last_dual_bound_f64.is_none()
+        && let Some(ref root_p) = view.root_primals
+    {
+        let lb_f = eval_relaxed_obj_f64(&view.ctx.problems.kernel_model, root_p);
+        if lb_f.is_finite() {
+            slot.last_dual_bound_f64 = Some(lb_f);
+        }
+    }
     if slot.synced_heur_rev != view.heur_ledger_rev {
         slot.heur_suite.ledger = *view.heur_ledger;
         slot.synced_heur_rev = view.heur_ledger_rev;
     }
+}
+
+fn eval_relaxed_obj_f64(km: &crate::kernel::model::Model, primals: &[f64]) -> f64 {
+    let Some(level0) = km.levels().first() else {
+        return 0.0;
+    };
+    let mut acc = level0.offset as f64;
+    for term in km.level_terms(0) {
+        if let Some(&x) = primals.get(term.column.slot())
+            && x.is_finite()
+        {
+            acc += (term.coeff as f64) * x;
+        }
+    }
+    acc
+}
+
+fn classify_real_gap_status(
+    incumbent_bound: Option<&number::Rational>,
+    dual_bound_f64: Option<f64>,
+    ledger_policy: &policy::LedgerPolicy,
+) -> heur::GapStatus {
+    let Some(inc) = incumbent_bound else {
+        return heur::GapStatus::NoIncumbent;
+    };
+    let Some(lb_f) = dual_bound_f64 else {
+        return heur::GapStatus::Wide;
+    };
+    let ub_f = inc.to_f64_lossy();
+    if !ub_f.is_finite() || !lb_f.is_finite() {
+        return heur::GapStatus::Wide;
+    }
+    let gap_val = ub_f - lb_f;
+    let denom = ub_f.abs().max(lb_f.abs()).max(1e-9);
+    let rel_pm = ((gap_val / denom) * 1_000.0).round();
+    let signed_pm = if rel_pm >= (i64::MAX as f64) {
+        i64::MAX
+    } else if rel_pm <= (i64::MIN as f64) {
+        i64::MIN
+    } else {
+        rel_pm as i64
+    };
+
+    heur::GapStatus::from_signed_gap_per_mille(signed_pm.max(0), ledger_policy)
 }
 
 fn run_tree_heur_pass(
@@ -425,7 +509,7 @@ fn run_tree_heur_pass(
     view: &EpochSharedView,
     heur_slot: policy::HeuristicSlot,
     node_primals: Option<&[f64]>,
-    depth: u32,
+    node_lower_bound: Option<&number::Rational>,
     budget_sub_ticks: u64,
     cancel: Option<&clock::CancelToken>,
 ) -> Result<TreeHeurOutput, search::SearchError> {
@@ -440,11 +524,20 @@ fn run_tree_heur_pass(
                 .as_ref()
                 .map(|p| space::Relaxed::new((**p).clone()))
         });
-    let gap = match (&view.incumbent_bound, depth) {
-        (None, _) => heur::GapStatus::NoIncumbent,
-        (Some(_), 0..=4) => heur::GapStatus::Wide,
-        (Some(_), _) => heur::GapStatus::Nominal,
-    };
+    let dual_bound_f64 = node_lower_bound
+        .map(number::Rational::to_f64_lossy)
+        .filter(|v| v.is_finite())
+        .or(slot.last_dual_bound_f64)
+        .or_else(|| {
+            view.root_primals
+                .as_deref()
+                .map(|p| eval_relaxed_obj_f64(&view.ctx.problems.kernel_model, p))
+        });
+    let gap = classify_real_gap_status(
+        view.incumbent_bound.as_ref(),
+        dual_bound_f64,
+        &view.mip_policy.heur.ledger,
+    );
 
     let selected_rule = ledger::rule_for_slot(heur_slot);
     let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
@@ -531,15 +624,47 @@ fn run_tree_heur_pass(
         }
     }
 
-    let delta_outcome = if out.candidates.is_empty() {
-        heur::SlotOutcome::NoSolution
-    } else {
-        heur::SlotOutcome::FoundSolution
-    };
-    out.ledger
-        .record(heur::LedgerDelta::new(heur_slot, spent, delta_outcome, 0));
+    if spent > 0 || !out.candidates.is_empty() {
+        let delta_outcome = if out.candidates.is_empty() {
+            heur::SlotOutcome::NoSolution
+        } else {
+            heur::SlotOutcome::FoundSolution
+        };
+        let lns_no_lp_bailout = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
+            && out.candidates.is_empty()
+            && slot.heur_suite.last_lns_lp_solves() == 0;
+        let record_slot = if lns_no_lp_bailout {
+            policy::HeuristicSlot::GLOBAL
+        } else {
+            heur_slot
+        };
+        out.ledger
+            .record(heur::LedgerDelta::new(record_slot, spent, delta_outcome, 0));
+    }
 
     Ok(out)
+}
+
+fn compute_tree_heur_budget(view: &EpochSharedView, heur_slot: policy::HeuristicSlot) -> u64 {
+    let lp_ref = view
+        .metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp)
+        .saturating_add(view.metrics.phase_sub_ticks(metrics::Phase::RootLp));
+    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
+        let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
+        let min_lns = clock::DetClock::work_units_to_sub_ticks(32_768).min(lns_cap);
+        let base_lns = (lp_ref / 12).clamp(min_lns, lns_cap);
+        if view.incumbent_bound.is_none() {
+            (base_lns.saturating_mul(3) / 2).min(lns_cap)
+        } else {
+            base_lns
+        }
+    } else {
+        (lp_ref / 24).clamp(
+            clock::DetClock::work_units_to_sub_ticks(16_384),
+            clock::DetClock::work_units_to_sub_ticks(524_288),
+        )
+    }
 }
 
 /// Bundled parameters calling [`incumbent_from_heur_candidate`].
@@ -656,17 +781,15 @@ pub(crate) fn sync_worker_pool_cuts(
     );
 
     if !delta.forgotten.is_empty() || delta.generation_mismatch_detected {
-        let mut fresh_lp = session::LpSession::from_kernel_model(
-            &view.ctx.problems.kernel_model,
-            view.mip_policy.lp_bridge,
-        )?;
+        let mut fresh_lp =
+            session::LpSession::from_lowered(Arc::clone(&slot.lowered), view.mip_policy.lp_bridge);
         fresh_lp.activate_objective(view.ctx.objective.active_slot)?;
         for rec in &slot.worker_cuts {
             if !rec.deactivated
                 && let Some(entry) = view.shared_pool.entry(rec.stamped.row_ref)
                 && entry.generation == rec.stamped.generation
             {
-                let _ = fresh_lp.append_integer_row(
+                let _ = fresh_lp.append_global_integer_row(
                     entry.cut.terms(),
                     domain::Range::AtMost(entry.cut.upper()),
                 );
@@ -678,7 +801,7 @@ pub(crate) fn sync_worker_pool_cuts(
             if let Some(entry) = view.shared_pool.entry(stamped.row_ref)
                 && entry.generation == stamped.generation
             {
-                let _ = slot.state.relaxation.lp.append_integer_row(
+                let _ = slot.state.relaxation.lp.append_global_integer_row(
                     entry.cut.terms(),
                     domain::Range::AtMost(entry.cut.upper()),
                 );
@@ -840,5 +963,32 @@ mod tests {
         assert_eq!(slot.worker_cuts.first().map(|r| r.stamped), Some(s2));
         // Rebuilt LP session must contain strictly the new cut (count = 1), never stale row!
         assert_eq!(slot.state.relaxation.lp.dynamic_cut_count(), 1);
+    }
+
+    #[test]
+    fn real_gap_status_uses_dual_bound_instead_of_depth() {
+        let ledger_pol = policy::LedgerPolicy::default();
+        assert_eq!(
+            super::classify_real_gap_status(None, Some(10.0), &ledger_pol),
+            super::heur::GapStatus::NoIncumbent
+        );
+        // Tight 2% gap (102 vs 100) must be Nominal even at shallow depth.
+        assert_eq!(
+            super::classify_real_gap_status(
+                Some(&milp_exact::number::Rational::from(102_i64)),
+                Some(100.0),
+                &ledger_pol,
+            ),
+            super::heur::GapStatus::Nominal
+        );
+        // Wide 50% gap (150 vs 100) must be Wide even at deep nodes.
+        assert_eq!(
+            super::classify_real_gap_status(
+                Some(&milp_exact::number::Rational::from(150_i64)),
+                Some(100.0),
+                &ledger_pol,
+            ),
+            super::heur::GapStatus::Wide
+        );
     }
 }
