@@ -95,6 +95,12 @@ pub(crate) fn run_rounding_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
+    // Dense objective vector plus one relaxation lookup per column.
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX)),
+    );
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
 
@@ -121,14 +127,22 @@ pub(crate) fn run_rounding_in_suite(
         }
     }
 
-    let km_arc = opts
-        .shared_model
-        .cloned()
-        .unwrap_or_else(|| Arc::new(km.clone()));
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(finish_rounding_outcome(best, skeletons));
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let Some(mut root_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(finish_rounding_outcome(best, skeletons));
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -168,6 +182,10 @@ pub(crate) fn run_rounding_in_suite(
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
                     return Ok(finish_rounding_outcome(best, skeletons));
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, opts.local_boxes),
+                );
                 root_trail = fresh;
                 prop.sync_root_boxes_idle(&root_trail);
                 false
@@ -200,6 +218,14 @@ pub(crate) fn run_rounding_in_suite(
         })
         .collect();
     order.sort_unstable();
+    // One op per column filtered and keyed, plus `len * ceil(log2 len)` sort comparisons.
+    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols).unwrap_or(u64::MAX).saturating_add(
+            order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
+        ),
+    );
 
     let policy_prop_cap = (lp_policy.node_work_cap.sub_ticks() / 3).max(1);
     let total_prop_budget_sub_ticks = rounding_prop_budget_sub_ticks(
@@ -226,6 +252,12 @@ pub(crate) fn run_rounding_in_suite(
         prop.rollback_to(root_prop_mark, &cur_trail);
 
         let mut vals = vec![0_i64; ncols];
+        // Trail copy plus the dense value vector fill.
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_clone_ops(&root_trail)
+                .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX)),
+        );
         let rem_prop_budget =
             total_prop_budget_sub_ticks.saturating_sub(total_prop_spent_sub_ticks);
         let mode_ctx = RoundingModeCtx {

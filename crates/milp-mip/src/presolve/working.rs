@@ -302,6 +302,7 @@ impl Working {
         let mut ind_lit_inc = vec![Vec::new(); num_cols];
         let mut ind_pay_inc = vec![Vec::new(); num_cols];
         let mut card_inc = vec![Vec::new(); num_cols];
+        let mut terms_seen = 0_usize;
 
         for (cid, con) in problem.constraints().iter() {
             let c_slot = cid.slot();
@@ -312,6 +313,7 @@ impl Working {
             };
             match con.kind() {
                 problem::constraint::ConstraintKind::Linear(row) => {
+                    terms_seen = terms_seen.saturating_add(row.terms().len());
                     let terms = canonicalize_terms(row.terms())?;
                     let (lo, hi) = row.range().bounds();
                     let r_idx = rows.len();
@@ -335,6 +337,7 @@ impl Working {
                     });
                 }
                 problem::constraint::ConstraintKind::Indicator(ind) => {
+                    terms_seen = terms_seen.saturating_add(ind.terms().len().saturating_add(1));
                     let terms = canonicalize_terms(ind.terms())?;
                     let (lo, hi) = ind.range().bounds();
                     let lit_slot = u32::try_from(ind.literal().slot())
@@ -362,6 +365,7 @@ impl Working {
                     });
                 }
                 problem::constraint::ConstraintKind::Cardinality(card) => {
+                    terms_seen = terms_seen.saturating_add(card.columns().len());
                     let mut cols: Vec<u32> = card
                         .columns()
                         .iter()
@@ -390,6 +394,7 @@ impl Working {
 
         let mut objectives = Vec::with_capacity(problem.objectives().objectives().len());
         for obj in problem.objectives().objectives() {
+            terms_seen = terms_seen.saturating_add(obj.terms().len());
             let mut terms = BTreeMap::new();
             for &(col, coeff) in obj.terms() {
                 if coeff == 0 {
@@ -412,16 +417,17 @@ impl Working {
         let dirty_cols: Vec<usize> = (0..num_cols).collect();
         let col_in_queue = vec![true; num_cols];
 
+        // One op per column, per constraint, and per source term (linear, indicator,
+        // cardinality, and objective) swept while building the working tables.
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(
                 num_cols
-                    .saturating_add(rows.len())
-                    .saturating_add(indicators.len())
-                    .div_ceil(4)
+                    .saturating_add(num_cons)
+                    .saturating_add(terms_seen)
                     .max(1),
             )
-            .unwrap_or(1),
+            .unwrap_or(u64::MAX),
         );
 
         let mut ws = Self {
@@ -719,6 +725,26 @@ impl Working {
     /// constraints (`rows`, `indicators`, `cardinalities`) simultaneously!
     pub fn recompute_locks(&mut self, problem: &problem::Problem, clock: &mut clock::DetClock) {
         let n = self.boxes.len();
+        // Every live term below adds one or two lock increments; price them with the
+        // per-row and per-column sweeps at the presolve `len / 4` term rate.
+        let live_terms = self
+            .rows
+            .iter()
+            .filter(|row| row.live)
+            .map(|row| row.terms.len())
+            .chain(
+                self.indicators
+                    .iter()
+                    .filter(|ind| ind.live)
+                    .map(|ind| ind.terms.len().saturating_add(1)),
+            )
+            .chain(
+                self.cardinalities
+                    .iter()
+                    .filter(|card| card.live)
+                    .map(|card| card.columns.len()),
+            )
+            .fold(0_usize, usize::saturating_add);
         clock.record(
             clock::CounterFamily::Scan,
             u64::try_from(
@@ -727,6 +753,7 @@ impl Working {
                     .saturating_add(self.indicators.len())
                     .saturating_add(self.cardinalities.len())
                     .saturating_add(n)
+                    .saturating_add(live_terms)
                     .div_ceil(4)
                     .max(1),
             )
@@ -978,6 +1005,40 @@ impl Working {
 pub fn canonicalize_terms(
     terms: &[(problem::column::Id, i64)],
 ) -> Result<Vec<(u32, i64)>, record::PresolveError> {
+    // Linear pass for the common already-canonical input (strictly increasing slots):
+    // with no repeated slot there is nothing to merge, so dropping zero coefficients and
+    // checking each coefficient yields exactly the ordered-merge result below.
+    // A coefficient rejection is deferred until the input is known to be sorted, since a
+    // repeated slot further on could cancel it in the merge path.
+    let mut out = Vec::with_capacity(terms.len());
+    let mut prev_slot: Option<u32> = None;
+    let mut strictly_sorted = true;
+    let mut rejected = false;
+    for &(col, coeff) in terms {
+        let Ok(slot) = u32::try_from(col.slot()) else {
+            strictly_sorted = false;
+            break;
+        };
+        if prev_slot.is_some_and(|prev| slot <= prev) {
+            strictly_sorted = false;
+            break;
+        }
+        prev_slot = Some(slot);
+        if coeff == 0 {
+            continue;
+        }
+        if !domain::Coefficient::admits(i128::from(coeff)) {
+            rejected = true;
+        }
+        out.push((slot, coeff));
+    }
+    if strictly_sorted {
+        if rejected {
+            return Err(record::PresolveError::ArithmeticOverflow);
+        }
+        return Ok(out);
+    }
+
     let mut acc: BTreeMap<u32, i128> = BTreeMap::new();
     for &(col, coeff) in terms {
         if coeff == 0 {
@@ -992,7 +1053,7 @@ pub fn canonicalize_terms(
             .ok_or(record::PresolveError::ArithmeticOverflow)?;
     }
 
-    let mut out = Vec::with_capacity(acc.len());
+    out.clear();
     for (slot, val) in acc {
         if val == 0 {
             continue;
@@ -1005,4 +1066,36 @@ pub fn canonicalize_terms(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem;
+
+    use super::canonicalize_terms;
+
+    fn id(slot: u32) -> problem::column::Id {
+        problem::column::Id::new(slot)
+    }
+
+    #[test]
+    fn canonicalize_sorted_fast_path_matches_merge_path() {
+        // Sorted input takes the linear pass; the same multiset shuffled takes the merge.
+        for len in [1_u32, 2, 3, 17, 64] {
+            let sorted: Vec<_> = (0..len)
+                .map(|s| (id(s * 2), i64::from(s % 5) - 2))
+                .collect();
+            let mut shuffled = sorted.clone();
+            shuffled.reverse();
+            let fast = canonicalize_terms(&sorted);
+            let merged = canonicalize_terms(&shuffled);
+            assert_eq!(fast, merged);
+            let out = fast.unwrap_or_default();
+            assert!(out.iter().all(|&(_, c)| c != 0));
+            assert!(out.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0)));
+        }
+        // Duplicates fall back to the merge and cancel exactly.
+        let dup = [(id(3), 4_i64), (id(1), 2), (id(3), -4)];
+        assert_eq!(canonicalize_terms(&dup), Ok(vec![(1, 2)]));
+    }
 }

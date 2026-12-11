@@ -74,6 +74,8 @@ pub(crate) struct Dual {
     telemetry: iteration::Telemetry,
     clocked_touched: counter::Touched,
     clocked_work: counter::ClockWorkDeltas,
+    // Entries copied by holds, resumes, loads and renewals not yet recorded on a clock.
+    copied: u64,
     #[cfg(test)]
     pivot_trip: PivotTrip,
 }
@@ -110,8 +112,30 @@ impl Dual {
             },
             clocked_touched: counter::Touched::default(),
             clocked_work: counter::ClockWorkDeltas::default(),
+            copied: 0,
             #[cfg(test)]
             pivot_trip: PivotTrip::default(),
+        }
+    }
+
+    // The entries a copy of the factored basis and its pricing writes, as a hold or a resume
+    // makes one.
+    pub(crate) fn footprint(&self) -> u64 {
+        self.basis.footprint()
+    }
+
+    // Entries a hold, a resume, a load or a renewal copied outside any solve, owed to the clock
+    // and recorded before the next solve's own work.
+    pub(crate) fn owe_copied(&mut self, entries: u64) {
+        self.copied = self.copied.saturating_add(entries);
+    }
+
+    // What the copies since the last solve owe, recorded as the engine's work: each entry copied
+    // is a step of a linear pass over an array, as a from-scratch pass's entries are.
+    fn settle_copied(&mut self, clock: &mut clock::DetClock) {
+        let copied = std::mem::take(&mut self.copied);
+        if copied > 0 {
+            clock.record(clock::CounterFamily::Engine, copied);
         }
     }
 
@@ -258,6 +282,7 @@ impl Dual {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<StartOutcome, crate::session::InvariantError> {
+        self.settle_copied(clock);
         if cancelled(cancel) {
             return Ok(StartOutcome::Cancelled);
         }
@@ -299,6 +324,8 @@ impl Dual {
         if !priced && !fresh_objective {
             state.restore_costs();
             self.basis.reprice(state, scaling)?;
+            // The reprice's passes are recorded here, at the work, not with the pivots' next.
+            self.flush_touched_to_clock(clock);
         }
         match check {
             trust::Check::Guarded => self.step.perturbation.defer(),
@@ -430,6 +457,7 @@ impl Dual {
     }
 
     pub(crate) fn flush_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
+        self.settle_copied(clock);
         let raw = self.basis.take_touched();
         let deltas = self.take_clock_work_deltas();
         self.clocked_touched.absorb(raw);
@@ -2699,8 +2727,9 @@ pub(crate) mod tests {
 
         assert_eq!(applied.search.deferred_perturbations, 1);
         assert_eq!(applied.search.perturbation_raises, 0);
-        assert_eq!(applied.touched.passes.recomputed, 3 + 4);
-        assert_eq!(counters.touched.passes.recomputed, 3 + 4 + 4);
+        // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
+        assert_eq!(applied.touched.passes.recomputed, 3 + 3 * 4 + 4);
+        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4 + 4);
     }
 
     #[test]

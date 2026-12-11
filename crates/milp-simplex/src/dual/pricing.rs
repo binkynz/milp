@@ -49,6 +49,14 @@ pub(crate) struct Pricing {
 }
 
 impl Pricing {
+    // The entries a copy of the pricing writes: the edge weights and the selection's per-row
+    // lists.
+    pub(crate) fn footprint(&self) -> u64 {
+        self.weights
+            .footprint()
+            .saturating_add(self.selection.footprint())
+    }
+
     pub(crate) fn new(
         shape: (u32, u32),
         (devex, chuzr): (policy::Devex, policy::Chuzr),
@@ -458,7 +466,7 @@ mod candidate {
     use crate::dual::pricing::ranking;
     use crate::index::{self, Key as _};
     use crate::sparse::scattered;
-    use crate::{session, slot};
+    use crate::{counter, session, slot};
 
     // The basis positions that may be primal infeasible: every infeasible one is listed. A pivot
     // moves x_B only where α_q and the flips' column have entries, so those positions are listed
@@ -476,6 +484,11 @@ mod candidate {
     }
 
     impl Candidates {
+        // The entries a copy of the candidates writes: each row's listing and the list itself.
+        pub(crate) fn footprint(&self) -> u64 {
+            counter::copied([self.listing.len(), self.list.len()])
+        }
+
         pub(crate) fn new(rows: u32) -> Candidates {
             let mut listing = index::Vec::new();
             listing.fill(rows, Listing::Unlisted);
@@ -1837,6 +1850,17 @@ mod selection {
         const EVICT_SAFETY: f64 = 0.55;
         const TIE_REL_EPS: f64 = 1.0e-12;
 
+        // The entries a copy of the shortlist writes: its lists and per-row membership flags.
+        fn footprint(&self) -> u64 {
+            counter::copied([
+                self.entries.len(),
+                self.in_entries.len(),
+                self.dirty.len(),
+                self.in_dirty.len(),
+                self.kept.len(),
+            ])
+        }
+
         fn new(_rows: u32) -> Shortlist {
             Shortlist {
                 entries: Vec::new(),
@@ -1943,6 +1967,13 @@ mod selection {
     }
 
     impl Selection {
+        // The entries a copy of the selection writes: its candidates and its shortlist.
+        pub(crate) fn footprint(&self) -> u64 {
+            self.candidates
+                .footprint()
+                .saturating_add(self.shortlist.footprint())
+        }
+
         pub(crate) fn new(rows: u32, chuzr: policy::Chuzr) -> Selection {
             Selection {
                 candidates: candidate::Candidates::new(rows),

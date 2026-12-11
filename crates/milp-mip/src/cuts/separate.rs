@@ -876,7 +876,7 @@ impl DerivedVubIndex {
         let mut premises: DerivedVubMap = BTreeMap::new();
         let mut vlb_premises: DerivedVubMap = BTreeMap::new();
 
-        for (idx, base) in bases.iter().enumerate() {
+        'bases: for (idx, base) in bases.iter().enumerate() {
             if clock::CancelToken::any_cancelled(meter.cancel) {
                 return None;
             }
@@ -930,6 +930,16 @@ impl DerivedVubIndex {
                 let Some(scaled_rows) = scale_vub_rows_ceil(&base.rows, abs_var) else {
                     continue;
                 };
+                // One ordered-map probe or insert plus the scaled premise rows copied into it;
+                // a pair the remaining budget cannot pay for ends the build, keeping the pairs
+                // already recorded, so the meter never passes its budget.
+                let record_ops = u64::try_from(scaled_rows.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                if meter.work.saturating_add(record_ops) > meter.budget {
+                    break 'bases;
+                }
+                *meter.work = meter.work.saturating_add(record_ops);
                 let Some(validity) = (if is_global_binary_column(problem, bin) {
                     Some(base.validity)
                 } else {
@@ -1025,6 +1035,11 @@ impl DerivedVubIndex {
     ) -> Option<()> {
         let mut missing_by_pair: BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>> =
             BTreeMap::new();
+        // Existing table records keyed by `(variable, binary, factor, offset)`, seeded once per
+        // variable on first touch so each duplicate test is one ordered lookup rather than a scan
+        // over every record already held for that variable.
+        let mut held: BTreeMap<DerivedVubKey, Vec<validity::Validity>> = BTreeMap::new();
+        let mut seeded: BTreeSet<column::Id> = BTreeSet::new();
         for (idx, vub) in iter_all_vubs(problem, vubs).enumerate() {
             if clock::CancelToken::any_cancelled(cancel) {
                 return None;
@@ -1036,15 +1051,32 @@ impl DerivedVubIndex {
                 *work = work.saturating_add(1);
             }
             let key = (vub.variable, vub.binary, vub.factor, vub.offset);
-            let already_present = self.premises.contains_key(&key)
-                || self.table.entries_of(vub.variable).iter().any(|existing| {
-                    existing.binary == vub.binary
-                        && existing.factor == vub.factor
-                        && existing.offset == vub.offset
-                        && existing.validity == vub.validity
-                });
+            let already_present = self.premises.contains_key(&key) || {
+                if seeded.insert(vub.variable) {
+                    // Seeding copies each held record once, at the per-8-element rate this
+                    // meter charges for its other passes; the lookup below rides on the
+                    // per-record charge above, like the premise lookup beside it.
+                    let existing_entries = self.table.entries_of(vub.variable);
+                    *work = work.saturating_add(
+                        u64::try_from(existing_entries.len().div_ceil(8)).unwrap_or(u64::MAX),
+                    );
+                    for existing in existing_entries {
+                        held.entry((
+                            existing.variable,
+                            existing.binary,
+                            existing.factor,
+                            existing.offset,
+                        ))
+                        .or_default()
+                        .push(existing.validity);
+                    }
+                }
+                held.get(&key)
+                    .is_some_and(|scopes| scopes.contains(&vub.validity))
+            };
             if !already_present {
                 self.table.insert(*vub);
+                held.entry(key).or_default().push(vub.validity);
             }
             if !self.premises.contains_key(&key) {
                 missing_by_pair

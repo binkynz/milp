@@ -334,6 +334,9 @@ pub struct Propagation {
     card_queue: BTreeSet<usize>,
     col_struct_queue: BTreeSet<column::Id>,
     objective_cache: Option<ObjectiveCutoffCache>,
+    setup_ops: u64,
+    pending_propagation_ops: u64,
+    pending_scan_ops: u64,
 }
 
 impl Propagation {
@@ -346,6 +349,7 @@ impl Propagation {
         prop.ind_queue = (0..prop.model.num_indicators()).collect();
         prop.card_queue = (0..prop.model.num_cardinalities()).collect();
         prop.col_struct_queue = prop.model.columns().iter().map(|c| c.id).collect();
+        prop.setup_ops = prop.setup_ops.saturating_add(usize_ops(prop.queued_len()));
         prop
     }
 
@@ -359,17 +363,36 @@ impl Propagation {
             .copied()
             .map(trail::ColBox::from_spec)
             .collect::<Vec<_>>();
+        // Every column box, row slot, and CSR entry read below is one setup element; linear
+        // rows are swept twice (activity, then maximum spread).
+        let mut touched = boxes_cache.len();
         let linear_act = (0..model.num_linear())
-            .map(|slot| RowActivity::compute(model.linear_terms(slot), &boxes_cache))
+            .map(|slot| {
+                let terms = model.linear_terms(slot);
+                touched = touched.saturating_add(terms.len()).saturating_add(1);
+                RowActivity::compute(terms, &boxes_cache)
+            })
             .collect::<Vec<_>>();
         let linear_max_spreads = (0..model.num_linear())
-            .map(|slot| compute_row_max_spread(model.linear_terms(slot), &boxes_cache))
+            .map(|slot| {
+                let terms = model.linear_terms(slot);
+                touched = touched.saturating_add(terms.len()).saturating_add(1);
+                compute_row_max_spread(terms, &boxes_cache)
+            })
             .collect::<Vec<_>>();
         let ind_act = (0..model.num_indicators())
-            .map(|slot| RowActivity::compute(model.indicator_terms(slot), &boxes_cache))
+            .map(|slot| {
+                let terms = model.indicator_terms(slot);
+                touched = touched.saturating_add(terms.len()).saturating_add(1);
+                RowActivity::compute(terms, &boxes_cache)
+            })
             .collect::<Vec<_>>();
         let card_act = (0..model.num_cardinalities())
-            .map(|slot| CardActivity::compute(model.cardinality_columns(slot), &boxes_cache))
+            .map(|slot| {
+                let cols = model.cardinality_columns(slot);
+                touched = touched.saturating_add(cols.len()).saturating_add(1);
+                CardActivity::compute(cols, &boxes_cache)
+            })
             .collect::<Vec<_>>();
 
         Self {
@@ -386,7 +409,124 @@ impl Propagation {
             card_queue: BTreeSet::new(),
             col_struct_queue: BTreeSet::new(),
             objective_cache: None,
+            setup_ops: usize_ops(touched),
+            pending_propagation_ops: 0,
+            pending_scan_ops: 0,
         }
+    }
+
+    /// Returns, from model sizes alone, exactly the [`Self::setup_ops`] count that
+    /// [`Self::new`] would report for `model`, so callers can price the construction (and
+    /// decline it when it cannot fit their frame) before paying for it.
+    ///
+    /// The idle build sweeps every column box once, every linear row twice (activity, then
+    /// maximum spread), and every indicator and cardinality row once, each row costing its
+    /// entries plus one slot; the root sweep then queues every row and column once more.
+    #[must_use]
+    pub fn setup_ops_for(model: &model::Model) -> u64 {
+        let rows = model
+            .num_linear()
+            .saturating_add(model.num_indicators())
+            .saturating_add(model.num_cardinalities());
+        let queued = rows.saturating_add(model.num_cols());
+
+        Self::idle_setup_ops_for(model).saturating_add(usize_ops(queued))
+    }
+
+    /// Returns, from model sizes alone, an upper estimate of the Propagation operations of one
+    /// fixing pass on `model`: every column's box changes once (a fixing decision or a replayed
+    /// local bound) and the consequences are propagated to fixpoint.
+    ///
+    /// Per nonzero the pass charges one activity update when its column moves, one requeue and
+    /// one dequeue of its row, and one rescan of that row term; a refuted first value repeats
+    /// those four and adds one rollback restore, and the replay of the change through
+    /// [`Self::sync_from_trail`] adds one more update and one more rescan. That is
+    /// [`Self::FIXING_PASS_OPS_PER_NNZ`] operations per nonzero, plus one dequeue per row and
+    /// column from the initial queue.
+    #[must_use]
+    pub fn fixing_pass_ops_for(model: &model::Model) -> u64 {
+        Self::row_and_column_count(model).saturating_add(
+            usize_ops(model.total_nnz()).saturating_mul(Self::FIXING_PASS_OPS_PER_NNZ),
+        )
+    }
+
+    /// Propagation operations charged per nonzero by one fixing pass (see
+    /// [`Self::fixing_pass_ops_for`]): `2 * 4` for a refuted first value and its retry, `1`
+    /// rollback restore, and `2` for the trail replay, rounded up to `14` to cover rows that
+    /// requeue more than once.
+    pub const FIXING_PASS_OPS_PER_NNZ: u64 = 14;
+
+    fn row_and_column_count(model: &model::Model) -> u64 {
+        let rows = model
+            .num_linear()
+            .saturating_add(model.num_indicators())
+            .saturating_add(model.num_cardinalities());
+
+        usize_ops(rows.saturating_add(model.num_cols()))
+    }
+
+    /// Returns, from model sizes alone, exactly the [`Self::setup_ops`] count that
+    /// [`Self::new_idle`] would report for `model`.
+    #[must_use]
+    pub fn idle_setup_ops_for(model: &model::Model) -> u64 {
+        let touched = model
+            .num_cols()
+            .saturating_add(model.total_nnz())
+            .saturating_add(model.linear_nnz())
+            .saturating_add(model.num_linear().saturating_mul(2))
+            .saturating_add(model.num_indicators())
+            .saturating_add(model.num_cardinalities());
+
+        usize_ops(touched)
+    }
+
+    /// Returns the number of elements (column boxes, row slots, CSR entries, and initially
+    /// queued rows and columns) touched while constructing this propagator.
+    ///
+    /// Construction takes no clock, so callers record this linear-sweep cost on their own clock
+    /// right after building the propagator.
+    #[must_use]
+    pub const fn setup_ops(&self) -> u64 {
+        self.setup_ops
+    }
+
+    /// Records work done by clock-free maintenance calls ([`Self::sync_from_trail`],
+    /// [`Self::rollback_to`], [`Self::rollback_to_checkpoint`], and
+    /// [`Self::sync_root_boxes_idle`]) on `clock` and resets the pending counters.
+    ///
+    /// Activity entries adjusted and queue entries cleared or dequeued are charged as
+    /// [`clock::CounterFamily::Propagation`]; plain column-box comparison sweeps are charged
+    /// as [`clock::CounterFamily::Scan`]. [`Self::propagate`] and
+    /// [`Self::propagate_objective_cutoff`] call this themselves, so the counters only need an
+    /// explicit flush where a caller holding a clock rolls back without propagating next.
+    pub fn record_pending_work(&mut self, clock: &mut clock::DetClock) {
+        if self.pending_propagation_ops > 0 {
+            clock.record(
+                clock::CounterFamily::Propagation,
+                self.pending_propagation_ops,
+            );
+            self.pending_propagation_ops = 0;
+        }
+        if self.pending_scan_ops > 0 {
+            clock.record(clock::CounterFamily::Scan, self.pending_scan_ops);
+            self.pending_scan_ops = 0;
+        }
+    }
+
+    fn add_pending_propagation(&mut self, ops: u64) {
+        self.pending_propagation_ops = self.pending_propagation_ops.saturating_add(ops);
+    }
+
+    fn add_pending_scan(&mut self, ops: u64) {
+        self.pending_scan_ops = self.pending_scan_ops.saturating_add(ops);
+    }
+
+    fn queued_len(&self) -> usize {
+        self.linear_queue
+            .len()
+            .saturating_add(self.ind_queue.len())
+            .saturating_add(self.card_queue.len())
+            .saturating_add(self.col_struct_queue.len())
     }
 
     /// Captures a rollback marker for the cached box and row-activity undo log.
@@ -412,15 +552,23 @@ impl Propagation {
 
     /// Synchronizes cached boxes and activities from fixed `trail` bounds without queueing rows
     /// or retaining undo entries.
+    ///
+    /// The column sweep and the activity entries it restores accrue to the pending work
+    /// counters drained by [`Self::record_pending_work`].
     pub fn sync_root_boxes_idle(&mut self, trail: &trail::Trail) {
         let target = trail.boxes();
-        for slot in 0..self.model.columns().len() {
+        let ncols = self.model.columns().len();
+        let mut restore_ops = 0_u64;
+        for slot in 0..ncols {
             if let (Some(spec), Some(&new_box)) =
                 (self.model.columns().get(slot).copied(), target.get(slot))
             {
-                self.restore_col_box_without_enqueue(spec.id, new_box);
+                let ops = self.restore_col_box_without_enqueue(spec.id, new_box);
+                restore_ops = restore_ops.saturating_add(ops);
             }
         }
+        self.add_pending_scan(usize_ops(ncols.saturating_add(self.queued_len())));
+        self.add_pending_propagation(restore_ops);
         self.undo_log.clear();
         self.linear_queue.clear();
         self.ind_queue.clear();
@@ -441,13 +589,20 @@ impl Propagation {
 
     /// Rolls cached column boxes and incremental row activities back to `mark` without
     /// queueing loosened rows, restoring `synced_trail_len` explicitly to a saved checkpoint.
+    ///
+    /// Every undo entry restored and every dirty queue entry dropped accrues to the pending
+    /// work counters drained by [`Self::record_pending_work`].
     pub fn rollback_to_checkpoint(&mut self, mark: usize, synced_trail_len: usize) {
+        let mut restore_ops = 0_u64;
         while self.undo_log.len() > mark {
             let Some((col, old_box)) = self.undo_log.pop() else {
                 break;
             };
-            self.restore_col_box_without_enqueue(col, old_box);
+            restore_ops =
+                restore_ops.saturating_add(self.restore_col_box_without_enqueue(col, old_box));
         }
+        self.add_pending_propagation(restore_ops);
+        self.add_pending_scan(usize_ops(self.queued_len()));
         self.linear_queue.clear();
         self.ind_queue.clear();
         self.card_queue.clear();
@@ -461,22 +616,31 @@ impl Propagation {
 
     /// Re-synchronizes cached row activities and dirty queues after trail
     /// forward steps or rollbacks without stale residuals.
+    ///
+    /// Replayed trail entries and their activity updates, and the full column comparison sweep
+    /// taken when the trail shrank, accrue to the pending work counters drained by
+    /// [`Self::record_pending_work`].
     pub fn sync_from_trail(&mut self, trail: &trail::Trail) {
         let target = trail.boxes();
         let new_len = trail.len();
+        let mut adjust_ops = 0_u64;
         if new_len >= self.synced_trail_len {
             let mut cursor = self.synced_trail_len;
             let entries = trail.entries();
             while let Some(entry) = entries.get(cursor) {
+                adjust_ops = adjust_ops.saturating_add(1);
                 if let Some(&new_box) = target.get(entry.column.slot()) {
-                    self.apply_col_change(entry.column, new_box);
+                    adjust_ops =
+                        adjust_ops.saturating_add(self.apply_col_change(entry.column, new_box));
                 }
                 cursor = cursor.saturating_add(1);
             }
         } else {
             // Trail shrank due to backtrack: restore modified columns against cache.
             let mut any_widened = false;
-            for slot in 0..self.boxes_cache.len().min(target.len()) {
+            let swept = self.boxes_cache.len().min(target.len());
+            self.add_pending_scan(usize_ops(swept));
+            for slot in 0..swept {
                 let Some(&old_box) = self.boxes_cache.get(slot) else {
                     continue;
                 };
@@ -487,12 +651,13 @@ impl Propagation {
                     && let Some(spec) = self.model.columns().get(slot)
                 {
                     let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
-                    if widened {
+                    let ops = if widened {
                         any_widened = true;
-                        self.restore_col_box_without_enqueue(spec.id, new_box);
+                        self.restore_col_box_without_enqueue(spec.id, new_box)
                     } else {
-                        self.apply_col_change(spec.id, new_box);
-                    }
+                        self.apply_col_change(spec.id, new_box)
+                    };
+                    adjust_ops = adjust_ops.saturating_add(ops);
                 }
             }
             if any_widened && let Some(cache) = self.objective_cache.as_mut() {
@@ -500,6 +665,7 @@ impl Propagation {
                 cache.obj_dirty = true;
             }
         }
+        self.add_pending_propagation(adjust_ops);
         self.synced_trail_len = new_len;
     }
 
@@ -514,6 +680,24 @@ impl Propagation {
         clock: &mut clock::DetClock,
     ) -> PropagateOutcome {
         self.sync_from_trail(trail);
+        let outcome = self.drain_queues(trail, st, level, lineage, clock);
+        self.record_pending_work(clock);
+
+        outcome
+    }
+
+    /// Dequeues dirty rows, indicators, cardinalities, and structure columns until fixpoint,
+    /// conflict, or frame expiry. Each dequeue is one Propagation op (the B-tree pop plus the
+    /// residual test that decides whether the entry needs a term scan), recorded at the top of
+    /// the next iteration so frame expiry sees it.
+    fn drain_queues(
+        &mut self,
+        trail: &mut trail::Trail,
+        st: &structure::Structure,
+        level: objective::LevelId,
+        lineage: Option<&space_node::Lineage>,
+        clock: &mut clock::DetClock,
+    ) -> PropagateOutcome {
         let mut applied = 0_usize;
 
         while !self.linear_queue.is_empty()
@@ -521,11 +705,13 @@ impl Propagation {
             || !self.card_queue.is_empty()
             || !self.col_struct_queue.is_empty()
         {
+            self.record_pending_work(clock);
             if clock.is_frame_expired() {
                 return PropagateOutcome::BudgetExpired { applied };
             }
+            self.add_pending_propagation(1);
 
-            if let Some(row_slot) = pop_first(&mut self.linear_queue) {
+            if let Some(row_slot) = self.linear_queue.pop_first() {
                 match self.propagate_linear_row(row_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict(cid) => {
@@ -535,7 +721,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(ind_slot) = pop_first(&mut self.ind_queue) {
+            if let Some(ind_slot) = self.ind_queue.pop_first() {
                 match self.propagate_indicator(ind_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict(cid) => {
@@ -545,7 +731,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(card_slot) = pop_first(&mut self.card_queue) {
+            if let Some(card_slot) = self.card_queue.pop_first() {
                 match self.propagate_cardinality(card_slot, trail, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict(cid) => {
@@ -555,7 +741,7 @@ impl Propagation {
                 continue;
             }
 
-            if let Some(col) = pop_first(&mut self.col_struct_queue) {
+            if let Some(col) = self.col_struct_queue.pop_first() {
                 match self.propagate_structure_col(col, trail, st, level, lineage, clock) {
                     StepOutcome::Ok(added) => applied = applied.saturating_add(added),
                     StepOutcome::Conflict(cid) => {
@@ -601,6 +787,7 @@ impl Propagation {
         clock: &mut clock::DetClock,
     ) -> PropagateOutcome {
         self.sync_from_trail(trail);
+        self.record_pending_work(clock);
         if clock.is_frame_expired() {
             return PropagateOutcome::BudgetExpired { applied: 0 };
         }
@@ -706,6 +893,7 @@ impl Propagation {
                 trail::TrailReason::ObjectiveCutoff {
                     level: level_spec.id,
                 },
+                clock,
             ) {
                 Ok(n) => {
                     if n > 0 {
@@ -731,48 +919,61 @@ impl Propagation {
         PropagateOutcome::Consistent { applied }
     }
 
-    fn apply_col_change(&mut self, col: column::Id, new_box: trail::ColBox) {
+    /// Applies a tightened `new_box` for `col`, logging the old box for rollback, and returns the
+    /// number of activity entries touched (see [`Self::adjust_col_activities`]).
+    fn apply_col_change(&mut self, col: column::Id, new_box: trail::ColBox) -> u64 {
         let slot = col.slot();
         let Some(&old_box) = self.boxes_cache.get(slot) else {
-            return;
+            return 0;
         };
         if old_box == new_box {
-            return;
+            return 0;
         }
         self.undo_log.push((col, old_box));
-        self.adjust_col_activities(col, old_box, new_box, true);
+        self.adjust_col_activities(col, old_box, new_box, true)
     }
 
-    fn restore_col_box_without_enqueue(&mut self, col: column::Id, target_box: trail::ColBox) {
+    /// Restores `target_box` for `col` without queueing rows, returning the number of activity
+    /// entries touched (see [`Self::adjust_col_activities`]).
+    fn restore_col_box_without_enqueue(
+        &mut self,
+        col: column::Id,
+        target_box: trail::ColBox,
+    ) -> u64 {
         let slot = col.slot();
         let Some(&old_box) = self.boxes_cache.get(slot) else {
-            return;
+            return 0;
         };
         if old_box == target_box {
-            return;
+            return 0;
         }
-        self.adjust_col_activities(col, old_box, target_box, false);
+        self.adjust_col_activities(col, old_box, target_box, false)
     }
 
+    /// Moves `col` from `old_box` to `new_box` in every incident activity and returns the
+    /// elements touched: one for the box itself, one per incident linear, indicator-literal,
+    /// indicator-payload, and cardinality entry, one for the objective cache lookup, and the
+    /// full row length for any activity recomputed after an `i128` overflow.
     fn adjust_col_activities(
         &mut self,
         col: column::Id,
         old_box: trail::ColBox,
         new_box: trail::ColBox,
         enqueue: bool,
-    ) {
+    ) -> u64 {
         let slot = col.slot();
         if let Some(cell) = self.boxes_cache.get_mut(slot) {
             *cell = new_box;
         }
+        let mut touched = 1_usize;
 
         for entry in self.model.col_linear_entries(col) {
+            touched = touched.saturating_add(1);
             if let Some(act) = self.linear_act.get_mut(entry.row_slot) {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
-                    *act = RowActivity::compute(
-                        self.model.linear_terms(entry.row_slot),
-                        &self.boxes_cache,
-                    );
+                    let terms = self.model.linear_terms(entry.row_slot);
+                    touched = touched.saturating_add(terms.len());
+                    *act = RowActivity::compute(terms, &self.boxes_cache);
                 }
                 if enqueue {
                     self.linear_queue.insert(entry.row_slot);
@@ -781,18 +982,20 @@ impl Propagation {
         }
 
         if enqueue {
-            for &ind_slot in self.model.literal_indicator_slots(col) {
+            let ind_slots = self.model.literal_indicator_slots(col);
+            touched = touched.saturating_add(ind_slots.len());
+            for &ind_slot in ind_slots {
                 self.ind_queue.insert(ind_slot);
             }
         }
 
         for entry in self.model.col_indicator_payload_entries(col) {
+            touched = touched.saturating_add(1);
             if let Some(act) = self.ind_act.get_mut(entry.row_slot) {
                 if !act.try_adjust_term(entry.coeff, old_box, new_box) {
-                    *act = RowActivity::compute(
-                        self.model.indicator_terms(entry.row_slot),
-                        &self.boxes_cache,
-                    );
+                    let terms = self.model.indicator_terms(entry.row_slot);
+                    touched = touched.saturating_add(terms.len());
+                    *act = RowActivity::compute(terms, &self.boxes_cache);
                 }
                 if enqueue {
                     self.ind_queue.insert(entry.row_slot);
@@ -800,7 +1003,9 @@ impl Propagation {
             }
         }
 
-        for &card_slot in self.model.col_cardinality_slots(col) {
+        let card_slots = self.model.col_cardinality_slots(col);
+        touched = touched.saturating_add(card_slots.len());
+        for &card_slot in card_slots {
             if let Some(ca) = self.card_act.get_mut(card_slot) {
                 if CardActivity::is_one(old_box) != CardActivity::is_one(new_box) {
                     if CardActivity::is_one(new_box) {
@@ -823,21 +1028,28 @@ impl Propagation {
         }
 
         if enqueue {
+            touched = touched.saturating_add(1);
             self.col_struct_queue.insert(col);
         }
 
         if let Some(cache) = self.objective_cache.as_mut()
             && !cache.coalesce_overflow
-            && let Ok(idx) = cache.terms.binary_search_by_key(&col, |t| t.column)
-            && let Some(&term) = cache.terms.get(idx)
         {
-            if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
-                cache.act = RowActivity::compute(&cache.terms, &self.boxes_cache);
-            }
-            if enqueue {
-                cache.obj_dirty = true;
+            touched = touched.saturating_add(1);
+            if let Ok(idx) = cache.terms.binary_search_by_key(&col, |t| t.column)
+                && let Some(&term) = cache.terms.get(idx)
+            {
+                if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
+                    touched = touched.saturating_add(cache.terms.len());
+                    cache.act = RowActivity::compute(&cache.terms, &self.boxes_cache);
+                }
+                if enqueue {
+                    cache.obj_dirty = true;
+                }
             }
         }
+
+        usize_ops(touched)
     }
 
     fn apply_literal(
@@ -845,11 +1057,15 @@ impl Propagation {
         trail: &mut trail::Trail,
         lit: trail::Literal,
         reason: trail::TrailReason,
+        clock: &mut clock::DetClock,
     ) -> Result<usize, ()> {
         match trail.propagate(lit, reason) {
             Ok(trail::TightenOutcome::Tightened) => {
                 if let Some(new_box) = trail.box_of(lit.column) {
-                    self.apply_col_change(lit.column, new_box);
+                    let ops = self.apply_col_change(lit.column, new_box);
+                    if ops > 0 {
+                        clock.record(clock::CounterFamily::Propagation, ops);
+                    }
                 }
                 self.synced_trail_len = trail.len();
                 Ok(1)
@@ -911,8 +1127,12 @@ impl Propagation {
                 continue;
             };
             if let Some(lit) = derive_bound_literal(term, cbox, cur_act, spec.range) {
-                match self.apply_literal(trail, lit, trail::TrailReason::Constraint { id: spec.id })
-                {
+                match self.apply_literal(
+                    trail,
+                    lit,
+                    trail::TrailReason::Constraint { id: spec.id },
+                    clock,
+                ) {
                     Ok(n) => added = added.saturating_add(n),
                     Err(()) => return StepOutcome::Conflict(Some(spec.id)),
                 }
@@ -956,6 +1176,7 @@ impl Propagation {
                 trail,
                 inactive_lit,
                 trail::TrailReason::Constraint { id: ind.id },
+                clock,
             ) {
                 Ok(n) => added = added.saturating_add(n),
                 Err(()) => return StepOutcome::Conflict(Some(ind.id)),
@@ -967,6 +1188,7 @@ impl Propagation {
                 trail,
                 active_lit,
                 trail::TrailReason::Constraint { id: ind.id },
+                clock,
             ) {
                 Ok(n) => added = added.saturating_add(n),
                 Err(()) => return StepOutcome::Conflict(Some(ind.id)),
@@ -992,6 +1214,7 @@ impl Propagation {
                         trail,
                         lit,
                         trail::TrailReason::Constraint { id: ind.id },
+                        clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
                         Err(()) => return StepOutcome::Conflict(Some(ind.id)),
@@ -1054,6 +1277,7 @@ impl Propagation {
                         trail,
                         trail::Literal::upper(col, 0),
                         trail::TrailReason::Constraint { id: card.id },
+                        clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
                         Err(()) => return StepOutcome::Conflict(Some(card.id)),
@@ -1075,6 +1299,7 @@ impl Propagation {
                         trail,
                         trail::Literal::lower(col, 1),
                         trail::TrailReason::Constraint { id: card.id },
+                        clock,
                     ) {
                         Ok(n) => added = added.saturating_add(n),
                         Err(()) => return StepOutcome::Conflict(Some(card.id)),
@@ -1116,6 +1341,7 @@ impl Propagation {
                     trail,
                     edge.implied,
                     trail::TrailReason::Implication { trigger: col },
+                    clock,
                 ) {
                     Ok(n) => added = added.saturating_add(n),
                     Err(()) => return StepOutcome::Conflict(edge.support),
@@ -1188,7 +1414,7 @@ impl Propagation {
                             Some(id) => trail::TrailReason::Constraint { id },
                             None => trail::TrailReason::Implication { trigger: col },
                         };
-                        match self.apply_literal(trail, only.to_trail_literal(), reason) {
+                        match self.apply_literal(trail, only.to_trail_literal(), reason, clock) {
                             Ok(n) => added = added.saturating_add(n),
                             Err(()) => return StepOutcome::Conflict(rec.support),
                         }
@@ -1206,7 +1432,7 @@ impl Propagation {
                                 Some(id) => trail::TrailReason::Constraint { id },
                                 None => trail::TrailReason::Implication { trigger: col },
                             };
-                            match self.apply_literal(trail, neg, reason) {
+                            match self.apply_literal(trail, neg, reason, clock) {
                                 Ok(n) => added = added.saturating_add(n),
                                 Err(()) => return StepOutcome::Conflict(rec.support),
                             }
@@ -1245,11 +1471,9 @@ enum StepOutcome {
     Conflict(Option<constraint::Id>),
 }
 
-fn pop_first<T: Ord + Copy>(set: &mut BTreeSet<T>) -> Option<T> {
-    let first = set.iter().next().copied()?;
-    set.remove(&first);
-
-    Some(first)
+/// Converts an element count into clock ops, saturating on (theoretical) overflow.
+fn usize_ops(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 fn derive_bound_literal(
@@ -1574,6 +1798,16 @@ mod tests {
         let st = structure::Structure::extract_from_model(&km, &mut clk);
         let mut tr = trail::Trail::from_model(&km);
         let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        // The size-only estimates match the counted construction sweeps exactly for linear,
+        // indicator, and cardinality rows alike.
+        assert_eq!(
+            propagation::Propagation::setup_ops_for(&km),
+            prop.setup_ops()
+        );
+        assert_eq!(
+            propagation::Propagation::idle_setup_ops_for(&km),
+            propagation::Propagation::new_idle(Arc::clone(&km)).setup_ops()
+        );
 
         let level0 = objective::LevelId::new(0);
         let out = prop.propagate(&mut tr, &st, level0, None, &mut clk);

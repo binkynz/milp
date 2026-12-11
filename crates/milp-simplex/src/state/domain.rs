@@ -4,7 +4,7 @@ use crate::index::{self, Key as _};
 use crate::model::{self, builder, column, row};
 use crate::sparse::bitmap;
 use crate::state::partition;
-use crate::{scale, session, slot};
+use crate::{counter, scale, session, slot};
 
 // Each variable's box in model units, and the same box in the scaled units the iterations use.
 #[derive(Clone, Debug, PartialEq)]
@@ -272,6 +272,11 @@ impl Domain {
     pub(crate) fn boxes(&self) -> &index::Vec<slot::Var, column::Bounds> {
         &self.boxes
     }
+
+    // The entries a copy of the domain writes: each variable's box, scaled box and strict factor.
+    pub(crate) fn footprint(&self) -> u64 {
+        counter::copied([self.boxes.len(), self.scaled.len(), self.strict.len()])
+    }
 }
 
 impl Rows {
@@ -284,6 +289,11 @@ impl Rows {
             structurals,
             deactivated: 0,
         }
+    }
+
+    // The entries a copy of the deactivated rows' record writes: one per row.
+    pub(crate) fn footprint(&self) -> u64 {
+        counter::copied([self.saved.len()])
     }
 
     pub(crate) fn append(&mut self) {
@@ -432,7 +442,7 @@ impl Rows {
 pub(crate) mod nonbasic {
     use crate::index::Key as _;
     use crate::state::partition;
-    use crate::{policy, session};
+    use crate::{counter, policy, session};
     use crate::{slot, sparse};
 
     // The long rows of the scaled matrix over the nonbasic structurals alone, which PRICE reads
@@ -715,6 +725,20 @@ pub(crate) mod nonbasic {
 
         pub(crate) fn take_upkeep(&mut self) -> u64 {
             std::mem::take(&mut self.upkeep)
+        }
+
+        // The entries a copy of the nonbasic activity writes: its row blocks, the pooled kept
+        // entries, the matrix entries and the column map, every array `clone_from` copies.
+        pub(crate) fn footprint(&self) -> u64 {
+            counter::copied([
+                self.rows.len(),
+                self.pool.var.len(),
+                self.pool.value.len(),
+                self.pool.holds.len(),
+                self.entries.len(),
+                self.columns.start.len(),
+                self.columns.entries.len(),
+            ])
         }
 
         // Whether a kept row holds exactly the entries of the matrix's row whose variable is

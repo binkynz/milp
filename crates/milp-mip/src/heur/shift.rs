@@ -308,6 +308,7 @@ fn best_integer_step_for_col(
 
 pub(crate) struct ShiftSuiteOpts<'a> {
     pub(crate) cfg: ShiftConfig,
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -326,6 +327,7 @@ pub fn run_shift(
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = ShiftSuiteOpts {
         cfg,
+        shared_model: None,
         local_boxes: None,
         defer_completion: false,
         active_slot: 0,
@@ -396,19 +398,28 @@ pub(crate) fn run_shift_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed_vec = verify::relaxation_values(km, relaxation);
-    let km_arc = Arc::new(km.clone());
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(verify::RuleOutcome::None);
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(verify::RuleOutcome::None);
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
-        .unwrap_or(512)
-        .saturating_mul(2_048);
+    let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
     let mut initial_prop_ok = true;
     {
         let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
@@ -417,11 +428,22 @@ pub(crate) fn run_shift_in_suite(
         match init_out {
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                ) {
+                    return Ok(verify::RuleOutcome::None);
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
                     return Ok(verify::RuleOutcome::None);
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, opts.local_boxes),
+                );
                 base_trail = fresh;
                 prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
                 initial_prop_ok = false;
             }
             propagation::PropagateOutcome::Conflict { .. } => return Ok(verify::RuleOutcome::None),
@@ -1285,6 +1307,7 @@ mod tests {
             &policy::LpBridgePolicy::default(),
             super::ShiftSuiteOpts {
                 cfg: super::ShiftConfig::default().with_frame_budget(Some(budget)),
+                shared_model: None,
                 local_boxes: None,
                 defer_completion: true,
                 active_slot: 0,

@@ -480,9 +480,10 @@ impl Structure {
 
         for (slot, row) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(slot);
+            // One op per term: the lock update and the unit-clique scan both touch it.
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
             );
             for term in terms {
                 out.locks.lock_term(term.column, term.coeff, row.range);
@@ -492,12 +493,18 @@ impl Structure {
             }
             let is_unit_clique =
                 if let Some((sense, members)) = try_extract_unit_clique(terms, row.range, cols) {
+                    // Inserting sorts, dedups, and links every member into the column index.
+                    let inserted = members.len();
                     let _ = out.cliques.insert(CliqueRecord {
                         members,
                         sense,
                         support: Some(row.id),
                         validity: root_validity,
                     });
+                    clk.record(
+                        clock::CounterFamily::Detection,
+                        u64::try_from(inserted.max(1)).unwrap_or(u64::MAX),
+                    );
                     true
                 } else {
                     false
@@ -524,7 +531,7 @@ impl Structure {
             let terms = km.indicator_terms(slot);
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(terms.len().saturating_add(1).div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(terms.len().saturating_add(1)).unwrap_or(u64::MAX),
             );
             out.locks.lock_both(ind.literal);
             for term in terms {
@@ -576,7 +583,7 @@ impl Structure {
             let cols_slice = km.cardinality_columns(slot);
             clk.record(
                 clock::CounterFamily::Detection,
-                u64::try_from(cols_slice.len().div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(cols_slice.len().max(1)).unwrap_or(u64::MAX),
             );
             let card_range = card.sense.to_domain_range(card.rhs);
             for &col in cols_slice {
@@ -598,12 +605,17 @@ impl Structure {
                     _ => CliqueSense::AtMostOne,
                 };
                 if members.len() >= 2 {
+                    let inserted = members.len();
                     let _ = out.cliques.insert(CliqueRecord {
                         members,
                         sense,
                         support: Some(card.id),
                         validity: root_validity,
                     });
+                    clk.record(
+                        clock::CounterFamily::Detection,
+                        u64::try_from(inserted).unwrap_or(u64::MAX),
+                    );
                 }
             }
         }

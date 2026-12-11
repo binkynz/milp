@@ -9,7 +9,7 @@ use milp_exact::number;
 use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::cuts::pool;
 use crate::heur::{self, dive, suite};
-use crate::kernel::metrics;
+use crate::kernel::{metrics, propagation};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
@@ -1130,6 +1130,8 @@ pub(crate) fn run_root_stage(
             // same phase anchor whether it runs here or on a concurrent worker.
             let num_workers = usize::from(execution.workers().get()).max(1);
             let role_policy = &mip_policy.search.root_roles;
+            let lp_role_setup_sub =
+                lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
             let stage4_roles = stage4_role_order(IncumbentPresence::of(best_incumbent.as_ref()));
 
             for role in stage4_roles {
@@ -1219,6 +1221,7 @@ pub(crate) fn run_root_stage(
                         phase_cap,
                         w_ref: budgets.w_ref,
                         lns_cap,
+                        setup_sub: lp_role_setup_sub,
                     })
                     .max(eff_pass0_min)
                     .min(rem_phase0)
@@ -1384,6 +1387,7 @@ pub(crate) fn run_root_stage(
                                 rem_phase: rem_after_p0,
                                 w_ref: post_p0_budgets.w_ref,
                                 min_lns_sub,
+                                setup_sub: lp_role_setup_sub,
                             });
                             let pool_snapshot: Vec<heur::PrimalCandidate> = suite_driver
                                 .pool
@@ -1477,6 +1481,7 @@ pub(crate) fn run_root_stage(
                     phase_cap,
                     w_ref: budgets.w_ref,
                     lns_cap,
+                    setup_sub: lp_role_setup_sub,
                 })
                 .min(rem_phase);
                 if pass_kind.is_lns() && raw_share < min_lns_sub {
@@ -1726,15 +1731,14 @@ fn run_root_heur_pass(
             0
         };
     let unclipped_frame_cap = pass.pass_cap.saturating_add(comp_headroom);
-    let Some(frame_cap) = search::remaining_work_sub_ticks(pass.mip_policy, global_clock)
-        .map_or(Some(unclipped_frame_cap), |rem| {
-            (rem > 0).then(|| unclipped_frame_cap.min(rem))
-        })
-    else {
+    // The remaining global work only stops the pass (a stop frame); it never sizes the pass
+    // budget that the rules plan against.
+    let global_rem = search::remaining_work_sub_ticks(pass.mip_policy, global_clock);
+    if global_rem == Some(0) {
         return Ok((false, 0));
-    };
+    }
     let t_h = main_clk.spent_sub_ticks();
-    let mut h_frame = main_clk.push_frame_sub_ticks(frame_cap.max(1));
+    let mut h_frame = main_clk.push_bounded_frame_sub_ticks(unclipped_frame_cap.max(1), global_rem);
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: pass.km,
@@ -1909,6 +1913,29 @@ struct Stage4ShareInput<'a> {
     phase_cap: u64,
     w_ref: u64,
     lns_cap: u64,
+    /// Priced `O(nnz)` setup (propagator and trail build) an LP-guided role pays before its
+    /// first step; see [`lp_role_setup_sub_ticks`].
+    setup_sub: u64,
+}
+
+/// Sub-ticks of the fixed setup an LP-guided root role (a dive or the feasibility pump) pays
+/// before its first LP step: the root propagator build
+/// ([`propagation::Propagation::setup_ops_for`]) and the trail build
+/// ([`heur::verify::trail_setup_ops`]), priced as Scan work.
+///
+/// The role weights and caps of [`policy::RootRolePolicy`] size the search itself (LP steps,
+/// rounding, propagation along the dive); the setup is a model-size overhead paid once per call
+/// regardless of the share. Adding it on top keeps the search allowance of these roles the same
+/// on every model instead of letting a large model's setup consume a fixed share.
+pub(crate) fn lp_role_setup_sub_ticks(
+    weights: &clock::FamilyWeights,
+    km: &crate::kernel::model::Model,
+) -> u64 {
+    weights.charge_for(
+        clock::CounterFamily::Scan,
+        propagation::Propagation::setup_ops_for(km)
+            .saturating_add(heur::verify::trail_setup_ops(km, None)),
+    )
 }
 
 /// Share of the phase anchor granted to one role, identical on the main thread and on
@@ -1930,11 +1957,16 @@ fn stage4_role_share(input: Stage4ShareInput<'_>) -> u64 {
         Stage4PassKind::Jump => roles.jump.share_sub_ticks(input.phase_cap, has_incumbent),
         Stage4PassKind::DiveFractional => roles
             .dive_fractional
-            .share_sub_ticks(input.phase_cap, has_incumbent),
-        Stage4PassKind::Pump => roles.pump.share_sub_ticks(input.phase_cap, has_incumbent),
+            .share_sub_ticks(input.phase_cap, has_incumbent)
+            .saturating_add(input.setup_sub),
+        Stage4PassKind::Pump => roles
+            .pump
+            .share_sub_ticks(input.phase_cap, has_incumbent)
+            .saturating_add(input.setup_sub),
         Stage4PassKind::DiveSecondary => roles
             .dive_secondary
-            .share_sub_ticks(input.phase_cap, has_incumbent),
+            .share_sub_ticks(input.phase_cap, has_incumbent)
+            .saturating_add(input.setup_sub),
         Stage4PassKind::LnsRens => {
             if has_incumbent {
                 weighted(roles.lns_weight_per_mille).min(stage4_rens_cap(
@@ -2041,6 +2073,7 @@ struct Stage4ConcurrentRoleInput<'a> {
     rem_phase: u64,
     w_ref: u64,
     min_lns_sub: u64,
+    setup_sub: u64,
 }
 
 /// Concurrent roles still pending, in schedule order, each with the share it would receive
@@ -2067,6 +2100,7 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
             phase_cap: input.phase_cap,
             w_ref: input.w_ref,
             lns_cap: input.lns_cap,
+            setup_sub: input.setup_sub,
         })
         .min(rem_phase);
         let admitted =
@@ -2457,14 +2491,16 @@ fn run_parallel_stage4_workers(
                 let search_budget = role.budget_sub_ticks.max(1);
                 let worker_comp = if no_root_stage_cap { comp_headroom } else { 0 };
                 let unclipped_frame_cap = search_budget.saturating_add(worker_comp);
-                let frame_cap = global_rem
-                    .map(|rem| rem.saturating_sub(spent))
-                    .map_or(unclipped_frame_cap, |rem| unclipped_frame_cap.min(rem));
-                if frame_cap == 0 || clock::CancelToken::any_cancelled(cancel_owned.as_ref()) {
+                // Remaining global work is a stop frame only, never the role's budget.
+                let stop_cap = global_rem.map(|rem| rem.saturating_sub(spent));
+                if unclipped_frame_cap == 0
+                    || stop_cap == Some(0)
+                    || clock::CancelToken::any_cancelled(cancel_owned.as_ref())
+                {
                     break;
                 }
                 let t0 = clk.spent_sub_ticks();
-                let mut frame = clk.push_frame_sub_ticks(frame_cap);
+                let mut frame = clk.push_bounded_frame_sub_ticks(unclipped_frame_cap, stop_cap);
                 let req = suite::SuiteStageRequest {
                     stage: heur::ExecutionStage::Root,
                     model: &ctx_arc.problems.kernel_model,
@@ -3013,6 +3049,85 @@ mod tests {
         );
     }
 
+    fn chain_model(n: usize) -> crate::kernel::model::Model {
+        let mut b = builder::Builder::new();
+        let cols: Vec<_> = (0..n).filter_map(|_| b.add_binary().ok()).collect();
+        for pair in cols.windows(2) {
+            if let [x, y] = pair {
+                let _ = b.add_linear(
+                    [(*x, 1_i64), (*y, 1_i64)],
+                    milp_core::problem::scalar::LinearRange::le(1_i64),
+                    milp_core::problem::constraint::Origin::Model(
+                        milp_core::problem::constraint::Tag::new(0),
+                    ),
+                );
+            }
+        }
+        let terms: Vec<_> = cols.iter().map(|c| (*c, -1_i64)).collect();
+        let _ = b.add_level(
+            objective::Sense::Minimize,
+            terms,
+            0_i64,
+            objective::HoldRule::Exact,
+        );
+        let prob = b.build().expect("problem");
+        crate::kernel::model::Model::from_problem(&prob).expect("model")
+    }
+
+    /// The LP-guided roles (dives and pump) receive the priced model setup on top of their
+    /// policy share and every other role is unchanged; the setup grows with model size across
+    /// a ladder, so large models keep the same search allowance after paying their setup.
+    #[test]
+    fn lp_role_setup_is_added_only_to_lp_guided_roles_and_scales_with_model() {
+        let weights = clock::FamilyWeights::default();
+        let roles = policy::RootRolePolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut prev_setup = 0_u64;
+        for n in [16_usize, 256, 4_096] {
+            let km = chain_model(n);
+            let setup = super::lp_role_setup_sub_ticks(&weights, &km);
+            assert!(
+                setup > prev_setup,
+                "setup must grow with the model ({n} columns)"
+            );
+            prev_setup = setup;
+            for incumbent in [
+                super::IncumbentPresence::Absent,
+                super::IncumbentPresence::Present,
+            ] {
+                for kind in [
+                    super::Stage4PassKind::Constructive,
+                    super::Stage4PassKind::Jump,
+                    super::Stage4PassKind::LnsRens,
+                    super::Stage4PassKind::DiveFractional,
+                    super::Stage4PassKind::Pump,
+                    super::Stage4PassKind::DiveSecondary,
+                    super::Stage4PassKind::CrossoverDins,
+                ] {
+                    let share = |setup_sub| {
+                        super::stage4_role_share(super::Stage4ShareInput {
+                            roles: &roles,
+                            kind,
+                            incumbent,
+                            phase_cap: wu(1_048_576),
+                            w_ref: wu(262_144),
+                            lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                            setup_sub,
+                        })
+                    };
+                    let lp_guided = matches!(
+                        kind,
+                        super::Stage4PassKind::DiveFractional
+                            | super::Stage4PassKind::Pump
+                            | super::Stage4PassKind::DiveSecondary
+                    );
+                    let added = share(setup).saturating_sub(share(0));
+                    assert_eq!(added, if lp_guided { setup } else { 0 }, "{kind:?}");
+                }
+            }
+        }
+    }
+
     fn concurrent_roles(
         incumbent: super::IncumbentPresence,
         phase_cap: u64,
@@ -3032,6 +3147,7 @@ mod tests {
             rem_phase: phase_cap,
             w_ref,
             min_lns_sub: 0,
+            setup_sub: 0,
         })
     }
 
@@ -3064,6 +3180,7 @@ mod tests {
                         phase_cap,
                         w_ref,
                         lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                        setup_sub: 0,
                     });
                     assert_eq!(
                         role.budget_sub_ticks,
@@ -3159,6 +3276,7 @@ mod tests {
                     rem_phase,
                     w_ref: wu(2_097_152),
                     min_lns_sub: 0,
+                    setup_sub: 0,
                 });
                 assert!(!batch.is_empty());
                 let total: u64 = batch.iter().map(|r| r.budget_sub_ticks).sum();

@@ -41,6 +41,7 @@ pub enum LockFixingOutcome {
 }
 
 pub(crate) struct LockFixingSuiteOpts<'a> {
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     pub(crate) defer_completion: bool,
@@ -161,6 +162,7 @@ pub(crate) fn run_lock_fixing_in_frame(
     clock: &mut clock::DetClock,
 ) -> Result<LockFixingOutcome, heur::HeurError> {
     let opts = LockFixingSuiteOpts {
+        shared_model: None,
         local_boxes: None,
         frame_budget_sub_ticks,
         defer_completion: false,
@@ -239,19 +241,28 @@ pub(crate) fn run_lock_fixing_in_suite(
     if clock.is_frame_expired() {
         return Ok(LockFixingSuiteResult::default());
     }
-    let km_arc = Arc::new(km.clone());
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(LockFixingSuiteResult::default());
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
     let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(LockFixingSuiteResult::default());
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
-    let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
-        .unwrap_or(512)
-        .saturating_mul(2_048);
+    let init_prop_cap = verify::initial_propagation_cap_sub_ticks(clock, km);
     let initial_prop_ok = {
         let mut pframe = clock.push_frame_sub_ticks(init_prop_cap.max(1));
         let out = base_prop.propagate(&mut base_trail, st, level_id, None, pframe.clock_mut());
@@ -259,11 +270,22 @@ pub(crate) fn run_lock_fixing_in_suite(
         match out {
             propagation::PropagateOutcome::Consistent { .. } => true,
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                ) {
+                    return Ok(LockFixingSuiteResult::default());
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
                     return Ok(LockFixingSuiteResult::default());
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, opts.local_boxes),
+                );
                 base_trail = fresh;
                 base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
                 false
             }
             propagation::PropagateOutcome::Conflict { .. } => {
@@ -429,7 +451,7 @@ pub(crate) fn run_lock_fixing_in_suite(
 
         prop.rollback_to(base_prop_mark, &base_trail);
         let mut cur_trail = base_trail.clone();
-        guard_tracker.reset_and_sync(&cur_trail);
+        let guard_ops = guard_tracker.reset_and_sync(&cur_trail);
         let prop_budget_sub_ticks = per_order_cap.max(
             u64::try_from(ranked.len().clamp(512, 4_096))
                 .unwrap_or(512)
@@ -437,16 +459,23 @@ pub(crate) fn run_lock_fixing_in_suite(
         );
         let mut prop_spent_sub_ticks = 0_u64;
         let mut prop_active = initial_prop_ok;
-        clock.record(
-            clock::CounterFamily::Polish,
-            u64::try_from(ranked.len().div_ceil(16).max(1)).unwrap_or(1),
-        );
 
         let mut stack: Vec<PropFrame> = Vec::new();
         let mut backtracks = 0_usize;
         let mut pos = 0_usize;
         let mut deepest_pos = 0_usize;
         let mut deepest_boxes = cur_trail.boxes().to_vec();
+        // Per-order setup: the dense position map (`ncols` fill plus one store per
+        // ranked column), the trail copy, the guard reset, and the deepest-box snapshot.
+        let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
+        clock.record(
+            clock::CounterFamily::Scan,
+            ncols_ops
+                .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX))
+                .saturating_add(verify::trail_clone_ops(&base_trail))
+                .saturating_add(guard_ops)
+                .saturating_add(u64::try_from(deepest_boxes.len()).unwrap_or(u64::MAX)),
+        );
 
         {
             let order_cap =
@@ -859,6 +888,12 @@ fn compute_order_metrics(
     let mut direct_cover_wt = vec![0_u64; ncols];
     let mut span_score = vec![0_u64; ncols];
     let mut pull = vec![0_i128; ncols];
+    // Dense objective vector plus seven dense `ncols` metric tables.
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, active_slot)
+            .saturating_add(u64::try_from(ncols.saturating_mul(7)).unwrap_or(u64::MAX)),
+    );
 
     let mut has_nonzero_int_cost = false;
     let mut col_ops = 0_usize;
@@ -870,7 +905,7 @@ fn compute_order_metrics(
         if col_ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(col_ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(col_ops).unwrap_or(u64::MAX),
             );
             col_ops = 0;
         }
@@ -892,7 +927,7 @@ fn compute_order_metrics(
     if col_ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(col_ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(col_ops).unwrap_or(u64::MAX),
         );
     }
 
@@ -922,7 +957,7 @@ fn compute_order_metrics(
         if row_ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
             );
             row_ops = 0;
         }
@@ -964,7 +999,7 @@ fn compute_order_metrics(
     if row_ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
         );
         row_ops = 0;
     }
@@ -977,7 +1012,7 @@ fn compute_order_metrics(
         if row_ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
             );
             row_ops = 0;
         }
@@ -993,7 +1028,7 @@ fn compute_order_metrics(
     if row_ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
         );
         row_ops = 0;
     }
@@ -1012,7 +1047,7 @@ fn compute_order_metrics(
         if row_ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
             );
             row_ops = 0;
         }
@@ -1036,7 +1071,7 @@ fn compute_order_metrics(
     if row_ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
         );
         row_ops = 0;
     }
@@ -1050,7 +1085,7 @@ fn compute_order_metrics(
         if row_ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
             );
             row_ops = 0;
         }
@@ -1073,7 +1108,7 @@ fn compute_order_metrics(
     if row_ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(row_ops.div_ceil(4).max(1)).unwrap_or(1),
         );
     }
 
@@ -1119,7 +1154,7 @@ fn rank_free_integers(
         if ops >= 64 {
             clock.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+                u64::try_from(ops).unwrap_or(u64::MAX),
             );
             ops = 0;
         }
@@ -1172,11 +1207,19 @@ fn rank_free_integers(
     if ops > 0 {
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+            u64::try_from(ops).unwrap_or(u64::MAX),
         );
     }
 
     ranked.sort_unstable();
+    // Comparison sort (`len * ceil(log2 len)` key compares) plus the slot projection.
+    let ranked_len = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
+    clock.record(
+        clock::CounterFamily::Scan,
+        ranked_len
+            .saturating_mul(u64::from(usize::BITS - ranked.len().leading_zeros()))
+            .saturating_add(ranked_len),
+    );
     ranked.into_iter().map(|k| k.col_slot).collect()
 }
 
@@ -1579,7 +1622,14 @@ impl GuardCoverTracker {
         self.hub_enable_val.get(col).copied().flatten().is_some()
     }
 
-    fn reset_and_sync(&mut self, base_trail: &trail::Trail) {
+    /// Resets coverage to `base_trail` and returns the elements touched: both dense
+    /// tables cleared, one per hub column inspected, and one per hub row re-covered.
+    fn reset_and_sync(&mut self, base_trail: &trail::Trail) -> u64 {
+        let mut touched = self
+            .row_covered
+            .len()
+            .saturating_add(self.hub_active.len())
+            .saturating_add(self.hub_cols.len());
         self.row_covered.fill(0);
         self.hub_active.fill(false);
         self.uncovered_rows = self.row_covered.len();
@@ -1603,6 +1653,7 @@ impl GuardCoverTracker {
                     *ha = true;
                 }
                 if let Some(rows) = self.hub_rows.get(u) {
+                    touched = touched.saturating_add(rows.len());
                     for &tr in rows {
                         if let Some(cnt) = self.row_covered.get_mut(tr) {
                             if *cnt == 0 {
@@ -1614,6 +1665,8 @@ impl GuardCoverTracker {
                 }
             }
         }
+
+        u64::try_from(touched).unwrap_or(u64::MAX)
     }
 
     fn sync_from_trail(&mut self, cur_trail: &trail::Trail) {
@@ -1767,6 +1820,11 @@ fn evaluate_five_box_corners(
     let mut corner_mid = Vec::with_capacity(ncols);
     let corner_obj_min = seed_vals_from_boxes(km, st, obj_coeffs, boxes);
     let mut corner_obj_max = Vec::with_capacity(ncols);
+    // The objective-guided seed corner touches one entry per column.
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(corner_obj_min.len().max(1)).unwrap_or(u64::MAX),
+    );
 
     let mut col_ops = 0_usize;
     for (c, spec) in km.columns().iter().enumerate() {
@@ -1777,7 +1835,7 @@ fn evaluate_five_box_corners(
         if col_ops >= 64 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(col_ops.div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(col_ops.saturating_mul(4)).unwrap_or(u64::MAX),
             );
             col_ops = 0;
         }
@@ -1812,11 +1870,12 @@ fn evaluate_five_box_corners(
     if col_ops > 0 {
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(col_ops.div_ceil(8).max(1)).unwrap_or(1),
+            u64::try_from(col_ops.saturating_mul(4)).unwrap_or(u64::MAX),
         );
     }
 
     let mut unique: Vec<Vec<i64>> = Vec::with_capacity(5);
+    let mut compared = 0_usize;
     for cand in [
         corner_obj_min,
         corner_lower,
@@ -1824,9 +1883,17 @@ fn evaluate_five_box_corners(
         corner_mid,
         corner_obj_max,
     ] {
+        compared = compared.saturating_add(unique.len());
         if !unique.contains(&cand) {
             unique.push(cand);
         }
+    }
+    // Each dedup comparison walks up to `ncols` entries.
+    if compared > 0 {
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(compared.saturating_mul(ncols)).unwrap_or(u64::MAX),
+        );
     }
     if unique.len() <= 1 || frame.is_expired() {
         return unique.into_iter().next().unwrap_or_default();
@@ -1947,7 +2014,7 @@ fn evaluate_five_box_corners(
         if scanned_ops >= 256 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
             );
             scanned_ops = 0;
         }
@@ -1962,7 +2029,7 @@ fn evaluate_five_box_corners(
         if scanned_ops >= 256 {
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+                u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
             );
             scanned_ops = 0;
         }
@@ -2001,7 +2068,7 @@ fn evaluate_five_box_corners(
 
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+        u64::try_from(scanned_ops.max(1)).unwrap_or(u64::MAX),
     );
 
     let mut best_idx = 0_usize;
@@ -2146,6 +2213,7 @@ mod tests {
                     None,
                     &policy::LpBridgePolicy::default(),
                     super::LockFixingSuiteOpts {
+                        shared_model: None,
                         local_boxes: None,
                         frame_budget_sub_ticks: None,
                         defer_completion: false,

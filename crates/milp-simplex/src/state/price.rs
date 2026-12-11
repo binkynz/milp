@@ -25,6 +25,11 @@ pub(crate) struct Price {
 }
 
 impl Price {
+    // The entries a copy of the prices writes: y, d and the crossed list.
+    pub(crate) fn footprint(&self) -> u64 {
+        counter::copied([self.y.len(), self.d.len(), self.crossed.len()])
+    }
+
     pub(crate) fn new(rows: u32, vars: u32) -> Price {
         let mut y = index::Vec::new();
         y.fill(rows, 0.0);
@@ -755,6 +760,39 @@ pub(crate) mod cost {
 
         // Back to the working costs of a hold under the same objective. The true costs are the
         // held ones, so unaltered held costs need only the listed ones restored.
+        // The entries a full copy of the costs writes: its four cost vectors, the altered list,
+        // the listed flags and the support's words.
+        pub(crate) fn footprint(&self) -> u64 {
+            let vectors = &self.vectors;
+            let tracking = &self.tracking;
+            counter::copied([
+                vectors.base.len(),
+                vectors.perturbation.len(),
+                vectors.shift.len(),
+                vectors.working.len(),
+                tracking.altered.len(),
+                tracking.listed.len(),
+                tracking.support.words.len(),
+            ])
+        }
+
+        // The entries `resume` from `held` writes: the altered variables alone when the hold had
+        // none, otherwise every vector it copies but the true costs.
+        pub(crate) fn resumed_footprint(&self, held: &Costs) -> u64 {
+            if held.tracking.altered.is_empty() {
+                return counter::copied([self.tracking.altered.len()]);
+            }
+            let tracking = &held.tracking;
+            counter::copied([
+                held.vectors.perturbation.len(),
+                held.vectors.shift.len(),
+                held.vectors.working.len(),
+                tracking.altered.len(),
+                tracking.listed.len(),
+                tracking.support.words.len(),
+            ])
+        }
+
         pub(crate) fn resume(&mut self, held: &Costs) {
             if held.tracking.altered.is_empty() {
                 self.restore();

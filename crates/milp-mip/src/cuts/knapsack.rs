@@ -109,8 +109,19 @@ pub fn separate(
     if work >= env.control.budget {
         return separate::SeparationResult::completed(cuts, work);
     }
-    let mut base_lookup =
-        separate::SupportBaseLookup::new(env.model.problem.constraints().len(), bases);
+    let constraint_count = env.model.problem.constraints().len();
+    // The lookup clears two per-constraint slot tables and sweeps every base once; one op per 8
+    // slots or bases, the rate used for other plain sweeps in the separators.
+    work = work.saturating_add(
+        u64::try_from(
+            constraint_count
+                .saturating_mul(2)
+                .saturating_add(bases.len())
+                .div_ceil(8),
+        )
+        .unwrap_or(u64::MAX),
+    );
+    let mut base_lookup = separate::SupportBaseLookup::new(constraint_count, bases);
 
     for base in bases {
         if env.is_cancelled() {
@@ -743,6 +754,20 @@ fn lift_cover(
         }
     }
 
+    // Literal restoration with its premise pushes, the sort-merge canonicalisation of the lifted
+    // terms, the premise copies into the proof, and one finalisation sweep.
+    *work = work
+        .saturating_add(exact::merge_ops(lifted.len()))
+        .saturating_add(u64::try_from(lifted.len()).unwrap_or(u64::MAX))
+        .saturating_add(
+            u64::try_from(
+                knapsack
+                    .row_premises
+                    .len()
+                    .saturating_add(knapsack.bound_premises.len()),
+            )
+            .unwrap_or(u64::MAX),
+        );
     build_knapsack_cut(
         env,
         &knapsack.row_premises,

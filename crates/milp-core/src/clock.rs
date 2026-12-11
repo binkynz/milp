@@ -11,6 +11,15 @@
 //! `min(parent_deadline, now + own_cap)` using [`QuantizedCap`]. Read-only and speculative probes
 //! enter an RAII [`DummyClockGuard`] to meter isolated work without mutating the solver clock.
 //!
+//! Frame caps come in two roles. Budget caps are planning budgets fixed from the model, the
+//! policy, or committed work; besides bounding expiry they are readable through
+//! [`DetClock::frame_budget_remaining_sub_ticks`], so a rule can decline a fixed-cost setup step
+//! that cannot finish inside its frame instead of overshooting the deadline. Stop caps
+//! ([`DetClock::push_stop_frame_sub_ticks`]) carry outer limits that may depend on the global
+//! work limit; they bound expiry only and stay invisible to that accessor. Expiry is a pure stop,
+//! so every decision taken before a stop is identical under a limit `L` and any larger limit,
+//! which keeps the strict prefix property (frame budgets never depend on `limit - spent`).
+//!
 //! # References
 //!
 //! - Tobias Achterberg, Daniel Junglas, Roland Wunderling (2012). Deterministic parallelization
@@ -278,6 +287,20 @@ impl CheckOutcome {
 struct FrameEntry {
     start_sub_ticks: u64,
     deadline_sub_ticks: u64,
+    budget_deadline_sub_ticks: Option<u64>,
+}
+
+/// Caps applied by one pushed [`ClockFrame`].
+///
+/// A budget cap is a planning budget derived from the model, the policy, or committed work; it
+/// both bounds expiry and is visible through [`DetClock::frame_budget_remaining_sub_ticks`]. A
+/// stop cap is a hard stop derived from an outer limit that may itself depend on the global work
+/// limit (`limit - spent`); it bounds expiry only and is never visible to algorithmic decisions,
+/// so work started before the stop behaves identically under any larger limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameCaps {
+    budget_sub_ticks: Option<u64>,
+    stop_sub_ticks: Option<u64>,
 }
 
 /// Worker-local stack of nested sub-search deadline frames.
@@ -312,9 +335,25 @@ impl ClockStack {
             .is_some_and(|deadline| now_sub_ticks >= deadline)
     }
 
-    fn push(&mut self, now_sub_ticks: u64, own_cap_sub_ticks: u64) -> (usize, u64) {
+    /// Returns the innermost budget deadline in sub-ticks: the minimum over every open frame's
+    /// budget cap, ignoring stop caps, or `None` if no budget cap is open.
+    pub fn current_budget_deadline(&self) -> Option<u64> {
+        self.frames
+            .last()
+            .and_then(|frame| frame.budget_deadline_sub_ticks)
+    }
+
+    fn push(&mut self, now_sub_ticks: u64, caps: FrameCaps) -> (usize, u64) {
         let prev_len = self.frames.len();
-        let own_deadline = now_sub_ticks.saturating_add(own_cap_sub_ticks);
+        let parent_budget = self.current_budget_deadline();
+        let own_budget = caps
+            .budget_sub_ticks
+            .map(|cap| now_sub_ticks.saturating_add(cap));
+        let own_stop = caps
+            .stop_sub_ticks
+            .map(|cap| now_sub_ticks.saturating_add(cap));
+        let budget_deadline_sub_ticks = min_deadline(parent_budget, own_budget);
+        let own_deadline = min_deadline(own_budget, own_stop).unwrap_or(u64::MAX);
         let deadline_sub_ticks = match self.current_deadline() {
             Some(parent) => parent.min(own_deadline),
             None => own_deadline,
@@ -322,6 +361,7 @@ impl ClockStack {
         self.frames.push(FrameEntry {
             start_sub_ticks: now_sub_ticks,
             deadline_sub_ticks,
+            budget_deadline_sub_ticks,
         });
 
         (prev_len, deadline_sub_ticks)
@@ -329,6 +369,13 @@ impl ClockStack {
 
     fn truncate(&mut self, len: usize) {
         self.frames.truncate(len);
+    }
+}
+
+fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
     }
 }
 
@@ -480,10 +527,63 @@ impl DetClock {
     }
 
     /// Opens an RAII [`ClockFrame`] capped at `min(parent_deadline, now + own_cap_sub_ticks)`.
+    ///
+    /// The cap is a planning budget: it is visible through
+    /// [`DetClock::frame_budget_remaining_sub_ticks`] inside the frame.
     pub fn push_frame_sub_ticks(&mut self, own_cap_sub_ticks: u64) -> ClockFrame<'_> {
+        self.push_frame_with_caps(FrameCaps {
+            budget_sub_ticks: Some(own_cap_sub_ticks),
+            stop_sub_ticks: None,
+        })
+    }
+
+    /// Opens an RAII [`ClockFrame`] whose expiry is `min(parent_deadline, now + stop_sub_ticks)`
+    /// but which adds no planning budget.
+    ///
+    /// Use this for caps derived from an outer limit that may depend on the global work limit
+    /// (such as the remaining global work): expiry still stops the enclosed work at the limit,
+    /// while [`DetClock::frame_budget_remaining_sub_ticks`] keeps reporting only the enclosing
+    /// budget frames, so decisions taken before the stop are identical under any larger limit.
+    pub fn push_stop_frame_sub_ticks(&mut self, stop_sub_ticks: u64) -> ClockFrame<'_> {
+        self.push_frame_with_caps(FrameCaps {
+            budget_sub_ticks: None,
+            stop_sub_ticks: Some(stop_sub_ticks),
+        })
+    }
+
+    /// Opens an RAII [`ClockFrame`] with planning budget `budget_sub_ticks` and an optional hard
+    /// stop `stop_sub_ticks` (see [`DetClock::push_stop_frame_sub_ticks`]); expiry is the
+    /// minimum of the parent deadline and both caps.
+    pub fn push_bounded_frame_sub_ticks(
+        &mut self,
+        budget_sub_ticks: u64,
+        stop_sub_ticks: Option<u64>,
+    ) -> ClockFrame<'_> {
+        self.push_frame_with_caps(FrameCaps {
+            budget_sub_ticks: Some(budget_sub_ticks),
+            stop_sub_ticks,
+        })
+    }
+
+    /// Returns the deterministic work still available to planning decisions in the active
+    /// frame: the innermost budget deadline minus the work spent, in sub-ticks, or `None` when
+    /// no budget frame is open.
+    ///
+    /// Both operands are deterministic work counts (frame caps are fixed when frames are pushed
+    /// and spent work is charged by operation counts), so reading this never consults wall-clock
+    /// time. Stop caps pushed via [`DetClock::push_stop_frame_sub_ticks`] are excluded, so the
+    /// value never depends on the global work limit. Rules use it to decline a fixed-cost setup
+    /// step that cannot complete within the frame instead of overshooting its deadline.
+    pub fn frame_budget_remaining_sub_ticks(&self) -> Option<u64> {
+        self.active
+            .stack
+            .current_budget_deadline()
+            .map(|deadline| deadline.saturating_sub(self.active.sub_ticks))
+    }
+
+    fn push_frame_with_caps(&mut self, caps: FrameCaps) -> ClockFrame<'_> {
         let now_sub_ticks = self.active.sub_ticks;
-        let (prev_len, deadline_sub_ticks) =
-            self.active.stack.push(now_sub_ticks, own_cap_sub_ticks);
+        let (prev_len, deadline_sub_ticks) = self.active.stack.push(now_sub_ticks, caps);
 
         ClockFrame {
             clock: self,
@@ -643,6 +743,16 @@ impl ClockFrame<'_> {
     /// Opens a nested child frame clamped to `min(self.deadline, now + own_cap_sub_ticks)`.
     pub fn push_frame_sub_ticks(&mut self, own_cap_sub_ticks: u64) -> ClockFrame<'_> {
         self.clock.push_frame_sub_ticks(own_cap_sub_ticks)
+    }
+
+    /// Opens a nested stop-only child frame (see [`DetClock::push_stop_frame_sub_ticks`]).
+    pub fn push_stop_frame_sub_ticks(&mut self, stop_sub_ticks: u64) -> ClockFrame<'_> {
+        self.clock.push_stop_frame_sub_ticks(stop_sub_ticks)
+    }
+
+    /// Returns [`DetClock::frame_budget_remaining_sub_ticks`] of the underlying worker clock.
+    pub fn budget_remaining_sub_ticks(&self) -> Option<u64> {
+        self.clock.frame_budget_remaining_sub_ticks()
     }
 
     /// Enters an isolated [`DummyClockGuard`] without disturbing this enclosing frame.

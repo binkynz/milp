@@ -165,14 +165,22 @@ pub(crate) fn run_rens_with_context(
         }
     };
 
-    let km_arc = ctx
-        .shared_model
-        .cloned()
-        .unwrap_or_else(|| Arc::new(km.clone()));
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, ctx.shared_model, ctx.local_boxes),
+    ) {
+        return Ok(submip::SubMipOutcome::default());
+    }
+    let km_arc = verify::shared_or_cloned_model(km, ctx.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let Some(mut trial_trail) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
         return Ok(submip::SubMipOutcome::default());
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, ctx.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(ctx.active_slot)
@@ -189,11 +197,22 @@ pub(crate) fn run_rens_with_context(
                 return Ok(submip::SubMipOutcome::default());
             }
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), ctx.local_boxes),
+                ) {
+                    return Ok(submip::SubMipOutcome::default());
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
                     return Ok(submip::SubMipOutcome::default());
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, ctx.local_boxes),
+                );
                 trial_trail = fresh;
                 prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
                 false
             }
         }
@@ -504,14 +523,22 @@ pub(crate) fn run_rins_with_context(
         }
     };
 
-    let km_arc = ctx
-        .shared_model
-        .cloned()
-        .unwrap_or_else(|| Arc::new(km.clone()));
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, ctx.shared_model, ctx.local_boxes),
+    ) {
+        return Ok(submip::SubMipOutcome::default());
+    }
+    let km_arc = verify::shared_or_cloned_model(km, ctx.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let Some(mut trial_trail) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
         return Ok(submip::SubMipOutcome::default());
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, ctx.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(ctx.active_slot)
@@ -528,11 +555,22 @@ pub(crate) fn run_rins_with_context(
                 return Ok(submip::SubMipOutcome::default());
             }
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), ctx.local_boxes),
+                ) {
+                    return Ok(submip::SubMipOutcome::default());
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
                     return Ok(submip::SubMipOutcome::default());
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, ctx.local_boxes),
+                );
                 trial_trail = fresh;
                 prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
                 false
             }
         }

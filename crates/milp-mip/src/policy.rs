@@ -1767,14 +1767,70 @@ pub struct BeforeLpGatePolicy {
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: WorkerCount,
     /// Limit of the initial root bound propagation that derives implied fixings.
+    ///
+    /// Every stage limit below is priced the same way: count the operations one pass of each
+    /// of the stage's jobs charges per nonzero (rows and columns are bounded by the nonzeros
+    /// of a model without empty rows or columns) under the default family weights, where a
+    /// Propagation operation costs `0.1875` work units, a Polish operation `0.078`, and a Scan
+    /// operation `0.031`. A stage splits its limit evenly across its jobs, so its per-nonzero
+    /// term is the job count times the most expensive job's pass. Three building blocks recur:
+    ///
+    /// - setup: the propagator build plus the trail build, about `7` Scan operations per
+    ///   nonzero (`0.22` work units);
+    /// - root sweep: one fixpoint sweep from the full root queue, `rows + cols + 2 * nnz`
+    ///   Propagation operations, at most `4` per nonzero (`0.75` work units);
+    /// - repair: the incremental row-activity build and two interval sweep passes, one Scan
+    ///   and four Polish operations per nonzero (`0.35` work units).
+    ///
+    /// This stage is one root sweep alone (`0.75` work units per nonzero; setup is charged
+    /// before the stage frame opens), so `1` per nonzero covers it with margin.
     pub propagation: PreLpStageLimit,
     /// Limit of the box/lock rounding and one-opt repair stage.
+    ///
+    /// The default grants `6` work units per nonzero for two jobs (`3` each). Lock rounding
+    /// caps its own initial root sweep at a quarter of its frame, so the sweep (`0.75` work
+    /// units per nonzero) completes only in a frame of at least `3` per nonzero; the rest of
+    /// its pass (setup `0.22`, one rounding mode whose propagation it limits to about one work
+    /// unit per nonzero, repair `0.35`) fits in the remaining three quarters. Interval sweep
+    /// repair (setup, root sweep, repair: `1.3` per nonzero) fits inside the same share. The
+    /// per-integer term (`1` per job) pays for ranking the integer columns (a sort costing
+    /// about `log2(integers)` Scan operations each) and one rounding decision per column.
     pub box_repair: PreLpStageLimit,
     /// Limit of the fix-and-propagate stage (including its partial-fixing sub-MIP).
+    ///
+    /// The default grants `6` work units per nonzero, priced from what one fix-and-propagate
+    /// pass charges. Fixing every integer column once touches each nonzero in one activity
+    /// update, one requeue and dequeue of its row, and one rescan of that row's terms; a
+    /// refuted first value repeats that work and adds the rollback restore. On sparse rows
+    /// this is about `11` to `14` Propagation operations, or `2` to `2.6` work units, per
+    /// nonzero per pass. The stage splits its limit evenly between its two jobs (lock fixing
+    /// and dependency-graph fixing), so `6` per nonzero leaves each job at least one full pass
+    /// after its `O(nnz)` propagator and trail setup (covered by the fixed base). The
+    /// per-integer term pays for per-decision bookkeeping (trail push, structure dequeue,
+    /// candidate pick).
     pub fix_propagate: PreLpStageLimit,
     /// Limit of the rapid constructive search stage.
+    ///
+    /// The default grants `4` work units per nonzero for three jobs (rapid clique search,
+    /// set-cover construction, shift-and-propagate), so `1.33` each. None of them refutes
+    /// values in its main pass: each column is fixed once, by a decision or by propagation,
+    /// so the initial root sweep and the descent together update each nonzero's row activity
+    /// once and requeue, dequeue, and rescan its row about once (`4` Propagation operations,
+    /// `0.75` work units). Adding the repair or verification of the final point (`0.35`) and,
+    /// for rapid clique search, its clause bookkeeping (one degree update per assigned clause
+    /// literal plus heap pops, a few Polish operations, about `0.2` work units) gives about
+    /// `1.3` work units per nonzero per pass after setup, which the fixed base and the
+    /// per-integer term cover. One rapid clique pass measured `0.6` to `1.33` work units per
+    /// nonzero on set-partitioning and coloring models, so each job's `1.33` share holds one
+    /// full pass. The per-integer term pays for the per-column branching choice of each job.
     pub constructive: PreLpStageLimit,
     /// Limit of the jump/walk repair stage.
+    ///
+    /// Feasibility jump is a local search priced in Polish operations: one sweep that
+    /// evaluates and applies a jump for every column touches each nonzero about four times
+    /// (score and update of each incident row, `0.31` work units). The default `2` per nonzero
+    /// therefore grants a single job several sweeps, which a local search needs to escape its
+    /// first plateau.
     pub walk_repair: PreLpStageLimit,
     /// Fix-and-propagate attempts on an all-integer model; the attempts actually made scale
     /// with the integer fraction of the columns (fewer on mostly continuous models).
@@ -1823,9 +1879,9 @@ impl Default for BeforeLpGatePolicy {
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
-            box_repair: PreLpStageLimit::new(2_048, 1, 1),
-            fix_propagate: PreLpStageLimit::new(16_384, 2, 4),
-            constructive: PreLpStageLimit::new(8_192, 1, 2),
+            box_repair: PreLpStageLimit::new(2_048, 6, 2),
+            fix_propagate: PreLpStageLimit::new(16_384, 6, 4),
+            constructive: PreLpStageLimit::new(8_192, 4, 2),
             walk_repair: PreLpStageLimit::new(8_192, 2, 2),
             fix_propagate_max_attempts: PositiveCount::const_new(5),
         }

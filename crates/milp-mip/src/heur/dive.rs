@@ -353,20 +353,29 @@ fn run_dive_with_session(
             dive_work_cap,
         );
 
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
-    );
     let obj_coeffs = verify::objective_coeffs_f64_at(km, opts.active_slot);
     let obj_i64 = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let km_arc = opts
-        .shared_model
-        .cloned()
-        .unwrap_or_else(|| Arc::new(km.clone()));
+    // Two dense objective vectors, each an `ncols` fill plus one scatter per level term.
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot).saturating_mul(2),
+    );
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(verify::RuleOutcome::None);
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let Some(mut cur_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(verify::RuleOutcome::None);
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -383,11 +392,22 @@ fn run_dive_with_session(
         match init_out {
             propagation::PropagateOutcome::Consistent { .. } => {}
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                ) {
+                    return Ok(verify::RuleOutcome::None);
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
                     return Ok(verify::RuleOutcome::None);
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, opts.local_boxes),
+                );
                 cur_trail = fresh;
                 prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             }
             propagation::PropagateOutcome::Conflict { .. } => {
                 return Ok(verify::RuleOutcome::None);
@@ -396,7 +416,7 @@ fn run_dive_with_session(
     }
 
     let mut synced_lp_len = 0_usize;
-    if !sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp)? {
+    if !sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, clock)? {
         return Ok(verify::RuleOutcome::None);
     }
 
@@ -407,6 +427,11 @@ fn run_dive_with_session(
             .map(|spec| rel.value(spec.id).unwrap_or(0.0))
             .collect();
         let obj = obj_dot(&obj_coeffs, &primal);
+        // One relaxation lookup per column plus one objective product per column.
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX),
+        );
         (primal, obj)
     } else {
         match lp.solve(
@@ -434,6 +459,10 @@ fn run_dive_with_session(
     };
 
     let initial_primal = cur_primal.clone();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(initial_primal.len()).unwrap_or(u64::MAX),
+    );
     let (mut up_pseudocosts, mut down_pseudocosts) =
         seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
@@ -597,7 +626,7 @@ fn run_dive_with_session(
                         s_clk_rem,
                         s_clk,
                     )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp)?
+                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
                     match lp.solve(
                         req_template,
@@ -725,7 +754,7 @@ fn run_dive_with_session(
                         alt_clk_rem,
                         s_clk,
                     )
-                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp)?
+                    && sync_dive_trail_into_lp(&cur_trail, &mut synced_lp_len, lp, s_clk)?
                 {
                     match lp.solve(
                         req_template,
@@ -843,14 +872,36 @@ fn run_dive_with_session(
     Ok(outcome)
 }
 
+/// Replays trail entries past `synced_len` into the LP bounds, charging one Node op
+/// per entry replayed (a bound lookup plus an optional tighten, like other trail replay).
 fn sync_dive_trail_into_lp(
     trail_state: &trail::Trail,
     synced_len: &mut usize,
     lp: &mut session::LpSession,
+    clock: &mut clock::DetClock,
 ) -> Result<bool, heur::HeurError> {
     let entries = trail_state.entries();
     let start = (*synced_len).min(entries.len());
-    for entry in entries.get(start..).unwrap_or(&[]) {
+    let mut replayed = 0_u64;
+    let synced = replay_trail_entries(entries.get(start..).unwrap_or(&[]), lp, &mut replayed);
+    if replayed > 0 {
+        clock.record(clock::CounterFamily::Node, replayed);
+    }
+    if synced? {
+        *synced_len = entries.len();
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn replay_trail_entries(
+    entries: &[trail::TrailEntry],
+    lp: &mut session::LpSession,
+    replayed: &mut u64,
+) -> Result<bool, heur::HeurError> {
+    for entry in entries {
+        *replayed = replayed.saturating_add(1);
         if let Some(cur) = lp.column_bounds(entry.column) {
             match entry.side {
                 domain::Side::Lower => {
@@ -875,7 +926,6 @@ fn sync_dive_trail_into_lp(
             return Ok(false);
         }
     }
-    *synced_len = entries.len();
 
     Ok(true)
 }
@@ -1012,16 +1062,24 @@ fn seed_dive_pseudocosts(
     let ncols = km.num_cols();
     let mut up_pc = vec![1.0_f64; ncols];
     let mut down_pc = vec![1.0_f64; ncols];
+    // Two dense `ncols` prior fills.
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
+    );
 
     let Some(pc_table) = table else {
         return (up_pc, down_pc);
     };
 
+    // Each column costs one ordered-table descent over at most `ncols` keys (a
+    // comparison per level of the binary search depth) plus the two dense stores.
+    let per_col_ops = 1_u64.saturating_add(u64::from(usize::BITS - ncols.leading_zeros()));
     let mut scan_ops = 0_u64;
     for (c, spec) in km.columns().iter().enumerate() {
-        scan_ops += 1;
-        if scan_ops.is_multiple_of(64) {
-            clock.record(clock::CounterFamily::Scan, 4);
+        scan_ops = scan_ops.saturating_add(per_col_ops);
+        if c.is_multiple_of(64) && c > 0 {
+            clock.record(clock::CounterFamily::Scan, scan_ops);
             scan_ops = 0;
             if clock.is_frame_expired() {
                 break;
@@ -1051,9 +1109,8 @@ fn seed_dive_pseudocosts(
             *slot = dn_v;
         }
     }
-    let rem = scan_ops.div_ceil(16);
-    if rem > 0 {
-        clock.record(clock::CounterFamily::Scan, rem);
+    if scan_ops > 0 {
+        clock.record(clock::CounterFamily::Scan, scan_ops);
     }
 
     (up_pc, down_pc)
@@ -1139,10 +1196,6 @@ fn collect_branch_candidates(
 ) -> Vec<BranchChoice> {
     let mut choices = Vec::new();
     let ncols = inp.km.num_cols();
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-    );
 
     for (c, spec) in inp.km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
@@ -1266,6 +1319,12 @@ fn collect_branch_candidates(
             alt_val,
         });
     }
+    // One op per column inspected (integrality, box and fractionality test) plus one
+    // per fractional candidate scored and pushed.
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
+    );
 
     choices
 }
@@ -1377,10 +1436,6 @@ fn tail_propagated_round(
     frame: &mut clock::ClockFrame<'_>,
 ) {
     let ncols = ctx.km.num_cols();
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-    );
     let mut order: Vec<(f64, usize)> = Vec::new();
     for (c, spec) in ctx.km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
@@ -1402,10 +1457,21 @@ fn tail_propagated_round(
         };
         order.push((frac, c));
     }
+    // One op per column inspected plus one per candidate pushed.
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.saturating_add(order.len()).max(1)).unwrap_or(u64::MAX),
+    );
     if order.is_empty() {
         return;
     }
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Comparison sort: `len * ceil(log2 len)` comparisons.
+    let order_len = u64::try_from(order.len()).unwrap_or(u64::MAX);
+    frame.record(
+        clock::CounterFamily::Scan,
+        order_len.saturating_mul(u64::from(usize::BITS - order.len().leading_zeros())),
+    );
 
     let nnz = u64::try_from(ctx.km.total_nnz().max(1)).unwrap_or(1);
     let max_sub = clock::DetClock::work_units_to_sub_ticks(262_144);
@@ -2103,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_branch_candidates_uses_coarse_scan_instead_of_per_column_polish() {
+    fn collect_branch_candidates_charges_scan_per_column_and_candidate_instead_of_polish() {
         let n = 64_usize;
         let mut b = problem::builder::Builder::new();
         let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
@@ -2148,7 +2214,7 @@ mod tests {
         );
         assert_eq!(
             clk.family_count(clock::CounterFamily::Scan) - before_scan,
-            u64::try_from(n.div_ceil(16)).unwrap_or(1)
+            u64::try_from(n.saturating_add(choices.len())).unwrap_or(u64::MAX)
         );
     }
 

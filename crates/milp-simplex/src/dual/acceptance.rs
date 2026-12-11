@@ -1150,6 +1150,9 @@ pub(crate) mod perturbation {
     impl Perturbation {
         const LARGE_COST: f64 = 100.0;
         const RAISE: f64 = 10.0;
+        // The entries perturbing one variable writes: its perturbation, its working cost, its
+        // listing among the altered costs and its reduced cost.
+        const PERTURBED_ENTRIES: u64 = 4;
 
         pub(crate) fn new(setting: policy::Perturbation, rule: policy::Raise) -> Perturbation {
             Perturbation {
@@ -1194,7 +1197,8 @@ pub(crate) mod perturbation {
         // Spreads the costs of non-fixed nonbasic structurals so that price ties stop producing
         // zero-length dual steps. Each moves in the direction its bound already makes feasible, so
         // d_j only moves away from infeasibility; basic costs stay true, so y is unchanged and no
-        // repair pass is needed. Replaces any earlier perturbation of the same nonbasics.
+        // repair pass is needed. Replaces any earlier perturbation of the same nonbasics. The pass
+        // counts each structural's status read and each perturbed one's written entries.
         pub(crate) fn apply(
             &self,
             state: &mut state::State,
@@ -1215,6 +1219,7 @@ pub(crate) mod perturbation {
             };
             let base = tolerances.base * damped * self.multiplier;
 
+            let mut perturbed: u64 = 0;
             for slot in 0..scaling.structurals() {
                 let var = slot::Var::from_slot(slot);
                 let sign = match state.partition().status(var)? {
@@ -1227,8 +1232,12 @@ pub(crate) mod perturbation {
                 let cost = state.costs().base(var)?;
                 let key = Perturbation::key(tolerances.seed, slot);
                 state.perturb(var, sign * (1.0 + key) * (cost.abs() + 1.0) * base)?;
+                perturbed = perturbed.saturating_add(1);
             }
-            Ok(counter::Pass::over(u64::from(scaling.structurals())))
+            Ok(counter::Pass::over(
+                u64::from(scaling.structurals())
+                    .saturating_add(perturbed.saturating_mul(Perturbation::PERTURBED_ENTRIES)),
+            ))
         }
 
         // A deferred spread waits for a few degenerate pivots in a row, which the step alone shows;
@@ -2737,11 +2746,12 @@ mod tests_remedies {
 
         assert_eq!(waiting.search.perturbation_raises, 0);
         assert_eq!(waiting.touched.passes.recomputed, 0);
+        // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
         assert_eq!(counters.search.perturbation_raises, 1);
-        assert_eq!(counters.touched.passes.recomputed, 3 + 4);
+        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
         assert_eq!(watch(&mut counters, 0.0), None);
         assert_eq!(counters.search.perturbation_raises, 1);
-        assert_eq!(counters.touched.passes.recomputed, 3 + 4);
+        assert_eq!(counters.touched.passes.recomputed, 3 + 3 * 4 + 4);
         assert_eq!(
             perturbation.stall(tolerances.perturbation),
             perturbation::Stall::Never
@@ -2789,12 +2799,19 @@ mod tests_remedies {
         assert_eq!(waiting.search.perturbation_raises, 0);
         assert_eq!(waiting.touched.passes.recomputed, u64::from(limit) * 4);
         assert_eq!(counters.search.perturbation_raises, 1);
-        assert_eq!(counters.touched.passes.recomputed, per_pivot_reads + 3 + 4);
+        // The spread reads 3 structurals and writes 4 entries for each of the 3 it perturbs.
+        assert_eq!(
+            counters.touched.passes.recomputed,
+            per_pivot_reads + 3 + 3 * 4 + 4
+        );
 
         // Once raised, further pivots neither raise again nor read the working objective.
         assert_eq!(watch(&mut counters), None);
         assert_eq!(counters.search.perturbation_raises, 1);
-        assert_eq!(counters.touched.passes.recomputed, per_pivot_reads + 3 + 4);
+        assert_eq!(
+            counters.touched.passes.recomputed,
+            per_pivot_reads + 3 + 3 * 4 + 4
+        );
         assert_eq!(
             objective.stall(tolerances.perturbation),
             perturbation::Stall::Never

@@ -225,8 +225,9 @@ pub fn sweep_in_place(
     inc.is_all_satisfied()
 }
 
-pub(crate) struct IntervalSweepSuiteOpts {
+pub(crate) struct IntervalSweepSuiteOpts<'a> {
     pub(crate) cfg: IntervalSweepConfig,
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) active_slot: usize,
 }
 
@@ -247,6 +248,7 @@ pub fn run_interval_sweep(
         lp_policy,
         IntervalSweepSuiteOpts {
             cfg,
+            shared_model: None,
             active_slot: 0,
         },
         cancel,
@@ -259,7 +261,7 @@ pub(crate) fn run_interval_sweep_in_suite(
     st_opt: Option<&structure::Structure>,
     relaxation: Option<&space::Relaxed>,
     lp_policy: &policy::LpBridgePolicy,
-    opts: IntervalSweepSuiteOpts,
+    opts: IntervalSweepSuiteOpts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -287,9 +289,20 @@ pub(crate) fn run_interval_sweep_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
-    let km_arc = Arc::new(km.clone());
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, None),
+    ) {
+        return Ok(None);
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let mut prop = propagation::Propagation::new(km_arc);
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let mut base_trail = trail::Trail::from_model(km);
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, None),
+    );
     let level_id = km
         .levels()
         .get(opts.active_slot)

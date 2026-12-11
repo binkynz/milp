@@ -59,6 +59,7 @@ pub fn spawn_branch_children(
         &ctx,
         parent_basis,
         allocator,
+        clock,
     );
     let up_child = build_child(
         parent,
@@ -67,10 +68,7 @@ pub fn spawn_branch_children(
         &ctx,
         parent_basis,
         allocator,
-    );
-    clock.record(
-        clock::CounterFamily::Node,
-        SPAWN_NODE_OP_WEIGHT.saturating_mul(2),
+        clock,
     );
 
     match ctx.plunge_dir {
@@ -103,15 +101,19 @@ pub fn fallback_branch_children(
     allocator: &mut store::NodeAllocator,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<store::StoredNode>> {
+    let mut scanned = 0_u64;
+    let mut found = None;
     for (col_id, _) in req.prob.columns().iter() {
-        if let Some(children) =
-            split_column_children(col_id, req, parent, parent_basis, allocator, clock)
-        {
-            return Some(children);
+        scanned = scanned.saturating_add(1);
+        found = split_column_children(col_id, req, parent, parent_basis, allocator, clock);
+        if found.is_some() {
+            break;
         }
     }
+    // Every column visited by the first-open-integer sweep is a scanned element.
+    clock.record(clock::CounterFamily::Scan, scanned);
 
-    None
+    found
 }
 
 /// Spawns midpoint or around-primal branching children for `col_id` if it is an unfixed integer
@@ -169,11 +171,23 @@ pub fn split_column_children(
         steering: None,
         plunge_dir: branch::BranchDirection::Down,
     };
-    let d = build_child(parent, &down_step, col_id, &ctx, parent_basis, allocator);
-    let u = build_child(parent, &up_step, col_id, &ctx, parent_basis, allocator);
-    clock.record(
-        clock::CounterFamily::Node,
-        SPAWN_NODE_OP_WEIGHT.saturating_mul(2),
+    let d = build_child(
+        parent,
+        &down_step,
+        col_id,
+        &ctx,
+        parent_basis,
+        allocator,
+        clock,
+    );
+    let u = build_child(
+        parent,
+        &up_step,
+        col_id,
+        &ctx,
+        parent_basis,
+        allocator,
+        clock,
     );
 
     Some(vec![d, u])
@@ -217,7 +231,9 @@ pub fn tie_branch_children(
         return None;
     }
 
+    let mut scanned = 0_u64;
     for entry in req.prob.tie().entries() {
+        scanned = scanned.saturating_add(1);
         let col_id = entry.column();
         let Some(col_def) = req.prob.columns().get(col_id) else {
             continue;
@@ -264,15 +280,30 @@ pub fn tie_branch_children(
             steering: None,
             plunge_dir: branch::BranchDirection::Up,
         };
-        let u = build_child(parent, &up_step, col_id, &ctx, parent_basis, allocator);
-        let d = build_child(parent, &down_step, col_id, &ctx, parent_basis, allocator);
-        clock.record(
-            clock::CounterFamily::Node,
-            SPAWN_NODE_OP_WEIGHT.saturating_mul(2),
+        let u = build_child(
+            parent,
+            &up_step,
+            col_id,
+            &ctx,
+            parent_basis,
+            allocator,
+            clock,
         );
+        let d = build_child(
+            parent,
+            &down_step,
+            col_id,
+            &ctx,
+            parent_basis,
+            allocator,
+            clock,
+        );
+        clock.record(clock::CounterFamily::Scan, scanned);
 
         return Some(vec![u, d]);
     }
+    // Tie entries visited while looking for an open integer coordinate.
+    clock.record(clock::CounterFamily::Scan, scanned);
 
     None
 }
@@ -370,6 +401,7 @@ fn build_child(
     ctx: &SpawnContext<'_>,
     parent_basis: Option<&basis::BasisState>,
     allocator: &mut store::NodeAllocator,
+    clock: &mut clock::DetClock,
 ) -> store::StoredNode {
     let child_id = arm.child_node_id.unwrap_or_else(|| allocator.next_id());
     let child_depth = parent.tree.depth.saturating_add(1);
@@ -389,6 +421,12 @@ fn build_child(
             trail::BoxOrigin::Exact,
         )
         .with_depth(child_depth),
+    );
+    // One fixed node-creation charge plus one op per pending delta copied or appended, so
+    // deep children (long inherited delta lists) pay for the clone they actually perform.
+    clock.record(
+        clock::CounterFamily::Node,
+        SPAWN_NODE_OP_WEIGHT.saturating_add(u64::try_from(deltas.len()).unwrap_or(u64::MAX)),
     );
 
     // Lower bound is strictly conservative: keep parent's proved lower bound unless arm proved tighter.

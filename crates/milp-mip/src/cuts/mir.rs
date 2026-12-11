@@ -383,6 +383,7 @@ impl MirTransformed {
         env: &separate::SeparationEnv<'_>,
         bases: &[separate::BaseInequality],
         divisor: i128,
+        work: &mut u64,
     ) -> Option<cut::Cut> {
         let mut shifted_terms = Vec::with_capacity(self.integers.len());
         let mut upper = self.upper;
@@ -429,7 +430,17 @@ impl MirTransformed {
             }
         }
 
+        // Slack restoration plus the sort-merge canonicalisation of the restored terms, the
+        // premise lists copied into the proof, and one finalisation sweep of the result.
+        *work = work
+            .saturating_add(exact::merge_ops(restored_terms.len()))
+            .saturating_add(
+                u64::try_from(self.row_premises.len().saturating_add(col_premises.len()))
+                    .unwrap_or(u64::MAX),
+            );
         let deriv = exact::Derivation::new(restored_terms, final_upper)?;
+        let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
+        *work = work.saturating_add(finalize_ops);
         let round_mode = if self.slacks.is_empty() {
             cut::RoundMode::IntegerRounded
         } else {
@@ -459,6 +470,9 @@ impl MirTransformed {
         if let Some((repaired_deriv, extra_col_premises)) =
             deriv.relax_tiny_terms(env.relaxation.col_sides, MAX_DYNAMISM)
         {
+            *work = work
+                .saturating_add(exact::merge_ops(repaired_deriv.len()))
+                .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
             let mut repaired_cols = col_premises;
             repaired_cols.extend(extra_col_premises);
             let repaired_proof = cut::CutProof::combined(
@@ -485,6 +499,7 @@ impl MirTransformed {
             }
         }
 
+        *work = work.saturating_add(finalize_ops);
         let cut = separate::finalize_cut_bounded_dynamism_with_fallback(
             &deriv,
             cut::SeparatorSlot::Mir,
@@ -995,7 +1010,7 @@ fn separate_transformed(
     if *work < budget && !env.is_cancelled() {
         *work = work.saturating_add(round_ops);
         if let Some(exact_comp) = transformed.complemented_cols(&flipped_cols)
-            && let Some(cut) = exact_comp.round(env, bases, best_divisor)
+            && let Some(cut) = exact_comp.round(env, bases, best_divisor, work)
         {
             return Some(cut);
         }
@@ -1010,7 +1025,7 @@ fn separate_transformed(
         let mut rescue_only = BTreeSet::new();
         rescue_only.insert(r_term.col);
         if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
-            && let Some(cut) = exact_rescue.round(env, bases, best_divisor)
+            && let Some(cut) = exact_rescue.round(env, bases, best_divisor, work)
         {
             return Some(cut);
         }
@@ -1027,11 +1042,11 @@ fn separate_transformed(
             let mut rescue_only = BTreeSet::new();
             rescue_only.insert(r_term.col);
             if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
-                && let Some(cut) = exact_rescue.round(env, bases, fallback_divisor)
+                && let Some(cut) = exact_rescue.round(env, bases, fallback_divisor, work)
             {
                 return Some(cut);
             }
-        } else if let Some(cut) = transformed.round(env, bases, fallback_divisor) {
+        } else if let Some(cut) = transformed.round(env, bases, fallback_divisor, work) {
             return Some(cut);
         }
     }

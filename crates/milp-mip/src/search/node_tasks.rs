@@ -853,16 +853,12 @@ fn run_deferred_root_pass(
     let (relaxed, dual_bound_f64) = resolve_tree_heur_relaxation(view, slot, &node_ctx);
     let comp_headroom = tree_comp_headroom(view, budget_sub_ticks);
     let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
-    let frame_cap = view
-        .mip_policy
-        .execution
-        .work_limit
-        .map(|lim| {
-            lim.sub_ticks()
-                .saturating_sub(view.level_sub_ticks_at_epoch_start)
-        })
-        .map_or(unclipped, |rem| unclipped.min(rem));
-    if frame_cap == 0 {
+    // The remaining work limit is a stop cap only; the rules plan against `unclipped`.
+    let stop_cap = view.mip_policy.execution.work_limit.map(|lim| {
+        lim.sub_ticks()
+            .saturating_sub(view.level_sub_ticks_at_epoch_start)
+    });
+    if unclipped == 0 || stop_cap == Some(0) {
         out.ledger.mark_deferred_root_fired();
         out.ledger.record(heur::LedgerDelta::new(
             policy::HeuristicSlot::GLOBAL,
@@ -875,7 +871,11 @@ fn run_deferred_root_pass(
 
     let ledger_before = slot.heur_suite.ledger;
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
-    let mut h_frame = slot.state.runtime.clock.push_frame_sub_ticks(frame_cap);
+    let mut h_frame = slot
+        .state
+        .runtime
+        .clock
+        .push_bounded_frame_sub_ticks(unclipped, stop_cap);
     let req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: &view.ctx.problems.kernel_model,

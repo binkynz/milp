@@ -462,6 +462,12 @@ impl Model {
         self.cardinalities.len()
     }
 
+    /// Nonzeros stored in linear rows only.
+    #[must_use]
+    pub fn linear_nnz(&self) -> usize {
+        self.linear_terms.len()
+    }
+
     /// Total nonzeros across linear rows, indicator payloads, and cardinalities.
     #[must_use]
     pub fn total_nnz(&self) -> usize {

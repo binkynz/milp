@@ -162,6 +162,37 @@ impl State {
         self.moved.lose();
     }
 
+    // The entries a full copy of the iterate writes, as a hold takes one: every part's arrays,
+    // counted from their lengths.
+    pub(crate) fn footprint(&self) -> u64 {
+        [
+            self.domain.footprint(),
+            self.partition.footprint(),
+            self.nonbasic.footprint(),
+            self.primal.footprint(),
+            self.price.footprint(),
+            self.costs.footprint(),
+            self.moved.footprint(),
+            self.rows.footprint(),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    // The entries `resume` from `held` writes: the parts it copies, as long as the held ones.
+    pub(crate) fn resumed_footprint(&self, held: &State) -> u64 {
+        [
+            held.partition.footprint(),
+            held.nonbasic.footprint(),
+            held.primal.footprint(),
+            held.price.footprint(),
+            self.costs.resumed_footprint(&held.costs),
+            held.moved.footprint(),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
     // Back to a held iterate, into the buffers already here. The trail stands where it stood at
     // the hold, so the boxes and the active objective are the held ones and are not copied.
     pub(crate) fn resume(&mut self, held: &State) -> Result<(), session::InvariantError> {

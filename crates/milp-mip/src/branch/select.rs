@@ -290,14 +290,32 @@ impl ReliabilitySelector {
             })
             .collect();
         ranked_unreliable.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.col.cmp(&b.0.col)));
+        // Eligibility sweep (priority filter, collect, col sort) touches every input candidate;
+        // the reliability pass looks up and scores every eligible candidate, mirroring the
+        // per-candidate node charge of `select_branch`.
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(input.candidates.len()).unwrap_or(u64::MAX),
+        );
+        clock.record(
+            clock::CounterFamily::Node,
+            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
+        );
 
-        let total_integer_cols = self.total_integer_cols.unwrap_or_else(|| {
-            lp.lowered()
-                .col_integrality
-                .iter()
-                .filter(|&&k| k == column::Integrality::Integer)
-                .count()
-        });
+        let total_integer_cols = match self.total_integer_cols {
+            Some(count) => count,
+            None => {
+                let integrality = &lp.lowered().col_integrality;
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(integrality.len()).unwrap_or(u64::MAX),
+                );
+                integrality
+                    .iter()
+                    .filter(|&&k| k == column::Integrality::Integer)
+                    .count()
+            }
+        };
         let budget = compute_sb_budget_with_context(
             &input,
             SbBudgetContext {
@@ -548,6 +566,12 @@ impl ReliabilitySelector {
                 }
             })
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.col.cmp(&a.0.col)));
+        // Final selection pass: one open-bound check plus a probe lookup or pseudocost score
+        // per eligible candidate.
+        clock.record(
+            clock::CounterFamily::Node,
+            u64::try_from(eligible.len()).unwrap_or(u64::MAX),
+        );
 
         let Some((selected, score_f64, score_origin, selected_probe)) = best else {
             return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));

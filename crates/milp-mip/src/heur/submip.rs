@@ -403,9 +403,16 @@ fn build_sub_model(
     let mut b = problem::builder::Builder::new();
     let mut old_to_new: Vec<Option<problem::column::Id>> = vec![None; total_cols];
     let mut new_to_old: Vec<usize> = Vec::new();
+    // Dense setup: the fixed table, the lower/upper bound collects, the crossing and
+    // fixed-value sweep, and the old-to-new map (one op per entry each), plus one op per
+    // tightened bound and per fixed integer applied.
+    let dense_setup_ops = base_cols
+        .saturating_add(total_cols.saturating_mul(4))
+        .saturating_add(spec.tightened_bounds.len())
+        .saturating_add(spec.fixed_integers.len());
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(total_cols.div_ceil(16).max(1)).unwrap_or(1),
+        u64::try_from(dense_setup_ops.max(1)).unwrap_or(u64::MAX),
     );
 
     for (c, col_spec) in km.columns().iter().enumerate() {
@@ -455,17 +462,24 @@ fn build_sub_model(
     if new_to_old.is_empty() {
         return Ok(None);
     }
+    // Each emitted column is one builder column definition (problem formation).
+    frame.record(
+        clock::CounterFamily::Setup,
+        u64::try_from(new_to_old.len()).unwrap_or(u64::MAX),
+    );
 
     let mut tag_counter: u32 = 0;
+    let mut emitted_terms = 0_usize;
 
     for (r, row) in km.linear_rows().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
         let raw_terms = km.linear_terms(r);
+        // One op per source term for the shift/map pass and the activity classification.
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(raw_terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            u64::try_from(raw_terms.len().max(1)).unwrap_or(u64::MAX),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             raw_terms.iter().map(|t| (t.column.slot(), t.coeff)),
@@ -488,9 +502,12 @@ fn build_sub_model(
         }
         let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
         tag_counter = tag_counter.saturating_add(1);
+        emitted_terms = emitted_terms.saturating_add(mapped.len());
         if b.add_linear_domain(mapped, shifted, origin).is_err() {
             return Ok(None);
         }
+        // Each emitted row is one builder constraint (canonical sum, activity, push).
+        frame.record(clock::CounterFamily::Setup, 1);
     }
 
     for extra in &spec.extra_rows {
@@ -499,7 +516,7 @@ fn build_sub_model(
         }
         frame.record(
             clock::CounterFamily::Scan,
-            u64::try_from(extra.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            u64::try_from(extra.terms.len().max(1)).unwrap_or(u64::MAX),
         );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             extra.terms.iter().map(|&(c, w)| (c.slot(), w)),
@@ -522,20 +539,24 @@ fn build_sub_model(
         }
         let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
         tag_counter = tag_counter.saturating_add(1);
+        emitted_terms = emitted_terms.saturating_add(mapped.len());
         if b.add_linear_domain(mapped, shifted, origin).is_err() {
             return Ok(None);
         }
+        // Each emitted row is one builder constraint (canonical sum, activity, push).
+        frame.record(clock::CounterFamily::Setup, 1);
     }
 
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.indicators().len().div_ceil(16).max(1)).unwrap_or(1),
-    );
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
         let payload = km.indicator_terms(ind_slot);
+        // One op per payload term plus the literal.
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(payload.len().saturating_add(1)).unwrap_or(u64::MAX),
+        );
         let Some((mapped, shifted)) = shift_linear_terms_and_range(
             payload.iter().map(|t| (t.column.slot(), t.coeff)),
             ind.range,
@@ -566,29 +587,35 @@ fn build_sub_model(
                         RowActivityStatus::Redundant => continue,
                         RowActivityStatus::Active => {}
                     }
+                    emitted_terms = emitted_terms.saturating_add(mapped.len());
                     if b.add_linear_domain(mapped, shifted, origin).is_err() {
                         return Ok(None);
                     }
+                    frame.record(clock::CounterFamily::Setup, 1);
                 }
             }
         } else if let Some(new_lit) = old_to_new.get(ind.literal.slot()).copied().flatten()
             && !mapped.is_empty()
-            && b.add_indicator_domain(new_lit, ind.active_on, ind.mode, mapped, shifted, origin)
-                .is_err()
         {
-            return Ok(None);
+            emitted_terms = emitted_terms.saturating_add(mapped.len().saturating_add(1));
+            if b.add_indicator_domain(new_lit, ind.active_on, ind.mode, mapped, shifted, origin)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            frame.record(clock::CounterFamily::Setup, 1);
         }
     }
 
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(km.cardinalities().len().div_ceil(16).max(1)).unwrap_or(1),
-    );
     for (card_slot, card) in km.cardinalities().iter().enumerate() {
         if frame.is_expired() {
             return Ok(None);
         }
         let members = km.cardinality_columns(card_slot);
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(members.len().max(1)).unwrap_or(u64::MAX),
+        );
         let mut fixed_ones: u32 = 0;
         let mut open_cols = Vec::new();
         for col_id in members {
@@ -632,11 +659,13 @@ fn build_sub_model(
         }
         let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(tag_counter));
         tag_counter = tag_counter.saturating_add(1);
+        emitted_terms = emitted_terms.saturating_add(open_cols.len());
         if b.add_cardinality(open_cols, card.sense, rem_rhs, origin)
             .is_err()
         {
             return Ok(None);
         }
+        frame.record(clock::CounterFamily::Setup, 1);
     }
 
     let obj_terms: Vec<(problem::column::Id, i64)> = if let Some(ref ovr) = spec.override_objective
@@ -688,6 +717,22 @@ fn build_sub_model(
         .columns()
         .iter()
         .any(|(_, col)| col.integrality() != problem::column::Integrality::Integer);
+    // Objective remap (one op per source objective term), the builder finalize over every
+    // emitted nonzero and column, and the continuous-column sweep.
+    let obj_source_terms = spec
+        .override_objective
+        .as_ref()
+        .map_or_else(|| km.level_terms(spec.active_slot).len(), Vec::len);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            obj_source_terms
+                .saturating_add(emitted_terms)
+                .saturating_add(new_to_old.len().saturating_mul(2))
+                .max(1),
+        )
+        .unwrap_or(u64::MAX),
+    );
 
     Ok(Some(ProjectedSubModel {
         sub_prob: prob,
@@ -697,7 +742,8 @@ fn build_sub_model(
     }))
 }
 
-fn problem_total_nnz(prob: &problem::Problem) -> usize {
+/// Returns `(nonzeros, constraints visited)` of `prob`.
+fn problem_total_nnz(prob: &problem::Problem) -> (usize, usize) {
     prob.constraints()
         .iter()
         .map(|(_, c)| match c.kind() {
@@ -708,7 +754,9 @@ fn problem_total_nnz(prob: &problem::Problem) -> usize {
             problem::constraint::ConstraintKind::Cardinality(card) => card.columns().len(),
             _ => 0,
         })
-        .sum()
+        .fold((0_usize, 0_usize), |(nnz, rows), len| {
+            (nnz.saturating_add(len), rows.saturating_add(1))
+        })
 }
 
 fn open_sub_lp_session(
@@ -811,7 +859,11 @@ pub(crate) fn run_submip_with_extras(
         return Ok(SubMipOutcome::default());
     }
 
-    let sub_nnz = problem_total_nnz(&proj.sub_prob);
+    let (sub_nnz, sub_rows) = problem_total_nnz(&proj.sub_prob);
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(sub_rows.max(1)).unwrap_or(u64::MAX),
+    );
     let presolve_cap = submip_presolve_cap_sub_ticks(total_cap_sub_ticks, sub_nnz);
     let sub_presolve_pol = policy::PresolvePolicy {
         enabled: policy::Switch::On,
@@ -877,6 +929,11 @@ pub(crate) fn run_submip_with_extras(
         }
     };
 
+    // Kernel model formation sweeps every column, row, and stored nonzero once.
+    frame.record(
+        clock::CounterFamily::Scan,
+        verify::model_clone_ops(&presolved_km),
+    );
     if frame.is_expired() {
         let _ = frame.finish();
         return Ok(SubMipOutcome::default());
@@ -924,9 +981,22 @@ pub(crate) fn run_submip_with_extras(
         .first()
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
+    if !verify::setup_fits_frame(
+        frame.clock_mut(),
+        propagation::Propagation::setup_ops_for(&presolved_km)
+            .saturating_add(verify::trail_setup_ops(&presolved_km, None)),
+    ) {
+        let _ = frame.finish();
+        return Ok(SubMipOutcome::default());
+    }
     let presolved_km = Arc::new(presolved_km);
     let mut prop = propagation::Propagation::new(Arc::clone(&presolved_km));
+    frame.record(clock::CounterFamily::Scan, prop.setup_ops());
     let mut root_trail = trail::Trail::from_model(&presolved_km);
+    frame.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(&presolved_km, None),
+    );
     let root_prop_cap = clock::DetClock::work_units_to_sub_ticks(2_048);
     let root_prop_out = {
         let mut rframe = frame.clock_mut().push_frame_sub_ticks(root_prop_cap);
@@ -959,6 +1029,11 @@ pub(crate) fn run_submip_with_extras(
             ..SubMipOutcome::default()
         });
     };
+    // Lowering plus the LP session build sweep every column, row, and nonzero once.
+    frame.record(
+        clock::CounterFamily::Scan,
+        verify::model_clone_ops(&presolved_km),
+    );
     if let Some(warm) = extras.warm_basis {
         adapt_warm_basis_onto_sub_lp(
             &presolved_km,
@@ -987,12 +1062,12 @@ pub(crate) fn run_submip_with_extras(
         .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
         .with_cutoff(lp_cutoff);
 
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(sub_ncols.div_ceil(8).max(1)).unwrap_or(1),
-    );
     let sub_obj = verify::objective_coeffs_f64(&presolved_km);
     let sub_obj_i64 = verify::objective_coeffs_i64(&presolved_km);
+    frame.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(&presolved_km, 0).saturating_mul(2),
+    );
 
     let mut next_seq = 1_u64;
     let mut plunge_node = Some(SubNode {
@@ -1428,12 +1503,17 @@ fn adapt_warm_basis_onto_sub_lp(
     let mut statuses = vec![simplex_basis::Status::Basic; total];
     let mut default_col = vec![simplex_basis::Status::Lower; ncols];
     let mut fixed_col = vec![false; ncols];
+    // Three dense status tables.
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(total.saturating_add(ncols.saturating_mul(2))).unwrap_or(u64::MAX),
+    );
 
     let mut scan_ops = 0_u64;
     for (sc, col_spec) in presolved_km.columns().iter().enumerate() {
         scan_ops += 1;
         if scan_ops.is_multiple_of(64) {
-            frame.record(clock::CounterFamily::Scan, 4);
+            frame.record(clock::CounterFamily::Scan, 64);
             scan_ops = 0;
             if frame.is_expired() {
                 return;
@@ -1482,7 +1562,7 @@ fn adapt_warm_basis_onto_sub_lp(
             *entry = mapped_status;
         }
     }
-    let rem_scan = scan_ops.div_ceil(16);
+    let rem_scan = scan_ops;
     if rem_scan > 0 {
         frame.record(clock::CounterFamily::Scan, rem_scan);
     }
@@ -1905,7 +1985,7 @@ fn count_fractional_integers(
     for (sc, cs) in km.columns().iter().enumerate() {
         scan_ops += 1;
         if scan_ops.is_multiple_of(64) {
-            frame.record(clock::CounterFamily::Scan, 4);
+            frame.record(clock::CounterFamily::Scan, 64);
             scan_ops = 0;
             if frame.is_expired() {
                 break;
@@ -1920,7 +2000,7 @@ fn count_fractional_integers(
             frac_int = frac_int.saturating_add(1);
         }
     }
-    let rem = scan_ops.div_ceil(16);
+    let rem = scan_ops;
     if rem > 0 {
         frame.record(clock::CounterFamily::Scan, rem);
     }
@@ -1956,9 +2036,10 @@ fn try_node_leaf_candidate(
         return Ok((None, None, false));
     }
 
+    // One op per column for the continuous-column test and the value collect.
     frame.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ctx.presolved_km.num_cols().div_ceil(16).max(1)).unwrap_or(1),
+        u64::try_from(ctx.presolved_km.num_cols().max(1)).unwrap_or(u64::MAX),
     );
     let has_continuous = verify::has_continuous_columns(ctx.presolved_km);
     let mut sub_vals: Vec<i64> = ctx
@@ -2163,7 +2244,7 @@ fn pick_submip_branch(
     for (c, spec) in ctx.sub_km.columns().iter().enumerate() {
         scan_ops += 1;
         if scan_ops.is_multiple_of(64) {
-            frame.record(clock::CounterFamily::Scan, 4);
+            frame.record(clock::CounterFamily::Scan, 64);
             scan_ops = 0;
             if frame.is_expired() {
                 break;
@@ -2204,7 +2285,7 @@ fn pick_submip_branch(
             d_up_prior,
         });
     }
-    let rem_scan = scan_ops.div_ceil(16);
+    let rem_scan = scan_ops;
     if rem_scan > 0 {
         frame.record(clock::CounterFamily::Scan, rem_scan);
     }
@@ -2212,6 +2293,14 @@ fn pick_submip_branch(
     if ranked.is_empty() {
         return (BranchPickDecision::None, 0);
     }
+    // One op per scored candidate plus `len * ceil(log2 len)` comparisons for the sort below.
+    let ranked_len = u64::try_from(ranked.len()).unwrap_or(u64::MAX);
+    frame.record(
+        clock::CounterFamily::Scan,
+        ranked_len.saturating_mul(
+            1_u64.saturating_add(u64::from(usize::BITS - ranked.len().leading_zeros())),
+        ),
+    );
 
     let probe_work = submip_sb_probe_budget(ctx.sub_lp_cost_sub_ticks, ctx.lp_req.work);
     let insufficient_sb_headroom = ctx
@@ -2471,7 +2560,7 @@ fn fallback_center_primal(
     for (slot, cs) in km.columns().iter().enumerate() {
         scan_ops += 1;
         if scan_ops.is_multiple_of(64) {
-            frame.record(clock::CounterFamily::Scan, 4);
+            frame.record(clock::CounterFamily::Scan, 64);
             scan_ops = 0;
             if frame.is_expired() {
                 break;
@@ -2486,7 +2575,7 @@ fn fallback_center_primal(
             *dst = box_center_f64(&cbox);
         }
     }
-    let rem = scan_ops.div_ceil(16);
+    let rem = scan_ops;
     if rem > 0 {
         frame.record(clock::CounterFamily::Scan, rem);
     }
@@ -2506,7 +2595,7 @@ fn pick_unfixed_integer_fallback(
     for (c, spec) in sub_km.columns().iter().enumerate() {
         scan_ops += 1;
         if scan_ops.is_multiple_of(64) {
-            frame.record(clock::CounterFamily::Scan, 4);
+            frame.record(clock::CounterFamily::Scan, 64);
             scan_ops = 0;
             if frame.is_expired() {
                 break;
@@ -2546,7 +2635,7 @@ fn pick_unfixed_integer_fallback(
             best = Some((prior, c, fl, ce));
         }
     }
-    let rem = scan_ops.div_ceil(16);
+    let rem = scan_ops;
     if rem > 0 {
         frame.record(clock::CounterFamily::Scan, rem);
     }
@@ -3028,7 +3117,11 @@ mod tests {
         let _ = frame.finish();
         assert!(skipped.is_none());
         assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0);
-        assert_eq!(clk.family_count(clock::CounterFamily::Scan), 1);
+        // One Scan op per presolved column swept for the leaf.
+        assert_eq!(
+            clk.family_count(clock::CounterFamily::Scan),
+            u64::try_from(km.num_cols()).unwrap_or(u64::MAX)
+        );
 
         let allow_frac_ctx = super::LeafRecoveryContext {
             fractional_mode: super::LeafFractionalMode::AllowFractional,

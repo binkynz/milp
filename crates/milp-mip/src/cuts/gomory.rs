@@ -200,6 +200,8 @@ pub fn separate_session(
                         }
                         _ => continue,
                     };
+                    // Copy, integrality sweep, gcd fold, and activity sum each touch every term.
+                    work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(u64::MAX));
                     if terms.is_empty()
                         || !terms.iter().all(|&(c, _)| {
                             env.model.problem.columns().get(c).is_some_and(|col| {
@@ -318,6 +320,15 @@ pub fn separate_session(
         limits,
     };
 
+    // Level-scoped Gomory cuts read the model's own column boxes; build that view once per pass
+    // (one sweep over the columns) instead of once per rounding trial.
+    let level_sides = if inv_rows.is_empty() {
+        None
+    } else {
+        level_bound_sides(env, &mut work)
+    };
+    let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
+
     let mut cuts = Vec::new();
     for (cand, raw_rho) in inv_rows {
         if env.is_cancelled() {
@@ -326,7 +337,7 @@ pub fn separate_session(
         if work >= env.control.budget && !cuts.is_empty() {
             break;
         }
-        if let Some(c) = derive_gmi_cut(&ctx, cand, &raw_rho, &mut work) {
+        if let Some(c) = derive_gmi_cut(&ctx, cand, &raw_rho, bound_sides, &mut work) {
             cuts.push(c);
         }
         if work >= env.control.budget {
@@ -386,6 +397,8 @@ pub fn separate_explicit_row(
         limits,
     };
     let mut work = 0_u64;
+    let level_sides = level_bound_sides(env, &mut work);
+    let bound_sides = level_sides.as_deref().unwrap_or(env.relaxation.col_sides);
     derive_gmi_cut(
         &ctx,
         CandidateRow {
@@ -394,7 +407,29 @@ pub fn separate_explicit_row(
             score: 1.0,
         },
         raw_rho,
+        bound_sides,
         &mut work,
+    )
+}
+
+// Model column boxes for level-scoped Gomory cuts outside the global root scope, or `None` when
+// the relaxation's own column sides apply. Charges one op per 8 columns swept, the same rate as
+// the tableau header scan.
+fn level_bound_sides(
+    env: &separate::SeparationEnv<'_>,
+    work: &mut u64,
+) -> Option<Vec<exact::BoundSides>> {
+    let level_scoped = env.control.settings.gomory.scope == settings::GomoryScope::Level
+        && (env.scope.validity.region() != validity::Region::Global || env.scope.lineage.is_some());
+    if !level_scoped {
+        return None;
+    }
+    let cols = env.model.problem.columns();
+    *work = work.saturating_add(u64::try_from(cols.len().div_ceil(8)).unwrap_or(u64::MAX));
+    Some(
+        cols.iter()
+            .map(|(_, col)| exact::BoundSides::from_column(col))
+            .collect(),
     )
 }
 
@@ -402,6 +437,7 @@ fn derive_gmi_cut(
     ctx: &gomory_tableau::GomoryContext<'_>,
     cand: CandidateRow,
     raw_rho: &[(gomory_tableau::TableauRowOrigin, f64)],
+    bound_sides: &[exact::BoundSides],
     work: &mut u64,
 ) -> Option<cut::Cut> {
     let cfg = ctx.env.control.settings.gomory;
@@ -486,8 +522,12 @@ fn derive_gmi_cut(
         ctx.env.scope.lineage
     };
 
+    let mut merged_inputs = 0_usize;
     for &(origin, mult) in &multipliers {
         let info = gomory_tableau::read_row_activity(ctx, origin)?;
+        merged_inputs = merged_inputs
+            .saturating_add(info.terms.len())
+            .saturating_add(1);
         joined_validity =
             separate::join_validity(joined_validity, info.validity, effective_lineage)?;
         *work = work.saturating_add(u64::try_from(info.terms.len()).unwrap_or(0));
@@ -508,6 +548,8 @@ fn derive_gmi_cut(
         *entry = entry.checked_sub(m128.checked_mul(i128::from(info.divisor))?)?;
         activities.insert(origin, info);
     }
+    // Every row term and slack went through an ordered-map insert into `terms`.
+    *work = work.saturating_add(exact::merge_ops(merged_inputs));
     terms.retain(|_, v| *v != 0);
 
     let own_coeff = terms.get(&cand.var).copied().unwrap_or(0);
@@ -531,6 +573,16 @@ fn derive_gmi_cut(
     let mut vub_slacks: Vec<VubSlackTerm> = Vec::new();
     let mut upper = 0_i128;
 
+    let shift_ops = terms
+        .keys()
+        .map(|var| match var {
+            gomory_tableau::TableauVar::ProblemRow(cid) => activities
+                .get(&gomory_tableau::TableauRowOrigin::Problem(*cid))
+                .map_or(0, |a| a.terms.len()),
+            gomory_tableau::TableauVar::Column(_) | gomory_tableau::TableauVar::CutRow(_) => 0,
+        })
+        .fold(terms.len(), usize::saturating_add);
+    *work = work.saturating_add(u64::try_from(shift_ops).unwrap_or(u64::MAX));
     for (&var, &coeff) in &terms {
         let signed_coeff = coeff.checked_mul(sign)?;
         match gomory_tableau::determine_var_shift(
@@ -605,6 +657,10 @@ fn derive_gmi_cut(
         let Some(mut rhs) = rounding.rhs() else {
             continue;
         };
+        // The trial rounds every shifted term and every VUB slack once.
+        *work = work.saturating_add(
+            u64::try_from(shifted_terms.len().saturating_add(vub_slacks.len())).unwrap_or(u64::MAX),
+        );
         let mut x_terms: Vec<(column::Id, i128)> = Vec::new();
         let mut col_premises: Vec<(cut::ColumnPremise, i128)> = Vec::new();
         let mut local_row_premises = Vec::with_capacity(multipliers.len());
@@ -820,9 +876,21 @@ fn derive_gmi_cut(
             continue;
         }
 
+        // Slack-row expansion plus the sort-merge canonicalisation, and the premise lists that
+        // are built here and copied into the proof.
+        *work = work
+            .saturating_add(exact::merge_ops(x_terms.len()))
+            .saturating_add(
+                u64::try_from(local_row_premises.len().saturating_add(col_premises.len()))
+                    .unwrap_or(u64::MAX),
+            );
         let Some(deriv) = exact::Derivation::new(x_terms, rhs) else {
             continue;
         };
+        // Each finalisation (gcd reduction, integrality check, coefficient conversion, and cut
+        // construction) sweeps the derivation once.
+        let finalize_ops = u64::try_from(deriv.len()).unwrap_or(u64::MAX);
+        *work = work.saturating_add(finalize_ops);
         let proof = cut::CutProof::combined(
             joined_validity,
             cut::CombinedProof::new(
@@ -832,22 +900,6 @@ fn derive_gmi_cut(
                 cut::RoundMode::Exact,
             ),
         );
-        let level_sides: Option<Vec<exact::BoundSides>> = (cfg.scope
-            == settings::GomoryScope::Level
-            && (ctx.env.scope.validity.region() != validity::Region::Global
-                || ctx.env.scope.lineage.is_some()))
-        .then(|| {
-            ctx.env
-                .model
-                .problem
-                .columns()
-                .iter()
-                .map(|(_, col)| exact::BoundSides::from_column(col))
-                .collect()
-        });
-        let bound_sides = level_sides
-            .as_deref()
-            .unwrap_or(ctx.env.relaxation.col_sides);
         let mut cut_opt = deriv.into_cut(
             cut::SeparatorSlot::Gomory,
             ctx.env.model.problem,
@@ -860,6 +912,9 @@ fn derive_gmi_cut(
             && let Some((repaired_deriv, extra_cols)) =
                 deriv.relax_tiny_terms(bound_sides, ctx.limits.max_range)
         {
+            *work = work
+                .saturating_add(exact::merge_ops(repaired_deriv.len()))
+                .saturating_add(u64::try_from(repaired_deriv.len()).unwrap_or(u64::MAX));
             let mut repaired_col_premises = col_premises;
             repaired_col_premises.extend(extra_cols);
             let repaired_proof = cut::CutProof::combined(
@@ -882,6 +937,7 @@ fn derive_gmi_cut(
             .as_ref()
             .is_none_or(|c| c.dynamism().is_none_or(|d| d > ctx.limits.max_range))
         {
+            *work = work.saturating_add(finalize_ops);
             cut_opt = deriv.into_cut_bounded_dynamism(
                 cut::SeparatorSlot::Gomory,
                 ctx.env.model.problem,

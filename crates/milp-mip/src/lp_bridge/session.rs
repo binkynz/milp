@@ -294,6 +294,8 @@ pub struct LpSession {
     last_farkas_ray: Option<FarkasRay>,
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
+    /// Entries basis captures touched since the last solve, recorded on that solve's clock.
+    unrecorded_captures: u64,
 }
 
 impl LpSession {
@@ -319,6 +321,7 @@ impl LpSession {
             last_farkas_ray: None,
             base_row_origins: None,
             restricted_base_rows: false,
+            unrecorded_captures: 0,
         }
     }
 
@@ -413,6 +416,10 @@ impl LpSession {
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
         self.last_farkas_ray = None;
+        let captured = std::mem::take(&mut self.unrecorded_captures);
+        if captured > 0 {
+            clock.record(clock::CounterFamily::Scan, captured);
+        }
         let before_counters = self.simplex.counters();
         let simplex_req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(request.pivots.get()))
@@ -886,10 +893,18 @@ impl LpSession {
     }
 
     /// Captures the current basis and crossover pricing snapshot.
+    ///
+    /// The capture's entries are recorded on the clock of the next [`Self::solve`].
     #[must_use]
     pub fn capture_basis(&mut self, keep_weights: policy::Switch) -> basis::BasisState {
-        let captured = basis::BasisState::capture(&self.simplex, keep_weights)
-            .with_cut_refs(self.active_dynamic_cut_refs());
+        let cut_refs = self.active_dynamic_cut_refs();
+        let cut_ref_count = u64::try_from(cut_refs.len()).unwrap_or(u64::MAX);
+        let captured =
+            basis::BasisState::capture(&self.simplex, keep_weights).with_cut_refs(cut_refs);
+        self.unrecorded_captures = self
+            .unrecorded_captures
+            .saturating_add(capture_entries(&captured))
+            .saturating_add(cut_ref_count);
         self.loaded_basis = Some(captured.clone());
 
         captured
@@ -1742,6 +1757,17 @@ impl LpSession {
 
         (!entries.is_empty()).then_some(FarkasRay { entries })
     }
+}
+
+/// Entries a basis capture touches: one per packed variable status, and for carried weights one
+/// per weight gathered plus the comparisons of sorting them into variable order.
+fn capture_entries(captured: &basis::BasisState) -> u64 {
+    let (statuses, weights) = captured.snapshot.footprint();
+    let weights = u64::from(weights);
+    let compared = weights.saturating_mul(u64::from(u64::BITS - weights.leading_zeros()));
+    u64::from(statuses)
+        .saturating_add(weights)
+        .saturating_add(compared)
 }
 
 fn multiplier_to_rational(mult: bound::Multiplier) -> Option<number::Rational> {

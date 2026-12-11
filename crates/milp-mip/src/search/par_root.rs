@@ -781,17 +781,28 @@ fn run_single_thread_steering_heuristics(
             .unwrap_or(0),
     );
 
-    for (base_cap, rules) in passes {
+    // Every pass except feasibility jump runs rules that first build a root propagator and
+    // trail; that fixed `O(nnz)` setup is added on top of the pass's search budget, once per
+    // rule, so the search effort of a pass is the same on every model size.
+    let setup_sub =
+        search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
+    for (search_cap, rules) in passes {
         if best_incumbent.is_some() {
             break;
         }
+        let setup_rules = rules
+            .iter()
+            .filter(|rule| **rule != heur::ledger::RuleFamily::FeasibilityJump)
+            .count();
+        let base_cap = search_cap.saturating_add(
+            setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
+        );
         let rem_opt = search::remaining_work_sub_ticks(mip_policy, global_clock);
         if rem_opt == Some(0) {
             break;
         }
-        let cap = rem_opt.map_or(base_cap, |rem| rem.min(base_cap));
         let t_h = det_clock.spent_sub_ticks();
-        let mut h_frame = det_clock.push_frame_sub_ticks(cap.max(1));
+        let mut h_frame = det_clock.push_bounded_frame_sub_ticks(base_cap.max(1), rem_opt);
         let req = suite::SuiteStageRequest {
             stage: heur::ExecutionStage::Root,
             model: km,

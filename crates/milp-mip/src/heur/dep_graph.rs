@@ -20,6 +20,7 @@ use crate::{heur, policy};
 
 pub(crate) struct DepGraphSuiteOpts<'a> {
     pub(crate) cfg: DepGraphConfig,
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -362,6 +363,7 @@ pub fn run_dep_graph(
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = DepGraphSuiteOpts {
         cfg,
+        shared_model: None,
         local_boxes: None,
         defer_completion: false,
         active_slot: 0,
@@ -409,11 +411,22 @@ pub(crate) fn run_dep_graph_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
-    let Some(root_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(verify::RuleOutcome::None);
+    }
+    let Some(mut cur_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(verify::RuleOutcome::None);
     };
-    let km_arc = Arc::new(km.clone());
-    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
+    let mut prop = propagation::Propagation::new(km_arc);
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -433,6 +446,20 @@ pub(crate) fn run_dep_graph_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
+    // Propagate the root once; every restart then undoes back to this fixpoint through the
+    // trail and propagator undo logs, paying only for the entries it rolls back instead of a
+    // fresh trail copy and a full column re-sync.
+    match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
+        propagation::PropagateOutcome::Conflict { .. }
+        | propagation::PropagateOutcome::BudgetExpired { .. } => {
+            return Ok(verify::RuleOutcome::None);
+        }
+        propagation::PropagateOutcome::Consistent { .. } => {}
+    }
+    let root_mark = cur_trail.mark();
+    let root_len = cur_trail.len();
+    let root_prop_mark = prop.mark();
+
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let max_passes = cfg.max_restarts.clamp(1, 4);
@@ -442,11 +469,15 @@ pub(crate) fn run_dep_graph_in_suite(
             break;
         }
 
-        let mut cur_trail = root_trail.clone();
-        match prop.propagate(&mut cur_trail, st, level_id, None, clock) {
-            propagation::PropagateOutcome::Conflict { .. }
-            | propagation::PropagateOutcome::BudgetExpired { .. } => break,
-            propagation::PropagateOutcome::Consistent { .. } => {}
+        if restart > 0 {
+            let undone = cur_trail.len().saturating_sub(root_len);
+            cur_trail.rollback_to(root_mark);
+            prop.rollback_to(root_prop_mark, &cur_trail);
+            prop.record_pending_work(clock);
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(undone.max(1)).unwrap_or(u64::MAX),
+            );
         }
 
         let mut cursor = TrailSyncCursor::new(ncols, &graph);
@@ -544,6 +575,7 @@ pub(crate) fn run_dep_graph_in_suite(
             let mut progressed = false;
             for &try_val in &[first_val, second_val] {
                 let mark = cur_trail.mark();
+                let prop_mark = prop.mark();
                 let side = if try_val >= hi {
                     domain::Side::Lower
                 } else {
@@ -562,11 +594,13 @@ pub(crate) fn run_dep_graph_in_suite(
                         }
                         propagation::PropagateOutcome::Conflict { .. } => {
                             cur_trail.rollback_to(mark);
-                            prop.sync_from_trail(&cur_trail);
+                            prop.rollback_to(prop_mark, &cur_trail);
+                            prop.record_pending_work(clock);
                         }
                         propagation::PropagateOutcome::BudgetExpired { .. } => {
                             cur_trail.rollback_to(mark);
-                            prop.sync_from_trail(&cur_trail);
+                            prop.rollback_to(prop_mark, &cur_trail);
+                            prop.record_pending_work(clock);
                             failed = true;
                             break;
                         }
@@ -649,6 +683,7 @@ pub(crate) fn run_dep_graph_in_suite(
 mod tests {
     use milp_core::{clock, problem};
 
+    use crate::heur::verify;
     use crate::kernel::model;
     use crate::policy;
 
@@ -725,6 +760,15 @@ mod tests {
             .expect("clean abort");
         let spent = frame.finish();
         assert!(res.is_none());
-        assert!(spent <= 5_000, "tight budget abort overspent: {spent}");
+        // The fixed model copy, propagator, and trail setup cannot fit a 5-sub-tick frame, so
+        // the rule declines before paying for it instead of overshooting the deadline.
+        let setup_ops = verify::propagation_setup_ops(&km, None, None);
+        assert!(
+            clock::FamilyWeights::default().charge_for(clock::CounterFamily::Scan, setup_ops) > 5
+        );
+        assert!(
+            spent <= 5_000,
+            "tight budget abort overspent: {spent} (setup {setup_ops} ops must be declined)"
+        );
     }
 }

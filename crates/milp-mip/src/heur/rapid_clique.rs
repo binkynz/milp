@@ -20,6 +20,7 @@ use crate::{heur, policy};
 
 pub(crate) struct RapidCliqueSuiteOpts<'a> {
     pub(crate) cfg: RapidCliqueConfig,
+    pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
@@ -591,6 +592,15 @@ impl ClauseTracker {
         let mut ops = 0_usize;
 
         while let Some((c, v)) = queue.pop() {
+            // Charge the cascade as it grows so a long chain of forced literals observes
+            // the frame deadline instead of paying for the whole chain after the fact.
+            if ops >= CASCADE_CHARGE_CHUNK {
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(ops.div_ceil(8)).unwrap_or(u64::MAX),
+                );
+                ops = 0;
+            }
             if frame.is_expired() {
                 frame.record(
                     clock::CounterFamily::Polish,
@@ -975,13 +985,26 @@ impl ClauseTracker {
         true
     }
 
+    /// Pops stale heap entries until an open clause that needs a branch surfaces.
+    ///
+    /// Every pop is one Polish operation. Pops are recorded in chunks of
+    /// [`POP_CHARGE_CHUNK`] before each expiry check, so a drain through a long
+    /// run of stale entries stops at the frame deadline instead of charging the
+    /// whole drain after the fact.
     fn next_open_clause(&mut self, frame: &mut clock::ClockFrame<'_>) -> Option<usize> {
         let mut chosen = None;
-        let mut pops = 0_usize;
-        while let Some(Reverse((expected_prio, tie, cid))) = self.open_heap.pop() {
+        let mut pops = 0_u64;
+        loop {
+            if pops >= POP_CHARGE_CHUNK {
+                frame.record(clock::CounterFamily::Polish, pops);
+                pops = 0;
+            }
             if frame.is_expired() {
                 break;
             }
+            let Some(Reverse((expected_prio, tie, cid))) = self.open_heap.pop() else {
+                break;
+            };
             pops = pops.saturating_add(1);
             let Some(cl) = self.clauses.get(cid) else {
                 continue;
@@ -1003,10 +1026,17 @@ impl ClauseTracker {
             break;
         }
         if chosen.is_none() {
-            while let Some(Reverse((expected_prio, _, cid))) = self.covered_heap.pop() {
+            loop {
+                if pops >= POP_CHARGE_CHUNK {
+                    frame.record(clock::CounterFamily::Polish, pops);
+                    pops = 0;
+                }
                 if frame.is_expired() {
                     break;
                 }
+                let Some(Reverse((expected_prio, _, cid))) = self.covered_heap.pop() else {
+                    break;
+                };
                 pops = pops.saturating_add(1);
                 let Some(cl) = self.clauses.get(cid) else {
                     continue;
@@ -1019,15 +1049,19 @@ impl ClauseTracker {
             }
         }
         if pops > 0 {
-            frame.record(
-                clock::CounterFamily::Polish,
-                u64::try_from(pops.div_ceil(8).max(1)).unwrap_or(1),
-            );
+            frame.record(clock::CounterFamily::Polish, pops);
         }
 
         chosen
     }
 }
+
+/// Heap pops charged at once by [`ClauseTracker::next_open_clause`] between frame expiry checks.
+const POP_CHARGE_CHUNK: u64 = 256;
+
+/// Clause-literal operations charged at once by [`ClauseTracker::assign_and_propagate`]
+/// between frame expiry checks.
+const CASCADE_CHARGE_CHUNK: usize = 2_048;
 
 fn extract_unit_binary_clause(
     cols: &[model::ColumnSpec],
@@ -1099,6 +1133,7 @@ pub fn run_rapid_clique(
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = RapidCliqueSuiteOpts {
         cfg,
+        shared_model: None,
         local_boxes: None,
         defer_completion: false,
         active_slot: 0,
@@ -1160,12 +1195,23 @@ pub(crate) fn run_rapid_clique_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
+    if !verify::setup_fits_frame(
+        clock,
+        verify::propagation_setup_ops(km, opts.shared_model, opts.local_boxes),
+    ) {
+        return Ok(verify::RuleOutcome::None);
+    }
     let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(verify::RuleOutcome::None);
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
-    let km_arc = Arc::new(km.clone());
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, base_prop.setup_ops());
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -1233,7 +1279,12 @@ pub(crate) fn run_rapid_clique_in_suite(
             verify::RuleOutcome::Candidate(cand)
         } else {
             let eval_boxes = if solved {
-                cur_trail.boxes().to_vec()
+                let boxes = cur_trail.boxes().to_vec();
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(boxes.len()).unwrap_or(u64::MAX),
+                );
+                boxes
             } else if let Some(snap) = best_partial {
                 snap.boxes
             } else {
@@ -1334,18 +1385,35 @@ struct DfsState<'a> {
     leaf_cand: &'a mut Option<heur::PrimalCandidate>,
 }
 
+impl DfsState<'_> {
+    /// Rolls the DFS trail back to `mark` and tells the partial snapshot how much of the
+    /// trail prefix it shares with the trail survived, so its next refresh stays incremental.
+    fn rollback_trail(&mut self, mark: trail::TrailMark) {
+        self.cur_trail.rollback_to(mark);
+        if let Some(snap) = self.best_partial.as_mut() {
+            snap.note_rollback(self.cur_trail.entries().len());
+        }
+    }
+}
+
 /// Deepest partial assignment seen by the DFS, kept in sync with the trail by
 /// rewriting only the columns that some trail entry has touched.
 ///
 /// A trail column without any entry on the stack always carries its initial
 /// box, because every box change pushes an entry and rollback restores the
-/// recorded endpoints exactly. Two snapshots of the same trail can therefore
-/// differ only on columns named by an entry in either snapshot, which makes a
-/// refresh `O(entries)` instead of `O(ncols)`.
+/// recorded endpoints exactly. Two states of the same trail that share their
+/// first `k` entries can therefore differ only on columns named by an entry
+/// past `k` in either state. The snapshot tracks `shared_prefix`, the shortest
+/// trail length seen since it was last synced (every DFS rollback lowers it),
+/// so a refresh rewrites only the snapshot's own entries past that prefix and
+/// the trail's new ones: `O(entries changed)` rather than `O(entries)` per
+/// refresh, which keeps a monotone descent linear in its depth instead of
+/// quadratic.
 struct PartialSnapshot {
     fixed: usize,
     boxes: Vec<trail::ColBox>,
     touched: Vec<usize>,
+    shared_prefix: usize,
 }
 
 impl PartialSnapshot {
@@ -1354,18 +1422,39 @@ impl PartialSnapshot {
             fixed: cur.entries().len(),
             boxes: cur.boxes().to_vec(),
             touched: cur.entries().iter().map(|e| e.column.slot()).collect(),
+            shared_prefix: cur.entries().len(),
         }
     }
 
-    fn refresh(&mut self, cur: &trail::Trail) {
+    /// Number of box slots written by [`Self::capture`]: every column box plus
+    /// one touched-slot record per trail entry.
+    fn capture_ops(&self) -> u64 {
+        u64::try_from(self.boxes.len().saturating_add(self.touched.len())).unwrap_or(u64::MAX)
+    }
+
+    /// Records that the trail was rolled back to `len` entries since the last sync.
+    fn note_rollback(&mut self, len: usize) {
+        self.shared_prefix = self.shared_prefix.min(len);
+    }
+
+    /// Re-syncs the snapshot with `cur` and returns the number of box slots it
+    /// rewrote: the snapshot's entries past the shared prefix plus the trail's.
+    fn refresh(&mut self, cur: &trail::Trail) -> u64 {
+        let shared = self
+            .shared_prefix
+            .min(self.touched.len())
+            .min(cur.entries().len());
         let cur_boxes = cur.boxes();
-        for &slot in &self.touched {
+        let stale = self.touched.get(shared..).unwrap_or(&[]);
+        let fresh = cur.entries().get(shared..).unwrap_or(&[]);
+        let rewritten = stale.len().saturating_add(fresh.len());
+        for &slot in stale {
             if let (Some(dst), Some(src)) = (self.boxes.get_mut(slot), cur_boxes.get(slot)) {
                 *dst = *src;
             }
         }
-        self.touched.clear();
-        for entry in cur.entries() {
+        self.touched.truncate(shared);
+        for entry in fresh {
             let slot = entry.column.slot();
             if let (Some(dst), Some(src)) = (self.boxes.get_mut(slot), cur_boxes.get(slot)) {
                 *dst = *src;
@@ -1373,6 +1462,8 @@ impl PartialSnapshot {
             self.touched.push(slot);
         }
         self.fixed = cur.entries().len();
+        self.shared_prefix = self.fixed;
+        u64::try_from(rewritten).unwrap_or(u64::MAX)
     }
 }
 
@@ -1419,7 +1510,7 @@ fn try_push_branch(
         return Some((trail_mark, undo_mark, prop_mark));
     }
 
-    state.cur_trail.rollback_to(trail_mark);
+    state.rollback_trail(trail_mark);
     state.prop.rollback_to(prop_mark, state.cur_trail);
     state
         .tracker
@@ -1435,7 +1526,7 @@ fn rollback_frame(
     undo_mark: (usize, usize, usize),
     prop_mark: usize,
 ) {
-    state.cur_trail.rollback_to(trail_mark);
+    state.rollback_trail(trail_mark);
     state.prop.rollback_to(prop_mark, state.cur_trail);
     state
         .tracker
@@ -1461,11 +1552,15 @@ fn dfs_clauses(
             .as_ref()
             .is_none_or(|snap| fixed_here > snap.fixed)
         {
-            if let Some(snap) = state.best_partial.as_mut() {
-                snap.refresh(state.cur_trail);
+            let copied = if let Some(snap) = state.best_partial.as_mut() {
+                snap.refresh(state.cur_trail)
             } else {
-                *state.best_partial = Some(PartialSnapshot::capture(state.cur_trail));
-            }
+                let snap = PartialSnapshot::capture(state.cur_trail);
+                let ops = snap.capture_ops();
+                *state.best_partial = Some(snap);
+                ops
+            };
+            clock.record(clock::CounterFamily::Scan, copied);
         }
 
         let mut descend_pushed = false;
@@ -1520,7 +1615,7 @@ fn dfs_clauses(
             ) {
                 return true;
             }
-            state.cur_trail.rollback_to(leaf_tmark);
+            state.rollback_trail(leaf_tmark);
             state.prop.rollback_to(leaf_pmark, state.cur_trail);
             state
                 .tracker
@@ -1861,6 +1956,27 @@ mod tests {
         model::Model::from_problem(&prob).expect("km")
     }
 
+    /// A monotone descent must refresh only the new entries, so the total refresh work of a
+    /// depth-`n` descent stays linear in `n` across a size ladder (not quadratic).
+    #[test]
+    fn partial_snapshot_refresh_is_exact_and_linear_in_descent_depth() {
+        for triples in [4_usize, 32, 256] {
+            let km = build_sparse_partition_model(triples);
+            let cols: Vec<_> = km.columns().iter().map(|c| c.id).collect();
+            let mut cur = trail::Trail::from_model(&km);
+            let mut snap = super::PartialSnapshot::capture(&cur);
+            let mut descent_ops = 0_u64;
+            for &col in &cols {
+                let lit = trail::Literal::upper(col, 0);
+                assert!(cur.push_decision(lit).is_ok());
+                descent_ops += snap.refresh(&cur);
+                assert_eq!(snap.boxes.as_slice(), cur.boxes());
+            }
+            // One fresh entry per decision: refresh work equals the descent depth.
+            assert_eq!(descent_ops, u64::try_from(cols.len()).unwrap_or(u64::MAX));
+        }
+    }
+
     fn lcg_next(state: &mut u64) -> u64 {
         *state = state
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -1947,6 +2063,7 @@ mod tests {
                     marks.truncate(depth + 1);
                     if let Some(mark) = marks.pop() {
                         cur.rollback_to(mark);
+                        snap.note_rollback(cur.entries().len());
                     }
                 } else {
                     let pick = usize::try_from(lcg_next(&mut rng)).unwrap_or(0) % ids.len();
@@ -1963,6 +2080,7 @@ mod tests {
                         marks.push(mark);
                     } else {
                         cur.rollback_to(mark);
+                        snap.note_rollback(cur.entries().len());
                     }
                 }
                 let fixed_here = cur.entries().len();

@@ -57,6 +57,14 @@ impl Basis {
     }
 
     // Back to a held basis, into the buffers already here; the work vectors are scratch.
+    // The entries `resume` copies from a basis like this one, and a hold copies with the rest: the
+    // factor and the pricing.
+    pub(crate) fn footprint(&self) -> u64 {
+        self.inverse
+            .footprint()
+            .saturating_add(self.pricing.footprint())
+    }
+
     pub(crate) fn resume(&mut self, held: &Basis) {
         self.inverse.resume(&held.inverse);
         self.pricing.clone_from(&held.pricing);
@@ -1926,6 +1934,11 @@ pub(crate) mod inverse {
 
         pub(crate) fn factor_nonzeros(&self) -> usize {
             self.factor.factor_nonzeros()
+        }
+
+        // The entries a copy of the factor writes.
+        pub(crate) fn footprint(&self) -> u64 {
+            self.factor.footprint()
         }
 
         pub(crate) fn take_touched(&mut self) -> counter::Touched {
