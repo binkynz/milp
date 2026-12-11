@@ -724,19 +724,36 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+        let z_free = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
         let x_bin = b.add_binary().unwrap();
         let y_fix = b.add_integer(1, 1).unwrap();
         let tag = problem::constraint::Tag::new(0);
-        // Tie x_free to x_bin so x_free is active, while y_fix triggers presolve reduction.
+        // Couple `x_free` to unbounded `z_free` with mixed inequality signs and degree 3
+        // so `x_free` keeps open sides while `y_fix` triggers presolve reduction.
         b.add_linear_domain(
-            vec![(x_free, 1), (x_bin, -2)],
+            vec![(x_free, 1), (z_free, -1)],
             domain::Range::AtLeast(-5),
             problem::constraint::Origin::Model(tag),
         )
         .unwrap();
         b.add_linear_domain(
-            vec![(x_free, -1), (x_bin, 2)],
-            domain::Range::AtLeast(-5),
+            vec![(x_free, 1), (z_free, 1), (x_bin, -2)],
+            domain::Range::AtLeast(-4),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(x_free, -1), (z_free, 1)],
+            domain::Range::AtLeast(-10),
             problem::constraint::Origin::Model(tag),
         )
         .unwrap();
@@ -746,7 +763,7 @@ mod tests {
             problem::constraint::Origin::Model(tag),
         )
         .unwrap();
-        b.objective(vec![(x_free, 0), (x_bin, 1), (y_fix, 3)])
+        b.objective(vec![(x_free, 1), (x_bin, 1), (y_fix, 3)])
             .unwrap();
         let prob = b.build().unwrap();
 
@@ -780,24 +797,33 @@ mod tests {
                     && matches!(c.upper(), problem::column::Side::Free)
             })
             .collect();
-        assert_eq!(free_cols.len(), 1);
+        assert_eq!(free_cols.len(), 2);
     }
 
     #[test]
     fn continuous_pivot_fractional_bound_excursion_blocks_implied_free_elimination() {
         // 2 * x_cont - y_bin == 0 with x_cont <= 0 forbids y_bin = 1 (`x_cont = 0.5 > 0`).
-        // Integer floor_div(1, 2) = 0 <= 0 would wrongly deem x_cont implied-free.
+        // Integer floor_div(1, 2) = 0 <= 0 would wrongly deem x_cont implied-free, and
+        // exact singleton bound substitution must preserve `y_bin = 0` when `x_cont` has `deg == 1`.
         let mut b = problem::builder::Builder::new();
         let x_cont = b.add_continuous(-10, 0).unwrap();
         let y_bin = b.add_binary().unwrap();
+        let z_bin = b.add_binary().unwrap();
         let tag = problem::constraint::Tag::new(0);
+        // Second incidence on `x_cont` ensures `deg > 1` so implied-free elimination is tested directly.
         b.add_linear_domain(
             vec![(x_cont, 2), (y_bin, -1)],
             domain::Range::Equal(0),
             problem::constraint::Origin::Model(tag),
         )
         .unwrap();
-        b.objective(vec![(y_bin, -10)]).unwrap();
+        b.add_linear_domain(
+            vec![(x_cont, 1), (z_bin, 1)],
+            domain::Range::AtLeast(-10),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.objective(vec![(y_bin, -10), (z_bin, 1)]).unwrap();
         let prob = b.build().unwrap();
 
         let mut clk = test_clock();

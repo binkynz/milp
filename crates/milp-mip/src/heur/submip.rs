@@ -55,6 +55,7 @@ pub struct SubMipSpec {
     pub slot: policy::HeuristicSlot,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct WarmBasisHint<'a> {
     pub(crate) basis: &'a basis::BasisState,
     pub(crate) parent_lowered: Option<&'a direct::LoweredModel>,
@@ -64,6 +65,7 @@ pub(crate) struct WarmBasisHint<'a> {
 pub(crate) struct SubMipOutcome {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
     pub(crate) lp_solves: u64,
+    pub(crate) presolve_infeasible: bool,
 }
 
 struct ProjectedSubModel {
@@ -633,8 +635,12 @@ pub(crate) fn run_submip_detailed(
 
     let built = build_sub_model(km, spec, &mut frame)?;
     let Some(proj) = built else {
+        let expired = frame.is_expired();
         let _ = frame.finish();
-        return Ok(SubMipOutcome::default());
+        return Ok(SubMipOutcome {
+            presolve_infeasible: !expired,
+            ..SubMipOutcome::default()
+        });
     };
 
     if frame.is_expired() {
@@ -647,8 +653,8 @@ pub(crate) fn run_submip_detailed(
         enabled: policy::Switch::On,
         rounds: policy::PositiveCount::const_new(2),
         effort_factor: policy::PositiveCount::const_new(4),
-        strengthen: policy::Switch::On,
-        structure: policy::Switch::On,
+        strengthen: policy::Switch::Off,
+        structure: policy::Switch::Off,
         trivial_block_solve: policy::Switch::On,
         ..policy::PresolvePolicy::default()
     };
@@ -669,7 +675,10 @@ pub(crate) fn run_submip_detailed(
     let (presolved_km, sub_postsolve, sub_st) = match presolve_res {
         Ok(presolve_record::Outcome::Infeasible { .. }) => {
             let _ = frame.finish();
-            return Ok(SubMipOutcome::default());
+            return Ok(SubMipOutcome {
+                presolve_infeasible: true,
+                ..SubMipOutcome::default()
+            });
         }
         Ok(presolve_record::Outcome::Reduced(r)) => {
             let pkm = model::Model::from_problem(&r.problem)?;
@@ -719,7 +728,10 @@ pub(crate) fn run_submip_detailed(
             });
         if !empty_rows_ok || !empty_cards_ok {
             let _ = frame.finish();
-            return Ok(SubMipOutcome::default());
+            return Ok(SubMipOutcome {
+                presolve_infeasible: true,
+                ..SubMipOutcome::default()
+            });
         }
         let cand = try_recover_presolve_solved_candidate(
             km,
@@ -734,6 +746,7 @@ pub(crate) fn run_submip_detailed(
         return Ok(SubMipOutcome {
             candidate: cand,
             lp_solves: 0,
+            presolve_infeasible: false,
         });
     }
 
@@ -745,17 +758,27 @@ pub(crate) fn run_submip_detailed(
     let sub_km_arc = Arc::new(presolved_km.clone());
     let mut prop = propagation::Propagation::new(Arc::clone(&sub_km_arc));
     let mut root_trail = trail::Trail::from_model(&presolved_km);
-    if !matches!(
-        prop.propagate(&mut root_trail, &sub_st, level_id, None, frame.clock_mut()),
-        propagation::PropagateOutcome::Consistent { .. }
-    ) {
-        let _ = frame.finish();
-        return Ok(SubMipOutcome::default());
+    match prop.propagate(&mut root_trail, &sub_st, level_id, None, frame.clock_mut()) {
+        propagation::PropagateOutcome::Consistent { .. } => {}
+        propagation::PropagateOutcome::Conflict { .. } => {
+            let _ = frame.finish();
+            return Ok(SubMipOutcome {
+                presolve_infeasible: true,
+                ..SubMipOutcome::default()
+            });
+        }
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            let _ = frame.finish();
+            return Ok(SubMipOutcome::default());
+        }
     }
 
     let Some(mut lp) = open_sub_lp_session(&presolved_km, *lp_policy)? else {
         let _ = frame.finish();
-        return Ok(SubMipOutcome::default());
+        return Ok(SubMipOutcome {
+            presolve_infeasible: true,
+            ..SubMipOutcome::default()
+        });
     };
     if let Some(warm) = warm_basis {
         adapt_warm_basis_onto_sub_lp(&presolved_km, &proj, &sub_postsolve, warm, &mut lp);
@@ -941,6 +964,7 @@ pub(crate) fn run_submip_detailed(
     Ok(SubMipOutcome {
         candidate: best_cand,
         lp_solves,
+        presolve_infeasible: false,
     })
 }
 

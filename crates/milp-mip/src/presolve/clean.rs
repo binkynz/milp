@@ -325,11 +325,12 @@ fn simplify_singleton_row(
         return Ok(false);
     }
 
-    let is_int = ws
-        .kinds
-        .get(slot as usize)
-        .copied()
-        .is_some_and(|k| matches!(k, problem::column::Integrality::Integer));
+    let Some(kind) = usize::try_from(slot)
+        .ok()
+        .and_then(|idx| ws.kinds.get(idx).copied())
+    else {
+        return Ok(false);
+    };
     let coeff_w = i128::from(coeff);
     let mut updated = false;
 
@@ -339,124 +340,77 @@ fn simplify_singleton_row(
         (upper, lower)
     };
 
-    if is_int {
-        if let Some(num) = eff_lo_raw
-            && let Some(val) = math::RowMath::ceil_div(num, coeff_w)
-            && let Ok(v64) = i64::try_from(val)
-            && domain::Bounds::admits(i128::from(v64))
-        {
-            match ws.tighten_bound(
-                slot,
-                domain::Side::Lower,
-                v64,
-                record::Fixing::SingletonRow,
-                witness,
-            ) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(slot),
-                            row: witness,
-                        },
-                    ));
-                }
-                working::BoundUpdate::Updated => updated = true,
-                working::BoundUpdate::Unchanged => {}
+    if let Some(num) = eff_lo_raw
+        && let Some(val) = math::RowMath::round_implied_div(num, coeff_w, kind, domain::Side::Lower)
+        && let Ok(v64) = i64::try_from(val)
+        && domain::Bounds::admits(i128::from(v64))
+    {
+        match ws.tighten_bound(
+            slot,
+            domain::Side::Lower,
+            v64,
+            record::Fixing::SingletonRow,
+            witness,
+        ) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(slot),
+                        row: witness,
+                    }));
             }
+            working::BoundUpdate::Updated => updated = true,
+            working::BoundUpdate::Unchanged => {}
         }
-        if let Some(num) = eff_hi_raw
-            && let Some(val) = math::RowMath::floor_div(num, coeff_w)
-            && let Ok(v64) = i64::try_from(val)
-            && domain::Bounds::admits(i128::from(v64))
-        {
-            match ws.tighten_bound(
-                slot,
-                domain::Side::Upper,
-                v64,
-                record::Fixing::SingletonRow,
-                witness,
-            ) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(slot),
-                            row: witness,
-                        },
-                    ));
-                }
-                working::BoundUpdate::Updated => updated = true,
-                working::BoundUpdate::Unchanged => {}
+    }
+    if let Some(num) = eff_hi_raw
+        && let Some(val) = math::RowMath::round_implied_div(num, coeff_w, kind, domain::Side::Upper)
+        && let Ok(v64) = i64::try_from(val)
+        && domain::Bounds::admits(i128::from(v64))
+    {
+        match ws.tighten_bound(
+            slot,
+            domain::Side::Upper,
+            v64,
+            record::Fixing::SingletonRow,
+            witness,
+        ) {
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(slot),
+                        row: witness,
+                    }));
             }
+            working::BoundUpdate::Updated => updated = true,
+            working::BoundUpdate::Unchanged => {}
         }
+    }
 
-        if is_open_guard && let Some(r) = ws.rows.get_mut(r_idx) {
+    if let Some(span) = math::Span::over(&[(slot, coeff)], &ws.boxes, &ws.opens) {
+        if span.is_infeasible(lower, upper) {
+            let c = record::Contradiction::Row {
+                row: witness.unwrap_or_else(|| problem::constraint::Id::new(0)),
+                least: span.least,
+                most: span.most,
+            };
+            ws.record_contradiction(c.clone());
+            return Err(c);
+        }
+        if is_open_guard
+            && span.always_satisfied(lower, upper)
+            && let Some(r) = ws.rows.get_mut(r_idx)
+        {
             r.live = false;
             ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
             if let Some(id) = witness {
                 ws.records.push(record::Record::RowRemoved { row: id });
             }
             updated = true;
-        }
-    } else {
-        // Continuous singleton only propagates EXACT integer divisions (e.g. coeff divides side cleanly).
-        if let Some(num) = eff_lo_raw
-            && num % coeff_w == 0
-            && let Ok(v64) = i64::try_from(num / coeff_w)
-            && domain::Bounds::admits(i128::from(v64))
-        {
-            match ws.tighten_bound(
-                slot,
-                domain::Side::Lower,
-                v64,
-                record::Fixing::SingletonRow,
-                witness,
-            ) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(slot),
-                            row: witness,
-                        },
-                    ));
-                }
-                working::BoundUpdate::Updated => updated = true,
-                working::BoundUpdate::Unchanged => {}
-            }
-            if is_open_guard
-                && eff_hi_raw.is_none_or(|hi| hi % coeff_w == 0)
-                && let Some(r) = ws.rows.get_mut(r_idx)
-            {
-                r.live = false;
-                ws.counts.rows_removed = ws.counts.rows_removed.saturating_add(1);
-                if let Some(id) = witness {
-                    ws.records.push(record::Record::RowRemoved { row: id });
-                }
-                updated = true;
-            }
-        }
-        if let Some(num) = eff_hi_raw
-            && num % coeff_w == 0
-            && let Ok(v64) = i64::try_from(num / coeff_w)
-            && domain::Bounds::admits(i128::from(v64))
-        {
-            match ws.tighten_bound(
-                slot,
-                domain::Side::Upper,
-                v64,
-                record::Fixing::SingletonRow,
-                witness,
-            ) {
-                working::BoundUpdate::Infeasible => {
-                    return Err(ws.contradiction.clone().unwrap_or(
-                        record::Contradiction::Column {
-                            column: problem::column::Id::new(slot),
-                            row: witness,
-                        },
-                    ));
-                }
-                working::BoundUpdate::Updated => updated = true,
-                working::BoundUpdate::Unchanged => {}
-            }
         }
     }
 
@@ -922,5 +876,98 @@ fn contradiction_for_row(
         row: id,
         least,
         most,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{check, clock, domain, problem, space};
+    use milp_exact::number;
+
+    use crate::policy;
+    use crate::presolve::{self, clean, record, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn continuous_singleton_and_activity_preserve_fractional_optima_and_cascade_vub() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // Minimize x + 100*y
+        // s.t. 2*x >= 3      (x >= 1.5 -> outer-rounded lower = 1; row kept live!)
+        //      2*x <= 5      (x <= 2.5 -> outer-rounded upper = 3; row kept live!)
+        //      x - 3049*y <= 0 (x.lower = 1 forces y = 1!)
+        // Unique optimum: x = 1.5, y = 1 (obj = 101.5).
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_continuous(0, 3049).unwrap();
+        let y = b.add_binary().unwrap();
+        let r_lo = b
+            .add_linear_domain(vec![(x, 2)], domain::Range::AtLeast(3), tag(0))
+            .unwrap();
+        let r_hi = b
+            .add_linear_domain(vec![(x, 2)], domain::Range::AtMost(5), tag(1))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (y, -3049)], domain::Range::AtMost(0), tag(2))
+            .unwrap();
+        b.objective(vec![(x, 1), (y, 100)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(clean::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap());
+
+        assert_eq!(
+            ws.boxes.first().map(|b| (b.lower(), b.upper())),
+            Some((1, 3))
+        );
+        assert_eq!(ws.fixed_value(1), Some(1));
+        assert!(ws.rows.get(r_lo.slot()).is_some_and(|r| r.live));
+        assert!(ws.rows.get(r_hi.slot()).is_some_and(|r| r.live));
+
+        let mut pclk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert_eq!(red.problem.columns().len(), 1);
+        let red_x = vec![number::Rational::new(3, 2).unwrap()];
+        let orig_x = red.postsolve.uncrush_rational(&red_x).unwrap();
+        assert_eq!(orig_x.first(), Some(&number::Rational::new(3, 2).unwrap()));
+        assert_eq!(orig_x.get(1), Some(&number::Rational::from(1_i64)));
+        check::check_problem(&prob, &orig_x, check::CheckMode::Integral).unwrap();
+    }
+
+    #[test]
+    fn continuous_singleton_exact_division_retires_row_without_loss() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_continuous(0, 10).unwrap();
+        let z = b.add_binary().unwrap();
+        let r_exact = b
+            .add_linear_domain(vec![(x, 2)], domain::Range::AtMost(6), tag(0))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (z, -10)], domain::Range::AtMost(0), tag(1))
+            .unwrap();
+        b.objective(vec![(x, 1), (z, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(clean::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap());
+        assert_eq!(
+            ws.boxes.first().map(|b| (b.lower(), b.upper())),
+            Some((0, 3))
+        );
+        assert!(ws.rows.get(r_exact.slot()).is_some_and(|r| !r.live));
     }
 }

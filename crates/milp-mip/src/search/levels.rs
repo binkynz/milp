@@ -2090,4 +2090,59 @@ mod tests {
             max_expected_sub
         );
     }
+
+    #[test]
+    fn multi_block_root_cuts_execute_on_resumed_tree_quantum_and_close_at_node_zero() {
+        let num_blocks = 4_usize;
+        let prob = build_disjoint_odd_cycle_blocks(num_blocks, 5, 2);
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.execution.restart_rule = policy::RestartRule::Off;
+        let execution = exec::Execution::Inline;
+        let mut obs = RecordingObserver::new();
+
+        let outcome = super::solve_all_levels(&prob, &mip_policy, &execution, &[], None, &mut obs)
+            .expect("multi-block solve succeeds");
+        assert_eq!(outcome.status, search::SolveStatus::Optimal);
+        assert!(
+            outcome
+                .metrics
+                .phase_sub_ticks(crate::kernel::metrics::Phase::RootCuts)
+                > 0,
+            "RootCuts must execute on resumed TreeQuantum slices instead of being skipped by RootInit"
+        );
+        let par_root_count = obs
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::ParRoot,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            par_root_count <= num_blocks * 2,
+            "ParRoot re-entered across quantum slices: {par_root_count}"
+        );
+        let tree_entries = obs
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::EpochTreeSearch,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            tree_entries, 0,
+            "expected resumed RootCuts to close all 5-cycle blocks at Node 0 without entering tree search"
+        );
+    }
 }

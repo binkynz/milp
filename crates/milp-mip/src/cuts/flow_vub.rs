@@ -48,7 +48,7 @@ impl VarBoundsIndex {
         let build_budget = u64::try_from(u128::from(env.control.budget) * 3 / 5)
             .unwrap_or(u64::MAX)
             .max(1);
-        let active_vubs = &env.model.structure.vubs;
+        let active_vubs = env.vubs();
         let has_struct_vubs = separate::iter_all_vubs(env.model.problem, active_vubs)
             .next()
             .is_some();
@@ -568,5 +568,85 @@ fn record_vlb(
             entry.vlb_rows = rec.rows;
             entry.vlb_cols = rec.cols;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, flow_vub, separate};
+    use crate::kernel::{model, structure};
+
+    #[test]
+    fn flow_vub_index_sees_both_structure_vubs_and_derived_vubs_via_env() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let bin = b.add_binary().unwrap();
+        let cont = b.add_continuous(0, 100).unwrap();
+        b.add_linear_domain(
+            vec![(cont, 1), (bin, -10)],
+            domain::Range::AtMost(0),
+            tag(0),
+        )
+        .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let point = vec![0.3_f64, 3.0_f64];
+
+        // 1. Populated Structure::vubs visible without DerivedVubIndex.
+        let env_struct = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        assert_eq!(env_struct.vubs().entries_of(cont).len(), 1);
+        let mut work_struct = 0_u64;
+        let idx_struct =
+            flow_vub::VarBoundsIndex::build(&env_struct, &bases, &mut work_struct).unwrap();
+        assert_eq!(
+            idx_struct.links(cont).first().and_then(|l| l.vub),
+            Some((0, 10))
+        );
+
+        // 2. Empty Structure::vubs with DerivedVubIndex also visible via env.vubs().
+        let empty_st = structure::Structure::new();
+        let derived =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let env_derived = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &empty_st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+        let mut work_derived = 0_u64;
+        let idx_derived =
+            flow_vub::VarBoundsIndex::build(&env_derived, &bases, &mut work_derived).unwrap();
+        assert_eq!(
+            idx_derived.links(cont).first().and_then(|l| l.vub),
+            Some((0, 10))
+        );
     }
 }

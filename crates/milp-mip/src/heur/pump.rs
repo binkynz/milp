@@ -15,7 +15,7 @@ use std::sync::Arc;
 use milp_core::{clock, problem, space};
 
 use crate::heur::{interval_sweep, pump_lp, row_eval, verify};
-use crate::kernel::{model, structure, trail};
+use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct};
 use crate::{heur, policy};
 
@@ -145,6 +145,31 @@ pub fn run_feasibility_pump(
         .get()
         .min(cfg.max_rounds.max(1));
 
+    let km_arc = Arc::new(km.clone());
+    let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    let mut trial_trail = trail::Trail::from_model(km);
+    let level_id = km
+        .levels()
+        .first()
+        .map_or(problem::objective::LevelId::new(0), |l| l.id);
+    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+    let init_prop_cap = nnz.saturating_mul(64).clamp(16_384, 262_144);
+    let mut prop_active = {
+        let mut pframe = clock.push_frame_sub_ticks(init_prop_cap);
+        let out = prop.propagate(&mut trial_trail, st, level_id, None, pframe.clock_mut());
+        let _ = pframe.finish();
+        match out {
+            propagation::PropagateOutcome::Consistent { .. } => true,
+            propagation::PropagateOutcome::Conflict { .. } => return Ok(None),
+            propagation::PropagateOutcome::BudgetExpired { .. } => {
+                trial_trail = trail::Trail::from_model(km);
+                prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                false
+            }
+        }
+    };
+    let prop_round_cap = nnz.saturating_mul(8).clamp(4_096, 65_536);
+
     let mut cur_lp = initial_lp;
     let mut best_cand: Option<heur::PrimalCandidate> = None;
 
@@ -154,8 +179,6 @@ pub fn run_feasibility_pump(
     } else {
         &[false]
     };
-
-    let mut binary_fixed_vals: Option<Vec<(usize, i64)>> = None;
 
     for &binary_only in stages {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -175,14 +198,6 @@ pub fn run_feasibility_pump(
             .collect();
 
         let stage_mark = lp_engine.mark();
-        if !binary_only && let Some(ref fixed_bins) = binary_fixed_vals {
-            for &(c, v) in fixed_bins {
-                if let Some(spec) = km.columns().get(c) {
-                    lp_engine.fix_column(spec.id, v);
-                }
-            }
-        }
-
         let mut visited_hashes: Vec<u64> = Vec::new();
         let mut alpha_ppm = cfg.initial_alpha_ppm.min(1_000);
         let mut best_stage_target: Option<(usize, Vec<i64>)> = None;
@@ -212,6 +227,11 @@ pub fn run_feasibility_pump(
                 if spec.integrality != problem::column::Integrality::Integer {
                     continue;
                 }
+                let cbox = trial_trail.box_of(spec.id).unwrap_or(trail::ColBox {
+                    lower: spec.lower,
+                    upper: spec.upper,
+                    integrality: spec.integrality,
+                });
                 let lp_v = cur_lp.get(c).copied().unwrap_or(0.0);
                 let frac_part = lp_v - lp_v.floor();
                 let rounded = if (frac_part - 0.5).abs() <= 1e-6 {
@@ -223,9 +243,9 @@ pub fn run_feasibility_pump(
                     } else {
                         lp_v
                     };
-                    verify::round_f64_in_box(spec.lower, spec.upper, cand)
+                    verify::round_f64_in_box(cbox.lower, cbox.upper, cand)
                 } else {
-                    verify::round_f64_in_box(spec.lower, spec.upper, lp_v)
+                    verify::round_f64_in_box(cbox.lower, cbox.upper, lp_v)
                 };
                 if active_mask.get(c).copied().unwrap_or(false) {
                     max_frac_err = max_frac_err.max((lp_v - (rounded as f64)).abs());
@@ -235,19 +255,24 @@ pub fn run_feasibility_pump(
                 }
             }
 
-            if max_frac_err <= 1e-6 {
-                // Current LP iterate is already integral on all active columns!
-                if binary_only {
-                    binary_fixed_vals = Some(
-                        km.columns()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.binary)
-                            .map(|(c, _)| (c, target.get(c).copied().unwrap_or(0)))
-                            .collect(),
-                    );
-                    break;
+            if prop_active && max_frac_err > 1e-6 {
+                let mut rp_ctx = PropagatedRoundCtx {
+                    km,
+                    st,
+                    level_id,
+                    trial_trail: &mut trial_trail,
+                    prop: &mut prop,
+                    cur_lp: &cur_lp,
+                    active_mask: &active_mask,
+                    prop_round_cap,
+                };
+                if !round_propagated(&mut rp_ctx, &mut target, clock) {
+                    prop_active = false;
                 }
+            }
+
+            if max_frac_err <= 1e-6 {
+                // Current LP iterate is already integral on all active columns.
                 if let Some(cand) = verify::complete_and_verify_i64(
                     km,
                     &target,
@@ -265,20 +290,16 @@ pub fn run_feasibility_pump(
                     }
                     break;
                 }
+                if binary_only {
+                    // Stage 0 binaries are already integral, yet did not extend to a full
+                    // feasible point; advance to Stage 1 without locking binary fixings.
+                    break;
+                }
             }
 
-            // Try rounding + coordinate interval repair quickly on target!
+            // Try rounding + coordinate interval repair quickly on target.
             if !binary_only {
                 let mut repaired = target.clone();
-                let boxes: Vec<trail::ColBox> = km
-                    .columns()
-                    .iter()
-                    .map(|s| trail::ColBox {
-                        lower: s.lower,
-                        upper: s.upper,
-                        integrality: s.integrality,
-                    })
-                    .collect();
                 let mut rframe =
                     clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
                 if let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
@@ -288,7 +309,7 @@ pub fn run_feasibility_pump(
                 ) {
                     let _ = interval_sweep::sweep_in_place(
                         km,
-                        &boxes,
+                        trial_trail.boxes(),
                         &mut repaired,
                         &mut inc,
                         &obj_i64,
@@ -326,7 +347,7 @@ pub fn run_feasibility_pump(
                 }
             }
 
-            // Detect cycles cleanly via sorted hash set; only flip non-zero deviation active columns first!
+            // Detect cycles cleanly via sorted hash set; only flip non-zero deviation active columns first.
             let h = hash_int_vector(&target, &active_mask);
             if visited_hashes.binary_search(&h).is_ok() {
                 let mut perturb = PerturbContext {
@@ -366,22 +387,13 @@ pub fn run_feasibility_pump(
             && !clock.is_frame_expired()
             && let Some((_, mut fallback)) = best_stage_target
         {
-            let boxes: Vec<trail::ColBox> = km
-                .columns()
-                .iter()
-                .map(|s| trail::ColBox {
-                    lower: s.lower,
-                    upper: s.upper,
-                    integrality: s.integrality,
-                })
-                .collect();
             let mut fframe = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
             if let Some(mut inc) =
                 row_eval::IncrementalRows::from_model_widened_continuous(km, &fallback, &mut fframe)
             {
                 let _ = interval_sweep::sweep_in_place(
                     km,
-                    &boxes,
+                    trial_trail.boxes(),
                     &mut fallback,
                     &mut inc,
                     &obj_i64,
@@ -407,6 +419,188 @@ pub fn run_feasibility_pump(
     }
 
     Ok(best_cand)
+}
+
+struct PropagatedRoundCtx<'a> {
+    km: &'a model::Model,
+    st: &'a structure::Structure,
+    level_id: problem::objective::LevelId,
+    trial_trail: &'a mut trail::Trail,
+    prop: &'a mut propagation::Propagation,
+    cur_lp: &'a [f64],
+    active_mask: &'a [bool],
+    prop_round_cap: u64,
+}
+
+fn round_propagated(
+    ctx: &mut PropagatedRoundCtx<'_>,
+    target: &mut [i64],
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mut order: Vec<(f64, usize)> = Vec::new();
+    for (c, spec) in ctx.km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer
+            || !ctx.active_mask.get(c).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(0.0);
+        let frac = if lp_v.is_finite() {
+            (lp_v - lp_v.round()).abs()
+        } else {
+            0.5
+        };
+        if frac > 1e-4 {
+            order.push((frac, c));
+        }
+    }
+    if order.is_empty() {
+        return true;
+    }
+
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let round_t_mark = ctx.trial_trail.mark();
+    let round_p_mark = ctx.prop.mark();
+    let mut pframe = clock.push_frame_sub_ticks(ctx.prop_round_cap);
+    let mut prop_kept_active = true;
+
+    for &(_, c) in &order {
+        if pframe.is_expired() {
+            break;
+        }
+        let Some(spec) = ctx.km.columns().get(c) else {
+            continue;
+        };
+        let Some(cbox) = ctx.trial_trail.box_of(spec.id) else {
+            continue;
+        };
+        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        if lo > hi {
+            continue;
+        }
+        if lo == hi {
+            if let Some(cell) = target.get_mut(c) {
+                *cell = lo;
+            }
+            continue;
+        }
+        let cand_val = target.get(c).copied().unwrap_or(lo).clamp(lo, hi);
+        let step_t_mark = ctx.trial_trail.mark();
+        let step_p_mark = ctx.prop.mark();
+        let lo_res = ctx
+            .trial_trail
+            .push_decision(trail::Literal::lower(spec.id, cand_val));
+        let hi_res = ctx.trial_trail.propagate(
+            trail::Literal::upper(spec.id, cand_val),
+            trail::TrailReason::Decision,
+        );
+        let consistent = lo_res != Ok(trail::TightenOutcome::Conflict)
+            && hi_res != Ok(trail::TightenOutcome::Conflict)
+            && match ctx.prop.propagate(
+                ctx.trial_trail,
+                ctx.st,
+                ctx.level_id,
+                None,
+                pframe.clock_mut(),
+            ) {
+                propagation::PropagateOutcome::Consistent { .. } => true,
+                propagation::PropagateOutcome::Conflict { .. } => false,
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    prop_kept_active = false;
+                    ctx.trial_trail.rollback_to(step_t_mark);
+                    ctx.prop.rollback_to(step_p_mark, ctx.trial_trail);
+                    break;
+                }
+            };
+        if consistent {
+            if let Some(cell) = target.get_mut(c) {
+                *cell = cand_val;
+            }
+            continue;
+        }
+
+        ctx.trial_trail.rollback_to(step_t_mark);
+        ctx.prop.rollback_to(step_p_mark, ctx.trial_trail);
+
+        let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(cand_val as f64);
+        let alt_val = if lp_v >= cand_val as f64 {
+            cand_val.saturating_add(1)
+        } else {
+            cand_val.saturating_sub(1)
+        }
+        .clamp(lo, hi);
+        let alt_val = if alt_val == cand_val {
+            if cand_val > lo {
+                cand_val.saturating_sub(1)
+            } else {
+                cand_val.saturating_add(1)
+            }
+            .clamp(lo, hi)
+        } else {
+            alt_val
+        };
+        if alt_val == cand_val {
+            continue;
+        }
+
+        let alt_t_mark = ctx.trial_trail.mark();
+        let alt_p_mark = ctx.prop.mark();
+        let alt_lo = ctx
+            .trial_trail
+            .push_decision(trail::Literal::lower(spec.id, alt_val));
+        let alt_hi = ctx.trial_trail.propagate(
+            trail::Literal::upper(spec.id, alt_val),
+            trail::TrailReason::Decision,
+        );
+        let alt_ok = alt_lo != Ok(trail::TightenOutcome::Conflict)
+            && alt_hi != Ok(trail::TightenOutcome::Conflict)
+            && match ctx.prop.propagate(
+                ctx.trial_trail,
+                ctx.st,
+                ctx.level_id,
+                None,
+                pframe.clock_mut(),
+            ) {
+                propagation::PropagateOutcome::Consistent { .. } => true,
+                propagation::PropagateOutcome::Conflict { .. } => false,
+                propagation::PropagateOutcome::BudgetExpired { .. } => {
+                    prop_kept_active = false;
+                    false
+                }
+            };
+        if alt_ok {
+            if let Some(cell) = target.get_mut(c) {
+                *cell = alt_val;
+            }
+        } else {
+            ctx.trial_trail.rollback_to(alt_t_mark);
+            ctx.prop.rollback_to(alt_p_mark, ctx.trial_trail);
+            if !prop_kept_active {
+                break;
+            }
+        }
+    }
+
+    for (c, spec) in ctx.km.columns().iter().enumerate() {
+        if spec.integrality != problem::column::Integrality::Integer
+            || !ctx.active_mask.get(c).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(cbox) = ctx.trial_trail.box_of(spec.id)
+            && let Some(fixed) = cbox.fixed_value()
+            && let Some(cell) = target.get_mut(c)
+        {
+            *cell = fixed;
+        }
+    }
+
+    let _ = pframe.finish();
+    ctx.trial_trail.rollback_to(round_t_mark);
+    ctx.prop.rollback_to(round_p_mark, ctx.trial_trail);
+
+    prop_kept_active
 }
 
 struct ProjectionStep<'a> {
@@ -468,6 +662,20 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
         }
     }
 
+    if ranked.is_empty() {
+        for (c, spec) in ctx.km.columns().iter().enumerate() {
+            if !ctx.active_mask.get(c).copied().unwrap_or(false) {
+                continue;
+            }
+            if matches!((spec.lower.finite(), spec.upper.finite()), (Some(lo), Some(hi)) if lo >= hi)
+            {
+                continue;
+            }
+            let jitter = ((ctx.rng.next_u64() % 1_000) as f64) * 1e-4;
+            ranked.push((-(1.0 + jitter), c));
+        }
+    }
+
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let flips = ctx.min_flips.max(ranked.len() / 8).min(ranked.len());
 
@@ -477,7 +685,11 @@ fn perturb_cycling_target(ctx: &mut PerturbContext<'_>, clock: &mut clock::DetCl
         };
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(0.0);
         let cur_t = ctx.target.get(c).copied().unwrap_or(0);
-        let next = if lp_v >= (cur_t as f64) {
+        let next = if lp_v > (cur_t as f64) + 1e-6 {
+            cur_t.saturating_add(1)
+        } else if lp_v < (cur_t as f64) - 1e-6 {
+            cur_t.saturating_sub(1)
+        } else if spec.upper.finite().is_none_or(|hi| cur_t < hi) {
             cur_t.saturating_add(1)
         } else {
             cur_t.saturating_sub(1)
@@ -567,5 +779,74 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         assert!(res.is_some());
+    }
+
+    #[test]
+    fn pump_stage1_unlocks_stage0_binaries_when_stage0_fails_full_feasibility() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let y = b.add_integer(0, 10).expect("y");
+        // x0 + x1 == 1; y >= 5 - 5*x0; y <= 2 + 5*x1 ->
+        // if x0=1, x1=0 -> y >= 0, y <= 2 (feasible: y in 0..=2).
+        // if x0=0, x1=1 -> y >= 5, y <= 7 (Wait: let's make x0=0 infeasible for integer y!).
+        // Set y >= 3*x1 + 2, y <= 3*x0 + 1? No: if x0=0, x1=1 -> y >= 5 and y <= 1 (infeasible!).
+        // If x0=1, x1=0 -> y >= 2 and y <= 4 (feasible!).
+        // With initial LP seed [0.0, 1.0, 3.0], Stage 0 sees binary-integral [0, 1] which is
+        // infeasible on y, and must NOT permanently lock x0=0, x1=1 before Stage 1!
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::eq(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("eq");
+        b.add_linear(
+            [(y, 1_i64), (x1, -3_i64)],
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("lb");
+        b.add_linear(
+            [(y, 1_i64), (x0, -3_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("ub");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 10_i64), (x1, 1_i64), (y, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(500_000));
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let seed = milp_core::space::Relaxed::new(vec![0.0, 1.0, 3.0]);
+        let res = super::run_feasibility_pump(
+            &km,
+            None,
+            super::PumpRequest {
+                relaxation: Some(&seed),
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+                warm_basis: None,
+                lowered: None,
+                cfg: super::PumpConfig::default(),
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(
+            res.is_some(),
+            "Stage 1 must flip Stage 0 binary seed to find feasible solution"
+        );
     }
 }

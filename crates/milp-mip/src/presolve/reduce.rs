@@ -24,6 +24,7 @@ const MAX_SUBSTITUTE_FILL: i64 = 12;
 const MAX_SCALED_SUBSTITUTE_DEGREE: usize = 8;
 const MAX_SCALED_SUBSTITUTE_FILL: i64 = 8;
 const MAX_PIVOT_DENOM: i64 = 64;
+const MAX_FOLD_DEGREE: usize = 2;
 
 /// Runs Savelsbergh unit-span coefficient tightening on open linear constraints.
 pub fn tighten_coefficients(
@@ -279,8 +280,9 @@ fn absorb_parallel_row(
 }
 
 /// Eliminates implied-free equality pivots (`denom == 1` integer/continuous or
-/// bounded scaled continuous pivots `denom <= 64`) and propagates exact formulas
-/// into linear rows & objectives while protecting indicator/cardinality variables.
+/// bounded scaled continuous pivots `denom <= 64`), zero-cost equality singletons via
+/// bound folding, and degree-`<= 2` continuous inequality slacks while protecting
+/// indicator/cardinality variables.
 pub fn substitute_equalities(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
@@ -317,30 +319,81 @@ pub fn substitute_equalities(
             u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
         );
 
-        let Some(formula) = select_pivot_formula(ws, &row.terms, lo) else {
+        let Some(choice) = select_pivot_candidate(ws, &row.terms, lo) else {
             continue;
         };
-        if !apply_formula_substitution(ws, r_idx, row.orig_id, formula)? {
-            continue;
+        let applied = match choice {
+            PivotChoice::Implied(formula) => apply_formula_substitution(
+                ws,
+                r_idx,
+                row.orig_id,
+                formula,
+                SubstitutionRecordKind::Equality,
+            )?,
+            PivotChoice::SingletonBound(formula) => {
+                apply_singleton_bound_substitution(ws, r_idx, row.orig_id, &row.terms, lo, formula)?
+            }
+        };
+        if applied {
+            progress = true;
         }
-        progress = true;
+    }
+
+    if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
+        progress |= fold_continuous_inequalities(ws, acceptance, cancel, clock)?;
     }
 
     Ok(progress)
 }
 
-fn select_pivot_formula(
+enum PivotChoice {
+    Implied(working::Formula),
+    SingletonBound(working::Formula),
+}
+
+#[derive(Clone, Copy)]
+enum SubstitutionRecordKind {
+    Equality,
+    SlackFold,
+    BoundSingleton,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldDirection {
+    Increase,
+    Decrease,
+}
+
+#[derive(Clone, Copy)]
+struct RowIncident {
+    row_idx: usize,
+    coeff: i64,
+}
+
+#[derive(Clone, Copy)]
+struct FoldCandidate {
+    col_slot: u32,
+    bounds: domain::Bounds,
+    open: math::Open,
+    all_nonneg: bool,
+    all_nonpos: bool,
+}
+
+fn select_pivot_candidate(
     ws: &working::Working,
     terms: &[(u32, i64)],
     rhs_eq: i128,
-) -> Option<working::Formula> {
-    let mut best: Option<(bool, i64, usize, working::Formula)> = None;
+) -> Option<PivotChoice> {
+    let mut best_implied: Option<(bool, i64, usize, working::Formula)> = None;
+    let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
 
     for &(slot, a_k) in terms {
         if a_k == 0 {
             continue;
         }
-        let idx = slot as usize;
+        let Ok(idx) = usize::try_from(slot) else {
+            continue;
+        };
         if ws.eliminated.get(idx).copied().unwrap_or(true)
             || ws.col_guards.get(idx).copied() == Some(working::Guard::Protected)
             || ws.level_cols.get(idx).copied().unwrap_or(false)
@@ -359,46 +412,65 @@ fn select_pivot_formula(
         };
         let deg = ws.row_inc.get(idx).map_or(0, |v| {
             v.iter()
-                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
+                .filter(|&&r| {
+                    ws.rows
+                        .get(r)
+                        .is_some_and(|rw| rw.live && row_coeff(&rw.terms, slot) != 0)
+                })
                 .count()
         });
-        if deg == 0 || deg > max_deg {
+        if deg == 0 {
             continue;
         }
 
-        // Check fill estimate `(terms.len() - 1) * (deg - 1)`:
-        let fill = (terms.len().saturating_sub(1)).saturating_mul(deg.saturating_sub(1));
-        let max_fill = if a_k.unsigned_abs() == 1 {
-            MAX_SUBSTITUTE_FILL
-        } else {
-            MAX_SCALED_SUBSTITUTE_FILL
-        };
-        if i64::try_from(fill).unwrap_or(i64::MAX) > max_fill {
-            continue;
+        if deg <= max_deg {
+            let fill = (terms.len().saturating_sub(1)).saturating_mul(deg.saturating_sub(1));
+            let max_fill = if a_k.unsigned_abs() == 1 {
+                MAX_SUBSTITUTE_FILL
+            } else {
+                MAX_SCALED_SUBSTITUTE_FILL
+            };
+            if i64::try_from(fill).unwrap_or(i64::MAX) <= max_fill
+                && pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int)
+                && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+            {
+                let scaled = formula.denom > 1;
+                let key = (scaled, formula.denom, deg, slot);
+                if best_implied
+                    .as_ref()
+                    .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > key)
+                {
+                    best_implied = Some((scaled, formula.denom, deg, formula));
+                }
+                continue;
+            }
         }
 
-        // Check implied-free condition (or fixed substitution implied by box):
-        // Column `slot` is implied free iff bounds derived from THIS equality row over the
-        // other terms fit INSIDE `[lo_slot, hi_slot]`! Wait: for free or wide-bounded columns
-        // where substituting never relaxes box constraints!
-        if !pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int) {
-            continue;
-        }
-
-        let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int) else {
-            continue;
-        };
-        let scaled = formula.denom > 1;
-        let key = (scaled, formula.denom, deg, slot);
-        if best
-            .as_ref()
-            .is_none_or(|b| (b.0, b.1, b.2, b.3.column) > key)
+        if best_implied.is_none()
+            && deg == 1
+            && is_zero_cost(ws, slot)
+            && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
         {
-            best = Some((scaled, formula.denom, deg, formula));
+            let scaled = formula.denom > 1;
+            let key = (scaled, formula.denom, slot);
+            if best_singleton
+                .as_ref()
+                .is_none_or(|b| (b.0, b.1, b.2.column) > key)
+            {
+                best_singleton = Some((scaled, formula.denom, formula));
+            }
         }
     }
 
-    best.map(|(_, _, _, f)| f)
+    best_implied
+        .map(|(_, _, _, f)| PivotChoice::Implied(f))
+        .or_else(|| best_singleton.map(|(_, _, f)| PivotChoice::SingletonBound(f)))
+}
+
+fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
+    ws.objectives
+        .iter()
+        .all(|obj| obj.terms.get(&slot).copied().unwrap_or(0) == 0)
 }
 
 fn pivot_implied_free(
@@ -572,11 +644,109 @@ fn build_formula(
     })
 }
 
+fn apply_singleton_bound_substitution(
+    ws: &mut working::Working,
+    pivot_row_idx: usize,
+    pivot_row_id: Option<problem::constraint::Id>,
+    terms: &[(u32, i64)],
+    rhs_eq: i128,
+    formula: working::Formula,
+) -> Result<bool, record::Contradiction> {
+    let slot = formula.column;
+    let Ok(idx) = usize::try_from(slot) else {
+        return Ok(false);
+    };
+    let (Some(&bounds), Some(&open)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        return Ok(false);
+    };
+    let Some(a_k) = terms
+        .iter()
+        .find(|&&(s, _)| s == slot)
+        .map(|&(_, a)| i128::from(a))
+        .filter(|&a| a != 0)
+    else {
+        return Ok(false);
+    };
+
+    let lo_term = (!open.lower_open)
+        .then(|| a_k.checked_mul(i128::from(bounds.lower())))
+        .flatten();
+    let hi_term = (!open.upper_open)
+        .then(|| a_k.checked_mul(i128::from(bounds.upper())))
+        .flatten();
+    if (!open.lower_open && lo_term.is_none()) || (!open.upper_open && hi_term.is_none()) {
+        return Ok(false);
+    }
+
+    let (new_lo, new_hi) = if a_k > 0 {
+        (
+            hi_term.and_then(|t| rhs_eq.checked_sub(t)),
+            lo_term.and_then(|t| rhs_eq.checked_sub(t)),
+        )
+    } else {
+        (
+            lo_term.and_then(|t| rhs_eq.checked_sub(t)),
+            hi_term.and_then(|t| rhs_eq.checked_sub(t)),
+        )
+    };
+    if (!open.upper_open && a_k > 0 && new_lo.is_none())
+        || (!open.lower_open && a_k > 0 && new_hi.is_none())
+        || (!open.lower_open && a_k < 0 && new_lo.is_none())
+        || (!open.upper_open && a_k < 0 && new_hi.is_none())
+    {
+        return Ok(false);
+    }
+    if new_lo.is_some_and(|v| !math::side_fits(v)) || new_hi.is_some_and(|v| !math::side_fits(v)) {
+        return Ok(false);
+    }
+    if new_lo.is_none() && new_hi.is_none() {
+        return apply_formula_substitution(
+            ws,
+            pivot_row_idx,
+            pivot_row_id,
+            formula,
+            SubstitutionRecordKind::BoundSingleton,
+        );
+    }
+
+    let remaining: Vec<(u32, i64)> = terms
+        .iter()
+        .copied()
+        .filter(|&(s, c)| s != slot && c != 0)
+        .collect();
+    if remaining.is_empty() {
+        return Ok(false);
+    }
+    if let Some(row_mut) = ws.rows.get_mut(pivot_row_idx) {
+        row_mut.terms = remaining;
+        row_mut.lower = new_lo;
+        row_mut.upper = new_hi;
+    }
+    ws.mark_row_dirty(pivot_row_idx);
+
+    if let Some(elim) = ws.eliminated.get_mut(idx) {
+        *elim = true;
+        ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
+    }
+    if let Some(id) = pivot_row_id {
+        ws.records.push(record::Record::BoundSubstituted {
+            column: problem::column::Id::new(slot),
+            row: id,
+        });
+    }
+    ws.transforms
+        .push(working::Transform::Substitute(formula.clone()));
+    ws.substitutions.push(formula);
+
+    Ok(true)
+}
+
 fn apply_formula_substitution(
     ws: &mut working::Working,
     pivot_row_idx: usize,
     pivot_row_id: Option<problem::constraint::Id>,
     formula: working::Formula,
+    record_kind: SubstitutionRecordKind,
 ) -> Result<bool, record::Contradiction> {
     let pivot = formula.column;
     let denom_i = i128::from(formula.denom);
@@ -750,17 +920,28 @@ fn apply_formula_substitution(
         ws.counts.cols_removed = ws.counts.cols_removed.saturating_add(1);
     }
     if let Some(id) = pivot_row_id {
-        if formula.denom > 1 {
-            ws.records.push(record::Record::ScaledSubstituted {
-                column: problem::column::Id::new(pivot),
-                row: id,
-                denom: formula.denom,
-            });
-        } else {
-            ws.records.push(record::Record::Substituted {
-                column: problem::column::Id::new(pivot),
-                row: id,
-            });
+        let column = problem::column::Id::new(pivot);
+        match record_kind {
+            SubstitutionRecordKind::Equality => {
+                if formula.denom > 1 {
+                    ws.records.push(record::Record::ScaledSubstituted {
+                        column,
+                        row: id,
+                        denom: formula.denom,
+                    });
+                } else {
+                    ws.records
+                        .push(record::Record::Substituted { column, row: id });
+                }
+            }
+            SubstitutionRecordKind::SlackFold => {
+                ws.records
+                    .push(record::Record::SlackFolded { column, row: id });
+            }
+            SubstitutionRecordKind::BoundSingleton => {
+                ws.records
+                    .push(record::Record::BoundSubstituted { column, row: id });
+            }
         }
     }
     ws.transforms
@@ -768,6 +949,415 @@ fn apply_formula_substitution(
     ws.substitutions.push(formula);
 
     Ok(true)
+}
+
+fn fold_continuous_inequalities(
+    ws: &mut working::Working,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    if !matches!(acceptance, space::Acceptance::Every) {
+        return Ok(false);
+    }
+    let mut progress = false;
+
+    for col_idx in 0..ws.boxes.len() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+        let Ok(col_slot) = u32::try_from(col_idx) else {
+            break;
+        };
+        let (Some(&bounds), Some(&open), Some(&kind)) = (
+            ws.boxes.get(col_idx),
+            ws.opens.get(col_idx),
+            ws.kinds.get(col_idx),
+        ) else {
+            continue;
+        };
+        if !matches!(kind, problem::column::Integrality::Continuous)
+            || ws.eliminated.get(col_idx).copied().unwrap_or(true)
+            || ws.col_guards.get(col_idx).copied() == Some(working::Guard::Protected)
+            || ws.level_cols.get(col_idx).copied().unwrap_or(false)
+            || has_live_indicator_or_card(ws, col_idx)
+            || (open.both_bounded() && bounds.is_fixed())
+        {
+            continue;
+        }
+        let (_, all_nonneg, all_nonpos) = ws.column_cost_sign(col_slot);
+        if !all_nonneg && !all_nonpos {
+            continue;
+        }
+
+        let Some(incidents) = collect_open_fold_incidents(ws, col_idx, col_slot, clock) else {
+            continue;
+        };
+        let cand = FoldCandidate {
+            col_slot,
+            bounds,
+            open,
+            all_nonneg,
+            all_nonpos,
+        };
+        let pairs: [(RowIncident, Option<RowIncident>); 2] = match incidents.as_slice() {
+            [first] => [(*first, None), (*first, None)],
+            [first, second] => [(*first, Some(*second)), (*second, Some(*first))],
+            _ => continue,
+        };
+        let try_count = if incidents.len() == 1 { 1 } else { 2 };
+        for &(def_inc, other_inc) in pairs.iter().take(try_count) {
+            if try_fold_continuous_slack(ws, cand, def_inc, other_inc)? {
+                progress = true;
+                break;
+            }
+        }
+    }
+
+    Ok(progress)
+}
+
+fn collect_open_fold_incidents(
+    ws: &working::Working,
+    col_idx: usize,
+    col_slot: u32,
+    clock: &mut clock::DetClock,
+) -> Option<Vec<RowIncident>> {
+    let inc = ws.row_inc.get(col_idx)?;
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
+    );
+    let mut live = Vec::with_capacity(MAX_FOLD_DEGREE);
+    for &r_idx in inc {
+        let row = ws.rows.get(r_idx)?;
+        if !row.live {
+            continue;
+        }
+        let coeff = row_coeff(&row.terms, col_slot);
+        if coeff == 0 {
+            continue;
+        }
+        if row.guard != working::Guard::Open
+            || row.shadow_of_indicator.is_some()
+            || live.iter().any(|prev: &RowIncident| prev.row_idx == r_idx)
+            || live.len() >= MAX_FOLD_DEGREE
+        {
+            return None;
+        }
+        live.push(RowIncident {
+            row_idx: r_idx,
+            coeff,
+        });
+    }
+    if live.is_empty() { None } else { Some(live) }
+}
+
+fn try_fold_continuous_slack(
+    ws: &mut working::Working,
+    cand: FoldCandidate,
+    def_inc: RowIncident,
+    other_inc: Option<RowIncident>,
+) -> Result<bool, record::Contradiction> {
+    let Some(def_row) = ws.rows.get(def_inc.row_idx).cloned() else {
+        return Ok(false);
+    };
+    if def_row.terms.len() < 2 {
+        return Ok(false);
+    }
+    let Some((rhs, dir)) = fold_direction(def_inc.coeff, def_row.lower, def_row.upper) else {
+        return Ok(false);
+    };
+    let cost_ok = match dir {
+        FoldDirection::Increase => cand.all_nonpos,
+        FoldDirection::Decrease => cand.all_nonneg,
+    };
+    if !cost_ok {
+        return Ok(false);
+    }
+
+    let other_row = match other_inc {
+        Some(other) => {
+            let Some(row) = ws.rows.get(other.row_idx) else {
+                return Ok(false);
+            };
+            if row_blocks_fold(row, other.coeff, dir) {
+                return Ok(false);
+            }
+            Some(row)
+        }
+        None => None,
+    };
+
+    let Some(formula) = build_formula(ws, cand.col_slot, def_inc.coeff, rhs, &def_row.terms, false)
+    else {
+        return Ok(false);
+    };
+    if other_inc.is_some() {
+        let fill = def_row.terms.len().saturating_sub(1);
+        let max_fill = if formula.denom == 1 {
+            MAX_SUBSTITUTE_FILL
+        } else {
+            MAX_SCALED_SUBSTITUTE_FILL
+        };
+        if i64::try_from(fill).unwrap_or(i64::MAX) > max_fill {
+            return Ok(false);
+        }
+    }
+    if !is_implied_free_with_witness(ws, &formula, cand.bounds, cand.open, other_row) {
+        return Ok(false);
+    }
+
+    apply_formula_substitution(
+        ws,
+        def_inc.row_idx,
+        def_row.orig_id,
+        formula,
+        SubstitutionRecordKind::SlackFold,
+    )
+}
+
+fn fold_direction(
+    def_coeff: i64,
+    lower: Option<i128>,
+    upper: Option<i128>,
+) -> Option<(i128, FoldDirection)> {
+    if def_coeff == 0 {
+        return None;
+    }
+    match (lower, upper) {
+        (None, Some(hi)) => Some((
+            hi,
+            if def_coeff > 0 {
+                FoldDirection::Increase
+            } else {
+                FoldDirection::Decrease
+            },
+        )),
+        (Some(lo), None) => Some((
+            lo,
+            if def_coeff > 0 {
+                FoldDirection::Decrease
+            } else {
+                FoldDirection::Increase
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn row_blocks_fold(other: &working::WorkingRow, other_coeff: i64, dir: FoldDirection) -> bool {
+    match dir {
+        FoldDirection::Increase => {
+            (other_coeff > 0 && other.upper.is_some()) || (other_coeff < 0 && other.lower.is_some())
+        }
+        FoldDirection::Decrease => {
+            (other_coeff > 0 && other.lower.is_some()) || (other_coeff < 0 && other.upper.is_some())
+        }
+    }
+}
+
+fn is_implied_free_with_witness(
+    ws: &working::Working,
+    formula: &working::Formula,
+    bounds: domain::Bounds,
+    open: math::Open,
+    witness: Option<&working::WorkingRow>,
+) -> bool {
+    let mut lo_ok = open.lower_open;
+    let mut hi_ok = open.upper_open;
+    if lo_ok && hi_ok {
+        return true;
+    }
+    let denom = i128::from(formula.denom);
+    if let Some(span) = math::Span::over(&formula.terms, &ws.boxes, &ws.opens)
+        && span.open() == (0, 0)
+        && let (Some(num_min), Some(num_max)) = (
+            formula.rhs.checked_add(span.least),
+            formula.rhs.checked_add(span.most),
+        )
+    {
+        if !lo_ok
+            && i128::from(bounds.lower())
+                .checked_mul(denom)
+                .is_some_and(|scaled_lo| num_min >= scaled_lo)
+        {
+            lo_ok = true;
+        }
+        if !hi_ok
+            && i128::from(bounds.upper())
+                .checked_mul(denom)
+                .is_some_and(|scaled_hi| num_max <= scaled_hi)
+        {
+            hi_ok = true;
+        }
+    }
+    if lo_ok && hi_ok {
+        return true;
+    }
+    let Some(row) = witness else {
+        return false;
+    };
+    if !lo_ok
+        && row_implies_column_side(
+            row,
+            formula.column,
+            domain::Side::Lower,
+            bounds.lower(),
+            &ws.boxes,
+            &ws.opens,
+        )
+    {
+        lo_ok = true;
+    }
+    if !hi_ok
+        && row_implies_column_side(
+            row,
+            formula.column,
+            domain::Side::Upper,
+            bounds.upper(),
+            &ws.boxes,
+            &ws.opens,
+        )
+    {
+        hi_ok = true;
+    }
+
+    lo_ok && hi_ok
+}
+
+fn row_implies_column_side(
+    row: &working::WorkingRow,
+    col_slot: u32,
+    side: domain::Side,
+    bound: i64,
+    boxes: &[domain::Bounds],
+    opens: &[math::Open],
+) -> bool {
+    if !row.live || row.guard != working::Guard::Open || row.shadow_of_indicator.is_some() {
+        return false;
+    }
+    let mut target_coeff: Option<i64> = None;
+    let mut rest_min = 0_i128;
+    let mut rest_max = 0_i128;
+    let mut open_min = 0_u32;
+    let mut open_max = 0_u32;
+
+    for &(slot, coeff) in &row.terms {
+        if slot == col_slot {
+            if target_coeff.is_some() || coeff == 0 {
+                return false;
+            }
+            target_coeff = Some(coeff);
+            continue;
+        }
+        if coeff == 0 {
+            continue;
+        }
+        let Ok(idx) = usize::try_from(slot) else {
+            return false;
+        };
+        let (Some(&b), Some(&o)) = (boxes.get(idx), opens.get(idx)) else {
+            return false;
+        };
+        let a = i128::from(coeff);
+        if coeff > 0 {
+            if o.lower_open {
+                open_min = open_min.saturating_add(1);
+            } else {
+                let Some(next) = a
+                    .checked_mul(i128::from(b.lower()))
+                    .and_then(|v| rest_min.checked_add(v))
+                else {
+                    return false;
+                };
+                rest_min = next;
+            }
+            if o.upper_open {
+                open_max = open_max.saturating_add(1);
+            } else {
+                let Some(next) = a
+                    .checked_mul(i128::from(b.upper()))
+                    .and_then(|v| rest_max.checked_add(v))
+                else {
+                    return false;
+                };
+                rest_max = next;
+            }
+        } else {
+            if o.upper_open {
+                open_min = open_min.saturating_add(1);
+            } else {
+                let Some(next) = a
+                    .checked_mul(i128::from(b.upper()))
+                    .and_then(|v| rest_min.checked_add(v))
+                else {
+                    return false;
+                };
+                rest_min = next;
+            }
+            if o.lower_open {
+                open_max = open_max.saturating_add(1);
+            } else {
+                let Some(next) = a
+                    .checked_mul(i128::from(b.lower()))
+                    .and_then(|v| rest_max.checked_add(v))
+                else {
+                    return false;
+                };
+                rest_max = next;
+            }
+        }
+    }
+
+    let Some(a_k) = target_coeff.map(i128::from) else {
+        return false;
+    };
+    let bound_i = i128::from(bound);
+    match side {
+        domain::Side::Lower => {
+            if a_k > 0 {
+                open_max == 0
+                    && row.lower.is_some_and(|l| {
+                        l.checked_sub(rest_max)
+                            .zip(a_k.checked_mul(bound_i))
+                            .is_some_and(|(lhs, rhs)| lhs >= rhs)
+                    })
+            } else {
+                open_min == 0
+                    && row.upper.is_some_and(|u| {
+                        rest_min
+                            .checked_sub(u)
+                            .zip(
+                                a_k.checked_neg()
+                                    .and_then(|abs_a| abs_a.checked_mul(bound_i)),
+                            )
+                            .is_some_and(|(lhs, rhs)| lhs >= rhs)
+                    })
+            }
+        }
+        domain::Side::Upper => {
+            if a_k > 0 {
+                open_min == 0
+                    && row.upper.is_some_and(|u| {
+                        u.checked_sub(rest_min)
+                            .zip(a_k.checked_mul(bound_i))
+                            .is_some_and(|(lhs, rhs)| lhs <= rhs)
+                    })
+            } else {
+                open_max == 0
+                    && row.lower.is_some_and(|l| {
+                        rest_max
+                            .checked_sub(l)
+                            .zip(
+                                a_k.checked_neg()
+                                    .and_then(|abs_a| abs_a.checked_mul(bound_i)),
+                            )
+                            .is_some_and(|(lhs, rhs)| lhs <= rhs)
+                    })
+            }
+        }
+    }
 }
 
 /// Merges identical/parallel unfixed integer columns with compatible zero-based domains `[0, u]`.
@@ -1575,5 +2165,268 @@ mod tests {
         assert!(
             !reduce::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap()
         );
+    }
+
+    #[test]
+    fn zero_cost_equality_singleton_and_continuous_slack_fold_preserve_postsolve() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // 1. Zero-cost equality singleton bound substitution:
+        //    s0 + x0 + x1 = 10, s0 in [0, 3] continuous, obj = 2*x0 + 3*x1 (zero cost on s0)
+        //    x0 in [0, 10], x1 in [0, 10], x0 + 2*x1 >= 12 (non-redundant second row on x0, x1)
+        //    s0 is degree 1 -> folded into 7 <= x0 + x1 <= 10.
+        // 2. Degree-2 continuous slack folding:
+        //    2*c + y0 <= 4 (push c UP, obj = -2*c), c + y1 >= 3 (y0 in [0, 2], y1 in [0, 3])
+        //    c in [0, 3] continuous -> c folded into 2*y1 - y0 >= 2!
+        let mut b = problem::builder::Builder::new();
+        let s0 = b.add_continuous(0, 3).unwrap();
+        let x0 = b.add_integer(0, 10).unwrap();
+        let x1 = b.add_integer(0, 10).unwrap();
+        let c = b.add_continuous(0, 3).unwrap();
+        let y0 = b.add_integer(0, 2).unwrap();
+        let y1 = b.add_integer(0, 3).unwrap();
+
+        let r_eq = b
+            .add_linear_domain(
+                vec![(s0, 1), (x0, 1), (x1, 1)],
+                domain::Range::Equal(10),
+                tag(0),
+            )
+            .unwrap();
+        b.add_linear_domain(vec![(x0, 1), (x1, 2)], domain::Range::AtLeast(12), tag(1))
+            .unwrap();
+        let r_def = b
+            .add_linear_domain(vec![(c, 2), (y0, 1)], domain::Range::AtMost(4), tag(2))
+            .unwrap();
+        b.add_linear_domain(vec![(c, 1), (y1, 1)], domain::Range::AtLeast(3), tag(3))
+            .unwrap();
+        b.objective(vec![(x0, 2), (x1, 3), (c, -2), (y0, 1), (y1, 1)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk_ref = test_clock();
+        let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
+        assert!(
+            !reduce::substitute_equalities(
+                &mut ws_ref,
+                space::Acceptance::Refusing,
+                None,
+                &mut clk_ref,
+            )
+            .unwrap()
+        );
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(
+            reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
+                .unwrap()
+        );
+        assert!(ws.eliminated.get(s0.slot()).copied().unwrap_or(false));
+        assert!(ws.eliminated.get(c.slot()).copied().unwrap_or(false));
+        assert!(
+            ws.rows
+                .get(r_eq.slot())
+                .is_some_and(|r| r.live && r.terms.len() == 2)
+        );
+        assert!(ws.rows.get(r_def.slot()).is_some_and(|r| !r.live));
+        assert!(ws.records.iter().any(|r| matches!(
+            r,
+            record::Record::BoundSubstituted { column, row } if *column == s0 && *row == r_eq
+        )));
+        assert!(ws.records.iter().any(|r| matches!(
+            r,
+            record::Record::SlackFolded { column, row } if *column == c && *row == r_def
+        )));
+
+        // Direct postsolve check of `substitute_equalities` + `emit_reduced` with fractional c = 3/2
+        // (y0 = 1, y1 = 3, x0 = 4, x1 = 4 -> s0 = 2, c = 3/2).
+        let emitted = crate::presolve::emit::emit_reduced(&ws, &prob, None, &mut clk).unwrap();
+        let mut sub_vals = vec![number::Rational::from(0_i64); emitted.problem.columns().len()];
+        for (orig_slot, fate) in emitted
+            .postsolve
+            .column_fates()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            if let crate::presolve::postsolve::Fate::Kept(rc) = fate
+                && let Some(dst) = sub_vals.get_mut(rc.slot())
+            {
+                *dst = if orig_slot == x0.slot() || orig_slot == x1.slot() {
+                    number::Rational::from(4_i64)
+                } else if orig_slot == y0.slot() {
+                    number::Rational::from(1_i64)
+                } else if orig_slot == y1.slot() {
+                    number::Rational::from(3_i64)
+                } else {
+                    number::Rational::from(0_i64)
+                };
+            }
+        }
+        let orig_from_sub = emitted.postsolve.uncrush_rational(&sub_vals).unwrap();
+        assert_eq!(
+            orig_from_sub.get(c.slot()),
+            Some(&number::Rational::new(3, 2).unwrap())
+        );
+        assert_eq!(
+            orig_from_sub.get(s0.slot()),
+            Some(&number::Rational::from(2_i64))
+        );
+        check::check_problem(&prob, &orig_from_sub, check::CheckMode::Integral).unwrap();
+
+        // Full presolve + exact rational uncrush check (dual fixing may fix y0 = 0, so c = 2).
+        let mut pclk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        let mut vals = vec![number::Rational::from(0_i64); red.problem.columns().len()];
+        for (orig_slot, fate) in red
+            .postsolve
+            .column_fates()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            if let crate::presolve::postsolve::Fate::Kept(rc) = fate
+                && let Some(dst) = vals.get_mut(rc.slot())
+            {
+                *dst = if orig_slot == x0.slot() || orig_slot == x1.slot() {
+                    number::Rational::from(4_i64)
+                } else if orig_slot == y0.slot() {
+                    number::Rational::from(0_i64)
+                } else if orig_slot == y1.slot() {
+                    number::Rational::from(3_i64)
+                } else {
+                    number::Rational::from(0_i64)
+                };
+            }
+        }
+        let orig_rats = red.postsolve.uncrush_rational(&vals).unwrap();
+        check::check_problem(&prob, &orig_rats, check::CheckMode::Integral).unwrap();
+    }
+
+    #[test]
+    fn vub_cascade_parametric_ladder_from_singleton_bound_and_outer_rounding() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // Parametric ladder K = 1, 2, 4 of coupled blocks:
+        // Each block k has:
+        //   s_k (deg-1 cont, [0, 1], zero cost) + 2*x_k + z_k = 5, x_k in [0, 2], z_k in [0, 2]
+        //   => clean tightens x_k in [1, 2] (outer-rounded from 2*x_k >= 2)
+        //   => VUB row x_k - 3049*y_k <= 0 forces y_k = 1
+        //   => neither x_k, z_k, nor s_k is implied-free, so s_k is BoundSubstituted into
+        //      4 <= 2*x_k + z_k <= 5 while preserving fractional optimum x_k = 1.5, z_k = 1, s_k = 1!
+        for k_count in [1_usize, 2, 4] {
+            let mut b = problem::builder::Builder::new();
+            let mut xs = Vec::with_capacity(k_count);
+            let mut zs = Vec::with_capacity(k_count);
+            let mut ys = Vec::with_capacity(k_count);
+            let mut slacks = Vec::with_capacity(k_count);
+            let mut obj_terms = Vec::new();
+            for idx in 0..k_count {
+                let s = b.add_continuous(0, 1).unwrap();
+                let x = b.add_continuous(0, 2).unwrap();
+                let z = b.add_integer(0, 2).unwrap();
+                let y = b.add_binary().unwrap();
+                b.add_linear_domain(
+                    vec![(s, 1), (x, 2), (z, 1)],
+                    domain::Range::Equal(5),
+                    tag(u32::try_from(idx * 3).unwrap()),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(x, 1), (y, -3049)],
+                    domain::Range::AtMost(0),
+                    tag(u32::try_from(idx * 3 + 1).unwrap()),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(x, 1), (z, 1)],
+                    domain::Range::AtLeast(2),
+                    tag(u32::try_from(idx * 3 + 2).unwrap()),
+                )
+                .unwrap();
+                obj_terms.push((x, 1));
+                obj_terms.push((z, 3));
+                obj_terms.push((y, 10));
+                xs.push(x);
+                zs.push(z);
+                ys.push(y);
+                slacks.push(s);
+            }
+            b.objective(obj_terms).unwrap();
+            let prob = b.build().unwrap();
+
+            let mut pclk = test_clock();
+            let out = presolve::Presolve::run(
+                &prob,
+                policy::PresolvePolicy::default(),
+                space::Acceptance::Every,
+                None,
+                None,
+                &mut pclk,
+            )
+            .unwrap();
+            let record::Outcome::Reduced(red) = out else {
+                panic!("expected Reduced for K={k_count}");
+            };
+            let fates = red.postsolve.column_fates().unwrap();
+            for &y in &ys {
+                assert_eq!(
+                    fates.get(y.slot()).copied(),
+                    Some(crate::presolve::postsolve::Fate::Fixed {
+                        value: 1,
+                        fixing: record::Fixing::Activity,
+                    }),
+                    "binary VUB y must be fixed to 1 for K={k_count}"
+                );
+            }
+            for &s in &slacks {
+                assert!(
+                    matches!(
+                        fates.get(s.slot()),
+                        Some(crate::presolve::postsolve::Fate::Substituted(_))
+                    ),
+                    "zero-cost equality singleton must be substituted for K={k_count}"
+                );
+            }
+            let mut red_vals = vec![number::Rational::from(0_i64); red.problem.columns().len()];
+            for &x in &xs {
+                if let Some(crate::presolve::postsolve::Fate::Kept(rc)) = fates.get(x.slot())
+                    && let Some(dst) = red_vals.get_mut(rc.slot())
+                {
+                    *dst = number::Rational::new(3, 2).unwrap();
+                }
+            }
+            for &z in &zs {
+                if let Some(crate::presolve::postsolve::Fate::Kept(rc)) = fates.get(z.slot())
+                    && let Some(dst) = red_vals.get_mut(rc.slot())
+                {
+                    *dst = number::Rational::from(1_i64);
+                }
+            }
+            let orig_vals = red.postsolve.uncrush_rational(&red_vals).unwrap();
+            for (&x, &s) in xs.iter().zip(&slacks) {
+                assert_eq!(
+                    orig_vals.get(x.slot()),
+                    Some(&number::Rational::new(3, 2).unwrap())
+                );
+                assert_eq!(
+                    orig_vals.get(s.slot()),
+                    Some(&number::Rational::from(1_i64))
+                );
+            }
+            check::check_problem(&prob, &orig_vals, check::CheckMode::Integral).unwrap();
+        }
     }
 }

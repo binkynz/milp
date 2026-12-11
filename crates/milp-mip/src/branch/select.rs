@@ -16,6 +16,7 @@ use crate::policy;
 const DEFAULT_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(8_192);
 const MIN_SB_WORK_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(1_024);
 const SB_ROOT_LP_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(32_768);
+const SB_SHALLOW_ROOT_LP_CAP_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(16_384);
 const SB_WARMUP_FLOOR_SUB_TICKS: u64 = clock::DetClock::work_units_to_sub_ticks(4_096);
 const SB_MAX_BACKOFF_SHIFT: u8 = 2;
 const DEPTH_HALF_LIFE: u64 = 8;
@@ -207,6 +208,9 @@ impl ReliabilitySelector {
                         reason: clock::StopReason::Cancelled,
                     });
                 }
+                if trail.bounds(cand.col).is_some_and(|b| b.is_fixed()) {
+                    continue;
+                }
                 let elapsed = clock.spent_sub_ticks().saturating_sub(sb_work_start);
                 if elapsed >= budget.work_cap
                     || probes_done >= budget.max_probes
@@ -291,7 +295,8 @@ impl ReliabilitySelector {
                         &input.policy.scoring,
                     );
                     probed_scores.push((cand, probe_out));
-                    break;
+                    fails = 0;
+                    continue;
                 }
 
                 record_probe_observations(
@@ -655,11 +660,9 @@ fn compute_sb_budget(
         .saturating_add(root_lp_sub.min(node_lp_sub.max(SB_ROOT_LP_CAP_SUB_TICKS)))
         .saturating_add(SB_WARMUP_FLOOR_SUB_TICKS);
     let sb_within_share = sb_sub.saturating_mul(3) <= effective_lp_sub;
-    let share_abort = input.depth >= SHARE_ABORT_MIN_DEPTH && !sb_within_share;
-    let allow_sb = input.policy.probe.max_pivots.get() > 0
-        && !was_in_cooldown
-        && !share_abort
-        && resolve_pass < 2;
+    let share_abort =
+        (input.depth >= SHARE_ABORT_MIN_DEPTH || resolve_pass >= 1) && !sb_within_share;
+    let allow_sb = input.policy.probe.max_pivots.get() > 0 && !was_in_cooldown && !share_abort;
 
     let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
         / DEPTH_HALF_LIFE.saturating_add(u64::from(input.depth));
@@ -686,22 +689,29 @@ fn compute_sb_budget(
     let policy_cap = clock::DetClock::work_units_to_sub_ticks(
         u64::from(input.policy.probe.max_pivots.get()).saturating_mul(128),
     );
-    let base_work_cap = DEFAULT_SB_WORK_CAP_SUB_TICKS
-        .min(policy_cap)
-        .max(MIN_SB_WORK_CAP_SUB_TICKS);
+    let shallow_lp_anchor = node_lp_sub.max(root_lp_sub.min(SB_SHALLOW_ROOT_LP_CAP_SUB_TICKS));
+    let anchor_cap = if input.depth <= 2 {
+        (shallow_lp_anchor / 2).min(DEFAULT_SB_WORK_CAP_SUB_TICKS.saturating_mul(2))
+    } else {
+        (shallow_lp_anchor / 2).min(DEFAULT_SB_WORK_CAP_SUB_TICKS)
+    };
+    let base_work_cap = anchor_cap.min(policy_cap).max(MIN_SB_WORK_CAP_SUB_TICKS);
     let scaled_work_cap =
         u64::try_from((u128::from(base_work_cap) * combined_scale_ppm) / u128::from(PPM_SCALE))
             .unwrap_or(base_work_cap)
             .max(MIN_SB_WORK_CAP_SUB_TICKS);
-    let work_cap = if resolve_pass >= 1 {
-        (scaled_work_cap / 2).max(MIN_SB_WORK_CAP_SUB_TICKS)
-    } else {
-        scaled_work_cap
-    };
+    let pass_shift = u32::try_from(resolve_pass).unwrap_or(16).min(16);
+    let work_cap = (scaled_work_cap >> pass_shift).max(MIN_SB_WORK_CAP_SUB_TICKS);
 
     let lookahead_cap = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
     let (eff_lookahead, max_probes) = if resolve_pass >= 1 {
-        (1_usize.min(lookahead_cap), 2_usize.min(lookahead_cap))
+        let probe_shift = u32::try_from(resolve_pass.saturating_sub(1))
+            .unwrap_or(8)
+            .min(8);
+        (
+            1_usize.min(lookahead_cap),
+            (2_usize >> probe_shift).max(1).min(lookahead_cap),
+        )
     } else {
         match input.depth {
             0..=2 => (lookahead_cap, lookahead_cap),
@@ -1143,14 +1153,55 @@ mod tests {
         assert!(depth8_unrel.allow_sb);
         assert!(depth8_half_rel.work_cap < depth8_unrel.work_cap);
 
-        // Resolve pass >= 2 skips SB completely.
-        let pass2 = select::compute_sb_budget(&depth0_input, 2, false, 4, 4);
-        assert!(!pass2.allow_sb);
+        // Resolve passes >= 1 halve budget smoothly when within SB share and abort when over share.
+        let pass0 = select::compute_sb_budget(&depth0_input, 0, false, 4, 4);
+        let pass2_over_share = select::compute_sb_budget(&depth0_input, 2, false, 4, 4);
+        assert!(!pass2_over_share.allow_sb);
+        let pass1_within = select::compute_sb_budget(&depth8_input, 1, false, 4, 4);
+        let pass2_within = select::compute_sb_budget(&depth8_input, 2, false, 4, 4);
+        assert!(pass1_within.allow_sb);
+        assert!(pass2_within.allow_sb);
+        assert!(pass2_within.work_cap <= pass1_within.work_cap);
+        assert!(pass1_within.max_probes >= pass2_within.max_probes);
+        let _ = pass0;
+
+        // Shallow depth <= 2 work_cap scales proportionally with node_lp_sub.max(root_lp_sub.min(16_384 WU)).
+        let mut m_small = crate::kernel::metrics::Metrics::new();
+        m_small.record_phase(
+            crate::kernel::metrics::Phase::RootLp,
+            clock::DetClock::work_units_to_sub_ticks(4_000),
+        );
+        let mut m_large = crate::kernel::metrics::Metrics::new();
+        m_large.record_phase(
+            crate::kernel::metrics::Phase::NodeLp,
+            clock::DetClock::work_units_to_sub_ticks(32_768),
+        );
+        let b_small = select::compute_sb_budget(
+            &branch::BranchInput {
+                metrics: &m_small,
+                ..depth0_input
+            },
+            0,
+            false,
+            4,
+            4,
+        );
+        let b_large = select::compute_sb_budget(
+            &branch::BranchInput {
+                metrics: &m_large,
+                ..depth0_input
+            },
+            0,
+            false,
+            4,
+            4,
+        );
+        assert!(b_small.work_cap < b_large.work_cap);
         let _ = &mut sel;
     }
 
     #[test]
-    fn zero_gain_probes_trigger_sb_cooldown_and_forced_fixing_breaks_early() {
+    fn zero_gain_probes_trigger_sb_cooldown_and_batch_multiple_forced_fixings() {
         use crate::branch::trail;
         use crate::lp_bridge::session;
 
@@ -1219,7 +1270,7 @@ mod tests {
             },
         ];
 
-        // Probing x0 triggers TightenedResolve and breaks early without probing x1 or x2.
+        // Probing x0 triggers TightenedResolve while continuing to probe x1 in the same batch.
         let out = sel
             .select_with_lp(
                 branch::BranchInput {
@@ -1238,8 +1289,7 @@ mod tests {
             .unwrap();
         assert!(matches!(out, select::LpSelectOutcome::TightenedResolve(_)));
         assert!(sel.table().entry(x0).is_some());
-        assert!(sel.table().entry(x1).is_none());
-        assert!(sel.table().entry(x2).is_none());
+        assert!(sel.table().entry(x1).is_some());
 
         // Zero-gain arms must classify as ZeroGain and activate cooldown after trigger rounds.
         let zero_arm = crate::branch::probe::ProbeArmOutcome::Optimal {
@@ -1342,6 +1392,103 @@ mod tests {
             !pending
                 .sb_rounds
                 .contains(&branch::SbRoundOutcome::ZeroGain)
+        );
+    }
+
+    #[test]
+    fn batched_forced_fixings_resolve_multiple_implications_in_one_pass() {
+        use crate::branch::trail;
+        use crate::lp_bridge::session;
+
+        let mut mb = milp_core::problem::builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        // Two independent implications: 2 x0 + 2 x1 >= 3 and 2 x2 + 2 x3 >= 3.
+        // LP optimum: (1, 0.5, 1, 0.5) -> probing x1 and x3 fixes BOTH x1>=1 and x3>=1 in 1 batch!
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(
+                milp_core::problem::constraint::Tag::new(0),
+            ),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x2, 2), (x3, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(
+                milp_core::problem::constraint::Tag::new(1),
+            ),
+        )
+        .unwrap();
+        mb.add_level(
+            milp_core::problem::objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2), (x2, 1), (x3, 2)],
+            0_i64,
+            milp_core::problem::objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let session::LpOutcome::Optimal {
+            objective_approx: parent_obj,
+            ..
+        } = lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+            .unwrap()
+        else {
+            panic!("expected Optimal");
+        };
+
+        let mut tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut sel = select::ReliabilitySelector::new(11);
+        let pol = policy::BranchPolicy::default();
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let cands = vec![
+            branch::BranchCandidate {
+                col: x1,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 100,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+            branch::BranchCandidate {
+                col: x3,
+                lp_value: 0.5,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 50,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            },
+        ];
+
+        let out = sel
+            .select_with_lp(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 0),
+                    depth: 0,
+                    policy: &pol,
+                    candidates: &cands,
+                    metrics: &metrics,
+                },
+                select::LpSelectContext::new(parent_obj, None, 0),
+                &mut lp,
+                &mut tr,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            select::LpSelectOutcome::TightenedResolve(vec![
+                branch::DomainBoundChange::new(x1, domain::Side::Lower, 1),
+                branch::DomainBoundChange::new(x3, domain::Side::Lower, 1),
+            ])
         );
     }
 }

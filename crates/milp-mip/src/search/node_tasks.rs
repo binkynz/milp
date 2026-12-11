@@ -10,7 +10,7 @@ use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool, round};
-use crate::heur::{self, ledger, suite};
+use crate::heur::{self, dive, ledger, suite};
 use crate::kernel::{conflict, metrics};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
@@ -560,7 +560,13 @@ fn run_tree_heur_pass(
         cancel,
         selected_rules: selected_slice,
     };
-    let cands = slot.heur_suite.run_stage(req, h_frame.clock_mut())?;
+    let cands = slot.heur_suite.run_stage_with_hints(
+        req,
+        dive::DiveHints::new()
+            .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
+            .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),
+        h_frame.clock_mut(),
+    )?;
     let _ = h_frame.finish();
     let spent = slot
         .state
@@ -624,46 +630,60 @@ fn run_tree_heur_pass(
         }
     }
 
-    if spent > 0 || !out.candidates.is_empty() {
-        let delta_outcome = if out.candidates.is_empty() {
-            heur::SlotOutcome::NoSolution
-        } else {
-            heur::SlotOutcome::FoundSolution
-        };
-        let lns_no_lp_bailout = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
-            && out.candidates.is_empty()
-            && slot.heur_suite.last_lns_lp_solves() == 0;
-        let record_slot = if lns_no_lp_bailout {
-            policy::HeuristicSlot::GLOBAL
-        } else {
-            heur_slot
-        };
-        out.ledger
-            .record(heur::LedgerDelta::new(record_slot, spent, delta_outcome, 0));
-    }
+    let lp_sub = view
+        .metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp)
+        .saturating_add(
+            slot.state
+                .pending
+                .metrics
+                .phase_sub_ticks
+                .get(metrics::Phase::NodeLp.index())
+                .copied()
+                .unwrap_or(0),
+        );
+    let lns_no_lp_bailout = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
+        && out.candidates.is_empty()
+        && slot.heur_suite.last_lns_lp_solves() == 0;
+    let recorded_work = if lns_no_lp_bailout {
+        spent.min(clock::DetClock::work_units_to_sub_ticks(1))
+    } else {
+        spent
+    };
+    let delta_outcome = if out.candidates.is_empty() {
+        heur::SlotOutcome::NoSolution
+    } else {
+        heur::SlotOutcome::FoundSolution
+    };
+    out.ledger.record(heur::LedgerDelta::new(
+        heur_slot,
+        recorded_work,
+        delta_outcome,
+        0,
+    ));
+    out.ledger.record_tree_lp_checkpoint(heur_slot, lp_sub);
 
     Ok(out)
 }
 
 fn compute_tree_heur_budget(view: &EpochSharedView, heur_slot: policy::HeuristicSlot) -> u64 {
-    let lp_ref = view
-        .metrics
-        .phase_sub_ticks(metrics::Phase::NodeLp)
-        .saturating_add(view.metrics.phase_sub_ticks(metrics::Phase::RootLp));
+    let node_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
     if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let min_lns = clock::DetClock::work_units_to_sub_ticks(32_768).min(lns_cap);
-        let base_lns = (lp_ref / 12).clamp(min_lns, lns_cap);
+        let warmup_floor = clock::DetClock::work_units_to_sub_ticks(2_048).min(lns_cap);
+        let base_lns = (lp_ref / 8).saturating_add(warmup_floor).min(lns_cap);
         if view.incumbent_bound.is_none() {
             (base_lns.saturating_mul(3) / 2).min(lns_cap)
         } else {
             base_lns
         }
     } else {
-        (lp_ref / 24).clamp(
-            clock::DetClock::work_units_to_sub_ticks(16_384),
-            clock::DetClock::work_units_to_sub_ticks(524_288),
-        )
+        let std_floor = clock::DetClock::work_units_to_sub_ticks(2_048);
+        let std_cap = clock::DetClock::work_units_to_sub_ticks(131_072);
+
+        (lp_ref / 16).saturating_add(std_floor).min(std_cap)
     }
 }
 
@@ -989,6 +1009,68 @@ mod tests {
                 &ledger_pol,
             ),
             super::heur::GapStatus::Wide
+        );
+    }
+
+    #[test]
+    fn tree_heur_budget_proportions_lns_to_node_lp_on_low_lp_blocks() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+
+        let mut metrics = metrics::Metrics::new();
+        metrics.record_phase(metrics::Phase::RootLp, wu(400_000));
+        metrics.record_phase(metrics::Phase::NodeLp, wu(512));
+
+        let view = super::EpochSharedView {
+            ctx,
+            mip_policy: mip,
+            shared_pool: Arc::new(pool::CutPool::with_capacity(4)),
+            pool_rev: 1,
+            shared_clauses: Arc::new(conflict::ConflictStore::from_policy(&mip.kernel)),
+            clauses_rev: 1,
+            shared_pseudocosts: Arc::new(super::branch::PseudocostTable::new(1)),
+            pseudocost_rev: 1,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: Some(milp_exact::number::Rational::from(10_i64)),
+            incumbent_kernel_cand: None,
+            incumbent_rev: 1,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            nodes_explored: 1,
+            epoch_index: 1,
+            metrics,
+            level_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+
+        let rins_budget =
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot());
+        assert!(
+            rins_budget < wu(8_192),
+            "low NodeLp must keep LNS budget proportional ({rins_budget})"
+        );
+        let round_budget =
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rounding.slot());
+        assert!(
+            round_budget < wu(8_192),
+            "low NodeLp must keep standard tree heur budget proportional ({round_budget})"
         );
     }
 }

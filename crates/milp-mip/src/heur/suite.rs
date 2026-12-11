@@ -12,12 +12,14 @@ use crate::heur::{
 };
 use crate::kernel::{metrics, model, structure};
 use crate::lp_bridge::{basis, direct};
-use crate::{heur, policy};
+use crate::{branch, heur, policy};
 
 #[derive(Clone, Copy)]
 struct SharedLpArtifacts<'a> {
     warm_basis: Option<&'a basis::BasisState>,
     lowered: Option<&'a Arc<direct::LoweredModel>>,
+    root_point: Option<&'a [f64]>,
+    pseudocosts: Option<&'a branch::PseudocostTable>,
 }
 
 /// Per-rule [`heur::PrimalHeuristic`] adapter dispatching any [`ledger::RuleFamily`].
@@ -49,6 +51,8 @@ impl RuleAdapter {
             SharedLpArtifacts {
                 warm_basis: None,
                 lowered: None,
+                root_point: None,
+                pseudocosts: None,
             },
             cancel,
             clock,
@@ -212,7 +216,7 @@ impl RuleAdapter {
                 cancel,
                 frame.clock_mut(),
             )?,
-            ledger::RuleFamily::Dive(arm) => dive::run_dive(
+            ledger::RuleFamily::Dive(arm) => dive::run_dive_with_hints(
                 input.model,
                 Some(st),
                 dive::DiveRequest {
@@ -225,6 +229,9 @@ impl RuleAdapter {
                     lowered: artifacts.lowered,
                     cfg: dive::DiveConfig::default(),
                 },
+                dive::DiveHints::new()
+                    .with_root_point(artifacts.root_point)
+                    .with_pseudocosts(artifacts.pseudocosts),
                 cancel,
                 frame.clock_mut(),
             )?,
@@ -458,6 +465,7 @@ pub struct HeurSuite {
     pub lp_policy: policy::LpBridgePolicy,
     warm_basis: Option<basis::BasisState>,
     lowered: Option<Arc<direct::LoweredModel>>,
+    root_point: Option<Vec<f64>>,
     lns_cursor: usize,
     last_stage_work: StageWorkSummary,
     last_lns_lp_solves: u64,
@@ -475,6 +483,7 @@ impl HeurSuite {
             lp_policy,
             warm_basis: None,
             lowered: None,
+            root_point: None,
             lns_cursor: 0,
             last_stage_work: StageWorkSummary::default(),
             last_lns_lp_solves: 0,
@@ -503,6 +512,11 @@ impl HeurSuite {
         self.lowered = lowered;
     }
 
+    /// Attaches an optional root LP primal vector used to orient `DiveArm::Linesearch`.
+    pub fn set_root_point(&mut self, root_point: Option<Vec<f64>>) {
+        self.root_point = root_point;
+    }
+
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
     /// standard miss backoff while uniformly skipping all LNS slots when configured.
     pub fn notify_dual_bound_improved(&mut self) {
@@ -517,6 +531,33 @@ impl HeurSuite {
         req: SuiteStageRequest<'_>,
         clock: &mut clock::DetClock,
     ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
+        self.run_stage_with_hints(req, dive::DiveHints::default(), clock)
+    }
+
+    /// Executes [`HeurSuite::run_stage`] while forwarding optional [`dive::DiveHints`]
+    /// (`root_point` and [`branch::PseudocostTable`]) to LP diving rules.
+    pub fn run_stage_with_hints(
+        &mut self,
+        req: SuiteStageRequest<'_>,
+        hints: dive::DiveHints<'_>,
+        clock: &mut clock::DetClock,
+    ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
+        if let Some(root_pt) = hints.root_point {
+            if self.root_point.as_deref() != Some(root_pt) {
+                self.root_point = Some(root_pt.to_vec());
+            }
+        } else if req.stage == heur::ExecutionStage::Root
+            && self.root_point.is_none()
+            && let Some(rel) = req.relaxation
+        {
+            let cached: Vec<f64> = req
+                .model
+                .columns()
+                .iter()
+                .map(|spec| rel.value(spec.id).unwrap_or(0.0))
+                .collect();
+            self.root_point = Some(cached);
+        }
         self.last_stage_work = StageWorkSummary::default();
         self.last_lns_lp_solves = 0;
         if self.heur_policy.enabled == policy::Switch::Off
@@ -653,6 +694,8 @@ impl HeurSuite {
                 SharedLpArtifacts {
                     warm_basis: self.warm_basis.as_ref(),
                     lowered: self.lowered.as_ref(),
+                    root_point: hints.root_point.or(self.root_point.as_deref()),
+                    pseudocosts: hints.pseudocosts,
                 },
                 req.cancel,
                 frame.clock_mut(),

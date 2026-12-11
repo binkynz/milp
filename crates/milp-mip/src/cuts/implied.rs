@@ -122,7 +122,7 @@ fn collect_relations(
     let mut vubs: RelationMap = BTreeMap::new();
     let mut vlbs: RelationMap = BTreeMap::new();
 
-    for vub in separate::iter_all_vubs(env.model.problem, &env.model.structure.vubs) {
+    for vub in separate::iter_all_vubs(env.model.problem, env.vubs()) {
         if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
         }
@@ -643,5 +643,77 @@ fn emit_upper_anchored_clique_vub(
         if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff {
             ctx.cuts.push(cut);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, implied, separate};
+    use crate::kernel::{model, structure};
+
+    #[test]
+    fn implied_collect_relations_reads_env_vubs_for_both_structure_and_derived() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let bin = b.add_binary().unwrap();
+        let cont = b.add_continuous(0, 100).unwrap();
+        b.add_linear_domain(
+            vec![(cont, 1), (bin, -10)],
+            domain::Range::AtMost(0),
+            tag(0),
+        )
+        .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let point = vec![0.3_f64, 3.0_f64];
+
+        let env_struct = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let lookup = separate::SupportBaseLookup::new(prob.constraints().len(), &bases);
+        let mut work_struct = 0_u64;
+        let (vubs_struct, _) =
+            implied::collect_relations(&env_struct, &[], &lookup, 1_000, &mut work_struct);
+        assert_eq!(vubs_struct.get(&cont).map(Vec::len), Some(1));
+
+        let empty_st = structure::Structure::new();
+        let derived =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+        let env_derived = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &empty_st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+        let mut work_derived = 0_u64;
+        let (vubs_derived, _) =
+            implied::collect_relations(&env_derived, &[], &lookup, 1_000, &mut work_derived);
+        assert_eq!(vubs_derived.get(&cont).map(Vec::len), Some(1));
     }
 }
