@@ -3,9 +3,9 @@
 //! completion over [`milp_simplex`].
 //!
 //! Coordinates steering vs. exact bound reconstruction contracts
-//! ([`verify`], [`session`]) under [`milp_core::clock::DetClock`] and
-//! [`milp_core::clock::DummyClockGuard`] so verification checks never perturb
-//! deterministic search budgets.
+//! ([`verify`], [`session`]) under [`milp_core::clock::DetClock`]. Every check that decides
+//! acceptance or steers the search is charged to the caller's clock; only proof emission and
+//! debug-build re-verification run on a muted [`milp_core::clock::DummyClockGuard`] lane.
 
 pub mod basis;
 pub mod completion;

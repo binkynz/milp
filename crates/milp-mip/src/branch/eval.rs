@@ -993,15 +993,28 @@ pub enum IntegralNodeDisposition {
     Rejected,
     /// Verified candidate failed objective dominance cutoff and safely closes this subtree.
     CutoffRejected,
-    /// Candidate verification was cancelled or continuous completion remained undecided.
+    /// Candidate verification was cancelled, the fixed-integer completion re-solve stopped on its
+    /// work budget and can resume from `resume_basis`, or the completion stayed undecided (no
+    /// resume basis), which proves nothing about the subtree and must not close it.
     Paused {
-        /// Whether cancellation (rather than completion budget/numerical limit) stopped checks.
+        /// Whether cancellation (rather than the completion work budget) stopped checks.
         cancelled: bool,
+        /// Basis reached by the interrupted fixed-integer completion LP, resumed on the next visit.
+        resume_basis: Option<basis::BasisState>,
     },
 }
 
 /// Verifies an LP-integral point against exact problem, held-level, and lazy constraints,
 /// emitting tie children or re-enqueue children with newly separated cuts.
+///
+/// When the model has continuous columns the candidate comes from the node LP itself: the node
+/// basis is optimal for the continuous subproblem with the integer columns at their vertex
+/// values, so its exact vertex is reconstructed and verified ([`completion::certify_lp_vertex`])
+/// without building or solving another LP. Only when that exact certification fails (the
+/// floating-point vertex was a hair off integral, or did not verify) are the integer columns
+/// fixed on the working LP and the LP re-solved warm from the node basis
+/// ([`completion::complete_on_working_lp`]); an interrupted re-solve pauses the node with its
+/// reached basis so the next visit resumes it. All of this work is charged to `clock`.
 pub fn evaluate_integral_node(
     req: IntegralNodeRequest<'_>,
     primals: &[f64],
@@ -1011,10 +1024,8 @@ pub fn evaluate_integral_node(
     node_allocator: &mut store::NodeAllocator,
     clock: &mut clock::DetClock,
 ) -> Result<IntegralNodeDisposition, branch::BranchError> {
-    let int_vals: Vec<i64> = req
-        .ctx
-        .problems
-        .problem
+    let prob = &req.ctx.problems.problem;
+    let int_vals: Vec<i64> = prob
         .columns()
         .iter()
         .map(|(col_id, col_def)| {
@@ -1028,6 +1039,23 @@ pub fn evaluate_integral_node(
             }
         })
         .collect();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(int_vals.len().max(1)).unwrap_or(u64::MAX),
+    );
+    let has_continuous = prob
+        .columns()
+        .iter()
+        .any(|(_, c)| c.integrality() == column::Integrality::Continuous);
+
+    let point = if has_continuous {
+        match node_lp_candidate(&req, &int_vals, lp, clock)? {
+            NodeLpCandidate::Exact(values) => candidate::CandidatePoint::ReducedRational(values),
+            NodeLpCandidate::Settled(disposition) => return Ok(*disposition),
+        }
+    } else {
+        candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals))
+    };
 
     let eval_res = candidate::CandidateEvaluator::evaluate(
         candidate::EvalRequest {
@@ -1039,7 +1067,7 @@ pub fn evaluate_integral_node(
             cutoff_rule: candidate::CutoffRule::AtMost,
             source: lazy::Source::Node,
         },
-        candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals)),
+        point,
         req.cancel,
         clock,
     );
@@ -1100,21 +1128,100 @@ pub fn evaluate_integral_node(
     }
 
     match eval_res.rejection {
-        Some(candidate::RejectionReason::Cutoff) => {
-            return Ok(IntegralNodeDisposition::CutoffRejected);
-        }
-        Some(candidate::RejectionReason::Cancelled) => {
-            return Ok(IntegralNodeDisposition::Paused { cancelled: true });
-        }
-        Some(candidate::RejectionReason::Completion(
-            crate::lp_bridge::completion::CompletionStatus::Undecided,
-        )) => {
-            return Ok(IntegralNodeDisposition::Paused { cancelled: false });
-        }
-        _ => {}
+        Some(candidate::RejectionReason::Cutoff) => Ok(IntegralNodeDisposition::CutoffRejected),
+        Some(candidate::RejectionReason::Cancelled) => Ok(IntegralNodeDisposition::Paused {
+            cancelled: true,
+            resume_basis: None,
+        }),
+        _ => Ok(IntegralNodeDisposition::Rejected),
+    }
+}
+
+enum NodeLpCandidate {
+    /// Exact completed point in reduced column order.
+    Exact(Vec<number::Rational>),
+    /// The node is settled without a candidate (rejected or paused).
+    Settled(Box<IntegralNodeDisposition>),
+}
+
+/// Builds the exact candidate of an LP-integral node with continuous columns from the node LP:
+/// first by certifying the node basis vertex, then (only if that fails) by a warm, charged,
+/// resumable fixed-integer re-solve on the working LP, and last by the reduced exact completion
+/// when the working LP's vertex cannot satisfy rows it does not model (indicator payloads).
+fn node_lp_candidate(
+    req: &IntegralNodeRequest<'_>,
+    int_vals: &[i64],
+    lp: &mut session::LpSession,
+    clock: &mut clock::DetClock,
+) -> Result<NodeLpCandidate, branch::BranchError> {
+    let prob = &req.ctx.problems.problem;
+    let km = &req.ctx.problems.kernel_model;
+    if let completion::CompletionStatus::OptimalExact { values } =
+        completion::certify_lp_vertex(lp, km, req.cancel, clock)
+    {
+        return Ok(NodeLpCandidate::Exact(values));
     }
 
-    Ok(IntegralNodeDisposition::Rejected)
+    let fixed: Vec<(column::Id, i64)> = prob
+        .columns()
+        .iter()
+        .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
+        .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v)))
+        .collect();
+    let done = completion::complete_on_working_lp(
+        lp,
+        km,
+        &fixed,
+        req.node.payload.completion_basis.as_ref(),
+        req.cancel,
+        clock,
+    )
+    .map_err(branch::BranchError::Session)?;
+
+    Ok(match done.status {
+        completion::CompletionStatus::OptimalExact { values } => NodeLpCandidate::Exact(values),
+        completion::CompletionStatus::Undecided
+            if clock::CancelToken::flag_cancelled(req.cancel) =>
+        {
+            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
+                cancelled: true,
+                resume_basis: None,
+            }))
+        }
+        completion::CompletionStatus::Undecided if done.resume_basis.is_some() => {
+            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
+                cancelled: false,
+                resume_basis: done.resume_basis,
+            }))
+        }
+        completion::CompletionStatus::Infeasible => {
+            NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Rejected))
+        }
+        completion::CompletionStatus::Undecided => {
+            // The working LP relaxes indicator payloads, so its vertex can solve the fixed LP yet
+            // fail exact verification. The reduced completion activates those payload rows,
+            // charged and capped by the policy node budget. Only a proven infeasible assignment
+            // rejects the point; an undecided verdict proves nothing about this subtree, so the
+            // node pauses without a resume basis and the worker splits it by fallback branching
+            // where it can, instead of closing a subtree that may hold the optimum.
+            let comp_req = completion::CompletionRequest::new(km, &fixed, &req.lp_policy)
+                .with_objective(req.ctx.objective.active_slot);
+            match completion::solve_exact_completion(&comp_req, req.cancel, clock) {
+                completion::CompletionStatus::OptimalExact { values } => {
+                    NodeLpCandidate::Exact(values)
+                }
+                completion::CompletionStatus::Infeasible => {
+                    NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Rejected))
+                }
+                completion::CompletionStatus::Undecided => {
+                    NodeLpCandidate::Settled(Box::new(IntegralNodeDisposition::Paused {
+                        cancelled: clock::CancelToken::flag_cancelled(req.cancel),
+                        resume_basis: None,
+                    }))
+                }
+            }
+        }
+    })
 }
 
 /// Spawns midpoint branching children when an LP-integral relaxation point failed feasibility or
@@ -1949,5 +2056,254 @@ mod tests {
             ctrl.can_separate_node(cuts_pol, 1, &mut sched),
             Some(aux_bits)
         );
+    }
+
+    /// Mixed model with `n` independent blocks `x_i + 2 y_i >= 3`, `x_i` binary, `y_i` in
+    /// `[0, 10]`, minimizing `2 x_i + y_i`: the LP optimum `x_i = 0, y_i = 3/2` is integral on
+    /// the binaries while every continuous column is fractional.
+    fn mixed_integral_ladder(n: usize) -> Arc<milp_core::problem::Problem> {
+        let mut mb = builder::Builder::new();
+        let mut obj = Vec::new();
+        for _ in 0..n {
+            let x = mb.add_binary().unwrap();
+            let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+            mb.add_linear_domain(
+                vec![(x, 1), (y, 2)],
+                domain::Range::AtLeast(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            obj.push((x, 2));
+            obj.push((y, 1));
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+
+        Arc::new(mb.build().unwrap())
+    }
+
+    struct IntegralNodeRun {
+        accepted: Option<crate::branch::state::IncumbentState>,
+        paused_without_resume: bool,
+        charged_sub_ticks: u64,
+        engine_ops: u64,
+        lp_pivots: u64,
+    }
+
+    fn run_integral_node(n: usize) -> IntegralNodeRun {
+        run_integral_node_on(&mixed_integral_ladder(n))
+    }
+
+    fn run_integral_node_on(prob: &Arc<milp_core::problem::Problem>) -> IntegralNodeRun {
+        run_integral_node_with(prob, crate::policy::LpBridgePolicy::default())
+    }
+
+    /// Runs integral-node evaluation with the node LP under the default policy and the
+    /// evaluation request (which sizes the reduced exact completion) under `request_policy`.
+    fn run_integral_node_with(
+        prob: &Arc<milp_core::problem::Problem>,
+        request_policy: crate::policy::LpBridgePolicy,
+    ) -> IntegralNodeRun {
+        use milp_core::clock;
+
+        use crate::branch::trail;
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        let prob = Arc::clone(prob);
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp =
+            session::LpSession::from_kernel_model(&ctx.problems.kernel_model, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let primals = match lp
+            .solve(session::LpRequest::from_policy(&lp_pol), None, &mut clk)
+            .unwrap()
+        {
+            session::LpOutcome::Optimal { primal, .. } => primal,
+            other => panic!("expected optimal node LP, got {other:?}"),
+        };
+        let node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+        let br_trail = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut alloc = store::NodeAllocator::new(0, 2);
+        let req = eval::IntegralNodeRequest {
+            ctx: &ctx,
+            node: &node,
+            lp_policy: request_policy,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            node_lower: None,
+            objective_approx: 0.0,
+            cancel: None,
+        };
+
+        let spent_before = clk.spent_sub_ticks();
+        let engine_before = clk.family_count(clock::CounterFamily::Engine);
+        let pivots_before = lp.counters().pivots;
+        let disp = eval::evaluate_integral_node(
+            req, &primals, &br_trail, &mut lp, None, &mut alloc, &mut clk,
+        )
+        .unwrap();
+        let paused_without_resume = matches!(
+            disp,
+            eval::IntegralNodeDisposition::Paused {
+                cancelled: false,
+                resume_basis: None,
+            }
+        );
+        let accepted = match disp {
+            eval::IntegralNodeDisposition::Accepted { incumbent, .. } => Some(incumbent),
+            _ => None,
+        };
+
+        IntegralNodeRun {
+            accepted,
+            paused_without_resume,
+            charged_sub_ticks: clk.spent_sub_ticks().saturating_sub(spent_before),
+            engine_ops: clk
+                .family_count(clock::CounterFamily::Engine)
+                .saturating_sub(engine_before),
+            lp_pivots: lp.counters().pivots.saturating_sub(pivots_before),
+        }
+    }
+
+    #[test]
+    fn integral_node_with_continuous_columns_is_accepted_from_node_lp_without_completion_solve() {
+        let run = run_integral_node(6);
+        let inc = run
+            .accepted
+            .expect("LP-integral node must be accepted from its own basis vertex");
+        assert!(inc.exact_proven);
+        let half_three = number::Rational::new(3, 2).unwrap();
+        for (slot, q) in inc.candidate.rational_values.iter().enumerate() {
+            if slot % 2 == 0 {
+                assert_eq!(q, &number::Rational::from(0_i128));
+            } else {
+                assert_eq!(q, &half_three);
+            }
+        }
+        // No simplex work: neither engine operations nor pivots happen during acceptance.
+        assert_eq!(run.engine_ops, 0);
+        assert_eq!(run.lp_pivots, 0);
+        // Reconstruction, verification, and postsolve checks are all charged.
+        assert!(run.charged_sub_ticks > 0);
+    }
+
+    #[test]
+    fn integral_node_acceptance_charge_grows_linearly_across_size_ladder() {
+        let sizes = [8_usize, 16, 32, 64];
+        let mut charges = Vec::new();
+        for &n in &sizes {
+            let run = run_integral_node(n);
+            assert!(run.accepted.is_some(), "size {n} must be accepted");
+            assert_eq!(
+                run.engine_ops, 0,
+                "size {n} must not run a completion solve"
+            );
+            assert!(run.charged_sub_ticks > 0);
+            charges.push(run.charged_sub_ticks);
+        }
+        // Doubling the model roughly doubles the charge: no cliffs, no quadratic setup.
+        for pair in charges.windows(2) {
+            let [small, large] = pair else {
+                continue;
+            };
+            // Ratio in [1.6, 2.5], compared in integers to avoid lossy casts.
+            let large10 = large.saturating_mul(10);
+            assert!(
+                large10 >= small.saturating_mul(16) && large10 <= small.saturating_mul(25),
+                "charge ratio {large}/{small} out of the linear band for {charges:?}"
+            );
+        }
+        // Repeatable to the sub-tick.
+        let again: Vec<u64> = sizes
+            .iter()
+            .map(|&n| run_integral_node(n).charged_sub_ticks)
+            .collect();
+        assert_eq!(again, charges);
+    }
+
+    #[test]
+    fn integral_node_violating_continuous_indicator_payload_completes_through_reduced_rows() {
+        // x binary, y in [0, 10], indicator x = 1 => y >= 5, minimize y - x. The LP relaxes the
+        // indicator, so its integral optimum x = 1, y = 0 violates the payload; the node must
+        // still be accepted with the completed y = 5 rather than rejected.
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+        mb.add_indicator(
+            x,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            vec![(y, 1_i64)],
+            milp_core::problem::scalar::LinearRange::ge(5_i64),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, -1), (y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+
+        let run = run_integral_node_on(&prob);
+        let inc = run
+            .accepted
+            .expect("indicator payload must be completed, not rejected");
+        assert_eq!(
+            inc.candidate.rational_values,
+            vec![
+                number::Rational::from(1_i128),
+                number::Rational::from(5_i128)
+            ]
+        );
+        assert!(run.charged_sub_ticks > 0);
+    }
+
+    #[test]
+    fn integral_node_with_undecided_indicator_completion_pauses_instead_of_rejecting() {
+        // Same indicator model as above, but the reduced exact completion only gets a single
+        // pivot, so it stays undecided. An undecided completion proves nothing about the
+        // subtree: the node must pause (so the worker splits or revisits it), never be rejected,
+        // because rejection with no branchable column would close a subtree holding the optimum.
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+        mb.add_indicator(
+            x,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            vec![(y, 1_i64)],
+            milp_core::problem::scalar::LinearRange::ge(5_i64),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, -1), (y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let starved = crate::policy::LpBridgePolicy {
+            node_work_cap: crate::policy::DetBudget::ZERO,
+            ..crate::policy::LpBridgePolicy::default()
+        };
+
+        let run = run_integral_node_with(&prob, starved);
+        assert!(run.accepted.is_none());
+        assert!(run.paused_without_resume);
+        assert!(run.charged_sub_ticks > 0);
     }
 }

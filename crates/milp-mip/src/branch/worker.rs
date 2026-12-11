@@ -1162,9 +1162,18 @@ fn handle_optimal_node(
                     NodeStepKind::IntegralRejected
                 }
             }
-            eval::IntegralNodeDisposition::Paused { cancelled } => {
-                if !cancelled
-                    && let Some((step, children)) = eval::fallback_branch_rejected_integral(
+            eval::IntegralNodeDisposition::Paused {
+                cancelled,
+                resume_basis,
+            } => {
+                // A completion with a resume basis makes progress on the next visit, so it
+                // pauses. An undecided completion without one is split by fallback branching
+                // when an integer column is still unfixed; otherwise it pauses rather than
+                // closing a subtree that was never proven empty.
+                let split = if cancelled || resume_basis.is_some() {
+                    None
+                } else {
+                    eval::fallback_branch_rejected_integral(
                         int_req,
                         primals,
                         &worker.relaxation.trail,
@@ -1172,10 +1181,10 @@ fn handle_optimal_node(
                         &mut worker.runtime.node_allocator,
                         &mut worker.runtime.clock,
                     )
-                {
-                    NodeStepKind::Branched { step, children }
-                } else {
-                    build_paused_step_kind(node, worker, node_lb.as_ref())
+                };
+                match split {
+                    Some((step, children)) => NodeStepKind::Branched { step, children },
+                    None => build_paused_step_kind(node, worker, node_lb.as_ref(), resume_basis),
                 }
             }
             eval::IntegralNodeDisposition::CutoffRejected => NodeStepKind::IntegralRejected,
@@ -1235,7 +1244,7 @@ fn handle_optimal_node(
                 &worker.runtime.clock,
             );
             return Ok(OptimalDisposition::Finished(Box::new(
-                build_paused_step_kind(node, worker, node_lb.as_ref()),
+                build_paused_step_kind(node, worker, node_lb.as_ref(), None),
             )));
         }
         Err(err) => return Err(err),
@@ -1319,13 +1328,19 @@ fn handle_optimal_node(
     }
 }
 
+/// Pauses `node` with the current LP basis; `completion_basis`, when present, is the basis of an
+/// interrupted fixed-integer completion LP that the next visit resumes.
 fn build_paused_step_kind(
     node: &store::StoredNode,
     worker: &mut WorkerState,
     node_lb: Option<&number::Rational>,
+    completion_basis: Option<basis::BasisState>,
 ) -> NodeStepKind {
     let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
     let mut updated = node.clone().with_basis(Some(pause_basis));
+    if completion_basis.is_some() {
+        updated = updated.with_completion_basis(completion_basis);
+    }
     if let Some(lb) = node_lb
         && updated.bound.lower.as_ref().is_none_or(|old| lb > old)
     {

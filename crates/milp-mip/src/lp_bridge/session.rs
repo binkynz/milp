@@ -232,6 +232,14 @@ enum BaseRowOrigin {
     Card(usize),
 }
 
+/// Origin of a live simplex row: a base linear row, a cardinality row, or an active dynamic cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowSource {
+    Linear(usize),
+    Card(usize),
+    Dynamic(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FarkasRowOrigin {
     LinearRow(usize),
@@ -385,6 +393,12 @@ impl LpSession {
 
     pub(crate) fn take_reduced_costs(&mut self) -> Option<verify::RawReducedCostBundle> {
         self.last_reduced_costs.take()
+    }
+
+    /// Puts back reduced costs taken by [`Self::take_reduced_costs`], so a temporary re-solve
+    /// that is rewound afterwards leaves the caller's cached reduced costs untouched.
+    pub(crate) fn restore_reduced_costs(&mut self, saved: Option<verify::RawReducedCostBundle>) {
+        self.last_reduced_costs = saved;
     }
 
     pub(crate) fn last_farkas_ray(&self) -> Option<&FarkasRay> {
@@ -1161,6 +1175,207 @@ impl LpSession {
             .collect()
     }
 
+    /// Reconstructs the exact rational primal vertex of the current simplex basis in canonical
+    /// model column order.
+    ///
+    /// Nonbasic columns rest exactly on the live box side recorded by the basis, and every
+    /// nonbasic row (base, cardinality, or active dynamic cut) holds with equality at its live
+    /// side. Those tight rows form the square system `B_N x_B = b_N - A_N x_N` over the basic
+    /// structural columns, which is solved exactly by p-adic lifting with a sparse Markowitz
+    /// fallback bounded by `factor_limit`. The returned point is the exact vertex of the basis;
+    /// it is not checked against bounds or constraints here, so callers must verify it before
+    /// accepting it as a primal candidate.
+    ///
+    /// All work is charged to `clock`: one [`clock::CounterFamily::Scan`] unit per column, row,
+    /// and tight-row nonzero touched, plus [`clock::CounterFamily::Factorisation`] units for the
+    /// exact solve in proportion to the lifting steps or elimination word operations performed.
+    pub(crate) fn exact_primal_vertex(
+        &self,
+        km: &model::Model,
+        factor_limit: linear::Limit,
+        cancel: Option<&AtomicBool>,
+        clock: &mut clock::DetClock,
+    ) -> Option<Vec<number::Rational>> {
+        if clock::CancelToken::flag_cancelled(cancel) {
+            return None;
+        }
+        let iterate = self.simplex.iterate()?;
+        let eng_model = self.simplex.model();
+        let num_eng_cols = usize::try_from(eng_model.columns()).ok()?;
+        let num_rows = usize::try_from(eng_model.rows()).ok()?;
+        let num_cols = km.num_cols();
+        if self.lowered.col_map.len() != num_cols || num_eng_cols != num_cols {
+            return None;
+        }
+
+        let mut nonbasic_values: Vec<Option<i64>> = Vec::with_capacity(num_cols);
+        let mut basic_index: Vec<Option<usize>> = vec![None; num_cols];
+        let mut basic_count = 0_usize;
+        for (km_slot, &sid) in self.lowered.col_map.iter().enumerate() {
+            let bounds = self.simplex.bounds(bound::Target::Column(sid))?;
+            match iterate.status(sid)? {
+                simplex_basis::Status::Basic => {
+                    *basic_index.get_mut(km_slot)? = Some(basic_count);
+                    basic_count = basic_count.saturating_add(1);
+                    nonbasic_values.push(None);
+                }
+                simplex_basis::Status::Lower => nonbasic_values.push(Some(bounds.lower())),
+                simplex_basis::Status::Upper => nonbasic_values.push(Some(bounds.upper())),
+            }
+        }
+
+        let row_sources = self.row_sources(num_rows);
+        let mut equations: Vec<(BTreeMap<usize, BigRational>, BigRational)> =
+            Vec::with_capacity(basic_count);
+        let mut tight_nnz = 0_usize;
+        let mut pending_scan = u64::try_from(num_cols.saturating_add(num_rows)).unwrap_or(u64::MAX);
+        for (r_idx, source) in row_sources.iter().enumerate() {
+            let r_u32 = u32::try_from(r_idx).ok()?;
+            let eng_row = eng_model.row_id(r_u32)?;
+            let status = iterate.row_status(eng_row)?;
+            if status == simplex_basis::Status::Basic {
+                continue;
+            }
+            if self.simplex.row_deactivated(eng_row) || equations.len() >= basic_count {
+                clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
+                return None;
+            }
+            let bounds = self.simplex.bounds(bound::Target::Row(eng_row))?;
+            let side_value = if status == simplex_basis::Status::Lower {
+                bounds.lower()
+            } else {
+                bounds.upper()
+            };
+            let mut rhs = BigInt::from(side_value);
+            let mut coeffs: BTreeMap<usize, BigRational> = BTreeMap::new();
+            let mut add_term = |slot: usize, coeff: i64| -> Option<()> {
+                if coeff == 0 {
+                    return Some(());
+                }
+                match basic_index.get(slot).copied()? {
+                    Some(b_idx) => {
+                        let entry = coeffs.entry(b_idx).or_insert_with(BigRational::zero);
+                        *entry += BigRational::from_integer(BigInt::from(coeff));
+                    }
+                    None => {
+                        let value = nonbasic_values.get(slot).copied().flatten()?;
+                        rhs -= BigInt::from(coeff) * BigInt::from(value);
+                    }
+                }
+                Some(())
+            };
+            let row_nnz = match (*source)? {
+                RowSource::Linear(slot) => {
+                    let terms = km.linear_terms(slot);
+                    for t in terms {
+                        add_term(t.column.slot(), t.coeff)?;
+                    }
+                    terms.len()
+                }
+                RowSource::Card(slot) => {
+                    let cols = km.cardinality_columns(slot);
+                    for col in cols {
+                        add_term(col.slot(), 1)?;
+                    }
+                    cols.len()
+                }
+                RowSource::Dynamic(d_idx) => {
+                    let cut = self.dynamic_cuts.get(d_idx)?;
+                    for &(col, coeff) in &cut.terms {
+                        add_term(col.slot(), coeff)?;
+                    }
+                    cut.terms.len()
+                }
+            };
+            tight_nnz = tight_nnz.saturating_add(row_nnz);
+            pending_scan = pending_scan.saturating_add(u64::try_from(row_nnz).unwrap_or(u64::MAX));
+            coeffs.retain(|_, v| !v.is_zero());
+            equations.push((coeffs, BigRational::from_integer(rhs)));
+        }
+        clock.record(clock::CounterFamily::Scan, pending_scan.max(1));
+        if equations.len() != basic_count || clock::CancelToken::flag_cancelled(cancel) {
+            return None;
+        }
+
+        let base_ops = u64::try_from(basic_count.saturating_add(tight_nnz))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let (numerators, common_den) = if basic_count == 0 {
+            (BTreeMap::new(), BigInt::one())
+        } else {
+            let Some(solved) = linear::solve_rational_scaled_with(
+                equations,
+                linear::DixonPolicy::AlwaysFirst,
+                factor_limit,
+                cancel,
+            ) else {
+                let failed_ops = match factor_limit {
+                    linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
+                    linear::Limit::Unlimited | _ => base_ops,
+                };
+                clock.record(clock::CounterFamily::Factorisation, failed_ops);
+                return None;
+            };
+            let (nums, den) = solved.solution;
+            let lift_steps = (den.bits() / 60).max(1);
+            clock.record(
+                clock::CounterFamily::Factorisation,
+                solved
+                    .markowitz_ops
+                    .max(lift_steps.saturating_mul(base_ops)),
+            );
+            (nums, den)
+        };
+        if common_den.is_zero() {
+            return None;
+        }
+
+        let mut values = Vec::with_capacity(num_cols);
+        for (slot, fixed) in nonbasic_values.iter().enumerate() {
+            match fixed {
+                Some(v) => values.push(number::Rational::from(i128::from(*v))),
+                None => {
+                    let b_idx = basic_index.get(slot).copied().flatten()?;
+                    let numer = numerators.get(&b_idx).cloned().unwrap_or_else(BigInt::zero);
+                    values
+                        .push(number::Rational::from_bigint_parts(numer, common_den.clone()).ok()?);
+                }
+            }
+        }
+
+        Some(values)
+    }
+
+    fn row_sources(&self, num_rows: usize) -> Vec<Option<RowSource>> {
+        let mut sources: Vec<Option<RowSource>> = vec![None; num_rows];
+        for (slot, maybe_rid) in self.lowered.linear_row_map.iter().enumerate() {
+            if let Some(rid) = maybe_rid
+                && let Ok(r_idx) = usize::try_from(rid.get())
+                && let Some(dst) = sources.get_mut(r_idx)
+            {
+                *dst = Some(RowSource::Linear(slot));
+            }
+        }
+        for (slot, maybe_rid) in self.lowered.card_row_map.iter().enumerate() {
+            if let Some(rid) = maybe_rid
+                && let Ok(r_idx) = usize::try_from(rid.get())
+                && let Some(dst) = sources.get_mut(r_idx)
+            {
+                *dst = Some(RowSource::Card(slot));
+            }
+        }
+        for (d_idx, entry) in self.dynamic_cuts.iter().enumerate() {
+            if entry.active
+                && let Ok(r_idx) = usize::try_from(entry.row.get())
+                && let Some(dst) = sources.get_mut(r_idx)
+            {
+                *dst = Some(RowSource::Dynamic(d_idx));
+            }
+        }
+
+        sources
+    }
+
     /// Computes and certifies an exact rational dual lower bound from the current optimal LP basis
     /// by solving `B^T y_N = c_B` via p-adic lifting with bounded sparse Markowitz fallback.
     pub(crate) fn exact_dual_polish(
@@ -1238,39 +1453,8 @@ impl LpSession {
             col_statuses.push(status);
         }
 
-        #[derive(Clone, Copy)]
-        enum PolishRowSource {
-            Linear(usize),
-            Card(usize),
-            Dynamic(usize),
-        }
-
         let num_rows = usize::try_from(eng_model.rows()).ok()?;
-        let mut row_sources: Vec<Option<PolishRowSource>> = vec![None; num_rows];
-        for (slot, maybe_rid) in self.lowered.linear_row_map.iter().enumerate() {
-            if let Some(rid) = maybe_rid
-                && let Ok(r_idx) = usize::try_from(rid.get())
-                && let Some(dst) = row_sources.get_mut(r_idx)
-            {
-                *dst = Some(PolishRowSource::Linear(slot));
-            }
-        }
-        for (slot, maybe_rid) in self.lowered.card_row_map.iter().enumerate() {
-            if let Some(rid) = maybe_rid
-                && let Ok(r_idx) = usize::try_from(rid.get())
-                && let Some(dst) = row_sources.get_mut(r_idx)
-            {
-                *dst = Some(PolishRowSource::Card(slot));
-            }
-        }
-        for (d_idx, entry) in self.dynamic_cuts.iter().enumerate() {
-            if entry.active
-                && let Ok(r_idx) = usize::try_from(entry.row.get())
-                && let Some(dst) = row_sources.get_mut(r_idx)
-            {
-                *dst = Some(PolishRowSource::Dynamic(d_idx));
-            }
-        }
+        let row_sources = self.row_sources(num_rows);
 
         struct OwnedPolishRow {
             terms: Vec<(u32, i64)>,
@@ -1306,7 +1490,7 @@ impl LpSession {
                 let source = row_sources.get(r_idx).copied().flatten()?;
                 let mut terms = Vec::new();
                 match source {
-                    PolishRowSource::Linear(slot) => {
+                    RowSource::Linear(slot) => {
                         for t in km.linear_terms(slot) {
                             if t.coeff == 0 {
                                 continue;
@@ -1316,13 +1500,13 @@ impl LpSession {
                             terms.push((c_u32, t.coeff));
                         }
                     }
-                    PolishRowSource::Card(slot) => {
+                    RowSource::Card(slot) => {
                         for col in km.cardinality_columns(slot) {
                             let c_u32 = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
                             terms.push((c_u32, 1));
                         }
                     }
-                    PolishRowSource::Dynamic(d_idx) => {
+                    RowSource::Dynamic(d_idx) => {
                         let cut = self.dynamic_cuts.get(d_idx)?;
                         for &(col, coeff) in &cut.terms {
                             if coeff == 0 {

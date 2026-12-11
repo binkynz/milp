@@ -1,5 +1,9 @@
 //! Deterministic lazy-constraint separation (`Fractional` and `IntegralOnly`), owned-column
-//! completion, and presolve coordinate crushing guarded inside [`clock::DummyClockGuard`].
+//! completion, and presolve coordinate crushing.
+//!
+//! Lazy families report their effort through [`lazy::Meter`]; every reported unit is charged to
+//! the caller's [`clock::DetClock`], because lazy checks decide candidate acceptance and add
+//! rows that steer the search.
 
 use std::collections::BTreeMap;
 
@@ -45,7 +49,7 @@ pub enum LazyCutApplyOutcome {
 pub struct LazySeparationOutcome {
     /// Violated original-space rows emitted in canonical `(lazy::Id, row_order)` order.
     pub rows: Vec<(lazy::Id, constraint::LinearConstraint)>,
-    /// Deterministic callback work reported inside `DummyClockGuard`.
+    /// Deterministic callback work reported through [`lazy::Meter`] and charged to the caller's clock.
     pub spent_units: u64,
     /// Diagnostic entry count reported by callbacks.
     pub reported_entries: u64,
@@ -59,7 +63,7 @@ pub struct LazyIntegralVerdict {
     pub held: bool,
     /// Original-space linear constraints separated by refusing families.
     pub rows: Vec<(lazy::Id, constraint::LinearConstraint)>,
-    /// Deterministic work units charged by callbacks inside `DummyClockGuard`.
+    /// Deterministic callback work reported through [`lazy::Meter`] and charged to the caller's clock.
     pub spent_units: u64,
     /// Diagnostic entry count reported by callbacks.
     pub reported_entries: u64,
@@ -84,8 +88,8 @@ pub enum CrushLazyOutcome {
     Unmapped,
 }
 
-/// Stateless coordinator invoking registered [`lazy::LazyFamily`] callbacks inside
-/// [`clock::DummyClockGuard`] so callback runtime work never perturbs deterministic search clocks.
+/// Stateless coordinator invoking registered [`lazy::LazyFamily`] callbacks and charging the
+/// work they report to the caller's deterministic clock.
 pub struct LazyEvaluator;
 
 impl LazyEvaluator {
@@ -99,14 +103,14 @@ impl LazyEvaluator {
     }
 
     /// Invokes fractional separation across all [`lazy::Capabilities::Fractional`] families
-    /// in ascending [`lazy::Id`] order inside [`clock::DummyClockGuard`].
+    /// in ascending [`lazy::Id`] order, charging the work the families report through their
+    /// [`lazy::Meter`] to `clock` as [`clock::CounterFamily::Cut`] units.
     #[must_use]
     pub fn separate_fractional(
         prob: &problem::Problem,
         relaxed_original: &space::Relaxed,
         clock: &mut clock::DetClock,
     ) -> LazySeparationOutcome {
-        let guard = clock.enter_dummy();
         let mut out = LazySeparationOutcome::default();
         let mut meter = lazy::Meter::new();
         let mut scratch = Vec::new();
@@ -124,20 +128,20 @@ impl LazyEvaluator {
         }
         out.spent_units = meter.spent();
         out.reported_entries = meter.reported();
-        let _ = guard.finish();
+        charge_meter(clock, clock::CounterFamily::Cut, &meter);
 
         out
     }
 
     /// Evaluates every registered lazy family's exact integral feasibility predicate against
-    /// `original_point` inside [`clock::DummyClockGuard`].
+    /// `original_point`, charging the reported [`lazy::Meter`] work to `clock` as
+    /// [`clock::CounterFamily::Propagation`] units.
     #[must_use]
     pub fn check_integral(
         prob: &problem::Problem,
         original_point: &space::Point,
         clock: &mut clock::DetClock,
     ) -> LazyIntegralVerdict {
-        let guard = clock.enter_dummy();
         let mut meter = lazy::Meter::new();
         let mut rows = Vec::new();
         let mut held = true;
@@ -154,7 +158,7 @@ impl LazyEvaluator {
                 }
             }
         }
-        let _ = guard.finish();
+        charge_meter(clock, clock::CounterFamily::Propagation, &meter);
 
         LazyIntegralVerdict {
             held,
@@ -164,7 +168,8 @@ impl LazyEvaluator {
         }
     }
 
-    /// Requests exact owned-column completion across registered families inside [`clock::DummyClockGuard`].
+    /// Requests exact owned-column completion across registered families, charging the reported
+    /// [`lazy::Meter`] work to `clock` as [`clock::CounterFamily::Polish`] units.
     #[must_use]
     pub fn complete_owned_columns(
         prob: &problem::Problem,
@@ -174,7 +179,6 @@ impl LazyEvaluator {
         if prob.families().is_empty() {
             return Some(partial_original.clone());
         }
-        let guard = clock.enter_dummy();
         let mut meter = lazy::Meter::new();
         let mut current = partial_original.clone();
         for family in prob.families().listed() {
@@ -184,11 +188,11 @@ impl LazyEvaluator {
             if let Some(next) = family.complete(&current, &mut meter) {
                 current = next;
             } else {
-                let _ = guard.finish();
+                charge_meter(clock, clock::CounterFamily::Polish, &meter);
                 return None;
             }
         }
-        let _ = guard.finish();
+        charge_meter(clock, clock::CounterFamily::Polish, &meter);
 
         Some(current)
     }
@@ -407,6 +411,15 @@ fn build_single_upper_cut(
     cut::Cut::new(cut::SeparatorSlot::Cglp, terms.to_vec(), upper, proof)
 }
 
+/// Charges the work a lazy family reported through `meter` to `clock` under `family`, so
+/// user callbacks are priced like any other search work.
+fn charge_meter(clock: &mut clock::DetClock, family: clock::CounterFamily, meter: &lazy::Meter) {
+    let spent = meter.spent();
+    if spent > 0 {
+        clock.record(family, spent);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -475,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_callbacks_run_inside_dummy_clock_guard_keeping_search_clock_invariant() {
+    fn lazy_callbacks_charge_reported_meter_work_to_search_clock() {
         let mut mb = builder::Builder::new();
         let x = mb.add_integer(0, 5).unwrap();
         let _ = mb
@@ -501,7 +514,8 @@ mod tests {
         assert!(!verdict.held);
         assert_eq!(verdict.rows.len(), 1);
         assert_eq!(verdict.spent_units, 25);
-        assert_eq!(clk.spent_sub_ticks(), ticks_before);
+        assert_eq!(clk.family_count(clock::CounterFamily::Propagation), 25);
+        assert!(clk.spent_sub_ticks() > ticks_before);
 
         let cr = candidate_lazy::LazyEvaluator::crush_linear_constraint(
             &verdict.rows.first().unwrap().1,

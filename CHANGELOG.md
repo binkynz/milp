@@ -58,6 +58,13 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   charges every scan, re-landing, delta evaluation and setup loop to `DetClock` in proportion to the
   entries it touches. Row clique grouping in presolve is now a sorted-run partition with near-linear,
   metered work instead of a per-row rescan, and stops smoothly on frame expiry.
+- **Integral nodes accepted from the node LP (`milp-mip`):** an LP-integral node is certified
+  exactly from the node LP's own basis instead of rebuilding and cold-starting a separate completion
+  LP on an uncharged clock lane. When exact certification from the basis fails, the fixed-integer
+  re-solve warm-starts on the working LP under a charged frame and resumes from its saved basis on
+  the next visit. Candidate verification, indicator and cardinality checks, lazy-family checks and
+  reduced-cost scans are now charged to `DetClock`; only proof emission and debug-only re-checks stay
+  muted.
 
 ### Removed
 

@@ -87,6 +87,9 @@ pub struct NodePayload {
     pub basis: Option<basis::BasisState>,
     /// Parent LP primal value of the branching column that spawned this child.
     pub branch_lp_value: Option<f64>,
+    /// Basis of an interrupted fixed-integer completion LP at this LP-integral node, resumed
+    /// when the node is visited again instead of restarting the completion from the node basis.
+    pub completion_basis: Option<basis::BasisState>,
 }
 
 /// Complete queued search-tree node stored inside [`FrontierQueue`].
@@ -120,6 +123,7 @@ impl StoredNode {
                 deltas,
                 basis: None,
                 branch_lp_value: None,
+                completion_basis: None,
             },
         }
     }
@@ -149,6 +153,13 @@ impl StoredNode {
     #[must_use]
     pub fn with_basis(mut self, state: Option<basis::BasisState>) -> Self {
         self.payload.basis = state;
+        self
+    }
+
+    /// Attaches the basis of an interrupted fixed-integer completion LP for resumption.
+    #[must_use]
+    pub fn with_completion_basis(mut self, state: Option<basis::BasisState>) -> Self {
+        self.payload.completion_basis = state;
         self
     }
 
@@ -236,6 +247,7 @@ impl StoredNode {
                 deltas,
                 basis: None,
                 branch_lp_value: None,
+                completion_basis: None,
             },
         }
     }

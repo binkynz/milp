@@ -73,19 +73,25 @@ pub enum CompletionStatus {
     Undecided,
 }
 
-/// Computes an exact rational continuous completion given `request.fixed` inside
-/// [`clock::DummyClockGuard`] so completion checks never shift deterministic search clocks.
+/// Computes an exact rational continuous completion given `request.fixed`, charging all
+/// reduced-LP construction, simplex pivots, and exact reconstruction to `clock` under the policy
+/// node budget (`node_work_cap` and `max_node_pivots`).
+///
+/// Equivalent to [`solve_exact_completion_metered`] with the policy caps; the frame it pushes
+/// nests inside any frame the caller already holds.
 #[must_use]
 pub fn solve_exact_completion(
     request: &CompletionRequest<'_>,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
-    let mut guard = clock.enter_dummy();
-    let res = solve_completion_inner(request, ClockAccounting::Dummy, cancel, guard.clock_mut());
-    let _ = guard.finish();
-
-    res
+    solve_exact_completion_metered(
+        request,
+        request.policy.node_work_cap.as_cap(),
+        request.policy.max_node_pivots.get(),
+        cancel,
+        clock,
+    )
 }
 
 /// Computes an exact rational continuous completion given `request.fixed` while
@@ -103,7 +109,7 @@ pub fn solve_exact_completion_metered(
     let mut frame = clock.push_frame(effective_work);
     let res = solve_completion_inner(
         request,
-        ClockAccounting::Metered {
+        CompletionBudget {
             work_cap: effective_work,
             pivot_cap,
         },
@@ -115,13 +121,174 @@ pub fn solve_exact_completion_metered(
     res
 }
 
+/// Certifies the vertex of `lp`'s current basis as an exact candidate when it is integral on
+/// every integer column of `km`.
+///
+/// This is the acceptance path for an LP-integral search node: the node LP's own basis is
+/// optimal for the continuous subproblem with the integer columns held at their vertex values,
+/// so its exact vertex is the completion and no second LP is built or solved. The vertex is
+/// reconstructed exactly from the basis by solving its tight rows, checked
+/// for exact integrality, and then verified against every bound, linear row, indicator, and
+/// cardinality of `km`. Every step is charged to `clock` in proportion to the columns, rows,
+/// and nonzeros it touches; the exact solve is bounded by the policy `node_work_cap`.
+///
+/// Returns [`CompletionStatus::Undecided`] when the basis vertex is not exactly integral or does
+/// not verify (for example when float rounding placed an integer column a hair off its value),
+/// leaving the caller free to fall back to [`complete_on_working_lp`].
+#[must_use]
+pub fn certify_lp_vertex(
+    lp: &session::LpSession,
+    km: &model::Model,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> CompletionStatus {
+    let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
+    let factor_limit =
+        linear::Limit::Steps((lp.policy().node_work_cap.sub_ticks() / factor_rate).max(1));
+    let Some(values) = lp.exact_primal_vertex(km, factor_limit, cancel, clock) else {
+        return CompletionStatus::Undecided;
+    };
+    let integral = km.columns().iter().zip(values.iter()).all(|(spec, q)| {
+        spec.integrality != problem::column::Integrality::Integer || q.is_integer()
+    });
+    if !integral {
+        return CompletionStatus::Undecided;
+    }
+    match verify::verify_exact_rational_candidate(km, &values, clock) {
+        Ok(()) if verify_indicators_and_cardinalities_exact(km, &values, clock) => {
+            CompletionStatus::OptimalExact { values }
+        }
+        Ok(()) | Err(_) => CompletionStatus::Undecided,
+    }
+}
+
+/// Result of a fixed-integer completion run on the working LP by
+/// [`complete_on_working_lp`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkingCompletion {
+    /// Exact completion verdict.
+    pub status: CompletionStatus,
+    /// Basis reached when the fixed-integer LP stopped on its work or pivot budget, so a later
+    /// attempt resumes from it instead of restarting from the node basis.
+    pub resume_basis: Option<basis::BasisState>,
+}
+
+/// Completes the continuous columns for the integer assignment `fixed` on the existing working
+/// LP `lp`, warm-started from its current basis (or from `warm` when an earlier attempt left a
+/// resumable completion basis).
+///
+/// The integer columns are fixed by tightening their live bounds on the reversible trail, the
+/// working LP is re-solved with dual simplex under the policy node budget, and the resulting
+/// basis vertex is certified exactly by [`certify_lp_vertex`]. All work (bound scans, pivots,
+/// and exact reconstruction) is charged to `clock` inside a frame capped by the policy
+/// `node_work_cap` and nested in the caller's frame. On return the trail is rewound and the
+/// pre-call basis restored from a hot-start hold, and the cached reduced costs of the node solve
+/// are put back, so the session is left as the caller handed it over. The session's hold slot
+/// is single: callers must not keep a hold of their own across this call.
+///
+/// When the re-solve stops on its budget the reached basis is returned in
+/// [`WorkingCompletion::resume_basis`]; a numerical stop or an unverifiable vertex yields
+/// [`CompletionStatus::Undecided`] without a resume basis.
+pub fn complete_on_working_lp(
+    lp: &mut session::LpSession,
+    km: &model::Model,
+    fixed: &[(problem::column::Id, i64)],
+    warm: Option<&basis::BasisState>,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> Result<WorkingCompletion, session::SessionError> {
+    let undecided = WorkingCompletion {
+        status: CompletionStatus::Undecided,
+        resume_basis: None,
+    };
+    if clock::CancelToken::flag_cancelled(cancel) {
+        return Ok(undecided);
+    }
+    let lp_policy = lp.policy();
+    let mut frame = clock.push_frame(lp_policy.node_work_cap.as_cap());
+    let clk = frame.clock_mut();
+    let hold = lp.hold();
+    let mark = lp.mark();
+    let saved_reduced_costs = lp.take_reduced_costs();
+
+    let attempt = fix_and_resolve(lp, km, fixed, warm, cancel, clk);
+
+    lp.undo(mark)?;
+    lp.resume(&hold)?;
+    lp.restore_reduced_costs(saved_reduced_costs);
+    let _ = frame.finish();
+
+    attempt
+}
+
+fn fix_and_resolve(
+    lp: &mut session::LpSession,
+    km: &model::Model,
+    fixed: &[(problem::column::Id, i64)],
+    warm: Option<&basis::BasisState>,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> Result<WorkingCompletion, session::SessionError> {
+    let undecided = WorkingCompletion {
+        status: CompletionStatus::Undecided,
+        resume_basis: None,
+    };
+    if let Some(state) = warm {
+        // A stale or incompatible saved basis only costs warmth: the current basis stays loaded.
+        let _ = lp.load_basis_or_adapt(state);
+    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(fixed.len().saturating_mul(2).max(1)).unwrap_or(u64::MAX),
+    );
+    for &(col, value) in fixed {
+        let Some(live) = lp.column_bounds(col) else {
+            return Ok(undecided);
+        };
+        if value < live.lower() || value > live.upper() {
+            return Ok(WorkingCompletion {
+                status: CompletionStatus::Infeasible,
+                resume_basis: None,
+            });
+        }
+        if live.lower() < value {
+            let _ = lp.tighten_column(col, domain::Side::Lower, value)?;
+        }
+        if live.upper() > value {
+            let _ = lp.tighten_column(col, domain::Side::Upper, value)?;
+        }
+    }
+
+    let lp_policy = lp.policy();
+    let request = session::LpRequest::from_policy(&lp_policy)
+        .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
+        .with_capture_primal(policy::Switch::Off);
+    match lp.solve(request, cancel, clock)? {
+        session::LpOutcome::Optimal { .. } => Ok(WorkingCompletion {
+            status: certify_lp_vertex(lp, km, cancel, clock),
+            resume_basis: None,
+        }),
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(WorkingCompletion {
+            status: CompletionStatus::Infeasible,
+            resume_basis: None,
+        }),
+        outcome @ session::LpOutcome::Unsolved { .. } if outcome.is_budget_pause() => {
+            Ok(WorkingCompletion {
+                status: CompletionStatus::Undecided,
+                resume_basis: Some(lp.capture_basis(policy::Switch::On)),
+            })
+        }
+        session::LpOutcome::Infeasible { .. }
+        | session::LpOutcome::Cutoff { .. }
+        | session::LpOutcome::Unsolved { .. } => Ok(undecided),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ClockAccounting {
-    Dummy,
-    Metered {
-        work_cap: clock::QuantizedCap,
-        pivot_cap: u32,
-    },
+struct CompletionBudget {
+    work_cap: clock::QuantizedCap,
+    pivot_cap: u32,
 }
 
 struct ReducedRow {
@@ -131,29 +298,26 @@ struct ReducedRow {
 
 fn solve_completion_inner(
     request: &CompletionRequest<'_>,
-    accounting: ClockAccounting,
+    budget: CompletionBudget,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
-    let metered = !matches!(accounting, ClockAccounting::Dummy);
-    if clock::CancelToken::flag_cancelled(cancel) || (metered && clock.is_frame_expired()) {
+    if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
         return CompletionStatus::Undecided;
     }
 
     let km = request.model;
     let num_cols = km.num_cols();
-    if metered {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                num_cols
-                    .saturating_add(request.fixed.len())
-                    .div_ceil(16)
-                    .max(1),
-            )
-            .unwrap_or(1),
-        );
-    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            num_cols
+                .saturating_add(request.fixed.len())
+                .div_ceil(16)
+                .max(1),
+        )
+        .unwrap_or(1),
+    );
     let mut fixed_vals: Vec<Option<i64>> = vec![None; num_cols];
 
     for &(col, val) in request.fixed {
@@ -208,14 +372,12 @@ fn solve_completion_inner(
                 number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
             })
             .collect::<Vec<_>>();
-        if metered {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-            );
-        }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+        );
         return match verify::verify_exact_rational_candidate(km, &rats, clock) {
-            Ok(()) if verify_indicators_and_cardinalities_exact(km, &rats) => {
+            Ok(()) if verify_indicators_and_cardinalities_exact(km, &rats, clock) => {
                 CompletionStatus::OptimalExact { values: rats }
             }
             Ok(()) | Err(_) => CompletionStatus::Infeasible,
@@ -280,12 +442,10 @@ fn solve_completion_inner(
             _ => {}
         }
     }
-    if metered {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_scan_ops.div_ceil(8).max(1)).unwrap_or(1),
-        );
-    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(row_scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
 
     // Fast FeasibilityOnly check before spawning a simplex session when continuous costs are zero.
     let mut cont_costs = vec![0_i128; cont_cols.len()];
@@ -321,14 +481,12 @@ fn solve_completion_inner(
                     i128::from(val),
                 )));
             }
-            if metered {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-                );
-            }
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+            );
             if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
-                && verify_indicators_and_cardinalities_exact(km, &full_values)
+                && verify_indicators_and_cardinalities_exact(km, &full_values, clock)
             {
                 return CompletionStatus::OptimalExact {
                     values: full_values,
@@ -337,7 +495,7 @@ fn solve_completion_inner(
         }
     }
 
-    if metered && clock.is_frame_expired() {
+    if clock.is_frame_expired() {
         return CompletionStatus::Undecided;
     }
 
@@ -403,21 +561,19 @@ fn solve_completion_inner(
             return CompletionStatus::Undecided;
         }
     }
-    if metered {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(
-                cont_cols
-                    .len()
-                    .saturating_add(simplex_nnz)
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1),
-        );
-        if clock.is_frame_expired() {
-            return CompletionStatus::Undecided;
-        }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(
+            cont_cols
+                .len()
+                .saturating_add(simplex_nnz)
+                .div_ceil(8)
+                .max(1),
+        )
+        .unwrap_or(1),
+    );
+    if clock.is_frame_expired() {
+        return CompletionStatus::Undecided;
     }
 
     let sm = Arc::new(ob.build());
@@ -425,19 +581,11 @@ fn solve_completion_inner(
     primary_pol.crash = simplex_policy::Crash::Auto;
     primary_pol.bound = simplex_policy::BoundEvaluationPolicy::SteeringOnly;
 
-    let (solve_pivots, solve_work) = match accounting {
-        ClockAccounting::Dummy => (
-            request.policy.max_node_pivots.get(),
-            request.policy.node_work_cap.as_cap(),
-        ),
-        ClockAccounting::Metered {
-            work_cap,
-            pivot_cap,
-        } => (
-            pivot_cap.min(request.policy.max_node_pivots.get()).max(1),
-            work_cap.min(request.policy.node_work_cap.as_cap()),
-        ),
-    };
+    let solve_pivots = budget
+        .pivot_cap
+        .min(request.policy.max_node_pivots.get())
+        .max(1);
+    let solve_work = budget.work_cap.min(request.policy.node_work_cap.as_cap());
     let start_sub = clock.spent_sub_ticks();
     let attempt_ctx = CompletionAttemptCtx {
         km,
@@ -450,13 +598,13 @@ fn solve_completion_inner(
         solve_pivots,
         solve_work,
         start_sub,
-        accounting,
+        budget,
     };
 
     let (first_status, retry) = run_completion_attempt(&attempt_ctx, primary_pol, cancel, clock);
     if retry == RetryPolicy::RetryStrict
         && !clock::CancelToken::flag_cancelled(cancel)
-        && !(metered && clock.is_frame_expired())
+        && !clock.is_frame_expired()
     {
         let mut strict_pol = primary_pol;
         strict_pol.crash = simplex_policy::Crash::Off;
@@ -560,7 +708,7 @@ struct CompletionAttemptCtx<'a> {
     solve_pivots: u32,
     solve_work: clock::QuantizedCap,
     start_sub: u64,
-    accounting: ClockAccounting,
+    budget: CompletionBudget,
 }
 
 fn run_completion_attempt(
@@ -569,7 +717,6 @@ fn run_completion_attempt(
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> (CompletionStatus, RetryPolicy) {
-    let metered = !matches!(ctx.accounting, ClockAccounting::Dummy);
     let mut sess = simplex_session::Session::new(Arc::clone(ctx.sm), simplex_pol);
     let sreq = solve::Request::new(
         solve::Budget::new(solve::Pivots::new(ctx.solve_pivots)).with_work(ctx.solve_work),
@@ -589,29 +736,19 @@ fn run_completion_attempt(
         }
     };
 
-    let dixon_limit = match ctx.accounting {
-        ClockAccounting::Dummy => linear::Limit::Unlimited,
-        ClockAccounting::Metered { work_cap, .. } => {
-            if clock.is_frame_expired() {
-                return (CompletionStatus::Undecided, RetryPolicy::Done);
-            }
-            let elapsed_sub = clock.spent_sub_ticks().saturating_sub(ctx.start_sub);
-            let rem_sub = work_cap.sub_ticks().saturating_sub(elapsed_sub);
-            if rem_sub == 0 {
-                return (CompletionStatus::Undecided, RetryPolicy::Done);
-            }
-            let factor_rate =
-                u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
-            linear::Limit::Steps((rem_sub / factor_rate).max(1))
-        }
-    };
-    let Some(cont_rationals) = reconstruct_basis_rationals(
-        ctx,
-        &basis_snap,
-        dixon_limit,
-        cancel,
-        metered.then_some(clock),
-    ) else {
+    if clock.is_frame_expired() {
+        return (CompletionStatus::Undecided, RetryPolicy::Done);
+    }
+    let elapsed_sub = clock.spent_sub_ticks().saturating_sub(ctx.start_sub);
+    let rem_sub = ctx.budget.work_cap.sub_ticks().saturating_sub(elapsed_sub);
+    if rem_sub == 0 {
+        return (CompletionStatus::Undecided, RetryPolicy::Done);
+    }
+    let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
+    let dixon_limit = linear::Limit::Steps((rem_sub / factor_rate).max(1));
+    let Some(cont_rationals) =
+        reconstruct_basis_rationals(ctx, &basis_snap, dixon_limit, cancel, clock)
+    else {
         let retry = if clock::CancelToken::flag_cancelled(cancel) {
             RetryPolicy::Done
         } else {
@@ -638,14 +775,12 @@ fn run_completion_attempt(
         }
     }
 
-    if metered {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(ctx.km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
-        );
-    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+    );
     match verify::verify_exact_rational_candidate(ctx.km, &full_values, clock) {
-        Ok(()) if verify_indicators_and_cardinalities_exact(ctx.km, &full_values) => (
+        Ok(()) if verify_indicators_and_cardinalities_exact(ctx.km, &full_values, clock) => (
             CompletionStatus::OptimalExact {
                 values: full_values,
             },
@@ -658,7 +793,26 @@ fn run_completion_attempt(
 fn verify_indicators_and_cardinalities_exact(
     km: &model::Model,
     values: &[number::Rational],
+    clock: &mut clock::DetClock,
 ) -> bool {
+    let touched = km
+        .indicators()
+        .iter()
+        .enumerate()
+        .map(|(slot, _)| km.indicator_terms(slot).len().saturating_add(1))
+        .chain(
+            km.cardinalities()
+                .iter()
+                .enumerate()
+                .map(|(slot, _)| km.cardinality_columns(slot).len().saturating_add(1)),
+        )
+        .fold(0_usize, usize::saturating_add);
+    if touched > 0 {
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(touched).unwrap_or(u64::MAX),
+        );
+    }
     for (slot, ind) in km.indicators().iter().enumerate() {
         let Some(lit_val) = values.get(ind.literal.slot()) else {
             return false;
@@ -855,7 +1009,7 @@ fn reconstruct_basis_rationals(
     basis_snap: &simplex_session::basis::Snapshot,
     dixon_limit: linear::Limit,
     cancel: Option<&AtomicBool>,
-    clock: Option<&mut clock::DetClock>,
+    clock: &mut clock::DetClock,
 ) -> Option<Vec<number::Rational>> {
     let km = ctx.km;
     let cont_cols = ctx.cont_cols;
@@ -963,25 +1117,21 @@ fn reconstruct_basis_rationals(
     ) {
         Some(res) => res,
         None => {
-            if let Some(clk) = clock {
-                let fallback_ops = match dixon_limit {
-                    linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
-                    linear::Limit::Unlimited | _ => base_ops,
-                };
-                clk.record(clock::CounterFamily::Factorisation, fallback_ops);
-            }
+            let fallback_ops = match dixon_limit {
+                linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
+                linear::Limit::Unlimited | _ => base_ops,
+            };
+            clock.record(clock::CounterFamily::Factorisation, fallback_ops);
             return None;
         }
     };
     let (numer_map, common_den) = solved.solution;
-    if let Some(clk) = clock {
-        let lift_steps = (common_den.bits() / 60).max(1);
-        let dixon_ops = lift_steps.saturating_mul(base_ops);
-        clk.record(
-            clock::CounterFamily::Factorisation,
-            solved.markowitz_ops.max(dixon_ops),
-        );
-    }
+    let lift_steps = (common_den.bits() / 60).max(1);
+    let dixon_ops = lift_steps.saturating_mul(base_ops);
+    clock.record(
+        clock::CounterFamily::Factorisation,
+        solved.markowitz_ops.max(dixon_ops),
+    );
     if common_den.is_zero() {
         return None;
     }
@@ -1091,7 +1241,7 @@ fn range_from_i128(lo: Option<i128>, hi: Option<i128>) -> Result<domain::Range, 
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, column, constraint, objective, scalar};
+    use milp_core::problem::{self, builder, column, constraint, objective, scalar};
     use milp_exact::number;
 
     use crate::kernel::model;
@@ -1099,7 +1249,7 @@ mod tests {
     use crate::policy;
 
     #[test]
-    fn exact_completion_recovers_fractional_continuous_optimum_inside_dummy_guard() {
+    fn exact_completion_recovers_fractional_continuous_optimum_and_charges_its_work() {
         let mut mb = builder::Builder::new();
         let x_int = mb.add_binary().unwrap();
         let y_cont = mb
@@ -1131,7 +1281,7 @@ mod tests {
             policy: &lp_pol,
         };
         let status = completion::solve_exact_completion(&req, None, &mut clk);
-        assert_eq!(clk.spent_sub_ticks(), 0);
+        assert!(clk.spent_sub_ticks() > 0);
         match status {
             completion::CompletionStatus::OptimalExact { values } => {
                 // 3 * y_cont >= 2 => y_cont = 2/3
@@ -1546,5 +1696,150 @@ mod tests {
             !matches!(status, completion::CompletionStatus::OptimalExact { .. }),
             "inactive Iff must never return invalid OptimalExact when continuous payload holds: {status:?}"
         );
+    }
+
+    /// `n` blocks with `x_i` binary and `y_i, z_i` continuous: `y_i + 2 x_i - z_i <= 3/2` scaled
+    /// to integers (`2 y_i + 4 x_i - 2 z_i <= 3`), minimizing `x_i - y_i + 5 z_i`. The LP optimum
+    /// has `x_i = 0, y_i = 3/2`; fixing `x_i = 1` forces one basis change per block
+    /// (`y_i` leaves at zero, `z_i = 1/2` enters).
+    fn fixed_pivot_blocks(n: usize) -> (problem::Problem, Vec<column::Id>) {
+        let mut mb = builder::Builder::new();
+        let mut obj = Vec::new();
+        let mut xs = Vec::new();
+        for _ in 0..n {
+            let x = mb.add_binary().unwrap();
+            let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+            let z = mb.add_continuous(0_i64, 10_i64).unwrap();
+            mb.add_linear_domain(
+                vec![(y, 2), (x, 4), (z, -2)],
+                domain::Range::AtMost(3),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            obj.extend([(x, 1), (y, -1), (z, 5)]);
+            xs.push(x);
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+
+        (mb.build().unwrap(), xs)
+    }
+
+    fn solved_working_lp(
+        prob: &problem::Problem,
+        lp_pol: policy::LpBridgePolicy,
+        clk: &mut clock::DetClock,
+    ) -> (model::Model, session::LpSession) {
+        let km = model::Model::from_problem(prob).unwrap();
+        let mut lp = session::LpSession::from_kernel_model(&km, lp_pol).unwrap();
+        let req = session::LpRequest::from_policy(&lp_pol).with_budget(
+            policy::PositiveCount::const_new(10_000),
+            policy::LpBridgePolicy::default().node_work_cap,
+        );
+        assert!(matches!(
+            lp.solve(req, None, clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+
+        (km, lp)
+    }
+
+    #[test]
+    fn working_lp_completion_charges_its_pivots_and_restores_the_node_lp() {
+        let (prob, xs) = fixed_pivot_blocks(3);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let (km, mut lp) = solved_working_lp(&prob, lp_pol, &mut clk);
+        let node_basis = lp.capture_basis(policy::Switch::Off);
+
+        let fixed: Vec<(column::Id, i64)> = xs.iter().map(|&x| (x, 1)).collect();
+        let spent_before = clk.spent_sub_ticks();
+        let engine_before = clk.family_count(clock::CounterFamily::Engine);
+        let pivots_before = lp.counters().pivots;
+        let done =
+            completion::complete_on_working_lp(&mut lp, &km, &fixed, None, None, &mut clk).unwrap();
+        let half = number::Rational::new(1, 2).unwrap();
+        match done.status {
+            completion::CompletionStatus::OptimalExact { values } => {
+                for block in values.chunks(3) {
+                    assert_eq!(block.first(), Some(&number::Rational::from(1_i128)));
+                    assert_eq!(block.get(1), Some(&number::Rational::from(0_i128)));
+                    assert_eq!(block.get(2), Some(&half));
+                }
+            }
+            other => panic!("expected exact working-LP completion, got {other:?}"),
+        }
+        assert!(done.resume_basis.is_none());
+        // The fixed-integer re-solve pivots on the working LP and every pivot is charged.
+        assert!(lp.counters().pivots > pivots_before);
+        assert!(clk.family_count(clock::CounterFamily::Engine) > engine_before);
+        assert!(clk.spent_sub_ticks() > spent_before);
+        // The node LP's bounds and basis are restored for the caller.
+        for &x in &xs {
+            let b = lp.column_bounds(x).unwrap();
+            assert_eq!((b.lower(), b.upper()), (0, 1));
+        }
+        assert_eq!(
+            lp.capture_basis(policy::Switch::Off).snapshot,
+            node_basis.snapshot
+        );
+    }
+
+    #[test]
+    fn interrupted_working_lp_completion_resumes_from_its_saved_basis() {
+        let blocks = 4_usize;
+        let (prob, xs) = fixed_pivot_blocks(blocks);
+        let short_slice = policy::LpBridgePolicy {
+            max_node_pivots: policy::PositiveCount::const_new(2),
+            ..policy::LpBridgePolicy::default()
+        };
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let (km, mut lp) = solved_working_lp(&prob, short_slice, &mut clk);
+        let fixed: Vec<(column::Id, i64)> = xs.iter().map(|&x| (x, 1)).collect();
+
+        // A two-pivot slice spends its budget re-entering from the node basis, so restarting from
+        // the node basis on every attempt never finishes the four basis changes.
+        for _ in 0..blocks.saturating_mul(2) {
+            let cold =
+                completion::complete_on_working_lp(&mut lp, &km, &fixed, None, None, &mut clk)
+                    .unwrap();
+            assert_eq!(cold.status, completion::CompletionStatus::Undecided);
+            assert!(cold.resume_basis.is_some());
+        }
+
+        // Resuming from the saved completion basis finishes after about one attempt per pivot.
+        let mut warm: Option<basis::BasisState> = None;
+        let mut attempts = 0_usize;
+        let finished = loop {
+            attempts = attempts.saturating_add(1);
+            assert!(
+                attempts <= blocks.saturating_mul(2),
+                "resumed completion must finish"
+            );
+            let done = completion::complete_on_working_lp(
+                &mut lp,
+                &km,
+                &fixed,
+                warm.as_ref(),
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            match done.status {
+                completion::CompletionStatus::OptimalExact { values } => break values,
+                completion::CompletionStatus::Undecided => {
+                    assert!(done.resume_basis.is_some());
+                    warm = done.resume_basis;
+                }
+                completion::CompletionStatus::Infeasible => panic!("completion is feasible"),
+            }
+        };
+        assert!(attempts > 1);
+        assert_eq!(finished.get(2), Some(&number::Rational::new(1, 2).unwrap()));
     }
 }
