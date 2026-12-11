@@ -52,6 +52,12 @@ impl ParRootEnv {
                 self.worker_stage_budget_sub_ticks.min(rem.max(1))
             })
     }
+
+    /// Remaining global work as a stop cap: it ends a task's frame at the limit without
+    /// entering the budget the task plans against.
+    fn stop_cap(&self) -> Option<u64> {
+        self.global_rem_sub_ticks.map(|rem| rem.max(1))
+    }
 }
 
 /// Executes the assigned [`search::RootTaskRole`] for `worker_id`, metering setup and solve cleanly.
@@ -129,8 +135,8 @@ pub(crate) fn run_root_worker_task(
             // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
             let t_setup = clk.spent_sub_ticks();
             let aux_cap = aux_lp_budget_sub_ticks(env.worker_stage_budget_sub_ticks);
-            let frame_cap = aux_cap.min(env.effective_frame_cap()).max(1);
-            let mut frame = clk.push_frame_sub_ticks(frame_cap);
+            let frame_cap = aux_cap.min(env.worker_stage_budget_sub_ticks).max(1);
+            let mut frame = clk.push_bounded_frame_sub_ticks(frame_cap, env.stop_cap());
             let mut aux = session::LpSession::from_lowered(
                 Arc::clone(&env.lowered),
                 alternate_aux_lp_policy(env.mip_policy.lp_bridge, env.round_index),
@@ -181,8 +187,7 @@ pub(crate) fn run_root_worker_task(
                 .worker_stage_budget_sub_ticks
                 .min(dive_worker_cap_sub_ticks(env.round_index))
                 .max(1);
-            let frame_cap = stage_cap.min(env.effective_frame_cap()).max(1);
-            let mut frame = clk.push_frame_sub_ticks(frame_cap);
+            let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, env.stop_cap());
             let mut suite_driver =
                 suite::HeurSuite::new(env.mip_policy.heur, env.mip_policy.lp_bridge);
             suite_driver.set_shared_model(Some(Arc::clone(&env.ctx.problems.kernel_model)));

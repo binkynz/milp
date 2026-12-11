@@ -165,7 +165,7 @@ impl Optimum {
             !self.clock_recorded.swap(true, AtomicOrdering::AcqRel)
         };
         if should_record {
-            Proof::record_correction_clock(&evaluated.effort(), clock);
+            Proof::record_evaluation_clock(model.pass(), &evaluated.effort(), clock);
         }
 
         Ok(Some(evaluated))
@@ -295,17 +295,23 @@ impl Proof {
         self.optimum.get_with_clock(model, scaling, state, clock)
     }
 
-    // Evaluates the exact safe bound on speculative/verifying calls under `DummyClockGuard` so
-    // non-search bound checks never charge caller search ticks.
-    pub(crate) fn optimum_guarded(
-        &self,
-        model: &model::Model,
-        scaling: &scale::Scaling,
-        state: &state::State,
+    // Records an exact evaluation onto `clock`: the model pass over every row, column and nonzero
+    // with the correction's recomputing passes, each entry read and then written in wide integer
+    // arithmetic, the correction's bookkeeping scans, and its exact operations by width.
+    pub(crate) fn record_evaluation_clock(
+        model_pass: counter::Pass,
+        effort: &effort::Effort,
         clock: &mut clock::DetClock,
-    ) -> Result<Option<&Evaluated>, session::InvariantError> {
-        let _guard = clock.enter_dummy();
-        self.optimum.get(model, scaling, state)
+    ) {
+        let engine_ops = model_pass
+            .count()
+            .saturating_add(effort.pass().count())
+            .saturating_mul(2)
+            .saturating_add(effort.scan().count());
+        if engine_ops > 0 {
+            clock.record(clock::CounterFamily::Engine, engine_ops);
+        }
+        Proof::record_correction_clock(effort, clock);
     }
 
     // Records non-dummy exact correction effort onto `DetClock` when metered inside a solve.
@@ -353,27 +359,6 @@ impl Proof {
     // The bound from the current y under the true costs, for a cutoff check or an unsolved
     // node. Its pass over every row, column and nonzero is counted, since a solve cut into
     // chunks pays it at the end of each, and so is the work of any correction it ran.
-    pub(crate) fn current(
-        &mut self,
-        model: &model::Model,
-        scaling: &scale::Scaling,
-        state: &state::State,
-        binding: certificate::Binding,
-        counters: &mut counter::Counters,
-    ) -> Result<Option<value::Value>, session::InvariantError> {
-        let mut dummy_clock =
-            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-        let mut dummy = dummy_clock.enter_dummy();
-        self.current_with(
-            (model, scaling),
-            state,
-            binding,
-            counters,
-            evaluation::CorrectionPolicy::Allow,
-            dummy.clock_mut(),
-        )
-    }
-
     pub(crate) fn current_with_clock(
         &mut self,
         (model, scaling): (&model::Model, &scale::Scaling),
@@ -410,16 +395,7 @@ impl Proof {
         let effort = scratch.effort();
         counters.passed_bound(model.pass());
         counters.corrected(effort);
-        let engine_ops = model
-            .pass()
-            .count()
-            .saturating_add(effort.pass().count())
-            .saturating_mul(2)
-            .saturating_add(effort.scan().count());
-        if engine_ops > 0 {
-            clock.record(clock::CounterFamily::Engine, engine_ops);
-        }
-        Proof::record_correction_clock(&effort, clock);
+        Proof::record_evaluation_clock(model.pass(), &effort, clock);
 
         counters.read(reading);
         self.tallied.read(reading);
@@ -1659,6 +1635,7 @@ mod tests {
         let before = clk.spent_sub_ticks();
         let before_384 = clk.family_count(clock::CounterFamily::Correction384);
         let before_wide = clk.family_count(clock::CounterFamily::CorrectionWide);
+        let before_engine = clk.family_count(clock::CounterFamily::Engine);
 
         let bound1 = view.safe_with_clock(&mut clk).unwrap();
         assert!(bound1.is_some());
@@ -1667,6 +1644,9 @@ mod tests {
         let after_wide = clk.family_count(clock::CounterFamily::CorrectionWide);
         assert!(after > before);
         assert!(after_384 > before_384 || after_wide > before_wide);
+        // The exact evaluation's own pass over the model is charged with its correction.
+        let after_engine = clk.family_count(clock::CounterFamily::Engine);
+        assert!(after_engine > before_engine);
 
         // Repeated calls on the same settled optimum do not double-charge DetClock.
         let bound2 = view.safe_with_clock(&mut clk).unwrap();

@@ -489,7 +489,7 @@ pub(crate) fn run_root_cut_loop(
                         state: resumable.then_some(state),
                     });
                 }
-                let mut rem_frame = det_clock.push_frame_sub_ticks(rem);
+                let mut rem_frame = det_clock.push_stop_frame_sub_ticks(rem);
                 let out = round_driver.run_with_controller(
                     cut_input,
                     &active_snaps,
@@ -776,20 +776,41 @@ pub(crate) fn run_root_cut_loop(
                                 .join(ctx.objective.cutoff_validity())
                         {
                             let existing = fixings.active_slice(active_level, None);
-                            if let Some(rc_table) =
-                                reduced_costs::SafeReducedCostTable::from_root_outcome(
-                                    active_level,
-                                    cutoff_val,
-                                    ctx.objective.offset,
-                                    prob,
-                                    &rc,
-                                    &existing,
+                            let rc_table = reduced_costs::SafeReducedCostTable::from_root_outcome(
+                                active_level,
+                                cutoff_val,
+                                ctx.objective.offset,
+                                prob,
+                                &rc,
+                                &existing,
+                            );
+                            // Table build: two column-bound sweeps, the existing-fixing overlay,
+                            // and one pass over the anchored reduced costs.
+                            det_clock.record(
+                                clock::CounterFamily::Scan,
+                                u64::try_from(
+                                    prob.columns()
+                                        .len()
+                                        .saturating_mul(2)
+                                        .saturating_add(existing.len())
+                                        .saturating_add(rc.entries.len()),
                                 )
-                            {
+                                .unwrap_or(u64::MAX),
+                            );
+                            if let Some(rc_table) = rc_table {
+                                let face_fixings =
+                                    rc_table.exact_optimal_face_fixings(&inc.point.objective);
+                                // Objective-cutoff propagation: one exact gap-over-reduced-cost
+                                // test per anchored entry, then one trail tightening per fixing.
+                                det_clock.record(
+                                    clock::CounterFamily::Propagation,
+                                    u64::try_from(
+                                        rc.entries.len().saturating_add(face_fixings.len()),
+                                    )
+                                    .unwrap_or(u64::MAX),
+                                );
                                 let mut rc_fixings = Vec::new();
-                                for (col, side, val) in
-                                    rc_table.exact_optimal_face_fixings(&inc.point.objective)
-                                {
+                                for (col, side, val) in face_fixings {
                                     match root_trail.tighten(
                                         col,
                                         side,
@@ -1267,7 +1288,7 @@ pub(crate) fn polish_root_lp_dual_bound(
         return;
     };
     let before = det_clock.spent_sub_ticks();
-    let mut frame = det_clock.push_frame_sub_ticks(frame_cap);
+    let mut frame = det_clock.push_stop_frame_sub_ticks(frame_cap);
     let pol = eval::polish_optimal_dual_bound(
         lp,
         eval::DualPolishRequest {
@@ -1370,7 +1391,7 @@ fn update_cut_slack_streaks(
     }
     let dyn_statuses: BTreeMap<basis::DynamicRowId, basis::BasisStatus> =
         lp.dynamic_row_statuses().into_iter().collect();
-    let mut scan_ops = applied_order.len();
+    let mut scan_ops = applied_order.len().saturating_add(dyn_statuses.len());
     for &(_, dyn_id, rref) in applied_order {
         let Some(entry) = cut_pool.entry(rref) else {
             slack_streaks.insert(rref, u32::MAX);

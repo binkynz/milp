@@ -620,6 +620,13 @@ pub(crate) fn solve_session_detailed(
                     for &sid in &lowered.col_map {
                         primal.push(view.value(sid).unwrap_or(0.0));
                     }
+                    // One unscaled read per mapped column.
+                    if !primal.is_empty() {
+                        clock.record(
+                            clock::CounterFamily::Scan,
+                            u64::try_from(primal.len()).unwrap_or(u64::MAX),
+                        );
+                    }
                     primal
                 } else {
                     Vec::new()

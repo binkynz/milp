@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use milp_core::clock;
 
-use crate::bound::{self, correction, proof};
+use crate::bound::{self, correction, evaluation, proof};
 use crate::model::row;
 use crate::solve::{self, solution, tableau};
 use crate::{cert, dual, state};
@@ -273,6 +273,18 @@ impl super::Session {
     /// since, or if exact evaluation overflows or cannot avoid a steering side. Charges its pass
     /// and any correction work to the engine's counters.
     pub fn bound(&mut self) -> Result<Option<bound::Safe>, solve::Error> {
+        let mut clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        self.bound_with_clock(&mut clock)
+    }
+
+    /// Evaluates the exact safe dual lower bound as [`Session::bound`](crate::session::Session::bound)
+    /// does, also recording its pass and any correction work onto `clock`.
+    pub fn bound_with_clock(
+        &mut self,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, solve::Error> {
         if !matches!(
             self.dual.optimum(),
             dual::Optimum::Stopped | dual::Optimum::Troubled
@@ -281,12 +293,13 @@ impl super::Session {
         }
 
         let binding = cert::Binding::new(self.history.trail.mark(), self.history.version);
-        let current = self.proofs.proof.current(
-            self.spec.problem.model(),
-            self.spec.problem.scaling(),
+        let current = self.proofs.proof.current_with_clock(
+            (self.spec.problem.model(), self.spec.problem.scaling()),
             &self.state,
             binding,
             &mut self.stats.counters,
+            evaluation::CorrectionPolicy::Allow,
+            clock,
         )?;
         let (value, held) = dual::acceptance::retry::Held::better(current, self.dual.held(binding));
         if held {
@@ -305,16 +318,29 @@ impl super::Session {
     /// previously stored [`Engine::root_multipliers`](crate::session::Session::root_multipliers) at the
     /// start of each call.
     pub fn root_bound(&mut self, cap: solve::Pivots) -> Result<Option<bound::Safe>, solve::Error> {
+        let mut clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        self.root_bound_with_clock(cap, &mut clock)
+    }
+
+    /// Attempts the shifted exact safe dual bound as
+    /// [`Session::root_bound`](crate::session::Session::root_bound) does, also recording the
+    /// optimum's evaluation, the auxiliary LP solves and the exact verification, projection and
+    /// shift work onto `clock`.
+    pub fn root_bound_with_clock(
+        &mut self,
+        cap: solve::Pivots,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, solve::Error> {
         self.proofs.root.forget();
         let binding = self.binding();
         let (model, scaling) = (self.spec.problem.model(), self.spec.problem.scaling());
         let evaluated = match self.dual.optimum() {
             dual::Optimum::Factored => {
-                let mut clk =
-                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
                 self.proofs
                     .proof
-                    .optimum_guarded(model, scaling, &self.state, &mut clk)?
+                    .optimum_with_clock(model, scaling, &self.state, clock)?
             }
             dual::Optimum::Stopped | dual::Optimum::Troubled => self.proofs.proof.last(binding),
             dual::Optimum::Lost => None,
@@ -328,6 +354,7 @@ impl super::Session {
             (model, scaling, &self.state),
             (cap, binding),
             (&mut self.stats.counters, &mut self.stats.diagnostics),
+            clock,
         )?;
         Ok(value.map(|value| bound::Safe::new(value, binding)))
     }
@@ -837,6 +864,7 @@ pub(in crate::session) mod root {
             (model, scaling, state): (&model::Model, &scale::Scaling, &state::State),
             (cap, binding): (solve::Pivots, cert::Binding),
             (counters, diagnostics): (&mut counter::Counters, &mut counter_diag::Diagnostics),
+            clock: &mut clock::DetClock,
         ) -> Result<Option<value::Value>, session::InvariantError> {
             self.forget();
             let shifts = evaluated
@@ -867,6 +895,7 @@ pub(in crate::session) mod root {
                     (objective, largest),
                     cap,
                     (&mut *counters, &mut *verified),
+                    clock,
                 ) {
                     Some(point) => shift::Interior::verify(
                         (model, scaling, state),
@@ -917,6 +946,10 @@ pub(in crate::session) mod root {
             };
 
             counters.rooted(efforts);
+            // Each stage's passes, bookkeeping and exact operations, recorded as the bound's.
+            for stage in &efforts {
+                proof::Proof::record_evaluation_clock(counter::Pass::NONE, stage, clock);
+            }
             diagnostics.shifted(outcome.as_ref().map(|_| ()).map_err(|declined| *declined));
             let Ok((value, shifted)) = outcome else {
                 return Ok(None);
@@ -1027,6 +1060,7 @@ pub(in crate::session) mod root {
             (objective, largest): (&[(slot::Var, i64)], f64),
             cap: solve::Pivots,
             (counters, effort): (&mut counter::Counters, &mut effort::Effort),
+            clock: &mut clock::DetClock,
         ) -> Option<Point> {
             let mut costs = vec![0_i64; usize::try_from(model.columns()).ok()?];
             for &(var, cost) in objective {
@@ -1055,9 +1089,6 @@ pub(in crate::session) mod root {
                         .unwrap_or(u32::MAX);
                 let mut inner =
                     session::Session::new(Arc::new(built.model), policy::SimplexPolicy::default());
-                let mut aux_clock =
-                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
-                let mut dummy = aux_clock.enter_dummy();
                 let solved = inner.solve_with_clock(
                     solve::Request {
                         budget: solve::Budget::new(solve::Pivots::new(pivots)),
@@ -1065,7 +1096,7 @@ pub(in crate::session) mod root {
                         bound: solve::Bound::Asked,
                     },
                     None,
-                    dummy.clock_mut(),
+                    &mut *clock,
                 );
                 let ending = Ending::of(&solved);
                 let found = match solved {

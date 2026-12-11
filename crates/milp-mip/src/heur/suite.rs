@@ -223,6 +223,13 @@ impl RuleAdapter {
                 .map(|r| crate::heur::verify::rational_to_f64(r).unwrap_or(0.0))
                 .collect()
         });
+        if let Some(inc) = &inc_f64 {
+            // One exact-to-float conversion per incumbent value.
+            frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(inc.len().max(1)).unwrap_or(u64::MAX),
+            );
+        }
         let warm_hint = artifacts.warm_basis.map(|b| submip::WarmBasisHint {
             basis: b,
             parent_lowered: artifacts.lowered.map(Arc::as_ref),
@@ -277,6 +284,7 @@ impl RuleAdapter {
                     Some(st),
                     &self.lp_policy,
                     lock_fixing::LockFixingSuiteOpts {
+                        shared_model: artifacts.shared_model,
                         local_boxes: artifacts.local_boxes,
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
@@ -310,6 +318,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     shift::ShiftSuiteOpts {
                         cfg: shift::ShiftConfig::default().with_frame_budget(frame_budget),
+                        shared_model: artifacts.shared_model,
                         local_boxes: artifacts.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -332,6 +341,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     dep_graph::DepGraphSuiteOpts {
                         cfg: dep_graph::DepGraphConfig::default(),
+                        shared_model: artifacts.shared_model,
                         local_boxes: artifacts.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -354,6 +364,7 @@ impl RuleAdapter {
                     &self.lp_policy,
                     rapid_clique::RapidCliqueSuiteOpts {
                         cfg: rapid_clique::RapidCliqueConfig::default(),
+                        shared_model: artifacts.shared_model,
                         local_boxes: artifacts.local_boxes,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
@@ -376,6 +387,7 @@ impl RuleAdapter {
                 &self.lp_policy,
                 interval_sweep::IntervalSweepSuiteOpts {
                     cfg: interval_sweep::IntervalSweepConfig::default(),
+                    shared_model: artifacts.shared_model,
                     active_slot: artifacts.active_slot,
                 },
                 cancel,
@@ -947,9 +959,16 @@ impl HeurSuite {
         clock: &mut clock::DetClock,
     ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
         if let Some(root_pt) = hints.root_point {
+            // The slice compare touches up to every entry; a refresh copies them all.
+            let mut touched = root_pt.len();
             if self.root_point.as_deref() != Some(root_pt) {
                 self.root_point = Some(root_pt.to_vec());
+                touched = touched.saturating_add(root_pt.len());
             }
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(touched.max(1)).unwrap_or(u64::MAX),
+            );
         } else if req.stage == heur::ExecutionStage::Root
             && self.root_point.is_none()
             && let Some(rel) = req.relaxation
@@ -960,6 +979,10 @@ impl HeurSuite {
                 .iter()
                 .map(|spec| rel.value(spec.id).unwrap_or(0.0))
                 .collect();
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(cached.len().max(1)).unwrap_or(u64::MAX),
+            );
             self.root_point = Some(cached);
         }
         self.last_stage_work = StageWorkSummary::default();
@@ -1467,7 +1490,7 @@ impl HeurSuite {
                     for term in req.model.level_terms(req.active_slot) {
                         scan_ops = scan_ops.saturating_add(1);
                         if scan_ops >= 64 {
-                            clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(16));
+                            clock.record(clock::CounterFamily::Scan, scan_ops);
                             scan_ops = 0;
                             if clock.is_frame_expired() {
                                 return None;
@@ -1480,7 +1503,7 @@ impl HeurSuite {
                         }
                     }
                     if scan_ops > 0 {
-                        clock.record(clock::CounterFamily::Scan, scan_ops.div_ceil(16).max(1));
+                        clock.record(clock::CounterFamily::Scan, scan_ops);
                     }
                     (!clock.is_frame_expired() && acc.is_finite()).then_some(acc)
                 });

@@ -896,7 +896,7 @@ mod checkpoint {
         }
 
         /// Installs `snapshot` as the engine's basis and rebuilds its LU factorization (charging the
-        /// work to the next solve).
+        /// work, and the entries the restore writes, to the next solve).
         ///
         /// Fails with [`basis::Error::Foreign`] if the snapshot belongs to an unrelated model lineage,
         /// or [`basis::Error::Rows`] if it has more rows than this engine.
@@ -912,6 +912,17 @@ mod checkpoint {
                 &mut self.stats.counters,
                 snapshot.weights(),
             )?;
+            // The restore rewrote the partition, the nonbasic values and activity, and x; the load
+            // reset the pricing's weights.
+            let restored = [
+                self.state.partition().footprint(),
+                self.state.nonbasic().footprint(),
+                self.state.primal().footprint(),
+                self.dual.pricing().footprint(),
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add);
+            self.dual.owe_copied(restored);
             self.tally();
             Ok(())
         }
@@ -941,6 +952,10 @@ mod checkpoint {
             self.proofs.proof = proof::Proof::new(model.rows(), model.columns());
             self.history.hot.forget();
             self.history.continuation = run::Continuation::Fresh;
+            // The renewed iterate and the fresh basis were built entry by entry, owed with the
+            // load's own restore to the next solve.
+            let built = self.state.footprint().saturating_add(self.dual.footprint());
+            self.dual.owe_copied(built);
             self.undo(mark)?;
             self.load(snapshot)?;
             Ok(())
@@ -948,10 +963,16 @@ mod checkpoint {
 
         /// Saves the current basis, factorization, pricing weights, and state into the engine's single
         /// hot-start slot, invalidating any earlier [`hold::Hold`].
+        ///
+        /// The entries the save copies are charged to the next solve.
         pub fn hold(&mut self) -> hold::Hold {
-            self.history
+            let copied = self.state.footprint().saturating_add(self.dual.footprint());
+            let hold = self
+                .history
                 .hot
-                .hold(self.history.trail.mark(), &self.state, &self.dual)
+                .hold(self.history.trail.mark(), &self.state, &self.dual);
+            self.dual.owe_copied(copied);
+            hold
         }
 
         /// Restores the state saved in `hold`, avoiding refactorization when returning to a held node.
@@ -964,8 +985,13 @@ mod checkpoint {
             let saved = self.history.hot.resume(*hold, &self.history.trail)?;
 
             self.history.continuation = run::Continuation::Fresh;
+            let copied = self
+                .state
+                .resumed_footprint(saved.state())
+                .saturating_add(saved.dual().footprint());
             self.state.resume(saved.state())?;
             self.dual.resume(saved.dual());
+            self.dual.owe_copied(copied);
             Ok(())
         }
     }
@@ -1578,6 +1604,8 @@ pub mod trail {
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use milp_core::clock;
+
     use crate::model::{builder, column, fixture, row};
     use crate::solve;
     use crate::{policy, session};
@@ -1655,6 +1683,65 @@ pub(crate) mod tests {
         );
         assert_eq!(engine.counters().proofs.certificates, 1);
         assert_eq!(engine.counters().proofs.certificate_failures, 0);
+    }
+
+    // `columns` unit columns, at least half chosen, at costs 1 upward.
+    fn choose_half(columns: u32) -> session::Session {
+        let mut builder = builder::Builder::new();
+        let ids: Vec<column::Id> = (0..columns)
+            .map(|_| builder.column(fixture::bounds(0, 1)).unwrap())
+            .collect();
+        builder
+            .row(
+                fixture::terms(ids.iter().map(|&column| (column, 1))),
+                row::Range::AtLeast(i64::from(columns / 2)),
+            )
+            .unwrap();
+        let (builder, _) = builder
+            .objective(fixture::terms(ids.iter().copied().zip(1..)))
+            .unwrap();
+
+        session::Session::new(Arc::new(builder.build()), policy::SimplexPolicy::default())
+    }
+
+    #[test]
+    fn a_hold_and_a_resume_charge_the_entries_they_copy_to_the_next_solve() {
+        let mut held_before = 0;
+        for columns in [4_u32, 40, 400] {
+            let mut engine = choose_half(columns);
+            let mut clock =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let outcome = engine
+                .solve_with_clock(request(None), None, &mut clock)
+                .unwrap();
+            assert!(matches!(outcome, solve::Outcome::Optimal(_)), "{columns}");
+
+            let held = engine
+                .state
+                .footprint()
+                .saturating_add(engine.dual.footprint());
+            let resumed = engine
+                .state
+                .resumed_footprint(&engine.state)
+                .saturating_add(engine.dual.footprint());
+            let hold = engine.hold();
+            engine.resume(&hold).unwrap();
+            assert!(held > held_before, "{columns}: {held} after {held_before}");
+            held_before = held;
+
+            let before = clock.family_count(clock::CounterFamily::Engine);
+            let outcome = engine
+                .solve_with_clock(request(None), None, &mut clock)
+                .unwrap();
+            assert!(matches!(outcome, solve::Outcome::Optimal(_)), "{columns}");
+            let charged = clock
+                .family_count(clock::CounterFamily::Engine)
+                .saturating_sub(before);
+            assert!(
+                charged >= held.saturating_add(resumed),
+                "{columns}: {charged} < {held} + {resumed}"
+            );
+        }
     }
 
     #[test]

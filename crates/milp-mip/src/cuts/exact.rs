@@ -309,6 +309,56 @@ impl Shift {
     }
 }
 
+/// Sort comparisons paid for by one [`milp_core::clock::CounterFamily::Cut`] operation.
+///
+/// A Cut operation prices one term-level step of exact cut assembly (a checked `i128`
+/// multiply-add plus its bookkeeping). One comparison-and-move level of a stable sort, or one
+/// level of an ordered-map descent, over `(column, i128)` terms costs about a sixteenth of that:
+/// roughly `1.5` to `2.5` ns per element per `log2` level for the sort and about `4` ns for the
+/// map, against the `25` to `90` ns per Cut operation that the separators average under the
+/// default family weights.
+const SORT_COMPARISONS_PER_CUT_OP: u64 = 16;
+
+/// Deterministic Cut-operation count for canonicalizing `len` raw `(column, coeff)` terms into a
+/// [`Derivation`]: one operation per term for the adjacent-merge sweep, plus the
+/// `len * ceil(log2 len)` comparisons of the sort priced at
+/// `1 / SORT_COMPARISONS_PER_CUT_OP` operation each (at least `1` in total).
+///
+/// Callers charge this count in [`milp_core::clock::CounterFamily::Cut`] units right where they
+/// build a derivation from `len` raw terms, so exact cut assembly is priced by the data it
+/// touches instead of by the separator's candidate count. Pricing each comparison as a whole
+/// Cut operation would bill a pass several times its cost and starve the separator inside its
+/// family budget.
+#[must_use]
+pub fn merge_ops(len: usize) -> u64 {
+    let n = u64::try_from(len).unwrap_or(u64::MAX).max(1);
+    let log2_ceil = u64::from(u64::BITS - n.saturating_sub(1).leading_zeros()).max(1);
+    n.saturating_add(
+        n.saturating_mul(log2_ceil)
+            .div_ceil(SORT_COMPARISONS_PER_CUT_OP),
+    )
+}
+
+// Sorts `raw_terms` by column (stable, so duplicate columns accumulate in input order and
+// overflow behaves exactly like an ordered map fold), merges adjacent duplicates with checked
+// addition, and drops zero coefficients. Input that is already column-sorted costs one linear
+// pass. Returns `None` on coefficient overflow.
+fn merge_sorted_terms(mut raw_terms: Vec<(column::Id, i128)>) -> Option<Vec<(column::Id, i128)>> {
+    raw_terms.retain(|&(_, c)| c != 0);
+    raw_terms.sort_by_key(|&(col, _)| col);
+    let mut merged: Vec<(column::Id, i128)> = Vec::with_capacity(raw_terms.len());
+    for (col, coeff) in raw_terms {
+        match merged.last_mut() {
+            Some((last_col, last_coeff)) if *last_col == col => {
+                *last_coeff = last_coeff.checked_add(coeff)?;
+            }
+            _ => merged.push((col, coeff)),
+        }
+    }
+    merged.retain(|&(_, c)| c != 0);
+    Some(merged)
+}
+
 /// Canonicalized sparse integer linear inequality `sum_j a_j x_j <= upper` ready for proof/cut assembly.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,21 +372,16 @@ impl Derivation {
     /// non-zero integer coefficients and `upper`.
     #[must_use]
     pub fn new(raw_terms: Vec<(column::Id, i128)>, upper: i128) -> Option<Self> {
-        let mut combined: BTreeMap<column::Id, i128> = BTreeMap::new();
-        for (col, coeff) in raw_terms {
-            if coeff != 0 {
-                let entry = combined.entry(col).or_insert(0);
-                *entry = entry.checked_add(coeff)?;
-            }
-        }
-        let terms: Vec<(column::Id, i128)> =
-            combined.into_iter().filter(|&(_, c)| c != 0).collect();
+        let terms = merge_sorted_terms(raw_terms)?;
         if terms.is_empty() {
             return None;
         }
 
         let mut g = upper.unsigned_abs();
         for &(_, c) in &terms {
+            if g == 1 {
+                break;
+            }
             g = integer::gcd_u128(g, c.unsigned_abs());
         }
         let Ok(div) = i128::try_from(g) else {
@@ -357,15 +402,7 @@ impl Derivation {
     /// Builds a unnormalized integer inequality directly from sorted non-empty `(column, coeff)` pairs.
     #[must_use]
     pub fn raw_exact(raw_terms: Vec<(column::Id, i128)>, upper: i128) -> Option<Self> {
-        let mut combined: BTreeMap<column::Id, i128> = BTreeMap::new();
-        for (col, coeff) in raw_terms {
-            if coeff != 0 {
-                let entry = combined.entry(col).or_insert(0);
-                *entry = entry.checked_add(coeff)?;
-            }
-        }
-        let terms: Vec<(column::Id, i128)> =
-            combined.into_iter().filter(|&(_, c)| c != 0).collect();
+        let terms = merge_sorted_terms(raw_terms)?;
 
         (!terms.is_empty()).then_some(Self { terms, upper })
     }
@@ -497,9 +534,13 @@ impl Derivation {
             return None;
         }
         let all_integer = self.all_integer(problem);
-        let gcd_u128 = self.terms.iter().fold(0_u128, |acc, &(_, v)| {
-            integer::gcd_u128(acc, v.unsigned_abs())
-        });
+        let mut gcd_u128 = 0_u128;
+        for &(_, v) in &self.terms {
+            if gcd_u128 == 1 {
+                break;
+            }
+            gcd_u128 = integer::gcd_u128(gcd_u128, v.unsigned_abs());
+        }
         let divisor = i128::try_from(gcd_u128)
             .ok()
             .filter(|&d| d > 0)
@@ -1127,6 +1168,25 @@ mod tests {
     use milp_core::problem::{builder, column, constraint, objective};
 
     use crate::cuts::exact;
+
+    #[test]
+    fn merge_ops_is_linear_plus_priced_comparisons_across_scales() {
+        assert_eq!(exact::merge_ops(0), 2);
+        assert_eq!(exact::merge_ops(1), 2);
+        let mut prev = exact::merge_ops(1);
+        for shift in 1_u32..=20 {
+            let n = 1_usize << shift;
+            let ops = exact::merge_ops(n);
+            let n64 = u64::try_from(n).unwrap_or(u64::MAX);
+            // The merge sweep is always paid; comparisons add a log-growing surcharge that stays
+            // far below a whole operation per comparison.
+            assert!(ops > n64, "n = {n}: {ops}");
+            assert_eq!(ops, n64 + (n64 * u64::from(shift)).div_ceil(16), "n = {n}");
+            assert!(ops < n64 * u64::from(shift).max(2), "n = {n}: {ops}");
+            assert!(ops > prev, "monotone at n = {n}");
+            prev = ops;
+        }
+    }
 
     #[test]
     fn mir_rounding_satisfies_exact_fractional_knapsack_cut() {

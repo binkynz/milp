@@ -1230,7 +1230,7 @@ pub(crate) mod weight {
     use std::ops::Range;
 
     use super as devex;
-    use crate::counter::diagnostics as counter_diag;
+    use crate::counter::{self, diagnostics as counter_diag};
     use crate::dual::basis::inverse;
     use crate::dual::iteration;
     use crate::dual::pricing;
@@ -1260,6 +1260,11 @@ pub(crate) mod weight {
     }
 
     impl Weights {
+        // The entries a copy of the weights writes: one per row position.
+        pub(crate) fn footprint(&self) -> u64 {
+            counter::copied([self.values.len()])
+        }
+
         pub(crate) fn new((rows, structurals): (u32, u32), mode: pricing::Mode) -> Weights {
             let mut values = index::Vec::new();
             values.fill(rows, 1.0);

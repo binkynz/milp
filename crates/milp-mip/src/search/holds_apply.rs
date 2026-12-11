@@ -12,6 +12,7 @@ use milp_core::{clock, domain, problem};
 use milp_exact::number;
 
 use crate::branch::reduced_costs;
+use crate::heur;
 use crate::kernel::{model, propagation, structure, trail};
 use crate::policy;
 use crate::presolve::{postsolve, record};
@@ -729,6 +730,11 @@ fn run_activity_sweep(
     let mut kt = trail::Trail::from_model(&km);
     let st = structure::Structure::default();
     let mut prop = propagation::Propagation::new(Arc::clone(&km));
+    clock.record(
+        clock::CounterFamily::Scan,
+        prop.setup_ops()
+            .saturating_add(heur::verify::trail_setup_ops(&km, None)),
+    );
 
     let sweep_cap = policy::DetBudget::from_ticks(1_024)
         .sub_ticks()

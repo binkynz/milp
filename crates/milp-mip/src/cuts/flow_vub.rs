@@ -683,7 +683,27 @@ mod tests {
         let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
         let point = vec![0.5_f64; prob.columns().len()];
 
-        // 1. With budget = 40 (3/5 cap = 24), step-2 (10) + thinned step-3 (3) indexes all 40 pairs.
+        // 1. With budget = 200 (3/5 cap = 120), the base scan (5), one map probe plus one premise
+        // row per recorded pair (80) and step-2 (10) index all 40 pairs.
+        let wide_env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(
+            crate::cuts::settings::CutSettings::default(),
+            200,
+            None,
+        ));
+        let mut work = 0_u64;
+        let idx = flow_vub::VarBoundsIndex::build(&wide_env, &bases, &mut work).unwrap();
+        assert_eq!(idx.links(cont).len(), 40);
+        assert_eq!(work, 95);
+        assert!(
+            work <= 120,
+            "VarBoundsIndex setup work {work} exceeded 3/5 of Flow budget (120)"
+        );
+
         let env = separate::SeparationEnv::new(
             separate::ModelContext::new(&prob, &st),
             separate::RelaxationState::new(&col_sides, &row_sides, &point),
@@ -694,14 +714,6 @@ mod tests {
             40,
             None,
         ));
-        let mut work = 0_u64;
-        let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
-        assert_eq!(idx.links(cont).len(), 40);
-        assert_eq!(work, 15);
-        assert!(
-            work <= 24,
-            "VarBoundsIndex setup work {work} exceeded 3/5 of Flow budget (24)"
-        );
 
         // 2. With tight budget = 20 (3/5 cap = 12), setup truncates smoothly within cap.
         let tight_env = separate::SeparationEnv::new(
@@ -834,7 +846,7 @@ mod tests {
         .with_derived_vubs(&derived)
         .with_control(separate::PassControl::new(
             crate::cuts::settings::CutSettings::default(),
-            400,
+            200,
             None,
         ));
         let mut work = 0_u64;

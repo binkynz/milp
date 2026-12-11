@@ -321,17 +321,24 @@ impl ConflictStore {
     /// Resolves literals falsified at the current decision level backward along
     /// [`trail::Trail::entries`] until a single asserting literal remains at the
     /// current decision depth (or resolves down cleanly at depth 0).
+    ///
+    /// `work_ops` is incremented by the number of elements the resolution touched: input
+    /// conflict literals normalized, trail entries visited, literals merged per resolution
+    /// step, and resolvent literals whose falsification depth was recomputed. The caller
+    /// charges this count to its clock whether or not a clause is returned.
     pub fn resolve_1uip<F>(
         &self,
         conflict_literals: &[trail::Literal],
         km: &model::Model,
         trail: &trail::Trail,
         mut extra_reason: F,
+        work_ops: &mut u64,
     ) -> Option<LearnedClause>
     where
         F: FnMut(column::Id, domain::Side, i64, trail::TrailReason) -> Option<Vec<trail::Literal>>,
     {
         let current_depth = trail.depth();
+        *work_ops = work_ops.saturating_add(len_u64(conflict_literals.len()));
         let mut resolvent = trail::normalize_disjunction(conflict_literals);
         if resolvent.is_empty() || resolvent.len() > self.max_width {
             return None;
@@ -347,12 +354,14 @@ impl ConflictStore {
         }
 
         let mut depths = falsified_depths(&resolvent, trail);
+        *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
         let mut current_level_count = count_at_depth(&depths, current_depth);
         let mut seen_resolvents: BTreeSet<trail::Literal> = BTreeSet::new();
         for entry in trail.entries().iter().rev() {
             if entry.depth < current_depth || current_level_count <= 1 {
                 break;
             }
+            *work_ops = work_ops.saturating_add(1);
 
             let derived_lit = trail::Literal::new(entry.column, entry.side, entry.applied);
             let Some(falsified_lit) = derived_lit.negated_integer(km.columns()) else {
@@ -392,10 +401,12 @@ impl ConflictStore {
                     combined.push(lit);
                 }
             }
+            *work_ops = work_ops.saturating_add(len_u64(combined.len()));
             let normalized = trail::normalize_disjunction(&combined);
             if !normalized.is_empty() && normalized.len() <= self.max_width {
                 resolvent = normalized;
                 depths = falsified_depths(&resolvent, trail);
+                *work_ops = work_ops.saturating_add(len_u64(resolvent.len()));
                 current_level_count = count_at_depth(&depths, current_depth);
             }
         }
@@ -504,6 +515,10 @@ fn falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail) -> Vec<u
         .iter()
         .map(|&lit| literal_falsified_depth(lit, trail))
         .collect()
+}
+
+fn len_u64(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 fn count_at_depth(depths: &[u32], depth: u32) -> usize {
@@ -700,24 +715,33 @@ mod tests {
             trail::Literal::upper(x2, 0),
             trail::Literal::upper(x3, 0),
         ];
+        let mut work_ops = 0_u64;
         let learned = store
-            .resolve_1uip(&conflict_lits, &km, &tr, |col, _side, _applied, _reason| {
-                if col == x3 {
-                    Some(vec![
-                        trail::Literal::upper(x1, 0),
-                        trail::Literal::lower(x3, 1),
-                    ])
-                } else if col == x2 {
-                    Some(vec![
-                        trail::Literal::upper(x1, 0),
-                        trail::Literal::lower(x2, 1),
-                    ])
-                } else {
-                    None
-                }
-            })
+            .resolve_1uip(
+                &conflict_lits,
+                &km,
+                &tr,
+                |col, _side, _applied, _reason| {
+                    if col == x3 {
+                        Some(vec![
+                            trail::Literal::upper(x1, 0),
+                            trail::Literal::lower(x3, 1),
+                        ])
+                    } else if col == x2 {
+                        Some(vec![
+                            trail::Literal::upper(x1, 0),
+                            trail::Literal::lower(x2, 1),
+                        ])
+                    } else {
+                        None
+                    }
+                },
+                &mut work_ops,
+            )
             .unwrap();
 
+        // Three input literals, at least one visited trail entry and one merge are counted.
+        assert!(work_ops > 3, "resolution work count {work_ops}");
         assert_eq!(learned.asserting, trail::Literal::upper(x1, 0));
         assert_eq!(learned.backtrack_level, 1);
         assert_eq!(learned.lbd, 2);

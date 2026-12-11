@@ -1897,13 +1897,19 @@ fn finalize_cover_solution(
         let Some(base_trail) = verify::trail_from_model_and_boxes(km, ctx.local_boxes) else {
             return Ok(verify::RuleOutcome::None);
         };
+        clock.record(
+            clock::CounterFamily::Scan,
+            verify::trail_setup_ops(km, ctx.local_boxes),
+        );
         let mut sweep_boxes: Option<Vec<trail::ColBox>> = None;
         if has_non_cover_int {
-            let km_arc = ctx
-                .shared_model
-                .cloned()
-                .unwrap_or_else(|| Arc::new(km.clone()));
+            if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, ctx.shared_model))
+            {
+                return Ok(verify::RuleOutcome::None);
+            }
+            let km_arc = verify::shared_or_cloned_model(km, ctx.shared_model, clock);
             let mut prop = propagation::Propagation::new(km_arc);
+            clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             let mut t_trail = base_trail.clone();
             let mut conflict = false;
             for (local, &orig) in cover.cover_cols.iter().enumerate() {

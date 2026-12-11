@@ -609,13 +609,11 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     }
 
     let base_budget = ep.polish_budget.sub_ticks().max(1);
-    let Some(budget) = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock)
-        .map_or(Some(base_budget), |rem| {
-            (rem > 0).then(|| base_budget.min(rem))
-        })
-    else {
+    // The remaining global work is a stop frame only; polish plans against its own budget.
+    let global_rem = search::remaining_work_sub_ticks(call.mip_policy, call.global_clock);
+    if global_rem == Some(0) {
         return call.current_incumbent;
-    };
+    }
     let inc_obj = inc.point.objective.clone();
     let inc_rank = inc.rank_objectives.clone();
     let inc_vals = inc.point.values.clone();
@@ -653,7 +651,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
         };
 
     let pool = ledger::CandidatePool::new(4);
-    let mut frame = clk.push_frame_sub_ticks(budget);
+    let mut frame = clk.push_bounded_frame_sub_ticks(base_budget, global_rem);
     let preq = polish::PolishRequest {
         pool: &pool,
         incumbent: red_seed.as_deref(),

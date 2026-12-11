@@ -580,6 +580,14 @@ impl Pass {
     }
 }
 
+// The entries a copy of arrays of these lengths writes, saturating: what a hold, a resume, a
+// load or a renewal moves, counted from the lengths so no second pass is needed.
+pub(crate) fn copied(lengths: impl IntoIterator<Item = usize>) -> u64 {
+    lengths.into_iter().fold(0_u64, |total, length| {
+        total.saturating_add(u64::try_from(length).unwrap_or(u64::MAX))
+    })
+}
+
 /// Deterministic work counters measuring entries, lines, and exact arithmetic operations touched
 /// by solver operations without consulting a wall clock.
 #[non_exhaustive]

@@ -391,14 +391,17 @@ impl WorkerState {
         let root_trail_mark = trail.mark();
         let root_lp_mark = lp.mark();
         let num_cols = ctx.problems.problem.columns().len();
+        let mut clock = clock::DetClock::new(worker_id, mip.execution.family_weights());
         let mut propagator =
             propagation::Propagation::new_idle(Arc::clone(&ctx.problems.kernel_model));
+        clock.record(clock::CounterFamily::Scan, propagator.setup_ops());
         propagator.sync_root_boxes_idle(trail.kernel());
+        propagator.record_pending_work(&mut clock);
 
         Ok(Self {
             runtime: WorkerRuntime {
                 worker_id,
-                clock: clock::DetClock::new(worker_id, mip.execution.family_weights()),
+                clock,
                 node_allocator: store::NodeAllocator::new(epoch, 1),
             },
             relaxation: WorkerRelaxation {
@@ -434,6 +437,9 @@ impl WorkerState {
     /// Resets incremental LP-mark plunging state after the worker LP session is rebuilt.
     pub(crate) fn on_lp_rebuilt(&mut self) {
         self.active_path.on_lp_rebuilt(&mut self.relaxation);
+        self.relaxation
+            .propagator
+            .record_pending_work(&mut self.runtime.clock);
     }
 
     /// Synchronizes worker-local normalized steering table from coordinator barrier state.
@@ -456,6 +462,14 @@ impl WorkerState {
             .get(self.pending.conflict_bumps_synced..)
             .unwrap_or(&[]);
         if !new_bumps.is_empty() {
+            // Each bump touches four structures: the steering lookup, the steering update, the
+            // barrier delta push, and the dense worker score.
+            self.runtime.clock.record(
+                clock::CounterFamily::Node,
+                u64::try_from(new_bumps.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(4),
+            );
             self.policies
                 .branch_selector
                 .record_conflict_bumps(new_bumps);
@@ -611,12 +625,20 @@ pub fn run_node_step(
     worker
         .active_path
         .rewind_to_lca(&mut worker.relaxation, spec, &incoming_global, node)?;
+    worker
+        .relaxation
+        .propagator
+        .record_pending_work(&mut worker.runtime.clock);
     let dyn_mark = worker.relaxation.lp.dynamic_cut_mark();
     let res = run_node_step_inner(spec, &incoming_global, dyn_mark, node, worker, tables);
 
     worker
         .active_path
         .restore_active_tip(&mut worker.relaxation)?;
+    worker
+        .relaxation
+        .propagator
+        .record_pending_work(&mut worker.runtime.clock);
     let cuts_before_deactivate = worker.relaxation.lp.dynamic_cut_mark();
     if cuts_before_deactivate > dyn_mark {
         if let Err(err) = worker.relaxation.lp.deactivate_dynamic_cuts_since(dyn_mark) {
@@ -1093,6 +1115,11 @@ fn handle_optimal_node(
 ) -> Result<OptimalDisposition, branch::BranchError> {
     let (objective_approx, node_lb, primals, lp_cutoff) = view;
     worker.sync_pending_conflicts_to_steering();
+    // Candidate collection sweeps every problem column (integrality, trail bounds, LP value).
+    worker.runtime.clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(spec.ctx.problems.problem.columns().len()).unwrap_or(u64::MAX),
+    );
     let mut cands = eval::collect_fractional_candidates_dense(
         &spec.ctx.problems.problem,
         &worker.relaxation.trail,
@@ -1287,10 +1314,14 @@ fn handle_optimal_node(
             Ok(OptimalDisposition::ResolveAgain)
         }
         select::LpSelectOutcome::Branch(step) => {
-            let parent_basis = artifacts
-                .pre_cut_basis
-                .take()
-                .unwrap_or_else(|| worker.relaxation.lp.capture_basis(policy::Switch::On));
+            let parent_basis = match artifacts.pre_cut_basis.take() {
+                Some(pre_cut) => pre_cut,
+                None => {
+                    let captured = worker.relaxation.lp.capture_basis(policy::Switch::On);
+                    record_basis_capture(&captured, &mut worker.runtime.clock);
+                    captured
+                }
+            };
             let cand_ref = cands.iter().find(|c| c.col == step.selected_col);
             let branch_lp_value = cand_ref
                 .map(|c| c.lp_value)
@@ -1337,6 +1368,7 @@ fn build_paused_step_kind(
     completion_basis: Option<basis::BasisState>,
 ) -> NodeStepKind {
     let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
+    record_basis_capture(&pause_basis, &mut worker.runtime.clock);
     let mut updated = node.clone().with_basis(Some(pause_basis));
     if completion_basis.is_some() {
         updated = updated.with_completion_basis(completion_basis);
@@ -1358,6 +1390,19 @@ fn build_paused_step_kind(
         ),
         updated_node: updated,
     }
+}
+
+/// Charges one basis capture on `clock`: one Scan op per packed status (columns plus rows) and,
+/// when steepest-edge weights are carried, `w * ceil(log2 w)` Scan ops for sorting the `w`
+/// weights into variable order.
+fn record_basis_capture(captured: &basis::BasisState, clock: &mut clock::DetClock) {
+    let (statuses, weights) = captured.footprint();
+    let weights = u64::from(weights);
+    let ceil_log2 = u64::from(u64::BITS.saturating_sub(weights.saturating_sub(1).leading_zeros()));
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::from(statuses).saturating_add(weights.saturating_mul(ceil_log2)),
+    );
 }
 
 fn record_child_lp_pseudocost(node: &store::StoredNode, child_obj: f64, worker: &mut WorkerState) {

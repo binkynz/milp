@@ -169,6 +169,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     let Some(mut trial_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
         return Ok(verify::RuleOutcome::None);
     };
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::trail_setup_ops(km, opts.local_boxes),
+    );
 
     // ProjectionLp replaces objectives in place (non-trailed on simplex), so reuse
     // live_lp strictly read-only for its lowered model and warm basis without mutating it.
@@ -189,6 +193,14 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         };
         (engine, None)
     };
+    // Building the projection LP session sweeps every column, row, and nonzero once
+    // (scaling and the crash basis).
+    let nrows = km.num_linear().saturating_add(km.num_cardinalities());
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.total_nnz().saturating_add(nrows).saturating_add(ncols))
+            .unwrap_or(u64::MAX),
+    );
     if opts.active_slot > 0 {
         lp_engine.activate_objective(opts.active_slot)?;
     }
@@ -203,8 +215,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 lp_engine.fix_column(spec.id, fv);
             }
         }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ncols).unwrap_or(u64::MAX),
+        );
     }
-    let nrows = km.num_linear().saturating_add(km.num_cardinalities());
     let proj_pivots = u32::try_from(nrows.saturating_mul(2).max(ncols / 8))
         .unwrap_or(u32::MAX)
         .clamp(2_000, 8_192);
@@ -226,10 +241,16 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
     };
 
     let initial_lp = if let Some(rel) = relaxation {
-        km.columns()
+        let seeded: Vec<f64> = km
+            .columns()
             .iter()
             .map(|spec| rel.value(spec.id).unwrap_or(0.0))
-            .collect()
+            .collect();
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(seeded.len().max(1)).unwrap_or(u64::MAX),
+        );
+        seeded
     } else {
         let search_rem = mixed_split.map(|(search_cap, _)| {
             search_cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start))
@@ -260,15 +281,23 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         .columns()
         .iter()
         .any(|s| s.integrality == problem::column::Integrality::Integer && !s.binary);
+    // Two dense objective vectors, the objective norm, and two column-class sweeps.
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_mul(2)
+            .saturating_add(u64::try_from(ncols.saturating_mul(3)).unwrap_or(u64::MAX)),
+    );
 
     let policy_rounds = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
     let rounds_limit = policy_rounds.min(cfg.max_rounds.max(1));
 
-    let km_arc = opts
-        .shared_model
-        .cloned()
-        .unwrap_or_else(|| Arc::new(km.clone()));
+    if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, opts.shared_model)) {
+        return Ok(verify::RuleOutcome::None);
+    }
+    let km_arc = verify::shared_or_cloned_model(km, opts.shared_model, clock);
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
+    clock.record(clock::CounterFamily::Scan, prop.setup_ops());
     let level_id = km
         .levels()
         .get(opts.active_slot)
@@ -297,11 +326,22 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 return Ok(verify::RuleOutcome::None);
             }
             propagation::PropagateOutcome::BudgetExpired { .. } => {
+                if !verify::setup_fits_frame(
+                    clock,
+                    verify::propagation_setup_ops(km, Some(&km_arc), opts.local_boxes),
+                ) {
+                    return Ok(verify::RuleOutcome::None);
+                }
                 let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
                     return Ok(verify::RuleOutcome::None);
                 };
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    verify::trail_setup_ops(km, opts.local_boxes),
+                );
                 trial_trail = fresh;
                 prop = propagation::Propagation::new(Arc::clone(&km_arc));
+                clock.record(clock::CounterFamily::Scan, prop.setup_ops());
             }
         }
     }
@@ -313,6 +353,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         .max(1);
 
     let seed_lp = initial_lp.clone();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(seed_lp.len().max(1)).unwrap_or(u64::MAX),
+    );
     let mut cur_lp = initial_lp;
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
@@ -393,6 +437,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     }
                 })
                 .collect();
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(active_mask.len().max(1)).unwrap_or(u64::MAX),
+            );
 
             let stage_mark = lp_engine.mark();
             let mut visited_hashes: Vec<u64> = Vec::new();
@@ -423,9 +471,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 let mut target = vec![0_i64; ncols];
                 let mut max_frac_err = 0.0_f64;
 
+                // Dense target fill plus one rounding step per column.
                 clock.record(
                     clock::CounterFamily::Scan,
-                    u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
+                    u64::try_from(ncols.saturating_mul(2).max(1)).unwrap_or(u64::MAX),
                 );
                 for (c, spec) in km.columns().iter().enumerate() {
                     if spec.integrality != problem::column::Integrality::Integer {

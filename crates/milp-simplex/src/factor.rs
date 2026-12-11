@@ -379,6 +379,12 @@ impl Factor {
         self.stats.last_touched
     }
 
+    // The entries a copy of the factor writes: a row per pivot, L's and U's entries and the
+    // row etas since the last factorisation, everything `resume` copies.
+    pub(crate) fn footprint(&self) -> u64 {
+        counter::copied([self.factor_nonzeros(), self.factors.update.nonzeros()])
+    }
+
     pub(crate) fn factor_nonzeros(&self) -> usize {
         (self.workspace.elimination.rows() as usize)
             .saturating_add(self.factors.upper.nonzeros())

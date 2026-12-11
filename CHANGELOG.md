@@ -38,6 +38,35 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Honest work pricing (`milp-core`, `milp-simplex`, `milp-mip`):** Work that previously ran
+  unpriced or under-priced is charged where it happens, so one work unit tracks a similar amount of
+  computation across subsystems: propagation charges every dequeue, activity update, rollback and
+  resync; LP hold, resume, load, renew and basis capture charge the entries they copy; exact-bound
+  passes and auxiliary LP solves charge the main clock instead of a muted lane; branching charges
+  candidate scoring and child construction; conflict analysis charges trail visits and merged
+  antecedents; heuristics charge model, trail and propagator setup; cut separation charges
+  derivation merges (`O(n)` plus comparisons at their measured price) and each lumped round step.
+  The same `--budget` now spends roughly two-thirds of the previous wall time.
+- **Budget versus stop frames (`milp-core` clock):** `DetClock::push_stop_frame_sub_ticks` and
+  `push_bounded_frame_sub_ticks` separate hard stops derived from the global work limit from
+  planning budgets, and `DetClock::frame_budget_remaining_sub_ticks` exposes the remaining
+  deterministic budget (never the global limit). Propagation-based heuristics price their `O(nnz)`
+  setup up front (`Propagation::setup_ops_for`) and decline when it cannot fit the frame instead of
+  overshooting it, and reuse the shared kernel model instead of deep-cloning it.
+- **Prefix-deterministic pre-LP pipeline (`milp-mip`):** Pre-LP stage and job budgets no longer
+  depend on the remaining global work; the global limit only stops jobs and drops candidates found
+  past it. Every pre-LP stage limit is derived from the priced per-nonzero cost of one pass of its
+  jobs (documented on `BeforeLpGatePolicy`): fix-and-propagate grows from `2` to `6` work units per
+  nonzero, box repair from `1` to `6` (and `1` to `2` per integer), and rapid constructive search
+  from `1` to `4`.
+- **Priced heuristic propagation caps (`milp-mip`):** Lock fixing and shift-and-propagate cap
+  their initial propagation at the priced cost of one root sweep (or one fixing pass when replaying
+  local boxes) instead of a fixed column-count clamp, and LP-guided root roles (dives and the
+  pump) receive their priced `O(nnz)` setup on top of their policy share. Rapid clique search
+  refreshes its partial-solution snapshot incrementally (work proportional to the trail entries
+  changed since the last refresh, not the whole trail) and charges long heap drains and forced
+  literal cascades in chunks so it observes its frame deadline.
+
 - **Breaking v3 public facade (`crates/milp`):** Rebuilt `milp` as a thin zero-engine-leak facade
   over `model`, `options`, `outcome`, `lp`, `exact`, `exec`, `lazy`, `check`, `certificate`, and
   optional `mps`/`vipr`/`num-rational-interop`. Replaced legacy builders with operator-overloaded

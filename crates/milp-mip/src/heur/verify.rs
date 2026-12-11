@@ -5,6 +5,8 @@
 //! integrality, linear rows, indicators, and cardinalities in arbitrary-precision
 //! exact arithmetic before entering the incumbent pool.
 
+use std::sync::Arc;
+
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero as _;
@@ -12,7 +14,7 @@ use num_traits::Zero as _;
 use milp_core::{check, clock, domain, problem, space};
 use milp_exact::number;
 
-use crate::kernel::{model, structure, trail};
+use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{completion, session, verify as lp_verify};
 use crate::{heur, policy};
 
@@ -823,6 +825,132 @@ pub(crate) fn trail_from_model_and_boxes(
     Some(t)
 }
 
+/// Elements touched by [`trail_from_model_and_boxes`]: one per column for the dense
+/// box/meta build in [`trail::Trail::from_model`], plus one per local-box side probed
+/// through [`trail::Trail::propagate`]. Callers record it as Scan work right after the
+/// build so the linear setup sweep is priced where it happens.
+#[must_use]
+pub(crate) fn trail_setup_ops(km: &model::Model, local_boxes: Option<&[trail::ColBox]>) -> u64 {
+    let ncols = km.num_cols();
+    let probed_sides = local_boxes.map_or(0, |boxes| boxes.len().min(ncols).saturating_mul(2));
+    u64::try_from(ncols.saturating_add(probed_sides)).unwrap_or(u64::MAX)
+}
+
+/// Elements copied by a [`trail::Trail`] clone: the dense per-column box and metadata
+/// tables plus every trail entry.
+#[must_use]
+pub(crate) fn trail_clone_ops(t: &trail::Trail) -> u64 {
+    let elems = t
+        .boxes()
+        .len()
+        .saturating_mul(2)
+        .saturating_add(t.entries().len());
+    u64::try_from(elems).unwrap_or(u64::MAX)
+}
+
+/// Returns the shared kernel model when the caller supplied one, otherwise deep-clones `km`
+/// and charges the copy ([`model_clone_ops`]) as Scan work on `clock`.
+pub(crate) fn shared_or_cloned_model(
+    km: &model::Model,
+    shared: Option<&Arc<model::Model>>,
+    clock: &mut clock::DetClock,
+) -> Arc<model::Model> {
+    if let Some(shared) = shared {
+        return Arc::clone(shared);
+    }
+    clock.record(clock::CounterFamily::Scan, model_clone_ops(km));
+
+    Arc::new(km.clone())
+}
+
+/// Scan elements of the fixed setup a propagation-based rule pays before its first frame
+/// check: the model copy when no shared model is available ([`model_clone_ops`]), the root
+/// propagator build ([`propagation::Propagation::setup_ops_for`]), and the root trail build
+/// ([`trail_setup_ops`]). Computed from model sizes alone, before any of it is built.
+#[must_use]
+pub(crate) fn propagation_setup_ops(
+    km: &model::Model,
+    shared: Option<&Arc<model::Model>>,
+    local_boxes: Option<&[trail::ColBox]>,
+) -> u64 {
+    propagator_setup_ops(km, shared).saturating_add(trail_setup_ops(km, local_boxes))
+}
+
+/// Scan elements of the model copy (when no shared model is available) plus the root
+/// propagator build, for rules whose trail is already built.
+#[must_use]
+pub(crate) fn propagator_setup_ops(km: &model::Model, shared: Option<&Arc<model::Model>>) -> u64 {
+    let clone_ops = if shared.is_some() {
+        0
+    } else {
+        model_clone_ops(km)
+    };
+
+    clone_ops.saturating_add(propagation::Propagation::setup_ops_for(km))
+}
+
+/// Sub-tick cap of the initial propagation a fixing rule runs on its base trail, priced as
+/// Propagation work with the clock's own weights so the cap scales with the model and with
+/// the propagation price.
+///
+/// One root sweep (`rows + cols + 2 * nnz` operations: every queued row and column dequeued,
+/// every row term scanned, every incident activity updated once) is a lower bound only:
+/// reaching the fixpoint requeues every row whose activity a tightening changed, and replaying
+/// local boxes first applies every local bound change and propagates its consequences. Both
+/// are bounded by the work of one fixing pass
+/// ([`propagation::Propagation::fixing_pass_ops_for`]), in which every nonzero is updated,
+/// requeued, dequeued, and rescanned a bounded number of times.
+#[must_use]
+pub(crate) fn initial_propagation_cap_sub_ticks(clock: &clock::DetClock, km: &model::Model) -> u64 {
+    clock
+        .weights()
+        .charge_for(
+            clock::CounterFamily::Propagation,
+            propagation::Propagation::fixing_pass_ops_for(km),
+        )
+        .max(1)
+}
+
+/// Returns `true` when a fixed setup of `scan_ops` Scan elements, priced with the clock's own
+/// weights, finishes strictly inside the active frame budget
+/// ([`clock::DetClock::frame_budget_remaining_sub_ticks`]); always `true` outside any budget
+/// frame.
+///
+/// A rule checks this before paying an `O(nnz)` setup so it declines (charging nothing)
+/// instead of overshooting its deadline by the whole setup cost. The frame budget is
+/// deterministic work and never reflects the global work limit, so declining is identical
+/// under any limit.
+#[must_use]
+pub(crate) fn setup_fits_frame(clock: &clock::DetClock, scan_ops: u64) -> bool {
+    clock.frame_budget_remaining_sub_ticks().is_none_or(|rem| {
+        clock
+            .weights()
+            .charge_for(clock::CounterFamily::Scan, scan_ops)
+            < rem
+    })
+}
+
+/// Elements copied by a deep `model::Model` clone: every column spec, every linear row
+/// descriptor, and every stored nonzero (linear, indicator, and cardinality terms).
+#[must_use]
+pub(crate) fn model_clone_ops(km: &model::Model) -> u64 {
+    let elems = km
+        .num_cols()
+        .saturating_add(km.num_linear())
+        .saturating_add(km.num_indicators())
+        .saturating_add(km.num_cardinalities())
+        .saturating_add(km.total_nnz());
+    u64::try_from(elems).unwrap_or(u64::MAX)
+}
+
+/// Elements touched by [`objective_coeffs_f64_at`] / [`objective_coeffs_i64_at`]: the
+/// dense `ncols` fill plus one scatter per objective term of `level_slot`.
+#[must_use]
+pub(crate) fn objective_coeffs_ops(km: &model::Model, level_slot: usize) -> u64 {
+    let terms = km.level_terms(level_slot).len();
+    u64::try_from(km.num_cols().saturating_add(terms)).unwrap_or(u64::MAX)
+}
+
 pub(crate) fn push_unique_skeleton(skeletons: &mut Vec<PendingSkeleton>, cand: PendingSkeleton) {
     if !skeletons
         .iter()
@@ -946,9 +1074,10 @@ pub(crate) fn complete_pending_skeleton(
         }
     }
 
+    // One op per column inspected plus one per fixing pushed.
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
+        u64::try_from(km.num_cols().saturating_add(fixed.len()).max(1)).unwrap_or(u64::MAX),
     );
 
     let (_, default_pivots) = completion_budgets(km, lp_policy);
@@ -1144,6 +1273,54 @@ mod tests {
     use crate::heur::row_eval;
     use crate::kernel::model;
     use crate::{heur, policy};
+
+    fn knapsack_rows_model(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).filter_map(|_| b.add_binary().ok()).collect();
+        for chunk in cols.chunks(4) {
+            let terms: Vec<_> = chunk.iter().map(|c| (*c, 1_i64)).collect();
+            let _ = b.add_linear(
+                terms,
+                problem::scalar::LinearRange::le(2_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            );
+        }
+        let obj: Vec<_> = cols.iter().map(|c| (*c, -1_i64)).collect();
+        let _ = b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        );
+        let prob = b.build().expect("problem");
+        model::Model::from_problem(&prob).expect("model")
+    }
+
+    /// The initial propagation cap is priced from the model: it grows in proportion to the
+    /// model across a size ladder (no absolute clamp) and always covers more than one root
+    /// sweep, so a fixpoint that requeues rows still fits.
+    #[test]
+    fn initial_propagation_cap_scales_with_model_and_exceeds_one_sweep() {
+        let clk = clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut prev = 0_u64;
+        for n in [64_usize, 1_024, 16_384] {
+            let km = knapsack_rows_model(n);
+            let cap = super::initial_propagation_cap_sub_ticks(&clk, &km);
+            let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
+            let rows_cols = u64::try_from(km.columns().len().saturating_mul(2)).unwrap_or(0);
+            let sweep = clk.weights().charge_for(
+                clock::CounterFamily::Propagation,
+                rows_cols.saturating_add(nnz.saturating_mul(2)),
+            );
+            assert!(cap > sweep.saturating_mul(2), "n={n}");
+            if prev > 0 {
+                // Sixteen times the model: the cap grows by the same factor.
+                assert!(cap >= prev.saturating_mul(15), "n={n}");
+                assert!(cap <= prev.saturating_mul(17), "n={n}");
+            }
+            prev = cap;
+        }
+    }
 
     #[test]
     fn verify_checks_indicator_and_cardinality_on_mixed_milp() {

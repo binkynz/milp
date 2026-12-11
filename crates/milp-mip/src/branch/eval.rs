@@ -709,9 +709,11 @@ fn run_node_cut_round_with_controller(
         let scope = separate::SeparationScope::root(node_val, req.ctx.objective.active_level)
             .with_lineage(Some(&req.node.tree.lineage));
 
+        let mut pool_scanned: u64 = 0;
         let active_entries: Vec<pool::PoolEntry> = cut_pool
             .iter()
             .filter(|entry| {
+                pool_scanned = pool_scanned.saturating_add(1);
                 structure::is_valid_at(
                     entry.cut.validity(),
                     req.ctx.objective.active_level,
@@ -720,11 +722,23 @@ fn run_node_cut_round_with_controller(
             })
             .cloned()
             .collect();
-        if !active_entries.is_empty() {
-            clock.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(active_entries.len()).unwrap_or(u64::MAX),
-            );
+        // The column and row sides built above, every pool entry tested for validity, and each
+        // active entry cloned with its terms.
+        let cloned_terms = active_entries
+            .iter()
+            .map(|entry| u64::try_from(entry.cut.terms().len()).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add);
+        let setup_scanned = [
+            u64::try_from(col_sides.len()).unwrap_or(u64::MAX),
+            u64::try_from(row_sides.len()).unwrap_or(u64::MAX),
+            pool_scanned,
+            u64::try_from(active_entries.len()).unwrap_or(u64::MAX),
+            cloned_terms,
+        ]
+        .into_iter()
+        .fold(0_u64, u64::saturating_add);
+        if setup_scanned > 0 {
+            clock.record(clock::CounterFamily::Scan, setup_scanned);
         }
         let active_snaps: Vec<separate::ActiveCutSnapshot<'_>> = active_entries
             .iter()

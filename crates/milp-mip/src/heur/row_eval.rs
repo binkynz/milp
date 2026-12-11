@@ -127,16 +127,25 @@ impl IncrementalRows {
         let mut violated_linear = Vec::new();
         let mut violated_linear_pos = vec![None; num_lin];
         let mut has_active_constraints = mode != RowFilterMode::PureIntegerRows || num_card > 0;
+        // Dense per-row tables: activities, overflow flags, violated positions, and the
+        // active filter when rows are restricted.
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                num_lin
+                    .saturating_mul(3)
+                    .saturating_add(active_linear.len())
+                    .max(1),
+            )
+            .unwrap_or(u64::MAX),
+        );
 
         for (slot, row) in km.linear_rows().iter().enumerate() {
             if frame.is_expired() {
                 return None;
             }
             let terms = km.linear_terms(slot);
-            frame.record(
-                clock::CounterFamily::Scan,
-                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
-            );
+            frame.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
             if mode == RowFilterMode::PureIntegerRows && !terms_all_integer(cols, terms) {
                 ranges.push((None, None));
                 continue;
@@ -192,7 +201,7 @@ impl IncrementalRows {
             let terms = km.indicator_terms(slot);
             frame.record(
                 clock::CounterFamily::Scan,
-                u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                row_eval_ops(terms.len().saturating_add(1)),
             );
             if mode == RowFilterMode::PureIntegerRows {
                 let lit_int = cols
@@ -763,6 +772,13 @@ impl IncrementalRows {
     }
 }
 
+/// Scan ops for evaluating one row of `len` terms: the integrality/widening pass and the
+/// exact activity pass at the base-row `len / 4` term rate, plus one op for the per-row
+/// range build and violated-list bookkeeping.
+fn row_eval_ops(len: usize) -> u64 {
+    u64::try_from(len.div_ceil(4).saturating_add(1)).unwrap_or(u64::MAX)
+}
+
 /// Counts violated linear, indicator, and cardinality constraints using
 /// continuous-interval widening, metered incrementally on `clock`.
 ///
@@ -780,10 +796,7 @@ pub fn count_widened_row_violations(
             return None;
         }
         let terms = km.linear_terms(r);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
-        );
+        clock.record(clock::CounterFamily::Scan, row_eval_ops(terms.len()));
         let (widened, sum, ovf) = eval_widened_terms(km, row.range, terms, vals);
         if ovf || range_exact_violation_i128(widened.can_range, sum) > 0 {
             viols = viols.saturating_add(1);
@@ -797,7 +810,7 @@ pub fn count_widened_row_violations(
         let terms = km.indicator_terms(ind_slot);
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(terms.len().saturating_add(1).div_ceil(8).max(1)).unwrap_or(1),
+            row_eval_ops(terms.len().saturating_add(1)),
         );
         let (widened, sum, ovf) = eval_widened_terms(km, ind.range, terms, vals);
         let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);

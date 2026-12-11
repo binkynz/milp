@@ -14,7 +14,7 @@ use crate::session::{self, basis};
 use crate::sparse::{self, scattered};
 use crate::state::domain::nonbasic;
 use crate::state::{domain, price};
-use crate::{factor, scale, slot};
+use crate::{counter, factor, scale, slot};
 
 pub(crate) struct SplitMix;
 
@@ -75,6 +75,12 @@ pub(crate) struct Placement<'s> {
 }
 
 impl Partition {
+    // The entries a copy of the partition writes: each variable's status and side, each row's
+    // basic.
+    pub(crate) fn footprint(&self) -> u64 {
+        counter::copied([self.status.len(), self.side.len(), self.basic.len()])
+    }
+
     pub(crate) fn slack(structurals: u32, rows: u32) -> Partition {
         Partition::crash(structurals, rows, &[])
     }
@@ -604,7 +610,7 @@ pub(crate) mod primal {
     use crate::sparse::scattered;
     use crate::state::partition;
     use crate::state::price::cost;
-    use crate::{session, slot};
+    use crate::{counter, session, slot};
 
     #[derive(Debug, PartialEq)]
     pub(crate) struct Primal {
@@ -643,6 +649,11 @@ pub(crate) mod primal {
     }
 
     impl Primal {
+        // The entries a copy of x writes: one per variable.
+        pub(crate) fn footprint(&self) -> u64 {
+            counter::copied([self.x.len()])
+        }
+
         pub(crate) fn new(vars: u32) -> Primal {
             let mut x = index::Vec::new();
             x.fill(vars, 0.0);
@@ -795,6 +806,11 @@ pub(crate) mod primal {
     impl Moved {
         // Recomputing x_B costs about as much as a solve over this share of the rows' columns.
         const SHARE: usize = 8;
+
+        // The entries a copy of the record writes: each net-moved nonbasic and each boxed basic.
+        pub(crate) fn footprint(&self) -> u64 {
+            counter::copied([self.nonbasics.len(), self.basics.len()])
+        }
 
         // Lost from the start: x_B has never been computed.
         pub(crate) fn new(rows: u32) -> Moved {

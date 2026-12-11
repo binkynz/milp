@@ -16,9 +16,15 @@
 //! The sequential phase stops at the first verified incumbent. Every stage owns its own
 //! size-relative limit ([`policy::PreLpStageLimit`], affine in nonzeros and integer
 //! columns), split evenly across the stage's jobs and charged honestly to the
-//! deterministic clock; global work limits and the optional root stage cap are checked
-//! between stages and hard-clip every job frame. There is no fixed pre-LP ceiling and no
-//! shaping by the remaining budget.
+//! deterministic clock; the optional root stage cap (a policy constant) is split evenly
+//! into every job's budget frame. There is no fixed pre-LP ceiling and no shaping by the
+//! remaining budget: the global work limit never sizes a stage or a job. It only acts as a
+//! stop, both as a stop frame around each job (which ends work at the limit but is invisible
+//! to the job's planning, see `clock::DetClock::push_stop_frame_sub_ticks`) and as a check
+//! after each job in canonical order. Once the cumulative work reaches the limit no further
+//! candidate is verified, because it was discovered past the limit, and no later stage runs.
+//! Everything the pipeline emits before the limit is therefore identical under any larger
+//! limit (strict prefix determinism).
 //!
 //! With several workers, the jobs of one stage run concurrently from the same stage-start
 //! seed, merge at a barrier in canonical job order, and the global clock advances by the
@@ -238,15 +244,23 @@ impl BeforeLpGate {
 
         let mut main_clk =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let t0 = main_clk.spent_sub_ticks();
         let mut root_trail = trail::Trail::from_model(km);
         let mut prop = propagation::Propagation::new(Arc::clone(km));
-        let prop_cap = clip_to_limits(
+        main_clk.record(
+            clock::CounterFamily::Scan,
+            prop.setup_ops()
+                .saturating_add(heur::verify::trail_setup_ops(km, None)),
+        );
+        let prop_cap = clip_to_budget(
             plan.propagation_sub_ticks,
-            hard_cap(mip_policy, global_clock, req.outer_cap_sub_ticks, 0),
+            outer_remaining(req.outer_cap_sub_ticks, main_clk.spent_sub_ticks()),
         );
         let prop_res = {
-            let t0 = main_clk.spent_sub_ticks();
-            let mut frame = main_clk.push_frame_sub_ticks(prop_cap);
+            let mut frame = main_clk.push_bounded_frame_sub_ticks(
+                prop_cap,
+                search::remaining_work_sub_ticks(mip_policy, global_clock),
+            );
             let out = prop.propagate(
                 &mut root_trail,
                 structure,
@@ -288,13 +302,7 @@ impl BeforeLpGate {
             {
                 break;
             }
-            if hard_cap(
-                mip_policy,
-                global_clock,
-                req.outer_cap_sub_ticks,
-                pipeline_spent,
-            ) == Some(0)
-            {
+            if outer_remaining(req.outer_cap_sub_ticks, pipeline_spent) == Some(0) {
                 break;
             }
             let stage_req = StageRunRequest {
@@ -328,24 +336,14 @@ impl BeforeLpGate {
     }
 }
 
-/// Tightest of the remaining global work and the remaining outer (root stage) cap.
-fn hard_cap(
-    mip_policy: &policy::MipPolicy,
-    global_clock: &clock::GlobalClock,
-    outer_cap_sub_ticks: Option<u64>,
-    pipeline_spent: u64,
-) -> Option<u64> {
-    let global_rem = search::remaining_work_sub_ticks(mip_policy, global_clock);
-    let outer_rem = outer_cap_sub_ticks.map(|cap| cap.saturating_sub(pipeline_spent));
-
-    match (global_rem, outer_rem) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+/// Remaining outer (root stage) cap after `pipeline_spent`. The root stage cap is a policy
+/// constant, so this is a planning budget that never depends on the global work limit.
+fn outer_remaining(outer_cap_sub_ticks: Option<u64>, pipeline_spent: u64) -> Option<u64> {
+    outer_cap_sub_ticks.map(|cap| cap.saturating_sub(pipeline_spent))
 }
 
-fn clip_to_limits(cap: u64, hard: Option<u64>) -> u64 {
-    hard.map_or(cap, |rem| cap.min(rem)).max(1)
+fn clip_to_budget(cap: u64, budget: Option<u64>) -> u64 {
+    budget.map_or(cap, |rem| cap.min(rem)).max(1)
 }
 
 struct StageRunRequest<'a> {
@@ -403,19 +401,16 @@ fn run_stage(
         seed: None,
     };
 
-    // Every job's frame is fixed at stage start from an even split of the hard limit, so the
-    // sequential and concurrent schedules hand each job identical caps and the stage as a
-    // whole never overshoots the remaining global or outer limit.
+    // Every job's budget frame is fixed at stage start from the plan and an even split of the
+    // remaining outer (root stage) cap, so the sequential and concurrent schedules hand each
+    // job identical budgets and the stage as a whole never overshoots the outer cap. Neither
+    // input depends on the global work limit: that limit only enters as a stop frame (invisible
+    // to every planning decision inside the job) and as the post-job check below, so what a
+    // job does before the limit is identical under any larger limit.
     let job_count_u64 = u64::try_from(jobs.len()).unwrap_or(1).max(1);
-    let frame_cap = clip_to_limits(
+    let frame_cap = clip_to_budget(
         job_spec.frame_sub_ticks,
-        hard_cap(
-            req.mip_policy,
-            global_clock,
-            req.outer_cap_sub_ticks,
-            *pipeline_spent,
-        )
-        .map(|rem| rem / job_count_u64),
+        outer_remaining(req.outer_cap_sub_ticks, *pipeline_spent).map(|rem| rem / job_count_u64),
     );
 
     if req.plan.race_workers <= 1 || jobs.len() <= 1 {
@@ -427,6 +422,7 @@ fn run_stage(
                 job_index,
                 spec: job_spec,
                 frame_cap_sub_ticks: frame_cap,
+                stop_sub_ticks: search::remaining_work_sub_ticks(req.mip_policy, global_clock),
                 km,
                 structure: &req.ctx.problems.structure,
                 active_slot: req.ctx.objective.active_slot,
@@ -441,6 +437,9 @@ fn run_stage(
                 &mut out.seed,
                 global_clock,
             );
+            if limit_reached(&req, global_clock) {
+                break;
+            }
             out.incumbent = verify_first(&req, candidates, global_clock);
             if out.incumbent.is_some() {
                 break;
@@ -466,6 +465,7 @@ fn run_stage(
     let cancel_owned = req.cancel.cloned();
     let seed_arc = req.seed.clone();
     let job_count = jobs.len();
+    let stop_sub_ticks = search::remaining_work_sub_ticks(req.mip_policy, global_clock);
     let raw_res = race_exec.execute_epoch(exec::SolveId::new(1), req.cancel, move |wid| {
         let mut outs = Vec::new();
         for job_index in (wid.index()..job_count).step_by(workers) {
@@ -473,6 +473,7 @@ fn run_stage(
                 job_index,
                 spec: job_spec,
                 frame_cap_sub_ticks: frame_cap,
+                stop_sub_ticks,
                 km: &km_arc,
                 structure: &struct_arc,
                 active_slot,
@@ -496,24 +497,37 @@ fn run_stage(
     };
     job_outs.sort_by_key(|j| j.job_index);
 
-    let mut staged_candidates = Vec::with_capacity(job_outs.len());
+    // Absorb and verify in canonical job order exactly as the sequential schedule would, so a
+    // candidate is checked at the same cumulative work (and against the same global limit) as
+    // there. Every job's work is charged, but once the cumulative work reaches the global limit
+    // no later candidate is verified: it was discovered past the limit.
+    let mut past_limit = false;
     for job_out in job_outs {
-        staged_candidates.push(absorb_job(
+        let candidates = absorb_job(
             job_out,
             req.seed.as_deref(),
             (ledger, delta, pipeline_spent),
             &mut out.seed,
             global_clock,
-        ));
-    }
-    for candidates in staged_candidates {
-        out.incumbent = verify_first(&req, candidates, global_clock);
-        if out.incumbent.is_some() {
-            break;
+        );
+        if out.incumbent.is_some() || past_limit {
+            continue;
         }
+        if limit_reached(&req, global_clock) {
+            past_limit = true;
+            continue;
+        }
+        out.incumbent = verify_first(&req, candidates, global_clock);
     }
 
     Ok(out)
+}
+
+/// Returns `true` once the cumulative work has reached the global work limit (or the solve
+/// was cancelled): candidates absorbed from that point on were discovered past the limit and
+/// are never verified or emitted, and the pipeline stops.
+fn limit_reached(req: &StageRunRequest<'_>, global_clock: &clock::GlobalClock) -> bool {
+    !search::check_budget(req.mip_policy, global_clock, req.cancel).is_continue()
 }
 
 /// Charges one finished job to the ledger, metrics, global clock, and pipeline total, keeps
@@ -610,6 +624,8 @@ struct JobRequest<'a> {
     job_index: usize,
     spec: JobSpec,
     frame_cap_sub_ticks: u64,
+    /// Remaining global work, applied as a stop frame only (never a planning budget).
+    stop_sub_ticks: Option<u64>,
     km: &'a Arc<crate::kernel::model::Model>,
     structure: &'a Arc<structure::Structure>,
     active_slot: usize,
@@ -650,7 +666,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
     suite_driver.set_fix_propagate_attempts(Some(req.spec.fix_propagate_attempts));
     let m_snap = metrics::Metrics::new();
 
-    let mut frame = clk.push_frame_sub_ticks(req.frame_cap_sub_ticks);
+    let mut frame = clk.push_bounded_frame_sub_ticks(req.frame_cap_sub_ticks, req.stop_sub_ticks);
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::PreLp,
         model: req.km,
@@ -691,7 +707,7 @@ mod tests {
     use milp_core::{clock, domain, exec, problem};
 
     use crate::branch::state;
-    use crate::kernel::model;
+    use crate::kernel::{metrics, model};
     use crate::policy;
     use crate::search::before_lp;
 
@@ -1085,7 +1101,18 @@ mod tests {
                     let out = execute_gate_capped(&ctx, &mip_policy, workers, false, Some(cap))
                         .expect("gate runs");
                     let spent = out.suite_ledger.global().work_spent_sub_ticks;
-                    assert!(spent > 0, "the capped pipeline still runs its jobs");
+                    // Root propagation (its honestly charged setup included) is paid from the
+                    // same outer cap; jobs run whenever it leaves any of the cap over.
+                    let propagation = out
+                        .delta
+                        .phase_sub_ticks
+                        .get(metrics::Phase::PropagationConflict.index())
+                        .copied()
+                        .unwrap_or(0);
+                    assert!(
+                        spent > 0 || propagation >= cap,
+                        "the capped pipeline still runs its jobs ({items}x{groups}, cap {cap})"
+                    );
                     assert!(
                         spent <= cap,
                         "pre-LP jobs spent {spent} past the outer cap {cap} (w={workers})"

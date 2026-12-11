@@ -216,6 +216,7 @@ impl ConflictAnalyzer {
         let km = ctx.kernel_model;
         let st = ctx.structure;
 
+        let mut resolve_ops = 0_u64;
         let learned = store.resolve_1uip(
             initial_conflict,
             km,
@@ -230,13 +231,21 @@ impl ConflictAnalyzer {
                     explain::ExplainOutcome::Unexplainable => None,
                 }
             },
+            &mut resolve_ops,
         );
+        // Charge the 1-UIP walk (trail entries visited, literals merged and re-depthed) at the
+        // resolution itself, so rejected or uninserted clauses still pay for their analysis.
+        clock.record(clock::CounterFamily::Propagation, resolve_ops);
 
         let (norm_lits, lbd, backtrack_level) = match learned {
             Some(c) if !c.literals.is_empty() && c.literals.len() <= ctx.max_clause_len => {
                 (c.literals, c.lbd, c.backtrack_level)
             }
             _ => {
+                clock.record(
+                    clock::CounterFamily::Propagation,
+                    u64::try_from(initial_conflict.len()).unwrap_or(u64::MAX),
+                );
                 let norm = kernel_trail::normalize_disjunction(initial_conflict);
                 if norm.is_empty() || norm.len() > ctx.max_clause_len {
                     return LearnSummary::default();
@@ -278,6 +287,12 @@ impl ConflictAnalyzer {
                 pending_delta_clauses.push(record.clone());
             }
             delta_clause = Some(record);
+        } else {
+            // No insertion charge follows: pay for the per-literal taint and column sweep here.
+            clock.record(
+                clock::CounterFamily::Propagation,
+                u64::try_from(norm_lits.len()).unwrap_or(u64::MAX),
+            );
         }
 
         LearnSummary {
@@ -307,10 +322,14 @@ impl ConflictAnalyzer {
         }
         let mut lits = Vec::new();
         let mut any_taint = false;
+        let mut visited = 0_u64;
+        let mut aborted = false;
 
         for entry in branch_trail.kernel().entries() {
+            visited = visited.saturating_add(1);
             if branch_trail.origin_of(entry.column, entry.side) == trail::BoxOrigin::Steered {
-                return LearnSummary::default();
+                aborted = true;
+                break;
             }
             any_taint |= branch_trail.is_sym_tainted(entry.column, entry.side);
             if let kernel_trail::TrailReason::Clause { id } = entry.reason
@@ -324,17 +343,26 @@ impl ConflictAnalyzer {
                 continue;
             }
             let Some(col_spec) = prob.columns().get(entry.column) else {
-                return LearnSummary::default();
+                aborted = true;
+                break;
             };
             if col_spec.integrality() != column::Integrality::Integer {
-                return LearnSummary::default();
+                aborted = true;
+                break;
             }
             let decision_lit = kernel_trail::Literal::new(entry.column, entry.side, entry.applied);
             if let Some(neg) = decision_lit.negated_integer(ctx.kernel_model.columns()) {
                 lits.push(neg);
             } else {
-                return LearnSummary::default();
+                aborted = true;
+                break;
             }
+        }
+        // Every trail entry inspected (origin, taint and clause-validity lookups) is charged,
+        // including sweeps that abort without producing a nogood.
+        clock.record(clock::CounterFamily::Propagation, visited);
+        if aborted {
+            return LearnSummary::default();
         }
 
         let norm = kernel_trail::normalize_disjunction(&lits);

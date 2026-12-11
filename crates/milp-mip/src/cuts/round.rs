@@ -261,33 +261,31 @@ impl CutRound {
         let len2_sig = if can_cache {
             let static_hit = controller.round_cache.problem_validity == Some(prob_validity)
                 && controller.round_cache.row_sides.as_slice() == input.relaxation.row_sides;
+            charge_round_work(
+                clock,
+                clock::CounterFamily::Scan,
+                side_sweep_ops(input.relaxation.row_sides.len()),
+                &mut work_spent,
+            );
             if !static_hit {
                 let collected = separate::collect_base_inequalities(
                     input.model.problem,
                     input.relaxation.row_sides,
                     prob_validity,
                 );
-                let base_collect_ops = collected
-                    .iter()
-                    .map(|b| {
-                        u64::try_from(b.derivation.len())
-                            .unwrap_or(1)
-                            .div_ceil(4)
-                            .max(1)
-                    })
-                    .fold(0_u64, u64::saturating_add)
-                    .max(
-                        u64::try_from(input.model.problem.constraints().len())
-                            .unwrap_or(0)
-                            .div_ceil(8),
-                    );
                 charge_round_work(
                     clock,
                     clock::CounterFamily::Scan,
-                    base_collect_ops,
+                    base_collect_ops(&collected, input.model.problem.constraints().len()),
                     &mut work_spent,
                 );
                 controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    side_sweep_ops(input.relaxation.row_sides.len()),
+                    &mut work_spent,
+                );
                 controller.round_cache.problem_validity = Some(prob_validity);
                 controller.round_cache.static_bases = collected;
                 controller.round_cache.proj_ran = false;
@@ -302,6 +300,12 @@ impl CutRound {
                 let proj_hit = controller.round_cache.proj_ran
                     && controller.round_cache.col_sides.as_slice() == input.relaxation.col_sides
                     && controller.round_cache.scope_validity == Some(input.scope.validity);
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    side_sweep_ops(input.relaxation.col_sides.len()),
+                    &mut work_spent,
+                );
                 if !proj_hit {
                     let proj_sub_budget = input.budget.work_remaining / 4;
                     let mut proj_frame = clock.push_frame_sub_ticks(proj_sub_budget);
@@ -322,6 +326,12 @@ impl CutRound {
                     let _ = proj_frame.finish();
                     if !clock::CancelToken::any_cancelled(input.cancel) {
                         controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
+                        charge_round_work(
+                            clock,
+                            clock::CounterFamily::Scan,
+                            side_sweep_ops(input.relaxation.col_sides.len()),
+                            &mut work_spent,
+                        );
                         controller.round_cache.scope_validity = Some(input.scope.validity);
                         controller.round_cache.projected_bases = projected;
                         controller.round_cache.proj_ran = true;
@@ -347,6 +357,13 @@ impl CutRound {
                 combined.extend(controller.round_cache.static_bases.iter().cloned());
                 combined.extend(controller.round_cache.projected_bases.iter().cloned());
                 controller.round_cache.combined_sig = len2_cut_signature(&combined);
+                // Deep copy of every base plus the signature sweep over the two-term bases.
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    base_copy_ops(&combined),
+                    &mut work_spent,
+                );
                 controller.round_cache.combined_bases = combined;
             }
             controller.round_cache.combined_sig
@@ -356,24 +373,10 @@ impl CutRound {
                 input.relaxation.row_sides,
                 prob_validity,
             );
-            let base_collect_ops = collected
-                .iter()
-                .map(|b| {
-                    u64::try_from(b.derivation.len())
-                        .unwrap_or(1)
-                        .div_ceil(4)
-                        .max(1)
-                })
-                .fold(0_u64, u64::saturating_add)
-                .max(
-                    u64::try_from(input.model.problem.constraints().len())
-                        .unwrap_or(0)
-                        .div_ceil(8),
-                );
             charge_round_work(
                 clock,
                 clock::CounterFamily::Scan,
-                base_collect_ops,
+                base_collect_ops(&collected, input.model.problem.constraints().len()),
                 &mut work_spent,
             );
             local_bases = collected;
@@ -405,24 +408,18 @@ impl CutRound {
         } else {
             local_bases.as_mut_slice()
         };
-        let bases_nnz_ops = bases_mut
-            .iter()
-            .map(|b| {
-                u64::try_from(b.derivation.len())
-                    .unwrap_or(1)
-                    .div_ceil(4)
-                    .max(1)
-            })
-            .fold(0_u64, u64::saturating_add);
-        let slack_scan_ops =
-            bases_nnz_ops.saturating_add(u64::try_from(active_cuts.len()).unwrap_or(0).div_ceil(4));
+        prioritize_bases_by_slack(bases_mut, input.relaxation.point);
+        // Activity sweep over every base term, the comparison sort of the ranked bases, and the
+        // in-place permutation; the active-cut list is swept once alongside.
+        let slack_scan_ops = base_copy_ops(bases_mut)
+            .saturating_add(exact::merge_ops(bases_mut.len()))
+            .saturating_add(u64::try_from(active_cuts.len()).unwrap_or(0).div_ceil(4));
         charge_round_work(
             clock,
             clock::CounterFamily::Scan,
             slack_scan_ops,
             &mut work_spent,
         );
-        prioritize_bases_by_slack(bases_mut, input.relaxation.point);
 
         let bases: &[separate::BaseInequality] = if can_cache {
             controller.round_cache.combined_bases.as_slice()
@@ -437,24 +434,47 @@ impl CutRound {
             && controller.round_cache.scope_validity == Some(input.scope.validity)
             && controller.round_cache.derived_vubs.is_some();
         if derived_vub_hit {
-            charge_round_work(clock, clock::CounterFamily::Scan, 1, &mut work_spent);
+            charge_round_work(
+                clock,
+                clock::CounterFamily::Scan,
+                side_sweep_ops(
+                    input
+                        .relaxation
+                        .row_sides
+                        .len()
+                        .saturating_add(input.relaxation.col_sides.len()),
+                )
+                .max(1),
+                &mut work_spent,
+            );
         } else if !clock.is_frame_expired() {
             let mut vub_frame = clock.push_frame_sub_ticks(input.budget.work_remaining);
-            let vub_scan_ops = u64::try_from(bases.len()).unwrap_or(0).div_ceil(4).max(1);
+            // Unbounded meters keep the index complete; their counts price the bases and VUBs
+            // actually visited, recorded right after the build.
+            let mut vub_build_ops = 0_u64;
+            let mut built = separate::DerivedVubIndex::from_bases_budgeted(
+                input.model.problem,
+                input.relaxation.col_sides,
+                input.scope,
+                bases,
+                separate::DerivedWorkMeter::new(u64::MAX, &mut vub_build_ops, None),
+            )
+            .unwrap_or_default();
+            let _ = built.merge_vub_table_budgeted(
+                input.model.problem,
+                &input.model.structure.vubs,
+                u64::MAX,
+                &mut vub_build_ops,
+                None,
+            );
             charge_round_work(
                 vub_frame.clock_mut(),
                 clock::CounterFamily::Scan,
-                vub_scan_ops,
+                vub_build_ops
+                    .saturating_add(u64::try_from(bases.len()).unwrap_or(0).div_ceil(4))
+                    .max(1),
                 &mut work_spent,
             );
-            let mut built = separate::DerivedVubIndex::from_bases(
-                input.model.problem,
-                input.relaxation.col_sides,
-                input.scope.validity,
-                input.scope.lineage,
-                bases,
-            );
-            built.merge_vub_table(input.model.problem, &input.model.structure.vubs);
             if !matches!(input.certified, policy::CertifiedMode::Vipr)
                 && !input.model.structure.implications.edges().is_empty()
             {
@@ -478,6 +498,18 @@ impl CutRound {
             if can_cache {
                 controller.round_cache.row_sides = input.relaxation.row_sides.to_vec();
                 controller.round_cache.col_sides = input.relaxation.col_sides.to_vec();
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    side_sweep_ops(
+                        input
+                            .relaxation
+                            .row_sides
+                            .len()
+                            .saturating_add(input.relaxation.col_sides.len()),
+                    ),
+                    &mut work_spent,
+                );
                 controller.round_cache.scope_validity = Some(input.scope.validity);
                 controller.round_cache.derived_vub_sig = Some(len2_sig);
                 controller.round_cache.derived_vubs = Some(built);
@@ -536,7 +568,9 @@ impl CutRound {
         let has_implications_or_cliques = !input.model.structure.implications.edges().is_empty()
             || !input.model.structure.cliques.records().is_empty()
             || !input.model.structure.gubs.links().is_empty();
+        let mut nonunit_scanned = 0_usize;
         let has_nonunit_int_base = bases.iter().any(|base| {
+            nonunit_scanned = nonunit_scanned.saturating_add(base.derivation.len());
             base.derivation.terms().any(|(c, a)| {
                 a.abs() >= 2
                     && input
@@ -567,7 +601,11 @@ impl CutRound {
                 eff_families = eff_families.without(cut::SeparatorSlot::Implied);
             }
         }
-        let col_scan_ops = u64::try_from(total_cols).unwrap_or(0).div_ceil(8);
+        // Column classification sweep plus the base-term sweep for a non-unit integer coefficient.
+        let col_scan_ops = u64::try_from(total_cols)
+            .unwrap_or(0)
+            .div_ceil(8)
+            .saturating_add(u64::try_from(nonunit_scanned.div_ceil(4)).unwrap_or(u64::MAX));
         charge_round_work(
             clock,
             clock::CounterFamily::Scan,
@@ -611,7 +649,8 @@ impl CutRound {
             );
             work_spent = work_spent.saturating_add(sep_work_spent);
             (!cut_bases.is_empty()).then(|| {
-                let copy_ops = u64::try_from(bases.len()).unwrap_or(0).div_ceil(8).max(1);
+                // Deep copy of every base (terms and row premises) ahead of the cut-row bases.
+                let copy_ops = base_copy_ops(bases).max(1);
                 let mut copy_sub = 0_u64;
                 charge_round_work(
                     round_clock,
@@ -1040,6 +1079,38 @@ fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], point: &[f6
     }
 }
 
+// Scan ops for collecting base inequalities: every term is converted, copied, canonicalised,
+// and (for two-sided rows) negated once per base, plus one dispatch per problem constraint.
+fn base_collect_ops(bases: &[separate::BaseInequality], constraint_count: usize) -> u64 {
+    bases
+        .iter()
+        .map(|b| u64::try_from(b.derivation.len().saturating_add(b.rows.len())).unwrap_or(1))
+        .fold(
+            u64::try_from(constraint_count).unwrap_or(u64::MAX),
+            u64::saturating_add,
+        )
+}
+
+// Scan ops for one plain sweep or copy of `bases`: a quarter op per term (contiguous `i128`
+// pairs) and at least one op per base for its own allocation and row premises.
+fn base_copy_ops(bases: &[separate::BaseInequality]) -> u64 {
+    bases
+        .iter()
+        .map(|b| {
+            u64::try_from(b.derivation.len())
+                .unwrap_or(1)
+                .div_ceil(4)
+                .max(1)
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+// Scan ops for comparing or copying `len` bound-side entries, at the per-column sweep rate.
+fn side_sweep_ops(len: usize) -> u64 {
+    u64::try_from(len.div_ceil(8)).unwrap_or(u64::MAX)
+}
+
+#[track_caller]
 fn charge_round_work(
     clock: &mut clock::DetClock,
     family: clock::CounterFamily,
@@ -1095,6 +1166,8 @@ fn project_facility_bases(
         let b0 = is_unfixed_binary(prob, col_sides, c0);
         let b1 = is_unfixed_binary(prob, col_sides, c1);
         let rhs = base.derivation.upper();
+        // A two-term base costs its two binary checks plus up to two ordered-map inserts.
+        ops = ops.saturating_add(2);
 
         if b0 != b1 {
             let (var, a_var, bin, a_bin) = if b1 {
@@ -1174,6 +1247,8 @@ fn project_facility_bases(
                 .terms()
                 .all(|(c, _)| is_unfixed_binary(prob, col_sides, c))
         {
+            // The key copy plus the ordered-set insert comparing keys term by term.
+            ops = ops.saturating_add(u64::try_from(base.derivation.len()).unwrap_or(u64::MAX));
             let terms: Vec<(column::Id, i128)> = base.derivation.terms().collect();
             seen_keys.insert((terms, base.derivation.upper()));
         }
@@ -1188,7 +1263,8 @@ fn project_facility_bases(
         if len < 2 {
             continue;
         }
-        ops = ops.saturating_add(u64::try_from(len).unwrap_or(1));
+        ops = ops
+            .saturating_add(u64::try_from(len.saturating_add(base.rows.len())).unwrap_or(u64::MAX));
         let Some(mut cur_validity) =
             separate::join_validity(base.validity, scope.validity, scope.lineage)
         else {
@@ -1206,6 +1282,7 @@ fn project_facility_bases(
             let col_is_bin = is_unfixed_binary(prob, col_sides, col);
             let mut best_sub: Option<(bool, u128, i128, FacilityVarSub)> = None;
             if let Some(cands) = subs_by_var.get(&col) {
+                ops = ops.saturating_add(u64::try_from(cands.len()).unwrap_or(u64::MAX));
                 for &sub in cands {
                     let sign_matches = (coeff < 0 && sub.a_var > 0) || (coeff > 0 && sub.a_var < 0);
                     if !sign_matches || (col_is_bin && coeff > 0) {

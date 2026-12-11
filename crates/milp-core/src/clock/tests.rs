@@ -316,6 +316,50 @@ fn clock_frame_clamps_to_parent_deadline_and_restores_depth_on_finish_or_drop() 
 }
 
 #[test]
+fn budget_remaining_ignores_stop_caps_across_nesting_ladder() {
+    let weights = clock::FamilyWeights::default();
+    for budget in [8_u64, 64, 512] {
+        for stop_div in [1_u64, 2, 4] {
+            let stop = (budget / stop_div).max(1);
+            let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+            assert_eq!(clk.frame_budget_remaining_sub_ticks(), None);
+            let mut outer = clk.push_frame_sub_ticks(budget);
+            assert_eq!(outer.budget_remaining_sub_ticks(), Some(budget));
+            {
+                // A stop cap tightens expiry but never the visible budget.
+                let mut stop_frame = outer.push_stop_frame_sub_ticks(stop);
+                assert_eq!(stop_frame.budget_remaining_sub_ticks(), Some(budget));
+                stop_frame.charge_sub_ticks(stop);
+                assert!(stop_frame.is_expired());
+                assert_eq!(
+                    stop_frame.budget_remaining_sub_ticks(),
+                    Some(budget.saturating_sub(stop))
+                );
+                {
+                    let inner = stop_frame
+                        .clock_mut()
+                        .push_bounded_frame_sub_ticks(budget.saturating_mul(2), Some(1));
+                    // The enclosing budget still binds; the child's larger budget cannot widen it.
+                    assert_eq!(
+                        inner.budget_remaining_sub_ticks(),
+                        Some(budget.saturating_sub(stop))
+                    );
+                    assert!(inner.is_expired());
+                }
+            }
+            let _ = outer.finish();
+            assert_eq!(clk.frame_budget_remaining_sub_ticks(), None);
+            {
+                // A stop frame with no enclosing budget exposes no budget at all.
+                let stop_only = clk.push_stop_frame_sub_ticks(stop);
+                assert_eq!(stop_only.budget_remaining_sub_ticks(), None);
+                assert!(!stop_only.is_expired());
+            }
+        }
+    }
+}
+
+#[test]
 fn global_clock_merges_order_independently_and_rolls_over_historical_offset() {
     let stack = clock::ClockStack::new();
     assert_eq!(stack.depth(), 0);
