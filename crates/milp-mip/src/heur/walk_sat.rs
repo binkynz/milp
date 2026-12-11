@@ -21,7 +21,7 @@ const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
 const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 const JUMP_SAMPLE_SIZE: usize = 35;
-const JUMP_IDLE_TICKS: u64 = 256;
+const JUMP_IDLE_TICKS: u64 = 8_192;
 const JUMP_POLISH_TICKS: u64 = 32;
 const JUMP_DENSE_ROW_SKIP: usize = 4_096;
 
@@ -532,6 +532,12 @@ fn compute_best_jump(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ImpliedGuardEdge {
+    partner: usize,
+    row_slot: Option<usize>,
+}
+
 struct WalkSatState<'a> {
     km: &'a model::Model,
     boxes: &'a [trail::ColBox],
@@ -542,6 +548,8 @@ struct WalkSatState<'a> {
     cutoff: Option<CutoffRow>,
     scores: JumpScores,
     eq_zeros: Option<Vec<EqZeroInfo>>,
+    guard_edges: Vec<Vec<ImpliedGuardEdge>>,
+    col_struct_prio: Vec<u64>,
 }
 
 impl<'a> WalkSatState<'a> {
@@ -704,47 +712,7 @@ impl<'a> WalkSatState<'a> {
         self.inc
             .update_column(self.km, col, cur_val, new_val, &self.vals, frame);
 
-        // Reland neighboring columns touched via native indicator/cardinality rows so their scores stay exact.
-        if !self.km.indicators().is_empty() || !self.km.cardinalities().is_empty() {
-            let mut ind_card_neighbors = Vec::new();
-            for &ind_slot in self.km.literal_indicator_slots(col_id) {
-                gather_ind_neighbors(
-                    self.km,
-                    ind_slot,
-                    col,
-                    &self.scores,
-                    &mut ind_card_neighbors,
-                );
-            }
-            for entry in self.km.col_indicator_payload_entries(col_id) {
-                gather_ind_neighbors(
-                    self.km,
-                    entry.row_slot,
-                    col,
-                    &self.scores,
-                    &mut ind_card_neighbors,
-                );
-            }
-            for &card_slot in self.km.col_cardinality_slots(col_id) {
-                for cid in self.km.cardinality_columns(card_slot) {
-                    let other = cid.slot();
-                    if other != col
-                        && self.scores.is_movable(other)
-                        && !ind_card_neighbors.contains(&other)
-                    {
-                        ind_card_neighbors.push(other);
-                    }
-                }
-            }
-            for n_col in ind_card_neighbors {
-                if !frame.is_expired() {
-                    let rel_w = self.reland_col(n_col);
-                    work = work.saturating_add(rel_w);
-                }
-            }
-        }
-
-        work = work.saturating_add(self.reland_col(col));
+        work = work.saturating_add(self.reland_after_move(col, frame));
         frame.record(clock::CounterFamily::Polish, work.max(1));
         true
     }
@@ -820,6 +788,288 @@ impl<'a> WalkSatState<'a> {
             work = work.saturating_add(u64::try_from(terms.len()).unwrap_or(1));
         }
         frame.record(clock::CounterFamily::Polish, work.max(1));
+    }
+
+    fn reland_after_move(&mut self, col: usize, frame: &mut clock::ClockFrame<'_>) -> u64 {
+        let mut work = 0_u64;
+        if let Some(col_id) = self.km.columns().get(col).map(|s| s.id)
+            && (!self.km.indicators().is_empty() || !self.km.cardinalities().is_empty())
+        {
+            let mut ind_card_neighbors = Vec::new();
+            for &ind_slot in self.km.literal_indicator_slots(col_id) {
+                gather_ind_neighbors(
+                    self.km,
+                    ind_slot,
+                    col,
+                    &self.scores,
+                    &mut ind_card_neighbors,
+                );
+            }
+            for entry in self.km.col_indicator_payload_entries(col_id) {
+                gather_ind_neighbors(
+                    self.km,
+                    entry.row_slot,
+                    col,
+                    &self.scores,
+                    &mut ind_card_neighbors,
+                );
+            }
+            for &card_slot in self.km.col_cardinality_slots(col_id) {
+                for cid in self.km.cardinality_columns(card_slot) {
+                    let other = cid.slot();
+                    if other != col
+                        && self.scores.is_movable(other)
+                        && !ind_card_neighbors.contains(&other)
+                    {
+                        ind_card_neighbors.push(other);
+                    }
+                }
+            }
+            for n_col in ind_card_neighbors {
+                if !frame.is_expired() {
+                    work = work.saturating_add(self.reland_col(n_col));
+                }
+            }
+        }
+        work.saturating_add(self.reland_col(col))
+    }
+
+    fn try_implied_guard_escape(
+        &mut self,
+        allow_zero_gain: bool,
+        rng: &mut clock::DeterministicRng,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
+        let lin_len = self.inc.violated_linear_rows().len();
+        let ind_len = self.inc.violated_indicator_rows().len();
+        let card_len = self.inc.violated_cardinality_rows().len();
+        let total = lin_len.saturating_add(ind_len).saturating_add(card_len);
+        if total == 0 {
+            return false;
+        }
+
+        let mut row_cols: Vec<usize> = Vec::new();
+        let sample_rows = total.min(2);
+        for _ in 0..sample_rows {
+            let draw = usize::try_from(rng.next_u64() % (total as u64)).unwrap_or(0);
+            if draw < lin_len {
+                if let Some(&r) = self.inc.violated_linear_rows().get(draw) {
+                    for term in self.km.linear_terms(r) {
+                        let c = term.column.slot();
+                        if self.scores.is_movable(c)
+                            && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                            && !row_cols.contains(&c)
+                        {
+                            row_cols.push(c);
+                            if row_cols.len() >= JUMP_SAMPLE_SIZE {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if draw < lin_len + ind_len {
+                if let Some(&ind_slot) = self.inc.violated_indicator_rows().get(draw - lin_len)
+                    && let Some(ind) = self.km.indicators().get(ind_slot)
+                {
+                    let lc = ind.literal.slot();
+                    if self.scores.is_movable(lc)
+                        && !self.guard_edges.get(lc).is_none_or(Vec::is_empty)
+                        && !row_cols.contains(&lc)
+                    {
+                        row_cols.push(lc);
+                    }
+                    for term in self.km.indicator_terms(ind_slot) {
+                        let c = term.column.slot();
+                        if self.scores.is_movable(c)
+                            && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                            && !row_cols.contains(&c)
+                        {
+                            row_cols.push(c);
+                        }
+                    }
+                }
+            } else if let Some(&card_slot) = self
+                .inc
+                .violated_cardinality_rows()
+                .get(draw - lin_len - ind_len)
+            {
+                for cid in self.km.cardinality_columns(card_slot) {
+                    let c = cid.slot();
+                    if self.scores.is_movable(c)
+                        && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                        && !row_cols.contains(&c)
+                    {
+                        row_cols.push(c);
+                    }
+                }
+            }
+            if row_cols.len() >= JUMP_SAMPLE_SIZE {
+                break;
+            }
+        }
+
+        if row_cols.is_empty() {
+            return false;
+        }
+        row_cols.sort_unstable_by(|&a, &b| {
+            let pa = self.col_struct_prio.get(a).copied().unwrap_or(0);
+            let pb = self.col_struct_prio.get(b).copied().unwrap_or(0);
+            pb.cmp(&pa).then_with(|| a.cmp(&b))
+        });
+
+        let mut best: Option<(i128, u64, usize, i64, usize, i64)> = None;
+        let mut checked = 0_usize;
+
+        for &c_a in row_cols.iter().take(12) {
+            let Some(cbox_a) = self.boxes.get(c_a) else {
+                continue;
+            };
+            let (lo_a, hi_a) = verify::box_bounds_i64(cbox_a);
+            let old_a = self.vals.get(c_a).copied().unwrap_or(0);
+            let cand_a_vals: [Option<i64>; 2] = if hi_a.saturating_sub(lo_a) == 1 {
+                [Some(if old_a == lo_a { hi_a } else { lo_a }), None]
+            } else {
+                [
+                    (old_a < hi_a).then_some(old_a.saturating_add(1)),
+                    (old_a > lo_a).then_some(old_a.saturating_sub(1)),
+                ]
+            };
+            let edges_len = self.guard_edges.get(c_a).map_or(0, Vec::len);
+
+            for e_idx in 0..edges_len {
+                if checked >= 24 || frame.is_expired() {
+                    break;
+                }
+                let Some(edge) = self
+                    .guard_edges
+                    .get(c_a)
+                    .and_then(|v| v.get(e_idx))
+                    .copied()
+                else {
+                    break;
+                };
+                let c_b = edge.partner;
+                if c_b == c_a || !self.scores.is_movable(c_b) {
+                    continue;
+                }
+                let Some(cbox_b) = self.boxes.get(c_b) else {
+                    continue;
+                };
+                let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
+                let old_b = self.vals.get(c_b).copied().unwrap_or(0);
+
+                for new_a_opt in cand_a_vals {
+                    let Some(new_a) = new_a_opt else {
+                        continue;
+                    };
+                    let Some(new_b) = implied_partner_target(
+                        self.km,
+                        edge,
+                        (c_a, new_a),
+                        (c_b, old_b, lo_b, hi_b),
+                    ) else {
+                        continue;
+                    };
+                    if new_b == old_b {
+                        continue;
+                    }
+                    checked = checked.saturating_add(1);
+                    frame.record(clock::CounterFamily::Polish, 2);
+
+                    let dv_a = self.inc.delta_weighted_violation(
+                        self.km,
+                        c_a,
+                        old_a,
+                        new_a,
+                        &self.lin_weights,
+                    );
+                    if let Some(sa) = self.vals.get_mut(c_a) {
+                        *sa = new_a;
+                    }
+                    self.inc
+                        .update_column(self.km, c_a, old_a, new_a, &self.vals, frame);
+                    let dv_b = self.inc.delta_weighted_violation(
+                        self.km,
+                        c_b,
+                        old_b,
+                        new_b,
+                        &self.lin_weights,
+                    );
+                    let mut saving = -(dv_a.saturating_add(dv_b));
+                    if let Some(cut) = self.cutoff {
+                        let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
+                        let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
+                        let shift_a = i128::from(new_a) - i128::from(old_a);
+                        let shift_b = i128::from(new_b) - i128::from(old_b);
+                        let cut_after = cut
+                            .act
+                            .saturating_add(i128::from(oc_a).saturating_mul(shift_a))
+                            .saturating_add(i128::from(oc_b).saturating_mul(shift_b));
+                        let w = i128::from(cut.weight);
+                        let now_v = i128::try_from(cut.violation_at(cut.act)).unwrap_or(0);
+                        let aft_v = i128::try_from(cut.violation_at(cut_after)).unwrap_or(0);
+                        saving =
+                            saving.saturating_add(w.saturating_mul(now_v.saturating_sub(aft_v)));
+                    }
+                    if let Some(sa) = self.vals.get_mut(c_a) {
+                        *sa = old_a;
+                    }
+                    self.inc
+                        .update_column(self.km, c_a, new_a, old_a, &self.vals, frame);
+
+                    let accept = saving > 0 || (allow_zero_gain && saving == 0);
+                    if accept {
+                        let prio = self
+                            .col_struct_prio
+                            .get(c_a)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(self.col_struct_prio.get(c_b).copied().unwrap_or(0));
+                        let better = best.is_none_or(|(bs, bp, ba, _, bb, _)| {
+                            saving > bs
+                                || (saving == bs
+                                    && (prio > bp || (prio == bp && (c_a, c_b) < (ba, bb))))
+                        });
+                        if better {
+                            best = Some((saving, prio, c_a, new_a, c_b, new_b));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((_, _, c_a, new_a, c_b, new_b)) = best else {
+            return false;
+        };
+        let old_a = self.vals.get(c_a).copied().unwrap_or(0);
+        let old_b = self.vals.get(c_b).copied().unwrap_or(0);
+        if let Some(sa) = self.vals.get_mut(c_a) {
+            *sa = new_a;
+        }
+        self.inc
+            .update_column(self.km, c_a, old_a, new_a, &self.vals, frame);
+        if let Some(sb) = self.vals.get_mut(c_b) {
+            *sb = new_b;
+        }
+        self.inc
+            .update_column(self.km, c_b, old_b, new_b, &self.vals, frame);
+        if let Some(ref mut cut) = self.cutoff {
+            let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
+            let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
+            cut.act = cut
+                .act
+                .saturating_add(
+                    i128::from(oc_a).saturating_mul(i128::from(new_a) - i128::from(old_a)),
+                )
+                .saturating_add(
+                    i128::from(oc_b).saturating_mul(i128::from(new_b) - i128::from(old_b)),
+                );
+        }
+        let w_a = self.reland_after_move(c_a, frame);
+        let w_b = self.reland_after_move(c_b, frame);
+        frame.record(clock::CounterFamily::Polish, w_a.saturating_add(w_b).max(1));
+
+        true
     }
 
     fn escape_broken_row(
@@ -912,7 +1162,7 @@ impl<'a> WalkSatState<'a> {
             }
         }
 
-        let mut best: Option<(i128, usize)> = None;
+        let mut best: Option<(i128, u64, usize)> = None;
         let mut rel_work = 0_u64;
         for c in row_cols {
             if frame.is_expired() {
@@ -921,15 +1171,18 @@ impl<'a> WalkSatState<'a> {
             rel_work = rel_work.saturating_add(self.reland_col(c));
             if self.scores.landings.get(c).copied().flatten().is_some() {
                 let s = self.scores.scores.get(c).copied().unwrap_or(0);
-                if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
-                    best = Some((s, c));
+                let prio = self.col_struct_prio.get(c).copied().unwrap_or(0);
+                if best.is_none_or(|(bs, bp, bc)| {
+                    s > bs || (s == bs && (prio > bp || (prio == bp && c < bc)))
+                }) {
+                    best = Some((s, prio, c));
                 }
             }
         }
         frame.record(clock::CounterFamily::Polish, rel_work.max(1));
 
         match best {
-            Some((_, chosen)) => self.apply_jump_move(chosen, frame),
+            Some((_, _, chosen)) => self.apply_jump_move(chosen, frame),
             None => false,
         }
     }
@@ -1160,16 +1413,17 @@ fn choose_best_seed(
             continue;
         };
         let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);
+        let locks = st.locks.get(spec.id);
         let p_val = if has_relaxation {
             let rx = relaxed.get(c).copied().unwrap_or(0.0);
             verify::round_f64_in_box(spec.lower, spec.upper, rx)
         } else {
-            verify::initial_integer_seed_in_box(cbox, obj_c, st.locks.get(spec.id))
+            verify::initial_integer_seed_in_box(cbox, obj_c, locks)
         };
         let z_val = verify::clamp_i64_to_box(spec.lower, spec.upper, 0);
-        let c_raw = if obj_c > 0 {
+        let c_raw = if obj_c > 0 || (obj_c == 0 && locks.down == 0 && locks.up > 0) {
             spec.lower.finite().unwrap_or(z_val)
-        } else if obj_c < 0 {
+        } else if obj_c < 0 || (obj_c == 0 && locks.up == 0 && locks.down > 0) {
             spec.upper.finite().unwrap_or(z_val)
         } else {
             z_val
@@ -1274,8 +1528,8 @@ fn choose_best_seed(
 
     let candidates = [
         (viols[0], usize::from(!has_relaxation), obj_p, seed_primary),
-        (viols[1], 0_usize, obj_z, seed_zero),
-        (viols[2], 1_usize, obj_c, seed_cost),
+        (viols[1], 1_usize, obj_z, seed_zero),
+        (viols[2], usize::from(has_relaxation), obj_c, seed_cost),
     ];
     candidates
         .into_iter()
@@ -1437,6 +1691,8 @@ pub fn run_walk_sat(
     }
     frame.record(clock::CounterFamily::Polish, init_work.max(1));
 
+    let (guard_edges, col_struct_prio) = build_guard_graph_and_prios(km, &scores, &mut frame);
+
     let mut state = WalkSatState {
         km,
         boxes: &boxes,
@@ -1447,6 +1703,8 @@ pub fn run_walk_sat(
         cutoff,
         scores,
         eq_zeros: None,
+        guard_edges,
+        col_struct_prio,
     };
 
     let mut rng = clock::DeterministicRng::new(
@@ -1527,12 +1785,15 @@ pub fn run_walk_sat(
 
         let good_len = state.scores.good_cols.len();
         if good_len > 0 {
-            let mut best_pick: Option<(i128, usize)> = None;
+            let mut best_pick: Option<(i128, u64, usize)> = None;
             if good_len <= JUMP_SAMPLE_SIZE {
                 for &c in &state.scores.good_cols {
                     let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                    if best_pick.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
-                        best_pick = Some((s, c));
+                    let prio = state.col_struct_prio.get(c).copied().unwrap_or(0);
+                    if best_pick.is_none_or(|(bs, bp, bc)| {
+                        s > bs || (s == bs && (prio > bp || (prio == bp && c < bc)))
+                    }) {
+                        best_pick = Some((s, prio, c));
                     }
                 }
             } else {
@@ -1540,14 +1801,17 @@ pub fn run_walk_sat(
                     let pick = usize::try_from(rng.next_bounded(good_len as u64)).unwrap_or(0);
                     if let Some(&c) = state.scores.good_cols.get(pick) {
                         let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                        if best_pick.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
-                            best_pick = Some((s, c));
+                        let prio = state.col_struct_prio.get(c).copied().unwrap_or(0);
+                        if best_pick.is_none_or(|(bs, bp, bc)| {
+                            s > bs || (s == bs && (prio > bp || (prio == bp && c < bc)))
+                        }) {
+                            best_pick = Some((s, prio, c));
                         }
                     }
                 }
             }
 
-            if let Some((_, chosen)) = best_pick {
+            if let Some((_, _, chosen)) = best_pick {
                 let rel_w = state.reland_col(chosen);
                 frame.record(clock::CounterFamily::Polish, rel_w);
                 if state.scores.scores.get(chosen).copied().unwrap_or(0) > 0
@@ -1559,6 +1823,12 @@ pub fn run_walk_sat(
             }
         }
 
+        if stall_steps.is_multiple_of(8)
+            && state.try_implied_guard_escape(false, &mut rng, &mut frame)
+        {
+            stall_steps = 0;
+            continue;
+        }
         state.bump_violated_weights(&mut frame);
         let moved = state.escape_broken_row(cfg.noise_per_mille, &mut rng, &mut frame);
         if moved {
@@ -1566,7 +1836,8 @@ pub fn run_walk_sat(
         } else {
             stall_steps = stall_steps.saturating_add(1);
             if stall_steps >= cfg.breakout_patience
-                && state.try_two_opt_escape(cfg.max_eq_two_opt_pairs, &mut frame)
+                && (state.try_implied_guard_escape(true, &mut rng, &mut frame)
+                    || state.try_two_opt_escape(cfg.max_eq_two_opt_pairs, &mut frame))
             {
                 stall_steps = 0;
             }
@@ -1615,6 +1886,168 @@ pub fn run_walk_sat(
         cancel,
         clock,
     )
+}
+
+fn build_guard_graph_and_prios(
+    km: &model::Model,
+    scores: &JumpScores,
+    frame: &mut clock::ClockFrame<'_>,
+) -> (Vec<Vec<ImpliedGuardEdge>>, Vec<u64>) {
+    let ncols = km.num_cols();
+    let cols = km.columns();
+    let mut guard_edges = vec![Vec::new(); ncols];
+    let mut col_struct_prio = vec![0_u64; ncols];
+    let mut scan_ops = ncols;
+
+    for (c, spec) in cols.iter().enumerate() {
+        let deg = km
+            .col_linear_entries(spec.id)
+            .len()
+            .saturating_add(km.literal_indicator_slots(spec.id).len().saturating_mul(2))
+            .saturating_add(km.col_cardinality_slots(spec.id).len().saturating_mul(4));
+        if let Some(p) = col_struct_prio.get_mut(c) {
+            *p = u64::try_from(deg).unwrap_or(u64::MAX);
+        }
+    }
+
+    for (r, _) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            break;
+        }
+        let terms = km.linear_terms(r);
+        if terms.len() != 2 {
+            continue;
+        }
+        scan_ops = scan_ops.saturating_add(2);
+        let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
+            continue;
+        };
+        if t0.coeff == 0 || t1.coeff == 0 {
+            continue;
+        }
+        let c0 = t0.column.slot();
+        let c1 = t1.column.slot();
+        if c0 == c1 || !scores.is_movable(c0) || !scores.is_movable(c1) {
+            continue;
+        }
+        let bin0 = cols.get(c0).is_some_and(|s| s.binary);
+        let bin1 = cols.get(c1).is_some_and(|s| s.binary);
+        if !bin0 && !bin1 {
+            continue;
+        }
+        if let Some(list) = guard_edges.get_mut(c0) {
+            list.push(ImpliedGuardEdge {
+                partner: c1,
+                row_slot: Some(r),
+            });
+        }
+        if let Some(list) = guard_edges.get_mut(c1) {
+            list.push(ImpliedGuardEdge {
+                partner: c0,
+                row_slot: Some(r),
+            });
+        }
+    }
+
+    for (i_slot, ind) in km.indicators().iter().enumerate() {
+        if frame.is_expired() {
+            break;
+        }
+        let lit_c = ind.literal.slot();
+        if !scores.is_movable(lit_c) {
+            continue;
+        }
+        for term in km.indicator_terms(i_slot) {
+            let p_c = term.column.slot();
+            if p_c == lit_c || !scores.is_movable(p_c) {
+                continue;
+            }
+            scan_ops = scan_ops.saturating_add(1);
+            if let Some(list) = guard_edges.get_mut(p_c) {
+                list.push(ImpliedGuardEdge {
+                    partner: lit_c,
+                    row_slot: None,
+                });
+            }
+            if let Some(list) = guard_edges.get_mut(lit_c) {
+                list.push(ImpliedGuardEdge {
+                    partner: p_c,
+                    row_slot: None,
+                });
+            }
+        }
+    }
+
+    for list in &mut guard_edges {
+        list.sort_unstable_by(|a, b| {
+            let pa = col_struct_prio.get(a.partner).copied().unwrap_or(0);
+            let pb = col_struct_prio.get(b.partner).copied().unwrap_or(0);
+            pb.cmp(&pa).then_with(|| a.partner.cmp(&b.partner))
+        });
+    }
+
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
+
+    (guard_edges, col_struct_prio)
+}
+
+fn implied_partner_target(
+    km: &model::Model,
+    edge: ImpliedGuardEdge,
+    (col_a, new_a): (usize, i64),
+    (col_b, old_b, lo_b, hi_b): (usize, i64, i64, i64),
+) -> Option<i64> {
+    let Some(r) = edge.row_slot else {
+        return (hi_b.saturating_sub(lo_b) == 1).then_some(if old_b == lo_b { hi_b } else { lo_b });
+    };
+    let row = km.linear_rows().get(r)?;
+    let terms = km.linear_terms(r);
+    let mut coeff_a = 0_i128;
+    let mut coeff_b = 0_i128;
+    for t in terms {
+        if t.column.slot() == col_a {
+            coeff_a = i128::from(t.coeff);
+        } else if t.column.slot() == col_b {
+            coeff_b = i128::from(t.coeff);
+        }
+    }
+    if coeff_b == 0 {
+        return None;
+    }
+    let rem_a = coeff_a.checked_mul(i128::from(new_a))?;
+    let (r_lo, r_hi) = row.range.bounds();
+    let act = rem_a.checked_add(coeff_b.checked_mul(i128::from(old_b))?)?;
+    if row_eval::range_exact_violation_i128((r_lo.map(i128::from), r_hi.map(i128::from)), act) == 0
+    {
+        return None;
+    }
+    let mut cand_b = old_b;
+    if let Some(hi) = r_hi {
+        let gap = i128::from(hi).saturating_sub(rem_a);
+        let bound = if coeff_b > 0 {
+            exact_interval_floor(gap, coeff_b)
+        } else {
+            exact_interval_ceil(gap, -coeff_b)
+        };
+        if let Ok(b64) = i64::try_from(bound) {
+            cand_b = b64.clamp(lo_b, hi_b);
+        }
+    } else if let Some(lo) = r_lo {
+        let gap = i128::from(lo).saturating_sub(rem_a);
+        let bound = if coeff_b > 0 {
+            exact_interval_ceil(gap, coeff_b)
+        } else {
+            exact_interval_floor(gap, -coeff_b)
+        };
+        if let Ok(b64) = i64::try_from(bound) {
+            cand_b = b64.clamp(lo_b, hi_b);
+        }
+    }
+
+    (cand_b != old_b).then_some(cand_b)
 }
 
 fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {
@@ -1762,6 +2195,145 @@ mod tests {
                 let (exp_score, exp_shift) = expected.expect("has move");
                 assert_eq!(got_shift, Some(exp_shift), "x={x_cur}, y={y_cur}");
                 assert_eq!(got_score, exp_score, "x={x_cur}, y={y_cur}");
+            }
+        }
+    }
+
+    #[test]
+    fn walk_sat_two_var_guard_escape_solves_zero_obj_coupled_vub_card_across_permutations() {
+        for &(items, groups, k_cap) in &[(30_usize, 15_usize, 2_usize), (60, 25, 2), (100, 30, 3)] {
+            for perm_mode in [0_usize, 1, 2] {
+                let mut group_covers: Vec<Vec<usize>> = Vec::with_capacity(groups);
+                for g in 0..groups {
+                    let mut covered = Vec::new();
+                    for p in 0..items {
+                        let miss_a = (g.saturating_mul(3).saturating_add(1)) % items;
+                        let miss_b = (g.saturating_mul(5).saturating_add(7)) % items;
+                        let skip = if g < k_cap {
+                            p % k_cap != g && (p == miss_a || p == miss_b)
+                        } else {
+                            p == miss_a || p == miss_b
+                        };
+                        if !skip {
+                            covered.push(p);
+                        }
+                    }
+                    group_covers.push(covered);
+                }
+
+                let mut x_specs = Vec::new();
+                for (g, cov) in group_covers.iter().enumerate() {
+                    for &p in cov {
+                        x_specs.push((g, p));
+                    }
+                }
+                let n_base = groups + 1;
+                let total = n_base + x_specs.len();
+                let mut order: Vec<usize> = (0..total).collect();
+                match perm_mode {
+                    1 => order.reverse(),
+                    2 => order.sort_by_key(|&i| (i.wrapping_mul(2_654_435_761)) % 1_000_003),
+                    _ => {}
+                }
+
+                let mut b = problem::builder::Builder::new();
+                let mut logical_to_col = vec![problem::column::Id::new(0); total];
+                for &log_idx in &order {
+                    let cid = if log_idx == groups {
+                        b.add_integer(0, i64::try_from(items.saturating_mul(24)).unwrap_or(100))
+                            .expect("tmax")
+                    } else {
+                        b.add_binary().expect("bin")
+                    };
+                    if let Some(slot) = logical_to_col.get_mut(log_idx) {
+                        *slot = cid;
+                    }
+                }
+
+                let u_cols: Vec<_> = (0..groups)
+                    .filter_map(|g| logical_to_col.get(g).copied())
+                    .collect();
+                let t_max = logical_to_col.get(groups).copied().expect("tmax");
+                let tag = problem::constraint::Tag::new(0);
+
+                b.add_linear(
+                    u_cols.iter().map(|&u| (u, 1_i64)),
+                    problem::scalar::LinearRange::le(i64::try_from(k_cap).unwrap_or(2)),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("u_cap");
+
+                let mut item_rows: Vec<Vec<(problem::column::Id, i64)>> = vec![Vec::new(); items];
+                let mut epi_rows: Vec<Vec<(problem::column::Id, i64)>> =
+                    vec![vec![(t_max, -1_i64)]; groups];
+
+                for (x_idx, &(g, p)) in x_specs.iter().enumerate() {
+                    let x_col = logical_to_col.get(n_base + x_idx).copied().expect("x");
+                    let u_g = u_cols.get(g).copied().expect("u_g");
+                    b.add_linear(
+                        [(x_col, 1_i64), (u_g, -1_i64)],
+                        problem::scalar::LinearRange::le(0_i64),
+                        problem::constraint::Origin::Model(tag),
+                    )
+                    .expect("vub");
+                    if let Some(ir) = item_rows.get_mut(p) {
+                        ir.push((x_col, 1_i64));
+                    }
+                    if let Some(er) = epi_rows.get_mut(g) {
+                        let dur = i64::try_from(((g + p) % 17) + 4).unwrap_or(5);
+                        er.push((x_col, dur));
+                    }
+                }
+
+                if perm_mode == 1 {
+                    item_rows.reverse();
+                    epi_rows.reverse();
+                }
+                for er in epi_rows {
+                    b.add_linear(
+                        er,
+                        problem::scalar::LinearRange::le(0_i64),
+                        problem::constraint::Origin::Model(tag),
+                    )
+                    .expect("epi");
+                }
+                for ir in item_rows {
+                    b.add_linear(
+                        ir,
+                        problem::scalar::LinearRange::eq(1_i64),
+                        problem::constraint::Origin::Model(tag),
+                    )
+                    .expect("item");
+                }
+
+                b.add_level(
+                    problem::objective::Sense::Minimize,
+                    Vec::<(problem::column::Id, i64)>::new(),
+                    1_i64,
+                    problem::objective::HoldRule::Exact,
+                )
+                .expect("l0");
+
+                let prob = b.build().expect("prob");
+                let km = model::Model::from_problem(&prob).expect("km");
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+                let cand = super::run_walk_sat(
+                    &km,
+                    None,
+                    None,
+                    &policy::LpBridgePolicy::default(),
+                    super::WalkSatConfig::default(),
+                    None,
+                    frame.clock_mut(),
+                )
+                .expect("ok");
+                let _ = frame.finish();
+                assert!(
+                    cand.is_some(),
+                    "walk_sat failed for ({items}x{groups}, K={k_cap}, perm={perm_mode})"
+                );
             }
         }
     }

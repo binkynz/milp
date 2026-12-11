@@ -2,15 +2,23 @@
 //! scheduling unifying all 25 rule families across `PreLp`, `Root`, `Tree`,
 //! and `Polish` execution phases.
 
+use std::sync::Arc;
+
 use milp_core::{clock, problem, space};
 
 use crate::heur::{
     dep_graph, dive, interval_sweep, ledger, lock_fixing, neighborhood, polish, pump, rapid_clique,
-    rounding, set_cover, shift, walk_sat,
+    rounding, set_cover, shift, submip, walk_sat,
 };
 use crate::kernel::{metrics, model, structure};
-use crate::lp_bridge::basis;
+use crate::lp_bridge::{basis, direct};
 use crate::{heur, policy};
+
+#[derive(Clone, Copy)]
+struct SharedLpArtifacts<'a> {
+    warm_basis: Option<&'a basis::BasisState>,
+    lowered: Option<&'a Arc<direct::LoweredModel>>,
+}
 
 /// Per-rule [`heur::PrimalHeuristic`] adapter dispatching any [`ledger::RuleFamily`].
 #[derive(Clone, Debug)]
@@ -34,22 +42,32 @@ impl RuleAdapter {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<heur::HeurOutcome, heur::HeurError> {
-        self.run_with_basis(st, pool, input, None, cancel, clock)
+        self.run_with_basis(
+            st,
+            pool,
+            input,
+            SharedLpArtifacts {
+                warm_basis: None,
+                lowered: None,
+            },
+            cancel,
+            clock,
+        )
     }
 
-    fn run_with_basis(
+    fn run_with_basis_outcome(
         &self,
         st: &structure::Structure,
         pool: &ledger::CandidatePool,
         input: heur::HeurRunInput<'_>,
-        warm_basis: Option<&basis::BasisState>,
+        artifacts: SharedLpArtifacts<'_>,
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
-    ) -> Result<heur::HeurOutcome, heur::HeurError> {
+    ) -> Result<(heur::HeurOutcome, u64), heur::HeurError> {
         let mut frame = clock.push_frame(input.budget.as_cap());
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             let _ = frame.finish();
-            return Ok(heur::HeurOutcome::NoCandidate);
+            return Ok((heur::HeurOutcome::NoCandidate, 0));
         }
 
         let inc_f64: Option<Vec<f64>> = input.incumbent.map(|vals| {
@@ -57,6 +75,17 @@ impl RuleAdapter {
                 .map(|r| crate::heur::verify::rational_to_f64(r).unwrap_or(0.0))
                 .collect()
         });
+        let warm_hint = artifacts.warm_basis.map(|b| submip::WarmBasisHint {
+            basis: b,
+            parent_lowered: artifacts.lowered.map(Arc::as_ref),
+        });
+        let sub_ctx = neighborhood::SubMipContext {
+            structure: Some(st),
+            warm_basis: warm_hint,
+            heur_policy: input.policy,
+            lp_policy: &self.lp_policy,
+        };
+        let mut lns_lp_solves = 0_u64;
 
         let cand = match self.rule {
             ledger::RuleFamily::Rounding => rounding::run_rounding(
@@ -134,6 +163,13 @@ impl RuleAdapter {
                 frame.clock_mut(),
             )?,
             ledger::RuleFamily::CutoffJump => {
+                let level0 = input.model.levels().first();
+                let offset_f = level0.map_or(0.0, |l| l.offset as f64);
+                let step = if level0.is_some_and(|l| l.grid.is_some()) {
+                    1.0
+                } else {
+                    1e-4
+                };
                 let target = input
                     .incumbent
                     .map(|inc| {
@@ -144,7 +180,7 @@ impl RuleAdapter {
                         crate::heur::verify::round_f64_in_box(
                             milp_core::domain::Endpoint::Finite(i64::MIN / 4),
                             milp_core::domain::Endpoint::Finite(i64::MAX / 4),
-                            v - 1.0,
+                            (v - offset_f - step).floor(),
                         )
                     });
                 walk_sat::run_walk_sat(
@@ -169,7 +205,8 @@ impl RuleAdapter {
                     relaxation: input.relaxation,
                     heur_policy: input.policy,
                     lp_policy: &self.lp_policy,
-                    warm_basis,
+                    warm_basis: artifacts.warm_basis,
+                    lowered: artifacts.lowered,
                     cfg: pump::PumpConfig::default(),
                 },
                 cancel,
@@ -184,85 +221,101 @@ impl RuleAdapter {
                     incumbent_f64: inc_f64.as_deref(),
                     heur_policy: input.policy,
                     lp_policy: &self.lp_policy,
-                    warm_basis,
+                    warm_basis: artifacts.warm_basis,
+                    lowered: artifacts.lowered,
                     cfg: dive::DiveConfig::default(),
                 },
                 cancel,
                 frame.clock_mut(),
             )?,
             ledger::RuleFamily::Rens => match input.relaxation {
-                Some(rel) => neighborhood::run_rens(
-                    input.model,
-                    rel,
-                    input.policy,
-                    &self.lp_policy,
-                    cancel,
-                    frame.clock_mut(),
-                )?,
-                None => None,
-            },
-            ledger::RuleFamily::Rins => match (input.relaxation, input.incumbent) {
-                (Some(rel), Some(inc)) => neighborhood::run_rins(
-                    input.model,
-                    rel,
-                    inc,
-                    input.policy,
-                    &self.lp_policy,
-                    cancel,
-                    frame.clock_mut(),
-                )?,
-                _ => None,
-            },
-            ledger::RuleFamily::Crossover => match input.incumbent {
-                Some(inc) => {
-                    let partner = pool
-                        .diverse_partner(input.model)
-                        .map_or(inc, |p| p.candidate.values.as_slice());
-                    neighborhood::run_crossover(
+                Some(rel) => {
+                    let out = neighborhood::run_rens_with_context(
                         input.model,
-                        inc,
-                        partner,
-                        input.policy,
-                        &self.lp_policy,
+                        rel,
+                        sub_ctx,
                         cancel,
                         frame.clock_mut(),
-                    )?
+                    )?;
+                    lns_lp_solves = out.lp_solves;
+                    out.candidate
                 }
                 None => None,
             },
+            ledger::RuleFamily::Rins => match (input.relaxation, input.incumbent) {
+                (Some(rel), Some(inc)) => {
+                    let out = neighborhood::run_rins_with_context(
+                        input.model,
+                        rel,
+                        inc,
+                        sub_ctx,
+                        cancel,
+                        frame.clock_mut(),
+                    )?;
+                    lns_lp_solves = out.lp_solves;
+                    out.candidate
+                }
+                _ => None,
+            },
+            ledger::RuleFamily::Crossover => {
+                match (input.incumbent, pool.diverse_partner(input.model)) {
+                    (Some(inc), Some(partner)) => {
+                        let out = neighborhood::run_crossover_with_context(
+                            input.model,
+                            inc,
+                            partner.candidate.values.as_slice(),
+                            sub_ctx,
+                            cancel,
+                            frame.clock_mut(),
+                        )?;
+                        lns_lp_solves = out.lp_solves;
+                        out.candidate
+                    }
+                    _ => None,
+                }
+            }
             ledger::RuleFamily::Dins => match input.relaxation {
-                Some(rel) => neighborhood::run_dins(
-                    input.model,
-                    rel,
-                    pool,
-                    input.policy,
-                    &self.lp_policy,
-                    cancel,
-                    frame.clock_mut(),
-                )?,
+                Some(rel) => {
+                    let out = neighborhood::run_dins_with_context(
+                        input.model,
+                        rel,
+                        pool,
+                        sub_ctx,
+                        cancel,
+                        frame.clock_mut(),
+                    )?;
+                    lns_lp_solves = out.lp_solves;
+                    out.candidate
+                }
                 None => None,
             },
             ledger::RuleFamily::LocalBranching => match input.incumbent {
-                Some(inc) => neighborhood::run_local_branching(
-                    input.model,
-                    inc,
-                    8,
-                    input.policy,
-                    &self.lp_policy,
-                    cancel,
-                    frame.clock_mut(),
-                )?,
+                Some(inc) => {
+                    let out = neighborhood::run_local_branching_with_context(
+                        input.model,
+                        inc,
+                        8,
+                        sub_ctx,
+                        cancel,
+                        frame.clock_mut(),
+                    )?;
+                    lns_lp_solves = out.lp_solves;
+                    out.candidate
+                }
                 None => None,
             },
             ledger::RuleFamily::Proximity => match input.incumbent {
-                Some(inc) => neighborhood::run_proximity(
-                    input.model,
-                    inc,
-                    input.policy,
-                    &self.lp_policy,
-                    cancel,
-                    frame.clock_mut(),
-                )?,
+                Some(inc) => {
+                    let out = neighborhood::run_proximity_with_context(
+                        input.model,
+                        inc,
+                        sub_ctx,
+                        cancel,
+                        frame.clock_mut(),
+                    )?;
+                    lns_lp_solves = out.lp_solves;
+                    out.candidate
+                }
                 None => None,
             },
             ledger::RuleFamily::Polish => polish::run_polish(
@@ -282,10 +335,25 @@ impl RuleAdapter {
         let _ = frame.finish();
         let _ = input.metrics;
 
-        Ok(match cand {
+        let outcome = match cand {
             Some(c) => heur::HeurOutcome::Candidate(c),
             None => heur::HeurOutcome::NoCandidate,
-        })
+        };
+        Ok((outcome, lns_lp_solves))
+    }
+
+    fn run_with_basis(
+        &self,
+        st: &structure::Structure,
+        pool: &ledger::CandidatePool,
+        input: heur::HeurRunInput<'_>,
+        artifacts: SharedLpArtifacts<'_>,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Result<heur::HeurOutcome, heur::HeurError> {
+        let (outcome, _) =
+            self.run_with_basis_outcome(st, pool, input, artifacts, cancel, clock)?;
+        Ok(outcome)
     }
 }
 
@@ -389,8 +457,10 @@ pub struct HeurSuite {
     /// Validated LP bridge policy for simplex dives and completions.
     pub lp_policy: policy::LpBridgePolicy,
     warm_basis: Option<basis::BasisState>,
+    lowered: Option<Arc<direct::LoweredModel>>,
     lns_cursor: usize,
     last_stage_work: StageWorkSummary,
+    last_lns_lp_solves: u64,
 }
 
 impl HeurSuite {
@@ -404,8 +474,10 @@ impl HeurSuite {
             heur_policy,
             lp_policy,
             warm_basis: None,
+            lowered: None,
             lns_cursor: 0,
             last_stage_work: StageWorkSummary::default(),
+            last_lns_lp_solves: 0,
         }
     }
 
@@ -415,9 +487,20 @@ impl HeurSuite {
         self.last_stage_work
     }
 
+    /// Returns total LP solves performed by LNS sub-MIPs during the most recent `run_stage`.
+    #[must_use]
+    pub(crate) const fn last_lns_lp_solves(&self) -> u64 {
+        self.last_lns_lp_solves
+    }
+
     /// Attaches an optional pre-cut warm LP basis used to initialize simplex dives and pumps.
     pub fn set_warm_basis(&mut self, warm_basis: Option<basis::BasisState>) {
         self.warm_basis = warm_basis;
+    }
+
+    /// Attaches an optional pre-lowered LP model shared across LP-backed heuristics.
+    pub fn set_lowered_model(&mut self, lowered: Option<Arc<direct::LoweredModel>>) {
+        self.lowered = lowered;
     }
 
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
@@ -435,6 +518,7 @@ impl HeurSuite {
         clock: &mut clock::DetClock,
     ) -> Result<Vec<heur::PrimalCandidate>, heur::HeurError> {
         self.last_stage_work = StageWorkSummary::default();
+        self.last_lns_lp_solves = 0;
         if self.heur_policy.enabled == policy::Switch::Off
             || clock.is_frame_expired()
             || clock::CancelToken::any_cancelled(req.cancel)
@@ -502,25 +586,12 @@ impl HeurSuite {
                 },
                 &self.heur_policy,
             );
-            let is_jump_post_lp = req.stage == heur::ExecutionStage::Root
-                && req.relaxation.is_some()
-                && matches!(
-                    rule,
-                    ledger::RuleFamily::FeasibilityJump | ledger::RuleFamily::CutoffJump
-                );
             let nnz = req.model.total_nnz().max(1);
             let root_size_cap = if req.stage == heur::ExecutionStage::Root {
                 let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
                 let nnz_u64 = u64::try_from(nnz).unwrap_or(u64::MAX);
-                let nnz_sub = nnz_u64
-                    .saturating_mul(2_048)
-                    .saturating_add(nnz_u64.saturating_mul(nnz_u64))
-                    .max(524_288);
-                if is_jump_post_lp {
-                    Some(nnz_sub)
-                } else {
-                    Some(root_lp_sub.saturating_mul(2).max(nnz_sub.saturating_mul(2)))
-                }
+                let nnz_sub = nnz_u64.saturating_mul(8_192).max(524_288);
+                Some(root_lp_sub.saturating_mul(2).max(nnz_sub.saturating_mul(2)))
             } else {
                 None
             };
@@ -532,9 +603,25 @@ impl HeurSuite {
                 let rules_left = u64::try_from(total_rules.saturating_sub(idx))
                     .unwrap_or(1)
                     .max(1);
-                let fair_cap = (rem_stage / rules_left).max(1);
-                let combined = root_size_cap.map_or(fair_cap, |sc| fair_cap.min(sc));
-                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(combined))
+                let elastic_cap = if rules_left <= 1 {
+                    rem_stage
+                } else {
+                    rem_stage
+                        .saturating_mul(2)
+                        .checked_div(rules_left.saturating_add(1))
+                        .unwrap_or(1)
+                        .max(1)
+                        .min(rem_stage)
+                };
+                let effective = if (req.stage == heur::ExecutionStage::Root
+                    && req.gap != heur::GapStatus::Nominal)
+                    || (req.stage == heur::ExecutionStage::PreLp && !has_incumbent)
+                {
+                    elastic_cap
+                } else {
+                    raw_allowance.sub_ticks().min(elastic_cap)
+                };
+                policy::DetBudget::from_sub_ticks(effective)
             } else if let Some(sc) = root_size_cap {
                 policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(sc))
             } else {
@@ -558,12 +645,15 @@ impl HeurSuite {
                 metrics: req.metrics,
             };
 
-            let cand = run_with_shared_structures(
+            let (cand, lns_lp_solves) = run_with_shared_structures(
                 &adapter,
                 &self.pool,
                 st,
                 run_input,
-                self.warm_basis.as_ref(),
+                SharedLpArtifacts {
+                    warm_basis: self.warm_basis.as_ref(),
+                    lowered: self.lowered.as_ref(),
+                },
                 req.cancel,
                 frame.clock_mut(),
             )?;
@@ -575,8 +665,9 @@ impl HeurSuite {
             if is_sub_mip {
                 self.last_stage_work.sub_mip_sub_ticks =
                     self.last_stage_work.sub_mip_sub_ticks.saturating_add(spent);
+                self.last_lns_lp_solves = self.last_lns_lp_solves.saturating_add(lns_lp_solves);
             }
-            if is_sub_mip
+            if (is_sub_mip && lns_lp_solves > 0)
                 || matches!(
                     rule,
                     ledger::RuleFamily::FeasibilityPump | ledger::RuleFamily::Dive(_)
@@ -605,8 +696,14 @@ impl HeurSuite {
                 heur::SlotOutcome::NoSolution
             };
 
+            let ledger_slot =
+                if is_sub_mip && outcome == heur::SlotOutcome::NoSolution && lns_lp_solves == 0 {
+                    policy::HeuristicSlot::GLOBAL
+                } else {
+                    rule.slot()
+                };
             self.ledger.record(heur::LedgerDelta {
-                slot: rule.slot(),
+                slot: ledger_slot,
                 work_spent_sub_ticks: spent,
                 outcome,
                 improvement_ppm: 0,
@@ -715,13 +812,22 @@ impl HeurSuite {
                     &[]
                 } else if has_incumbent {
                     if has_local_inc {
-                        &[
-                            ledger::RuleFamily::Rins,
-                            ledger::RuleFamily::Crossover,
-                            ledger::RuleFamily::Dins,
-                            ledger::RuleFamily::LocalBranching,
-                            ledger::RuleFamily::Proximity,
-                        ]
+                        if self.pool.entries().len() >= 2 {
+                            &[
+                                ledger::RuleFamily::Rins,
+                                ledger::RuleFamily::Crossover,
+                                ledger::RuleFamily::Dins,
+                                ledger::RuleFamily::LocalBranching,
+                                ledger::RuleFamily::Proximity,
+                            ]
+                        } else {
+                            &[
+                                ledger::RuleFamily::Rins,
+                                ledger::RuleFamily::Dins,
+                                ledger::RuleFamily::LocalBranching,
+                                ledger::RuleFamily::Proximity,
+                            ]
+                        }
                     } else {
                         &[]
                     }
@@ -754,11 +860,11 @@ fn run_with_shared_structures(
     pool: &ledger::CandidatePool,
     st: &structure::Structure,
     input: heur::HeurRunInput<'_>,
-    warm_basis: Option<&basis::BasisState>,
+    artifacts: SharedLpArtifacts<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let outcome = if adapter.rule == ledger::RuleFamily::Polish {
+) -> Result<(Option<heur::PrimalCandidate>, u64), heur::HeurError> {
+    let (outcome, lp_solves) = if adapter.rule == ledger::RuleFamily::Polish {
         let cand = polish::run_polish(
             input.model,
             polish::PolishRequest {
@@ -774,19 +880,21 @@ fn run_with_shared_structures(
             cancel,
             clock,
         )?;
-        match cand {
+        let out = match cand {
             Some(c) => heur::HeurOutcome::Candidate(c),
             None => heur::HeurOutcome::NoCandidate,
-        }
+        };
+        (out, 1)
     } else {
-        adapter.run_with_basis(st, pool, input, warm_basis, cancel, clock)?
+        adapter.run_with_basis_outcome(st, pool, input, artifacts, cancel, clock)?
     };
 
-    Ok(match outcome {
+    let cand = match outcome {
         heur::HeurOutcome::Candidate(c) => Some(c),
         heur::HeurOutcome::Multiple(mut list) => list.pop(),
         heur::HeurOutcome::NoCandidate => None,
-    })
+    };
+    Ok((cand, lp_solves))
 }
 
 fn compute_integer_density_per_mille(km: &model::Model) -> policy::PerMille {
@@ -974,5 +1082,169 @@ mod tests {
         );
         assert!(!tree_with_gap.contains(&heur::ledger::RuleFamily::Rens));
         assert!(rel.width() == 5);
+    }
+
+    #[test]
+    fn root_jump_runs_without_quadratic_or_tiny_clamp_and_skips_unseeded_crossover() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
+        b.add_linear(
+            vars.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        let obj: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from(i + 1).unwrap_or(1)))
+            .collect();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let m = metrics::Metrics::default();
+        let rel = space::Relaxed::new(vec![0.4; 6]);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+
+        let found = suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: &km,
+                    relaxation: Some(&rel),
+                    structure: None,
+                    gap: heur::GapStatus::NoIncumbent,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: &m,
+                    stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(65_536)),
+                    cancel: None,
+                    selected_rules: Some(&[heur::ledger::RuleFamily::FeasibilityJump]),
+                },
+                &mut clk,
+            )
+            .expect("jump ok");
+        assert!(!found.is_empty());
+
+        // Single-entry pool Crossover must not increment Crossover misses or run zero-LP build work.
+        let cross_slot = heur::ledger::RuleFamily::Crossover.slot();
+        let _ = suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Tree,
+                    model: &km,
+                    relaxation: Some(&rel),
+                    structure: None,
+                    gap: heur::GapStatus::Wide,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 32,
+                    metrics: &m,
+                    stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(32_768)),
+                    cancel: None,
+                    selected_rules: Some(&[heur::ledger::RuleFamily::Crossover]),
+                },
+                &mut clk,
+            )
+            .expect("cross ok");
+        assert_eq!(suite.ledger.slot(cross_slot).calls, 0);
+    }
+
+    #[test]
+    fn pre_lp_elastic_budget_allows_later_rules_to_use_unspent_stage_balance() {
+        let mut b = problem::builder::Builder::new();
+        let u: Vec<_> = (0..4).map(|_| b.add_binary().expect("u")).collect();
+        let x: Vec<_> = (0..8).map(|_| b.add_binary().expect("x")).collect();
+        let tag = problem::constraint::Tag::new(0);
+        b.add_linear(
+            u.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::le(2_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("u_cap");
+        for i in 0..4 {
+            let (Some(&ui), Some(&x0), Some(&x1)) = (u.get(i), x.get(i * 2), x.get(i * 2 + 1))
+            else {
+                continue;
+            };
+            b.add_linear(
+                [(x0, 1_i64), (ui, -1_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub0");
+            b.add_linear(
+                [(x1, 1_i64), (ui, -1_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub1");
+        }
+        if let (Some(&x0), Some(&x2), Some(&x4), Some(&x6)) =
+            (x.first(), x.get(2), x.get(4), x.get(6))
+        {
+            b.add_linear(
+                [(x0, 1_i64), (x2, 1_i64)],
+                problem::scalar::LinearRange::eq(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("eq0");
+            b.add_linear(
+                [(x4, 1_i64), (x6, 1_i64)],
+                problem::scalar::LinearRange::eq(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("eq1");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            Vec::<(problem::column::Id, i64)>::new(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("l0");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let m = metrics::Metrics::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let found = suite
+            .run_stage(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::PreLp,
+                    model: &km,
+                    relaxation: None,
+                    structure: None,
+                    gap: heur::GapStatus::Wide,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: &m,
+                    stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(8_192)),
+                    cancel: None,
+                    selected_rules: Some(&[
+                        heur::ledger::RuleFamily::SetCover,
+                        heur::ledger::RuleFamily::RapidClique,
+                        heur::ledger::RuleFamily::FeasibilityJump,
+                    ]),
+                },
+                &mut clk,
+            )
+            .expect("pre_lp ok");
+        assert!(!found.is_empty());
     }
 }

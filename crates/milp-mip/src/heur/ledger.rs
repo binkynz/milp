@@ -358,6 +358,12 @@ pub fn compute_stage_allowance(
             let decay_den = decay_num.saturating_add(u128::from(req.tree_nodes_explored));
             let base = if stat.calls == 0 {
                 cfg.first_call_min_surplus.sub_ticks()
+            } else if req.lns_class == heur::LnsClass::Lns
+                && stat.average_work_sub_ticks() < cfg.first_call_min_surplus.sub_ticks()
+            {
+                cfg.first_call_min_surplus
+                    .sub_ticks()
+                    .max(submip.submip_work_cap.sub_ticks() / 2)
             } else {
                 stat.average_work_sub_ticks()
                     .saturating_mul(u64::from(cfg.repeat_avg_mult.get()))
@@ -425,9 +431,15 @@ pub fn compute_stage_allowance(
         scaled
     };
 
-    let shift = stat
-        .consecutive_misses
-        .min(u32::from(cfg.miss_backoff_max_shift.get()));
+    let lns_bailed_without_lp = req.lns_class == heur::LnsClass::Lns
+        && stat.calls > 0
+        && stat.average_work_sub_ticks() < cfg.first_call_min_surplus.sub_ticks();
+    let shift = if lns_bailed_without_lp {
+        0
+    } else {
+        stat.consecutive_misses
+            .min(u32::from(cfg.miss_backoff_max_shift.get()))
+    };
 
     (capped >> shift).max(u64::from(stat.calls == 0))
 }
@@ -804,5 +816,37 @@ mod tests {
             );
         }
         let _ = number::Rational::zero();
+    }
+
+    #[test]
+    fn lns_allowance_not_slashed_after_zero_lp_build_bailout() {
+        let mut slots = [heur::SlotStats::default(); policy::HEURISTIC_SLOT_COUNT];
+        let rins_slot = super::RuleFamily::Rins.slot();
+        if let Some(entry) = slots.get_mut(rins_slot.index()) {
+            entry.calls = 3;
+            entry.consecutive_misses = 3;
+            entry.work_spent_sub_ticks = 9_000;
+        }
+        let heur_pol = policy::HeurPolicy::default();
+        let allowance = super::compute_stage_allowance(
+            &slots,
+            heur::AllowanceRequest {
+                slot: rins_slot,
+                stage: heur::ExecutionStage::Tree,
+                gap: heur::GapStatus::Wide,
+                total_node_work_sub_ticks: 10_000_000,
+                cumulative_lp_work_sub_ticks: 5_000_000,
+                tree_nodes_explored: 32,
+                integer_density_per_mille: policy::PerMille::const_clamped(500),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: heur::LnsClass::Lns,
+            },
+            &heur_pol.ledger,
+            &heur_pol.submip,
+        );
+        assert!(
+            allowance >= heur_pol.ledger.first_call_min_surplus.sub_ticks(),
+            "LNS bailout without LP must not slash allowance: got {allowance}"
+        );
     }
 }

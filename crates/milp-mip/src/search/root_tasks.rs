@@ -76,7 +76,7 @@ pub(crate) fn run_root_worker_task(
                 lp.activate_objective(active_level.slot())?;
             }
             if let Some(ref bas) = env.initial_basis {
-                let _ = lp.load_basis(bas);
+                let _ = lp.load_basis_or_adapt(bas);
             }
 
             let t_lp = clk.spent_sub_ticks();
@@ -234,6 +234,8 @@ pub(crate) fn run_root_worker_task(
             let mut frame = clk.push_frame_sub_ticks(heur_cap.max(1));
             let mut suite_driver =
                 suite::HeurSuite::new(env.mip_policy.heur, env.mip_policy.lp_bridge);
+            suite_driver.set_lowered_model(Some(Arc::clone(&env.lowered)));
+            suite_driver.set_warm_basis(env.initial_basis.clone());
             let relaxed = env
                 .root_primals
                 .as_ref()

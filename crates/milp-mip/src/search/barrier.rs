@@ -8,6 +8,7 @@ use crate::branch::{state, worker};
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::heur;
+use crate::lp_bridge::{basis, direct};
 use crate::policy;
 use crate::search;
 use crate::search::{commit, epoch, node_tasks};
@@ -34,11 +35,13 @@ pub(crate) struct BarrierRunner {
 }
 
 impl BarrierRunner {
-    /// Constructs one persistent `WorkerSlot` per configured worker thread.
-    pub(crate) fn new(
+    /// Constructs worker slots sharing one pre-lowered LP model and optional warm root basis.
+    pub(crate) fn new_with_lowered(
         execution: exec::Execution,
         solve_id: exec::SolveId,
         ctx: &Arc<state::LevelContext>,
+        lowered: Arc<direct::LoweredModel>,
+        warm_basis: Option<&basis::BasisState>,
         mip_policy: &policy::MipPolicy,
         epoch_gen: u32,
     ) -> Result<Self, search::SearchError> {
@@ -46,7 +49,14 @@ impl BarrierRunner {
         let mut slots = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
             let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
-            let slot = node_tasks::WorkerSlot::new(wid, ctx, mip_policy, epoch_gen)?;
+            let slot = node_tasks::WorkerSlot::new_with_lowered(
+                wid,
+                ctx,
+                Arc::clone(&lowered),
+                warm_basis,
+                mip_policy,
+                epoch_gen,
+            )?;
             slots.push(Arc::new(Mutex::new(slot)));
         }
 
@@ -64,11 +74,19 @@ impl BarrierRunner {
         mip_policy: &policy::MipPolicy,
         epoch_gen: u32,
     ) -> Result<(), search::SearchError> {
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
         let num_workers = self.slots.len().max(1);
         let mut fresh = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
             let wid = clock::WorkerId::new(u16::try_from(w).unwrap_or(0));
-            let slot = node_tasks::WorkerSlot::new(wid, ctx, mip_policy, epoch_gen)?;
+            let slot = node_tasks::WorkerSlot::new_with_lowered(
+                wid,
+                ctx,
+                Arc::clone(&lowered),
+                None,
+                mip_policy,
+                epoch_gen,
+            )?;
             fresh.push(Arc::new(Mutex::new(slot)));
         }
         self.slots = fresh;

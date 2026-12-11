@@ -576,7 +576,7 @@ pub(crate) fn run_par_root(
                         best_reduced_costs = aux_rc;
                     }
                     let bas = adopted.basis;
-                    let _ = primary_lp.load_basis(&bas);
+                    let _ = primary_lp.load_basis_or_adapt(&bas);
                     best_basis = Some(bas);
                     match adopted.outcome {
                         basis::SettledOutcome::Infeasible { .. } => {
@@ -651,7 +651,7 @@ pub(crate) fn run_par_root(
         && !last_lp_outcome.as_ref().is_some_and(is_outcome_settled)
         && let Some(ref bas) = best_basis
     {
-        let _ = primary_lp.load_basis(bas);
+        let _ = primary_lp.load_basis_or_adapt(bas);
     }
 
     let should_restart_root =

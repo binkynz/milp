@@ -351,6 +351,21 @@ impl Propagation {
         self.undo_log.len()
     }
 
+    /// Returns the trail entry cursor synchronized into cached boxes and activities.
+    #[must_use]
+    pub const fn synced_trail_len(&self) -> usize {
+        self.synced_trail_len
+    }
+
+    /// Returns `true` when any row, indicator, cardinality, or structure queue retains work.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        !self.linear_queue.is_empty()
+            || !self.ind_queue.is_empty()
+            || !self.card_queue.is_empty()
+            || !self.col_struct_queue.is_empty()
+    }
+
     /// Synchronizes cached boxes and activities from fixed `trail` bounds without queueing rows
     /// or retaining undo entries.
     pub fn sync_root_boxes_idle(&mut self, trail: &trail::Trail) {
@@ -373,6 +388,12 @@ impl Propagation {
     /// Rolls cached column boxes and incremental row activities back to `mark` without
     /// queueing loosened rows, and aligns `synced_trail_len` with `trail`.
     pub fn rollback_to(&mut self, mark: usize, trail: &trail::Trail) {
+        self.rollback_to_checkpoint(mark, trail.len());
+    }
+
+    /// Rolls cached column boxes and incremental row activities back to `mark` without
+    /// queueing loosened rows, restoring `synced_trail_len` explicitly to a saved checkpoint.
+    pub fn rollback_to_checkpoint(&mut self, mark: usize, synced_trail_len: usize) {
         while self.undo_log.len() > mark {
             let Some((col, old_box)) = self.undo_log.pop() else {
                 break;
@@ -383,7 +404,7 @@ impl Propagation {
         self.ind_queue.clear();
         self.card_queue.clear();
         self.col_struct_queue.clear();
-        self.synced_trail_len = trail.len();
+        self.synced_trail_len = synced_trail_len;
     }
 
     /// Re-synchronizes cached row activities and dirty queues after trail
@@ -1364,5 +1385,105 @@ mod tests {
         assert_eq!(prop.linear_act, baseline_act);
         assert_eq!(prop.boxes_cache, baseline_boxes);
         assert!(prop.linear_queue.is_empty());
+    }
+
+    #[test]
+    fn rollback_to_checkpoint_preserves_mid_trail_synced_len_for_sibling_branches() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        let x3 = mb.add_binary().unwrap();
+        let tag = constraint::Tag::new(0);
+        // x0 + x1 <= 1 and x2 + x3 == 1: parent x0 = 1 leaves x2 and x3 open for child branches.
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x2, 1), (x3, 1)],
+            domain::Range::Equal(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        let parent_dec = tr.push_decision(trail::Literal::lower(x0, 1)).unwrap();
+        assert_eq!(parent_dec, trail::TightenOutcome::Tightened);
+        let _ = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(!prop.has_pending_work());
+
+        let parent_tr_mark = tr.mark();
+        let parent_prop_mark = prop.mark();
+        let parent_synced_len = prop.synced_trail_len();
+        let parent_boxes = tr.boxes().to_vec();
+
+        // Branch child 1 on x2 = 1 -> x3 = 0, then roll back to parent checkpoint.
+        let c1_dec = tr.push_decision(trail::Literal::lower(x2, 1)).unwrap();
+        assert_eq!(c1_dec, trail::TightenOutcome::Tightened);
+        let out_c1 = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            out_c1,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+
+        tr.rollback_to(parent_tr_mark);
+        prop.rollback_to_checkpoint(parent_prop_mark, parent_synced_len);
+        assert_eq!(prop.synced_trail_len(), parent_synced_len);
+        assert_eq!(prop.boxes_cache, parent_boxes);
+        assert!(!prop.has_pending_work());
+
+        // Sibling branch x3 = 1 -> x2 = 0 from parent checkpoint matches fresh propagation exactly.
+        let c2_dec = tr.push_decision(trail::Literal::lower(x3, 1)).unwrap();
+        assert_eq!(c2_dec, trail::TightenOutcome::Tightened);
+        let out_c2 = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+
+        let mut fresh_tr = trail::Trail::from_model(&km);
+        let mut fresh_prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        fresh_prop.sync_root_boxes_idle(&fresh_tr);
+        assert_eq!(
+            fresh_tr
+                .push_decision(trail::Literal::lower(x0, 1))
+                .unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        let _ = fresh_prop.propagate(
+            &mut fresh_tr,
+            &st,
+            objective::LevelId::new(0),
+            None,
+            &mut clk,
+        );
+        assert_eq!(
+            fresh_tr
+                .push_decision(trail::Literal::lower(x3, 1))
+                .unwrap(),
+            trail::TightenOutcome::Tightened
+        );
+        let out_fresh = fresh_prop.propagate(
+            &mut fresh_tr,
+            &st,
+            objective::LevelId::new(0),
+            None,
+            &mut clk,
+        );
+        assert_eq!(out_c2, out_fresh);
+        assert_eq!(tr.boxes(), fresh_tr.boxes());
     }
 }

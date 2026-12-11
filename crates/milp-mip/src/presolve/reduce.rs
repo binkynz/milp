@@ -919,6 +919,242 @@ pub fn merge_parallel_cols(
     Ok(progress)
 }
 
+/// Eliminates dominated columns (honoring [`space::Acceptance`], protected columns/rows,
+/// indicator/cardinality incidence, and multi-objective cost dominance) by fixing dominated
+/// variables at their non-worsening extreme feasible bound.
+pub fn fix_dominated_cols(
+    ws: &mut working::Working,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    if matches!(acceptance, space::Acceptance::Refusing) {
+        return Ok(false);
+    }
+    let num_cols = ws.boxes.len();
+    let any_open_dom = (0..num_cols).any(|idx| {
+        is_col_eligible_for_dominance(ws, idx)
+            && ws
+                .opens
+                .get(idx)
+                .is_some_and(|o| o.upper_open || o.lower_open)
+    });
+    if !any_open_dom {
+        return Ok(false);
+    }
+
+    let mut row_stamp = vec![0_u32; ws.rows.len()];
+    let mut cur_stamp = 0_u32;
+    let mut progress = false;
+
+    for c_i in 0..num_cols {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+        let Ok(col_i) = u32::try_from(c_i) else {
+            break;
+        };
+        if !is_col_eligible_for_dominance(ws, c_i) {
+            continue;
+        }
+        let (Some(&b_i), Some(&o_i), Some(&k_i)) =
+            (ws.boxes.get(c_i), ws.opens.get(c_i), ws.kinds.get(c_i))
+        else {
+            continue;
+        };
+        if o_i.lower_open && o_i.upper_open {
+            continue;
+        }
+
+        let inc_len = ws.row_inc.get(c_i).map_or(0, Vec::len);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(inc_len.max(1)).unwrap_or(1),
+        );
+
+        let locking = find_shortest_locking_rows(ws, c_i, col_i);
+
+        // Decreasing `i` (`x_i -> x_i - d`, `x_j -> x_j + d`): requires finite lower bound on `i`
+        // and open upper bound on dominator `j`.
+        let mut fixed_dom = false;
+        if !o_i.lower_open
+            && let Some((lock_r, a_i)) = locking.down
+        {
+            let lock_terms = ws
+                .rows
+                .get(lock_r)
+                .map(|r| r.terms.clone())
+                .unwrap_or_default();
+            let lock_bounds = ws.rows.get(lock_r).map(|r| {
+                (
+                    r.lower,
+                    r.upper,
+                    r.guard == working::Guard::Protected || r.shadow_of_indicator.is_some(),
+                )
+            });
+            if let Some((r_lo, r_hi, r_prot)) = lock_bounds {
+                for &(col_j, a_j) in &lock_terms {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return Ok(progress);
+                    }
+                    if col_j == col_i || a_j == 0 {
+                        continue;
+                    }
+                    let c_j = col_j as usize;
+                    if !is_col_eligible_for_dominance(ws, c_j) {
+                        continue;
+                    }
+                    let (Some(&o_j), Some(&k_j)) = (ws.opens.get(c_j), ws.kinds.get(c_j)) else {
+                        continue;
+                    };
+                    if !o_j.upper_open
+                        || (matches!(k_i, problem::column::Integrality::Continuous)
+                            && matches!(k_j, problem::column::Integrality::Integer))
+                    {
+                        continue;
+                    }
+                    if !row_delta_compatible(
+                        r_lo,
+                        r_hi,
+                        r_prot,
+                        a_i,
+                        a_j,
+                        DominanceShift::DecreaseFirst,
+                    ) {
+                        continue;
+                    }
+                    if !dominates_all_objectives(ws, col_j, col_i) {
+                        continue;
+                    }
+                    if shift_dominates(
+                        ws,
+                        col_i,
+                        col_j,
+                        DominanceShift::DecreaseFirst,
+                        &mut row_stamp,
+                        &mut cur_stamp,
+                        clock,
+                    ) {
+                        let target = b_i.lower();
+                        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
+                            working::BoundUpdate::Infeasible => {
+                                return Err(ws.contradiction.clone().unwrap_or(
+                                    record::Contradiction::Column {
+                                        column: problem::column::Id::new(col_i),
+                                        row: None,
+                                    },
+                                ));
+                            }
+                            working::BoundUpdate::Updated => {
+                                ws.dominated.push((col_i, target));
+                                ws.records.push(record::Record::ColumnDominated {
+                                    column: problem::column::Id::new(col_i),
+                                    value: target,
+                                });
+                                progress = true;
+                                fixed_dom = true;
+                            }
+                            working::BoundUpdate::Unchanged => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if fixed_dom {
+            continue;
+        }
+
+        // Increasing `i` (`x_i -> x_i + d`, `x_j -> x_j - d`): requires finite upper bound on `i`
+        // and open lower bound on dominator `j`.
+        if !o_i.upper_open
+            && let Some((lock_r, a_i)) = locking.up
+        {
+            let lock_terms = ws
+                .rows
+                .get(lock_r)
+                .map(|r| r.terms.clone())
+                .unwrap_or_default();
+            let lock_bounds = ws.rows.get(lock_r).map(|r| {
+                (
+                    r.lower,
+                    r.upper,
+                    r.guard == working::Guard::Protected || r.shadow_of_indicator.is_some(),
+                )
+            });
+            if let Some((r_lo, r_hi, r_prot)) = lock_bounds {
+                for &(col_j, a_j) in &lock_terms {
+                    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                        return Ok(progress);
+                    }
+                    if col_j == col_i || a_j == 0 {
+                        continue;
+                    }
+                    let c_j = col_j as usize;
+                    if !is_col_eligible_for_dominance(ws, c_j) {
+                        continue;
+                    }
+                    let (Some(&o_j), Some(&k_j)) = (ws.opens.get(c_j), ws.kinds.get(c_j)) else {
+                        continue;
+                    };
+                    if !o_j.lower_open
+                        || (matches!(k_i, problem::column::Integrality::Continuous)
+                            && matches!(k_j, problem::column::Integrality::Integer))
+                    {
+                        continue;
+                    }
+                    if !row_delta_compatible(
+                        r_lo,
+                        r_hi,
+                        r_prot,
+                        a_i,
+                        a_j,
+                        DominanceShift::IncreaseFirst,
+                    ) {
+                        continue;
+                    }
+                    if !dominates_all_objectives(ws, col_i, col_j) {
+                        continue;
+                    }
+                    if shift_dominates(
+                        ws,
+                        col_i,
+                        col_j,
+                        DominanceShift::IncreaseFirst,
+                        &mut row_stamp,
+                        &mut cur_stamp,
+                        clock,
+                    ) {
+                        let target = b_i.upper();
+                        match ws.fix_column(col_i, target, record::Fixing::Dual, None) {
+                            working::BoundUpdate::Infeasible => {
+                                return Err(ws.contradiction.clone().unwrap_or(
+                                    record::Contradiction::Column {
+                                        column: problem::column::Id::new(col_i),
+                                        row: None,
+                                    },
+                                ));
+                            }
+                            working::BoundUpdate::Updated => {
+                                ws.dominated.push((col_i, target));
+                                ws.records.push(record::Record::ColumnDominated {
+                                    column: problem::column::Id::new(col_i),
+                                    value: target,
+                                });
+                                progress = true;
+                            }
+                            working::BoundUpdate::Unchanged => {}
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(progress)
+}
+
 /// Applies global dual lock fixing across objective terms + linear + indicator + cardinality locks.
 pub fn dual_fix(
     ws: &mut working::Working,
@@ -930,9 +1166,12 @@ pub fn dual_fix(
     if matches!(acceptance, space::Acceptance::Refusing) {
         return Ok(false);
     }
+    let mut progress = fix_dominated_cols(ws, acceptance, cancel, clock)?;
+    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(progress);
+    }
     ws.recompute_locks(problem, clock);
 
-    let mut progress = false;
     for idx in 0..ws.boxes.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
@@ -1028,4 +1267,313 @@ fn has_live_indicator_or_card(ws: &working::Working, idx: usize) -> bool {
     });
 
     in_lit || in_pay || in_card
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DominanceShift {
+    DecreaseFirst,
+    IncreaseFirst,
+}
+
+fn is_col_eligible_for_dominance(ws: &working::Working, idx: usize) -> bool {
+    if ws.eliminated.get(idx).copied().unwrap_or(true)
+        || ws.col_guards.get(idx).copied() != Some(working::Guard::Open)
+        || ws.level_cols.get(idx).copied().unwrap_or(false)
+        || has_live_indicator_or_card(ws, idx)
+    {
+        return false;
+    }
+    let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+        return false;
+    };
+
+    !(o.both_bounded() && b.is_fixed())
+}
+
+struct LockingRows {
+    down: Option<(usize, i64)>,
+    up: Option<(usize, i64)>,
+}
+
+fn find_shortest_locking_rows(ws: &working::Working, c_i: usize, col_i: u32) -> LockingRows {
+    let mut best_down: Option<(usize, usize, i64)> = None;
+    let mut best_up: Option<(usize, usize, i64)> = None;
+    let mut best_any: Option<(usize, usize, i64)> = None;
+    let Some(inc) = ws.row_inc.get(c_i) else {
+        return LockingRows {
+            down: None,
+            up: None,
+        };
+    };
+
+    for &r_idx in inc {
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live {
+            continue;
+        }
+        let a_i = row_coeff(&row.terms, col_i);
+        if a_i == 0 {
+            continue;
+        }
+        let len = row.terms.len();
+        if best_any.is_none_or(|(b_len, b_r, _)| (len, r_idx) < (b_len, b_r)) {
+            best_any = Some((len, r_idx, a_i));
+        }
+        let is_eq_or_prot = (row.lower.is_some() && row.upper.is_some())
+            || row.guard == working::Guard::Protected
+            || row.shadow_of_indicator.is_some();
+        let locks_down =
+            is_eq_or_prot || (row.upper.is_some() && a_i < 0) || (row.lower.is_some() && a_i > 0);
+        let locks_up =
+            is_eq_or_prot || (row.upper.is_some() && a_i > 0) || (row.lower.is_some() && a_i < 0);
+
+        if locks_down && best_down.is_none_or(|(b_len, b_r, _)| (len, r_idx) < (b_len, b_r)) {
+            best_down = Some((len, r_idx, a_i));
+        }
+        if locks_up && best_up.is_none_or(|(b_len, b_r, _)| (len, r_idx) < (b_len, b_r)) {
+            best_up = Some((len, r_idx, a_i));
+        }
+    }
+
+    LockingRows {
+        down: best_down.or(best_any).map(|(_, r, a)| (r, a)),
+        up: best_up.or(best_any).map(|(_, r, a)| (r, a)),
+    }
+}
+
+fn dominates_all_objectives(ws: &working::Working, better_col: u32, worse_col: u32) -> bool {
+    ws.objectives.iter().all(|obj| {
+        let c_better = obj.terms.get(&better_col).copied().unwrap_or(0);
+        let c_worse = obj.terms.get(&worse_col).copied().unwrap_or(0);
+        c_better <= c_worse
+    })
+}
+
+fn row_coeff(terms: &[(u32, i64)], col_slot: u32) -> i64 {
+    if terms.len() <= 16 {
+        terms
+            .iter()
+            .find(|&&(c, _)| c == col_slot)
+            .map_or(0_i64, |&(_, a)| a)
+    } else {
+        terms
+            .binary_search_by_key(&col_slot, |&(c, _)| c)
+            .ok()
+            .and_then(|pos| terms.get(pos).map(|&(_, a)| a))
+            .unwrap_or(0_i64)
+    }
+}
+
+fn row_delta_compatible(
+    lower: Option<i128>,
+    upper: Option<i128>,
+    is_protected: bool,
+    a_i: i64,
+    a_j: i64,
+    shift: DominanceShift,
+) -> bool {
+    let delta = match shift {
+        DominanceShift::DecreaseFirst => i128::from(a_j).saturating_sub(i128::from(a_i)),
+        DominanceShift::IncreaseFirst => i128::from(a_i).saturating_sub(i128::from(a_j)),
+    };
+    if is_protected {
+        return delta == 0;
+    }
+    match (lower, upper) {
+        (Some(_), Some(_)) => delta == 0,
+        (None, Some(_)) => delta <= 0,
+        (Some(_), None) => delta >= 0,
+        (None, None) => true,
+    }
+}
+
+fn shift_dominates(
+    ws: &working::Working,
+    col_i: u32,
+    col_j: u32,
+    shift: DominanceShift,
+    row_stamp: &mut Vec<u32>,
+    cur_stamp: &mut u32,
+    clock: &mut clock::DetClock,
+) -> bool {
+    if row_stamp.len() < ws.rows.len() {
+        row_stamp.resize(ws.rows.len(), 0);
+    }
+    if *cur_stamp >= u32::MAX - 2 {
+        row_stamp.fill(0);
+        *cur_stamp = 0;
+    }
+    *cur_stamp = cur_stamp.saturating_add(1);
+    let stamp = *cur_stamp;
+
+    let mut checked = 0_u64;
+    for inc_col in [col_i as usize, col_j as usize] {
+        let Some(inc) = ws.row_inc.get(inc_col) else {
+            continue;
+        };
+        for &r_idx in inc {
+            let Some(st) = row_stamp.get_mut(r_idx) else {
+                continue;
+            };
+            if *st == stamp {
+                continue;
+            }
+            *st = stamp;
+            let Some(row) = ws.rows.get(r_idx) else {
+                continue;
+            };
+            if !row.live {
+                continue;
+            }
+            let a_i = row_coeff(&row.terms, col_i);
+            let a_j = row_coeff(&row.terms, col_j);
+            if a_i == 0 && a_j == 0 {
+                continue;
+            }
+            checked = checked.saturating_add(1);
+            let is_prot =
+                row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some();
+            if !row_delta_compatible(row.lower, row.upper, is_prot, a_i, a_j, shift) {
+                clock.record(clock::CounterFamily::Detection, checked.max(1));
+                return false;
+            }
+        }
+    }
+    clock.record(clock::CounterFamily::Detection, checked.max(1));
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{check, clock, domain, problem, space};
+    use milp_exact::number;
+
+    use crate::policy;
+    use crate::presolve::{self, record, reduce, working};
+
+    fn test_clock() -> clock::DetClock {
+        clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn dominated_cols_fix_decrease_and_increase_and_respect_acceptance() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // Minimize 5 x0 + 2 x1 + x2
+        //   s.t. x0 + x1 >= 3, x0 in [0, 10], x1 in [0, +oo), x2 in [0, 5]
+        //   and  -x2 - x3 <= -1, x3 in (-oo, 0] with cost: 3 x2 + 6 x3 (increasing x2 -> 5, x3 -> x3 - d).
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 10).unwrap();
+        let x1 = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let x2 = b.add_integer(0, 5).unwrap();
+        let x3 = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Free,
+                    problem::column::Side::Finite(0),
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtLeast(3), tag(0))
+            .unwrap();
+        b.add_linear_domain(vec![(x2, -1), (x3, -1)], domain::Range::AtMost(-1), tag(1))
+            .unwrap();
+        b.objective(vec![(x0, 5), (x1, 2), (x2, 3), (x3, 6)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk_ref = test_clock();
+        let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
+        assert!(
+            !reduce::fix_dominated_cols(
+                &mut ws_ref,
+                space::Acceptance::Refusing,
+                None,
+                &mut clk_ref,
+            )
+            .unwrap()
+        );
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(
+            reduce::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap()
+        );
+        assert_eq!(ws.fixed_value(0), Some(0));
+        assert_eq!(ws.fixed_value(2), Some(5));
+        assert!(ws.records.iter().any(
+            |r| matches!(r, record::Record::ColumnDominated { column, value: 0 } if *column == x0)
+        ));
+        assert!(ws.records.iter().any(
+            |r| matches!(r, record::Record::ColumnDominated { column, value: 5 } if *column == x2)
+        ));
+
+        // Also run full presolve and verify postsolve feasibility & optimality!
+        let mut pclk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        let red_pt = space::Point::new(vec![0; red.problem.columns().len()]);
+        let orig_pt = red.postsolve.try_uncrush(&red_pt).unwrap();
+        let rats: Vec<number::Rational> = orig_pt
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        check::check_problem(&prob, &rats, check::CheckMode::Integral).unwrap();
+    }
+
+    #[test]
+    fn continuous_column_not_dominated_by_integer_column() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let x_cont = b.add_continuous(0, 10).unwrap();
+        let x_int = b
+            .add_column(
+                problem::column::Column::sided(
+                    problem::column::Side::Finite(0),
+                    problem::column::Side::Free,
+                    problem::column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        b.add_linear_domain(
+            vec![(x_cont, 1), (x_int, 1)],
+            domain::Range::AtLeast(1),
+            tag(0),
+        )
+        .unwrap();
+        b.objective(vec![(x_cont, 5), (x_int, 2)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(
+            !reduce::fix_dominated_cols(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap()
+        );
+    }
 }

@@ -504,7 +504,18 @@ pub(crate) fn finalize_early_result(
         vipr_proof: None,
         root_postsolve: None,
         root_reduced_costs: None,
+        cached_reduced: None,
     }
+}
+
+/// Controls whether reduced-space search tables (`CutPool`, `ConflictStore`, `PseudocostTable`,
+/// `GlobalFixing`, and `BasisState`) are retained or discarded upon finalizing a single-level solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableRetention {
+    /// Retain tables in the active working/reduced coordinate space across quantum slices.
+    PreserveWorkingSpace,
+    /// Retain tables only when `postsolve.is_identity()` (cross-level transition into original space).
+    OnlyWhenIdentity,
 }
 
 /// Emits an early root VIPR 1.0 proof claim into `rec` (`Infeasible` or `Optimal` at Node 0).
@@ -598,6 +609,7 @@ pub(crate) struct TreeFinalizeInput<'a> {
     pub(crate) stop_reason: Option<clock::StopReason>,
     #[cfg(not(feature = "vipr"))]
     pub(crate) is_vipr: bool,
+    pub(crate) table_retention: TableRetention,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -672,7 +684,19 @@ pub(crate) fn finalize_tree_search(
         coord.best_dual_bound
     };
 
-    let keep_reduced = input.ctx.problems.postsolve.is_identity();
+    let keep_reduced = match input.table_retention {
+        TableRetention::PreserveWorkingSpace => true,
+        TableRetention::OnlyWhenIdentity => input.ctx.problems.postsolve.is_identity(),
+    };
+    let cached_reduced = Some(coordinator::CachedReducedState {
+        ctx: Arc::clone(input.ctx),
+        pseudocost_table: keep_reduced.then_some(coord.pseudocost_table),
+        orig_fixings: if keep_reduced {
+            coord.orig_fixings
+        } else {
+            Vec::new()
+        },
+    });
     let (final_basis, surviving_cuts, surviving_clauses, surviving_fixings, surviving_pseudocosts) =
         if keep_reduced {
             (
@@ -719,5 +743,6 @@ pub(crate) fn finalize_tree_search(
         vipr_proof,
         root_postsolve: input.root_postsolve,
         root_reduced_costs: input.root_reduced_costs,
+        cached_reduced,
     })
 }

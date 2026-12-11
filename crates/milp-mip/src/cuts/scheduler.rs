@@ -26,8 +26,10 @@ pub const MIN_FAMILY_FLOOR_WORK: u64 = clock::DetClock::work_units_to_sub_ticks(
 
 const SMOOTH_ROI_PIVOT_ROWS: u128 = 2_000;
 const MIN_ROI_PPM: u64 = 250_000; // 0.25 floor in parts per million
-const PRIMARY_FAMILY_SHARE_NUM: u64 = 3;
-const PRIMARY_FAMILY_SHARE_DEN: u64 = 10;
+const PRIMARY_FAMILY_SHARE_NUM: u64 = 5;
+const STRUCTURAL_FAMILY_SHARE: u64 = 3;
+const CONDITIONAL_FAMILY_SHARE: u64 = 2;
+const AUXILIARY_FAMILY_SHARE: u64 = 1;
 
 /// Search context governing cut-loop pass intensity and smooth tail-off limits.
 #[non_exhaustive]
@@ -368,8 +370,9 @@ impl CutLoopController {
                 .saturating_sub(self.state.rounds_completed)
                 .max(1),
         );
+        let horizon = rounds_left.min(4);
         let per_round_work =
-            (self.remaining_total_work / rounds_left).max(self.remaining_total_work.min(
+            (self.remaining_total_work / horizon).max(self.remaining_total_work.min(
                 MIN_FAMILY_FLOOR_WORK.saturating_mul(u64::from(self.cfg.families.count().max(1))),
             ));
 
@@ -485,13 +488,12 @@ impl CutLoopController {
             let base_w = match slot {
                 cut::SeparatorSlot::Mir
                 | cut::SeparatorSlot::Knapsack
-                | cut::SeparatorSlot::Gomory => PRIMARY_FAMILY_SHARE_NUM.max(1),
-                cut::SeparatorSlot::Flow
-                | cut::SeparatorSlot::Cglp
-                | cut::SeparatorSlot::StrongCg => PRIMARY_FAMILY_SHARE_NUM.saturating_sub(1).max(1),
-                cut::SeparatorSlot::Clique
-                | cut::SeparatorSlot::ZeroHalf
-                | cut::SeparatorSlot::Implied => PRIMARY_FAMILY_SHARE_DEN / 5,
+                | cut::SeparatorSlot::Gomory => PRIMARY_FAMILY_SHARE_NUM,
+                cut::SeparatorSlot::Clique | cut::SeparatorSlot::ZeroHalf => {
+                    STRUCTURAL_FAMILY_SHARE
+                }
+                cut::SeparatorSlot::Flow | cut::SeparatorSlot::StrongCg => CONDITIONAL_FAMILY_SHARE,
+                cut::SeparatorSlot::Implied | cut::SeparatorSlot::Cglp => AUXILIARY_FAMILY_SHARE,
             };
             let is_pure_int = matches!(
                 slot,
@@ -605,24 +607,18 @@ impl CutLoopController {
         self.state.total_nnz_applied = self.state.total_nnz_applied.saturating_add(nnz_applied);
         self.state.total_work_spent = self.state.total_work_spent.saturating_add(sep_work);
 
+        let total_round_work = sep_work.max(roi_work);
         if cuts_applied == 0 {
-            self.remaining_total_work = self.remaining_total_work.saturating_sub(roi_work);
+            self.remaining_total_work = self.remaining_total_work.saturating_sub(total_round_work);
             self.state.zero_rounds = self.state.zero_rounds.saturating_add(1);
             return CutLoopDecision::Stop(self.finish(StopReason::NoCutsFound));
         }
         self.state.zero_rounds = 0;
 
-        let zero_or_negative_gain = match (&self.state.last_bound, new_bound) {
-            (Some(prev), Some(curr)) => curr <= prev,
-            _ => false,
-        };
         let tail_off = self.evaluate_tail_off(roi_work, new_bound, incumbent_bound);
-        let budget_charge = if zero_or_negative_gain {
-            roi_work
-        } else {
-            sep_work
-        };
-        self.remaining_total_work = self.remaining_total_work.saturating_sub(budget_charge);
+        // Charge both separation and LP resolve work against remaining_total_work so root cuts and
+        // re-solves remain bounded inside the overall root-cut budget envelope.
+        self.remaining_total_work = self.remaining_total_work.saturating_sub(total_round_work);
         if let Some(b) = new_bound {
             self.state.last_bound = Some(b.clone());
         }
@@ -778,6 +774,7 @@ const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy 
 
 #[cfg(test)]
 mod tests {
+    use milp_core::clock;
     use milp_exact::number;
 
     use crate::cuts::{cut, scheduler};
@@ -900,5 +897,82 @@ mod tests {
         let b2 = number::Rational::from(12_i64);
         let dec2 = ctrl.record_round(2, 10, 50_000, Some(&b2), Some(&inc), false);
         assert!(matches!(dec2, scheduler::CutLoopDecision::Continue { .. }));
+    }
+
+    #[test]
+    fn round_zero_front_loads_budget_and_survives_degenerate_lp_resolve_cost() {
+        let pol = policy::CutsPolicy::default();
+        let mut ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            1_000,
+            1_000,
+            100_000,
+            Some(number::Rational::from(100_i64)),
+        );
+        let r0 = ctrl.next_round_budget();
+        // Front-loaded Round 0 must allocate at least 1/4 of remaining work, not 1/16.
+        assert!(r0.work_remaining >= clock::DetClock::work_units_to_sub_ticks(10_000));
+
+        // Moderate separation + LP resolve work fits within budget and tails off after stagnation_rounds (4).
+        let mod_lp_work = clock::DetClock::work_units_to_sub_ticks(4_000);
+        let sep_work = clock::DetClock::work_units_to_sub_ticks(2_000);
+        let same = number::Rational::from(100_i64);
+        for round in 0..3 {
+            let dec = ctrl.record_round_with_roi_work(
+                4,
+                20,
+                (sep_work, sep_work.saturating_add(mod_lp_work)),
+                Some(&same),
+                None,
+                false,
+            );
+            assert!(
+                matches!(dec, scheduler::CutLoopDecision::Continue { .. }),
+                "expected Continue on degenerate plateau round {round}, got {dec:?}"
+            );
+        }
+        assert_eq!(ctrl.state().strategy, policy::CutStrategy::Aggressive);
+        let dec_final = ctrl.record_round_with_roi_work(
+            4,
+            20,
+            (sep_work, sep_work.saturating_add(mod_lp_work)),
+            Some(&same),
+            None,
+            false,
+        );
+        assert!(matches!(
+            dec_final,
+            scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                reason: scheduler::StopReason::TailOff,
+                ..
+            })
+        ));
+
+        // Huge LP resolve cost exceeding remaining_total_work must exhaust the root-cut budget.
+        let mut bounded_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::Root,
+            1_000,
+            1_000,
+            100_000,
+            Some(number::Rational::from(100_i64)),
+        );
+        let huge_lp_work = clock::DetClock::work_units_to_sub_ticks(500_000);
+        let dec_exhausted = bounded_ctrl.record_round_with_roi_work(
+            4,
+            20,
+            (sep_work, sep_work.saturating_add(huge_lp_work)),
+            Some(&same),
+            None,
+            false,
+        );
+        assert!(matches!(
+            dec_exhausted,
+            scheduler::CutLoopDecision::Stop(scheduler::BranchTransition {
+                reason: scheduler::StopReason::BudgetExhausted,
+                ..
+            })
+        ));
     }
 }

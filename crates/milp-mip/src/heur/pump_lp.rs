@@ -33,21 +33,36 @@ impl ProjectionLp {
         lp_policy: policy::LpBridgePolicy,
     ) -> Result<Self, heur::HeurError> {
         let lowered = Arc::new(direct::lower_kernel_model(km)?);
+
+        Ok(Self::from_lowered(lowered, lp_policy))
+    }
+
+    /// Initializes a persistent dual simplex session reusing a pre-lowered LP model.
+    #[must_use]
+    pub fn from_lowered(
+        lowered: Arc<direct::LoweredModel>,
+        lp_policy: policy::LpBridgePolicy,
+    ) -> Self {
         let simplex = simplex_session::Session::new(
             Arc::clone(&lowered.simplex_model),
             lp_policy.to_simplex_policy(),
         );
 
-        Ok(Self {
+        Self {
             lowered,
             simplex,
             lp_policy,
-        })
+        }
     }
 
     /// Attempts to install `state` onto the underlying projection simplex session.
     pub fn load_basis(&mut self, state: &basis::BasisState) {
         let _ = state.apply(&mut self.simplex);
+    }
+
+    /// Attempts to install or adapt `state` onto the underlying projection simplex session.
+    pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) {
+        let _ = basis::apply_or_adapt(state, &self.lowered, &mut self.simplex);
     }
 
     /// Captures a reversible simplex trail mark before fixing Stage-A columns.

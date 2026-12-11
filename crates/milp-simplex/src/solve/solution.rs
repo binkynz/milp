@@ -1,6 +1,9 @@
 //! Read-only views of solved or budget-stopped LP iterates.
 
+use milp_core::clock;
+
 use crate::bound::{self, correction, deferred, proof};
+use crate::dual::devex::weight;
 use crate::model::{column, row};
 use crate::session::{self, basis, trail};
 use crate::{cert, scale, slot};
@@ -50,6 +53,31 @@ impl<'e> View<'e> {
 
         Ok(self
             .proven()?
+            .and_then(proof::Evaluated::bound)
+            .map(|value| bound::Safe::new(value, binding)))
+    }
+
+    /// Evaluates (and caches for this optimum) the exact safe dual lower bound while recording any
+    /// newly incurred 384-bit or multi-precision free-column correction work onto `clock` once
+    /// per standing optimum.
+    ///
+    /// Uncorrected dyadic evaluation records zero correction operations. Returns `Ok(None)` if
+    /// exact evaluation overflows 384-bit arithmetic or cannot avoid a steering stand-in side.
+    /// Fails with [`session::InvariantError`] only on an internal invariant fault.
+    pub fn safe_with_clock(
+        &self,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<bound::Safe>, session::InvariantError> {
+        let binding = self.engine.binding();
+        let engine = self.engine;
+        let proven = engine.proof().optimum_with_clock(
+            engine.model(),
+            engine.scaling(),
+            engine.state(),
+            clock,
+        )?;
+
+        Ok(proven
             .and_then(proof::Evaluated::bound)
             .map(|value| bound::Safe::new(value, binding)))
     }
@@ -404,5 +432,26 @@ impl<'e> Iterate<'e> {
     /// Returns the floating-point activity `a^T x` of `row` in model units, or `None` if unknown.
     pub fn activity(&self, row: row::Id) -> Option<f64> {
         self.view.activity(row)
+    }
+
+    /// Returns the active dual steepest-edge pricing weights in basic-variable order when
+    /// available, or `None` when Devex reference weights are active.
+    pub fn basis_weights(&self) -> Option<Vec<f64>> {
+        let pricing = self.view.engine.dual().pricing();
+        if pricing.weights().provenance() == weight::Provenance::Reference {
+            return None;
+        }
+        let mut kept: Vec<_> = self
+            .view
+            .engine
+            .state()
+            .partition()
+            .positions()
+            .map(|(_, var)| var)
+            .zip(pricing.weights().values().iter().copied())
+            .collect();
+        kept.sort_by_key(|&(var, _)| var);
+
+        Some(kept.into_iter().map(|(_, w)| w).collect())
     }
 }

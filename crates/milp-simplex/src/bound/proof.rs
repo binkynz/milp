@@ -3,6 +3,7 @@
 //! Defer exact optimum-bound evaluation until a view asks for it, reusing scratch buffers across evaluations so unrequested optima pay nothing.
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use milp_core::clock;
@@ -47,6 +48,8 @@ struct Optimum {
     direct: Option<OnceLock<Result<Evaluated, session::InvariantError>>>,
     // The buffers of the last evaluation, kept for the next.
     spare: Mutex<Option<Evaluated>>,
+    // Whether this standing optimum's correction effort has been recorded on a non-dummy clock.
+    clock_recorded: AtomicBool,
 }
 
 impl Optimum {
@@ -55,6 +58,7 @@ impl Optimum {
             settled: None,
             direct: None,
             spare: Mutex::new(None),
+            clock_recorded: AtomicBool::new(false),
         }
     }
 
@@ -65,6 +69,7 @@ impl Optimum {
         counters: &mut counter::Counters,
         tallied: &mut counter_diag::Diagnostics,
     ) {
+        *self.clock_recorded.get_mut() = false;
         let settled = self.settled.take();
         let direct = self.direct.take();
         let evaluated = match (
@@ -134,6 +139,28 @@ impl Optimum {
             state,
             evaluation::CorrectionPolicy::Allow,
         )
+    }
+
+    fn get_with_clock(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<&Evaluated>, session::InvariantError> {
+        let Some(evaluated) = self.get(model, scaling, state)? else {
+            return Ok(None);
+        };
+        let should_record = if clock.is_dummy() {
+            !self.clock_recorded.load(AtomicOrdering::Acquire)
+        } else {
+            !self.clock_recorded.swap(true, AtomicOrdering::AcqRel)
+        };
+        if should_record {
+            Proof::record_correction_clock(&evaluated.effort(), clock);
+        }
+
+        Ok(Some(evaluated))
     }
 
     fn get_direct(
@@ -246,6 +273,18 @@ impl Proof {
         state: &state::State,
     ) -> Result<Option<&Evaluated>, session::InvariantError> {
         self.optimum.get(model, scaling, state)
+    }
+
+    // Evaluates the standing optimum's exact safe bound and records any newly incurred exact
+    // correction effort onto `clock` once per standing optimum.
+    pub(crate) fn optimum_with_clock(
+        &self,
+        model: &model::Model,
+        scaling: &scale::Scaling,
+        state: &state::State,
+        clock: &mut clock::DetClock,
+    ) -> Result<Option<&Evaluated>, session::InvariantError> {
+        self.optimum.get_with_clock(model, scaling, state, clock)
     }
 
     // Evaluates the exact safe bound on speculative/verifying calls under `DummyClockGuard` so
@@ -1541,5 +1580,78 @@ pub(crate) mod shift {
                     .unwrap();
             assert_eq!(rational(&again), rational(&value));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+
+    use crate::model::{builder, column, row, term};
+    use crate::{policy, session, solve};
+
+    #[test]
+    fn safe_with_clock_meters_correction_once_per_settled_optimum() {
+        // Steered equality constraint requiring non-dyadic dual multiplier 1/3.
+        let mut b = builder::Builder::new();
+        let w = b
+            .steered(
+                column::Bounds::new(-(1 << 20), 1 << 20).unwrap(),
+                column::Steering::BOTH,
+            )
+            .unwrap();
+        let x0 = b.column(column::Bounds::new(0, 4).unwrap()).unwrap();
+        let eq_terms = term::Terms::from_values([(w, 3), (x0, 1)]).unwrap();
+        b.row(eq_terms, row::Range::Equal(0)).unwrap();
+        let obj_terms = term::Terms::from_values([(w, 1), (x0, 1)]).unwrap();
+        let (b, _) = b.objective(obj_terms).unwrap();
+        let model = Arc::new(b.build());
+
+        let mut sess = session::Session::new(model, policy::SimplexPolicy::default());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(200)))
+            .with_bound(policy::BoundEvaluationPolicy::Direct);
+
+        let view = match sess.solve_with_clock(req, None, &mut clk).unwrap() {
+            solve::Outcome::Optimal(view) => view,
+            other => panic!("expected optimal steered LP, got {other:?}"),
+        };
+
+        assert_eq!(view.safe_direct().unwrap(), None);
+
+        // Inside DummyClockGuard, real clock remains uncharged and clock_recorded stays false.
+        {
+            let mut dummy = clk.enter_dummy();
+            let b_dummy = view.safe_with_clock(dummy.clock_mut()).unwrap();
+            assert!(b_dummy.is_some());
+            assert!(dummy.elapsed_sub_ticks() > 0);
+        }
+
+        let before = clk.spent_sub_ticks();
+        let before_384 = clk.family_count(clock::CounterFamily::Correction384);
+        let before_wide = clk.family_count(clock::CounterFamily::CorrectionWide);
+
+        let bound1 = view.safe_with_clock(&mut clk).unwrap();
+        assert!(bound1.is_some());
+        let after = clk.spent_sub_ticks();
+        let after_384 = clk.family_count(clock::CounterFamily::Correction384);
+        let after_wide = clk.family_count(clock::CounterFamily::CorrectionWide);
+        assert!(after > before);
+        assert!(after_384 > before_384 || after_wide > before_wide);
+
+        // Repeated calls on the same settled optimum do not double-charge DetClock.
+        let bound2 = view.safe_with_clock(&mut clk).unwrap();
+        assert_eq!(bound2, bound1);
+        assert_eq!(clk.spent_sub_ticks(), after);
+        assert_eq!(
+            clk.family_count(clock::CounterFamily::Correction384),
+            after_384
+        );
+        assert_eq!(
+            clk.family_count(clock::CounterFamily::CorrectionWide),
+            after_wide
+        );
     }
 }

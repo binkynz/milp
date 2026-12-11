@@ -581,6 +581,14 @@ impl LpSession {
         Ok(())
     }
 
+    /// Loads `state` onto the underlying simplex session, adapting basis statuses deterministically
+    /// when dynamic cut counts or row lineage differ.
+    pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
+        basis::apply_or_adapt(state, &self.lowered, &mut self.simplex)?;
+
+        Ok(())
+    }
+
     /// Converts a proven [`LpOutcome`] into a transferable [`basis::AuxSettlement`]
     /// if terminal (`Optimal`, `Infeasible`, or `Cutoff`), or `None` if `Unsolved`.
     #[must_use]
@@ -959,5 +967,61 @@ mod tests {
                 other => panic!("expected restored Optimal, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn load_basis_or_adapt_transfers_across_divergent_cut_sets() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp1 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut lp2 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        let _ = lp1
+            .append_global_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3))
+            .unwrap();
+        assert!(matches!(
+            lp1.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        let cut_basis = lp1.capture_basis(policy::Switch::On);
+
+        // Restoring cut-carrying basis onto base model without cuts (fewer rows) adapts cleanly.
+        assert!(lp2.load_basis(&cut_basis).is_err());
+        lp2.load_basis_or_adapt(&cut_basis).unwrap();
+        assert!(matches!(
+            lp2.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        let base_basis = lp2.capture_basis(policy::Switch::On);
+
+        // Restoring base basis onto cut-augmented session adapts cleanly as well.
+        lp1.load_basis_or_adapt(&base_basis).unwrap();
+        assert!(matches!(
+            lp1.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
     }
 }

@@ -45,7 +45,7 @@ pub struct CutRoundOutcome {
     pub pool_refs: Vec<pool::StampedRowRef>,
     /// Pre-existing pool cuts violated at the current LP point (`>= min_violation`).
     pub pool_hits: Vec<pool::StampedRowRef>,
-    /// Total deterministic work ticks consumed across all active families.
+    /// Total deterministic work sub-ticks consumed across pool scan, preparation, separation, and selection.
     pub work_spent: u64,
     /// Per-family generated-cut counts (before cross-family pool selection).
     pub generated_by_family: BTreeMap<cut::SeparatorSlot, usize>,
@@ -183,6 +183,22 @@ impl CutRound {
         controller: &mut scheduler::CutLoopController,
         clock: &mut clock::DetClock,
     ) -> CutRoundOutcome {
+        let mut work_spent = 0_u64;
+        let pool_scan_ops = cut_pool
+            .iter()
+            .map(|e| {
+                u64::try_from(e.cut.support())
+                    .unwrap_or(1)
+                    .div_ceil(4)
+                    .max(1)
+            })
+            .fold(0_u64, u64::saturating_add);
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            pool_scan_ops,
+            &mut work_spent,
+        );
         let min_pool_viol = input.settings.structural.min_violation.approximate();
         let pool_hits: Vec<pool::StampedRowRef> = cut_pool
             .collect_violated(
@@ -210,7 +226,7 @@ impl CutRound {
                 accepted: Vec::new(),
                 pool_refs: Vec::new(),
                 pool_hits,
-                work_spent: 0,
+                work_spent,
                 generated_by_family: BTreeMap::new(),
                 work_by_family: BTreeMap::new(),
                 status,
@@ -222,8 +238,29 @@ impl CutRound {
             input.relaxation.row_sides,
             input.model.problem.validity(),
         );
+        let base_collect_ops = bases
+            .iter()
+            .map(|b| {
+                u64::try_from(b.derivation.len())
+                    .unwrap_or(1)
+                    .div_ceil(4)
+                    .max(1)
+            })
+            .fold(0_u64, u64::saturating_add)
+            .max(
+                u64::try_from(input.model.problem.constraints().len())
+                    .unwrap_or(0)
+                    .div_ceil(8),
+            );
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            base_collect_ops,
+            &mut work_spent,
+        );
         let cut_rate = u64::from(clock.weights().rate(clock::CounterFamily::Cut)).max(1);
-        let proj_op_limit = (input.budget.work_remaining / cut_rate / 4).max(64);
+        let proj_op_limit =
+            (input.budget.work_remaining.saturating_sub(work_spent) / cut_rate / 4).max(64);
         if input
             .settings
             .families
@@ -231,7 +268,7 @@ impl CutRound {
             || input.settings.families.contains(cut::SeparatorSlot::Mir)
             || input.settings.families.contains(cut::SeparatorSlot::Flow)
         {
-            let projected = project_facility_bases(
+            let (projected, proj_ops) = project_facility_bases(
                 input.model.problem,
                 input.relaxation.col_sides,
                 &bases,
@@ -239,17 +276,42 @@ impl CutRound {
                 proj_op_limit,
                 input.cancel,
             );
+            charge_round_work(clock, clock::CounterFamily::Cut, proj_ops, &mut work_spent);
             bases.extend(projected);
         }
         // Only proven rank-1 active cuts enter multi-row base separation; `None` proofs are rejected.
         let cut_bases = separate::collect_cut_bases(active_cuts, input.scope);
         bases.extend(cut_bases);
+        let bases_nnz_ops = bases
+            .iter()
+            .map(|b| {
+                u64::try_from(b.derivation.len())
+                    .unwrap_or(1)
+                    .div_ceil(4)
+                    .max(1)
+            })
+            .fold(0_u64, u64::saturating_add);
+        let slack_scan_ops =
+            bases_nnz_ops.saturating_add(u64::try_from(active_cuts.len()).unwrap_or(0).div_ceil(4));
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            slack_scan_ops,
+            &mut work_spent,
+        );
         prioritize_bases_by_slack(&mut bases, input.relaxation.point);
         let derived_vubs =
             if separate::iter_all_vubs(input.model.problem, &input.model.structure.vubs)
                 .next()
                 .is_none()
             {
+                let vub_scan_ops = u64::try_from(bases.len()).unwrap_or(0).div_ceil(4);
+                charge_round_work(
+                    clock,
+                    clock::CounterFamily::Scan,
+                    vub_scan_ops,
+                    &mut work_spent,
+                );
                 Some(separate::DerivedVubIndex::from_bases(
                     input.model.problem,
                     input.relaxation.col_sides,
@@ -264,22 +326,86 @@ impl CutRound {
         let mut raw_candidates = Vec::new();
         let mut generated_by_family: BTreeMap<cut::SeparatorSlot, usize> = BTreeMap::new();
         let mut work_by_family: BTreeMap<cut::SeparatorSlot, u64> = BTreeMap::new();
-        let mut work_spent = 0_u64;
         let mut status = separate::SeparationStatus::Completed;
         let mut tableau_opt = tableau;
-        let eff_families = if tableau_opt.is_some() {
+        let mut eff_families = if tableau_opt.is_some() {
             input.settings.families
         } else {
             input.settings.families.without(cut::SeparatorSlot::Gomory)
         };
         let total_cols = input.model.problem.columns().len();
-        let int_cols = input
-            .model
-            .problem
-            .columns()
-            .iter()
-            .filter(|(_, col)| col.integrality() == problem::column::Integrality::Integer)
-            .count();
+        let mut int_cols = 0_usize;
+        let mut has_unfixed_binary = false;
+        let mut has_non_binary_unfixed = false;
+        for (cid, col) in input.model.problem.columns().iter() {
+            let is_int = col.integrality() == problem::column::Integrality::Integer;
+            if is_int {
+                int_cols = int_cols.saturating_add(1);
+            }
+            let is_fixed = input
+                .relaxation
+                .col_sides
+                .get(cid.slot())
+                .and_then(|s| s.exact_lower().zip(s.exact_upper()))
+                .is_some_and(|(lo, hi)| lo == hi);
+            if is_fixed {
+                continue;
+            }
+            if is_unfixed_binary(input.model.problem, input.relaxation.col_sides, cid) {
+                has_unfixed_binary = true;
+            } else {
+                has_non_binary_unfixed = true;
+            }
+        }
+        let has_vubs = separate::iter_all_vubs(input.model.problem, &input.model.structure.vubs)
+            .next()
+            .is_some()
+            || derived_vubs.as_ref().is_some_and(|d| {
+                separate::iter_all_vubs(input.model.problem, &d.table)
+                    .next()
+                    .is_some()
+            });
+        let has_implications_or_cliques = !input.model.structure.implications.edges().is_empty()
+            || !input.model.structure.cliques.records().is_empty();
+        let has_nonunit_int_base = bases.iter().any(|base| {
+            base.derivation.terms().any(|(c, a)| {
+                a.abs() >= 2
+                    && input
+                        .model
+                        .problem
+                        .columns()
+                        .get(c)
+                        .is_some_and(|col| col.integrality() == column::Integrality::Integer)
+            })
+        });
+
+        if int_cols == 0 {
+            eff_families = settings::FamilyMask::new(0);
+        } else {
+            if !has_unfixed_binary {
+                eff_families = eff_families
+                    .without(cut::SeparatorSlot::Knapsack)
+                    .without(cut::SeparatorSlot::Clique)
+                    .without(cut::SeparatorSlot::ZeroHalf)
+                    .without(cut::SeparatorSlot::Flow)
+                    .without(cut::SeparatorSlot::Implied);
+            } else if !has_non_binary_unfixed && !has_vubs {
+                eff_families = eff_families.without(cut::SeparatorSlot::Flow);
+            }
+            if !has_nonunit_int_base {
+                eff_families = eff_families.without(cut::SeparatorSlot::StrongCg);
+            }
+            if !has_vubs && !has_implications_or_cliques {
+                eff_families = eff_families.without(cut::SeparatorSlot::Implied);
+            }
+        }
+        let col_scan_ops = u64::try_from(total_cols).unwrap_or(0).div_ceil(8);
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Scan,
+            col_scan_ops,
+            &mut work_spent,
+        );
         let int_ratio_ppm = int_cols
             .saturating_mul(1_000_000)
             .checked_div(total_cols)
@@ -380,6 +506,11 @@ impl CutRound {
             }
         }
 
+        let cand_count = u64::try_from(raw_candidates.len()).unwrap_or(0);
+        let cand_nnz_ops = raw_candidates
+            .iter()
+            .map(|c| u64::try_from(c.support()).unwrap_or(1).div_ceil(4).max(1))
+            .fold(0_u64, u64::saturating_add);
         let selected = pool_select::select_cuts(
             &pool_select::SelectionRequest::new(
                 input.model.problem,
@@ -391,6 +522,19 @@ impl CutRound {
                 input.budget.nnz_remaining,
             ),
             raw_candidates,
+        );
+        let ortho_ops = u64::try_from(selected.accepted.len())
+            .unwrap_or(0)
+            .saturating_mul(cand_count)
+            .div_ceil(16);
+        let select_ops = cand_nnz_ops
+            .saturating_add(cand_count)
+            .saturating_add(ortho_ops);
+        charge_round_work(
+            clock,
+            clock::CounterFamily::Cut,
+            select_ops,
+            &mut work_spent,
         );
 
         controller.observe_round_families(&generated_by_family, &selected.accepted);
@@ -531,6 +675,19 @@ fn prioritize_bases_by_slack(bases: &mut [separate::BaseInequality], point: &[f6
     }
 }
 
+fn charge_round_work(
+    clock: &mut clock::DetClock,
+    family: clock::CounterFamily,
+    ops: u64,
+    work_spent: &mut u64,
+) {
+    if ops == 0 {
+        return;
+    }
+    clock.record(family, ops);
+    *work_spent = work_spent.saturating_add(clock.weights().charge_for(family, ops));
+}
+
 fn project_facility_bases(
     prob: &problem::Problem,
     col_sides: &[exact::BoundSides],
@@ -538,7 +695,7 @@ fn project_facility_bases(
     scope: separate::SeparationScope<'_>,
     op_limit: u64,
     cancel: Option<&clock::CancelToken>,
-) -> Vec<separate::BaseInequality> {
+) -> (Vec<separate::BaseInequality>, u64) {
     let mut subs_by_var: BTreeMap<column::Id, Vec<FacilityVarSub>> = BTreeMap::new();
     let mut hub_degree: BTreeMap<column::Id, usize> = BTreeMap::new();
     let mut ops = 0_u64;
@@ -620,7 +777,7 @@ fn project_facility_bases(
     }
 
     if subs_by_var.is_empty() || ops >= op_limit {
-        return Vec::new();
+        return (Vec::new(), ops);
     }
 
     subs_by_var.retain(|var, list| {
@@ -632,11 +789,20 @@ fn project_facility_bases(
         !list.is_empty()
     });
     if subs_by_var.is_empty() {
-        return Vec::new();
+        return (Vec::new(), ops);
     }
 
     let mut seen_keys: BTreeSet<(Vec<(column::Id, i128)>, i128)> = BTreeSet::new();
     for base in bases {
+        if clock::CancelToken::any_cancelled(cancel) || ops >= op_limit {
+            return (Vec::new(), ops);
+        }
+        ops = ops.saturating_add(
+            u64::try_from(base.derivation.len())
+                .unwrap_or(1)
+                .div_ceil(4)
+                .max(1),
+        );
         if base.derivation.len() >= 2
             && base.derivation.len() <= MAX_FACILITY_INPUT_LEN
             && base
@@ -798,7 +964,7 @@ fn project_facility_bases(
         }
     }
 
-    projected
+    (projected, ops)
 }
 
 #[cfg(test)]
@@ -865,7 +1031,8 @@ mod tests {
         let clock_spent = det.spent_sub_ticks().saturating_sub(t0);
         assert_eq!(clock_spent, out.work_spent);
         let sum_fam: u64 = out.work_by_family.values().sum();
-        assert_eq!(sum_fam, out.work_spent);
+        assert!(sum_fam <= out.work_spent);
+        assert!(out.work_spent > sum_fam);
         let cut_rate = u64::from(det.weights().rate(clock::CounterFamily::Cut));
         // Each family checks budget inside `separate`; sub-tick overrun must stay small relative to raw cap.
         assert!(
