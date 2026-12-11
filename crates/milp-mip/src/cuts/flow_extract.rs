@@ -8,7 +8,7 @@
 //!   inequalities for mixed 0-1 integer programs. Mathematical Programming 85(3):439-467.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use milp_core::domain;
 use milp_core::problem::column;
@@ -405,36 +405,33 @@ fn count_shared_literals(
         } else {
             TermSign::Negative
         };
-        let mut seen_for_col: BTreeSet<structure::BinaryLiteral> = BTreeSet::new();
+        // `links(col)` holds at most one link per literal and never a literal on `col` itself,
+        // so every valid link and the column's own literal are distinct per term.
         for link in bounds_index.links(col) {
-            if structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage)
-                && seen_for_col.insert(link.literal)
-            {
+            if structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage) {
                 *counts.entry((link.literal, sign)).or_insert(0) += 1;
             }
         }
         if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
             let lit = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
-            if seen_for_col.insert(lit) {
-                *counts.entry((lit, sign)).or_insert(0) += 1;
-            }
+            *counts.entry((lit, sign)).or_insert(0) += 1;
         }
     }
 
     counts
 }
 
-fn select_bound_link(
+fn select_bound_link<'a>(
     env: &separate::SeparationEnv<'_>,
     col: column::Id,
     sides: exact::BoundSides,
     sign: TermSign,
     is_bin: bool,
-    bounds_index: &flow_vub::VarBoundsIndex,
+    bounds_index: &'a flow_vub::VarBoundsIndex,
     shared: &BTreeMap<(structure::BinaryLiteral, TermSign), usize>,
-) -> Option<flow_vub::VarBoundLink> {
+) -> Option<&'a flow_vub::VarBoundLink> {
     let x_star = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
-    let mut best: Option<(bool, bool, f64, flow_vub::VarBoundLink)> = None;
+    let mut best: Option<(bool, bool, f64, &'a flow_vub::VarBoundLink)> = None;
 
     for link in bounds_index.links(col) {
         if !structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage)
@@ -443,11 +440,9 @@ fn select_bound_link(
         {
             continue;
         }
-        if is_bin {
-            let shared_same = shared.get(&(link.literal, sign)).copied().unwrap_or(0) >= 2;
-            if link.literal.column == col || !shared_same {
-                continue;
-            }
+        let is_shared = shared.get(&(link.literal, sign)).copied().unwrap_or(0) >= 2;
+        if is_bin && (link.literal.column == col || !is_shared) {
+            continue;
         }
         let usable = match sign {
             TermSign::Positive => {
@@ -479,7 +474,6 @@ fn select_bound_link(
             continue;
         }
 
-        let is_shared = shared.get(&(link.literal, sign)).copied().unwrap_or(0) >= 2;
         let has_vub = link.vub.is_some();
         let y_star = separate::literal_value(link.literal, env.relaxation.point);
         let slack = if let Some((u0, u1)) = link.vub {
@@ -501,7 +495,7 @@ fn select_bound_link(
                     == Ordering::Greater
             });
         if better {
-            best = Some((is_shared, has_vub, slack, link.clone()));
+            best = Some((is_shared, has_vub, slack, link));
         }
     }
 

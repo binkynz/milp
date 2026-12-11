@@ -79,6 +79,15 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   concurrent stage jobs merge in job order with every worker's work charged. After the root LP,
   rule choice follows incumbent state rather than LP availability, the parallel path keeps running
   while there is no incumbent, and each role gets the same share of one anchor at any thread count.
+- **Superlinear hot paths made near-linear with identical output (`milp-mip`):** Conflict
+  analysis finds falsifying bound depths by walking per-(column, side) trail back-links instead of
+  rescanning the whole trail, caches resolvent depths, and looks up units and constraints by id in
+  `O(log n)` / `O(1)` (`kernel::model::Model::constraint_slot`). Weighted GUB extraction makes one
+  pass per row over a dense clique incidence table. Partition refinement selects cells from an
+  ordered queue. Presolve builds column profiles in one transposed sweep, memoizes live degrees,
+  and stores implication graphs as CSR. Rapid-clique nogood dedup uses an epoch-stamped marker.
+  Flow-cover link selection and the final branching score pass are linear. Results, work charges,
+  and search paths are bit-identical; wall time drops up to 3.5x on instances that hit these paths.
 
 ### Fixed
 

@@ -3,7 +3,16 @@
 //!
 //! Includes unit-clause indexing so deduplicated unit literals promote cleanly
 //! to [`validity::Region::Global`] and expired subtree-local units are evicted
-//! before declining new global units.
+//! before declining new global units. Unit clauses stay sorted by their
+//! monotonically allocated [`trail::ClauseId`], so id lookups binary-search.
+//!
+//! The 1-UIP resolver keeps the falsification depth of every resolvent literal
+//! alongside the resolvent and refreshes it only when a resolution step changes
+//! the resolvent, so the per-entry current-level count, asserting-literal choice
+//! and literal block distance all read cached depths.
+//!
+//! Marques-Silva, J. P. & Sakallah, K. A. (1999). GRASP: A search algorithm for
+//! propositional satisfiability. IEEE Transactions on Computers.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -124,7 +133,7 @@ impl ConflictStore {
     /// Returns stored literals for `id`, searching both `units` and multi-literal clauses.
     #[must_use]
     pub fn clause_literals(&self, id: trail::ClauseId) -> Vec<trail::Literal> {
-        if let Some(u) = self.units.iter().find(|u| u.id == id) {
+        if let Some(u) = self.unit_by_id(id) {
             return vec![u.literal];
         }
 
@@ -134,11 +143,18 @@ impl ConflictStore {
     /// Returns stored validity scope for `id`, if present.
     #[must_use]
     pub fn clause_validity(&self, id: trail::ClauseId) -> Option<validity::Validity> {
-        if let Some(u) = self.units.iter().find(|u| u.id == id) {
+        if let Some(u) = self.unit_by_id(id) {
             return Some(u.validity);
         }
 
         self.arena.clause_validity(id)
+    }
+
+    /// Unit clause with identifier `id`; `units` is ordered by strictly increasing id
+    /// because ids are allocated monotonically and removals preserve order.
+    fn unit_by_id(&self, id: trail::ClauseId) -> Option<&UnitClause> {
+        let idx = self.units.binary_search_by_key(&id, |u| u.id).ok()?;
+        self.units.get(idx)
     }
 
     /// Inserts a normalized conflict clause, performing:
@@ -330,16 +346,11 @@ impl ConflictStore {
             });
         }
 
+        let mut depths = falsified_depths(&resolvent, trail);
+        let mut current_level_count = count_at_depth(&depths, current_depth);
         let mut seen_resolvents: BTreeSet<trail::Literal> = BTreeSet::new();
         for entry in trail.entries().iter().rev() {
-            if entry.depth < current_depth {
-                break;
-            }
-            let current_level_count = resolvent
-                .iter()
-                .filter(|lit| is_falsified_at_depth(**lit, trail, current_depth))
-                .count();
-            if current_level_count <= 1 {
+            if entry.depth < current_depth || current_level_count <= 1 {
                 break;
             }
 
@@ -347,7 +358,8 @@ impl ConflictStore {
             let Some(falsified_lit) = derived_lit.negated_integer(km.columns()) else {
                 continue;
             };
-            if !resolvent.contains(&falsified_lit) {
+            // The resolvent is always a normalized disjunction, sorted by literal order.
+            if resolvent.binary_search(&falsified_lit).is_err() {
                 continue;
             }
             if !seen_resolvents.insert(falsified_lit) {
@@ -383,22 +395,21 @@ impl ConflictStore {
             let normalized = trail::normalize_disjunction(&combined);
             if !normalized.is_empty() && normalized.len() <= self.max_width {
                 resolvent = normalized;
+                depths = falsified_depths(&resolvent, trail);
+                current_level_count = count_at_depth(&depths, current_depth);
             }
         }
 
-        let asserting_pos = resolvent
-            .iter()
-            .position(|lit| is_falsified_at_depth(*lit, trail, current_depth))
-            .unwrap_or(0);
+        let asserting_pos = depths.iter().position(|&d| d == current_depth).unwrap_or(0);
         if asserting_pos > 0 && asserting_pos < resolvent.len() {
             resolvent.swap(0, asserting_pos);
+            depths.swap(0, asserting_pos);
         }
         let asserting = *resolvent.first()?;
 
         let mut levels = BTreeSet::new();
         let mut max_other_depth = 0_u32;
-        for (idx, &lit) in resolvent.iter().enumerate() {
-            let d = literal_falsified_depth(lit, trail);
+        for (idx, &d) in depths.iter().enumerate() {
             if d > 0 {
                 levels.insert(d);
             }
@@ -488,8 +499,15 @@ fn literal_falsified_depth(lit: trail::Literal, trail: &trail::Trail) -> u32 {
     trail.falsified_depth(lit)
 }
 
-fn is_falsified_at_depth(lit: trail::Literal, trail: &trail::Trail, depth: u32) -> bool {
-    literal_falsified_depth(lit, trail) == depth
+fn falsified_depths(resolvent: &[trail::Literal], trail: &trail::Trail) -> Vec<u32> {
+    resolvent
+        .iter()
+        .map(|&lit| literal_falsified_depth(lit, trail))
+        .collect()
+}
+
+fn count_at_depth(depths: &[u32], depth: u32) -> usize {
+    depths.iter().filter(|&&d| d == depth).count()
 }
 
 #[cfg(test)]
@@ -579,6 +597,65 @@ mod tests {
                 .iter()
                 .any(|u| u.id == id0 && u.validity == global)
         );
+    }
+
+    #[test]
+    fn unit_lookup_by_id_matches_linear_scan_after_interleaved_inserts_and_evictions() {
+        for width in 1_usize..=3 {
+            let mut store = conflict::ConflictStore::with_limits(64, 16);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let level0 = objective::LevelId::new(0);
+            let global = structure::global_validity();
+            let keep_node = space_node::NodeId::new(0, 1);
+            let drop_node = space_node::NodeId::new(0, 2);
+            let keep_lineage = space_node::Lineage::root(keep_node);
+            let mut issued = Vec::new();
+            for raw in 0_u32..12 {
+                let col = column::Id::new(raw);
+                let scope = if raw % 3 == 0 {
+                    validity::Validity::below(drop_node)
+                } else {
+                    global
+                };
+                if let Some(id) = store.insert_with_lbd(
+                    &[trail::Literal::lower(col, 1)],
+                    scope,
+                    1,
+                    level0,
+                    None,
+                    &mut clk,
+                ) {
+                    issued.push(id);
+                }
+                let wide: Vec<trail::Literal> = (0..=width)
+                    .map(|k| {
+                        let offset = u32::try_from(k).unwrap();
+                        trail::Literal::upper(column::Id::new(raw + 20 + offset), 0)
+                    })
+                    .collect();
+                if let Some(id) = store.insert_with_lbd(&wide, global, 2, level0, None, &mut clk) {
+                    issued.push(id);
+                }
+            }
+            store.retain_for_level(level0, Some(&keep_lineage));
+            assert!(
+                store
+                    .units()
+                    .windows(2)
+                    .all(|w| w.first().map(|u| u.id) < w.last().map(|u| u.id))
+            );
+            for &id in &issued {
+                let linear = store.units().iter().find(|u| u.id == id);
+                match linear {
+                    Some(unit) => {
+                        assert_eq!(store.clause_literals(id), vec![unit.literal]);
+                        assert_eq!(store.clause_validity(id), Some(unit.validity));
+                    }
+                    None => assert!(store.clause_literals(id).len() != 1),
+                }
+            }
+        }
     }
 
     #[test]

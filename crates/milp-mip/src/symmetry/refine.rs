@@ -4,12 +4,20 @@
 //! deterministic rollback trails, and isomorphism-invariant splitting trace
 //! comparison (`DetClock`-metered).
 //!
+//! Queued cells are kept in an ordered set keyed by `(len, start, cell)`, so the
+//! next splitter (smallest cell, ties broken by smallest start position) is popped
+//! in `O(log Q)` instead of scanning the whole queue. Live cells occupy disjoint,
+//! non-empty position ranges, so `(len, start)` is unique among queued cells and the
+//! trailing cell index never decides the order. Every mutation of a queued cell's
+//! span re-keys its entry, keeping the set equal to the queued cells' current keys.
+//!
 //! # References
 //!
 //! - Brendan D. McKay and Adolfo Piperno (2014). Practical graph isomorphism, II.
 //!   Journal of Symbolic Computation 60:94-112.
 
 use std::cmp;
+use std::collections::BTreeSet;
 
 use milp_core::clock;
 
@@ -91,7 +99,8 @@ pub struct OrderedPartition {
     cell_starts: Vec<usize>,
     cell_lens: Vec<usize>,
     in_queue: Vec<bool>,
-    work_queue: Vec<usize>,
+    /// Queued cells keyed by their current `(len, start, cell)`; exactly the cells with `in_queue`.
+    work_queue: BTreeSet<(usize, usize, usize)>,
     /// Reusable edge-color signature buffer per candidate vertex `(edge_color, neighbor_cell)`.
     nbr_sigs: Vec<(u32, usize, graph::EdgeColor)>,
     sig_starts: Vec<usize>,
@@ -157,7 +166,7 @@ impl OrderedPartition {
             cell_starts,
             cell_lens,
             in_queue: vec![false; n.saturating_add(1)],
-            work_queue: Vec::new(),
+            work_queue: BTreeSet::new(),
             nbr_sigs: Vec::new(),
             sig_starts: Vec::new(),
             sig_flat: Vec::new(),
@@ -174,9 +183,8 @@ impl OrderedPartition {
         let n = self.perm.len();
         self.in_queue.resize(n.saturating_add(1), false);
         for c in 0..num_cells {
-            if let Some(flag) = self.in_queue.get_mut(c) {
-                *flag = true;
-                self.work_queue.push(c);
+            if c < self.in_queue.len() {
+                self.enqueue_cell(c);
             }
         }
 
@@ -318,10 +326,12 @@ impl OrderedPartition {
         }
         self.cell_starts.truncate(prev_cells);
         self.cell_lens.truncate(prev_cells);
-        self.work_queue.clear();
-        for flag in &mut self.in_queue {
-            *flag = false;
+        for &(_, _, cid) in &self.work_queue {
+            if let Some(flag) = self.in_queue.get_mut(cid) {
+                *flag = false;
+            }
         }
+        self.work_queue.clear();
     }
 
     /// Returns the number of events currently recorded in the baseline trace.
@@ -407,12 +417,7 @@ impl OrderedPartition {
         if let Some(co) = self.cell_of.get_mut(v_idx) {
             *co = new_cell;
         }
-        if let Some(cs) = self.cell_starts.get_mut(cid) {
-            *cs = start.saturating_add(1);
-        }
-        if let Some(cl) = self.cell_lens.get_mut(cid) {
-            *cl = len.saturating_sub(1);
-        }
+        self.set_cell_span(cid, start.saturating_add(1), len.saturating_sub(1));
         self.cell_starts.push(start);
         self.cell_lens.push(1);
         if self.in_queue.len() <= new_cell {
@@ -499,10 +504,6 @@ impl OrderedPartition {
                     *flag = false;
                 }
             }
-
-            self.nbr_sigs.sort_unstable();
-            target_touched
-                .sort_unstable_by_key(|&c| (self.cell_starts.get(c).copied().unwrap_or(0), c));
 
             self.split_touched_cells(sp_start, sp_len, clock);
         }
@@ -684,9 +685,12 @@ impl OrderedPartition {
             (first_g_len, new_cell_spans.get(1..).unwrap_or(&[]))
         };
 
-        if let Some(cl) = self.cell_lens.get_mut(target.cell) {
-            *cl = first_len;
-        }
+        let kept_start = self
+            .cell_starts
+            .get(target.cell)
+            .copied()
+            .unwrap_or(target.start);
+        self.set_cell_span(target.cell, kept_start, first_len);
         self.cell_undo.push(CellUndo {
             target_cell: target.cell,
             old_start: target.start,
@@ -729,9 +733,7 @@ impl OrderedPartition {
             self.enqueue_cell(target.cell);
         } else if largest_cell != target.cell {
             self.enqueue_cell(target.cell);
-            if let Some(flag) = self.in_queue.get_mut(largest_cell) {
-                *flag = false;
-            }
+            self.dequeue_cell(largest_cell);
         }
 
         self.record_or_match_trace(TraceEvent {
@@ -767,38 +769,19 @@ impl OrderedPartition {
     }
 
     fn pop_smallest_cell(&mut self) -> Option<usize> {
-        let mut best_pos: Option<usize> = None;
-        let mut best_key: Option<(usize, usize)> = None;
-        let mut write = 0_usize;
-
-        for read in 0..self.work_queue.len() {
-            let Some(&cid) = self.work_queue.get(read) else {
-                continue;
-            };
-            if self.in_queue.get(cid).copied() != Some(true) {
-                continue;
-            }
-            if let Some(dst) = self.work_queue.get_mut(write) {
-                *dst = cid;
-            }
-            let len = self.cell_lens.get(cid).copied().unwrap_or(usize::MAX);
-            let start = self.cell_starts.get(cid).copied().unwrap_or(usize::MAX);
-            let key = (len, start);
-            if best_key.is_none_or(|cur| key < cur) {
-                best_key = Some(key);
-                best_pos = Some(write);
-            }
-            write = write.saturating_add(1);
-        }
-        self.work_queue.truncate(write);
-
-        let pos = best_pos?;
-        let chosen = self.work_queue.swap_remove(pos);
+        let (_, _, chosen) = self.work_queue.pop_first()?;
         if let Some(flag) = self.in_queue.get_mut(chosen) {
             *flag = false;
         }
 
         Some(chosen)
+    }
+
+    fn queue_key(&self, cid: usize) -> (usize, usize, usize) {
+        let len = self.cell_lens.get(cid).copied().unwrap_or(usize::MAX);
+        let start = self.cell_starts.get(cid).copied().unwrap_or(usize::MAX);
+
+        (len, start, cid)
     }
 
     fn enqueue_cell(&mut self, cid: usize) {
@@ -809,7 +792,37 @@ impl OrderedPartition {
             if let Some(flag) = self.in_queue.get_mut(cid) {
                 *flag = true;
             }
-            self.work_queue.push(cid);
+            let key = self.queue_key(cid);
+            self.work_queue.insert(key);
+        }
+    }
+
+    fn dequeue_cell(&mut self, cid: usize) {
+        if self.in_queue.get(cid).copied() == Some(true) {
+            let key = self.queue_key(cid);
+            self.work_queue.remove(&key);
+            if let Some(flag) = self.in_queue.get_mut(cid) {
+                *flag = false;
+            }
+        }
+    }
+
+    /// Overwrites the span of `cid`, re-keying its queue entry when it is queued.
+    fn set_cell_span(&mut self, cid: usize, start: usize, len: usize) {
+        let queued = self.in_queue.get(cid).copied() == Some(true);
+        if queued {
+            let old_key = self.queue_key(cid);
+            self.work_queue.remove(&old_key);
+        }
+        if let Some(cs) = self.cell_starts.get_mut(cid) {
+            *cs = start;
+        }
+        if let Some(cl) = self.cell_lens.get_mut(cid) {
+            *cl = len;
+        }
+        if queued {
+            let new_key = self.queue_key(cid);
+            self.work_queue.insert(new_key);
         }
     }
 
@@ -831,6 +844,177 @@ impl OrderedPartition {
         }
         if let Some(ib) = self.inv_perm.get_mut(vb as usize) {
             *ib = u32::try_from(pos_a).unwrap_or(u32::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{OrderedPartition, SplitterSpan, TargetCellSpan, TraceMode};
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let hi = usize::try_from(self.0 >> 33).unwrap_or(0);
+            hi.checked_rem(bound).unwrap_or(0)
+        }
+    }
+
+    fn partition_from_lens(lens: &[usize]) -> OrderedPartition {
+        let n: usize = lens.iter().sum();
+        let mut cell_of = Vec::with_capacity(n);
+        let mut cell_starts = Vec::with_capacity(lens.len());
+        let mut pos = 0_usize;
+        for (cid, &len) in lens.iter().enumerate() {
+            cell_starts.push(pos);
+            for _ in 0..len {
+                cell_of.push(cid);
+            }
+            pos += len;
+        }
+        let perm: Vec<u32> = (0..n).filter_map(|v| u32::try_from(v).ok()).collect();
+        OrderedPartition {
+            inv_perm: perm.clone(),
+            perm,
+            cell_of,
+            cell_starts,
+            cell_lens: lens.to_vec(),
+            in_queue: vec![false; n + 1],
+            work_queue: BTreeSet::new(),
+            nbr_sigs: Vec::new(),
+            sig_starts: Vec::new(),
+            sig_flat: Vec::new(),
+            cell_undo: Vec::new(),
+            vertex_undo: Vec::new(),
+            checkpoints: Vec::new(),
+            baseline_trace: Vec::new(),
+            trace_mode: TraceMode::Ignore,
+        }
+        .with_queued_initial(lens.len())
+    }
+
+    /// Reference selection: linear scan for the minimum `(len, start)` queued cell.
+    fn naive_smallest(p: &OrderedPartition) -> Option<usize> {
+        let mut best: Option<((usize, usize), usize)> = None;
+        for (cid, &queued) in p.in_queue.iter().enumerate() {
+            if !queued {
+                continue;
+            }
+            let key = (
+                p.cell_lens.get(cid).copied().unwrap_or(usize::MAX),
+                p.cell_starts.get(cid).copied().unwrap_or(usize::MAX),
+            );
+            if best.is_none_or(|cur| key < cur.0) {
+                best = Some((key, cid));
+            }
+        }
+        best.map(|(_, cid)| cid)
+    }
+
+    fn assert_queue_consistent(p: &OrderedPartition) {
+        let expected: BTreeSet<(usize, usize, usize)> = p
+            .in_queue
+            .iter()
+            .enumerate()
+            .filter(|&(_, &q)| q)
+            .map(|(cid, _)| p.queue_key(cid))
+            .collect();
+        assert_eq!(expected, p.work_queue);
+        assert!(p.work_queue.iter().all(|&(_, _, cid)| cid < p.num_cells()));
+    }
+
+    fn random_split(p: &mut OrderedPartition, rng: &mut Lcg) {
+        let cid = rng.below(p.num_cells());
+        let Some((start, len)) = p.cell_span(cid) else {
+            return;
+        };
+        if len < 2 {
+            return;
+        }
+        let verts = p.cell_vertices(cid).to_vec();
+        let untouched = rng.below(len);
+        let touched: Vec<(u32, usize, usize)> = verts
+            .get(untouched..)
+            .unwrap_or(&[])
+            .iter()
+            .map(|&v| (v, 0, 0))
+            .collect();
+        let mut groups = Vec::new();
+        let mut g_start = 0_usize;
+        while g_start < touched.len() {
+            let remaining = touched.len() - g_start;
+            let g_len = 1 + rng.below(remaining);
+            groups.push((g_start, g_len));
+            g_start += g_len;
+        }
+        if untouched == 0 && groups.len() <= 1 {
+            return;
+        }
+        p.apply_cell_split(
+            SplitterSpan { start: 0, len: 1 },
+            TargetCellSpan {
+                cell: cid,
+                start,
+                len,
+                untouched_count: untouched,
+            },
+            &touched,
+            &groups,
+        );
+    }
+
+    fn run_ladder(lens: &[usize], seed: u64, steps: usize) {
+        let mut p = partition_from_lens(lens);
+        let mut rng = Lcg(seed);
+        let n = p.num_verts();
+        p.checkpoint();
+        assert_queue_consistent(&p);
+        for _ in 0..steps {
+            match rng.below(8) {
+                0 | 1 => {
+                    let v = u32::try_from(rng.below(n)).unwrap_or(0);
+                    p.individualize(v);
+                }
+                2 | 3 => random_split(&mut p, &mut rng),
+                4 => {
+                    p.rollback();
+                    assert!(p.work_queue.is_empty());
+                    assert!(p.in_queue.iter().all(|&q| !q));
+                    p.checkpoint();
+                    for cid in 0..p.num_cells() {
+                        p.enqueue_cell(cid);
+                    }
+                }
+                _ => {
+                    let expected = naive_smallest(&p);
+                    assert_eq!(p.pop_smallest_cell(), expected);
+                }
+            }
+            assert_queue_consistent(&p);
+        }
+        while let Some(expected) = naive_smallest(&p) {
+            assert_eq!(p.pop_smallest_cell(), Some(expected));
+        }
+        assert_eq!(p.pop_smallest_cell(), None);
+    }
+
+    #[test]
+    fn ordered_queue_matches_linear_scan_across_ladder() {
+        for k in 1..=3_usize {
+            let uniform = vec![k + 1; 4 * k];
+            let mixed: Vec<usize> = (0..6 * k).map(|i| 1 + (i * 7 + k) % (3 * k + 2)).collect();
+            let single = vec![10 * k];
+            for (offset, lens) in [uniform, mixed, single].iter().enumerate() {
+                let seed = u64::try_from(k * 31 + offset).unwrap_or(0);
+                run_ladder(lens, seed, 200 * k);
+            }
         }
     }
 }

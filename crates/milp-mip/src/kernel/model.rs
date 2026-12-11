@@ -1,5 +1,8 @@
 //! Canonical exact `i128`/CSR working model preserving linear, indicator,
 //! and cardinality constraints alongside column incidence maps.
+//!
+//! A dense table indexed by [`constraint::Id`] maps every lowered constraint to
+//! its kind-specific slot, so reason lookups resolve in `O(1)`.
 
 use thiserror::Error;
 
@@ -123,6 +126,29 @@ pub struct CardinalitySpec {
     pub len: usize,
 }
 
+/// Kind-tagged dense slot of a lowered constraint, resolved by [`Model::constraint_slot`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintSlot {
+    /// Slot in [`Model::linear_rows`].
+    Linear(usize),
+    /// Slot in [`Model::indicators`].
+    Indicator(usize),
+    /// Slot in [`Model::cardinalities`].
+    Cardinality(usize),
+}
+
+impl ConstraintSlot {
+    /// Lookup precedence: linear rows first, then indicators, then cardinalities.
+    const fn precedence(self) -> u8 {
+        match self {
+            Self::Linear(_) => 0,
+            Self::Indicator(_) => 1,
+            Self::Cardinality(_) => 2,
+        }
+    }
+}
+
 /// Objective level descriptor lowered into CSR terms.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +222,7 @@ pub struct Model {
     col_ind_payload_entries: Vec<ColRowEntry>,
     col_card_offsets: Vec<usize>,
     col_card_slots: Vec<usize>,
+    constraint_slots: Vec<Option<ConstraintSlot>>,
     integer_density_per_mille: policy::PerMille,
     integer_cols: usize,
     has_continuous_columns: bool,
@@ -236,6 +263,8 @@ impl Model {
         let mut indicator_terms = Vec::new();
         let mut cardinalities = Vec::with_capacity(problem.constraints().cardinality_count());
         let mut card_columns = Vec::new();
+        let mut constraint_slots: Vec<Option<ConstraintSlot>> =
+            Vec::with_capacity(problem.constraints().len());
 
         let mut col_linear_buckets: Vec<Vec<ColRowEntry>> = vec![Vec::new(); num_cols];
         let mut lit_ind_buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cols];
@@ -256,6 +285,11 @@ impl Model {
                         linear_terms.push(CsrTerm { column: col, coeff });
                     }
                     let len = linear_terms.len().saturating_sub(start);
+                    record_constraint_slot(
+                        &mut constraint_slots,
+                        cid,
+                        ConstraintSlot::Linear(row_slot),
+                    );
                     linear_rows.push(LinearRowSpec {
                         id: cid,
                         origin,
@@ -282,6 +316,11 @@ impl Model {
                         indicator_terms.push(CsrTerm { column: col, coeff });
                     }
                     let len = indicator_terms.len().saturating_sub(start);
+                    record_constraint_slot(
+                        &mut constraint_slots,
+                        cid,
+                        ConstraintSlot::Indicator(ind_slot),
+                    );
                     indicators.push(IndicatorSpec {
                         id: cid,
                         origin,
@@ -304,6 +343,11 @@ impl Model {
                         card_columns.push(col);
                     }
                     let len = card_columns.len().saturating_sub(start);
+                    record_constraint_slot(
+                        &mut constraint_slots,
+                        cid,
+                        ConstraintSlot::Cardinality(card_slot),
+                    );
                     cardinalities.push(CardinalitySpec {
                         id: cid,
                         origin,
@@ -369,6 +413,7 @@ impl Model {
             col_ind_payload_entries,
             col_card_offsets,
             col_card_slots,
+            constraint_slots,
             integer_density_per_mille,
             integer_cols: int_cols,
             has_continuous_columns,
@@ -448,6 +493,12 @@ impl Model {
     #[must_use]
     pub fn cardinalities(&self) -> &[CardinalitySpec] {
         &self.cardinalities
+    }
+
+    /// Kind-specific slot of constraint `id`, or `None` when `id` was not lowered.
+    #[must_use]
+    pub fn constraint_slot(&self, id: constraint::Id) -> Option<ConstraintSlot> {
+        self.constraint_slots.get(id.slot()).copied().flatten()
     }
 
     /// Lowered lexicographic objective levels.
@@ -687,6 +738,25 @@ fn flatten_buckets<T>(buckets: Vec<Vec<T>>) -> Result<(Vec<usize>, Vec<T>), Mode
     Ok((offsets, entries))
 }
 
+fn record_constraint_slot(
+    table: &mut Vec<Option<ConstraintSlot>>,
+    cid: constraint::Id,
+    slot: ConstraintSlot,
+) {
+    let idx = cid.slot();
+    if idx >= table.len() {
+        let Some(len) = idx.checked_add(1) else {
+            return;
+        };
+        table.resize(len, None);
+    }
+    if let Some(cell) = table.get_mut(idx)
+        && cell.is_none_or(|existing| existing.precedence() > slot.precedence())
+    {
+        *cell = Some(slot);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::domain;
@@ -739,6 +809,25 @@ mod tests {
         assert_eq!(km.num_cardinalities(), 1);
         assert_eq!(km.literal_indicator_slots(z0), &[0]);
         assert_eq!(km.col_cardinality_slots(z1), &[0]);
+        for (slot, row) in km.linear_rows().iter().enumerate() {
+            assert_eq!(
+                km.constraint_slot(row.id),
+                Some(model::ConstraintSlot::Linear(slot))
+            );
+        }
+        for (slot, ind) in km.indicators().iter().enumerate() {
+            assert_eq!(
+                km.constraint_slot(ind.id),
+                Some(model::ConstraintSlot::Indicator(slot))
+            );
+        }
+        for (slot, card) in km.cardinalities().iter().enumerate() {
+            assert_eq!(
+                km.constraint_slot(card.id),
+                Some(model::ConstraintSlot::Cardinality(slot))
+            );
+        }
+        assert_eq!(km.constraint_slot(constraint::Id::new(3)), None);
 
         // z0=0 enables x <= 3: (0, 1, 2) satisfies all constraints.
         assert_eq!(
