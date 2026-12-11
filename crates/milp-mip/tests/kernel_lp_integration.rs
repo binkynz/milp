@@ -213,7 +213,8 @@ fn end_to_end_kernel_and_lp_bridge_workflow_honors_contracts() {
         completion::CompletionStatus::OptimalExact { ref values } => {
             let clk_before = clk.spent_sub_ticks();
             verify::verify_exact_rational_candidate(&km, values, &mut clk).unwrap();
-            assert_eq!(clk.spent_sub_ticks(), clk_before);
+            // Exact verification decides acceptance, so its scan is charged.
+            assert!(clk.spent_sub_ticks() > clk_before);
         }
         other => panic!("expected OptimalExact completion, got {other:?}"),
     }

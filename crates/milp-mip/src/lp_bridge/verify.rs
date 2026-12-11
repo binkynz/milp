@@ -1,5 +1,10 @@
-//! Clock-isolated exact dual, Farkas, primal-dual, and rational candidate
-//! verification helpers enforcing `SteeringOnly` vs. `safe_direct()` contracts.
+//! Exact dual, Farkas, primal-dual, and rational candidate verification helpers enforcing
+//! `SteeringOnly` vs. `safe_direct()` contracts.
+//!
+//! Verification that decides acceptance (rational candidates, reduced-cost extraction) is charged
+//! to the caller's clock. The debug-build Farkas re-verification stays on a muted lane, because a
+//! check that only runs with `debug_assertions` must not make debug and release builds charge
+//! different work; primal-dual certificate re-verification is muted inside the simplex crate.
 
 use std::cmp::Ordering;
 
@@ -79,8 +84,9 @@ pub struct RawReducedCostBundle {
     pub entries: Vec<RawReducedCost>,
 }
 
-/// Extracts exact safe lower bounds paired with nonbasic reduced costs for integer columns
-/// inside a [`clock::DummyClockGuard`], returning `Ok(None)` under
+/// Extracts exact safe lower bounds paired with nonbasic reduced costs for integer columns,
+/// charging one [`clock::CounterFamily::Scan`] unit per mapped column scanned to `clock` once a
+/// direct safe bound exists (reduced-cost fixing steers the search), returning `Ok(None)` under
 /// [`policy::BoundEvalMode::SteeringOnly`] or whenever exact reduced-cost certification cannot
 /// certify without free-column correction.
 ///
@@ -97,14 +103,17 @@ pub fn extract_safe_reduced_costs(
         return Ok(None);
     }
 
-    let guard = clock.enter_dummy();
-    let res = (|| -> Result<Option<RawReducedCostBundle>, VerifyError> {
+    (|| -> Result<Option<RawReducedCostBundle>, VerifyError> {
         let Some(lp_bound) = view
             .safe_direct()
             .map_err(|_| VerifyError::SimplexInvariant)?
         else {
             return Ok(None);
         };
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(col_map.len().max(1)).unwrap_or(u64::MAX),
+        );
         let mut entries = Vec::new();
         for (slot, &sid) in col_map.iter().enumerate() {
             if col_integrality.get(slot).copied() != Some(column::Integrality::Integer) {
@@ -151,21 +160,17 @@ pub fn extract_safe_reduced_costs(
                 entries,
             }))
         }
-    })();
-    let _ = guard.finish();
-
-    res
+    })()
 }
 
 /// Extracts exact safe lower bounds from `view` honoring [`policy::BoundEvalMode`]:
 ///
 /// - [`policy::BoundEvalMode::SteeringOnly`] skips exact safe reconstruction completely.
-/// - [`policy::BoundEvalMode::Direct`] uses `view.safe_direct()` inside [`clock::DummyClockGuard`]
-///   first and falls back to metered `view.safe_with_clock(clock)` when free-column correction or
-///   wide widening is needed.
+/// - [`policy::BoundEvalMode::Direct`] uses the uncorrected `view.safe_direct()` first and falls
+///   back to metered `view.safe_with_clock(clock)` when free-column correction or wide widening
+///   is needed.
 /// - [`policy::BoundEvalMode::Each`] and [`policy::BoundEvalMode::Asked`] extract metered
-///   `view.safe_with_clock(clock)` plus owned `view.primal_dual()` inside
-///   [`clock::DummyClockGuard`].
+///   `view.safe_with_clock(clock)` plus the owned `view.primal_dual()` certificate.
 pub fn extract_safe_bounds(
     view: &solve::solution::View<'_>,
     eval_mode: policy::BoundEvalMode,
@@ -177,11 +182,9 @@ pub fn extract_safe_bounds(
             primal_dual: None,
         }),
         policy::BoundEvalMode::Direct => {
-            let guard = clock.enter_dummy();
             let direct = view
                 .safe_direct()
                 .map_err(|_| VerifyError::SimplexInvariant)?;
-            let _ = guard.finish();
 
             let safe_bound = match direct {
                 Some(bound) => Some(bound),
@@ -199,11 +202,9 @@ pub fn extract_safe_bounds(
             let safe_bound = view
                 .safe_with_clock(clock)
                 .map_err(|_| VerifyError::SimplexInvariant)?;
-            let guard = clock.enter_dummy();
             let primal_dual = view
                 .primal_dual()
                 .map_err(|_| VerifyError::SimplexInvariant)?;
-            let _ = guard.finish();
 
             Ok(VerifiedBounds {
                 safe_bound,
@@ -213,16 +214,14 @@ pub fn extract_safe_bounds(
     }
 }
 
-/// Verifies an extracted [`cert::PrimalDual`] certificate against `session`
-/// inside [`clock::DummyClockGuard`] so verification never alters search `clock`.
+/// Verifies an extracted [`cert::PrimalDual`] certificate against `session`, passing `clock`
+/// through so any work the simplex verifier meters lands on the search clock.
 pub fn verify_primal_dual(
     session: &simplex_session::Session,
     cert: &cert::PrimalDual,
     clock: &mut clock::DetClock,
 ) -> Result<(), VerifyError> {
-    let mut guard = clock.enter_dummy();
-    let verified = session.verify_primal_dual_with_clock(cert, guard.clock_mut())?;
-    let _ = guard.finish();
+    let verified = session.verify_primal_dual_with_clock(cert, clock)?;
     if !verified {
         return Err(VerifyError::PrimalDualRejected);
     }
@@ -259,32 +258,27 @@ pub fn verify_farkas(
     }
 }
 
-/// Independently verifies exact rational assignments `values` against all linear
-/// constraints, indicators, and cardinalities in `km` inside [`clock::DummyClockGuard`].
+/// Independently verifies exact rational assignments `values` against all bounds and linear
+/// constraints in `km`, charging one [`clock::CounterFamily::Propagation`] unit per column and
+/// per row nonzero to `clock`: acceptance decisions steer the search, so they are priced.
 pub fn verify_exact_rational_candidate(
     km: &model::Model,
     values: &[number::Rational],
     clock: &mut clock::DetClock,
 ) -> Result<(), VerifyError> {
-    let mut guard = clock.enter_dummy();
     if values.len() != km.num_cols() {
-        let _ = guard.finish();
         return Err(VerifyError::RationalCandidateInvalid);
     }
 
     let mut integer_vals: Vec<i128> = Vec::with_capacity(values.len());
     let mut common_den = BigInt::one();
     for (col_spec, q) in km.columns().iter().zip(values.iter()) {
-        guard
-            .clock_mut()
-            .record(clock::CounterFamily::Propagation, 1);
+        clock.record(clock::CounterFamily::Propagation, 1);
         if col_spec.integrality == column::Integrality::Integer {
             if !q.is_integer() {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
             let Some(v) = q.as_i128() else {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             };
             integer_vals.push(v);
@@ -306,13 +300,11 @@ pub fn verify_exact_rational_candidate(
             if let domain::Endpoint::Finite(lo) = col_spec.lower
                 && x_i128 < i128::from(lo)
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
             if let domain::Endpoint::Finite(hi) = col_spec.upper
                 && x_i128 > i128::from(hi)
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
         } else {
@@ -320,13 +312,11 @@ pub fn verify_exact_rational_candidate(
             if let domain::Endpoint::Finite(lo) = col_spec.lower
                 && q_big < BigRational::from_integer(BigInt::from(lo))
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
             if let domain::Endpoint::Finite(hi) = col_spec.upper
                 && q_big > BigRational::from_integer(BigInt::from(hi))
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
         }
@@ -336,14 +326,13 @@ pub fn verify_exact_rational_candidate(
     if all_int_i128 {
         for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(row_slot);
-            guard.clock_mut().record(
+            clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
             );
             let mut acc = Some(0_i128);
             for term in terms {
                 let Some(&v) = integer_vals.get(term.column.slot()) else {
-                    let _ = guard.finish();
                     return Err(VerifyError::RationalCandidateInvalid);
                 };
                 if v != 0 && term.coeff != 0 {
@@ -366,7 +355,6 @@ pub fn verify_exact_rational_candidate(
                     let mut big_acc = BigInt::zero();
                     for term in terms {
                         let Some(&v) = integer_vals.get(term.column.slot()) else {
-                            let _ = guard.finish();
                             return Err(VerifyError::RationalCandidateInvalid);
                         };
                         if v != 0 && term.coeff != 0 {
@@ -379,7 +367,6 @@ pub fn verify_exact_rational_candidate(
                 }
             };
             if !ok {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
         }
@@ -402,14 +389,13 @@ pub fn verify_exact_rational_candidate(
 
         for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(row_slot);
-            guard.clock_mut().record(
+            clock.record(
                 clock::CounterFamily::Propagation,
                 u64::try_from(terms.len().max(1)).unwrap_or(u64::MAX),
             );
             let mut acc = BigInt::zero();
             for term in terms {
                 let Some(sx) = scaled.get(term.column.slot()) else {
-                    let _ = guard.finish();
                     return Err(VerifyError::RationalCandidateInvalid);
                 };
                 if !sx.is_zero() && term.coeff != 0 {
@@ -420,24 +406,19 @@ pub fn verify_exact_rational_candidate(
             if let Some(l) = lo
                 && acc < &common_den * l
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
             if let Some(h) = hi
                 && acc > &common_den * h
             {
-                let _ = guard.finish();
                 return Err(VerifyError::RationalCandidateInvalid);
             }
         }
     }
 
     if all_int_i128 && km.check_candidate(&integer_vals) != model::CandidateVerdict::Satisfied {
-        let _ = guard.finish();
         return Err(VerifyError::RationalCandidateInvalid);
     }
-
-    let _ = guard.finish();
 
     Ok(())
 }
@@ -763,7 +744,7 @@ mod tests {
     use crate::policy;
 
     #[test]
-    fn dummy_clock_guard_keeps_search_clock_invariant_across_verification() {
+    fn steering_and_direct_bound_extraction_leave_search_clock_unchanged() {
         let mut sb = simplex_model::builder::Builder::new();
         let x0 = sb
             .column(simplex_model::column::Bounds::new(0, 5).unwrap())
@@ -800,7 +781,7 @@ mod tests {
                 assert!(steer.safe_bound.is_none());
                 assert_eq!(clk.spent_sub_ticks(), t_steer);
 
-                // Direct reconstructs via safe_direct() inside DummyClockGuard without shifting clock!
+                // Direct reconstructs via the uncorrected safe_direct() pass, which needs no work here.
                 let direct =
                     verify::extract_safe_bounds(&view, policy::BoundEvalMode::Direct, &mut clk)
                         .unwrap();
@@ -820,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn rational_verifier_validates_mixed_model_inside_dummy_clock() {
+    fn rational_verifier_validates_mixed_model_and_charges_its_scan() {
         let mut mb = builder::Builder::new();
         let x0 = mb.add_integer(0, 10).unwrap();
         let x1 = mb
@@ -846,7 +827,9 @@ mod tests {
         let r2 = number::Rational::from_value(value::Value::from_i128(2));
         let r1 = number::Rational::from_value(value::Value::from_i128(1));
         verify::verify_exact_rational_candidate(&km, &[r2, r1], &mut clk).unwrap();
-        assert_eq!(clk.spent_sub_ticks(), 0);
+        // Two columns plus one row with two nonzeros.
+        assert_eq!(clk.family_count(clock::CounterFamily::Propagation), 4);
+        assert!(clk.spent_sub_ticks() > 0);
     }
 
     #[test]
@@ -889,7 +872,7 @@ mod tests {
         assert_eq!(view.safe_direct().unwrap(), None);
 
         // extract_safe_reduced_costs returns None immediately when safe_direct() is None,
-        // never triggering unmetered free-column correction inside DummyClockGuard.
+        // never triggering free-column correction or scanning columns.
         let t_before_rc = clk.spent_sub_ticks();
         let rc = verify::extract_safe_reduced_costs(
             &view,

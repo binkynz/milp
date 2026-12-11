@@ -23,6 +23,9 @@ use crate::policy;
 pub enum CandidatePoint {
     /// Integral assignment in working/reduced column order (continuous columns resolved via exact completion).
     ReducedIntegral(space::Point),
+    /// Exact rational vector in working/reduced column order whose continuous columns are already
+    /// completed, such as the exact vertex of an LP-integral node basis.
+    ReducedRational(Vec<number::Rational>),
     /// Exact rational vector already given in original problem column order.
     OriginalRational(Vec<number::Rational>),
 }
@@ -97,7 +100,7 @@ pub struct CandidateCheckResult {
     pub rejection: Option<RejectionReason>,
     /// `true` iff exact continuous completion ran during verification.
     pub completion_used: bool,
-    /// Work units reported by lazy callbacks inside `DummyClockGuard`.
+    /// Work units reported by lazy callbacks (also charged to the caller's clock).
     pub lazy_spent_units: u64,
 }
 
@@ -106,8 +109,9 @@ pub struct CandidateCheckResult {
 pub struct CandidateEvaluator;
 
 impl CandidateEvaluator {
-    /// Verifies a reduced-space integral point or original-space exact rational candidate
-    /// without mutating deterministic search ticks (`DummyClockGuard` isolated checks).
+    /// Verifies a reduced-space integral or rational point, or an original-space exact rational
+    /// candidate, charging completion, exact verification, postsolve, and lazy checks to `clock`
+    /// in proportion to the work each performs.
     #[must_use]
     pub fn evaluate(
         req: EvalRequest<'_>,
@@ -182,8 +186,40 @@ impl CandidateEvaluator {
 
                 (Some(pt), Some(rationals), orig_rats)
             }
+            CandidatePoint::ReducedRational(rationals) => {
+                if rationals.len() != prob.columns().len() {
+                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                }
+                if let Err(err) = verify::verify_exact_rational_candidate(km, &rationals, clock) {
+                    return rejected(
+                        RejectionReason::VerificationFailed(err),
+                        Vec::new(),
+                        false,
+                        0,
+                    );
+                }
+                let Some(red_pt) = rationals_to_point(prob, &rationals) else {
+                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                };
+                let Ok(orig_rats) = req.ctx.problems.postsolve.uncrush_rational(&rationals) else {
+                    return rejected(RejectionReason::PostsolveFailed, Vec::new(), false, 0);
+                };
+
+                (Some(red_pt), Some(rationals), orig_rats)
+            }
             CandidatePoint::OriginalRational(orig_rats) => (None, None, orig_rats),
         };
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                orig_rationals
+                    .len()
+                    .saturating_add(km.num_cols())
+                    .saturating_add(km.total_nnz())
+                    .max(1),
+            )
+            .unwrap_or(u64::MAX),
+        );
 
         let orig_levels =
             match check::check_problem(orig_prob, &orig_rationals, check::CheckMode::Integral) {
@@ -226,7 +262,7 @@ impl CandidateEvaluator {
             );
         };
 
-        // Check registered integral lazy constraints inside DummyClockGuard.
+        // Check registered integral lazy constraints; their reported work is charged to `clock`.
         let lazy_verdict =
             candidate_lazy::LazyEvaluator::check_integral(orig_prob, &orig_point, clock);
         if !lazy_verdict.held {
@@ -574,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_candidate_verification_enforces_completion_and_lazy_rejection_without_clock_drift() {
+    fn exact_candidate_verification_enforces_completion_and_lazy_rejection_and_charges_work() {
         let mut mb = builder::Builder::new();
         let x_int = mb.add_integer(1, 5).unwrap();
         let y_cont = mb
@@ -631,13 +667,16 @@ mod tests {
             Some(candidate::RejectionReason::LazyViolated { count: 1 })
         );
         assert!(res_bad.completion_used);
-        assert_eq!(clk.spent_sub_ticks(), 0);
+        let after_bad = clk.spent_sub_ticks();
+        assert!(after_bad > 0);
+        // The lazy family's 12 reported units are charged as propagation work.
+        assert!(clk.family_count(clock::CounterFamily::Propagation) >= 12);
 
         // x_int = 2 completes with y = 1/2 (objective 9/2) and satisfies everything!
         let res_ok = eval_at(2, &mut clk);
         let inc = res_ok.incumbent.unwrap();
         assert!(inc.exact_proven);
-        assert_eq!(clk.spent_sub_ticks(), 0);
+        assert!(clk.spent_sub_ticks() > after_bad);
     }
 
     #[test]
