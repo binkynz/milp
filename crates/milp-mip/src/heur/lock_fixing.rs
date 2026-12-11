@@ -4,14 +4,14 @@
 //! Seeds and repairs initial domains via [`interval_sweep::sweep_in_place`],
 //! then sequentially fixes integer columns along lock, degree, objective, and
 //! tight-row priority orders using incremental [`propagation::Propagation`]
-//! and bounded [`PropFrame`] chronological backtracking before final sweep and
+//! and bounded `PropFrame` chronological backtracking before final sweep and
 //! exact continuous completion.
 
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem};
 
-use crate::heur::{interval_sweep, row_eval, verify};
+use crate::heur::{interval_sweep, row_eval, suite, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
@@ -26,8 +26,34 @@ pub enum LockFixingOutcome {
     /// Best partial integer assignment vector (containing fewer residual
     /// violations than initial seeds) ready for downstream repair.
     Partial(Vec<i64>),
+    /// Partial integer assignment alongside fixed `(column, value)` pairs and
+    /// free integer count when at least half of free integers were fixed.
+    PartialFixing {
+        /// Repaired or deepest integer coordinate vector.
+        seed: Vec<i64>,
+        /// Free integer `(column, value)` fixings deduced during propagation.
+        fixed: Vec<(problem::column::Id, i64)>,
+        /// Total free integer columns available before fixing.
+        free_integers: usize,
+    },
     /// Heuristic aborted on budget, conflict, or cancellation with no seed.
     Unsolved,
+}
+
+pub(crate) struct LockFixingSuiteOpts<'a> {
+    pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
+    pub(crate) frame_budget_sub_ticks: Option<u64>,
+    pub(crate) defer_completion: bool,
+    pub(crate) active_slot: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LockFixingSuiteResult {
+    pub(crate) candidate: Option<heur::PrimalCandidate>,
+    pub(crate) skeletons: Vec<verify::PendingSkeleton>,
+    pub(crate) partial: Option<Vec<i64>>,
+    pub(crate) fixed: Vec<(problem::column::Id, i64)>,
+    pub(crate) free_integers: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,28 +77,34 @@ enum PrefRule {
 struct OrderConfig {
     order: FixingOrder,
     pref: PrefRule,
+    max_backtracks: usize,
 }
 
 const ORDER_CONFIGS: [OrderConfig; 5] = [
     OrderConfig {
         order: FixingOrder::LockScore,
         pref: PrefRule::LocksThenCost,
+        max_backtracks: 8,
     },
     OrderConfig {
         order: FixingOrder::CoupledSlack,
         pref: PrefRule::PullThenLocks,
+        max_backtracks: 8,
     },
     OrderConfig {
         order: FixingOrder::DegreeFirst,
         pref: PrefRule::CostEnd,
+        max_backtracks: 10,
     },
     OrderConfig {
         order: FixingOrder::ObjectiveWeighted,
         pref: PrefRule::CostEnd,
+        max_backtracks: 10,
     },
     OrderConfig {
         order: FixingOrder::TightRowDegree,
         pref: PrefRule::LocksThenPull,
+        max_backtracks: 12,
     },
 ];
 
@@ -113,18 +145,83 @@ pub fn run_lock_fixing(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<LockFixingOutcome, heur::HeurError> {
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(LockFixingOutcome::Unsolved);
+    run_lock_fixing_in_frame(km, st_opt, lp_policy, None, cancel, clock)
+}
+
+/// Runs [`run_lock_fixing`] with an explicit local rule frame budget used to
+/// reserve continuous LP completion headroom on mixed-integer models.
+pub(crate) fn run_lock_fixing_in_frame(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    lp_policy: &policy::LpBridgePolicy,
+    frame_budget_sub_ticks: Option<u64>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<LockFixingOutcome, heur::HeurError> {
+    let opts = LockFixingSuiteOpts {
+        local_boxes: None,
+        frame_budget_sub_ticks,
+        defer_completion: false,
+        active_slot: 0,
+    };
+    let res = run_lock_fixing_in_suite(km, st_opt, lp_policy, opts, cancel, clock)?;
+    if let Some(cand) = res.candidate {
+        return Ok(LockFixingOutcome::Candidate(cand));
+    }
+    if let Some(seed) = res.partial {
+        if res.free_integers > 0 && res.fixed.len().saturating_mul(2) >= res.free_integers {
+            return Ok(LockFixingOutcome::PartialFixing {
+                seed,
+                fixed: res.fixed,
+                free_integers: res.free_integers,
+            });
+        }
+        return Ok(LockFixingOutcome::Partial(seed));
     }
 
+    Ok(LockFixingOutcome::Unsolved)
+}
+
+pub(crate) fn run_lock_fixing_in_suite(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: LockFixingSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<LockFixingSuiteResult, heur::HeurError> {
+    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+        return Ok(LockFixingSuiteResult::default());
+    }
+
+    let frame_start = clock.spent_sub_ticks();
+    let frame_budget_sub_ticks = opts.frame_budget_sub_ticks;
+    let mixed_split = if opts.defer_completion {
+        frame_budget_sub_ticks
+            .filter(|&total| total > 0)
+            .map(|total| {
+                let reserve = (total.saturating_mul(15) / 100).max(1);
+                let search_cap = total.saturating_sub(reserve).max(1);
+
+                (search_cap, reserve)
+            })
+    } else {
+        suite::split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks)
+    };
     let slot = heur::ledger::RuleFamily::LockFixing.slot();
+    let target = verify::CompletionTarget {
+        source: heur::CandidateSource::Rounding,
+        slot,
+        defer_completion: opts.defer_completion,
+        active_slot: opts.active_slot,
+    };
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(LockFixingOutcome::Unsolved);
+                return Ok(LockFixingSuiteResult::default());
             }
             &owned_st
         }
@@ -132,16 +229,21 @@ pub fn run_lock_fixing(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(LockFixingOutcome::Unsolved);
+        return Ok(LockFixingSuiteResult::default());
     }
 
-    let metrics = compute_order_metrics(km, clock);
+    let metrics = compute_order_metrics(km, opts.active_slot, clock);
+    if clock.is_frame_expired() {
+        return Ok(LockFixingSuiteResult::default());
+    }
     let km_arc = Arc::new(km.clone());
     let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    let mut base_trail = trail::Trail::from_model(km);
+    let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+        return Ok(LockFixingSuiteResult::default());
+    };
     let level_id = km
         .levels()
-        .first()
+        .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let init_prop_cap = u64::try_from(ncols.clamp(512, 4_096))
@@ -154,35 +256,68 @@ pub fn run_lock_fixing(
         match out {
             propagation::PropagateOutcome::Consistent { .. } => true,
             propagation::PropagateOutcome::BudgetExpired { .. } => {
-                base_trail = trail::Trail::from_model(km);
+                let Some(fresh) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+                    return Ok(LockFixingSuiteResult::default());
+                };
+                base_trail = fresh;
                 base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
                 false
             }
             propagation::PropagateOutcome::Conflict { .. } => {
-                return Ok(LockFixingOutcome::Unsolved);
+                return Ok(LockFixingSuiteResult::default());
             }
         }
     };
 
-    let mut best_partial: Option<(usize, Vec<i64>)> = None;
+    struct PartialFixingSnapshot {
+        viol_rank: usize,
+        inv_fixed: usize,
+        seed: Vec<i64>,
+        fixed: Vec<(problem::column::Id, i64)>,
+        free_integers: usize,
+    }
 
-    // Try a fast initial box-seed + 1-opt interval sweep before diving.
-    if !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(cancel) {
-        let mut init_vals = seed_vals_from_boxes(km, st, &metrics.obj_coeffs, base_trail.boxes());
+    let mut best_partial: Option<(usize, Vec<i64>)> = None;
+    let mut best_partial_fixing: Option<PartialFixingSnapshot> = None;
+    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
+
+    // Evaluate the 5 standard box corners (lower, upper, midpoint, obj-min, obj-max)
+    // and run an unwidened exact interval sweep (plus widened completion check on mixed
+    // models) before entering the 5 propagation fixing orders.
+    let init_sweep_rem = mixed_split
+        .map(|(cap, _)| cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
+    if !clock.is_frame_expired()
+        && init_sweep_rem != Some(0)
+        && frame_budget_sub_ticks.is_none_or(|fb| fb >= 4)
+        && !clock::CancelToken::any_cancelled(cancel)
+    {
         let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-        let sweep_cap = nnz.saturating_mul(512).clamp(16_384, 524_288);
+        let raw_sweep_cap =
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(4).clamp(1_024, 32_768));
+        let frame_capped_sweep =
+            frame_budget_sub_ticks.map_or(raw_sweep_cap, |fb| raw_sweep_cap.min(fb / 4));
+        let sweep_cap =
+            init_sweep_rem.map_or(frame_capped_sweep, |rem| frame_capped_sweep.min(rem).max(1));
         let mut sweep_frame = clock.push_frame_sub_ticks(sweep_cap);
-        let all_sat = if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(
-                km,
-                &init_vals,
-                &mut sweep_frame,
-            ) {
+        let has_continuous = verify::has_continuous_columns(km);
+        let mut swept_sat_vals: Option<Vec<i64>> = None;
+
+        let mut best_corner = evaluate_five_box_corners(
+            km,
+            st,
+            &metrics.obj_coeffs,
+            base_trail.boxes(),
+            &mut sweep_frame,
+        );
+        let unwidened_sat = if !sweep_frame.is_expired()
+            && let Some(mut inc) =
+                row_eval::IncrementalRows::from_model(km, &best_corner, &mut sweep_frame)
+        {
             if !inc.is_all_satisfied() {
                 let _ = interval_sweep::sweep_in_place(
                     km,
                     base_trail.boxes(),
-                    &mut init_vals,
+                    &mut best_corner,
                     &mut inc,
                     &metrics.obj_coeffs,
                     2,
@@ -191,46 +326,94 @@ pub fn run_lock_fixing(
             }
             let viol = inc.total_violated();
             if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
-                best_partial = Some((viol, init_vals.clone()));
+                best_partial = Some((viol, best_corner.clone()));
             }
             inc.is_all_satisfied()
         } else {
             false
         };
+        if unwidened_sat {
+            swept_sat_vals = Some(best_corner.clone());
+        } else if !sweep_frame.is_expired() && has_continuous {
+            let mut widened_vals = best_corner;
+            if let Some(mut inc) = row_eval::IncrementalRows::from_model_widened_continuous(
+                km,
+                &widened_vals,
+                &mut sweep_frame,
+            ) {
+                if !inc.is_all_satisfied() {
+                    let _ = interval_sweep::sweep_in_place(
+                        km,
+                        base_trail.boxes(),
+                        &mut widened_vals,
+                        &mut inc,
+                        &metrics.obj_coeffs,
+                        2,
+                        &mut sweep_frame,
+                    );
+                }
+                let viol = inc.total_violated();
+                if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
+                    best_partial = Some((viol, widened_vals.clone()));
+                }
+                if inc.is_all_satisfied() {
+                    swept_sat_vals = Some(widened_vals);
+                }
+            }
+        }
         let _ = sweep_frame.finish();
 
-        if all_sat
-            && let Some(cand) = verify::complete_and_verify_i64(
-                km,
-                &init_vals,
-                lp_policy,
-                heur::CandidateSource::Rounding,
-                slot,
-                cancel,
-                clock,
-            )?
-        {
-            return Ok(LockFixingOutcome::Candidate(cand));
+        if let Some(sat_vals) = swept_sat_vals {
+            match verify::complete_or_defer_i64(km, &sat_vals, lp_policy, target, cancel, clock)? {
+                verify::RuleOutcome::Candidate(cand) => {
+                    return Ok(LockFixingSuiteResult {
+                        candidate: Some(cand),
+                        ..LockFixingSuiteResult::default()
+                    });
+                }
+                verify::RuleOutcome::PendingSkeletons(list) => {
+                    for skel in list {
+                        verify::push_unique_skeleton(&mut skeletons, skel);
+                    }
+                }
+                verify::RuleOutcome::None => {}
+            }
         }
     }
 
     let mut prop = base_prop;
     let base_prop_mark = prop.mark();
-    let mut guard_tracker = GuardCoverTracker::build(km, clock);
+    let mut guard_tracker = GuardCoverTracker::build(km, st, clock);
+    if clock.is_frame_expired() {
+        return Ok(LockFixingSuiteResult::default());
+    }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let per_order_cap = nnz_u64.saturating_mul(2_048).clamp(1_048_576, 33_554_432);
+    let per_order_cap = nnz_u64.saturating_mul(2_048).clamp(1_048_576, 268_435_456);
+    let active_orders: Vec<OrderConfig> = ORDER_CONFIGS
+        .into_iter()
+        .filter(|cfg| {
+            !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
+        })
+        .collect();
+    let total_orders = active_orders.len();
+    let total_search_cap = mixed_split.map(|(cap, _)| cap).or(frame_budget_sub_ticks);
 
-    for cfg in ORDER_CONFIGS {
-        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+    for (order_idx, cfg) in active_orders.into_iter().enumerate() {
+        let order_rem = total_search_cap
+            .map(|cap| cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
+        if clock.is_frame_expired()
+            || order_rem == Some(0)
+            || clock::CancelToken::any_cancelled(cancel)
+        {
             break;
         }
-        if matches!(cfg.order, FixingOrder::ObjectiveWeighted) && !metrics.has_nonzero_int_cost {
-            continue;
-        }
+        let remaining_orders = u64::try_from(total_orders.saturating_sub(order_idx))
+            .unwrap_or(1)
+            .max(1);
 
-        let mut ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order);
-        if ranked.is_empty() {
+        let mut ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order, clock);
+        if ranked.is_empty() || clock.is_frame_expired() {
             continue;
         }
         let mut pos_of_col = vec![usize::MAX; ncols];
@@ -256,12 +439,15 @@ pub fn run_lock_fixing(
         );
 
         let mut stack: Vec<PropFrame> = Vec::new();
+        let mut backtracks = 0_usize;
         let mut pos = 0_usize;
         let mut deepest_pos = 0_usize;
         let mut deepest_boxes = cur_trail.boxes().to_vec();
 
         {
-            let mut order_frame = clock.push_frame_sub_ticks(per_order_cap);
+            let order_cap =
+                compute_order_budget_cap(order_rem, per_order_cap, order_idx, remaining_orders);
+            let mut order_frame = clock.push_frame_sub_ticks(order_cap);
             let o_clk = order_frame.clock_mut();
 
             while pos < ranked.len() {
@@ -404,11 +590,16 @@ pub fn run_lock_fixing(
                         if !prop_active {
                             break;
                         }
+                        if backtracks >= cfg.max_backtracks {
+                            pos = pos.saturating_add(1);
+                            continue;
+                        }
 
                         let mut unwound = false;
                         while let Some(prev) = stack.pop() {
                             cur_trail.rollback_to(prev.trail_mark);
                             prop.rollback_to(prev.prop_mark, &cur_trail);
+                            backtracks = backtracks.saturating_add(1);
                             if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
                             {
                                 break;
@@ -445,6 +636,11 @@ pub fn run_lock_fixing(
                                     }
                                 }
                             }
+                            if backtracks >= cfg.max_backtracks {
+                                pos = prev.pos.saturating_add(1);
+                                unwound = true;
+                                break;
+                            }
                         }
 
                         if !prop_active || !unwound {
@@ -455,9 +651,7 @@ pub fn run_lock_fixing(
             }
         }
 
-        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-            continue;
-        }
+        let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
 
         let _ = prop_active;
         let eval_boxes = if pos >= deepest_pos {
@@ -465,65 +659,195 @@ pub fn run_lock_fixing(
         } else {
             &deepest_boxes
         };
+        let free_integers = ranked.len();
+        let mut fixed_pairs = Vec::new();
+        for &col in &ranked {
+            if let Some(spec) = km.columns().get(col)
+                && let Some(cbox) = eval_boxes.get(col)
+                && let Some(val) = cbox.fixed_value()
+            {
+                fixed_pairs.push((spec.id, val));
+            }
+        }
         let mut vals = seed_vals_from_boxes(km, st, &metrics.obj_coeffs, eval_boxes);
 
-        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        if let Some(mut inc) =
-            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
-        {
-            if !inc.is_all_satisfied() {
-                let _ = interval_sweep::sweep_in_place(
-                    km,
-                    eval_boxes,
-                    &mut vals,
-                    &mut inc,
-                    &metrics.obj_coeffs,
-                    2,
-                    &mut frame,
-                );
-            }
-            let viol = inc.total_violated();
-            let _ = frame.finish();
+        let mut integer_ok = false;
+        let mut sweep_viol: Option<usize> = None;
+        let tail_sweep_rem = mixed_split.and_then(|(_, reserve)| {
+            frame_budget_sub_ticks.map(|total| {
+                let rem = total.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start));
+                if opts.defer_completion {
+                    rem
+                } else {
+                    rem.saturating_sub(reserve)
+                }
+            })
+        });
+        if !frame_stopped && tail_sweep_rem != Some(0) {
+            let mut frame = clock.push_frame_sub_ticks(tail_sweep_rem.unwrap_or(u64::MAX / 4));
+            if let Some(mut inc) =
+                row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+            {
+                if !inc.is_all_satisfied() {
+                    let _ = interval_sweep::sweep_in_place(
+                        km,
+                        eval_boxes,
+                        &mut vals,
+                        &mut inc,
+                        &metrics.obj_coeffs,
+                        2,
+                        &mut frame,
+                    );
+                }
+                let viol = inc.total_violated();
+                sweep_viol = Some(viol);
+                integer_ok = inc.is_all_satisfied();
+                let _ = frame.finish();
 
-            if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
-                best_partial = Some((viol, vals.clone()));
+                if viol > 0 && best_partial.as_ref().is_none_or(|(bv, _)| viol < *bv) {
+                    best_partial = Some((viol, vals.clone()));
+                }
+            } else {
+                let _ = frame.finish();
             }
-        } else {
-            let _ = frame.finish();
         }
 
-        if let Some(cand) = verify::complete_and_verify_i64(
-            km,
-            &vals,
-            lp_policy,
-            heur::CandidateSource::Rounding,
-            slot,
-            cancel,
-            clock,
-        )? {
-            let better = best_cand
+        if free_integers > 0 && fixed_pairs.len().saturating_mul(2) >= free_integers {
+            let viol_rank = sweep_viol.unwrap_or(usize::MAX);
+            let inv_fixed = usize::MAX.saturating_sub(fixed_pairs.len());
+            let better = best_partial_fixing
                 .as_ref()
-                .is_none_or(|prev| cand.objective < prev.objective);
+                .is_none_or(|best| (viol_rank, inv_fixed) < (best.viol_rank, best.inv_fixed));
             if better {
-                best_cand = Some(cand);
-                break;
+                best_partial_fixing = Some(PartialFixingSnapshot {
+                    viol_rank,
+                    inv_fixed,
+                    seed: vals.clone(),
+                    fixed: fixed_pairs,
+                    free_integers,
+                });
+            }
+        }
+
+        if frame_stopped {
+            if !clock::CancelToken::any_cancelled(cancel) {
+                match try_emit_partial_or_repaired(
+                    km,
+                    &vals,
+                    best_partial.as_ref().map(|(_, p)| p.as_slice()),
+                    lp_policy,
+                    target,
+                    cancel,
+                    clock,
+                )? {
+                    verify::RuleOutcome::Candidate(cand) => {
+                        let better = best_cand
+                            .as_ref()
+                            .is_none_or(|prev| cand.objective < prev.objective);
+                        if better {
+                            best_cand = Some(cand);
+                        }
+                    }
+                    verify::RuleOutcome::PendingSkeletons(list) => {
+                        for skel in list {
+                            verify::push_unique_skeleton(&mut skeletons, skel);
+                        }
+                    }
+                    verify::RuleOutcome::None => {}
+                }
+            }
+            break;
+        }
+
+        if !integer_ok
+            && !clock.is_frame_expired()
+            && verify::has_continuous_columns(km)
+            && verify::pure_integer_rows_satisfied(km, &vals, clock)
+        {
+            integer_ok = true;
+        }
+
+        if integer_ok {
+            match verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)? {
+                verify::RuleOutcome::Candidate(cand) => {
+                    let better = best_cand
+                        .as_ref()
+                        .is_none_or(|prev| cand.objective < prev.objective);
+                    if better {
+                        best_cand = Some(cand);
+                        break;
+                    }
+                }
+                verify::RuleOutcome::PendingSkeletons(list) => {
+                    for skel in list {
+                        verify::push_unique_skeleton(&mut skeletons, skel);
+                    }
+                }
+                verify::RuleOutcome::None => {}
             }
         }
     }
 
-    if let Some(cand) = best_cand {
-        return Ok(LockFixingOutcome::Candidate(cand));
-    }
-    if let Some((_, partial)) = best_partial {
-        return Ok(LockFixingOutcome::Partial(partial));
+    if best_cand.is_none()
+        && skeletons.is_empty()
+        && !clock::CancelToken::any_cancelled(cancel)
+        && let Some((_, ref partial_vals)) = best_partial
+    {
+        match verify::complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock)? {
+            verify::RuleOutcome::Candidate(cand) => best_cand = Some(cand),
+            verify::RuleOutcome::PendingSkeletons(list) => {
+                for skel in list {
+                    verify::push_unique_skeleton(&mut skeletons, skel);
+                }
+            }
+            verify::RuleOutcome::None => {}
+        }
     }
 
-    Ok(LockFixingOutcome::Unsolved)
+    let partial = best_partial
+        .map(|(_, p)| p)
+        .or_else(|| best_partial_fixing.as_ref().map(|best| best.seed.clone()));
+    let (fixed, free_integers) =
+        best_partial_fixing.map_or((Vec::new(), 0), |best| (best.fixed, best.free_integers));
+
+    Ok(LockFixingSuiteResult {
+        candidate: best_cand,
+        skeletons,
+        partial,
+        fixed,
+        free_integers,
+    })
 }
 
-fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> OrderMetrics {
+fn try_emit_partial_or_repaired(
+    km: &model::Model,
+    current_vals: &[i64],
+    best_partial: Option<&[i64]>,
+    lp_policy: &policy::LpBridgePolicy,
+    target: verify::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::RuleOutcome, heur::HeurError> {
+    let first = verify::complete_or_defer_i64(km, current_vals, lp_policy, target, cancel, clock)?;
+    if !matches!(first, verify::RuleOutcome::None) {
+        return Ok(first);
+    }
+    if let Some(partial_vals) = best_partial
+        && partial_vals != current_vals
+    {
+        return verify::complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock);
+    }
+
+    Ok(verify::RuleOutcome::None)
+}
+
+fn compute_order_metrics(
+    km: &model::Model,
+    active_slot: usize,
+    clock: &mut clock::DetClock,
+) -> OrderMetrics {
     let ncols = km.num_cols();
-    let obj_coeffs = verify::objective_coeffs_i64(km);
+    let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
     let mut unweighted_deg = vec![0_u64; ncols];
     let mut row_deg = vec![0_u64; ncols];
     let mut coupling_deg = vec![0_u64; ncols];
@@ -532,13 +856,20 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
     let mut span_score = vec![0_u64; ncols];
     let mut pull = vec![0_i128; ncols];
 
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
-    );
-
     let mut has_nonzero_int_cost = false;
+    let mut col_ops = 0_usize;
     for (c, spec) in km.columns().iter().enumerate() {
+        if (c & 63) == 0 && clock.is_frame_expired() {
+            break;
+        }
+        col_ops = col_ops.saturating_add(1);
+        if col_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(col_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            col_ops = 0;
+        }
         if spec.integrality == problem::column::Integrality::Integer
             && obj_coeffs.get(c).copied().unwrap_or(0) != 0
         {
@@ -554,8 +885,19 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
             *slot = u64::try_from(deg).unwrap_or(u64::MAX);
         }
     }
+    if col_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(col_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+    }
 
+    let mut two_var_rows: Vec<(usize, usize)> = Vec::new();
+    let mut row_ops = 0_usize;
     for (r_slot, row) in km.linear_rows().iter().enumerate() {
+        if clock.is_frame_expired() {
+            break;
+        }
         let (lo_r, hi_r) = row.range.bounds();
         let tight_wt: u64 = match (lo_r, hi_r) {
             (Some(l), Some(u)) if u.saturating_sub(l) <= 1 => 4,
@@ -572,10 +914,14 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
         let slack_wt = u64::try_from(1_000_usize.checked_div(terms.len().max(1)).unwrap_or(1))
             .unwrap_or(1)
             .saturating_mul(tight_wt);
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(terms.len().div_ceil(16).max(1)).unwrap_or(1),
-        );
+        row_ops = row_ops.saturating_add(terms.len().max(1));
+        if row_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            row_ops = 0;
+        }
         for term in terms {
             let slot_idx = term.column.slot();
             if let Some(cell) = row_deg.get_mut(slot_idx) {
@@ -608,34 +954,64 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
             if let Some(c1) = coupling_deg.get_mut(s1) {
                 *c1 = c1.saturating_add(d0.max(1));
             }
+            two_var_rows.push((s0, s1));
         }
     }
+    if row_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+        row_ops = 0;
+    }
 
-    for (r_slot, _) in km.linear_rows().iter().enumerate() {
-        let terms = km.linear_terms(r_slot);
-        if terms.len() == 2
-            && let (Some(t0), Some(t1)) = (terms.first(), terms.get(1))
-        {
-            let s0 = t0.column.slot();
-            let s1 = t1.column.slot();
-            let w0 = direct_cover_wt.get(s0).copied().unwrap_or(0);
-            let w1 = direct_cover_wt.get(s1).copied().unwrap_or(0);
-            if let Some(sp0) = span_score.get_mut(s0) {
-                *sp0 = sp0.saturating_add(w1);
-            }
-            if let Some(sp1) = span_score.get_mut(s1) {
-                *sp1 = sp1.saturating_add(w0);
-            }
+    for (idx, &(s0, s1)) in two_var_rows.iter().enumerate() {
+        if (idx & 63) == 0 && clock.is_frame_expired() {
+            break;
         }
+        row_ops = row_ops.saturating_add(1);
+        if row_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            row_ops = 0;
+        }
+        let w0 = direct_cover_wt.get(s0).copied().unwrap_or(0);
+        let w1 = direct_cover_wt.get(s1).copied().unwrap_or(0);
+        if let Some(sp0) = span_score.get_mut(s0) {
+            *sp0 = sp0.saturating_add(w1);
+        }
+        if let Some(sp1) = span_score.get_mut(s1) {
+            *sp1 = sp1.saturating_add(w0);
+        }
+    }
+    if row_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+        row_ops = 0;
     }
 
     for (c_slot, card) in km.cardinalities().iter().enumerate() {
+        if clock.is_frame_expired() {
+            break;
+        }
         let dir: i128 = match card.sense {
             problem::constraint::CardinalitySense::AtLeast
             | problem::constraint::CardinalitySense::Equal => 1,
             problem::constraint::CardinalitySense::AtMost => -1,
         };
         let cols_slice = km.cardinality_columns(c_slot);
+        row_ops = row_ops.saturating_add(cols_slice.len().max(1));
+        if row_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            row_ops = 0;
+        }
         let card_couple = u64::try_from(cols_slice.len().saturating_mul(4)).unwrap_or(u64::MAX);
         for &col in cols_slice {
             let slot_idx = col.slot();
@@ -653,9 +1029,27 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
             }
         }
     }
+    if row_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+        row_ops = 0;
+    }
 
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
+        if clock.is_frame_expired() {
+            break;
+        }
         let terms = km.indicator_terms(ind_slot);
+        row_ops = row_ops.saturating_add(terms.len().saturating_add(1));
+        if row_ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            row_ops = 0;
+        }
         let ind_couple = u64::try_from(terms.len().saturating_mul(2).max(2)).unwrap_or(u64::MAX);
         if let Some(cell) = row_deg.get_mut(ind.literal.slot()) {
             *cell = cell.saturating_add(2);
@@ -671,6 +1065,12 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
                 *ccell = ccell.saturating_add(2);
             }
         }
+    }
+    if row_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
     }
 
     OrderMetrics {
@@ -703,56 +1103,74 @@ fn rank_free_integers(
     base_trail: &trail::Trail,
     metrics: &OrderMetrics,
     order: FixingOrder,
+    clock: &mut clock::DetClock,
 ) -> Vec<usize> {
-    let mut ranked: Vec<RankKey> = km
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(_, spec)| spec.integrality == problem::column::Integrality::Integer)
-        .filter(|(_, spec)| {
-            base_trail
-                .box_of(spec.id)
-                .is_some_and(|cbox| cbox.fixed_value().is_none())
-        })
-        .map(|(c, spec)| {
-            let locks = st.locks.get(spec.id);
-            let total_locks = u64::from(locks.down).saturating_add(u64::from(locks.up));
-            let coupling = metrics.coupling_deg.get(c).copied().unwrap_or(0);
-            let slack = metrics.slack_score.get(c).copied().unwrap_or(0);
-            let span = metrics.span_score.get(c).copied().unwrap_or(0);
-            let rdeg = metrics.row_deg.get(c).copied().unwrap_or(0);
-            let udeg = metrics.unweighted_deg.get(c).copied().unwrap_or(0);
-            let pull_abs = metrics.pull.get(c).copied().unwrap_or(0).unsigned_abs();
-            let primary = match order {
-                FixingOrder::LockScore => total_locks
-                    .saturating_mul(4)
-                    .saturating_add(u64::from(locks.down.abs_diff(locks.up))),
-                FixingOrder::CoupledSlack => coupling
-                    .saturating_mul(4)
-                    .saturating_add(slack)
-                    .saturating_add(rdeg),
-                FixingOrder::DegreeFirst => udeg,
-                FixingOrder::ObjectiveWeighted => metrics
-                    .obj_coeffs
-                    .get(c)
-                    .copied()
-                    .unwrap_or(0)
-                    .unsigned_abs(),
-                FixingOrder::TightRowDegree => rdeg,
-            };
+    let mut ranked = Vec::new();
+    let mut ops = 0_usize;
+    for (c, spec) in km.columns().iter().enumerate() {
+        if (c & 63) == 0 && clock.is_frame_expired() {
+            break;
+        }
+        ops = ops.saturating_add(1);
+        if ops >= 64 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+            ops = 0;
+        }
+        if spec.integrality != problem::column::Integrality::Integer {
+            continue;
+        }
+        if !base_trail
+            .box_of(spec.id)
+            .is_some_and(|cbox| cbox.fixed_value().is_none())
+        {
+            continue;
+        }
+        let locks = st.locks.get(spec.id);
+        let total_locks = u64::from(locks.down).saturating_add(u64::from(locks.up));
+        let coupling = metrics.coupling_deg.get(c).copied().unwrap_or(0);
+        let slack = metrics.slack_score.get(c).copied().unwrap_or(0);
+        let span = metrics.span_score.get(c).copied().unwrap_or(0);
+        let rdeg = metrics.row_deg.get(c).copied().unwrap_or(0);
+        let udeg = metrics.unweighted_deg.get(c).copied().unwrap_or(0);
+        let pull_abs = metrics.pull.get(c).copied().unwrap_or(0).unsigned_abs();
+        let primary = match order {
+            FixingOrder::LockScore => total_locks
+                .saturating_mul(4)
+                .saturating_add(u64::from(locks.down.abs_diff(locks.up))),
+            FixingOrder::CoupledSlack => coupling
+                .saturating_mul(4)
+                .saturating_add(slack)
+                .saturating_add(rdeg),
+            FixingOrder::DegreeFirst => udeg,
+            FixingOrder::ObjectiveWeighted => metrics
+                .obj_coeffs
+                .get(c)
+                .copied()
+                .unwrap_or(0)
+                .unsigned_abs(),
+            FixingOrder::TightRowDegree => rdeg,
+        };
 
-            RankKey {
-                primary_inv: u64::MAX.saturating_sub(primary),
-                span_inv: u64::MAX.saturating_sub(span),
-                coupling_inv: u64::MAX.saturating_sub(coupling),
-                slack_inv: u64::MAX.saturating_sub(slack),
-                row_deg_inv: u64::MAX.saturating_sub(rdeg),
-                locks_inv: u64::MAX.saturating_sub(total_locks),
-                pull_abs_inv: u128::MAX.saturating_sub(pull_abs),
-                col_slot: c,
-            }
-        })
-        .collect();
+        ranked.push(RankKey {
+            primary_inv: u64::MAX.saturating_sub(primary),
+            span_inv: u64::MAX.saturating_sub(span),
+            coupling_inv: u64::MAX.saturating_sub(coupling),
+            slack_inv: u64::MAX.saturating_sub(slack),
+            row_deg_inv: u64::MAX.saturating_sub(rdeg),
+            locks_inv: u64::MAX.saturating_sub(total_locks),
+            pull_abs_inv: u128::MAX.saturating_sub(pull_abs),
+            col_slot: c,
+        });
+    }
+    if ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+    }
 
     ranked.sort_unstable();
     ranked.into_iter().map(|k| k.col_slot).collect()
@@ -906,59 +1324,154 @@ struct GuardCoverTracker {
 }
 
 impl GuardCoverTracker {
-    fn build(km: &model::Model, clock: &mut clock::DetClock) -> Self {
+    fn build(km: &model::Model, st: &structure::Structure, clock: &mut clock::DetClock) -> Self {
         let ncols = km.num_cols();
         let cols = km.columns();
         let mut degs = vec![0_usize; ncols];
+        let mut ops = 0_usize;
         for (c, spec) in cols.iter().enumerate() {
+            if (c & 63) == 0 && clock.is_frame_expired() {
+                break;
+            }
+            ops = ops.saturating_add(1);
+            if ops >= 64 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+                );
+                ops = 0;
+            }
             if let Some(d) = degs.get_mut(c) {
                 *d = km.col_linear_entries(spec.id).len();
             }
         }
+        if ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+            );
+        }
 
         let mut col_guard: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
         let mut best_hub_deg = vec![0_usize; ncols];
-        let mut scan_ops = ncols;
+        let mut batch_ops = 0_usize;
 
-        for (r_slot, row) in km.linear_rows().iter().enumerate() {
-            let terms = km.linear_terms(r_slot);
-            if terms.len() != 2 {
+        let mut register_guard = |x_col: usize, x_en: i64, u_col: usize, u_en: i64| {
+            let u_deg = degs.get(u_col).copied().unwrap_or(0);
+            if u_deg > best_hub_deg.get(x_col).copied().unwrap_or(0)
+                && let Some(bd) = best_hub_deg.get_mut(x_col)
+                && let Some(slot) = col_guard.get_mut(x_col)
+            {
+                *bd = u_deg;
+                *slot = Some((x_en, u_col, u_en));
+            }
+        };
+
+        for (idx, clq) in st.cliques.records().iter().enumerate() {
+            if (idx & 63) == 0 && clock.is_frame_expired() {
+                break;
+            }
+            batch_ops = batch_ops.saturating_add(1);
+            if batch_ops >= 64 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                batch_ops = 0;
+            }
+            if clq.members.len() != 2 {
                 continue;
             }
-            scan_ops = scan_ops.saturating_add(2);
-            if let Some((x_col, x_en, u_col, u_en)) =
-                extract_binary_vub_guard(cols, terms, row.range, &degs)
-            {
-                let u_deg = degs.get(u_col).copied().unwrap_or(0);
-                if u_deg > best_hub_deg.get(x_col).copied().unwrap_or(0)
-                    && let Some(bd) = best_hub_deg.get_mut(x_col)
-                    && let Some(slot) = col_guard.get_mut(x_col)
-                {
-                    *bd = u_deg;
-                    *slot = Some((x_en, u_col, u_en));
-                }
+            let (Some(m0), Some(m1)) = (clq.members.first(), clq.members.get(1)) else {
+                continue;
+            };
+            let c0 = m0.column.slot();
+            let c1 = m1.column.slot();
+            let d0 = degs.get(c0).copied().unwrap_or(0);
+            let d1 = degs.get(c1).copied().unwrap_or(0);
+            let pol_val = |pol: structure::BinaryPolarity| match pol {
+                structure::BinaryPolarity::Zero => 0_i64,
+                structure::BinaryPolarity::One => 1_i64,
+            };
+            if d1 > d0 {
+                register_guard(c0, pol_val(m0.polarity), c1, pol_val(m1.polarity.negated()));
+            } else if d0 > d1 {
+                register_guard(c1, pol_val(m1.polarity), c0, pol_val(m0.polarity.negated()));
             }
+        }
+
+        for (idx, edge) in st.implications.edges().iter().enumerate() {
+            if (idx & 63) == 0 && clock.is_frame_expired() {
+                break;
+            }
+            batch_ops = batch_ops.saturating_add(1);
+            if batch_ops >= 64 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                batch_ops = 0;
+            }
+            let x_col = edge.trigger.column.slot();
+            let u_col = edge.implied.column.slot();
+            if x_col == u_col
+                || !cols.get(x_col).is_some_and(|s| s.binary)
+                || !cols.get(u_col).is_some_and(|s| s.binary)
+            {
+                continue;
+            }
+            let dx = degs.get(x_col).copied().unwrap_or(0);
+            let du = degs.get(u_col).copied().unwrap_or(0);
+            if du <= dx {
+                continue;
+            }
+            let x_en = match (edge.trigger.side, edge.trigger.value) {
+                (domain::Side::Lower, 1) => 1_i64,
+                (domain::Side::Upper, 0) => 0_i64,
+                _ => continue,
+            };
+            let u_en = match (edge.implied.side, edge.implied.value) {
+                (domain::Side::Lower, 1) => 1_i64,
+                (domain::Side::Upper, 0) => 0_i64,
+                _ => continue,
+            };
+            register_guard(x_col, x_en, u_col, u_en);
+        }
+        if batch_ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            batch_ops = 0;
         }
 
         let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
         let mut hub_rows: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+        let mut row_to_tracked = vec![usize::MAX; km.num_linear()];
         let mut num_tracked = 0_usize;
 
-        for (r_slot, row) in km.linear_rows().iter().enumerate() {
-            let (lo_r, _) = row.range.bounds();
-            if !lo_r.is_some_and(|l| l > 0) {
-                continue;
+        for (x_col, guard_opt) in col_guard.iter().enumerate() {
+            if clock.is_frame_expired() {
+                break;
             }
-            let terms = km.linear_terms(r_slot);
-            scan_ops = scan_ops.saturating_add(terms.len());
-            let mut tracked_idx: Option<usize> = None;
-            for term in terms {
-                let x_col = term.column.slot();
-                let Some((x_en, u_col, u_en)) = col_guard.get(x_col).copied().flatten() else {
+            let Some((x_en, u_col, u_en)) = *guard_opt else {
+                continue;
+            };
+            let Some(x_spec) = cols.get(x_col) else {
+                continue;
+            };
+            let entries = km.col_linear_entries(x_spec.id);
+            batch_ops = batch_ops.saturating_add(entries.len().max(1));
+            for entry in entries {
+                let pushes_up = (entry.coeff > 0 && x_en == 1) || (entry.coeff < 0 && x_en == 0);
+                if !pushes_up {
+                    continue;
+                }
+                let Some(row) = km.linear_rows().get(entry.row_slot) else {
                     continue;
                 };
-                let pushes_up = (term.coeff > 0 && x_en == 1) || (term.coeff < 0 && x_en == 0);
-                if !pushes_up {
+                let (lo_r, _) = row.range.bounds();
+                if !lo_r.is_some_and(|l| l > 0) {
                     continue;
                 }
                 let existing = hub_enable_val.get(u_col).copied().flatten();
@@ -970,21 +1483,56 @@ impl GuardCoverTracker {
                 {
                     *slot = Some(u_en);
                 }
-                let tr = *tracked_idx.get_or_insert_with(|| {
-                    let id = num_tracked;
-                    num_tracked = num_tracked.saturating_add(1);
-                    id
-                });
+                let tr = match row_to_tracked.get_mut(entry.row_slot) {
+                    Some(slot) if *slot != usize::MAX => *slot,
+                    Some(slot) => {
+                        let id = num_tracked;
+                        num_tracked = num_tracked.saturating_add(1);
+                        *slot = id;
+                        id
+                    }
+                    None => continue,
+                };
                 if let Some(list) = hub_rows.get_mut(u_col) {
                     list.push(tr);
                 }
             }
+            if batch_ops >= 64 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                batch_ops = 0;
+            }
+        }
+        if batch_ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            batch_ops = 0;
         }
 
         let mut hub_cols = Vec::new();
         for (u, list) in hub_rows.iter_mut().enumerate() {
-            list.sort_unstable();
-            list.dedup();
+            if clock.is_frame_expired() {
+                list.clear();
+                if let Some(ev) = hub_enable_val.get_mut(u) {
+                    *ev = None;
+                }
+                continue;
+            }
+            let list_len = list.len();
+            if list_len > 1 {
+                let lg = usize::try_from(usize::BITS.saturating_sub(list_len.leading_zeros()))
+                    .unwrap_or(1)
+                    .max(1);
+                batch_ops = batch_ops.saturating_add(list_len.saturating_mul(lg));
+                list.sort_unstable();
+                list.dedup();
+            } else {
+                batch_ops = batch_ops.saturating_add(1);
+            }
             if list.len() < 2 {
                 list.clear();
                 if let Some(ev) = hub_enable_val.get_mut(u) {
@@ -992,14 +1540,22 @@ impl GuardCoverTracker {
                 }
             } else {
                 hub_cols.push(u);
-                scan_ops = scan_ops.saturating_add(list.len());
+                batch_ops = batch_ops.saturating_add(list.len());
+            }
+            if batch_ops >= 64 {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                batch_ops = 0;
             }
         }
-
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
-        );
+        if batch_ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(batch_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
 
         Self {
             hub_enable_val,
@@ -1178,50 +1734,295 @@ impl GuardCoverTracker {
     }
 }
 
-fn extract_binary_vub_guard(
-    cols: &[model::ColumnSpec],
-    terms: &[model::CsrTerm],
-    range: domain::Range,
-    degs: &[usize],
-) -> Option<(usize, i64, usize, i64)> {
-    let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
-        return None;
-    };
-    let c0 = t0.column.slot();
-    let c1 = t1.column.slot();
-    if c0 == c1
-        || !cols.get(c0).is_some_and(|s| s.binary)
-        || !cols.get(c1).is_some_and(|s| s.binary)
-    {
-        return None;
+fn compute_order_budget_cap(
+    order_rem: Option<u64>,
+    per_order_cap: u64,
+    order_idx: usize,
+    remaining_orders: u64,
+) -> u64 {
+    order_rem.map_or(per_order_cap, |rem| {
+        let slice = if order_idx == 0 && remaining_orders > 1 {
+            (rem.saturating_mul(2) / 5).max(1)
+        } else {
+            (rem / remaining_orders.max(1)).max(1)
+        };
+        per_order_cap.min(slice).max(1)
+    })
+}
+
+fn evaluate_five_box_corners(
+    km: &model::Model,
+    st: &structure::Structure,
+    obj_coeffs: &[i64],
+    boxes: &[trail::ColBox],
+    frame: &mut clock::ClockFrame<'_>,
+) -> Vec<i64> {
+    let ncols = km.num_cols();
+    let mut corner_lower = Vec::with_capacity(ncols);
+    let mut corner_upper = Vec::with_capacity(ncols);
+    let mut corner_mid = Vec::with_capacity(ncols);
+    let corner_obj_min = seed_vals_from_boxes(km, st, obj_coeffs, boxes);
+    let mut corner_obj_max = Vec::with_capacity(ncols);
+
+    let mut col_ops = 0_usize;
+    for (c, spec) in km.columns().iter().enumerate() {
+        if (c & 63) == 0 && frame.is_expired() {
+            return corner_obj_min;
+        }
+        col_ops = col_ops.saturating_add(1);
+        if col_ops >= 64 {
+            frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(col_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            col_ops = 0;
+        }
+        let Some(cbox) = boxes.get(c) else {
+            corner_lower.push(0);
+            corner_upper.push(0);
+            corner_mid.push(0);
+            corner_obj_max.push(0);
+            continue;
+        };
+        let zero_clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, 0);
+        let lo_val = cbox.lower.finite().unwrap_or(zero_clamped);
+        let hi_val = cbox.upper.finite().unwrap_or(zero_clamped);
+        let mid_val = match (cbox.lower.finite(), cbox.upper.finite()) {
+            (Some(lo), Some(hi)) => lo.saturating_add(hi.saturating_sub(lo) / 2),
+            _ => zero_clamped,
+        };
+        let obj_c = obj_coeffs.get(c).copied().unwrap_or(0);
+        let locks = st.locks.get(spec.id);
+        let obj_max_val = if obj_c > 0 || (obj_c == 0 && locks.down < locks.up) {
+            hi_val
+        } else if obj_c < 0 || locks.up < locks.down {
+            lo_val
+        } else {
+            zero_clamped
+        };
+        corner_lower.push(lo_val);
+        corner_upper.push(hi_val);
+        corner_mid.push(mid_val);
+        corner_obj_max.push(obj_max_val);
     }
-    let (lo, hi) = range.bounds();
-    let in_range =
-        |v: i128| lo.is_none_or(|l| v >= i128::from(l)) && hi.is_none_or(|h| v <= i128::from(h));
+    if col_ops > 0 {
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(col_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
 
-    let d0 = degs.get(c0).copied().unwrap_or(0);
-    let d1 = degs.get(c1).copied().unwrap_or(0);
-    let (x_col, ax, u_col, au) = if d1 > d0 {
-        (c0, i128::from(t0.coeff), c1, i128::from(t1.coeff))
-    } else if d0 > d1 {
-        (c1, i128::from(t1.coeff), c0, i128::from(t0.coeff))
-    } else {
-        return None;
-    };
+    let mut unique: Vec<Vec<i64>> = Vec::with_capacity(5);
+    for cand in [
+        corner_obj_min,
+        corner_lower,
+        corner_upper,
+        corner_mid,
+        corner_obj_max,
+    ] {
+        if !unique.contains(&cand) {
+            unique.push(cand);
+        }
+    }
+    if unique.len() <= 1 || frame.is_expired() {
+        return unique.into_iter().next().unwrap_or_default();
+    }
 
-    for u_off in [0_i64, 1_i64] {
-        let u_on = 1 - u_off;
-        let off_v0 = in_range(au * i128::from(u_off));
-        let off_v1 = in_range(ax + au * i128::from(u_off));
-        let on_v0 = in_range(au * i128::from(u_on));
-        let on_v1 = in_range(ax + au * i128::from(u_on));
-        if on_v0 && on_v1 && off_v0 != off_v1 {
-            let x_enable = if off_v0 { 1 } else { 0 };
-            return Some((x_col, x_enable, u_col, u_on));
+    let k = unique.len();
+    let cols = km.columns();
+    let mut unwidened_viols = vec![0_usize; k];
+    let mut widened_viols = vec![0_usize; k];
+    let has_cont = verify::has_continuous_columns(km);
+    let mut scanned_ops = 0_usize;
+
+    for (r, row) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            break;
+        }
+        let terms = km.linear_terms(r);
+        scanned_ops = scanned_ops.saturating_add(terms.len().max(1));
+        let mut acts = [0_i128; 5];
+        let mut ovf = [false; 5];
+        let mut int_acts = [0_i128; 5];
+        let mut int_ovf = [false; 5];
+        let mut cont_min: Option<i128> = Some(0);
+        let mut cont_max: Option<i128> = Some(0);
+
+        for term in terms {
+            if term.coeff == 0 {
+                continue;
+            }
+            let slot = term.column.slot();
+            let Some(spec) = cols.get(slot) else {
+                continue;
+            };
+            let c = i128::from(term.coeff);
+            let is_int = !has_cont || spec.integrality == problem::column::Integrality::Integer;
+            for idx in 0..k {
+                let v = unique
+                    .get(idx)
+                    .and_then(|vec| vec.get(slot))
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(a_ref) = acts.get_mut(idx)
+                    && let Some(o_ref) = ovf.get_mut(idx)
+                    && !*o_ref
+                {
+                    if let Some(prod) = c.checked_mul(i128::from(v))
+                        && let Some(next) = a_ref.checked_add(prod)
+                    {
+                        *a_ref = next;
+                    } else {
+                        *o_ref = true;
+                    }
+                }
+                if is_int
+                    && let Some(ia_ref) = int_acts.get_mut(idx)
+                    && let Some(io_ref) = int_ovf.get_mut(idx)
+                    && !*io_ref
+                {
+                    if let Some(prod) = c.checked_mul(i128::from(v))
+                        && let Some(next) = ia_ref.checked_add(prod)
+                    {
+                        *ia_ref = next;
+                    } else {
+                        *io_ref = true;
+                    }
+                }
+            }
+            if !is_int {
+                let ep = |b: domain::Endpoint| match b {
+                    domain::Endpoint::Finite(v) => c.checked_mul(i128::from(v)),
+                    domain::Endpoint::Free => None,
+                };
+                let (t_lo, t_hi) = if c > 0 {
+                    (ep(spec.lower), ep(spec.upper))
+                } else {
+                    (ep(spec.upper), ep(spec.lower))
+                };
+                cont_min = match (cont_min, t_lo) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+                cont_max = match (cont_max, t_hi) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+            }
+        }
+
+        let (lo, hi) = row.range.bounds();
+        let exact_range = (lo.map(i128::from), hi.map(i128::from));
+        let widened_lo = match (lo, cont_max) {
+            (Some(l), Some(cm)) => Some(i128::from(l).saturating_sub(cm)),
+            _ => None,
+        };
+        let widened_hi = match (hi, cont_min) {
+            (Some(h), Some(cm)) => Some(i128::from(h).saturating_sub(cm)),
+            _ => None,
+        };
+        for idx in 0..k {
+            let is_ovf = ovf.get(idx).copied().unwrap_or(true);
+            let act = acts.get(idx).copied().unwrap_or(0);
+            if (is_ovf || row_eval::range_exact_violation_i128(exact_range, act) > 0)
+                && let Some(vc) = unwidened_viols.get_mut(idx)
+            {
+                *vc = vc.saturating_add(1);
+            }
+            if has_cont {
+                let is_iovf = int_ovf.get(idx).copied().unwrap_or(true);
+                let iact = int_acts.get(idx).copied().unwrap_or(0);
+                if (is_iovf
+                    || row_eval::range_exact_violation_i128((widened_lo, widened_hi), iact) > 0)
+                    && let Some(vc) = widened_viols.get_mut(idx)
+                {
+                    *vc = vc.saturating_add(1);
+                }
+            }
+        }
+        if scanned_ops >= 256 {
+            frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            scanned_ops = 0;
         }
     }
 
-    None
+    for (card_slot, card) in km.cardinalities().iter().enumerate() {
+        if frame.is_expired() {
+            break;
+        }
+        let members = km.cardinality_columns(card_slot);
+        scanned_ops = scanned_ops.saturating_add(members.len().max(1));
+        if scanned_ops >= 256 {
+            frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            scanned_ops = 0;
+        }
+        let mut ones = [0_i128; 5];
+        for cid in members {
+            let slot = cid.slot();
+            for idx in 0..k {
+                let v = unique
+                    .get(idx)
+                    .and_then(|vec| vec.get(slot))
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(o_ref) = ones.get_mut(idx) {
+                    *o_ref = o_ref.saturating_add(i128::from(v));
+                }
+            }
+        }
+        let rhs = i128::from(card.rhs);
+        for idx in 0..k {
+            let sum = ones.get(idx).copied().unwrap_or(0);
+            let broken = match card.sense {
+                problem::constraint::CardinalitySense::AtMost => sum > rhs,
+                problem::constraint::CardinalitySense::AtLeast => sum < rhs,
+                problem::constraint::CardinalitySense::Equal => sum != rhs,
+            };
+            if broken {
+                if let Some(vc) = unwidened_viols.get_mut(idx) {
+                    *vc = vc.saturating_add(1);
+                }
+                if has_cont && let Some(vc) = widened_viols.get_mut(idx) {
+                    *vc = vc.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(scanned_ops.div_ceil(8).max(1)).unwrap_or(1),
+    );
+
+    let mut best_idx = 0_usize;
+    let mut best_key: Option<(usize, usize, i128, usize)> = None;
+    for (idx, vals) in unique.iter().enumerate() {
+        let uv = unwidened_viols.get(idx).copied().unwrap_or(usize::MAX);
+        let wv = if has_cont {
+            widened_viols.get(idx).copied().unwrap_or(usize::MAX)
+        } else {
+            uv
+        };
+        let obj: i128 = obj_coeffs
+            .iter()
+            .zip(vals.iter())
+            .fold(0_i128, |acc, (&c, &v)| {
+                acc.saturating_add(i128::from(c).saturating_mul(i128::from(v)))
+            });
+        let key = (uv.min(wv), uv, obj, idx);
+        if best_key.is_none_or(|bk| key < bk) {
+            best_key = Some(key);
+            best_idx = idx;
+        }
+    }
+
+    unique.swap_remove(best_idx)
 }
 
 fn seed_vals_from_boxes(
@@ -1530,5 +2331,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lock_fixing_reserves_completion_budget_on_mixed_integer_model() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cov");
+        b.add_linear(
+            [(x0, 2_i64), (x1, 1_i64), (z, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("epi");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let budget = clock::DetClock::work_units_to_sub_ticks(24_576);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(budget));
+        let out = super::run_lock_fixing_in_frame(
+            &km,
+            None,
+            &policy::LpBridgePolicy::default(),
+            Some(budget),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(
+            matches!(out, super::LockFixingOutcome::Candidate(_)),
+            "lock_fixing with frame budget reserve must complete continuous columns: got {out:?}"
+        );
+    }
+
+    #[test]
+    fn order_configs_pin_per_order_backtrack_limits() {
+        let limits: Vec<usize> = super::ORDER_CONFIGS
+            .iter()
+            .map(|c| c.max_backtracks)
+            .collect();
+        assert_eq!(limits, vec![8, 8, 10, 10, 12]);
+    }
+
+    #[test]
+    fn five_corner_unwidened_sweep_and_order0_forty_percent_budget_work() {
+        let rem = 10_000_u64;
+        let big_cap = 100_000_u64;
+        assert_eq!(
+            super::compute_order_budget_cap(Some(rem), big_cap, 0, 5),
+            4_000
+        );
+        assert_eq!(
+            super::compute_order_budget_cap(Some(rem), big_cap, 1, 4),
+            2_500
+        );
+
+        // Two-variable bounded integer model where midpoint (5, 5) is immediately feasible
+        // (lower=(0,0), upper=(10,10) both violate x0 + x1 == 10 or x0 - x1 == 0? No:
+        // x0 + x1 == 10, x0 <= 6, x1 <= 6, min 0: obj-min=(0,0), lower=(0,0), upper=(6,6),
+        // midpoint=(3,3) -> exact sweep repairs (3,3) to feasible (4,6)/(5,5)!).
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_integer(0, 6).expect("x0");
+        let x1 = b.add_integer(0, 6).expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::eq(10_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("eq10");
+        b.add_linear(
+            [(x0, 1_i64), (x1, -1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("diff_le");
+        b.add_linear(
+            [(x1, 1_i64), (x0, -1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("diff_ge");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let out = super::run_lock_fixing(
+            &km,
+            None,
+            &policy::LpBridgePolicy::default(),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(matches!(out, super::LockFixingOutcome::Candidate(_)));
     }
 }

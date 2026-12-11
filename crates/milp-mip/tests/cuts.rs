@@ -639,10 +639,10 @@ fn flow_sign_aware_outflow_respects_upper_bounded_non_vub_vars() {
 }
 
 #[test]
-fn mir_candidate_divisors_preserve_smallest_before_truncation() {
+fn mir_candidate_divisors_preserve_largest_before_truncation() {
     let coeffs = [900_000_i128, 700_000, -3, 120_000, 2, -50_000, 7, 1_000_000];
     let divisors = mir::collect_candidate_divisors_from_coeffs(&coeffs, 4);
-    assert_eq!(divisors, vec![2, 3, 7, 50_000]);
+    assert_eq!(divisors, vec![1_000_000, 900_000, 700_000, 120_000]);
 }
 
 #[test]

@@ -758,6 +758,63 @@ impl Touched {
     }
 }
 
+/// Scalar work deltas extracted per pivot for [`milp_core::clock::DetClock`] metering without
+/// allocating or absorbing observational histograms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClockWorkDeltas {
+    pub(crate) factor: u64,
+    pub(crate) eliminated: u64,
+    pub(crate) replaced: u64,
+    pub(crate) chuzc: u64,
+    pub(crate) dse_update: u64,
+    pub(crate) primal_update: u64,
+    pub(crate) dual_update: u64,
+    pub(crate) refresh: u64,
+    pub(crate) devex: u64,
+}
+
+impl ClockWorkDeltas {
+    pub(crate) fn absorb(&mut self, other: ClockWorkDeltas) {
+        self.factor = self.factor.saturating_add(other.factor);
+        self.eliminated = self.eliminated.saturating_add(other.eliminated);
+        self.replaced = self.replaced.saturating_add(other.replaced);
+        self.chuzc = self.chuzc.saturating_add(other.chuzc);
+        self.dse_update = self.dse_update.saturating_add(other.dse_update);
+        self.primal_update = self.primal_update.saturating_add(other.primal_update);
+        self.dual_update = self.dual_update.saturating_add(other.dual_update);
+        self.refresh = self.refresh.saturating_add(other.refresh);
+        self.devex = self.devex.saturating_add(other.devex);
+    }
+
+    pub(crate) fn factor_ops(&self) -> u64 {
+        self.factor
+            .saturating_add(self.eliminated)
+            .saturating_add(self.replaced)
+    }
+
+    pub(crate) fn update_ops(&self) -> u64 {
+        self.chuzc
+            .saturating_add(self.dse_update)
+            .saturating_add(self.primal_update)
+            .saturating_add(self.dual_update)
+            .saturating_add(self.refresh)
+            .saturating_add(self.devex)
+    }
+
+    pub(crate) fn apply_to_diagnostics(&self, diagnostics: &mut counter_diag::Diagnostics) {
+        let add = |total: &mut u64, part: u64| *total = total.saturating_add(part);
+        add(&mut diagnostics.algebra.factor, self.factor);
+        add(&mut diagnostics.algebra.eliminated, self.eliminated);
+        add(&mut diagnostics.algebra.replaced, self.replaced);
+        add(&mut diagnostics.algebra.chuzc, self.chuzc);
+        add(&mut diagnostics.pricing.dse_update, self.dse_update);
+        add(&mut diagnostics.algebra.primal_update, self.primal_update);
+        add(&mut diagnostics.algebra.dual_update, self.dual_update);
+        add(&mut diagnostics.pricing.refresh, self.refresh);
+        add(&mut diagnostics.devex.devex, self.devex);
+    }
+}
+
 // Preserves the canonical printed order and layout across root and snapshot digests.
 impl fmt::Debug for Touched {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

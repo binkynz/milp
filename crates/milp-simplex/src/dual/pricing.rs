@@ -181,6 +181,10 @@ impl Pricing {
         self.selection.take_examined()
     }
 
+    pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
+        self.weights.take_clock_work_deltas()
+    }
+
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.selection.drain_into(diagnostics);
         self.weights.drain_into(diagnostics);
@@ -3015,6 +3019,14 @@ pub(crate) mod tally {
 
         pub(crate) fn recalled(&mut self) {
             self.devex.recalls = self.devex.recalls.saturating_add(1);
+        }
+
+        pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
+            (
+                std::mem::take(&mut self.dse.updated),
+                std::mem::take(&mut self.leaving.refresh),
+                std::mem::take(&mut self.devex.reads),
+            )
         }
 
         pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {

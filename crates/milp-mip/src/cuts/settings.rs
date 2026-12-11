@@ -68,6 +68,12 @@ impl FamilyMask {
         Self(bits & Self::ALL.0)
     }
 
+    /// Returns a copy with `slot` enabled cleanly.
+    #[must_use]
+    pub const fn with(self, slot: cut::SeparatorSlot) -> Self {
+        Self(self.0 | (1_u32 << slot.bit()))
+    }
+
     /// Returns a copy with `slot` disabled cleanly.
     #[must_use]
     pub const fn without(self, slot: cut::SeparatorSlot) -> Self {
@@ -127,10 +133,10 @@ impl Default for KnapsackSettings {
         Self {
             bound_substitution: policy::Switch::On,
             fix_tol: TolerancePpm::new(10),
-            min_efficacy: value::Value::ratio(1, 10_000).unwrap_or(value::Value::ZERO),
-            max_f1: PositiveCount::new(12),
-            max_dp_cover: PositiveCount::new(32),
-            max_dp_rhs: PositiveCount::new(64),
+            min_efficacy: value::Value::ratio(1, 1_000_000).unwrap_or(value::Value::ZERO),
+            max_f1: PositiveCount::new(24),
+            max_dp_cover: PositiveCount::new(64),
+            max_dp_rhs: PositiveCount::new(256),
         }
     }
 }
@@ -174,9 +180,28 @@ pub struct FlowSettings {
 impl Default for FlowSettings {
     fn default() -> Self {
         Self {
-            max_base_len: PositiveCount::new(512),
+            max_base_len: PositiveCount::new(256),
             fractional_tol: TolerancePpm::new(10),
             min_efficacy: value::Value::ratio(1, 10_000).unwrap_or(value::Value::ZERO),
+            max_dynamism: 1_000_000,
+        }
+    }
+}
+
+/// Strong Chvátal-Gomory cut separation parameters.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrongCgSettings {
+    /// Minimum cut efficacy threshold.
+    pub min_efficacy: value::Value,
+    /// Maximum coefficient dynamism ratio admitted.
+    pub max_dynamism: u64,
+}
+
+impl Default for StrongCgSettings {
+    fn default() -> Self {
+        Self {
+            min_efficacy: value::Value::ratio(1, 100).unwrap_or(value::Value::ZERO),
             max_dynamism: 1_000_000,
         }
     }
@@ -199,7 +224,7 @@ pub struct StructuralCutSettings {
 impl Default for StructuralCutSettings {
     fn default() -> Self {
         Self {
-            min_violation: value::Value::ratio(1, 1_000).unwrap_or(value::Value::ZERO),
+            min_violation: value::Value::ratio(1, 10_000).unwrap_or(value::Value::ZERO),
             min_efficacy: value::Value::ratio(1, 10_000).unwrap_or(value::Value::ZERO),
             max_base_len: PositiveCount::new(512),
             zerohalf_max_rows: PositiveCount::new(256),
@@ -239,12 +264,12 @@ impl Default for GomorySettings {
             scope: GomoryScope::Node,
             away: TolerancePpm::new(10_000),
             away_rhs: TolerancePpm::new(10_000),
-            min_weight: TolerancePpm::new(1),
-            candidates: PositiveCount::new(100),
+            min_weight: TolerancePpm::new(100),
+            candidates: PositiveCount::new(48),
             multiplier_bits: 20,
-            weight_range: 100_000_000,
+            weight_range: 10_000,
             min_efficacy: value::Value::ratio(1, 1_000_000).unwrap_or(value::Value::ZERO),
-            max_support: PositiveCount::new(512),
+            max_support: PositiveCount::new(1_000),
             max_range: 1_000_000,
         }
     }
@@ -298,6 +323,8 @@ pub struct CutSettings {
     pub mir: MirSettings,
     /// Generalized flow cover configuration.
     pub flow: FlowSettings,
+    /// Strong Chvátal-Gomory configuration.
+    pub strong_cg: StrongCgSettings,
     /// Clique, zero-half, strong-CG, and implied bound configuration.
     pub structural: StructuralCutSettings,
     /// Gomory tableau cut configuration.
@@ -323,6 +350,7 @@ impl CutSettings {
             knapsack: KnapsackSettings::default(),
             mir: MirSettings::default(),
             flow: FlowSettings::default(),
+            strong_cg: StrongCgSettings::default(),
             structural: StructuralCutSettings::default(),
             gomory: GomorySettings::default(),
             cglp: CglpSettings::default(),
@@ -337,7 +365,7 @@ impl CutSettings {
             policy::CutStrategy::Aggressive => {
                 settings.gomory.candidates = PositiveCount::new(128);
                 settings.cglp.max_disjunctions = PositiveCount::new(16);
-                settings.knapsack.max_dp_cover = PositiveCount::new(48);
+                settings.knapsack.max_dp_cover = PositiveCount::new(384);
             }
         }
 

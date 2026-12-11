@@ -18,12 +18,17 @@ use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
-use super::{cover, disjunctive, record, working};
+use super::{cover, disjunctive, math, record, working};
 use crate::kernel;
+
+const MIN_WARMUP_PROBES: u64 = 24;
+const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
+const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCandidateKey {
     ind_impact_inv: usize,
+    big_m_impact_inv: usize,
     total_impact_inv: usize,
     card_count_inv: usize,
     col_slot: u32,
@@ -43,17 +48,26 @@ pub fn run(
         return Ok(false);
     }
 
+    let eff_nnz = math::effective_presolve_nnz(ws.total_live_nnz());
+    let slice_cap_sub = clock::DetClock::work_units_to_sub_ticks(eff_nnz.saturating_mul(2))
+        .max(clock::DetClock::work_units_to_sub_ticks(2_048));
+    let cover_cap_sub = clock::DetClock::work_units_to_sub_ticks(eff_nnz.saturating_mul(2))
+        .max(clock::DetClock::work_units_to_sub_ticks(1_024));
+    let total_probe_sub = slice_cap_sub
+        .saturating_mul(2)
+        .saturating_add(cover_cap_sub)
+        .saturating_add(clock::DetClock::work_units_to_sub_ticks(eff_nnz));
+    let mut probe_frame = clock.push_frame_sub_ticks(total_probe_sub);
+    let clock = probe_frame.clock_mut();
     let mut engine = disjunctive::SparseBranchEngine::new(ws, clock);
 
     // Rank all unfixed binary columns deterministically, partitioning explicit indicator
-    // triggers (`ind_impact > 0`) before general high-impact candidates so conditional
+    // triggers and linear big-M switches before general high-impact candidates so conditional
     // mode switches trigger refutations before large global cover enumeration.
-    let (ind_triggers, rest_candidates) = rank_binary_probe_candidates(ws);
+    let (ind_triggers, rest_candidates) =
+        rank_binary_probe_candidates_metered(ws, cancel, Some(clock));
     let root_val = kernel::structure::global_validity();
-    let eff_nnz = effective_probing_nnz(ws.total_live_nnz());
-    let probe_yield_base = eff_nnz.saturating_mul(1_536).max(4_194_304);
-    let slice_cap_sub = eff_nnz.saturating_mul(3_072).max(8_388_608);
-    let cond_cover_base = eff_nnz.saturating_mul(2_048).max(8_388_608);
+    let cond_cover_base = eff_nnz.saturating_mul(2_048).max(4_194_304);
     let mut loop_state = ProbeLoopState {
         cond_cover_base,
         cond_cover_rem: cond_cover_base,
@@ -63,7 +77,6 @@ pub fn run(
     let slice_opts = ProbeLoopOpts {
         acceptance,
         root_val,
-        probe_yield_base,
         cancel,
     };
 
@@ -78,6 +91,7 @@ pub fn run(
             &mut loop_state,
             slice_frame.clock_mut(),
         )?;
+        let _ = slice_frame.finish();
     }
     if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
         return Ok(loop_state.progress);
@@ -86,34 +100,16 @@ pub fn run(
     // Generalized conditional cardinality covering refutations (sum y_s <= K, K >= 1).
     let groups = cover::extract_covering_groups(ws);
     if !groups.is_empty() {
-        let mut fruitless_chunks = 0_usize;
-        let mut any_cover_progress = false;
-        {
-            let mut cover_frame = clock.push_frame_sub_ticks(slice_cap_sub);
-            let c_clk = cover_frame.clock_mut();
-            for chunk in groups.chunks(16) {
-                if clock::CancelToken::any_cancelled(cancel) || c_clk.is_frame_expired() {
-                    break;
-                }
-                let chunk_progress = cover::run_cardinality_covering_refutations(
-                    ws,
-                    &mut engine,
-                    implications,
-                    chunk,
-                    cancel,
-                    c_clk,
-                )?;
-                if chunk_progress {
-                    any_cover_progress = true;
-                    fruitless_chunks = 0;
-                } else {
-                    fruitless_chunks = fruitless_chunks.saturating_add(1);
-                    if fruitless_chunks >= 3 {
-                        break;
-                    }
-                }
-            }
-        }
+        let mut cover_frame = clock.push_frame_sub_ticks(cover_cap_sub);
+        let any_cover_progress = cover::run_cardinality_covering_refutations(
+            ws,
+            &mut engine,
+            implications,
+            &groups,
+            cancel,
+            cover_frame.clock_mut(),
+        )?;
+        let _ = cover_frame.finish();
         if any_cover_progress {
             loop_state.progress = true;
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -137,6 +133,7 @@ pub fn run(
             &mut loop_state,
             slice_frame.clock_mut(),
         )?;
+        let _ = slice_frame.finish();
     }
 
     Ok(loop_state.progress)
@@ -146,7 +143,6 @@ pub fn run(
 struct ProbeLoopOpts<'a> {
     acceptance: space::Acceptance,
     root_val: milp_core::space::validity::Validity,
-    probe_yield_base: u64,
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -155,37 +151,6 @@ struct ProbeLoopState {
     cond_cover_rem: u64,
     cond_cover_fruitless_streak: u32,
     progress: bool,
-}
-
-fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut lo = 1_u64;
-    let mut hi = n.min(1_u64 << 32);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
-        if mid.saturating_mul(mid) <= n {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-
-    lo
-}
-
-fn effective_probing_nnz(live_nnz: usize) -> u64 {
-    const SATURATION_NNZ: u64 = 24_576;
-    const SUBLINEAR_SLOPE: u64 = 64;
-
-    let nnz = u64::try_from(live_nnz.max(1)).unwrap_or(1);
-    if nnz <= SATURATION_NNZ {
-        return nnz;
-    }
-    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
-
-    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
 }
 
 fn probe_candidate_slice(
@@ -198,15 +163,21 @@ fn probe_candidate_slice(
     clock: &mut clock::DetClock,
 ) -> Result<(), record::Contradiction> {
     let cancel = opts.cancel;
-    let mut last_yield_sub = clock.spent_sub_ticks();
-    let mut probes_since_yield = 0_u64;
+    let slice_start_sub = clock.spent_sub_ticks();
+    let mut slice_probes = 0_u64;
+    let mut slice_reductions = 0_u64;
 
     for &col_slot in candidates {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(());
         }
-        if probes_since_yield >= 16
-            && clock.spent_sub_ticks().saturating_sub(last_yield_sub) >= opts.probe_yield_base
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(
+            clock.spent_sub_ticks().saturating_sub(slice_start_sub),
+        );
+        if slice_probes >= MIN_WARMUP_PROBES
+            && spent_wu >= MIN_WARMUP_WORK_UNITS
+            && slice_reductions.saturating_mul(1_000)
+                < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
         {
             break;
         }
@@ -214,7 +185,7 @@ fn probe_candidate_slice(
             continue;
         }
         ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
-        probes_since_yield = probes_since_yield.saturating_add(1);
+        slice_probes = slice_probes.saturating_add(1);
 
         let mut out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
         maybe_refute_branch(
@@ -262,10 +233,16 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Infeasible { witness },
                 disjunctive::BranchOutcome::Feasible { changes },
             ) => {
+                let prev_fixings = ws.counts.probing_fixings;
                 if apply_implied_branch_fixing(ws, col_slot, 1, 0, witness, &changes)? {
+                    let gained = ws
+                        .counts
+                        .probing_fixings
+                        .saturating_sub(prev_fixings)
+                        .max(1);
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
                     state.progress = true;
-                    probes_since_yield = 0;
-                    last_yield_sub = clock.spent_sub_ticks();
                     engine.refresh_base(ws, clock);
                 }
             }
@@ -273,10 +250,16 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Feasible { changes },
                 disjunctive::BranchOutcome::Infeasible { witness },
             ) => {
+                let prev_fixings = ws.counts.probing_fixings;
                 if apply_implied_branch_fixing(ws, col_slot, 0, 1, witness, &changes)? {
+                    let gained = ws
+                        .counts
+                        .probing_fixings
+                        .saturating_sub(prev_fixings)
+                        .max(1);
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
                     state.progress = true;
-                    probes_since_yield = 0;
-                    last_yield_sub = clock.spent_sub_ticks();
                     engine.refresh_base(ws, clock);
                 }
             }
@@ -284,13 +267,21 @@ fn probe_candidate_slice(
                 disjunctive::BranchOutcome::Feasible { changes: c0 },
                 disjunctive::BranchOutcome::Feasible { changes: c1 },
             ) => {
-                record_feasible_probe(ws, implications, col_slot, 0, &c0, opts.root_val);
-                record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
+                let _obs_0 =
+                    record_feasible_probe(ws, implications, col_slot, 0, &c0, opts.root_val);
+                let _obs_1 =
+                    record_feasible_probe(ws, implications, col_slot, 1, &c1, opts.root_val);
+                let prev_fixings = ws.counts.probing_fixings;
                 let harvested = harvest_common_and_equiv(ws, col_slot, &c0, &c1, opts.acceptance)?;
                 if harvested {
+                    let gained = ws
+                        .counts
+                        .probing_fixings
+                        .saturating_sub(prev_fixings)
+                        .max(1);
+                    slice_reductions =
+                        slice_reductions.saturating_add(u64::try_from(gained).unwrap_or(1));
                     state.progress = true;
-                    probes_since_yield = 0;
-                    last_yield_sub = clock.spent_sub_ticks();
                     engine.refresh_base(ws, clock);
                 }
             }
@@ -415,14 +406,63 @@ fn apply_implied_branch_fixing(
     Ok(updated)
 }
 
+#[cfg(test)]
 fn rank_binary_probe_candidates(ws: &working::Working) -> (Vec<u32>, Vec<u32>) {
+    rank_binary_probe_candidates_metered(ws, None, None)
+}
+
+fn rank_binary_probe_candidates_metered(
+    ws: &working::Working,
+    cancel: Option<&clock::CancelToken>,
+    mut clock: Option<&mut clock::DetClock>,
+) -> (Vec<u32>, Vec<u32>) {
+    let big_m_scores = detect_linear_big_m_switches(ws, cancel, clock.as_deref_mut());
+    let num_cols = ws.boxes.len();
+    let mut live_row_deg = vec![0_usize; num_cols];
+    for slot in 0..num_cols {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock
+                .as_deref()
+                .is_some_and(clock::DetClock::is_frame_expired)
+        {
+            break;
+        }
+        if let Some(rs) = ws.row_inc.get(slot) {
+            if let Some(clk) = clock.as_deref_mut()
+                && !rs.is_empty()
+            {
+                let wu = u64::try_from(rs.len().div_ceil(8)).unwrap_or(1);
+                clk.record(clock::CounterFamily::Propagation, wu);
+            }
+            let deg = rs
+                .iter()
+                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
+                .count();
+            if let Some(dst) = live_row_deg.get_mut(slot) {
+                *dst = deg;
+            }
+        }
+    }
+
     let mut keyed = Vec::new();
-    for slot in 0..ws.boxes.len() {
+    for slot in 0..num_cols {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock
+                .as_deref()
+                .is_some_and(clock::DetClock::is_frame_expired)
+        {
+            break;
+        }
         let Ok(col_slot) = u32::try_from(slot) else {
             break;
         };
         if !ws.is_binary(col_slot) || ws.eliminated.get(slot).copied().unwrap_or(true) {
             continue;
+        }
+        if let Some(clk) = clock.as_deref_mut()
+            && slot.is_multiple_of(8)
+        {
+            clk.record(clock::CounterFamily::Propagation, 1);
         }
         let mut ind_impact = 0_usize;
         if let Some(ind_list) = ws.ind_lit_inc.get(slot) {
@@ -433,16 +473,14 @@ fn rank_binary_probe_candidates(ws: &working::Working) -> (Vec<u32>, Vec<u32>) {
                 if !ind.live {
                     continue;
                 }
+                if let Some(clk) = clock.as_deref_mut() {
+                    let wu = u64::try_from(ind.terms.len().div_ceil(8).max(1)).unwrap_or(1);
+                    clk.record(clock::CounterFamily::Propagation, wu);
+                }
                 let coupled_deg: usize = ind
                     .terms
                     .iter()
-                    .map(|&(t_col, _)| {
-                        ws.row_inc.get(t_col as usize).map_or(0, |rs| {
-                            rs.iter()
-                                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
-                                .count()
-                        })
-                    })
+                    .map(|&(t_col, _)| live_row_deg.get(t_col as usize).copied().unwrap_or(0))
                     .sum();
                 ind_impact = ind_impact.saturating_add(1).saturating_add(
                     ind.terms
@@ -451,22 +489,20 @@ fn rank_binary_probe_candidates(ws: &working::Working) -> (Vec<u32>, Vec<u32>) {
                 );
             }
         }
+        let big_m_impact = big_m_scores.get(slot).copied().unwrap_or(0);
         let card_cnt = ws.card_inc.get(slot).map_or(0, |v| {
             v.iter()
                 .filter(|&&k| ws.cardinalities.get(k).is_some_and(|c| c.live))
                 .count()
         });
-        let row_cnt = ws.row_inc.get(slot).map_or(0, |v| {
-            v.iter()
-                .filter(|&&r| ws.rows.get(r).is_some_and(|rw| rw.live))
-                .count()
-        });
+        let row_cnt = live_row_deg.get(slot).copied().unwrap_or(0);
         let pay_cnt = ws.ind_pay_inc.get(slot).map_or(0, |v| {
             v.iter()
                 .filter(|&&i| ws.indicators.get(i).is_some_and(|ind| ind.live))
                 .count()
         });
         let total_impact = ind_impact
+            .saturating_add(big_m_impact.saturating_mul(2))
             .saturating_add(card_cnt.saturating_mul(4))
             .saturating_add(row_cnt)
             .saturating_add(pay_cnt.saturating_mul(2));
@@ -476,24 +512,335 @@ fn rank_binary_probe_candidates(ws: &working::Working) -> (Vec<u32>, Vec<u32>) {
 
         keyed.push(ProbeCandidateKey {
             ind_impact_inv: usize::MAX.saturating_sub(ind_impact),
+            big_m_impact_inv: usize::MAX.saturating_sub(big_m_impact),
             total_impact_inv: usize::MAX.saturating_sub(total_impact),
             card_count_inv: usize::MAX.saturating_sub(card_cnt),
             col_slot,
         });
     }
+    if let Some(clk) = clock
+        && !keyed.is_empty()
+    {
+        let wu = u64::try_from(keyed.len().div_ceil(8)).unwrap_or(1);
+        clk.record(clock::CounterFamily::Propagation, wu);
+    }
     keyed.sort_unstable();
     let ind_triggers = keyed
         .iter()
-        .filter(|k| k.ind_impact_inv < usize::MAX)
+        .filter(|k| k.ind_impact_inv < usize::MAX || k.big_m_impact_inv < usize::MAX)
         .map(|k| k.col_slot)
         .collect();
     let rest_candidates = keyed
         .into_iter()
-        .filter(|k| k.ind_impact_inv == usize::MAX)
+        .filter(|k| k.ind_impact_inv == usize::MAX && k.big_m_impact_inv == usize::MAX)
         .map(|k| k.col_slot)
         .collect();
 
     (ind_triggers, rest_candidates)
+}
+
+fn detect_linear_big_m_switches(
+    ws: &working::Working,
+    cancel: Option<&clock::CancelToken>,
+    mut clock: Option<&mut clock::DetClock>,
+) -> Vec<usize> {
+    let mut scores = vec![0_usize; ws.boxes.len()];
+    for row in &ws.rows {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock
+                .as_deref()
+                .is_some_and(clock::DetClock::is_frame_expired)
+        {
+            break;
+        }
+        if !row.live || row.terms.len() < 2 || row.lower.is_some() == row.upper.is_some() {
+            continue;
+        }
+        if let Some(clk) = clock.as_deref_mut() {
+            let wu = u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1);
+            clk.record(clock::CounterFamily::Propagation, wu);
+        }
+        let Some((cand_slot, weight)) = detect_row_big_m_switch(ws, row) else {
+            continue;
+        };
+        if let Ok(idx) = usize::try_from(cand_slot)
+            && let Some(dst) = scores.get_mut(idx)
+        {
+            *dst = dst.saturating_add(weight);
+        }
+    }
+
+    scores
+}
+
+fn detect_row_big_m_switch(
+    ws: &working::Working,
+    row: &working::WorkingRow,
+) -> Option<(u32, usize)> {
+    let mut total_unfixed = 0_usize;
+    let mut all_unit_span = true;
+    let mut has_non_binary = false;
+    let mut top1_bin_slot = 0_u32;
+    let mut top1_bin_abs = 0_u128;
+    let mut second_bin_abs = 0_u128;
+    let mut pos_unit_count = 0_usize;
+    let mut pos_unit_slot = 0_u32;
+    let mut neg_unit_count = 0_usize;
+    let mut neg_unit_slot = 0_u32;
+
+    for &(slot, coeff) in &row.terms {
+        if coeff == 0 {
+            continue;
+        }
+        let idx = usize::try_from(slot).ok()?;
+        let (&b, &o) = (ws.boxes.get(idx)?, ws.opens.get(idx)?);
+        if o.both_bounded() && b.is_fixed() {
+            continue;
+        }
+        if ws.eliminated.get(idx).copied().unwrap_or(true) {
+            return None;
+        }
+        total_unfixed = total_unfixed.saturating_add(1);
+        let is_unit = math::RowMath::is_unit_span_integer(idx, &ws.boxes, &ws.opens, &ws.kinds);
+        if !is_unit {
+            all_unit_span = false;
+        }
+        let is_bin = ws.is_binary(slot);
+        if !is_bin {
+            has_non_binary = true;
+        }
+        let mag = i128::from(coeff).unsigned_abs();
+        if is_bin {
+            if mag > top1_bin_abs {
+                second_bin_abs = top1_bin_abs;
+                top1_bin_abs = mag;
+                top1_bin_slot = slot;
+            } else if mag > second_bin_abs {
+                second_bin_abs = mag;
+            }
+        }
+        if is_unit {
+            if coeff > 0 {
+                pos_unit_count = pos_unit_count.saturating_add(1);
+                pos_unit_slot = slot;
+            } else {
+                neg_unit_count = neg_unit_count.saturating_add(1);
+                neg_unit_slot = slot;
+            }
+        }
+    }
+
+    if total_unfixed < 3 && !(total_unfixed == 2 && has_non_binary) {
+        return None;
+    }
+
+    let unique_opposite_sign = all_unit_span
+        && ((neg_unit_count == 1 && pos_unit_count >= 2 && ws.is_binary(neg_unit_slot))
+            || (pos_unit_count == 1 && neg_unit_count >= 2 && ws.is_binary(pos_unit_slot)));
+    let cand_slot = if top1_bin_abs > second_bin_abs {
+        top1_bin_slot
+    } else if all_unit_span
+        && neg_unit_count == 1
+        && pos_unit_count >= 2
+        && ws.is_binary(neg_unit_slot)
+    {
+        neg_unit_slot
+    } else if all_unit_span
+        && pos_unit_count == 1
+        && neg_unit_count >= 2
+        && ws.is_binary(pos_unit_slot)
+    {
+        pos_unit_slot
+    } else {
+        return None;
+    };
+
+    let (rest_span, cand_coeff, cand_hits) =
+        span_without_candidate(&row.terms, cand_slot, &ws.boxes, &ws.opens)?;
+    if cand_hits != 1 {
+        return None;
+    }
+
+    let span_0 = rest_span;
+    let span_1 = math::Span {
+        least: rest_span.least.checked_add(cand_coeff)?,
+        most: rest_span.most.checked_add(cand_coeff)?,
+        open_least: rest_span.open_least,
+        open_most: rest_span.open_most,
+    };
+    let full_span = math::Span {
+        least: rest_span.least.checked_add(cand_coeff.min(0))?,
+        most: rest_span.most.checked_add(cand_coeff.max(0))?,
+        open_least: rest_span.open_least,
+        open_most: rest_span.open_most,
+    };
+    if full_span.always_satisfied(row.lower, row.upper) {
+        return None;
+    }
+
+    let red_0 = span_0.always_satisfied(row.lower, row.upper);
+    let red_1 = span_1.always_satisfied(row.lower, row.upper);
+    if red_0 == red_1 {
+        return None;
+    }
+
+    let active_val = if red_0 { 1_i128 } else { 0_i128 };
+    let is_switch = has_non_binary
+        || unique_opposite_sign
+        || top1_bin_abs >= second_bin_abs.saturating_mul(2)
+        || (all_unit_span
+            && residual_unit_amo(
+                ws, &row.terms, cand_slot, cand_coeff, active_val, row.lower, row.upper,
+            ));
+    if !is_switch {
+        return None;
+    }
+
+    Some((cand_slot, total_unfixed))
+}
+
+fn span_without_candidate(
+    terms: &[(u32, i64)],
+    cand_slot: u32,
+    boxes: &[domain::Bounds],
+    opens: &[math::Open],
+) -> Option<(math::Span, i128, usize)> {
+    let mut least = 0_i128;
+    let mut most = 0_i128;
+    let mut open_least = 0_usize;
+    let mut open_most = 0_usize;
+    let mut cand_coeff = 0_i128;
+    let mut cand_hits = 0_usize;
+
+    for &(slot, a) in terms {
+        if a == 0 {
+            continue;
+        }
+        let coeff = i128::from(a);
+        if slot == cand_slot {
+            cand_coeff = cand_coeff.checked_add(coeff)?;
+            cand_hits = cand_hits.saturating_add(1);
+            continue;
+        }
+        let idx = usize::try_from(slot).ok()?;
+        let bounds = *boxes.get(idx)?;
+        let open = *opens.get(idx)?;
+        if a > 0 {
+            if open.lower_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(coeff.checked_mul(i128::from(bounds.lower()))?)?;
+            }
+            if open.upper_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(coeff.checked_mul(i128::from(bounds.upper()))?)?;
+            }
+        } else {
+            if open.upper_open {
+                open_least = open_least.saturating_add(1);
+            } else {
+                least = least.checked_add(coeff.checked_mul(i128::from(bounds.upper()))?)?;
+            }
+            if open.lower_open {
+                open_most = open_most.saturating_add(1);
+            } else {
+                most = most.checked_add(coeff.checked_mul(i128::from(bounds.lower()))?)?;
+            }
+        }
+    }
+
+    Some((
+        math::Span {
+            least,
+            most,
+            open_least,
+            open_most,
+        },
+        cand_coeff,
+        cand_hits,
+    ))
+}
+
+fn residual_unit_amo(
+    ws: &working::Working,
+    terms: &[(u32, i64)],
+    cand_slot: u32,
+    cand_coeff: i128,
+    active_val: i128,
+    lower: Option<i128>,
+    upper: Option<i128>,
+) -> bool {
+    let cand_shift = cand_coeff.saturating_mul(active_val);
+    let mut min_sum = 0_i128;
+    let mut max_sum = 0_i128;
+    let mut count = 0_usize;
+    let mut min1 = u128::MAX;
+    let mut min2 = u128::MAX;
+
+    for &(slot, a) in terms {
+        if a == 0 || slot == cand_slot {
+            continue;
+        }
+        let Ok(idx) = usize::try_from(slot) else {
+            return false;
+        };
+        let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+            return false;
+        };
+        let coeff = i128::from(a);
+        if o.both_bounded() && b.is_fixed() {
+            let fixed = coeff.saturating_mul(i128::from(b.lower()));
+            min_sum = min_sum.saturating_add(fixed);
+            max_sum = max_sum.saturating_add(fixed);
+            continue;
+        }
+        if !math::RowMath::is_unit_span_integer(idx, &ws.boxes, &ws.opens, &ws.kinds) {
+            return false;
+        }
+        let (c_lo, c_hi) = if coeff > 0 {
+            (
+                coeff.saturating_mul(i128::from(b.lower())),
+                coeff.saturating_mul(i128::from(b.upper())),
+            )
+        } else {
+            (
+                coeff.saturating_mul(i128::from(b.upper())),
+                coeff.saturating_mul(i128::from(b.lower())),
+            )
+        };
+        min_sum = min_sum.saturating_add(c_lo);
+        max_sum = max_sum.saturating_add(c_hi);
+        let mag = coeff.unsigned_abs();
+        if mag < min1 {
+            min2 = min1;
+            min1 = mag;
+        } else if mag < min2 {
+            min2 = mag;
+        }
+        count = count.saturating_add(1);
+    }
+
+    if count < 2 {
+        return false;
+    }
+    let min_pair = min1.saturating_add(min2);
+    if let Some(hi) = upper
+        && let Some(rhs) = hi.checked_sub(cand_shift)
+        && let Some(slack) = rhs.checked_sub(min_sum)
+        && slack >= 0
+    {
+        return min_pair > slack.unsigned_abs();
+    }
+    if let Some(lo) = lower
+        && let Some(lhs) = lo.checked_sub(cand_shift)
+        && let Some(slack) = max_sum.checked_sub(lhs)
+        && slack >= 0
+    {
+        return min_pair > slack.unsigned_abs();
+    }
+
+    false
 }
 
 fn record_feasible_probe(
@@ -503,8 +850,9 @@ fn record_feasible_probe(
     val: i64,
     changes: &[disjunctive::BranchChange],
     validity: milp_core::space::validity::Validity,
-) {
+) -> bool {
     let mut learned = Vec::new();
+    let mut pending_edges = Vec::new();
     let trigger = kernel::trail::Literal::from_indicator(
         problem::column::Id::new(col_slot),
         if val == 1 {
@@ -525,7 +873,7 @@ fn record_feasible_probe(
         };
         if open.lower_open || ch.lower > orig.lower() {
             learned.push((ch.col, domain::Side::Lower, ch.lower));
-            implications.insert(kernel::structure::ImplicationEdge {
+            pending_edges.push(kernel::structure::ImplicationEdge {
                 trigger,
                 implied: kernel::trail::Literal::lower(problem::column::Id::new(ch.col), ch.lower),
                 support: None,
@@ -534,7 +882,7 @@ fn record_feasible_probe(
         }
         if open.upper_open || ch.upper < orig.upper() {
             learned.push((ch.col, domain::Side::Upper, ch.upper));
-            implications.insert(kernel::structure::ImplicationEdge {
+            pending_edges.push(kernel::structure::ImplicationEdge {
                 trigger,
                 implied: kernel::trail::Literal::upper(problem::column::Id::new(ch.col), ch.upper),
                 support: None,
@@ -542,14 +890,28 @@ fn record_feasible_probe(
             });
         }
     }
-    if !learned.is_empty() {
-        ws.probe_observations.push(record::ProbeObservation {
-            column: col_slot,
-            value: val,
-            verdict: record::ProbeVerdict::Feasible,
-            implied: learned,
-        });
+    if learned.is_empty()
+        || ws.probe_observations.iter().any(|obs| {
+            obs.column == col_slot
+                && obs.value == val
+                && obs.verdict == record::ProbeVerdict::Feasible
+                && obs.implied == learned
+        })
+    {
+        return false;
     }
+
+    for edge in pending_edges {
+        implications.insert(edge);
+    }
+    ws.probe_observations.push(record::ProbeObservation {
+        column: col_slot,
+        value: val,
+        verdict: record::ProbeVerdict::Feasible,
+        implied: learned,
+    });
+
+    true
 }
 
 fn harvest_common_and_equiv(
@@ -946,5 +1308,477 @@ mod tests {
                 assert_eq!(red1.counts.probing_fixings, red2.counts.probing_fixings);
             }
         }
+    }
+
+    #[test]
+    fn unyielding_indicator_probing_yields_promptly_without_burning_full_slice() {
+        // Build 120 independent non-conflicting indicator triggers (scaled cleanly with nnz)
+        // so probing probes the top ranked batch with zero tightenings and yields smoothly
+        // well below `slice_cap_sub` instead of exhausting the entire probing slice.
+        let mut b = problem::builder::Builder::new();
+        let n_ind = 120_usize;
+        let mut lits = Vec::with_capacity(n_ind);
+        let mut pays = Vec::with_capacity(n_ind);
+        let mut obj_terms = Vec::with_capacity(n_ind * 2);
+        let tag = problem::constraint::Tag::new(0);
+        for _ in 0..n_ind {
+            let lit = b.add_binary().expect("lit");
+            let pay = b.add_integer(0, 10).expect("pay");
+            let aux = b.add_integer(0, 10).expect("aux");
+            b.add_indicator(
+                lit,
+                problem::constraint::ActiveOn::One,
+                problem::constraint::IndicatorMode::If,
+                [(pay, 1_i64), (aux, 1_i64)],
+                problem::scalar::LinearRange::ge(2_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("ind");
+            b.add_linear(
+                [(pay, 1_i64), (aux, -1_i64)],
+                problem::scalar::LinearRange::le(5_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("lin");
+            obj_terms.push((lit, 1_i64));
+            obj_terms.push((pay, 2_i64));
+            lits.push(lit);
+            pays.push(pay);
+        }
+        // Couple triggers weakly in one linear row so probing visits active indicator paths.
+        let couple: Vec<_> = lits.iter().map(|&c| (c, 1_i64)).collect();
+        b.add_linear(
+            couple,
+            problem::scalar::LinearRange::le(60_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("couple");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj_terms,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
+        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+            .expect("probing ok");
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
+            .saturating_sub(before_wu);
+
+        assert!(!progressed);
+        // Probing must stop smoothly on the unyielding yield gate rather than exhausting all 120
+        // triggers or burning the full slice budget.
+        assert!(
+            ws.counts.columns_probed < n_ind,
+            "expected early yield stop before probing all {n_ind} unyielding triggers, probed {}",
+            ws.counts.columns_probed
+        );
+        assert!(
+            spent_wu < 16_384,
+            "expected unyielding probing to stop promptly (< 16_384 WU), spent {spent_wu} WU"
+        );
+    }
+
+    #[test]
+    fn linear_big_m_switches_prioritized_without_native_indicators() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let sw_cont = b.add_binary().expect("sw_cont");
+        let sw_amo = b.add_binary().expect("sw_amo");
+        let pay = b.add_continuous(0, 100).expect("pay");
+        let u0 = b.add_binary().expect("u0");
+        let u1 = b.add_binary().expect("u1");
+        let plain0 = b.add_binary().expect("plain0");
+        let plain1 = b.add_binary().expect("plain1");
+
+        // Linearized big-M over continuous payload (`pay <= 100 * sw_cont`).
+        b.add_linear(
+            [(pay, 1_i64), (sw_cont, -100_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("vub");
+        // Linearized big-M over unit-span binaries (`u0 + u1 <= 1 + 2 * (1 - sw_amo)`).
+        b.add_linear(
+            [(u0, 1_i64), (u1, 1_i64), (sw_amo, 2_i64)],
+            problem::scalar::LinearRange::le(3_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("amo_big_m");
+        // High-degree plain binary rows with no big-M switch.
+        for _ in 0..4 {
+            b.add_linear(
+                [(plain0, 1_i64), (plain1, 1_i64)],
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("plain");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(sw_cont, 1_i64), (sw_amo, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        assert!(ws.indicators.is_empty());
+
+        let (priority, rest) = super::rank_binary_probe_candidates(&ws);
+        assert!(
+            priority.contains(&0),
+            "expected continuous-payload big-M switch in priority slice"
+        );
+        assert!(
+            priority.contains(&1),
+            "expected AMO big-M switch in priority slice"
+        );
+        assert!(
+            rest.contains(&5) && rest.contains(&6),
+            "expected plain binaries in rest slice"
+        );
+    }
+
+    #[test]
+    fn unyielding_cover_refutation_aborts_after_one_fruitless_chunk() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let mut all_vars = Vec::new();
+        // Create 12 independent non-conflicting AtMost(1) binary triples (`3` vars each -> 2 chunks of 8).
+        for _ in 0..12 {
+            let x0 = b.add_binary().expect("x0");
+            let x1 = b.add_binary().expect("x1");
+            let x2 = b.add_binary().expect("x2");
+            b.add_cardinality(
+                [x0, x1, x2],
+                problem::constraint::CardinalitySense::AtMost,
+                1,
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("card");
+            all_vars.push((x0, 1_i64));
+            all_vars.push((x1, 1_i64));
+            all_vars.push((x2, 1_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            all_vars,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let groups = crate::presolve::cover::extract_covering_groups(&ws);
+        assert_eq!(groups.len(), 12);
+
+        let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
+        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+            .expect("probing ok");
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
+            .saturating_sub(before_wu);
+
+        assert!(!progressed);
+        assert!(
+            spent_wu < 8_192,
+            "expected cover early abort well under 8_192 WU, spent {spent_wu}"
+        );
+    }
+
+    #[test]
+    fn one_sided_implications_record_observations_until_marginal_yield_exit() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let n_bins = 140_usize;
+        let mut obj = Vec::new();
+        for _ in 0..n_bins {
+            let y = b.add_binary().expect("y");
+            let x0 = b.add_continuous(0, 100).expect("x0");
+            let x1 = b.add_continuous(0, 100).expect("x1");
+            for x in [x0, x1] {
+                b.add_linear(
+                    [(x, 1_i64), (y, -90_i64)],
+                    problem::scalar::LinearRange::le(10_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("vub");
+                obj.push((x, 1_i64));
+            }
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+            .expect("probing ok");
+        assert!(!progressed);
+        assert!(
+            ws.counts.columns_probed >= usize::try_from(super::MIN_WARMUP_PROBES).unwrap_or(24),
+            "expected at least warmup probes, got {}",
+            ws.counts.columns_probed
+        );
+        assert!(
+            ws.counts.columns_probed < n_bins,
+            "expected marginal-yield exit before probing all {n_bins} binaries, got {}",
+            ws.counts.columns_probed
+        );
+        assert_eq!(ws.probe_observations.len(), ws.counts.columns_probed);
+    }
+
+    #[test]
+    fn marginal_yield_exit_stops_fruitless_probing_even_with_one_sided_observations() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let n_bins = 300_usize;
+        let payload_per_bin = 8_usize;
+        let mut obj = Vec::new();
+        for _ in 0..n_bins {
+            let y = b.add_binary().expect("y");
+            for _ in 0..payload_per_bin {
+                let x = b.add_continuous(0, 100).expect("x");
+                b.add_linear(
+                    [(x, 1_i64), (y, -90_i64)],
+                    problem::scalar::LinearRange::le(10_i64),
+                    problem::constraint::Origin::Model(tag),
+                )
+                .expect("vub");
+                obj.push((x, 1_i64));
+            }
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let before_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks());
+        let progressed = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk)
+            .expect("probing ok");
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(clk.spent_sub_ticks())
+            .saturating_sub(before_wu);
+
+        assert!(!progressed);
+        assert!(
+            ws.counts.columns_probed < n_bins / 2,
+            "expected marginal-yield exit before probing half of {n_bins} binaries, probed {}",
+            ws.counts.columns_probed
+        );
+        assert!(
+            spent_wu < 8_192,
+            "expected fruitless probing with one-sided observations to stop promptly (< 8_192 WU), spent {spent_wu} WU"
+        );
+    }
+
+    #[test]
+    fn probing_continues_beyond_512_columns_while_roi_and_budget_hold() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let n_bins = 560_usize;
+        let mut obj = Vec::with_capacity(n_bins * 2);
+        for _ in 0..n_bins {
+            let y = b.add_binary().expect("y");
+            let x = b.add_continuous(0, 10).expect("x");
+            // When y = 0 => x <= 0; when y = 1 => x <= 0 (implied common bound x == 0).
+            b.add_linear(
+                [(x, 1_i64), (y, -10_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub0");
+            b.add_linear(
+                [(x, 1_i64), (y, 10_i64)],
+                problem::scalar::LinearRange::le(10_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub1");
+            obj.push((x, 1_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let mut frame =
+            clk.push_frame_sub_ticks(clock::DetClock::work_units_to_sub_ticks(5_000_000));
+        let fclk = frame.clock_mut();
+        let mut engine = super::disjunctive::SparseBranchEngine::new(&ws, fclk);
+        let (inds, rest) = super::rank_binary_probe_candidates_metered(&ws, None, Some(fclk));
+        let all_candidates: Vec<u32> = inds.into_iter().chain(rest).collect();
+        let mut state = super::ProbeLoopState {
+            cond_cover_base: 4_194_304,
+            cond_cover_rem: 4_194_304,
+            cond_cover_fruitless_streak: 0,
+            progress: false,
+        };
+        let opts = super::ProbeLoopOpts {
+            acceptance: space::Acceptance::Every,
+            root_val: crate::kernel::structure::global_validity(),
+            cancel: None,
+        };
+        super::probe_candidate_slice(
+            &mut ws,
+            &mut engine,
+            &mut imp,
+            &all_candidates,
+            opts,
+            &mut state,
+            fclk,
+        )
+        .expect("probing slice ok");
+
+        assert!(state.progress);
+        assert_eq!(
+            ws.counts.columns_probed, n_bins,
+            "expected all {n_bins} binary columns to be probed without 512-column cliff"
+        );
+    }
+
+    #[test]
+    fn rank_binary_probe_candidates_meters_work_onto_det_clock() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let mut ys = Vec::new();
+        let mut obj = Vec::new();
+        for _ in 0..16 {
+            let y = b.add_binary().expect("y");
+            let x = b.add_continuous(0, 10).expect("x");
+            b.add_linear(
+                [(x, 1_i64), (y, -5_i64)],
+                problem::scalar::LinearRange::le(5_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("row");
+            ys.push(y);
+            obj.push((x, 1_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let before = clk.spent_sub_ticks();
+        let (inds, rest) = super::rank_binary_probe_candidates_metered(&ws, None, Some(&mut clk));
+        assert!(clk.spent_sub_ticks() > before);
+        assert_eq!(inds.len() + rest.len(), ys.len());
+    }
+
+    #[test]
+    fn covering_refutation_still_runs_when_indicator_trigger_slice_exhausts_budget() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let n_sw = 120_usize;
+        let mut obj = Vec::new();
+        for _ in 0..n_sw {
+            let sw = b.add_binary().expect("sw");
+            let x = b.add_continuous(0, 10).expect("x");
+            b.add_linear(
+                [(x, 1_i64), (sw, -10_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub0");
+            b.add_linear(
+                [(x, 1_i64), (sw, 10_i64)],
+                problem::scalar::LinearRange::le(10_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub1");
+            obj.push((x, 1_i64));
+        }
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let y2 = b.add_binary().expect("y2");
+        let z0 = b.add_binary().expect("z0");
+        let z1 = b.add_binary().expect("z1");
+        let z2 = b.add_binary().expect("z2");
+        b.add_cardinality(
+            [y0, y1, y2],
+            problem::constraint::CardinalitySense::AtMost,
+            1,
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("y_card");
+        for (y, z) in [(y0, z0), (y1, z1), (y2, z2)] {
+            b.add_linear(
+                [(y, 1_i64), (z, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("yz");
+        }
+        b.add_linear(
+            [(z0, 1_i64), (z1, 1_i64), (z2, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .expect("z_pack");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        let prob = b.build().expect("prob");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(&prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let res = super::run(&mut ws, &mut imp, space::Acceptance::Every, None, &mut clk);
+        assert!(
+            res.is_err(),
+            "expected covering refutation to prove infeasibility even after trigger slice exhaustion"
+        );
+        assert!(
+            ws.counts.columns_probed < n_sw,
+            "expected trigger slice to exhaust its sub-frame before probing all {n_sw} switches"
+        );
     }
 }

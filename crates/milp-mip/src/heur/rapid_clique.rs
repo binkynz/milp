@@ -18,6 +18,13 @@ use crate::heur::{interval_sweep, row_eval, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
+pub(crate) struct RapidCliqueSuiteOpts<'a> {
+    pub(crate) cfg: RapidCliqueConfig,
+    pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
+    pub(crate) defer_completion: bool,
+    pub(crate) active_slot: usize,
+}
+
 /// Tuning parameters controlling [`run_rapid_clique`] DFS depth and restart count.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +153,9 @@ impl ClauseTracker {
                 clock::CounterFamily::Detection,
                 u64::try_from(terms.len().div_ceil(8)).unwrap_or(1),
             );
-            if let Some(cl) = extract_unit_binary_clause(cols, terms, row.range) {
+            if let Some(cl) = extract_unit_binary_clause(cols, terms, row.range)
+                && cl.max_true > 1
+            {
                 let cid = clauses.len();
                 for &lit in &cl.lits {
                     if let Some(list) = col_to_clauses.get_mut(lit.col) {
@@ -298,33 +307,80 @@ impl ClauseTracker {
 
         let mut col_guard_hub: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
         let mut col_guard_best_deg = vec![0_usize; ncols];
-        for cl in &clauses {
-            if cl.lits.len() == 2
-                && cl.min_true == 0
-                && cl.max_true == 1
-                && let (Some(&a), Some(&b)) = (cl.lits.first(), cl.lits.get(1))
+        let mut register_guard = |a_col: usize, a_trig: i64, b_col: usize, b_req: i64| {
+            let deg_a = col_total_deg.get(a_col).copied().unwrap_or(0);
+            let deg_b = col_total_deg.get(b_col).copied().unwrap_or(0);
+            let cdeg_b = col_couple_deg.get(b_col).copied().unwrap_or(0);
+            if deg_b > deg_a
+                && cdeg_b > col_guard_best_deg.get(a_col).copied().unwrap_or(0)
+                && let Some(best_deg) = col_guard_best_deg.get_mut(a_col)
+                && let Some(slot) = col_guard_hub.get_mut(a_col)
             {
-                let deg_a = col_total_deg.get(a.col).copied().unwrap_or(0);
-                let deg_b = col_total_deg.get(b.col).copied().unwrap_or(0);
-                let cdeg_a = col_couple_deg.get(a.col).copied().unwrap_or(0);
-                let cdeg_b = col_couple_deg.get(b.col).copied().unwrap_or(0);
-                if deg_b > deg_a
-                    && cdeg_b > col_guard_best_deg.get(a.col).copied().unwrap_or(0)
-                    && let Some(best_deg) = col_guard_best_deg.get_mut(a.col)
-                    && let Some(slot) = col_guard_hub.get_mut(a.col)
-                {
-                    *best_deg = cdeg_b;
-                    *slot = Some((a.true_val, b.col, 1 - b.true_val));
-                }
-                if deg_a > deg_b
-                    && cdeg_a > col_guard_best_deg.get(b.col).copied().unwrap_or(0)
-                    && let Some(best_deg) = col_guard_best_deg.get_mut(b.col)
-                    && let Some(slot) = col_guard_hub.get_mut(b.col)
-                {
-                    *best_deg = cdeg_a;
-                    *slot = Some((b.true_val, a.col, 1 - a.true_val));
+                *best_deg = cdeg_b;
+                *slot = Some((a_trig, b_col, b_req));
+            }
+        };
+        let mut clq_ops = 0_u64;
+        for clq in st.cliques.records() {
+            clq_ops += 1;
+            if clq_ops.is_multiple_of(64) {
+                frame.record(clock::CounterFamily::Detection, 64);
+                clq_ops = 0;
+                if frame.is_expired() {
+                    return None;
                 }
             }
+            if clq.members.len() != 2 {
+                continue;
+            }
+            let (Some(m0), Some(m1)) = (clq.members.first(), clq.members.get(1)) else {
+                continue;
+            };
+            let (c0, c1) = (m0.column.slot(), m1.column.slot());
+            if c0 >= ncols || c1 >= ncols || c0 == c1 {
+                continue;
+            }
+            let pol_val = |pol: structure::BinaryPolarity| match pol {
+                structure::BinaryPolarity::One => 1_i64,
+                structure::BinaryPolarity::Zero => 0_i64,
+            };
+            let t0 = pol_val(m0.polarity);
+            let t1 = pol_val(m1.polarity);
+            register_guard(c0, t0, c1, 1 - t1);
+            register_guard(c1, t1, c0, 1 - t0);
+        }
+        if clq_ops > 0 {
+            frame.record(clock::CounterFamily::Detection, clq_ops);
+        }
+        let mut edge_ops = 0_u64;
+        for edge in st.implications.edges() {
+            edge_ops += 1;
+            if edge_ops.is_multiple_of(64) {
+                frame.record(clock::CounterFamily::Detection, 64);
+                edge_ops = 0;
+                if frame.is_expired() {
+                    return None;
+                }
+            }
+            let (c_a, c_b) = (edge.trigger.column.slot(), edge.implied.column.slot());
+            if c_a >= ncols || c_b >= ncols || c_a == c_b {
+                continue;
+            }
+            if !cols.get(c_a).is_some_and(|s| s.binary) || !cols.get(c_b).is_some_and(|s| s.binary)
+            {
+                continue;
+            }
+            let a_trig = match (edge.trigger.side, edge.trigger.value) {
+                (domain::Side::Lower, 1) => 1_i64,
+                (domain::Side::Upper, 0) => 0_i64,
+                _ => continue,
+            };
+            let b_req = match (edge.implied.side, edge.implied.value) {
+                (domain::Side::Lower, 1) => 1_i64,
+                (domain::Side::Upper, 0) => 0_i64,
+                _ => continue,
+            };
+            register_guard(c_a, a_trig, c_b, b_req);
         }
 
         let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
@@ -1025,18 +1081,45 @@ pub fn run_rapid_clique(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let opts = RapidCliqueSuiteOpts {
+        cfg,
+        local_boxes: None,
+        defer_completion: false,
+        active_slot: 0,
+    };
+    match run_rapid_clique_in_suite(km, st_opt, lp_policy, opts, cancel, clock)? {
+        verify::RuleOutcome::Candidate(cand) => Ok(Some(cand)),
+        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+    }
+}
+
+pub(crate) fn run_rapid_clique_in_suite(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: RapidCliqueSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
+    let cfg = opts.cfg;
     let slot = heur::ledger::RuleFamily::RapidClique.slot();
+    let target = verify::CompletionTarget {
+        source: heur::CandidateSource::Rounding,
+        slot,
+        defer_completion: opts.defer_completion,
+        active_slot: opts.active_slot,
+    };
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(None);
+                return Ok(verify::RuleOutcome::None);
             }
             &owned_st
         }
@@ -1044,41 +1127,46 @@ pub fn run_rapid_clique(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
     let mut tracker = {
         let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
         let Some(t) = ClauseTracker::build(km, st, &mut frame) else {
             let _ = frame.finish();
-            return Ok(None);
+            return Ok(verify::RuleOutcome::None);
         };
         let _ = frame.finish();
         t
     };
 
     if tracker.clauses.is_empty() {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
-    let obj_coeffs = verify::objective_coeffs_i64(km);
+    let Some(mut base_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+        return Ok(verify::RuleOutcome::None);
+    };
+    let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let km_arc = Arc::new(km.clone());
     let mut base_prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    let mut base_trail = trail::Trail::from_model(km);
     let level_id = km
         .levels()
-        .first()
+        .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     match base_prop.propagate(&mut base_trail, st, level_id, None, clock) {
         propagation::PropagateOutcome::Consistent { .. } => {}
         propagation::PropagateOutcome::Conflict { .. }
-        | propagation::PropagateOutcome::BudgetExpired { .. } => return Ok(None),
+        | propagation::PropagateOutcome::BudgetExpired { .. } => {
+            return Ok(verify::RuleOutcome::None);
+        }
     }
 
     let mut prop = base_prop;
     let base_prop_mark = prop.mark();
     let mut best: Option<heur::PrimalCandidate> = None;
+    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let passes = cfg.max_restarts.max(1);
 
     for restart in 0..passes {
@@ -1112,6 +1200,7 @@ pub fn run_rapid_clique(
             km,
             st,
             level_id,
+            active_slot: opts.active_slot,
             obj_coeffs: &obj_coeffs,
             slot,
             restart,
@@ -1124,8 +1213,8 @@ pub fn run_rapid_clique(
             ok
         };
 
-        let cand_opt = if let Some(cand) = leaf_cand {
-            Some(cand)
+        let cand_outcome = if let Some(cand) = leaf_cand {
+            verify::RuleOutcome::Candidate(cand)
         } else {
             let eval_boxes = if solved {
                 cur_trail.boxes().to_vec()
@@ -1136,31 +1225,38 @@ pub fn run_rapid_clique(
             };
 
             let (vals, _) = seed_and_sweep_boxes(km, st, &eval_boxes, &obj_coeffs, cancel, clock);
-            verify::complete_and_verify_i64(
-                km,
-                &vals,
-                lp_policy,
-                heur::CandidateSource::Rounding,
-                slot,
-                cancel,
-                clock,
-            )?
+            verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)?
         };
 
-        if let Some(cand) = cand_opt {
-            let better = best
-                .as_ref()
-                .is_none_or(|prev| cand.objective < prev.objective);
-            if better {
-                best = Some(cand);
+        match cand_outcome {
+            verify::RuleOutcome::Candidate(cand) => {
+                let better = best
+                    .as_ref()
+                    .is_none_or(|prev| cand.objective < prev.objective);
+                if better {
+                    best = Some(cand);
+                }
             }
-            if solved && obj_coeffs.iter().all(|&c| c == 0) && best.is_some() {
-                break;
+            verify::RuleOutcome::PendingSkeletons(list) => {
+                for skel in list {
+                    verify::push_unique_skeleton(&mut skeletons, skel);
+                }
             }
+            verify::RuleOutcome::None => {}
+        }
+        if solved && obj_coeffs.iter().all(|&c| c == 0) && (best.is_some() || !skeletons.is_empty())
+        {
+            break;
         }
     }
 
-    Ok(best)
+    if let Some(cand) = best {
+        Ok(verify::RuleOutcome::Candidate(cand))
+    } else if !skeletons.is_empty() {
+        Ok(verify::RuleOutcome::PendingSkeletons(skeletons))
+    } else {
+        Ok(verify::RuleOutcome::None)
+    }
 }
 
 fn seed_and_sweep_boxes(
@@ -1206,6 +1302,7 @@ struct DfsContext<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
     level_id: problem::objective::LevelId,
+    active_slot: usize,
     obj_coeffs: &'a [i64],
     slot: policy::HeuristicSlot,
     restart: usize,
@@ -1337,9 +1434,10 @@ fn dfs_clauses(
                     clock,
                 );
                 if all_linear_sat
-                    && let Ok(Some(cand)) = verify::verify_integer_values(
+                    && let Ok(Some(cand)) = verify::verify_integer_values_at(
                         ctx.km,
                         &vals,
+                        ctx.active_slot,
                         heur::CandidateSource::Rounding,
                         ctx.slot,
                         clock,

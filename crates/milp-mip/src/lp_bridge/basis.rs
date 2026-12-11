@@ -1,9 +1,12 @@
 //! Compact simplex basis snapshots, crossover snapshots, and settled auxiliary
 //! LP result carriers used for race-free basis synchronization.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use thiserror::Error;
 
-use milp_core::{domain, problem};
+use milp_core::{domain, problem, row_origin};
 use milp_exact::value;
 use milp_simplex::bound;
 use milp_simplex::model as simplex_model;
@@ -68,6 +71,10 @@ impl DynamicRowId {
     pub(crate) const fn from_simplex(id: simplex_model::row::Id) -> Self {
         Self(id)
     }
+
+    pub(crate) const fn into_simplex(self) -> simplex_model::row::Id {
+        self.0
+    }
 }
 
 /// Compact basis partition and optional crossover pricing snapshot.
@@ -75,34 +82,47 @@ impl DynamicRowId {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BasisState {
     /// Dense 2-bit-per-variable basis partition and optional steepest-edge weights.
-    pub snapshot: simplex_basis::Snapshot,
+    pub snapshot: Arc<simplex_basis::Snapshot>,
     /// Optional crossover perturbation snapshot matching the settled solve.
-    pub crossover: Option<simplex_basis::crossover::CrossoverSnapshot>,
-    /// Retained steepest-edge weights in basic-variable order when captured with `Switch::On`.
-    weights: Option<Box<[f64]>>,
+    pub crossover: Option<Arc<simplex_basis::crossover::CrossoverSnapshot>>,
+    /// Active dynamic cut row origin references aligned to dynamic row slots (`base_rows..rows`).
+    pub cut_refs: Arc<[Option<row_origin::RowRef>]>,
 }
 
 impl BasisState {
-    /// Captures the current basis and crossover snapshot from `session`.
+    /// Captures the current basis snapshot from `session`, leaving crossover capture off.
     #[must_use]
     pub fn capture(session: &simplex_session::Session, keep_weights: policy::Switch) -> Self {
+        Self::capture_with_crossover(session, keep_weights, policy::Switch::Off)
+    }
+
+    /// Captures the current basis snapshot and optionally the crossover snapshot from `session`.
+    #[must_use]
+    pub fn capture_with_crossover(
+        session: &simplex_session::Session,
+        keep_weights: policy::Switch,
+        capture_crossover: policy::Switch,
+    ) -> Self {
         let weights = match keep_weights {
             policy::Switch::On => simplex_basis::Weights::Keep,
             policy::Switch::Off => simplex_basis::Weights::Drop,
         };
-        let retained_weights = match keep_weights {
-            policy::Switch::On => session
-                .iterate()
-                .and_then(|iter| iter.basis_weights())
-                .map(Vec::into_boxed_slice),
-            policy::Switch::Off => None,
-        };
+        let crossover = capture_crossover
+            .is_on()
+            .then(|| Arc::new(session.crossover_snapshot()));
 
         Self {
-            snapshot: session.basis(weights),
-            crossover: Some(session.crossover_snapshot()),
-            weights: retained_weights,
+            snapshot: Arc::new(session.basis(weights)),
+            crossover,
+            cut_refs: Arc::from([]),
         }
+    }
+
+    /// Returns `true` when `self` and `other` share the exact same underlying simplex
+    /// basis snapshot allocation via [`Arc::ptr_eq`].
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
     }
 
     /// Restores the captured basis (and optional crossover snapshot) onto `session`.
@@ -115,10 +135,16 @@ impl BasisState {
         Ok(())
     }
 
-    /// Returns basis column and row counts `(columns, rows)`.
+    /// Returns basis status count and carried weight count `(statuses, weights)`.
     #[must_use]
     pub fn footprint(&self) -> (u32, u32) {
         self.snapshot.footprint()
+    }
+
+    /// Returns the total number of constraint rows (base rows plus dynamic cuts) in this snapshot.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        usize::try_from(self.snapshot.rows()).unwrap_or(usize::MAX)
     }
 
     /// Returns domain-owned [`BasisStatus`] for canonical MIP `col` in `lowered`.
@@ -157,12 +183,22 @@ impl BasisState {
         self.snapshot.row_status(row)
     }
 
-    pub(crate) const fn from_snapshot_only(snapshot: simplex_basis::Snapshot) -> Self {
+    pub(crate) fn from_snapshot_only(snapshot: simplex_basis::Snapshot) -> Self {
         Self {
-            snapshot,
+            snapshot: Arc::new(snapshot),
             crossover: None,
-            weights: None,
+            cut_refs: Arc::from([]),
         }
+    }
+
+    pub(crate) fn with_cut_refs(mut self, cut_refs: Vec<Option<row_origin::RowRef>>) -> Self {
+        self.cut_refs = if cut_refs.is_empty() {
+            Arc::from([])
+        } else {
+            Arc::from(cut_refs)
+        };
+
+        self
     }
 }
 
@@ -173,11 +209,26 @@ pub fn apply_or_adapt(
     lowered: &direct::LoweredModel,
     session: &mut simplex_session::Session,
 ) -> Result<(), BridgeBasisError> {
+    let _ = apply_or_adapt_tracked(state, lowered, session, &[])?;
+
+    Ok(())
+}
+
+/// Applies `state` directly onto `session` (`Ok(true)`) or adapts column/row statuses
+/// (`Ok(false)`) when row lineage or dynamic cut counts differ, matching dynamic cut rows
+/// by [`row_origin::RowRef`] when `dst_cut_refs` is supplied.
+pub(crate) fn apply_or_adapt_tracked(
+    state: &BasisState,
+    lowered: &direct::LoweredModel,
+    session: &mut simplex_session::Session,
+    dst_cut_refs: &[Option<row_origin::RowRef>],
+) -> Result<bool, BridgeBasisError> {
     match state.apply(session) {
+        Ok(()) => return Ok(true),
         Err(BridgeBasisError::RestoreFailed {
             error: simplex_basis::Error::Foreign | simplex_basis::Error::Rows { .. },
         }) => {}
-        other => return other,
+        Err(other) => return Err(other),
     }
 
     let model = session.model();
@@ -208,11 +259,7 @@ pub fn apply_or_adapt(
                 *f = b.lower() == b.upper();
             }
             if let Some(d) = default_col.get_mut(slot) {
-                *d = if b.lower() > -domain::BOUND_LIMIT || b.upper() >= domain::BOUND_LIMIT {
-                    simplex_basis::Status::Lower
-                } else {
-                    simplex_basis::Status::Upper
-                };
+                *d = default_status_for_bounds(b, None);
             }
         }
     }
@@ -231,13 +278,63 @@ pub fn apply_or_adapt(
     }
     statuses.resize(total, simplex_basis::Status::Basic);
 
-    let copy_rows = nrows.min(usize::try_from(state.snapshot.base_rows()).unwrap_or(nrows));
+    let src_rows = usize::try_from(state.snapshot.rows()).unwrap_or(0);
+    let lowered_base_rows = usize::try_from(lowered.simplex_model.rows()).unwrap_or(nrows);
+    let dst_base_rows = if dst_cut_refs.is_empty() {
+        nrows.min(lowered_base_rows)
+    } else {
+        nrows.saturating_sub(dst_cut_refs.len())
+    };
+    let src_base_rows = if state.cut_refs.is_empty() {
+        usize::try_from(state.snapshot.base_rows())
+            .unwrap_or(src_rows)
+            .min(src_rows)
+    } else {
+        src_rows.saturating_sub(state.cut_refs.len())
+    };
+    let copy_rows = dst_base_rows.min(src_base_rows);
+
+    let mut matched_src_row = vec![None; nrows];
     for r_slot in 0..copy_rows {
         if let Ok(r_u32) = u32::try_from(r_slot)
             && let Some(st) = state.snapshot.row_status_at(r_u32)
             && let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot))
         {
             *entry = st;
+            if let Some(m) = matched_src_row.get_mut(r_slot) {
+                *m = Some(r_slot);
+            }
+        }
+    }
+
+    if !state.cut_refs.is_empty() && !dst_cut_refs.is_empty() {
+        let mut src_by_ref: BTreeMap<row_origin::RowRef, Vec<usize>> = BTreeMap::new();
+        for (idx, &maybe_src) in state.cut_refs.iter().enumerate().rev() {
+            if let Some(src_ref) = maybe_src {
+                src_by_ref.entry(src_ref).or_default().push(idx);
+            }
+        }
+        for (dst_idx, &maybe_ref) in dst_cut_refs.iter().enumerate() {
+            let Some(target_ref) = maybe_ref else {
+                continue;
+            };
+            let dst_r_slot = dst_base_rows.saturating_add(dst_idx);
+            if dst_r_slot >= nrows {
+                break;
+            }
+            let Some(src_idx) = src_by_ref.get_mut(&target_ref).and_then(Vec::pop) else {
+                continue;
+            };
+            let src_r_slot = src_base_rows.saturating_add(src_idx);
+            if let Ok(r_u32) = u32::try_from(src_r_slot)
+                && let Some(st) = state.snapshot.row_status_at(r_u32)
+                && let Some(entry) = statuses.get_mut(ncols.saturating_add(dst_r_slot))
+            {
+                *entry = st;
+                if let Some(m) = matched_src_row.get_mut(dst_r_slot) {
+                    *m = Some(src_r_slot);
+                }
+            }
         }
     }
 
@@ -247,70 +344,19 @@ pub fn apply_or_adapt(
         .count();
 
     if basic_count > nrows {
-        let mut excess = basic_count.saturating_sub(nrows);
-        for slot in 0..ncols {
-            if excess == 0 {
-                break;
-            }
-            if col_fixed.get(slot).copied().unwrap_or(false)
-                && let Some(entry) = statuses.get_mut(slot)
-                && *entry == simplex_basis::Status::Basic
-            {
-                *entry = default_col
-                    .get(slot)
-                    .copied()
-                    .unwrap_or(simplex_basis::Status::Lower);
-                excess = excess.saturating_sub(1);
-            }
-        }
-        for slot in 0..ncols {
-            if excess == 0 {
-                break;
-            }
-            if let Some(entry) = statuses.get_mut(slot)
-                && *entry == simplex_basis::Status::Basic
-            {
-                *entry = default_col
-                    .get(slot)
-                    .copied()
-                    .unwrap_or(simplex_basis::Status::Lower);
-                excess = excess.saturating_sub(1);
-            }
-        }
-        for r_slot in 0..nrows {
-            if excess == 0 {
-                break;
-            }
-            if let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot))
-                && *entry == simplex_basis::Status::Basic
-            {
-                *entry = simplex_basis::Status::Lower;
-                excess = excess.saturating_sub(1);
-            }
-        }
+        balance_excess_basics(
+            model,
+            session,
+            &mut statuses,
+            &col_fixed,
+            &default_col,
+            basic_count.saturating_sub(nrows),
+        );
     } else if basic_count < nrows {
-        let mut deficit = nrows.saturating_sub(basic_count);
-        for entry in statuses.iter_mut().skip(ncols) {
-            if deficit == 0 {
-                break;
-            }
-            if *entry != simplex_basis::Status::Basic {
-                *entry = simplex_basis::Status::Basic;
-                deficit = deficit.saturating_sub(1);
-            }
-        }
-        for entry in statuses.iter_mut().take(ncols) {
-            if deficit == 0 {
-                break;
-            }
-            if *entry != simplex_basis::Status::Basic {
-                *entry = simplex_basis::Status::Basic;
-                deficit = deficit.saturating_sub(1);
-            }
-        }
+        balance_deficit_basics(&mut statuses, ncols, nrows.saturating_sub(basic_count));
     }
 
-    let adapted = match adapt_dse_weights(state, &statuses, ncols, nrows, copy_rows) {
+    let adapted = match adapt_dse_weights(state, &statuses, ncols, nrows, &matched_src_row) {
         Some(weights) => {
             match simplex_basis::Snapshot::from_statuses_and_weights(model, &statuses, &weights) {
                 Ok(snapshot) => snapshot,
@@ -321,7 +367,144 @@ pub fn apply_or_adapt(
     };
     session.load(&adapted)?;
 
-    Ok(())
+    Ok(false)
+}
+
+fn default_status_for_bounds(
+    bounds: simplex_model::column::Bounds,
+    steering: Option<simplex_model::column::Steering>,
+) -> simplex_basis::Status {
+    if let Some(st) = steering {
+        if st.lower.is_steering() && !st.upper.is_steering() {
+            return simplex_basis::Status::Upper;
+        }
+        if st.upper.is_steering() && !st.lower.is_steering() {
+            return simplex_basis::Status::Lower;
+        }
+    }
+    if bounds.lower() > -domain::BOUND_LIMIT || bounds.upper() >= domain::BOUND_LIMIT {
+        simplex_basis::Status::Lower
+    } else {
+        simplex_basis::Status::Upper
+    }
+}
+
+fn balance_excess_basics(
+    model: &simplex_model::Model,
+    session: &simplex_session::Session,
+    statuses: &mut [simplex_basis::Status],
+    col_fixed: &[bool],
+    default_col: &[simplex_basis::Status],
+    mut excess: usize,
+) {
+    let ncols = col_fixed.len();
+    let nrows = statuses.len().saturating_sub(ncols);
+
+    for slot in 0..ncols {
+        if excess == 0 {
+            return;
+        }
+        if col_fixed.get(slot).copied().unwrap_or(false)
+            && let Some(entry) = statuses.get_mut(slot)
+            && *entry == simplex_basis::Status::Basic
+        {
+            *entry = default_col
+                .get(slot)
+                .copied()
+                .unwrap_or(simplex_basis::Status::Lower);
+            excess = excess.saturating_sub(1);
+        }
+    }
+
+    for want_equality in [false, true] {
+        for r_slot in 0..nrows {
+            if excess == 0 {
+                return;
+            }
+            let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot)) else {
+                continue;
+            };
+            if *entry != simplex_basis::Status::Basic {
+                continue;
+            }
+            let Ok(r_u32) = u32::try_from(r_slot) else {
+                continue;
+            };
+            let Some(rid) = model.row_id(r_u32) else {
+                continue;
+            };
+            if session.row_deactivated(rid) {
+                continue;
+            }
+            let Some(b) = session.bounds(bound::Target::Row(rid)) else {
+                continue;
+            };
+            if (b.lower() == b.upper()) != want_equality {
+                continue;
+            }
+            *entry = default_status_for_bounds(b, model.steering(bound::Target::Row(rid)));
+            excess = excess.saturating_sub(1);
+        }
+    }
+
+    for slot in 0..ncols {
+        if excess == 0 {
+            return;
+        }
+        if let Some(entry) = statuses.get_mut(slot)
+            && *entry == simplex_basis::Status::Basic
+        {
+            *entry = default_col
+                .get(slot)
+                .copied()
+                .unwrap_or(simplex_basis::Status::Lower);
+            excess = excess.saturating_sub(1);
+        }
+    }
+
+    for r_slot in 0..nrows {
+        if excess == 0 {
+            return;
+        }
+        let is_deactivated = u32::try_from(r_slot)
+            .ok()
+            .and_then(|r_u32| model.row_id(r_u32))
+            .is_some_and(|rid| session.row_deactivated(rid));
+        if is_deactivated {
+            continue;
+        }
+        if let Some(entry) = statuses.get_mut(ncols.saturating_add(r_slot))
+            && *entry == simplex_basis::Status::Basic
+        {
+            *entry = simplex_basis::Status::Lower;
+            excess = excess.saturating_sub(1);
+        }
+    }
+}
+
+fn balance_deficit_basics(
+    statuses: &mut [simplex_basis::Status],
+    ncols: usize,
+    mut deficit: usize,
+) {
+    for entry in statuses.iter_mut().skip(ncols) {
+        if deficit == 0 {
+            return;
+        }
+        if *entry != simplex_basis::Status::Basic {
+            *entry = simplex_basis::Status::Basic;
+            deficit = deficit.saturating_sub(1);
+        }
+    }
+    for entry in statuses.iter_mut().take(ncols) {
+        if deficit == 0 {
+            return;
+        }
+        if *entry != simplex_basis::Status::Basic {
+            *entry = simplex_basis::Status::Basic;
+            deficit = deficit.saturating_sub(1);
+        }
+    }
 }
 
 // Minimum and maximum finite DSE weights accepted by `Snapshot::from_statuses_and_weights`.
@@ -341,10 +524,11 @@ fn adapt_dse_weights(
     statuses: &[simplex_basis::Status],
     ncols: usize,
     nrows: usize,
-    copy_rows: usize,
+    matched_src_row: &[Option<usize>],
 ) -> Option<Vec<f64>> {
-    let src_weights = state.weights.as_deref()?;
-    if src_weights.len() != usize::try_from(state.snapshot.rows()).ok()? {
+    let src_weights = state.snapshot.carried_weights()?;
+    let src_rows = usize::try_from(state.snapshot.rows()).ok()?;
+    if src_weights.len() != src_rows {
         return None;
     }
 
@@ -368,24 +552,28 @@ fn adapt_dse_weights(
         }
     }
 
-    for r_slot in 0..nrows {
-        let was_basic = if r_slot < copy_rows {
-            u32::try_from(r_slot)
-                .ok()
-                .and_then(|r| state.snapshot.row_status_at(r))
-                == Some(simplex_basis::Status::Basic)
-        } else {
-            false
-        };
-        let src_weight = if was_basic {
-            let weight = src_weights.get(src_basic_idx).copied();
+    let mut src_row_weights = vec![None; src_rows];
+    for r_slot in 0..src_rows {
+        let was_basic = u32::try_from(r_slot)
+            .ok()
+            .and_then(|r| state.snapshot.row_status_at(r))
+            == Some(simplex_basis::Status::Basic);
+        if was_basic {
+            if let Some(dst) = src_row_weights.get_mut(r_slot) {
+                *dst = src_weights.get(src_basic_idx).copied();
+            }
             src_basic_idx = src_basic_idx.saturating_add(1);
-            weight
-        } else {
-            None
-        };
+        }
+    }
+
+    for r_slot in 0..nrows {
         if statuses.get(ncols.saturating_add(r_slot)).copied() == Some(simplex_basis::Status::Basic)
         {
+            let src_weight = matched_src_row
+                .get(r_slot)
+                .copied()
+                .flatten()
+                .and_then(|src_r| src_row_weights.get(src_r).copied().flatten());
             adapted.push(sanitize_dse_weight(src_weight.unwrap_or(1.0)));
         }
     }
@@ -455,6 +643,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::row_origin;
 
     use crate::lp_bridge::{basis, direct, session};
     use crate::policy;
@@ -520,16 +709,185 @@ mod tests {
 
         // Dropping weights via Switch::Off omits retained weights cleanly.
         let dropped = lp1.capture_basis(policy::Switch::Off);
+        assert!(dropped.crossover.is_none());
         assert_eq!(dropped.footprint().1, 0);
+        assert!(cut_basis.ptr_eq(&cut_basis.clone()));
+        assert!(!cut_basis.ptr_eq(&base_basis));
         let lowered = direct::lower_problem(&prob).unwrap();
+        let mut fresh_sess = milp_simplex::session::Session::new(
+            std::sync::Arc::clone(&lowered.simplex_model),
+            lp_pol.to_simplex_policy(),
+        );
         assert!(matches!(
-            basis::apply_or_adapt(&dropped, &lowered, &mut {
-                milp_simplex::session::Session::new(
-                    std::sync::Arc::clone(&lowered.simplex_model),
-                    lp_pol.to_simplex_policy(),
-                )
-            }),
+            basis::apply_or_adapt(&dropped, &lowered, &mut fresh_sess),
             Ok(())
         ));
+        let with_cross = basis::BasisState::capture_with_crossover(
+            &fresh_sess,
+            policy::Switch::Off,
+            policy::Switch::On,
+        );
+        assert!(with_cross.crossover.is_some());
+        assert_eq!(with_cross.footprint().1, 0);
+    }
+
+    #[test]
+    fn basis_state_rows_reports_total_rows_independent_of_weights() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let base = lp.capture_basis(policy::Switch::Off);
+        assert_eq!(base.rows(), 1);
+        assert_eq!(base.footprint().1, 0);
+        assert!(base.cut_refs.is_empty());
+
+        let _ = lp
+            .append_integer_rows(&[
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3)),
+                (&[(x0, 2), (x1, 1)], domain::Range::AtLeast(4)),
+            ])
+            .unwrap();
+        let after = lp.capture_basis(policy::Switch::Off);
+        assert_eq!(after.rows(), 3);
+        assert_eq!(after.footprint().1, 0);
+    }
+
+    #[test]
+    fn apply_or_adapt_matches_foreign_dynamic_cuts_without_column_eviction() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x2 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 2)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1), (x2, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp1 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut lp2 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        let rref_a = row_origin::RowRef::Pool(row_origin::PoolRef::new(10));
+        let rref_b = row_origin::RowRef::Pool(row_origin::PoolRef::new(11));
+
+        let ids1 = lp1
+            .append_integer_rows(&[
+                (&[(x0, 1), (x2, 1)], domain::Range::AtLeast(4)),
+                (&[(x1, 1), (x2, 1)], domain::Range::AtLeast(5)),
+            ])
+            .unwrap();
+        let id1_a = ids1.first().copied().flatten().unwrap();
+        let id1_b = ids1.get(1).copied().flatten().unwrap();
+        lp1.set_dynamic_cut_ref(id1_a, rref_a);
+        lp1.set_dynamic_cut_ref(id1_b, rref_b);
+
+        assert!(matches!(
+            lp1.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        let basis1 = lp1.capture_basis(policy::Switch::On);
+        assert_eq!(basis1.rows(), 4);
+        assert_eq!(basis1.cut_refs.as_ref(), &[Some(rref_a), Some(rref_b)]);
+        assert_eq!(
+            basis1.column_basis_status(lp1.lowered(), x0),
+            Some(basis::BasisStatus::Basic)
+        );
+        assert_eq!(
+            basis1.column_basis_status(lp1.lowered(), x1),
+            Some(basis::BasisStatus::Basic)
+        );
+
+        // Append the same two cuts in reverse order on an independent session (`Error::Foreign`).
+        let ids2 = lp2
+            .append_integer_rows(&[
+                (&[(x1, 1), (x2, 1)], domain::Range::AtLeast(5)),
+                (&[(x0, 1), (x2, 1)], domain::Range::AtLeast(4)),
+            ])
+            .unwrap();
+        let id2_b = ids2.first().copied().flatten().unwrap();
+        let id2_a = ids2.get(1).copied().flatten().unwrap();
+        lp2.set_dynamic_cut_ref(id2_b, rref_b);
+        lp2.set_dynamic_cut_ref(id2_a, rref_a);
+
+        assert!(lp2.load_basis(&basis1).is_err());
+        lp2.load_basis_or_adapt(&basis1).unwrap();
+        let adapted = lp2.capture_basis(policy::Switch::On);
+        assert_eq!(
+            adapted.column_basis_status(lp2.lowered(), x0),
+            Some(basis::BasisStatus::Basic)
+        );
+        assert_eq!(
+            adapted.column_basis_status(lp2.lowered(), x1),
+            Some(basis::BasisStatus::Basic)
+        );
+        assert_eq!(
+            adapted.column_basis_status(lp2.lowered(), x2),
+            basis1.column_basis_status(lp1.lowered(), x2)
+        );
+
+        let pivots_before = lp2.counters().pivots;
+        assert!(matches!(
+            lp2.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        assert_eq!(lp2.counters().pivots, pivots_before);
+
+        // When target has fewer rows, excess basics evict inequality rows before structural columns.
+        let mut lp3 = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        lp3.load_basis_or_adapt(&basis1).unwrap();
+        let shrunk = lp3.capture_basis(policy::Switch::On);
+        assert_eq!(
+            shrunk.column_basis_status(lp3.lowered(), x0),
+            Some(basis::BasisStatus::Basic)
+        );
+        assert_eq!(
+            shrunk.column_basis_status(lp3.lowered(), x1),
+            Some(basis::BasisStatus::Basic)
+        );
     }
 }

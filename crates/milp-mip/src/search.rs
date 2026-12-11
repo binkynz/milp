@@ -391,7 +391,7 @@ impl From<invariant::Error> for SearchError {
 }
 
 /// Complete solve request bundling immutable problem definition, policy, execution backend,
-/// optional cancel token, and optional warm starts.
+/// optional cancel token, optional warm starts, and optional per-level policy overrides.
 pub struct SearchRequest<'a> {
     /// Problem to optimize.
     pub problem: &'a problem::Problem,
@@ -403,6 +403,8 @@ pub struct SearchRequest<'a> {
     pub cancel: Option<&'a clock::CancelToken>,
     /// Optional caller-supplied initial variable assignments to verify as warm incumbents.
     pub initial_starts: &'a [Vec<number::Rational>],
+    /// Optional per-level policy overrides keyed by [`problem::objective::LevelId`].
+    pub level_overrides: Vec<(problem::objective::LevelId, policy::MipPolicy)>,
 }
 
 impl<'a> SearchRequest<'a> {
@@ -419,6 +421,7 @@ impl<'a> SearchRequest<'a> {
             execution,
             cancel: None,
             initial_starts: &[],
+            level_overrides: Vec::new(),
         }
     }
 
@@ -433,6 +436,16 @@ impl<'a> SearchRequest<'a> {
     #[must_use]
     pub const fn with_initial_starts(mut self, starts: &'a [Vec<number::Rational>]) -> Self {
         self.initial_starts = starts;
+        self
+    }
+
+    /// Attaches independent per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`].
+    #[must_use]
+    pub fn with_level_overrides(
+        mut self,
+        overrides: Vec<(problem::objective::LevelId, policy::MipPolicy)>,
+    ) -> Self {
+        self.level_overrides = overrides;
         self
     }
 }

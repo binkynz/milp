@@ -1,7 +1,7 @@
 //! Deterministic barrier commit conserving `GlobalLowerBound`, merging `DetClock` deltas,
 //! clauses, cuts, pseudocosts, incumbents, pruning, and VIPR stitching.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use milp_core::{check, clock, problem, proof, space};
 use milp_exact::number;
@@ -10,11 +10,20 @@ use crate::branch::{self, candidate, learn, pseudocost, reduced_costs, state, st
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::cuts::pool;
-use crate::heur::{self, ledger, polish};
+use crate::heur::{self, ledger, polish, verify};
 use crate::kernel::{conflict, metrics};
 use crate::policy;
 use crate::search;
 use crate::search::{epoch, node_tasks};
+
+struct ActiveGlobalFixingsCache {
+    level: problem::objective::LevelId,
+    rev: u64,
+    generation: u64,
+    pool_rev: u64,
+    len: usize,
+    slice: Arc<Vec<reduced_costs::GlobalFixing>>,
+}
 
 /// Mutable coordinator-owned shared search state conserved across barrier commits.
 pub(crate) struct CoordinatorState {
@@ -24,22 +33,32 @@ pub(crate) struct CoordinatorState {
     pub(crate) pseudocost_rev: u64,
     pub(crate) incumbent_rev: u64,
     pub(crate) heur_ledger_rev: u64,
+    pub(crate) global_fixings_rev: u64,
+    pub(crate) pool_last_writer: Option<(clock::WorkerId, u64)>,
+    pub(crate) clauses_last_writer: Option<(clock::WorkerId, u64)>,
+    pub(crate) pseudocost_last_writer: Option<(clock::WorkerId, u64)>,
     pub(crate) frontier: store::FrontierQueue,
     pub(crate) node_allocator: store::NodeAllocator,
     pub(crate) cut_pool: Arc<pool::CutPool>,
     pub(crate) conflict_store: Arc<conflict::ConflictStore>,
     pub(crate) global_fixings: reduced_costs::GlobalFixingTable,
+    active_global_fixings_cache: Mutex<Option<ActiveGlobalFixingsCache>>,
     pub(crate) orig_fixings: Vec<reduced_costs::GlobalFixing>,
     pub(crate) pseudocost_table: Arc<branch::PseudocostTable>,
     pub(crate) pseudocosts: pseudocost::PendingPseudocostUpdates,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
-    pub(crate) incumbent_kernel_cand: Option<Arc<heur::PrimalCandidate>>,
+    pub(crate) incumbent_kernel_pool: Vec<Arc<heur::PrimalCandidate>>,
     pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) held_limits: Vec<number::Rational>,
     pub(crate) paused_tasks: Vec<epoch::PausedNodeRecord>,
-    pub(crate) last_primals: Option<Vec<f64>>,
+    pub(crate) last_primals: Option<Arc<Vec<f64>>>,
+    pub(crate) last_frac_snapshot: Option<Arc<node_tasks::FractionalNodeSnapshot>>,
+    pub(crate) last_frac_snapshot_rev: u64,
+    pub(crate) last_rens_frac_snapshot_rev: u64,
     pub(crate) generation: u64,
     pub(crate) nodes_processed_at_restart: u64,
+    pub(crate) node_lp_at_restart: u64,
+    pub(crate) fixings_at_restart: usize,
     pub(crate) solutions_found: u32,
 }
 
@@ -49,7 +68,11 @@ impl CoordinatorState {
         let conflict_store = conflict::ConflictStore::from_policy(&init.mip_policy.kernel);
         let mut allocator = store::NodeAllocator::new(0, 1);
         allocator.reset_epoch(0, 1);
-        let inc_rev = u64::from(init.incumbent.is_some());
+        let mut pool = Vec::new();
+        for cand in init.incumbent_kernel_pool {
+            let _ = push_incumbent_kernel_pool(&mut pool, cand);
+        }
+        let inc_rev = u64::from(init.incumbent.is_some() || !pool.is_empty());
 
         Self {
             epoch_index: 0,
@@ -58,25 +81,103 @@ impl CoordinatorState {
             pseudocost_rev: 1,
             incumbent_rev: inc_rev,
             heur_ledger_rev: 1,
+            global_fixings_rev: 0,
+            pool_last_writer: None,
+            clauses_last_writer: None,
+            pseudocost_last_writer: None,
             frontier: init.frontier,
             node_allocator: allocator,
             cut_pool: Arc::new(init.cut_pool),
             conflict_store: Arc::new(conflict_store),
             global_fixings: init.fixings,
+            active_global_fixings_cache: Mutex::new(None),
             orig_fixings: Vec::new(),
             pseudocost_table: Arc::new(branch::PseudocostTable::new(0x9e37_79b9_7f4a_7c15)),
             pseudocosts: pseudocost::PendingPseudocostUpdates::new(),
             incumbent: init.incumbent,
-            incumbent_kernel_cand: init.incumbent_kernel_cand.map(Arc::new),
+            incumbent_kernel_pool: pool,
             best_dual_bound: init.best_dual_bound,
             held_limits: init.held_limits,
             paused_tasks: Vec::new(),
-            last_primals: init.root_primals,
+            last_primals: init.root_primals.map(Arc::new),
+            last_frac_snapshot: None,
+            last_frac_snapshot_rev: 0,
+            last_rens_frac_snapshot_rev: 0,
             generation: 0,
             nodes_processed_at_restart: 0,
+            node_lp_at_restart: 0,
+            fixings_at_restart: 0,
             solutions_found: 0,
         }
     }
+
+    /// Returns the cached active global fixings slice for `active_level`, recomputing only
+    /// when `global_fixings` or search generation/pool state changed.
+    pub(crate) fn active_global_fixings_slice(
+        &self,
+        active_level: problem::objective::LevelId,
+    ) -> Arc<Vec<reduced_costs::GlobalFixing>> {
+        let len = self.global_fixings.len();
+        let mut guard = self
+            .active_global_fixings_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && cached.level == active_level
+            && cached.rev == self.global_fixings_rev
+            && cached.generation == self.generation
+            && cached.pool_rev == self.pool_rev
+            && cached.len == len
+        {
+            return Arc::clone(&cached.slice);
+        }
+
+        let slice = Arc::new(self.global_fixings.active_slice(active_level, None));
+        *guard = Some(ActiveGlobalFixingsCache {
+            level: active_level,
+            rev: self.global_fixings_rev,
+            generation: self.generation,
+            pool_rev: self.pool_rev,
+            len,
+            slice: Arc::clone(&slice),
+        });
+
+        slice
+    }
+}
+
+/// Inserts a distinct entry into a canonically ordered incumbent pool without an arbitrary count cliff.
+pub(crate) fn push_distinct_incumbent_entry<T>(
+    pool: &mut Vec<T>,
+    item: T,
+    same_values: impl Fn(&T, &T) -> bool,
+    cmp_items: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> bool {
+    if pool.iter().any(|existing| same_values(existing, &item)) {
+        return false;
+    }
+
+    pool.push(item);
+    pool.sort_by(cmp_items);
+
+    true
+}
+
+/// Inserts a distinct kernel-space primal candidate into the canonically sorted coordinator pool.
+pub(crate) fn push_incumbent_kernel_pool(
+    pool: &mut Vec<Arc<heur::PrimalCandidate>>,
+    cand: heur::PrimalCandidate,
+) -> bool {
+    push_distinct_incumbent_entry(
+        pool,
+        Arc::new(cand),
+        |existing, item| existing.values == item.values,
+        |a, b| {
+            a.objective
+                .cmp(&b.objective)
+                .then_with(|| a.slot.cmp(&b.slot))
+        },
+    )
 }
 
 /// Initialization arguments constructing [`CoordinatorState`] cleanly.
@@ -86,7 +187,7 @@ pub(crate) struct CoordinatorInit {
     pub(crate) cut_pool: pool::CutPool,
     pub(crate) fixings: reduced_costs::GlobalFixingTable,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
-    pub(crate) incumbent_kernel_cand: Option<heur::PrimalCandidate>,
+    pub(crate) incumbent_kernel_pool: Vec<heur::PrimalCandidate>,
     pub(crate) best_dual_bound: Option<number::Rational>,
     pub(crate) held_limits: Vec<number::Rational>,
     pub(crate) root_primals: Option<Vec<f64>>,
@@ -126,32 +227,58 @@ pub(crate) fn commit_barrier_epoch(
         .map(|inc| inc.point.objective.clone());
     let prev_lb = coord.best_dual_bound.clone();
 
+    let single_worker_id = if results.len() == 1 {
+        results.first().map(|r| r.worker_id)
+    } else {
+        None
+    };
     let mut clk_deltas = Vec::with_capacity(results.len());
     let mut learned_clauses_batch = Vec::new();
     let mut separated_cuts_batch = Vec::new();
     let mut ps_updated = false;
     let mut ledger_updated = false;
+    let mut rens_ran_in_epoch = false;
+    let mut best_epoch_snap: Option<node_tasks::FractionalNodeSnapshot> = None;
+    let mut max_cooldown_steps = 0_u32;
+    let mut epoch_sb_improved = 0_usize;
+    let mut epoch_sb_zero_gain = 0_usize;
     #[cfg(feature = "vipr")]
     let mut fragments = Vec::new();
 
     for res in results {
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
+        let rens_calls = res.heur_ledger.slot(ledger::RuleFamily::Rens.slot()).calls;
+        if rens_calls > 0 {
+            rens_ran_in_epoch = true;
+        }
         if res.heur_ledger.global().calls > 0 || res.heur_ledger.global().work_spent_sub_ticks > 0 {
             targets.heur_ledger.merge_barrier_delta(&res.heur_ledger);
             ledger_updated = true;
         }
 
-        if res.last_primals.is_some() {
-            coord.last_primals = res.last_primals;
+        if let Some(primals) = res.last_primals {
+            coord.last_primals = Some(Arc::new(primals));
+        }
+        if let Some(snap) = res.frac_snapshot
+            && node_tasks::is_better_frac_snapshot(&snap, best_epoch_snap.as_ref())
+        {
+            best_epoch_snap = Some(snap);
         }
 
         // Merge verified incumbent candidates deterministically.
         for cand in res.candidates {
-            let better = coord
-                .incumbent
-                .as_ref()
-                .is_none_or(|old| cand.point.objective < old.point.objective);
+            if let Some(crushed) = crush_incumbent_for_pool(ctx, &cand)
+                && push_incumbent_kernel_pool(&mut coord.incumbent_kernel_pool, crushed)
+            {
+                coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
+            }
+            let better = coord.incumbent.as_ref().is_none_or(|old| {
+                cand.point.objective < old.point.objective
+                    || (ctx.objective.position == problem::objective::Position::Earlier
+                        && cand.point.objective == old.point.objective
+                        && cand.rank_objectives < old.rank_objectives)
+            });
             if better {
                 coord.solutions_found = coord.solutions_found.saturating_add(1);
                 targets
@@ -161,7 +288,6 @@ pub(crate) fn commit_barrier_epoch(
                         objective: cand.point.objective.clone(),
                         source: cand.point.source,
                     });
-                coord.incumbent_kernel_cand = crush_incumbent_for_pool(ctx, &cand).map(Arc::new);
                 coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
                 coord.incumbent = Some(cand);
                 coord.frontier.set_incumbent_present(policy::Switch::On);
@@ -186,20 +312,28 @@ pub(crate) fn commit_barrier_epoch(
             let _ = coord
                 .global_fixings
                 .merge_fixings(&res.epoch_delta.global_fixings);
+            coord.global_fixings_rev = coord.global_fixings_rev.saturating_add(1);
         }
-        if !res.epoch_delta.pseudocosts.observations.is_empty()
-            || !res.epoch_delta.pseudocosts.sb_rounds.is_empty()
-            || res.epoch_delta.pseudocosts.cooldown_steps > 0
+        let mut ps_delta = res.epoch_delta.pseudocosts;
+        if !ps_delta.observations.is_empty()
+            || !ps_delta.sb_rounds.is_empty()
+            || ps_delta.cooldown_steps > 0
         {
-            let mut batch = res.epoch_delta.pseudocosts.clone();
-            batch.flush_into(
-                Arc::make_mut(&mut coord.pseudocost_table),
-                mip_policy.branch.scoring,
-                mip_policy.branch.sb_backoff,
-            );
             ps_updated = true;
         }
-        coord.pseudocosts.merge_from(res.epoch_delta.pseudocosts);
+        max_cooldown_steps = max_cooldown_steps.max(ps_delta.cooldown_steps);
+        ps_delta.cooldown_steps = 0;
+        for round in ps_delta.sb_rounds.drain(..) {
+            match round {
+                branch::SbRoundOutcome::ImprovedBoundOrCutoff => {
+                    epoch_sb_improved = epoch_sb_improved.saturating_add(1);
+                }
+                branch::SbRoundOutcome::ZeroGain => {
+                    epoch_sb_zero_gain = epoch_sb_zero_gain.saturating_add(1);
+                }
+            }
+        }
+        coord.pseudocosts.merge_from(ps_delta);
 
         if !res.separated_cuts.is_empty() {
             separated_cuts_batch.extend(res.separated_cuts);
@@ -211,8 +345,43 @@ pub(crate) fn commit_barrier_epoch(
         }
     }
 
+    if rens_ran_in_epoch {
+        coord.last_rens_frac_snapshot_rev = coord.last_frac_snapshot_rev;
+    }
+    if let Some(snap) = best_epoch_snap {
+        coord.last_frac_snapshot = Some(Arc::new(snap));
+        coord.last_frac_snapshot_rev = coord.last_frac_snapshot_rev.saturating_add(1);
+    }
+    coord.pseudocosts.cooldown_steps = coord.pseudocosts.cooldown_steps.max(max_cooldown_steps);
+    if epoch_sb_improved > 0 || epoch_sb_zero_gain > 0 {
+        if epoch_sb_improved >= epoch_sb_zero_gain {
+            coord
+                .pseudocosts
+                .sb_rounds
+                .push(branch::SbRoundOutcome::ImprovedBoundOrCutoff);
+        } else {
+            coord
+                .pseudocosts
+                .sb_rounds
+                .push(branch::SbRoundOutcome::ZeroGain);
+        }
+    }
+    if !coord.pseudocosts.observations.is_empty()
+        || !coord.pseudocosts.sb_rounds.is_empty()
+        || coord.pseudocosts.cooldown_steps > 0
+        || !coord.pseudocosts.conflict_bumps.is_empty()
+        || !coord.pseudocosts.inference_bumps.is_empty()
+    {
+        coord.pseudocosts.flush_into(
+            Arc::make_mut(&mut coord.pseudocost_table),
+            mip_policy.branch.scoring,
+            mip_policy.branch.sb_backoff,
+        );
+    }
     if ps_updated {
+        let prev_rev = coord.pseudocost_rev;
         coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
+        coord.pseudocost_last_writer = single_worker_id.map(|w| (w, prev_rev));
     }
     if ledger_updated {
         coord.heur_ledger_rev = coord.heur_ledger_rev.saturating_add(1);
@@ -230,7 +399,9 @@ pub(crate) fn commit_barrier_epoch(
             None,
             &mut dummy_clk,
         );
+        let prev_rev = coord.clauses_rev;
         coord.clauses_rev = coord.clauses_rev.saturating_add(1);
+        coord.clauses_last_writer = single_worker_id.map(|w| (w, prev_rev));
         let d = dummy_clk.take_delta();
         targets.global_clock.merge_deltas([d]);
     }
@@ -239,6 +410,15 @@ pub(crate) fn commit_barrier_epoch(
         let pool_mut = Arc::make_mut(&mut coord.cut_pool);
         let mut inserted_any = false;
         for c in separated_cuts_batch {
+            if single_worker_id.is_none()
+                && !crate::search::root_tasks::accept_nonbin_cut(
+                    &ctx.problems.problem,
+                    &c,
+                    &mip_policy.search.par_root,
+                )
+            {
+                continue;
+            }
             if pool_mut.insert(c).is_some() {
                 inserted_any = true;
             }
@@ -250,7 +430,9 @@ pub(crate) fn commit_barrier_epoch(
                 .len()
                 .saturating_sub(mip_policy.cuts.pool_capacity.get() as usize);
             let _trimmed = pool_mut.purge_oldest(excess);
+            let prev_rev = coord.pool_rev;
             coord.pool_rev = coord.pool_rev.saturating_add(1);
+            coord.pool_last_writer = single_worker_id.map(|w| (w, prev_rev));
         }
     }
 
@@ -317,10 +499,15 @@ pub(crate) fn crush_incumbent_for_pool(
         .postsolve
         .crush_rational(&inc.point.values)
         .ok()?;
+    let objective = verify::evaluate_level_objective_exact(
+        &ctx.problems.kernel_model,
+        ctx.objective.active_slot,
+        &values,
+    );
 
     Some(heur::PrimalCandidate {
         values,
-        objective: inc.point.objective.clone(),
+        objective,
         source: inc.point.source,
         slot: inc.point.slot,
     })
@@ -361,6 +548,7 @@ pub(crate) struct PolishCallContext<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) current_incumbent: Option<search::IncumbentRecord>,
+    pub(crate) held_limits: &'a [number::Rational],
     pub(crate) best_dual: Option<&'a number::Rational>,
     pub(crate) global_metrics: &'a mut metrics::Metrics,
     pub(crate) solutions_found: u32,
@@ -429,6 +617,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
         return call.current_incumbent;
     };
     let inc_obj = inc.point.objective.clone();
+    let inc_rank = inc.rank_objectives.clone();
     let inc_vals = inc.point.values.clone();
     call.observer.on_event(&search::SearchEvent::StageEntered {
         stage: search::DriverStage::Polish,
@@ -506,8 +695,8 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             lp_policy: &call.mip_policy.lp_bridge,
             incumbent_bound: Some(&inc_obj),
             incumbent_rank: None,
-            held_limits: &[],
-            cutoff_rule: candidate::CutoffRule::StrictlyLess,
+            held_limits: call.held_limits,
+            cutoff_rule: node_tasks::cutoff_rule_for_ctx(call.ctx),
             source: space::lazy::Source::Heuristic,
         };
         let eval_res = candidate::CandidateEvaluator::evaluate(
@@ -525,6 +714,10 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                 call.global_metrics.nodes_processed(),
                 call.global_clock.level_sub_ticks(),
             )
+            && (new_inc.point.objective < inc_obj
+                || (call.ctx.objective.position == problem::objective::Position::Earlier
+                    && new_inc.point.objective == inc_obj
+                    && new_inc.rank_objectives < inc_rank))
         {
             call.observer
                 .on_event(&search::SearchEvent::IncumbentAccepted {
@@ -571,7 +764,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
             incumbent_bound: best.as_ref().map(|b| &b.point.objective),
             incumbent_rank: None,
             held_limits: exact_held,
-            cutoff_rule: candidate::CutoffRule::StrictlyLess,
+            cutoff_rule: node_tasks::cutoff_rule_for_ctx(ctx),
             source: src_tag,
         };
         let res = candidate::CandidateEvaluator::evaluate(
@@ -589,9 +782,12 @@ pub(crate) fn verify_carried_or_warm_incumbent(
                 0,
                 0,
             )
-            && best
-                .as_ref()
-                .is_none_or(|b| rec.point.objective < b.point.objective)
+            && best.as_ref().is_none_or(|b| {
+                rec.point.objective < b.point.objective
+                    || (ctx.objective.position == problem::objective::Position::Earlier
+                        && rec.point.objective == b.point.objective
+                        && rec.rank_objectives < b.rank_objectives)
+            })
         {
             best = Some(rec);
         }
@@ -633,4 +829,439 @@ pub(crate) fn build_opt_witness(
         space::Rank::new(rank_vals, Vec::new()),
         active_level,
     ))
+}
+
+/// Deduces exact global reduced-cost fixings from saved root reduced costs whenever the incumbent
+/// improves, merging any strictly tighter bounds into [`CoordinatorState::global_fixings`].
+pub(crate) fn apply_incumbent_reduced_cost_fixings(
+    coord: &mut CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    root_reduced_costs: Option<&reduced_costs::SafeReducedCostTable>,
+) -> usize {
+    if mip_policy.cert.mode == policy::CertifiedMode::Vipr {
+        return 0;
+    }
+    let (Some(inc), Some(rc_table)) = (&coord.incumbent, root_reduced_costs) else {
+        return 0;
+    };
+    let validity = rc_table.validity();
+    let Some(cutoff_val) = validity.join(ctx.objective.cutoff_validity()) else {
+        return 0;
+    };
+    if cutoff_val.region() != space::validity::Region::Global
+        || !cutoff_val.reach().holds_at(ctx.objective.active_level)
+    {
+        return 0;
+    }
+
+    let raw_fixings = rc_table.exact_optimal_face_fixings(&inc.point.objective);
+    if raw_fixings.is_empty() {
+        return 0;
+    }
+
+    let incoming: Vec<reduced_costs::GlobalFixing> = raw_fixings
+        .into_iter()
+        .map(|(col, side, val)| reduced_costs::GlobalFixing::new(col, side, val, cutoff_val))
+        .collect();
+
+    let merged = coord.global_fixings.merge_fixings(&incoming);
+    coord.global_fixings_rev = coord.global_fixings_rev.saturating_add(1);
+
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::{clock, domain, problem, space};
+    use milp_exact::{number, value};
+
+    use crate::branch::{reduced_costs, state, store};
+    use crate::cuts::pool;
+    use crate::heur;
+    use crate::lp_bridge::verify;
+    use crate::{policy, search};
+
+    #[test]
+    fn incumbent_improvement_triggers_exact_global_reduced_cost_fixings() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 10)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        // Root LP bound = 2, nonbasic x1 at lower bound 0 has exact |rc| = 8.
+        let raw_rc = verify::RawReducedCostBundle {
+            lp_bound: value::Value::from_i128(2),
+            entries: vec![verify::RawReducedCost {
+                column: x1,
+                anchor_side: domain::Side::Lower,
+                session_lower: 0,
+                session_upper: 1,
+                abs_rc: number::Rational::from(8_i64),
+            }],
+        };
+        let rc_table = reduced_costs::SafeReducedCostTable::from_root_outcome(
+            ctx.objective.active_level,
+            prob.validity(),
+            0,
+            &ctx.problems.problem,
+            &raw_rc,
+            &[],
+        )
+        .expect("rc table");
+
+        // Loose incumbent (obj = 12, gap = 10 >= 8) cannot fix x1 yet.
+        let mut coord = super::CoordinatorState::new(super::CoordinatorInit {
+            mip_policy: mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool: pool::CutPool::with_capacity(4),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: Some(search::IncumbentRecord {
+                point: heur::PrimalCandidate {
+                    values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
+                    objective: number::Rational::from(12_i64),
+                    source: heur::CandidateSource::Rounding,
+                    slot: policy::HeuristicSlot::GLOBAL,
+                },
+                found_at_node: 0,
+                found_work_sub_ticks: 0,
+                rank_objectives: vec![number::Rational::from(12_i64)],
+            }),
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: Some(number::Rational::from(2_i64)),
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        assert_eq!(
+            super::apply_incumbent_reduced_cost_fixings(&mut coord, &ctx, &mip, Some(&rc_table)),
+            0
+        );
+
+        // Improved incumbent (obj = 9, gap = 7 < 8) fixes x1 <= 0 globally.
+        coord.incumbent = Some(search::IncumbentRecord {
+            point: heur::PrimalCandidate {
+                values: vec![number::Rational::from(1_i64), number::Rational::from(0_i64)],
+                objective: number::Rational::from(9_i64),
+                source: heur::CandidateSource::Rins,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            found_at_node: 5,
+            found_work_sub_ticks: 1_000,
+            rank_objectives: vec![number::Rational::from(9_i64)],
+        });
+        let added =
+            super::apply_incumbent_reduced_cost_fixings(&mut coord, &ctx, &mip, Some(&rc_table));
+        assert_eq!(added, 1);
+        assert!(
+            coord
+                .global_fixings
+                .active_slice(ctx.objective.active_level, None)
+                .iter()
+                .any(|f| {
+                    f.column == x1
+                        && f.side == domain::Side::Upper
+                        && f.value == 0
+                        && f.validity.reach()
+                            == milp_core::space::validity::Reach::Level(ctx.objective.active_level)
+                })
+        );
+    }
+
+    #[test]
+    fn crush_incumbent_for_pool_evaluates_reduced_space_objective_without_original_offset() {
+        let mut orig_b = problem::builder::Builder::new();
+        let ox0 = orig_b.add_binary().expect("ox0");
+        let ox1 = orig_b.add_binary().expect("ox1");
+        orig_b
+            .add_linear_domain(
+                vec![(ox1, 1)],
+                domain::Range::Equal(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("fix_ox1");
+        orig_b
+            .add_linear_domain(
+                vec![(ox0, 1), (ox1, 1)],
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+        orig_b
+            .add_level(
+                problem::objective::Sense::Minimize,
+                vec![(ox0, 5), (ox1, 100)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+        let orig_prob = Arc::new(orig_b.build().expect("orig"));
+        let mip = policy::MipPolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+        let (pre_out, _) = crate::search::restart::run_bounded_presolve(
+            &orig_prob,
+            mip.presolve,
+            space::Acceptance::Every,
+            &mip,
+            (&mut gclk, &mut clk),
+            None,
+        )
+        .expect("presolve ok");
+        let ctx = match pre_out {
+            crate::presolve::record::Outcome::Reduced(red) => {
+                crate::search::restart::build_level_ctx(
+                    Arc::new(red.problem),
+                    orig_prob,
+                    red.postsolve,
+                    red.structure,
+                    0,
+                )
+                .expect("ctx")
+            }
+            other => panic!("expected Reduced presolve outcome, got {other:?}"),
+        };
+        let inc = search::IncumbentRecord {
+            point: heur::PrimalCandidate {
+                values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
+                objective: number::Rational::from(105_i64),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            found_at_node: 0,
+            found_work_sub_ticks: 0,
+            rank_objectives: vec![number::Rational::from(105_i64)],
+        };
+        let crushed = super::crush_incumbent_for_pool(&ctx, &inc).expect("crushed");
+        let expected_reduced = crate::heur::verify::evaluate_level_objective_exact(
+            &ctx.problems.kernel_model,
+            0,
+            &crushed.values,
+        );
+        assert_eq!(crushed.objective, expected_reduced);
+        assert_ne!(
+            crushed.objective, inc.point.objective,
+            "reduced-space objective must reflect presolve offset/scaling rather than copying original objective"
+        );
+    }
+
+    #[test]
+    fn commit_merges_sb_cooldown_with_max_and_majority_and_tracks_tree_rens() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        b.add_linear_domain(
+            vec![(x0, 1)],
+            domain::Range::AtLeast(0),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mut mip = policy::MipPolicy::default();
+        mip.branch.sb_backoff.enabled = policy::Switch::On;
+        mip.branch.sb_backoff.zero_gain_trigger_rounds = policy::PositiveCount::const_new(2);
+        mip.branch.sb_backoff.base_cooldown_nodes = policy::PositiveCount::const_new(4);
+
+        let mut coord = super::CoordinatorState::new(super::CoordinatorInit {
+            mip_policy: mip,
+            frontier: store::FrontierQueue::new(mip.branch.node_selection),
+            cut_pool: pool::CutPool::with_capacity(4),
+            fixings: reduced_costs::GlobalFixingTable::new(),
+            incumbent: None,
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: None,
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut metrics = crate::kernel::metrics::Metrics::new();
+        let mut ledger = heur::HeuristicLedger::new();
+        let mut obs = search::NullObserver;
+
+        let make_worker = |wid: u16,
+                           sb_round: Option<crate::branch::SbRoundOutcome>,
+                           cooldown_steps: u32,
+                           rens_run: bool| {
+            let mut ep_delta = crate::branch::worker::WorkerEpochDelta::default();
+            if let Some(round) = sb_round {
+                ep_delta.pseudocosts.sb_rounds.push(round);
+            }
+            ep_delta.pseudocosts.cooldown_steps = cooldown_steps;
+            let mut wl = heur::HeuristicLedger::new();
+            if rens_run {
+                wl.record(heur::LedgerDelta::new(
+                    super::ledger::RuleFamily::Rens.slot(),
+                    1_024,
+                    heur::SlotOutcome::NoSolution,
+                    0,
+                ));
+            }
+            super::node_tasks::WorkerTaskResult {
+                worker_id: clock::WorkerId::new(wid),
+                epoch_delta: ep_delta,
+                spawned: Vec::new(),
+                paused_task: None,
+                candidates: Vec::new(),
+                separated_cuts: Vec::new(),
+                heur_ledger: wl,
+                last_primals: None,
+                frac_snapshot: None,
+                clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(wid)),
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
+            }
+        };
+
+        // Epoch 1: 3 workers report ZeroGain and 1 worker reports ImprovedBoundOrCutoff -> ZeroGain wins.
+        let r1 = vec![
+            make_worker(0, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(1, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(2, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(
+                3,
+                Some(crate::branch::SbRoundOutcome::ImprovedBoundOrCutoff),
+                0,
+                true,
+            ),
+        ];
+        super::commit_barrier_epoch(
+            &mut coord,
+            &ctx,
+            &mip,
+            r1,
+            super::CommitTargets {
+                global_clock: &mut gclk,
+                global_metrics: &mut metrics,
+                heur_ledger: &mut ledger,
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+                observer: &mut obs,
+            },
+        )
+        .expect("commit1");
+        assert_eq!(ledger.slot(super::ledger::RuleFamily::Rens.slot()).calls, 1);
+        assert_eq!(
+            coord.last_rens_frac_snapshot_rev,
+            coord.last_frac_snapshot_rev
+        );
+        assert!(!coord.pseudocost_table.in_cooldown());
+
+        // Epoch 2: 3 ZeroGain + 1 ImprovedBoundOrCutoff reaches trigger=2 -> enters cooldown (4 nodes).
+        let r2 = vec![
+            make_worker(0, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(1, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(2, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(
+                3,
+                Some(crate::branch::SbRoundOutcome::ImprovedBoundOrCutoff),
+                0,
+                false,
+            ),
+        ];
+        super::commit_barrier_epoch(
+            &mut coord,
+            &ctx,
+            &mip,
+            r2,
+            super::CommitTargets {
+                global_clock: &mut gclk,
+                global_metrics: &mut metrics,
+                heur_ledger: &mut ledger,
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+                observer: &mut obs,
+            },
+        )
+        .expect("commit2");
+        assert!(coord.pseudocost_table.in_cooldown());
+
+        // Epoch 3: 4 workers each step 1 node during cooldown -> cooldown steps by max (1), not sum (4).
+        let r3 = vec![
+            make_worker(0, None, 1, false),
+            make_worker(1, None, 1, false),
+            make_worker(2, None, 1, false),
+            make_worker(3, None, 1, false),
+        ];
+        super::commit_barrier_epoch(
+            &mut coord,
+            &ctx,
+            &mip,
+            r3,
+            super::CommitTargets {
+                global_clock: &mut gclk,
+                global_metrics: &mut metrics,
+                heur_ledger: &mut ledger,
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+                observer: &mut obs,
+            },
+        )
+        .expect("commit3");
+        assert!(
+            coord.pseudocost_table.in_cooldown(),
+            "cooldown of 4 must remain active after 1 parallel epoch (max=1, not sum=4)"
+        );
+
+        // Epoch 4: 2 ImprovedBoundOrCutoff vs 2 ZeroGain -> improved >= zero_gain resets cooldown.
+        let r4 = vec![
+            make_worker(
+                0,
+                Some(crate::branch::SbRoundOutcome::ImprovedBoundOrCutoff),
+                0,
+                false,
+            ),
+            make_worker(
+                1,
+                Some(crate::branch::SbRoundOutcome::ImprovedBoundOrCutoff),
+                0,
+                false,
+            ),
+            make_worker(2, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+            make_worker(3, Some(crate::branch::SbRoundOutcome::ZeroGain), 0, false),
+        ];
+        super::commit_barrier_epoch(
+            &mut coord,
+            &ctx,
+            &mip,
+            r4,
+            super::CommitTargets {
+                global_clock: &mut gclk,
+                global_metrics: &mut metrics,
+                heur_ledger: &mut ledger,
+                #[cfg(feature = "vipr")]
+                vipr_rec: None,
+                observer: &mut obs,
+            },
+        )
+        .expect("commit4");
+        assert!(
+            !coord.pseudocost_table.in_cooldown(),
+            "improved >= zero_gain must clear SB cooldown"
+        );
+    }
 }

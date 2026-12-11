@@ -2,9 +2,10 @@
 //! implications, variable upper bounds, and constraint lock counts) scoped by
 //! [`validity::Validity`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::clock;
+use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
 
@@ -422,7 +423,7 @@ impl Structure {
         Self::default()
     }
 
-    /// Extracts initial cliques, unit implications, and global lock counts
+    /// Extracts initial cliques, GUBs, implications, VUBs, and global lock counts
     /// (including native indicator literals/payloads and cardinalities) while
     /// pricing extraction operations on `clock`.
     #[must_use]
@@ -436,26 +437,63 @@ impl Structure {
         };
         let root_validity = global_validity();
         let cols = km.columns();
+        let mut seen_imps: BTreeSet<(
+            column::Id,
+            domain::Side,
+            i64,
+            column::Id,
+            domain::Side,
+            i64,
+        )> = BTreeSet::new();
+
+        let base_ops = u64::try_from(km.total_nnz())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(64)
+            .saturating_add(65_536);
+        let cap_sub_ticks = clock
+            .weights()
+            .charge_for(clock::CounterFamily::Detection, base_ops)
+            .max(1);
+        let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks);
+        let clk = frame.clock_mut();
 
         for (slot, row) in km.linear_rows().iter().enumerate() {
             let terms = km.linear_terms(slot);
-            clock.record(
+            clk.record(
                 clock::CounterFamily::Detection,
                 u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
             for term in terms {
                 out.locks.lock_term(term.column, term.coeff, row.range);
             }
-            if let Some((sense, members)) = try_extract_unit_clique(terms, row.range, cols) {
-                let _ = out.cliques.insert(CliqueRecord {
-                    members,
-                    sense,
-                    support: Some(row.id),
-                    validity: root_validity,
-                });
+            if clk.is_frame_expired() {
+                continue;
             }
-            if let Some(vub) = try_extract_vub(terms, row.range, cols, root_validity) {
-                out.vubs.insert(vub);
+            let is_unit_clique =
+                if let Some((sense, members)) = try_extract_unit_clique(terms, row.range, cols) {
+                    let _ = out.cliques.insert(CliqueRecord {
+                        members,
+                        sense,
+                        support: Some(row.id),
+                        validity: root_validity,
+                    });
+                    true
+                } else {
+                    false
+                };
+            if terms.len() == 2 {
+                extract_two_var_vubs_and_implications(
+                    TwoVarRowContext {
+                        terms,
+                        range: row.range,
+                        row_id: row.id,
+                        cols,
+                        is_unit_clique,
+                        validity: root_validity,
+                    },
+                    &mut out,
+                    &mut seen_imps,
+                );
             }
         }
 
@@ -463,7 +501,7 @@ impl Structure {
         // so down/up-lock reductions cannot fix payload columns unsoundly.
         for (slot, ind) in km.indicators().iter().enumerate() {
             let terms = km.indicator_terms(slot);
-            clock.record(
+            clk.record(
                 clock::CounterFamily::Detection,
                 u64::try_from(terms.len().saturating_add(1).div_ceil(8).max(1)).unwrap_or(1),
             );
@@ -478,27 +516,36 @@ impl Structure {
                     }
                 }
             }
-            if terms.len() == 1
+            if !clk.is_frame_expired()
+                && terms.len() == 1
                 && let Some(only) = terms.first()
             {
                 let (lo, hi) = ind.range.bounds();
                 let trig = trail::Literal::from_indicator(ind.literal, ind.active_on);
                 if only.coeff == 1 && ind.mode.includes_if() {
                     if let Some(v) = lo {
-                        let _ = out.implications.insert(ImplicationEdge {
-                            trigger: trig,
-                            implied: trail::Literal::lower(only.column, v),
-                            support: Some(ind.id),
-                            validity: root_validity,
-                        });
+                        insert_unique_implication(
+                            &mut out.implications,
+                            &mut seen_imps,
+                            ImplicationEdge {
+                                trigger: trig,
+                                implied: trail::Literal::lower(only.column, v),
+                                support: Some(ind.id),
+                                validity: root_validity,
+                            },
+                        );
                     }
                     if let Some(v) = hi {
-                        let _ = out.implications.insert(ImplicationEdge {
-                            trigger: trig,
-                            implied: trail::Literal::upper(only.column, v),
-                            support: Some(ind.id),
-                            validity: root_validity,
-                        });
+                        insert_unique_implication(
+                            &mut out.implications,
+                            &mut seen_imps,
+                            ImplicationEdge {
+                                trigger: trig,
+                                implied: trail::Literal::upper(only.column, v),
+                                support: Some(ind.id),
+                                validity: root_validity,
+                            },
+                        );
                     }
                 }
             }
@@ -506,7 +553,7 @@ impl Structure {
 
         for (slot, card) in km.cardinalities().iter().enumerate() {
             let cols_slice = km.cardinality_columns(slot);
-            clock.record(
+            clk.record(
                 clock::CounterFamily::Detection,
                 u64::try_from(cols_slice.len().div_ceil(8).max(1)).unwrap_or(1),
             );
@@ -514,7 +561,8 @@ impl Structure {
             for &col in cols_slice {
                 out.locks.lock_term(col, 1, card_range);
             }
-            if card.rhs == 1
+            if !clk.is_frame_expired()
+                && card.rhs == 1
                 && matches!(
                     card.sense,
                     constraint::CardinalitySense::AtMost | constraint::CardinalitySense::Equal
@@ -538,6 +586,12 @@ impl Structure {
                 }
             }
         }
+
+        // Do not expand all cliques pairwise into `implications` here: `Propagation`
+        // handles cliques natively via `cliques_of(col)`, and O(|C|^2) expansion inflates
+        // propagation clock work across set-partitioning and assignment models.
+        extract_structure_gubs(km, &mut out, root_validity, clk);
+        let _ = frame.finish();
 
         out
     }
@@ -579,22 +633,60 @@ pub fn is_valid_at(
     }
 }
 
+fn insert_unique_implication(
+    table: &mut ImplicationTable,
+    seen: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
+    edge: ImplicationEdge,
+) {
+    if edge.trigger.column == edge.implied.column {
+        return;
+    }
+    let key = (
+        edge.trigger.column,
+        edge.trigger.side,
+        edge.trigger.value,
+        edge.implied.column,
+        edge.implied.side,
+        edge.implied.value,
+    );
+    if seen.insert(key) {
+        let _ = table.insert(edge);
+    }
+}
+
+fn floor_div_i128(num: i128, den: i128) -> Option<i128> {
+    if den == 0 {
+        return None;
+    }
+    if den > 0 {
+        num.checked_div_euclid(den)
+    } else {
+        num.checked_neg()?.checked_div_euclid(den.checked_neg()?)
+    }
+}
+
+fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
+    if den == 0 {
+        return None;
+    }
+    if den > 0 {
+        num.checked_neg()?.checked_div_euclid(den)?.checked_neg()
+    } else {
+        num.checked_div_euclid(den.checked_neg()?)?.checked_neg()
+    }
+}
+
 fn try_extract_unit_clique(
     terms: &[model::CsrTerm],
-    range: milp_core::domain::Range,
+    range: domain::Range,
     cols: &[model::ColumnSpec],
 ) -> Option<(CliqueSense, Vec<BinaryLiteral>)> {
     if terms.len() < 2 {
         return None;
     }
-    let (lo, hi) = range.bounds();
-    let (sense, target_sum) = match (lo, hi) {
-        (Some(1), Some(1)) => (CliqueSense::ExactlyOne, 1_i64),
-        (None, Some(1)) => (CliqueSense::AtMostOne, 1_i64),
-        _ => return None,
-    };
 
-    // Match `sum_{i in P} x_i + sum_{j in N} (1 - x_j) <= 1` (so `sum (+1) - sum (-1) <= 1 - |N|`).
+    // First scan all +/-1 binary coefficients before testing RHS against `1 - |N|` or `|P| - 1`.
+    let mut pos_count = 0_i64;
     let mut neg_count = 0_i64;
     let mut members = Vec::with_capacity(terms.len());
     for term in terms {
@@ -603,6 +695,7 @@ fn try_extract_unit_clique(
             return None;
         }
         if term.coeff == 1 {
+            pos_count = pos_count.checked_add(1)?;
             members.push(BinaryLiteral::new(term.column, BinaryPolarity::One));
         } else if term.coeff == -1 {
             neg_count = neg_count.checked_add(1)?;
@@ -611,72 +704,464 @@ fn try_extract_unit_clique(
             return None;
         }
     }
-    let rhs_expected = target_sum.checked_sub(neg_count)?;
-    if hi != Some(rhs_expected) {
-        return None;
-    }
-    if sense == CliqueSense::ExactlyOne && lo != Some(rhs_expected) {
-        return None;
+
+    let (lo, hi) = range.bounds();
+    // Upper-side clique: `sum_{i in P} x_i - sum_{j in N} x_j <= 1 - |N|`.
+    if let Some(rhs_hi) = 1_i64.checked_sub(neg_count)
+        && hi == Some(rhs_hi)
+    {
+        let sense = if lo == Some(rhs_hi) {
+            CliqueSense::ExactlyOne
+        } else {
+            CliqueSense::AtMostOne
+        };
+        return Some((sense, members));
     }
 
-    Some((sense, members))
+    // Lower-side clique: `sum_{i in P} x_i - sum_{j in N} x_j >= |P| - 1`
+    // <=> `sum_{i in P} (1 - x_i) + sum_{j in N} x_j <= 1`.
+    if let Some(rhs_lo) = pos_count.checked_sub(1)
+        && lo == Some(rhs_lo)
+    {
+        let sense = if hi == Some(rhs_lo) {
+            CliqueSense::ExactlyOne
+        } else {
+            CliqueSense::AtMostOne
+        };
+        for m in &mut members {
+            *m = m.negated();
+        }
+        return Some((sense, members));
+    }
+
+    None
 }
 
-fn try_extract_vub(
-    terms: &[model::CsrTerm],
-    range: milp_core::domain::Range,
-    cols: &[model::ColumnSpec],
+struct TwoVarRowContext<'a> {
+    terms: &'a [model::CsrTerm],
+    range: domain::Range,
+    row_id: constraint::Id,
+    cols: &'a [model::ColumnSpec],
+    is_unit_clique: bool,
     validity: validity::Validity,
-) -> Option<VubEntry> {
-    if terms.len() != 2 {
-        return None;
-    }
-    let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
-        return None;
+}
+
+fn extract_two_var_vubs_and_implications(
+    ctx: TwoVarRowContext<'_>,
+    out: &mut Structure,
+    seen_imps: &mut BTreeSet<(column::Id, domain::Side, i64, column::Id, domain::Side, i64)>,
+) {
+    let (Some(t0), Some(t1)) = (ctx.terms.first(), ctx.terms.get(1)) else {
+        return;
     };
     if t0.column == t1.column || t0.coeff == 0 || t1.coeff == 0 {
-        return None;
+        return;
     }
-    let b0 = cols.get(t0.column.slot()).is_some_and(|c| c.binary);
-    let b1 = cols.get(t1.column.slot()).is_some_and(|c| c.binary);
-    if b0 == b1 {
-        return None;
+    let b0 = ctx.cols.get(t0.column.slot()).is_some_and(|c| c.binary);
+    let b1 = ctx.cols.get(t1.column.slot()).is_some_and(|c| c.binary);
+    if !b0 && !b1 {
+        return;
     }
-    let ((bin_id, a_bin), (var_id, a_var)) = if b0 {
-        (
-            (t0.column, i128::from(t0.coeff)),
-            (t1.column, i128::from(t1.coeff)),
-        )
+
+    if ctx.is_unit_clique {
+        // Unit cliques are already tracked in `out.cliques` and handled directly
+        // by propagation without duplicating binary edges.
+        return;
+    }
+
+    let pairs: [(model::CsrTerm, model::CsrTerm); 2] = if b0 && b1 {
+        [(*t0, *t1), (*t1, *t0)]
+    } else if b0 {
+        [(*t0, *t1), (*t0, *t1)]
     } else {
-        (
-            (t1.column, i128::from(t1.coeff)),
-            (t0.column, i128::from(t0.coeff)),
-        )
+        [(*t1, *t0), (*t1, *t0)]
     };
-    let (lo, hi) = range.bounds();
-    let upper_rhs = if a_var > 0 {
-        hi.map(i128::from)
-    } else if a_var < 0 {
-        lo.map(i128::from)
-    } else {
-        None
-    }?;
-    if upper_rhs % a_var != 0 || a_bin % a_var != 0 {
-        return None;
+    let pair_count = if b0 && b1 { 2_usize } else { 1_usize };
+    let (lo, hi) = ctx.range.bounds();
+
+    for &(bin_term, var_term) in pairs.iter().take(pair_count) {
+        let Some(var_spec) = ctx.cols.get(var_term.column.slot()) else {
+            continue;
+        };
+        let is_int = var_spec.integrality == column::Integrality::Integer;
+
+        let extracted_vub = if let Some(vub) =
+            try_extract_vub_pair(bin_term, var_term, (lo, hi), is_int, ctx.validity)
+        {
+            out.vubs.insert(vub);
+            true
+        } else {
+            false
+        };
+        if extracted_vub && (!b0 || !b1) {
+            // Pure non-binary VUB rows are already stored in `out.vubs` and linear propagation;
+            // skip emitting weaker `out.implications` copies that would double-count in cuts.
+            continue;
+        }
+
+        // Emit VLB and non-unit binary-binary implication edges for `bin = 0` and `bin = 1`.
+        let a_bin = i128::from(bin_term.coeff);
+        let a_var = i128::from(var_term.coeff);
+        for bin_val in [0_i64, 1_i64] {
+            let Some(shift) = a_bin.checked_mul(i128::from(bin_val)) else {
+                continue;
+            };
+            let rem_lo = lo.map(i128::from).and_then(|l| l.checked_sub(shift));
+            let rem_hi = hi.map(i128::from).and_then(|h| h.checked_sub(shift));
+            let trigger = if bin_val == 1 {
+                trail::Literal::lower(bin_term.column, 1)
+            } else {
+                trail::Literal::upper(bin_term.column, 0)
+            };
+
+            let lb_num = if a_var > 0 { rem_lo } else { rem_hi };
+            if let Some(num) = lb_num
+                && let Some(raw_lb) = if is_int {
+                    ceil_div_i128(num, a_var)
+                } else {
+                    floor_div_i128(num, a_var)
+                }
+                && domain::Bounds::admits(raw_lb)
+                && let Ok(val) = i64::try_from(raw_lb)
+                && var_spec.lower.finite().is_none_or(|cur_lo| val > cur_lo)
+            {
+                insert_unique_implication(
+                    &mut out.implications,
+                    seen_imps,
+                    ImplicationEdge {
+                        trigger,
+                        implied: trail::Literal::lower(var_term.column, val),
+                        support: Some(ctx.row_id),
+                        validity: ctx.validity,
+                    },
+                );
+            }
+
+            let ub_num = if a_var > 0 { rem_hi } else { rem_lo };
+            if let Some(num) = ub_num
+                && let Some(raw_ub) = if is_int {
+                    floor_div_i128(num, a_var)
+                } else {
+                    ceil_div_i128(num, a_var)
+                }
+                && domain::Bounds::admits(raw_ub)
+                && let Ok(val) = i64::try_from(raw_ub)
+                && var_spec.upper.finite().is_none_or(|cur_hi| val < cur_hi)
+            {
+                insert_unique_implication(
+                    &mut out.implications,
+                    seen_imps,
+                    ImplicationEdge {
+                        trigger,
+                        implied: trail::Literal::upper(var_term.column, val),
+                        support: Some(ctx.row_id),
+                        validity: ctx.validity,
+                    },
+                );
+            }
+        }
     }
-    let factor = a_bin.checked_neg()?.checked_div(a_var)?;
-    let offset = upper_rhs.checked_div(a_var)?;
+}
+
+fn try_extract_vub_pair(
+    bin_term: model::CsrTerm,
+    var_term: model::CsrTerm,
+    (lo, hi): (Option<i64>, Option<i64>),
+    var_is_int: bool,
+    validity: validity::Validity,
+) -> Option<VubEntry> {
+    let a_bin = i128::from(bin_term.coeff);
+    let a_var = i128::from(var_term.coeff);
+    let (rhs0, eff_a_bin, pos_var) = if a_var > 0 {
+        (hi.map(i128::from)?, a_bin, a_var)
+    } else if a_var < 0 {
+        (
+            lo.map(i128::from)?.checked_neg()?,
+            a_bin.checked_neg()?,
+            a_var.checked_neg()?,
+        )
+    } else {
+        return None;
+    };
+    let rhs1 = rhs0.checked_sub(eff_a_bin)?;
+    let (u0, u1) = if var_is_int {
+        (
+            floor_div_i128(rhs0, pos_var)?,
+            floor_div_i128(rhs1, pos_var)?,
+        )
+    } else {
+        (ceil_div_i128(rhs0, pos_var)?, ceil_div_i128(rhs1, pos_var)?)
+    };
+    let factor = u1.checked_sub(u0)?;
     if factor == 0 {
         return None;
     }
 
     Some(VubEntry {
-        variable: var_id,
-        binary: bin_id,
+        variable: var_term.column,
+        binary: bin_term.column,
         factor,
-        offset,
+        offset: u0,
         validity,
     })
+}
+
+fn extract_structure_gubs(
+    km: &model::Model,
+    out: &mut Structure,
+    validity: validity::Validity,
+    clock: &mut clock::DetClock,
+) {
+    if out.cliques.records().is_empty() || clock.is_frame_expired() {
+        return;
+    }
+
+    let mut seen_gubs: BTreeSet<(column::Id, usize)> = BTreeSet::new();
+    for (c_idx, rec) in out.cliques.records().iter().enumerate() {
+        if clock.is_frame_expired() {
+            return;
+        }
+        clock.record(clock::CounterFamily::Detection, 1);
+        if rec.sense == CliqueSense::ExactlyOne
+            && let Some(first) = rec.members.first()
+            && seen_gubs.insert((first.column, c_idx))
+        {
+            out.gubs.insert(GubLink {
+                target: first.column,
+                clique_index: c_idx,
+                support: rec.support,
+                validity: rec.validity,
+            });
+        }
+    }
+
+    let cols = km.columns();
+    let mut bin_terms: Vec<model::CsrTerm> = Vec::new();
+    let mut non_bin: Vec<model::CsrTerm> = Vec::new();
+    let mut sorted_cols: Vec<column::Id> = Vec::new();
+
+    for (slot, row) in km.linear_rows().iter().enumerate() {
+        if clock.is_frame_expired() {
+            break;
+        }
+        let terms = km.linear_terms(slot);
+        if terms.len() < 3 {
+            clock.record(clock::CounterFamily::Detection, 1);
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        bin_terms.clear();
+        non_bin.clear();
+        for &t in terms {
+            if t.coeff == 0 {
+                continue;
+            }
+            let Some(spec) = cols.get(t.column.slot()) else {
+                continue;
+            };
+            if let (Some(lo), Some(hi)) = (spec.lower.finite(), spec.upper.finite())
+                && lo == hi
+            {
+                continue;
+            }
+            if spec.binary {
+                bin_terms.push(t);
+            } else {
+                non_bin.push(t);
+            }
+        }
+        if non_bin.len() > 1 || bin_terms.len().saturating_add(non_bin.len()) < 3 {
+            continue;
+        }
+
+        if let [only_nb] = non_bin.as_slice() {
+            if bin_terms.len() >= 2
+                && let Some(c_idx) = find_covering_clique(
+                    row.id,
+                    only_nb.column,
+                    &bin_terms,
+                    &out.cliques,
+                    &mut sorted_cols,
+                    clock,
+                )
+                && seen_gubs.insert((only_nb.column, c_idx))
+            {
+                out.gubs.insert(GubLink {
+                    target: only_nb.column,
+                    clique_index: c_idx,
+                    support: Some(row.id),
+                    validity,
+                });
+            }
+        } else if bin_terms.len() >= 3 {
+            let (lo, hi) = row.range.bounds();
+            let is_weighted_or_eq =
+                bin_terms.iter().any(|t| t.coeff.unsigned_abs() != 1) || (lo.is_some() && lo == hi);
+            if !is_weighted_or_eq {
+                continue;
+            }
+            // Prioritize larger-coefficient binary targets first so anytime DetClock truncation
+            // preserves epigraph/aggregate targets over smaller sub-terms.
+            let mut target_order: Vec<(usize, u64, column::Id)> = bin_terms
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, t.coeff.unsigned_abs(), t.column))
+                .collect();
+            target_order.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
+            let mut rest: Vec<model::CsrTerm> =
+                Vec::with_capacity(bin_terms.len().saturating_sub(1));
+            let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
+            for &(skip_idx, _, _) in &target_order {
+                if clock.is_frame_expired() {
+                    break;
+                }
+                let Some(&t) = bin_terms.get(skip_idx) else {
+                    continue;
+                };
+                clock.record(
+                    clock::CounterFamily::Detection,
+                    u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1),
+                );
+                rest.clear();
+                for (i, &other) in bin_terms.iter().enumerate() {
+                    if i != skip_idx {
+                        rest.push(other);
+                    }
+                }
+                if let Some(c_idx) = find_covering_clique(
+                    row.id,
+                    t.column,
+                    &rest,
+                    &out.cliques,
+                    &mut sorted_cols,
+                    clock,
+                ) && let Some(rec) = out.cliques.records().get(c_idx)
+                {
+                    let key = (
+                        rec.sense == CliqueSense::ExactlyOne,
+                        rec.members.len() == rest.len(),
+                        usize::MAX.saturating_sub(rec.members.len()),
+                        t.coeff.unsigned_abs(),
+                        t.column,
+                        c_idx,
+                    );
+                    let better = best.is_none_or(|b| {
+                        (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                            || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3)
+                                && (key.5, key.4) < (b.5, b.4))
+                    });
+                    if better {
+                        best = Some(key);
+                    }
+                }
+            }
+            if let Some((_, _, _, _, target, c_idx)) = best
+                && seen_gubs.insert((target, c_idx))
+            {
+                out.gubs.insert(GubLink {
+                    target,
+                    clique_index: c_idx,
+                    support: Some(row.id),
+                    validity,
+                });
+            }
+        }
+    }
+}
+
+fn find_covering_clique(
+    row_id: constraint::Id,
+    target: column::Id,
+    bin_terms: &[model::CsrTerm],
+    cliques: &CliqueTable,
+    sorted_cols: &mut Vec<column::Id>,
+    clock: &mut clock::DetClock,
+) -> Option<usize> {
+    if bin_terms.len() < 2 || clock.is_frame_expired() {
+        return None;
+    }
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    let mut rarest: Option<(column::Id, usize)> = None;
+    for t in bin_terms {
+        let cnt = cliques.cliques_of(t.column).len();
+        if cnt == 0 {
+            return None;
+        }
+        if rarest.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
+            rarest = Some((t.column, cnt));
+        }
+    }
+    let (rarest_col, _) = rarest?;
+
+    let mut best: Option<(bool, bool, usize, bool, usize)> = None;
+    for &c_idx in cliques.cliques_of(rarest_col) {
+        if clock.is_frame_expired() {
+            break;
+        }
+        let Some(rec) = cliques.records().get(c_idx) else {
+            continue;
+        };
+        if rec.support == Some(row_id) || rec.members.len() < bin_terms.len() {
+            clock.record(clock::CounterFamily::Detection, 1);
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(
+                rec.members
+                    .len()
+                    .saturating_add(bin_terms.len())
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
+        sorted_cols.clear();
+        let mut contains_target = false;
+        for m in &rec.members {
+            if m.column == target {
+                contains_target = true;
+                break;
+            }
+            sorted_cols.push(m.column);
+        }
+        if contains_target {
+            continue;
+        }
+        sorted_cols.sort_unstable();
+        if sorted_cols.windows(2).any(|w| w.first() == w.get(1)) {
+            continue;
+        }
+        if !bin_terms
+            .iter()
+            .all(|t| sorted_cols.binary_search(&t.column).is_ok())
+        {
+            continue;
+        }
+        let key = (
+            rec.sense == CliqueSense::ExactlyOne,
+            rec.members.len() == bin_terms.len(),
+            usize::MAX.saturating_sub(rec.members.len()),
+            rec.support.is_some(),
+            c_idx,
+        );
+        let better = best.is_none_or(|b| {
+            (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3) && key.4 < b.4)
+        });
+        if better {
+            best = Some(key);
+        }
+    }
+
+    best.map(|(_, _, _, _, c_idx)| c_idx)
 }
 
 #[cfg(test)]
@@ -685,7 +1170,7 @@ mod tests {
     use milp_core::domain;
     use milp_core::problem::{builder, constraint, objective};
 
-    use crate::kernel::{model, structure};
+    use crate::kernel::{model, structure, trail};
 
     #[test]
     fn extract_locks_indicator_payload_columns_and_card_cliques() {
@@ -726,14 +1211,17 @@ mod tests {
         // Indicator payload term `(y, 1) >= 2` locks `y` downward and binary `b0` both ways.
         assert!(st.locks.get(y).down >= 1);
         assert!(st.locks.get(b0).down >= 1 && st.locks.get(b0).up >= 1);
-        // Cardinality Equal(1) over {b0, b1} registers an ExactlyOne clique.
+        // Cardinality Equal(1) over {b0, b1} registers an ExactlyOne clique and SOS1 GUB.
         assert_eq!(st.cliques.records().len(), 1);
         assert_eq!(
             st.cliques.records().first().map(|c| c.sense),
             Some(structure::CliqueSense::ExactlyOne)
         );
-        // Unit indicator payload `b0 == 1 => y >= 2` registers an implication edge.
-        assert_eq!(st.implications.edges().len(), 1);
+        assert_eq!(st.gubs.links().len(), 1);
+        // Unit indicator payload `b0 == 1 => y >= 2` and clique edges are registered.
+        assert!(st.implications.edges().iter().any(|e| {
+            e.trigger == trail::Literal::lower(b0, 1) && e.implied == trail::Literal::lower(y, 2)
+        }));
     }
 
     #[test]
@@ -798,5 +1286,228 @@ mod tests {
             e2.first().map(|v| (v.binary, v.factor, v.offset)),
             Some((y0, -20, 20))
         );
+    }
+
+    #[test]
+    fn extract_handles_negated_and_lower_cliques_nondivisible_vubs_vlbs_and_gubs() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut mb = builder::Builder::new();
+        let b0 = mb.add_binary().unwrap();
+        let b1 = mb.add_binary().unwrap();
+        let b2 = mb.add_binary().unwrap();
+        let y_assign = mb.add_binary().unwrap();
+        let x_int = mb.add_integer(0, 100).unwrap();
+        let x_cont = mb.add_continuous(0, 100).unwrap();
+        let z_epi = mb.add_continuous(0, 1_000).unwrap();
+
+        // Mixed-polarity clique: b0 - b1 <= 0 (AtMostOne over {b0=1, b1=0}).
+        mb.add_linear_domain(vec![(b0, 1), (b1, -1)], domain::Range::AtMost(0), tag(0))
+            .unwrap();
+        // Lower-side ExactlyOne clique: b0 + b1 + b2 == 2 (ExactlyOne over {b0=0, b1=0, b2=0}).
+        mb.add_linear_domain(
+            vec![(b0, 1), (b1, 1), (b2, 1)],
+            domain::Range::Equal(2),
+            tag(1),
+        )
+        .unwrap();
+        // Non-divisible integer VUB: 2*x_int - 3*b0 <= 1 => x_int <= 2*b0 + 0.
+        mb.add_linear_domain(vec![(x_int, 2), (b0, -3)], domain::Range::AtMost(1), tag(2))
+            .unwrap();
+        // Non-divisible continuous VUB: 2*x_cont - 3*b0 <= 1 => x_cont <= 1*b0 + 1 (outer-rounded).
+        mb.add_linear_domain(
+            vec![(x_cont, 2), (b0, -3)],
+            domain::Range::AtMost(1),
+            tag(3),
+        )
+        .unwrap();
+        // VLB: x_int - 10*b1 >= 5 => b1=0 => x_int >= 5, b1=1 => x_int >= 15.
+        mb.add_linear_domain(
+            vec![(x_int, 1), (b1, -10)],
+            domain::Range::AtLeast(5),
+            tag(4),
+        )
+        .unwrap();
+        // Non-unit binary-binary VUB: 2*y_assign - 2*b2 <= 0 => y_assign <= 1*b2 + 0.
+        mb.add_linear_domain(
+            vec![(y_assign, 2), (b2, -2)],
+            domain::Range::AtMost(0),
+            tag(5),
+        )
+        .unwrap();
+        // Epigraph GUB row over {b0, b1, b2}: z_epi - 12*b0 - 18*b1 >= 0.
+        mb.add_linear_domain(
+            vec![(z_epi, 1), (b0, -12), (b1, -18)],
+            domain::Range::AtLeast(0),
+            tag(6),
+        )
+        .unwrap();
+        // All-binary weighted GUB row: 4*y_assign - 2*b0 - 3*b1 == 0.
+        mb.add_linear_domain(
+            vec![(y_assign, 4), (b0, -2), (b1, -3)],
+            domain::Range::Equal(0),
+            tag(7),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(z_epi, 1), (x_int, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+
+        assert!(st.cliques.records().iter().any(|c| {
+            c.sense == structure::CliqueSense::AtMostOne
+                && c.members.len() == 2
+                && c.members.contains(&structure::BinaryLiteral::new(
+                    b0,
+                    structure::BinaryPolarity::One,
+                ))
+                && c.members.contains(&structure::BinaryLiteral::new(
+                    b1,
+                    structure::BinaryPolarity::Zero,
+                ))
+        }));
+        assert!(st.cliques.records().iter().any(|c| {
+            c.sense == structure::CliqueSense::ExactlyOne
+                && c.members.len() == 3
+                && c.members
+                    .iter()
+                    .all(|m| m.polarity == structure::BinaryPolarity::Zero)
+        }));
+        assert_eq!(
+            st.vubs
+                .entries_of(x_int)
+                .first()
+                .map(|v| (v.factor, v.offset)),
+            Some((2, 0))
+        );
+        assert_eq!(
+            st.vubs
+                .entries_of(x_cont)
+                .first()
+                .map(|v| (v.factor, v.offset)),
+            Some((1, 1))
+        );
+        assert_eq!(
+            st.vubs
+                .entries_of(y_assign)
+                .first()
+                .map(|v| (v.binary, v.factor, v.offset)),
+            Some((b2, 1, 0))
+        );
+        assert!(st.implications.edges().iter().any(|e| {
+            e.trigger == trail::Literal::lower(b1, 1)
+                && e.implied == trail::Literal::lower(x_int, 15)
+        }));
+        assert!(st.gubs.links().iter().any(|g| g.target == z_epi));
+        assert!(st.gubs.links().iter().any(|g| g.target == y_assign));
+    }
+
+    #[test]
+    fn extract_gubs_continuous_across_row_len_255_256_257_and_det_clock_bounded() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+
+        for row_len in [255_usize, 256, 257, 300] {
+            let n_bins = row_len - 1;
+            let mut mb = builder::Builder::new();
+            let mut bins = Vec::with_capacity(n_bins);
+            for _ in 0..n_bins {
+                bins.push(mb.add_binary().unwrap());
+            }
+            let z_epi = mb.add_continuous(0, 100_000).unwrap();
+            let y_assign = mb.add_binary().unwrap();
+
+            // ExactlyOne clique over `bins`.
+            mb.add_cardinality(bins.clone(), constraint::CardinalitySense::Equal, 1, tag(0))
+                .unwrap();
+
+            // Epigraph GUB row with exact length `row_len` = `n_bins + 1`.
+            let mut epi_terms = Vec::with_capacity(row_len);
+            epi_terms.push((z_epi, 1));
+            for (idx, &b) in bins.iter().enumerate() {
+                let coeff = i64::try_from(idx + 2).unwrap();
+                epi_terms.push((b, -coeff));
+            }
+            mb.add_linear_domain(epi_terms, domain::Range::AtLeast(0), tag(1))
+                .unwrap();
+
+            // All-binary weighted equality GUB row with exact length `row_len` = `n_bins + 1`.
+            let mut bin_row_terms = Vec::with_capacity(row_len);
+            let target_coeff = i64::try_from(row_len * 2).unwrap();
+            bin_row_terms.push((y_assign, target_coeff));
+            for (idx, &b) in bins.iter().enumerate() {
+                let coeff = i64::try_from(idx + 1).unwrap();
+                bin_row_terms.push((b, -coeff));
+            }
+            mb.add_linear_domain(bin_row_terms, domain::Range::Equal(0), tag(2))
+                .unwrap();
+
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(z_epi, 1), (y_assign, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let km = model::Model::from_problem(&prob).unwrap();
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            assert!(
+                st.gubs.links().iter().any(|g| g.target == z_epi),
+                "expected epigraph GUB for row_len={row_len}"
+            );
+            assert!(
+                st.gubs.links().iter().any(|g| g.target == y_assign),
+                "expected all-binary GUB for row_len={row_len}"
+            );
+            assert!(clk.spent_sub_ticks() > 0);
+        }
+
+        // Tight enclosing DetClock frame cleanly bounds quadratic GUB scan while preserving locks.
+        let mut mb = builder::Builder::new();
+        let n_bins = 320_usize;
+        let mut bins = Vec::with_capacity(n_bins);
+        for _ in 0..n_bins {
+            bins.push(mb.add_binary().unwrap());
+        }
+        let y_assign = mb.add_binary().unwrap();
+        mb.add_cardinality(bins.clone(), constraint::CardinalitySense::Equal, 1, tag(0))
+            .unwrap();
+        let mut terms = Vec::with_capacity(n_bins + 1);
+        terms.push((y_assign, 1_000));
+        for (idx, &b) in bins.iter().enumerate() {
+            terms.push((b, -i64::try_from(idx + 1).unwrap()));
+        }
+        mb.add_linear_domain(terms, domain::Range::Equal(0), tag(1))
+            .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(y_assign, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let tight_cap = clk
+            .weights()
+            .charge_for(clock::CounterFamily::Detection, 128);
+        let st = {
+            let mut frame = clk.push_frame_sub_ticks(tight_cap);
+            let extracted = structure::Structure::extract_from_model(&km, frame.clock_mut());
+            let _ = frame.finish();
+            extracted
+        };
+        assert!(st.locks.get(y_assign).down >= 1 && st.locks.get(y_assign).up >= 1);
     }
 }

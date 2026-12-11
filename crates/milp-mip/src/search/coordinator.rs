@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::{clock, exec, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch::{self, reduced_costs, state};
+use crate::branch::{self, pseudocost, reduced_costs, state};
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur;
@@ -59,6 +59,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) ctx_arc: Arc<state::LevelContext>,
     pub(crate) coord: commit::CoordinatorState,
     pub(crate) barrier_runner: barrier::BarrierRunner,
+    pub(crate) steering: pseudocost::SteeringTable,
     pub(crate) root_basis: Option<basis::BasisState>,
     pub(crate) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
@@ -68,6 +69,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) symmetry_next_periodic_nodes: u64,
     pub(crate) prior_metrics: metrics::Metrics,
     pub(crate) prior_heur: heur::HeuristicLedger,
+    pub(crate) root_sub_mip_sub_ticks: u64,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_recorder: Option<cert::ViprRecorder>,
 }
@@ -439,10 +441,18 @@ pub(crate) fn solve_single_level_with_control(
             input.clone_state.carried_cuts = pool::CutPool::with_capacity(
                 usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
             );
-            input.clone_state.carried_basis = None;
+            if !is_column_identity(&built_ctx.problems.postsolve) {
+                input.clone_state.carried_basis = None;
+            }
             input.clone_state.carried_clauses =
                 conflict::ConflictStore::from_policy(&mip_policy.kernel);
-            input.clone_state.carried_pseudocosts = None;
+            input.clone_state.carried_pseudocosts = input
+                .clone_state
+                .carried_pseudocosts
+                .take()
+                .and_then(|pending| {
+                    map_pseudocosts_to_reduced(pending, &built_ctx.problems.postsolve)
+                });
             if let Some(fates) = built_ctx.problems.postsolve.column_fates() {
                 let mapped: Vec<_> = input
                     .clone_state
@@ -598,6 +608,7 @@ pub(crate) fn solve_single_level_with_control(
                 });
             }
 
+            let prior_root_lp_sub_ticks = prior_metrics.phase_sub_ticks(metrics::Phase::RootLp);
             let root_policy = match control.mode {
                 SolvePhaseMode::Full | SolvePhaseMode::TreeQuantum => *mip_policy,
                 SolvePhaseMode::RootInit => root_init_policy(mip_policy),
@@ -609,16 +620,18 @@ pub(crate) fn solve_single_level_with_control(
                 && mip_policy.search.cut_loop.adaptive_root_pass_base.get() > 0
             {
                 root::RootCutSchedule::DeferToNextSlice
+            } else if control.mode == SolvePhaseMode::TreeQuantum {
+                root::RootCutSchedule::RunInStage3Resumable
             } else {
                 root::RootCutSchedule::RunInStage3
             };
-            let prior_root_lp_sub_ticks = prior_metrics.phase_sub_ticks(metrics::Phase::RootLp);
             let root_out = root::run_root_stage(
                 root::RootStageRequest {
                     ctx: &ctx_arc,
                     mip_policy: &root_policy,
                     execution,
                     carried_incumbent: initial_incumbent.clone(),
+                    exact_held: &input.exact_held,
                     warm_basis: input.clone_state.carried_basis.as_ref(),
                     is_restart: false,
                     cancel,
@@ -723,6 +736,7 @@ pub(crate) fn solve_single_level_with_control(
                         ctx: &ctx_arc,
                         mip_policy: &root_policy,
                         current_incumbent: Some(incumbent),
+                        held_limits: &input.exact_held,
                         best_dual: Some(&dual_bound),
                         global_metrics: &mut global_metrics,
                         solutions_found: 1,
@@ -821,6 +835,7 @@ pub(crate) fn solve_single_level_with_control(
                             ctx: &ctx_arc,
                             mip_policy: &root_policy,
                             current_incumbent: merged_inc,
+                            held_limits: &input.exact_held,
                             best_dual: best_dual_bound.as_ref(),
                             global_metrics: &mut global_metrics,
                             solutions_found: sol_count,
@@ -982,20 +997,29 @@ pub(crate) fn solve_single_level_with_control(
     let root_primals = ready.root_primals;
     let root_lb = ready.best_dual_bound;
     let root_inc = ready.incumbent;
-    let root_reduced_costs = ready.root_reduced_costs;
+    let mut root_reduced_costs = ready.root_reduced_costs;
     let should_restart_root = ready.should_restart_root;
     let zero_root_flags = ready.zero_root_flags;
+    let initial_worker0_lp = ready.initial_worker0_lp;
 
-    let root_inc_kernel = root_inc
-        .as_ref()
-        .and_then(|inc| commit::crush_incumbent_for_pool(&ctx_arc, inc));
+    let mut initial_kernel_pool = Vec::new();
+    for vi in &ready.verified_incumbents {
+        if let Some(crushed) = commit::crush_incumbent_for_pool(&ctx_arc, vi) {
+            initial_kernel_pool.push(crushed);
+        }
+    }
+    if let Some(ref inc) = root_inc
+        && let Some(crushed) = commit::crush_incumbent_for_pool(&ctx_arc, inc)
+    {
+        initial_kernel_pool.push(crushed);
+    }
     let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
         mip_policy: *mip_policy,
         frontier,
         cut_pool: input.clone_state.carried_cuts,
         fixings: fixings_table,
         incumbent: root_inc,
-        incumbent_kernel_cand: root_inc_kernel,
+        incumbent_kernel_pool: initial_kernel_pool,
         best_dual_bound: root_lb.clone(),
         held_limits: input.exact_held,
         root_primals,
@@ -1027,6 +1051,14 @@ pub(crate) fn solve_single_level_with_control(
     if !carried_orig_fixings.is_empty() {
         coord.orig_fixings = carried_orig_fixings;
     }
+    if coord.incumbent.is_some() {
+        let _ = commit::apply_incumbent_reduced_cost_fixings(
+            &mut coord,
+            &ctx_arc,
+            mip_policy,
+            root_reduced_costs.as_ref(),
+        );
+    }
     let solve_id = exec::SolveId::new(1);
     let mut barrier_runner = barrier::BarrierRunner::new_with_lowered(
         execution.clone(),
@@ -1037,9 +1069,15 @@ pub(crate) fn solve_single_level_with_control(
         mip_policy,
         0,
     )?;
+    if let Some((init_lp, init_cuts)) = initial_worker0_lp {
+        barrier_runner = barrier_runner.with_initial_worker0_lp(init_lp, init_cuts);
+    }
     if zero_root_flags {
         barrier_runner.reset_root_cut_flags(mip_policy.cuts.strategy);
     }
+
+    let mut steering = pseudocost::SteeringTable::new();
+    steering.apply_pending(&coord.pseudocosts);
 
     let mut restarts_done = 0_u32;
     let initial_root_dual = root_lb;
@@ -1063,15 +1101,22 @@ pub(crate) fn solve_single_level_with_control(
                 .nodes_processed()
                 .saturating_add(global_metrics.nodes_processed());
             root_basis = None;
+            root_reduced_costs = None;
+            steering = pseudocost::SteeringTable::new();
         } else {
             proved_infeasible_during_search = true;
         }
     }
+    barrier_runner.sync_steering(&mut steering);
 
+    let root_sub_mip_sub_ticks = prior_metrics
+        .phase_sub_ticks(metrics::Phase::SubMip)
+        .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::SubMip));
     let tree_state = ResumableTreeState {
         ctx_arc,
         coord,
         barrier_runner,
+        steering,
         root_basis,
         initial_postsolve,
         root_reduced_costs,
@@ -1081,6 +1126,7 @@ pub(crate) fn solve_single_level_with_control(
         symmetry_next_periodic_nodes: 0,
         prior_metrics,
         prior_heur,
+        root_sub_mip_sub_ticks,
         #[cfg(feature = "vipr")]
         vipr_recorder,
     };
@@ -1249,6 +1295,8 @@ fn run_tree_search_loop(
                 let mut cloned_ctx = (*tree.ctx_arc).clone();
                 cloned_ctx.symmetry = Some(Arc::new(sym_det.propagator));
                 tree.ctx_arc = Arc::new(cloned_ctx);
+                tree.barrier_runner
+                    .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
             }
             if let clock::CheckOutcome::Stop(reason) =
                 search::check_budget(mip_policy, &global_clock, cancel)
@@ -1267,6 +1315,9 @@ fn run_tree_search_loop(
             best_dual_bound: tree.coord.best_dual_bound.as_ref(),
             search_metrics: &combined_metrics,
             heur_ledger: &combined_heur,
+            root_sub_mip_sub_ticks: tree.root_sub_mip_sub_ticks,
+            has_fresh_tree_frac_snapshot: tree.coord.last_frac_snapshot_rev
+                > tree.coord.last_rens_frac_snapshot_rev,
             mip_policy,
         });
         if plan.assignments.is_empty() {
@@ -1311,40 +1362,87 @@ fn run_tree_search_loop(
         if summary.dual_bound_improved {
             tree.barrier_runner.notify_dual_bound_improved();
         }
-        let _ = summary.incumbent_improved;
+        if summary.incumbent_improved {
+            let _ = commit::apply_incumbent_reduced_cost_fixings(
+                &mut tree.coord,
+                &tree.ctx_arc,
+                mip_policy,
+                tree.root_reduced_costs.as_ref(),
+            );
+        }
+        tree.barrier_runner.sync_steering(&mut tree.steering);
 
         let mut post_commit_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut post_commit_metrics, &global_metrics);
-        if let restart::RestartDecision::RestartRoot = restart::evaluate_restart(
+        let restart_decision = restart::evaluate_restart(
             &tree.coord,
             &tree.ctx_arc,
             &post_commit_metrics,
             mip_policy,
             tree.restarts_done,
             tree.initial_root_dual.as_ref(),
-        ) && let Some(applied) = restart::apply_root_restart(
-            &mut tree.coord,
-            &mut tree.ctx_arc,
-            &mut tree.barrier_runner,
-            mip_policy,
-            cancel,
-            (&mut global_clock, &mut global_metrics),
-        )? {
-            if applied {
-                tree.restarts_done = tree.restarts_done.saturating_add(1);
-                tree.coord.nodes_processed_at_restart = tree
-                    .prior_metrics
-                    .nodes_processed()
-                    .saturating_add(global_metrics.nodes_processed());
-                tree.root_basis = None;
-                tree.symmetry_first_branch_done = false;
-                tree.symmetry_next_periodic_nodes = tree
-                    .prior_metrics
-                    .nodes_processed()
-                    .saturating_add(global_metrics.nodes_processed());
-            } else {
-                proved_infeasible_during_search = true;
-                break;
+        );
+        match restart_decision {
+            restart::RestartDecision::None => {}
+            restart::RestartDecision::CleanFrontier => {
+                if let Some(applied) = restart::apply_clean_frontier_restart(
+                    &mut tree.coord,
+                    &tree.ctx_arc,
+                    tree.root_basis.as_ref(),
+                    mip_policy,
+                    &mut global_metrics,
+                ) {
+                    if applied {
+                        tree.restarts_done = tree.restarts_done.saturating_add(1);
+                        tree.coord.nodes_processed_at_restart = tree
+                            .prior_metrics
+                            .nodes_processed()
+                            .saturating_add(global_metrics.nodes_processed());
+                        tree.coord.node_lp_at_restart = tree
+                            .prior_metrics
+                            .phase_sub_ticks(metrics::Phase::NodeLp)
+                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+                        let epoch_gen = u32::try_from(tree.coord.generation).unwrap_or(u32::MAX);
+                        tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
+                    } else {
+                        proved_infeasible_during_search = true;
+                        break;
+                    }
+                }
+            }
+            restart::RestartDecision::RestartRoot => {
+                if let Some(applied) = restart::apply_root_restart(
+                    &mut tree.coord,
+                    &mut tree.ctx_arc,
+                    &mut tree.barrier_runner,
+                    mip_policy,
+                    cancel,
+                    (&mut global_clock, &mut global_metrics),
+                )? {
+                    if applied {
+                        tree.restarts_done = tree.restarts_done.saturating_add(1);
+                        tree.coord.nodes_processed_at_restart = tree
+                            .prior_metrics
+                            .nodes_processed()
+                            .saturating_add(global_metrics.nodes_processed());
+                        tree.coord.node_lp_at_restart = tree
+                            .prior_metrics
+                            .phase_sub_ticks(metrics::Phase::NodeLp)
+                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+                        tree.initial_root_dual = tree.coord.best_dual_bound.clone();
+                        tree.root_basis = None;
+                        tree.root_reduced_costs = None;
+                        tree.steering = pseudocost::SteeringTable::new();
+                        tree.symmetry_first_branch_done = false;
+                        tree.symmetry_next_periodic_nodes = tree
+                            .prior_metrics
+                            .nodes_processed()
+                            .saturating_add(global_metrics.nodes_processed());
+                    } else {
+                        proved_infeasible_during_search = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1703,4 +1801,79 @@ fn run_bounded_symmetry(
             clk,
         )?)
     }
+}
+
+pub(crate) fn is_column_identity(ps: &postsolve::Postsolve) -> bool {
+    if ps.is_identity() {
+        return true;
+    }
+    let (Some(orig_w), Some(red_w), Some(fates)) =
+        (ps.original_width(), ps.reduced_width(), ps.column_fates())
+    else {
+        return false;
+    };
+    if orig_w != red_w {
+        return false;
+    }
+    fates
+        .iter()
+        .enumerate()
+        .all(|(idx, fate)| matches!(fate, postsolve::Fate::Kept(red) if red.slot() == idx))
+}
+
+pub(crate) fn remap_pending_pseudocosts(
+    pending: pseudocost::PendingPseudocostUpdates,
+    mut remap: impl FnMut(problem::column::Id) -> Option<problem::column::Id>,
+) -> Option<pseudocost::PendingPseudocostUpdates> {
+    let observations = pending
+        .observations
+        .into_iter()
+        .filter_map(|mut obs| {
+            obs.col = remap(obs.col)?;
+            Some(obs)
+        })
+        .collect::<Vec<_>>();
+    let conflict_bumps = pending
+        .conflict_bumps
+        .into_iter()
+        .filter_map(|(col, v)| Some((remap(col)?, v)))
+        .collect::<Vec<_>>();
+    let inference_bumps = pending
+        .inference_bumps
+        .into_iter()
+        .filter_map(|(col, v)| Some((remap(col)?, v)))
+        .collect::<Vec<_>>();
+
+    if observations.is_empty()
+        && conflict_bumps.is_empty()
+        && inference_bumps.is_empty()
+        && pending.sb_rounds.is_empty()
+        && pending.cooldown_steps == 0
+    {
+        return None;
+    }
+
+    Some(pseudocost::PendingPseudocostUpdates {
+        observations,
+        conflict_bumps,
+        inference_bumps,
+        sb_rounds: pending.sb_rounds,
+        cooldown_steps: pending.cooldown_steps,
+    })
+}
+
+fn map_pseudocosts_to_reduced(
+    pending: pseudocost::PendingPseudocostUpdates,
+    ps: &postsolve::Postsolve,
+) -> Option<pseudocost::PendingPseudocostUpdates> {
+    if ps.is_identity() {
+        return Some(pending);
+    }
+    let fates = ps.column_fates()?;
+    remap_pending_pseudocosts(pending, |orig_col| {
+        let &postsolve::Fate::Kept(red_col) = fates.get(orig_col.slot())? else {
+            return None;
+        };
+        (ps.unmerged_original_column(red_col) == Some(orig_col)).then_some(red_col)
+    })
 }

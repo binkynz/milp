@@ -10,16 +10,18 @@
 //!   linear programs for branch-and-cut. Operations Research Letters 10(3):121-131.
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, TU Berlin.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::domain;
-use milp_core::problem::column;
+use milp_core::problem::{column, constraint};
 use milp_core::space::validity;
+use milp_exact::integer;
 
 use crate::cuts::{cut, exact, separate};
 use crate::kernel::structure;
 
-const MIN_VIOL: f64 = 1e-4;
+const MIN_VIOL: f64 = 1e-5;
 const MAX_DYNAMISM: u128 = 1_000_000;
 
 #[derive(Clone)]
@@ -65,6 +67,7 @@ pub fn separate(
     }
 
     // 1. Direct strengthened implied variable bounds from binary implications & 2-var rows.
+    let mut non_viol_seen = 0_usize;
     for (col, rels) in &vubs_by_var {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -73,6 +76,13 @@ pub fn separate(
             break;
         }
         for rel in rels {
+            if !is_direct_vub_violated(env, *col, rel, min_viol) {
+                non_viol_seen = non_viol_seen.saturating_add(1);
+                if non_viol_seen.is_multiple_of(4) {
+                    work = work.saturating_add(1);
+                }
+                continue;
+            }
             work = work.saturating_add(2);
             if let Some(c) = try_direct_vub(env, *col, rel, min_viol, min_eff) {
                 cuts.push(c);
@@ -87,6 +97,13 @@ pub fn separate(
             break;
         }
         for rel in rels {
+            if !is_direct_vlb_violated(env, *col, rel, min_viol) {
+                non_viol_seen = non_viol_seen.saturating_add(1);
+                if non_viol_seen.is_multiple_of(4) {
+                    work = work.saturating_add(1);
+                }
+                continue;
+            }
             work = work.saturating_add(2);
             if let Some(c) = try_direct_vlb(env, *col, rel, min_viol, min_eff) {
                 cuts.push(c);
@@ -107,6 +124,11 @@ pub fn separate(
         separate_clique_implied(env, &mut agg);
     }
 
+    // 3. Weighted GUB link epigraph and literal-elimination cuts over binary cliques.
+    if work < env.control.budget && !env.is_cancelled() {
+        emit_gub_link_cuts(env, min_viol, min_eff, &mut work, &mut cuts);
+    }
+
     separate::SeparationResult::completed(cuts, work)
 }
 
@@ -122,6 +144,161 @@ fn collect_relations(
     let mut vubs: RelationMap = BTreeMap::new();
     let mut vlbs: RelationMap = BTreeMap::new();
 
+    // 1. Scan structure implications first so `vubs_by_var` / `vlbs_by_var` are populated for
+    //    both direct 2-var implied cuts (checked on emission) and clique-implied aggregation.
+    for (idx, edge) in env.model.structure.implications.edges().iter().enumerate() {
+        if env.is_cancelled() || *work >= build_budget {
+            return (vubs, vlbs);
+        }
+        if idx.is_multiple_of(4) {
+            *work = work.saturating_add(1);
+        }
+        if edge.trigger.column == edge.implied.column {
+            continue;
+        }
+        if !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
+            || !separate::is_binary_column(
+                env.model.problem,
+                env.relaxation.col_sides,
+                edge.trigger.column,
+            )
+        {
+            continue;
+        }
+        let Some((trig_col, trig_is_one)) = separate::edge_implied_binary_trigger(edge) else {
+            continue;
+        };
+        let pol = if trig_is_one {
+            structure::BinaryPolarity::One
+        } else {
+            structure::BinaryPolarity::Zero
+        };
+        let lit = structure::BinaryLiteral::new(trig_col, pol);
+        let Some(sides) = env.relaxation.col_sides.get(edge.implied.column.slot()) else {
+            continue;
+        };
+
+        match edge.implied.side {
+            domain::Side::Upper => {
+                let Some(hi) = sides.exact_upper() else {
+                    continue;
+                };
+                if edge.implied.value >= hi {
+                    continue;
+                }
+                let neg_lit = lit.negated();
+                *work = work.saturating_add(1);
+                let (rows, val) = if let Some(support_id) = edge.support
+                    && let Some((rows, row_val)) =
+                        lookup.row_premises_from_support(env, support_id, &[lit])
+                    && !rows.is_empty()
+                {
+                    let Some(val) =
+                        separate::join_validity(edge.validity, row_val, env.scope.lineage)
+                    else {
+                        continue;
+                    };
+                    (rows, val)
+                } else if !env.is_certified_vipr() {
+                    (Vec::new(), edge.validity)
+                } else {
+                    continue;
+                };
+                let cols = vec![(
+                    cut::ColumnPremise::new(edge.implied.column, domain::Side::Upper, hi),
+                    1,
+                )];
+                insert_vub_relation(
+                    &mut vubs,
+                    env,
+                    edge.implied.column,
+                    VarBoundRelation {
+                        lit: neg_lit,
+                        lo_off: i128::from(edge.implied.value),
+                        hi_off: i128::from(hi),
+                        rows,
+                        cols,
+                        validity: val,
+                    },
+                );
+            }
+            domain::Side::Lower => {
+                let Some(lo) = sides.exact_lower() else {
+                    continue;
+                };
+                if edge.implied.value <= lo {
+                    continue;
+                }
+                *work = work.saturating_add(1);
+                let (rows, val) = if let Some(support_id) = edge.support
+                    && let Some((rows, row_val)) =
+                        lookup.row_premises_from_support(env, support_id, &[lit])
+                    && !rows.is_empty()
+                {
+                    let Some(val) =
+                        separate::join_validity(edge.validity, row_val, env.scope.lineage)
+                    else {
+                        continue;
+                    };
+                    (rows, val)
+                } else if !env.is_certified_vipr() {
+                    (Vec::new(), edge.validity)
+                } else {
+                    continue;
+                };
+                let cols = vec![(
+                    cut::ColumnPremise::new(edge.implied.column, domain::Side::Lower, lo),
+                    1,
+                )];
+                insert_vlb_relation(
+                    &mut vlbs,
+                    env,
+                    edge.implied.column,
+                    VarBoundRelation {
+                        lit,
+                        lo_off: i128::from(lo),
+                        hi_off: i128::from(edge.implied.value),
+                        rows,
+                        cols,
+                        validity: val,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut local_derived: Option<separate::DerivedVubIndex> = None;
+    if env.vlbs().is_none() {
+        let Some(mut built) = separate::DerivedVubIndex::from_bases_budgeted(
+            env.model.problem,
+            env.relaxation.col_sides,
+            env.scope,
+            bases,
+            separate::DerivedWorkMeter::new(build_budget, work, env.control.cancel),
+        ) else {
+            return (vubs, vlbs);
+        };
+        if built
+            .merge_vub_table_budgeted(
+                env.model.problem,
+                &env.model.structure.vubs,
+                build_budget,
+                work,
+                env.control.cancel,
+            )
+            .is_none()
+        {
+            return (vubs, vlbs);
+        }
+        local_derived = Some(built);
+    }
+    let eff_env = match local_derived.as_ref() {
+        Some(idx) => env.with_derived_vubs(idx),
+        None => *env,
+    };
+    let env = &eff_env;
+
+    // 2. Registered static and derived VUB entries via `DerivedVubIndex`.
     for vub in separate::iter_all_vubs(env.model.problem, env.vubs()) {
         if env.is_cancelled() || *work >= build_budget {
             return (vubs, vlbs);
@@ -135,8 +312,10 @@ fn collect_relations(
         {
             continue;
         }
-        let Some((rows, row_val)) = separate::find_vub_row_premise(env, bases, *vub) else {
-            continue;
+        let (rows, row_val) = match env.derived_vub_premise(*vub) {
+            Some((rows, row_val)) => (rows, row_val),
+            None if !env.is_certified_vipr() => (Vec::new(), vub.validity),
+            None => continue,
         };
         let Some(val) = separate::join_validity(vub.validity, row_val, env.scope.lineage) else {
             continue;
@@ -163,187 +342,190 @@ fn collect_relations(
             )
         };
         if hi_off > lo_off {
-            vubs.entry(vub.variable)
-                .or_default()
-                .push(VarBoundRelation {
+            insert_vub_relation(
+                &mut vubs,
+                env,
+                vub.variable,
+                VarBoundRelation {
                     lit,
                     lo_off,
                     hi_off,
                     rows,
                     cols,
                     validity: val,
-                });
+                },
+            );
         }
     }
 
-    for edge in env.model.structure.implications.edges() {
-        if env.is_cancelled() || *work >= build_budget {
-            return (vubs, vlbs);
-        }
-        *work = work.saturating_add(1);
-        if edge.trigger.column == edge.implied.column {
-            continue;
-        }
-        if !structure::is_valid_at(edge.validity, env.scope.level, env.scope.lineage)
-            || !separate::is_binary_column(
-                env.model.problem,
-                env.relaxation.col_sides,
-                edge.trigger.column,
-            )
-        {
-            continue;
-        }
-        let Some(support_id) = edge.support else {
-            continue;
-        };
-        let Some((trig_col, trig_is_one)) = separate::edge_implied_binary_trigger(edge) else {
-            continue;
-        };
-        let pol = if trig_is_one {
-            structure::BinaryPolarity::One
-        } else {
-            structure::BinaryPolarity::Zero
-        };
-        let lit = structure::BinaryLiteral::new(trig_col, pol);
-        let Some((rows, row_val)) = lookup.row_premises_from_support(env, support_id, &[lit])
-        else {
-            continue;
-        };
-        let Some(val) = separate::join_validity(edge.validity, row_val, env.scope.lineage) else {
-            continue;
-        };
-        let Some(sides) = env.relaxation.col_sides.get(edge.implied.column.slot()) else {
-            continue;
-        };
-        match edge.implied.side {
-            domain::Side::Upper => {
-                if let Some(hi) = sides.exact_upper()
-                    && edge.implied.value < hi
-                {
-                    let neg_lit = lit.negated();
-                    let cols = vec![(
-                        cut::ColumnPremise::new(edge.implied.column, domain::Side::Upper, hi),
-                        1,
-                    )];
-                    vubs.entry(edge.implied.column)
-                        .or_default()
-                        .push(VarBoundRelation {
-                            lit: neg_lit,
-                            lo_off: i128::from(edge.implied.value),
-                            hi_off: i128::from(hi),
-                            rows,
-                            cols,
-                            validity: val,
-                        });
-                }
+    // 3. Read pre-indexed derived VLBs directly from `DerivedVubIndex`.
+    if let Some(vlb_table) = env.vlbs() {
+        for vlb in separate::iter_all_vubs(env.model.problem, vlb_table) {
+            if env.is_cancelled() || *work >= build_budget {
+                return (vubs, vlbs);
             }
-            domain::Side::Lower => {
-                if let Some(lo) = sides.exact_lower()
-                    && edge.implied.value > lo
-                {
-                    let cols = vec![(
-                        cut::ColumnPremise::new(edge.implied.column, domain::Side::Lower, lo),
-                        1,
-                    )];
-                    vlbs.entry(edge.implied.column)
-                        .or_default()
-                        .push(VarBoundRelation {
-                            lit,
-                            lo_off: i128::from(lo),
-                            hi_off: i128::from(edge.implied.value),
-                            rows,
-                            cols,
-                            validity: val,
-                        });
-                }
-            }
-        }
-    }
-
-    // Harvest 2-variable linear VUB/VLB rows from `bases`.
-    for base in bases {
-        if env.is_cancelled() || *work >= build_budget {
-            return (vubs, vlbs);
-        }
-        *work = work.saturating_add(1);
-        if base.derivation.len() != 2
-            || !structure::is_valid_at(base.validity, env.scope.level, env.scope.lineage)
-        {
-            continue;
-        }
-        let mut it = base.derivation.terms();
-        let (Some((c0, a0)), Some((c1, a1)), None) = (it.next(), it.next(), it.next()) else {
-            continue;
-        };
-        let b0 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
-        let b1 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
-        let pairs = match (b0, b1) {
-            (true, false) => [(c1, a1, c0, a0)].into_iter().take(1).collect::<Vec<_>>(),
-            (false, true) => [(c0, a0, c1, a1)].into_iter().take(1).collect::<Vec<_>>(),
-            (true, true) => vec![(c0, a0, c1, a1), (c1, a1, c0, a0)],
-            (false, false) => continue,
-        };
-        for (var, a_var, bin, a_bin) in pairs {
-            let Some(abs_var) = a_var.checked_abs() else {
+            *work = work.saturating_add(1);
+            if vlb.variable == vlb.binary || vlb.factor == 0 {
                 continue;
+            }
+            if !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
+                || !separate::is_binary_column(
+                    env.model.problem,
+                    env.relaxation.col_sides,
+                    vlb.binary,
+                )
+            {
+                continue;
+            }
+            let (rows, row_val) = match env.derived_vlb_premise(*vlb) {
+                Some((rows, row_val)) => (rows, row_val),
+                None if !env.is_certified_vipr() => (Vec::new(), vlb.validity),
+                None => continue,
             };
-            if abs_var == 0 || a_bin % abs_var != 0 || base.derivation.upper() % abs_var != 0 {
-                continue;
-            }
-            let Some(rows) = separate::scale_vub_rows(&base.rows, abs_var) else {
+            let Some(val) = separate::join_validity(vlb.validity, row_val, env.scope.lineage)
+            else {
                 continue;
             };
             let mut cols = Vec::new();
-            separate::push_local_binary_premises(env.model.problem, bin, false, 1, &mut cols);
-            if a_var > 0 {
-                let factor = -a_bin / abs_var;
-                let offset = base.derivation.upper() / abs_var;
-                if factor > 0 {
-                    vubs.entry(var).or_default().push(VarBoundRelation {
-                        lit: structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One),
-                        lo_off: offset,
-                        hi_off: offset.saturating_add(factor),
-                        rows,
-                        cols,
-                        validity: base.validity,
-                    });
-                } else if factor < 0 {
-                    vubs.entry(var).or_default().push(VarBoundRelation {
-                        lit: structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero),
-                        lo_off: offset.saturating_add(factor),
-                        hi_off: offset,
-                        rows,
-                        cols,
-                        validity: base.validity,
-                    });
-                }
+            separate::push_local_binary_premises(
+                env.model.problem,
+                vlb.binary,
+                vlb.factor < 0,
+                vlb.factor.abs(),
+                &mut cols,
+            );
+            let (lit, lo_off, hi_off) = if vlb.factor > 0 {
+                (
+                    structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::One),
+                    vlb.offset,
+                    vlb.offset.saturating_add(vlb.factor),
+                )
             } else {
-                let factor = a_bin / abs_var;
-                let offset = -(base.derivation.upper() / abs_var);
-                if factor > 0 {
-                    vlbs.entry(var).or_default().push(VarBoundRelation {
-                        lit: structure::BinaryLiteral::new(bin, structure::BinaryPolarity::One),
-                        lo_off: offset,
-                        hi_off: offset.saturating_add(factor),
+                (
+                    structure::BinaryLiteral::new(vlb.binary, structure::BinaryPolarity::Zero),
+                    vlb.offset.saturating_add(vlb.factor),
+                    vlb.offset,
+                )
+            };
+            if hi_off > lo_off {
+                insert_vlb_relation(
+                    &mut vlbs,
+                    env,
+                    vlb.variable,
+                    VarBoundRelation {
+                        lit,
+                        lo_off,
+                        hi_off,
                         rows,
                         cols,
-                        validity: base.validity,
-                    });
-                } else if factor < 0 {
-                    vlbs.entry(var).or_default().push(VarBoundRelation {
-                        lit: structure::BinaryLiteral::new(bin, structure::BinaryPolarity::Zero),
-                        lo_off: offset.saturating_add(factor),
-                        hi_off: offset,
-                        rows,
-                        cols,
-                        validity: base.validity,
-                    });
-                }
+                        validity: val,
+                    },
+                );
             }
         }
     }
 
     (vubs, vlbs)
+}
+
+fn insert_vub_relation(
+    vubs: &mut RelationMap,
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    rel: VarBoundRelation,
+) {
+    let list = vubs.entry(col).or_default();
+    let Some(prev) = list.iter_mut().find(|existing| existing.lit == rel.lit) else {
+        list.push(rel);
+        return;
+    };
+    let replace = if rel.lo_off <= prev.lo_off && rel.hi_off <= prev.hi_off {
+        rel.lo_off < prev.lo_off
+            || rel.hi_off < prev.hi_off
+            || (prev.rows.is_empty() && !rel.rows.is_empty())
+    } else if prev.lo_off <= rel.lo_off && prev.hi_off <= rel.hi_off {
+        false
+    } else {
+        let y_val = separate::literal_value(rel.lit, env.relaxation.point);
+        let new_rhs =
+            (rel.lo_off as f64) + ((rel.hi_off.saturating_sub(rel.lo_off)) as f64) * y_val;
+        let prev_rhs =
+            (prev.lo_off as f64) + ((prev.hi_off.saturating_sub(prev.lo_off)) as f64) * y_val;
+        match new_rhs.total_cmp(&prev_rhs) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => prev.rows.is_empty() && !rel.rows.is_empty(),
+        }
+    };
+    if replace {
+        *prev = rel;
+    }
+}
+
+fn insert_vlb_relation(
+    vlbs: &mut RelationMap,
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    rel: VarBoundRelation,
+) {
+    let list = vlbs.entry(col).or_default();
+    let Some(prev) = list.iter_mut().find(|existing| existing.lit == rel.lit) else {
+        list.push(rel);
+        return;
+    };
+    let replace = if rel.lo_off >= prev.lo_off && rel.hi_off >= prev.hi_off {
+        rel.lo_off > prev.lo_off
+            || rel.hi_off > prev.hi_off
+            || (prev.rows.is_empty() && !rel.rows.is_empty())
+    } else if prev.lo_off >= rel.lo_off && prev.hi_off >= rel.hi_off {
+        false
+    } else {
+        let y_val = separate::literal_value(rel.lit, env.relaxation.point);
+        let new_rhs =
+            (rel.lo_off as f64) + ((rel.hi_off.saturating_sub(rel.lo_off)) as f64) * y_val;
+        let prev_rhs =
+            (prev.lo_off as f64) + ((prev.hi_off.saturating_sub(prev.lo_off)) as f64) * y_val;
+        match new_rhs.total_cmp(&prev_rhs) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => prev.rows.is_empty() && !rel.rows.is_empty(),
+        }
+    };
+    if replace {
+        *prev = rel;
+    }
+}
+
+fn is_direct_vub_violated(
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    rel: &VarBoundRelation,
+    min_viol: f64,
+) -> bool {
+    let Some(cap) = rel.hi_off.checked_sub(rel.lo_off) else {
+        return false;
+    };
+    let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+    let y_val = separate::literal_value(rel.lit, env.relaxation.point);
+    let lhs_val = x_val - (cap as f64) * y_val;
+
+    lhs_val.is_finite() && lhs_val > (rel.lo_off as f64) + min_viol
+}
+
+fn is_direct_vlb_violated(
+    env: &separate::SeparationEnv<'_>,
+    col: column::Id,
+    rel: &VarBoundRelation,
+    min_viol: f64,
+) -> bool {
+    let Some(jump) = rel.hi_off.checked_sub(rel.lo_off) else {
+        return false;
+    };
+    let x_val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
+    let y_val = separate::literal_value(rel.lit, env.relaxation.point);
+    let lhs_val = -x_val + (jump as f64) * y_val;
+
+    lhs_val.is_finite() && lhs_val > -(rel.lo_off as f64) + min_viol
 }
 
 fn try_direct_vub(
@@ -417,13 +599,41 @@ struct CliqueImpliedCtx<'a> {
 
 fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueImpliedCtx<'_>) {
     let cliques = env.model.structure.cliques.records();
-    if cliques.is_empty() {
+    if cliques.is_empty() || ctx.vubs.is_empty() {
         return;
     }
+    // Index VUB relations once per round by binary literal so each clique only inspects target
+    // columns that actually share >= 2 literals with the clique.
+    let mut col_by_lit: BTreeMap<structure::BinaryLiteral, Vec<(column::Id, &VarBoundRelation)>> =
+        BTreeMap::new();
+    let mut vubs_by_col_lit: BTreeMap<
+        column::Id,
+        BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
+    > = BTreeMap::new();
+    for (&target_col, rels) in ctx.vubs {
+        let mut by_lit: BTreeMap<structure::BinaryLiteral, &VarBoundRelation> = BTreeMap::new();
+        for rel in rels {
+            by_lit.entry(rel.lit).or_insert(rel);
+        }
+        if by_lit.len() < 2 {
+            continue;
+        }
+        for (&lit, &rel) in &by_lit {
+            col_by_lit.entry(lit).or_default().push((target_col, rel));
+        }
+        vubs_by_col_lit.insert(target_col, by_lit);
+    }
+    if vubs_by_col_lit.is_empty() {
+        return;
+    }
+
     for rec in cliques {
         if *ctx.work >= env.control.budget || env.is_cancelled() {
             break;
         }
+        *ctx.work = ctx
+            .work
+            .saturating_add(u64::try_from(rec.members.len().div_ceil(4).max(1)).unwrap_or(1));
         if rec.members.len() < 2
             || !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage)
         {
@@ -444,15 +654,29 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
         else {
             continue;
         };
-        for (&target_col, rels) in ctx.vubs {
-            *ctx.work = ctx.work.saturating_add(4);
-            let mut by_lit: BTreeMap<structure::BinaryLiteral, &VarBoundRelation> = BTreeMap::new();
-            for rel in rels {
-                by_lit.entry(rel.lit).or_insert(rel);
+        let mut hit_counts: BTreeMap<column::Id, usize> = BTreeMap::new();
+        for &m in &rec.members {
+            if let Some(hits) = col_by_lit.get(&m) {
+                for &(target_col, _) in hits {
+                    let count = hit_counts.entry(target_col).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
             }
-            if by_lit.len() < 2 {
+            if let Some(hits) = col_by_lit.get(&m.negated()) {
+                for &(target_col, _) in hits {
+                    let count = hit_counts.entry(target_col).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+        for (target_col, hits) in hit_counts {
+            if hits < 2 {
                 continue;
             }
+            *ctx.work = ctx.work.saturating_add(4);
+            let Some(by_lit) = vubs_by_col_lit.get(&target_col) else {
+                continue;
+            };
             let Some(sides) = env.relaxation.col_sides.get(target_col.slot()) else {
                 continue;
             };
@@ -463,10 +687,10 @@ fn separate_clique_implied(env: &separate::SeparationEnv<'_>, ctx: &mut CliqueIm
                 target_col,
             };
             if let Some(glob_lo) = sides.exact_lower() {
-                emit_lower_anchored_clique_vub(env, &target, glob_lo, &by_lit, ctx);
+                emit_lower_anchored_clique_vub(env, &target, glob_lo, by_lit, ctx);
             }
             if let Some(glob_hi) = sides.exact_upper() {
-                emit_upper_anchored_clique_vub(env, &target, glob_hi, &by_lit, ctx);
+                emit_upper_anchored_clique_vub(env, &target, glob_hi, by_lit, ctx);
             }
         }
     }
@@ -550,34 +774,118 @@ fn emit_upper_anchored_clique_vub(
     by_lit: &BTreeMap<structure::BinaryLiteral, &VarBoundRelation>,
     ctx: &mut CliqueImpliedCtx<'_>,
 ) {
-    let mut matched: Vec<(structure::BinaryLiteral, &VarBoundRelation)> = Vec::new();
+    let mut matched: Vec<(structure::BinaryLiteral, &VarBoundRelation, i128)> = Vec::new();
     for m in &target.rec.members {
         if let Some(rel) = by_lit.get(&m.negated())
             && rel.hi_off == i128::from(glob_hi)
             && rel.hi_off > rel.lo_off
+            && let Some(cap) = i128::from(glob_hi).checked_sub(rel.lo_off)
+            && cap > 0
         {
-            matched.push((*m, rel));
+            matched.push((*m, rel, cap));
         }
     }
     if matched.len() < 2 {
         return;
     }
-    let Some((lit_a, rel_a)) = matched.first().copied() else {
-        return;
-    };
-    let Some((lit_b, rel_b)) = matched.get(1).copied() else {
-        return;
-    };
-    let Some(cap_a) = i128::from(glob_hi).checked_sub(rel_a.lo_off) else {
-        return;
-    };
-    let Some(cap_b) = i128::from(glob_hi).checked_sub(rel_b.lo_off) else {
-        return;
-    };
-    if cap_a <= 0 || cap_b <= 0 {
-        return;
+
+    if matched.len() >= 3 && !env.is_certified_vipr() {
+        let mut val = target.base_val;
+        let mut all_rows = target.clique_rows.to_vec();
+        let mut all_cols = Vec::new();
+        let mut raw_terms: Vec<(column::Id, i128)> = vec![(target.target_col, 1)];
+        let mut upper = i128::from(glob_hi);
+        let mut ok = true;
+        for &(lit, rel, cap) in &matched {
+            let Some(next_v) = separate::join_validity(val, rel.validity, env.scope.lineage) else {
+                ok = false;
+                break;
+            };
+            val = next_v;
+            all_rows.extend(rel.rows.iter().copied());
+            all_cols.extend(rel.cols.iter().copied());
+            let Some(((col, coeff), cnst)) = separate::literal_restore(lit, cap) else {
+                ok = false;
+                break;
+            };
+            let Some(next_u) = upper.checked_sub(cnst) else {
+                ok = false;
+                break;
+            };
+            raw_terms.push((col, coeff));
+            upper = next_u;
+        }
+        if ok && let Some(deriv) = exact::Derivation::new(raw_terms, upper) {
+            let base_ev = cut::ProofEvidence::Combined(cut::CombinedProof::new(
+                all_rows,
+                all_cols,
+                1,
+                cut::RoundMode::Exact,
+            ));
+            let proof = cut::CutProof::relaxed(
+                val,
+                cut::RelaxedProof::new(
+                    Box::new(base_ev),
+                    1,
+                    Vec::new(),
+                    Vec::new(),
+                    cut::RoundMode::Exact,
+                ),
+            );
+            if let Some(cut_obj) = separate::finalize_cut_with_fallback(
+                &deriv,
+                cut::SeparatorSlot::Implied,
+                env,
+                &[],
+                proof,
+            ) && cut_obj.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+            {
+                let viol = cut_obj.activity(env.relaxation.point) - (cut_obj.upper() as f64);
+                let eff = cut_obj.efficacy(env.relaxation.point);
+                if viol.is_finite() && viol >= ctx.min_viol && eff.is_finite() && eff >= ctx.min_eff
+                {
+                    ctx.cuts.push(cut_obj);
+                    return;
+                }
+            }
+        }
     }
 
+    matched.sort_by(|l, r| {
+        let score = |lit: structure::BinaryLiteral, cap: i128| {
+            (cap as f64) * separate::literal_value(lit, env.relaxation.point)
+        };
+        score(r.0, r.2)
+            .total_cmp(&score(l.0, l.2))
+            .then_with(|| l.0.cmp(&r.0))
+    });
+    let Some((lit_a, rel_a, cap_a)) = matched.first().copied() else {
+        return;
+    };
+    for &(lit_b, rel_b, cap_b) in matched.iter().skip(1) {
+        if *ctx.work >= env.control.budget || env.is_cancelled() {
+            break;
+        }
+        *ctx.work = ctx.work.saturating_add(1);
+        emit_upper_pair_split_cut(
+            env,
+            target,
+            glob_hi,
+            (lit_a, rel_a, cap_a),
+            (lit_b, rel_b, cap_b),
+            ctx,
+        );
+    }
+}
+
+fn emit_upper_pair_split_cut(
+    env: &separate::SeparationEnv<'_>,
+    target: &CliqueAnchorTarget<'_>,
+    glob_hi: i64,
+    (lit_a, rel_a, cap_a): (structure::BinaryLiteral, &VarBoundRelation, i128),
+    (lit_b, rel_b, cap_b): (structure::BinaryLiteral, &VarBoundRelation, i128),
+    ctx: &mut CliqueImpliedCtx<'_>,
+) {
     let Some(val) = separate::join_validity(target.base_val, rel_a.validity, env.scope.lineage)
         .and_then(|v| separate::join_validity(v, rel_b.validity, env.scope.lineage))
     else {
@@ -646,13 +954,507 @@ fn emit_upper_anchored_clique_vub(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TargetBoundSpec {
+    col: column::Id,
+    is_int: bool,
+    coeff: i128,
+    min_cy: Option<(i128, domain::Side, i64)>,
+    max_cy: Option<(i128, domain::Side, i64)>,
+}
+
+#[derive(Clone, Copy)]
+struct GubFormInput<'a> {
+    clique: &'a structure::CliqueRecord,
+    spec: TargetBoundSpec,
+    upper: i128,
+    weights: &'a [i128],
+    rows: &'a [(cut::RowPremise, i128)],
+    fixed_cols: &'a [(cut::ColumnPremise, i128)],
+    validity_scope: validity::Validity,
+    min_viol: f64,
+    min_eff: f64,
+}
+
+fn emit_gub_link_cuts(
+    env: &separate::SeparationEnv<'_>,
+    min_viol: f64,
+    min_eff: f64,
+    work: &mut u64,
+    found: &mut Vec<cut::Cut>,
+) {
+    if env.is_certified_vipr() {
+        return;
+    }
+
+    for link in env.model.structure.gubs.links() {
+        if env.is_cancelled() || *work >= env.control.budget {
+            break;
+        }
+        *work = work.saturating_add(1);
+        if !structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage) {
+            continue;
+        }
+        let Some(row_id) = link.support else {
+            continue;
+        };
+        let Some(rec) = env.model.structure.cliques.records().get(link.clique_index) else {
+            continue;
+        };
+        if rec.members.len() < 2
+            || !structure::is_valid_at(rec.validity, env.scope.level, env.scope.lineage)
+        {
+            continue;
+        }
+        let Some(joined) =
+            separate::join_validity(env.scope.validity, link.validity, env.scope.lineage)
+                .and_then(|v| separate::join_validity(v, rec.validity, env.scope.lineage))
+        else {
+            continue;
+        };
+        let Some(target_def) = env.model.problem.columns().get(link.target) else {
+            continue;
+        };
+        let Some(&target_sides) = env.relaxation.col_sides.get(link.target.slot()) else {
+            continue;
+        };
+        let all_bins_valid = rec.members.iter().all(|lit| {
+            lit.column != link.target
+                && separate::is_binary_column(
+                    env.model.problem,
+                    env.relaxation.col_sides,
+                    lit.column,
+                )
+        });
+        if !all_bins_valid {
+            continue;
+        }
+        let Some(con) = env.model.problem.constraints().get(row_id) else {
+            continue;
+        };
+        let constraint::ConstraintKind::Linear(lin) = con.kind() else {
+            continue;
+        };
+        let Some(row_sides) = env.relaxation.row_sides.get(row_id.slot()) else {
+            continue;
+        };
+
+        let mut target_coeff_opt = None;
+        let mut bin_coeffs: BTreeMap<column::Id, i128> = BTreeMap::new();
+        let mut fixed_shift = 0_i128;
+        let mut fixed_cols: Vec<(cut::ColumnPremise, i128)> = Vec::new();
+        let mut row_valid = true;
+        for &(col, coeff) in lin.terms() {
+            if coeff == 0 {
+                continue;
+            }
+            if col == link.target {
+                target_coeff_opt = Some(i128::from(coeff));
+                continue;
+            }
+            if let Some(sides) = env.relaxation.col_sides.get(col.slot())
+                && let (Some(lo), Some(hi)) = (sides.exact_lower(), sides.exact_upper())
+                && lo == hi
+            {
+                let Some(prod) = i128::from(coeff).checked_mul(i128::from(lo)) else {
+                    row_valid = false;
+                    break;
+                };
+                let Some(next_shift) = fixed_shift.checked_add(prod) else {
+                    row_valid = false;
+                    break;
+                };
+                fixed_shift = next_shift;
+                fixed_cols.push((
+                    cut::ColumnPremise::new(col, domain::Side::Lower, lo),
+                    i128::from(coeff).abs(),
+                ));
+                continue;
+            }
+            if rec.members.iter().any(|m| m.column == col) {
+                bin_coeffs.insert(col, i128::from(coeff));
+            } else {
+                row_valid = false;
+                break;
+            }
+        }
+        let Some(mut a_x) = target_coeff_opt else {
+            continue;
+        };
+        if !row_valid || a_x == 0 {
+            continue;
+        }
+        let raw_positive = a_x > 0;
+
+        let mut weights: Vec<i128> = Vec::with_capacity(rec.members.len());
+        let mut lit_shift = 0_i128;
+        let mut shift_ok = true;
+        for &lit in &rec.members {
+            let coeff = bin_coeffs.get(&lit.column).copied().unwrap_or(0);
+            let (weight, delta_shift) = match lit.polarity {
+                structure::BinaryPolarity::One => {
+                    let Some(neg) = coeff.checked_neg() else {
+                        shift_ok = false;
+                        break;
+                    };
+                    (neg, 0_i128)
+                }
+                structure::BinaryPolarity::Zero => (coeff, coeff),
+            };
+            let Some(next_shift) = lit_shift.checked_add(delta_shift) else {
+                shift_ok = false;
+                break;
+            };
+            lit_shift = next_shift;
+            weights.push(weight);
+        }
+        if !shift_ok {
+            continue;
+        }
+        let Some(total_shift) = fixed_shift.checked_add(lit_shift) else {
+            continue;
+        };
+        let mut eff_lo = match row_sides.exact_lower().map(i128::from) {
+            Some(l) => match l.checked_sub(total_shift) {
+                Some(v) => Some(v),
+                None => continue,
+            },
+            None => None,
+        };
+        let mut eff_hi = match row_sides.exact_upper().map(i128::from) {
+            Some(u) => match u.checked_sub(total_shift) {
+                Some(v) => Some(v),
+                None => continue,
+            },
+            None => None,
+        };
+
+        let mut gcd = a_x.unsigned_abs();
+        for &w in &weights {
+            gcd = integer::gcd_u128(gcd, w.unsigned_abs());
+        }
+        if gcd > 1
+            && let Ok(g_i128) = i128::try_from(gcd)
+            && eff_lo.is_none_or(|l| l % g_i128 == 0)
+            && eff_hi.is_none_or(|u| u % g_i128 == 0)
+        {
+            a_x /= g_i128;
+            for w in &mut weights {
+                *w /= g_i128;
+            }
+            eff_lo = eff_lo.map(|l| l / g_i128);
+            eff_hi = eff_hi.map(|u| u / g_i128);
+        }
+
+        let target_is_int = target_def.integrality() == column::Integrality::Integer;
+        let lo_y = target_sides.exact_lower().map(i128::from);
+        let hi_y = target_sides.exact_upper().map(i128::from);
+        let (min_cy, max_cy) = if a_x > 0 {
+            (
+                lo_y.zip(target_sides.exact_lower())
+                    .and_then(|(v, raw)| Some((a_x.checked_mul(v)?, domain::Side::Lower, raw))),
+                hi_y.zip(target_sides.exact_upper())
+                    .and_then(|(v, raw)| Some((a_x.checked_mul(v)?, domain::Side::Upper, raw))),
+            )
+        } else {
+            (
+                hi_y.zip(target_sides.exact_upper())
+                    .and_then(|(v, raw)| Some((a_x.checked_mul(v)?, domain::Side::Upper, raw))),
+                lo_y.zip(target_sides.exact_lower())
+                    .and_then(|(v, raw)| Some((a_x.checked_mul(v)?, domain::Side::Lower, raw))),
+            )
+        };
+
+        let clique_premise = rec.support.and_then(|crow| {
+            let c_sides = env.relaxation.row_sides.get(crow.slot())?;
+            if let Some(hi) = c_sides.exact_upper() {
+                Some((
+                    cut::RowPremise::problem(crow, domain::Side::Upper, 1, hi),
+                    1_i128,
+                ))
+            } else {
+                c_sides.exact_lower().map(|lo| {
+                    (
+                        cut::RowPremise::problem(crow, domain::Side::Lower, 1, lo),
+                        1_i128,
+                    )
+                })
+            }
+        });
+
+        let build_rows = |side: domain::Side| -> Option<Vec<(cut::RowPremise, i128)>> {
+            let bound_val = match side {
+                domain::Side::Upper => row_sides.exact_upper()?,
+                domain::Side::Lower => row_sides.exact_lower()?,
+            };
+            let mut r = vec![(cut::RowPremise::problem(row_id, side, 1, bound_val), 1_i128)];
+            if let Some(cp) = clique_premise {
+                r.push(cp);
+            }
+            Some(r)
+        };
+
+        if let Some(u) = eff_hi {
+            let side = if raw_positive {
+                domain::Side::Upper
+            } else {
+                domain::Side::Lower
+            };
+            if let Some(base_rows) = build_rows(side) {
+                let spec = TargetBoundSpec {
+                    col: link.target,
+                    is_int: target_is_int,
+                    coeff: a_x,
+                    min_cy,
+                    max_cy,
+                };
+                emit_upper_gub_form(
+                    env,
+                    GubFormInput {
+                        clique: rec,
+                        spec,
+                        upper: u,
+                        weights: &weights,
+                        rows: &base_rows,
+                        fixed_cols: &fixed_cols,
+                        validity_scope: joined,
+                        min_viol,
+                        min_eff,
+                    },
+                    found,
+                );
+            }
+        }
+        if let Some(l) = eff_lo
+            && let (Some(neg_c), Some(neg_l)) = (a_x.checked_neg(), l.checked_neg())
+        {
+            let side = if raw_positive {
+                domain::Side::Lower
+            } else {
+                domain::Side::Upper
+            };
+            if let Some(base_rows) = build_rows(side) {
+                let neg_weights: Option<Vec<i128>> =
+                    weights.iter().map(|w| w.checked_neg()).collect();
+                if let Some(neg_w) = neg_weights {
+                    let flipped_min =
+                        max_cy.and_then(|(v, s, raw)| Some((v.checked_neg()?, s, raw)));
+                    let flipped_max =
+                        min_cy.and_then(|(v, s, raw)| Some((v.checked_neg()?, s, raw)));
+                    let spec = TargetBoundSpec {
+                        col: link.target,
+                        is_int: target_is_int,
+                        coeff: neg_c,
+                        min_cy: flipped_min,
+                        max_cy: flipped_max,
+                    };
+                    emit_upper_gub_form(
+                        env,
+                        GubFormInput {
+                            clique: rec,
+                            spec,
+                            upper: neg_l,
+                            weights: &neg_w,
+                            rows: &base_rows,
+                            fixed_cols: &fixed_cols,
+                            validity_scope: joined,
+                            min_viol,
+                            min_eff,
+                        },
+                        found,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn push_gub_literal_term(
+    env: &separate::SeparationEnv<'_>,
+    lit: structure::BinaryLiteral,
+    coeff: i128,
+    raw_terms: &mut Vec<(column::Id, i128)>,
+    final_upper: &mut i128,
+    cols: &mut Vec<(cut::ColumnPremise, i128)>,
+) -> Option<()> {
+    if coeff == 0 {
+        return Some(());
+    }
+    let (lt, lc) = separate::literal_restore(lit, coeff)?;
+    *final_upper = final_upper.checked_sub(lc)?;
+    raw_terms.push(lt);
+    let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
+    separate::push_local_binary_premises(env.model.problem, lit.column, is_neg, coeff.abs(), cols);
+    Some(())
+}
+
+fn emit_upper_gub_form(
+    env: &separate::SeparationEnv<'_>,
+    input: GubFormInput<'_>,
+    found: &mut Vec<cut::Cut>,
+) {
+    let GubFormInput {
+        clique,
+        spec,
+        upper,
+        weights,
+        rows,
+        fixed_cols,
+        validity_scope,
+        min_viol,
+        min_eff,
+    } = input;
+
+    // Emit direct clique-literal elimination when minimum `c * y` already exceeds `upper + w_j`.
+    if let Some((min_cy, min_side, min_raw)) = spec.min_cy {
+        for (&lit, &w_j) in clique.members.iter().zip(weights.iter()) {
+            let Some(rhs_j) = upper.checked_add(w_j) else {
+                continue;
+            };
+            if min_cy <= rhs_j {
+                continue;
+            }
+            let Some(((lit_col, lit_coeff), lit_const)) = separate::literal_restore(lit, 1) else {
+                continue;
+            };
+            let Some(fix_upper) = 0_i128.checked_sub(lit_const) else {
+                continue;
+            };
+            let Some(deriv) = exact::Derivation::new(vec![(lit_col, lit_coeff)], fix_upper) else {
+                continue;
+            };
+            let mut cols = fixed_cols.to_vec();
+            cols.push((cut::ColumnPremise::new(spec.col, min_side, min_raw), 1_i128));
+            let is_neg = lit.polarity == structure::BinaryPolarity::Zero;
+            separate::push_local_binary_premises(
+                env.model.problem,
+                lit.column,
+                is_neg,
+                1,
+                &mut cols,
+            );
+            let proof = cut::CutProof::combined(
+                validity_scope,
+                cut::CombinedProof::new(rows.to_vec(), cols, 1, cut::RoundMode::IntegerRounded),
+            );
+            if let Some(cut) = separate::finalize_cut_with_fallback(
+                &deriv,
+                cut::SeparatorSlot::Implied,
+                env,
+                &[],
+                proof,
+            ) && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+            {
+                let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
+                let eff = cut.efficacy(env.relaxation.point);
+                if viol.is_finite() && viol >= min_viol && eff.is_finite() && eff >= min_eff {
+                    found.push(cut);
+                }
+            }
+        }
+    }
+
+    let c_abs = spec.coeff.abs();
+    if c_abs == 0 {
+        return;
+    }
+    let y_sign = if spec.coeff > 0 { 1_i128 } else { -1_i128 };
+    let cap_tightens_any = spec.max_cy.is_some_and(|(u_y, _, _)| {
+        u_y < upper
+            || weights
+                .iter()
+                .any(|&w_j| upper.checked_add(w_j).is_some_and(|v| u_y < v))
+    });
+    if !(spec.is_int && c_abs > 1) && !cap_tightens_any {
+        return;
+    }
+
+    let effective_cap = |raw: i128, used_flag: &mut bool| -> i128 {
+        let capped = match spec.max_cy {
+            Some((u_y, _, _)) if u_y < raw => {
+                *used_flag = true;
+                u_y
+            }
+            _ => raw,
+        };
+        if spec.is_int {
+            capped.div_euclid(c_abs)
+        } else {
+            capped
+        }
+    };
+
+    let y_coeff = if spec.is_int { y_sign } else { spec.coeff };
+    let mut raw_terms = Vec::with_capacity(clique.members.len().saturating_add(1));
+    raw_terms.push((spec.col, y_coeff));
+    let mut cols = fixed_cols.to_vec();
+    let mut used_max_bound = false;
+    let base_rhs = match clique.sense {
+        structure::CliqueSense::ExactlyOne => 0_i128,
+        structure::CliqueSense::AtMostOne => effective_cap(upper, &mut used_max_bound),
+    };
+    let mut final_upper = base_rhs;
+    for (&lit, &w_j) in clique.members.iter().zip(weights.iter()) {
+        let Some(u_sum) = upper.checked_add(w_j) else {
+            return;
+        };
+        let eff_j = effective_cap(u_sum, &mut used_max_bound);
+        let Some(delta) = eff_j.checked_sub(base_rhs) else {
+            return;
+        };
+        let Some(neg_delta) = delta.checked_neg() else {
+            return;
+        };
+        if push_gub_literal_term(
+            env,
+            lit,
+            neg_delta,
+            &mut raw_terms,
+            &mut final_upper,
+            &mut cols,
+        )
+        .is_none()
+        {
+            return;
+        }
+    }
+
+    if used_max_bound && let Some((_, max_side, max_raw)) = spec.max_cy {
+        cols.push((cut::ColumnPremise::new(spec.col, max_side, max_raw), 1));
+    }
+
+    let Some(deriv) = exact::Derivation::new(raw_terms, final_upper) else {
+        return;
+    };
+    let round_mode = if spec.is_int {
+        cut::RoundMode::IntegerRounded
+    } else {
+        cut::RoundMode::Exact
+    };
+    let proof = cut::CutProof::combined(
+        validity_scope,
+        cut::CombinedProof::new(rows.to_vec(), cols, 1, round_mode),
+    );
+    if let Some(cut) =
+        separate::finalize_cut_with_fallback(&deriv, cut::SeparatorSlot::Implied, env, &[], proof)
+        && cut.dynamism().is_some_and(|d| d <= MAX_DYNAMISM)
+    {
+        let viol = cut.activity(env.relaxation.point) - (cut.upper() as f64);
+        let eff = cut.efficacy(env.relaxation.point);
+        if viol.is_finite() && viol >= min_viol && eff.is_finite() && eff >= min_eff {
+            found.push(cut);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::problem::{builder, constraint, objective};
     use milp_core::{clock, domain};
 
     use crate::cuts::{exact, implied, separate};
-    use crate::kernel::{model, structure};
+    use crate::kernel::{model, structure, trail};
+    use crate::policy;
 
     #[test]
     fn implied_collect_relations_reads_env_vubs_for_both_structure_and_derived() {
@@ -715,5 +1517,273 @@ mod tests {
         let (vubs_derived, _) =
             implied::collect_relations(&env_derived, &[], &lookup, 1_000, &mut work_derived);
         assert_eq!(vubs_derived.get(&cont).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn implied_emits_disaggregated_cut_from_supportless_edge_outside_vipr() {
+        let mut b = builder::Builder::new();
+        let bin = b.add_binary().unwrap();
+        let cont = b.add_continuous(0, 100).unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut st = structure::Structure::new();
+        st.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::new(bin, domain::Side::Upper, 0),
+            implied: trail::Literal::new(cont, domain::Side::Upper, 10),
+            support: None,
+            validity: prob.validity(),
+        });
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides = Vec::new();
+        let point = vec![0.5_f64, 60.0_f64];
+
+        let env_std = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let res_std = implied::separate(&env_std, &[]);
+        assert_eq!(res_std.cuts.len(), 1);
+        assert_eq!(res_std.cuts.first().expect("one cut").upper(), 10);
+
+        let env_vipr = env_std.with_certified(policy::CertifiedMode::Vipr);
+        let res_vipr = implied::separate(&env_vipr, &[]);
+        assert!(res_vipr.cuts.is_empty());
+    }
+
+    #[test]
+    fn clique_implied_separates_when_individual_implications_are_not_violated() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().unwrap();
+        let y1 = b.add_binary().unwrap();
+        let y2 = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 100).unwrap();
+        let r_clique = b
+            .add_linear_domain(
+                vec![(y0, 1), (y1, 1), (y2, 1)],
+                domain::Range::AtMost(1),
+                tag(0),
+            )
+            .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut st = structure::Structure::new();
+        st.cliques.insert(structure::CliqueRecord {
+            members: vec![
+                structure::BinaryLiteral::new(y0, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(y1, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(y2, structure::BinaryPolarity::One),
+            ],
+            sense: structure::CliqueSense::AtMostOne,
+            support: Some(r_clique),
+            validity: prob.validity(),
+        });
+        // Individual 2-var VUBs: y0 == 1 => x <= 10 (cut: x <= 100 - 90*y0), y1 == 1 => x <= 20 (cut: x <= 100 - 80*y1).
+        // At point (y0=0.4, y1=0.4, y2=0.2, x=40):
+        //   100 - 90*0.4 = 64 > 40 (NOT individually violated!)
+        //   100 - 80*0.4 = 68 > 40 (NOT individually violated!)
+        // Clique-aggregated: x <= 100 - 90*y0 - 80*y1 = 100 - 36 - 32 = 32 < 40 (VIOLATED!).
+        st.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::new(y0, domain::Side::Lower, 1),
+            implied: trail::Literal::new(x, domain::Side::Upper, 10),
+            support: None,
+            validity: prob.validity(),
+        });
+        st.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::new(y1, domain::Side::Lower, 1),
+            implied: trail::Literal::new(x, domain::Side::Upper, 20),
+            support: None,
+            validity: prob.validity(),
+        });
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let point = vec![0.4_f64, 0.4_f64, 0.2_f64, 40.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let res = implied::separate(&env, &bases);
+        assert!(
+            res.cuts
+                .iter()
+                .any(|c| c.efficacy(&point) > 1e-4 && c.terms().len() == 3),
+            "expected clique-aggregated implied cut even when 2-var implications are individually satisfied: {:?}",
+            res.cuts
+        );
+    }
+
+    #[test]
+    fn gub_link_emits_weighted_epigraph_and_integer_rounded_cuts() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let b0 = b.add_binary().unwrap();
+        let b1 = b.add_binary().unwrap();
+        let b2 = b.add_binary().unwrap();
+        let y_assign = b.add_integer(0, 10).unwrap();
+        let z_epi = b.add_continuous(0, 15).unwrap();
+
+        b.add_linear_domain(
+            vec![(b0, 1), (b1, 1), (b2, 1)],
+            domain::Range::Equal(1),
+            tag(0),
+        )
+        .unwrap();
+        // 4*y_assign - 2*b0 - 3*b1 == 0 over {b0, b1, b2} => y_assign <= 0 and y_assign >= b0 + b1.
+        b.add_linear_domain(
+            vec![(y_assign, 4), (b0, -2), (b1, -3)],
+            domain::Range::Equal(0),
+            tag(1),
+        )
+        .unwrap();
+        // z_epi - 12*b0 - 18*b1 >= 0 with z_epi <= 15 => b1 == 0 (or capped epigraph z_epi <= ...).
+        // Let's test AtMostOne / capped upper form: 1*z_epi - 12*b0 - 18*b1 >= 0 => -z_epi + 12*b0 + 18*b1 <= 0
+        // and z_epi >= 0 => min_cy for -z_epi is -15, so max(-z_epi) = 0, not capped.
+        // Instead: z_epi <= 12*b0 + 18*b1 (z_epi - 12*b0 - 18*b1 <= 0) with z_epi <= 15 caps b1 term at 15!
+        b.add_linear_domain(
+            vec![(z_epi, 1), (b0, -12), (b1, -18)],
+            domain::Range::AtMost(0),
+            tag(2),
+        )
+        .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y_assign, 1), (z_epi, -1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        // Fractional point: b0 = 0.0, b1 = 0.9, b2 = 0.1, y_assign = 0.675, z_epi = 15.0.
+        // At this point:
+        // - `y_assign >= b0 + b1` (`-y_assign + b0 + b1 <= 0`): -0.675 + 0.9 = 0.225 > 0 (violated!)
+        // - `z_epi <= 12*b0 + 15*b1`: 15.0 - 13.5 = 1.5 > 0 (violated!)
+        let point = vec![0.0_f64, 0.9_f64, 0.1_f64, 0.675_f64, 15.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let res = implied::separate(&env, &[]);
+        assert!(
+            res.cuts.iter().any(|c| {
+                c.terms().iter().any(|&(col, _)| col == y_assign) && c.efficacy(&point) > 1e-4
+            }),
+            "expected GUB integer-rounded cut on y_assign: {:?}",
+            res.cuts
+        );
+        assert!(
+            res.cuts.iter().any(|c| {
+                c.terms().iter().any(|&(col, _)| col == z_epi) && c.efficacy(&point) > 1e-4
+            }),
+            "expected GUB upper-capped epigraph cut on z_epi: {:?}",
+            res.cuts
+        );
+    }
+
+    #[test]
+    fn upper_anchored_clique_vub_generalizes_beyond_two_matched_members() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().unwrap();
+        let y1 = b.add_binary().unwrap();
+        let y2 = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 100).unwrap();
+        let r_clique = b
+            .add_linear_domain(
+                vec![(y0, 1), (y1, 1), (y2, 1)],
+                domain::Range::AtMost(1),
+                tag(0),
+            )
+            .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+        let mut st = structure::Structure::new();
+        st.cliques.insert(structure::CliqueRecord {
+            members: vec![
+                structure::BinaryLiteral::new(y0, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(y1, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(y2, structure::BinaryPolarity::One),
+            ],
+            sense: structure::CliqueSense::AtMostOne,
+            support: Some(r_clique),
+            validity: prob.validity(),
+        });
+        // Three upper-anchored implications: yi == 1 => x <= 40 (so x + 60*(y0+y1+y2) <= 100).
+        // At (y0=0.34, y1=0.33, y2=0.33, x=55): any 2-member cut gives x + 60*(y0+y1) <= 100
+        // => 55 + 60*0.67 = 95.2 <= 100 (NOT violated!), whereas the 3-member cut gives
+        // 55 + 60*1.0 = 115 > 100 (violated!).
+        for y in [y0, y1, y2] {
+            st.implications.insert(structure::ImplicationEdge {
+                trigger: trail::Literal::new(y, domain::Side::Lower, 1),
+                implied: trail::Literal::new(x, domain::Side::Upper, 40),
+                support: None,
+                validity: prob.validity(),
+            });
+        }
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = vec![0.34_f64, 0.33_f64, 0.33_f64, 55.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let res = implied::separate(&env, &bases);
+        assert!(
+            res.cuts
+                .iter()
+                .any(|c| c.terms().len() == 4 && c.efficacy(&point) > 1e-4),
+            "expected 4-term (x + 3 binaries) upper-anchored clique VUB cut, got {:?}",
+            res.cuts
+        );
     }
 }

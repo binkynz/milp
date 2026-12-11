@@ -23,7 +23,6 @@ use milp_core::space::validity;
 use crate::cuts::{cglp_solve, cut, separate};
 use crate::kernel::structure;
 
-const MAX_CAND_ROW_LEN: usize = 256;
 const MAX_SLACK: f64 = 0.5;
 const TIGHT_SLACK: f64 = 1e-4;
 const MIN_FRAC: f64 = 1e-3;
@@ -156,7 +155,24 @@ fn collect_active_rows(
     let mut work = 0_u64;
     let scan_budget = (env.control.budget / 2).max(1);
 
-    for base in bases {
+    let sort_cost = u64::try_from(bases.len().div_ceil(8)).unwrap_or(u64::MAX);
+    let ordered_indices: Vec<usize> = if sort_cost < scan_budget {
+        work = work.saturating_add(sort_cost);
+        let mut ranked: Vec<(usize, usize)> = bases
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, base)| {
+                let len = base.derivation.len();
+                (len > 0).then_some((len, idx))
+            })
+            .collect();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, idx)| idx).collect()
+    } else {
+        (0..bases.len()).collect()
+    };
+
+    for base_idx in ordered_indices {
         if env.is_cancelled() {
             return ActiveRows {
                 rows,
@@ -168,25 +184,31 @@ fn collect_active_rows(
         if work >= scan_budget {
             break;
         }
+        let Some(base) = bases.get(base_idx) else {
+            continue;
+        };
         let [(premise, 1)] = base.rows.as_slice() else {
+            work = work.saturating_add(1);
             continue;
         };
         if !structure::is_valid_at(base.validity, env.scope.level, env.scope.lineage)
             || separate::join_validity(env.scope.validity, base.validity, env.scope.lineage)
                 .is_none()
         {
+            work = work.saturating_add(1);
             continue;
         }
         let len = base.derivation.len();
-        if len == 0 || len > MAX_CAND_ROW_LEN {
+        if len == 0 {
             continue;
         }
-        work = work.saturating_add(u64::try_from(len).unwrap_or(0));
 
         let Ok(rhs) = i64::try_from(base.derivation.upper()) else {
+            work = work.saturating_add(1);
             continue;
         };
         if rhs.saturating_abs() > MAX_ROW_COEFF {
+            work = work.saturating_add(1);
             continue;
         }
         let mut terms = Vec::with_capacity(len);
@@ -194,6 +216,11 @@ fn collect_active_rows(
         let mut act = 0.0_f64;
         let mut ok = true;
         for (col, coeff) in base.derivation.terms() {
+            work = work.saturating_add(1);
+            if work >= scan_budget {
+                ok = false;
+                break;
+            }
             let Ok(c_i64) = i64::try_from(coeff) else {
                 ok = false;
                 break;
@@ -337,14 +364,18 @@ fn extract_submatrix(
     queue.push_back(seed_col);
 
     while let Some(col) = queue.pop_front() {
-        if chosen_rows.len() >= max_rows || chosen_cols.len() >= max_cols {
+        if chosen_rows.len() >= max_rows
+            || chosen_cols.len() >= max_cols
+            || *work >= env.control.budget
+            || env.is_cancelled()
+        {
             break;
         }
         let Some(row_list) = col_to_rows.get(&col) else {
             continue;
         };
         for &r_idx in row_list {
-            if chosen_rows.len() >= max_rows {
+            if chosen_rows.len() >= max_rows || *work >= env.control.budget || env.is_cancelled() {
                 break;
             }
             if chosen_rows.contains(&r_idx) {
@@ -384,5 +415,117 @@ fn extract_submatrix(
         rows: local_rows,
         cols: local_cols,
         max_abs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::domain;
+    use milp_core::problem::{builder, constraint, objective};
+
+    use crate::cuts::{exact, separate, settings};
+    use crate::kernel::structure;
+
+    #[test]
+    fn collect_active_rows_admits_long_rows_smoothly_across_255_256_257_within_budget() {
+        for row_len in [255_usize, 256, 257, 300] {
+            let mut pb = builder::Builder::new();
+            let mut cols = Vec::with_capacity(row_len);
+            for _ in 0..row_len {
+                cols.push(pb.add_binary().unwrap());
+            }
+            let terms: Vec<_> = cols.iter().map(|&c| (c, 1_i64)).collect();
+            pb.add_linear_domain(
+                terms,
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let c0 = *cols.first().unwrap();
+            let lvl = pb
+                .add_level(
+                    objective::Sense::Minimize,
+                    [(c0, 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            let prob = pb.build().unwrap();
+            let st = structure::Structure::new();
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let mut point = vec![0.0_f64; row_len];
+            if let Some(slot) = point.first_mut() {
+                *slot = 1.0;
+            }
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), lvl),
+            )
+            .with_control(separate::PassControl::new(
+                settings::CutSettings::default(),
+                10_000,
+                None,
+            ));
+
+            let active = super::collect_active_rows(&env, &bases);
+            assert!(
+                !active.cancelled,
+                "row_len={row_len} should not be cancelled"
+            );
+            assert_eq!(
+                active.rows.len(),
+                1,
+                "row_len={row_len} must be admitted without a 256-term cliff"
+            );
+            assert!(active.work > 0);
+        }
+
+        // Tight budget stops collect_active_rows smoothly without scanning past scan_budget.
+        let mut pb = builder::Builder::new();
+        let mut cols = Vec::with_capacity(300);
+        for _ in 0..300 {
+            cols.push(pb.add_binary().unwrap());
+        }
+        let terms: Vec<_> = cols.iter().map(|&c| (c, 1_i64)).collect();
+        pb.add_linear_domain(
+            terms,
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let c0 = *cols.first().unwrap();
+        let lvl = pb
+            .add_level(
+                objective::Sense::Minimize,
+                [(c0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = pb.build().unwrap();
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let mut point = vec![0.0_f64; 300];
+        if let Some(slot) = point.first_mut() {
+            *slot = 1.0;
+        }
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), lvl),
+        )
+        .with_control(separate::PassControl::new(
+            settings::CutSettings::default(),
+            64,
+            None,
+        ));
+        let active = super::collect_active_rows(&env, &bases);
+        assert!(active.rows.is_empty());
+        assert!(active.work <= 64);
     }
 }

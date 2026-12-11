@@ -877,14 +877,14 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
     let mut b = problem::builder::Builder::new();
     let mut block_a = Vec::new();
     let mut block_b = Vec::new();
-    for _ in 0..18 {
+    for _ in 0..40 {
         block_a.push(b.add_integer(0, 7).unwrap());
     }
-    for _ in 0..18 {
+    for _ in 0..40 {
         block_b.push(b.add_integer(0, 7).unwrap());
     }
-    for (block, tag_base) in [(&block_a, 0_u32), (&block_b, 10_u32)] {
-        for r in 0..6_u32 {
+    for (block, tag_base) in [(&block_a, 0_u32), (&block_b, 20_u32)] {
+        for r in 0..16_u32 {
             let terms: Vec<_> = block
                 .iter()
                 .enumerate()
@@ -895,7 +895,7 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
                     )
                 })
                 .collect();
-            let rhs = 65 + i64::from(r) * 7;
+            let rhs = 160 + i64::from(r % 5) * 7;
             b.add_linear_domain(terms, domain::Range::AtLeast(rhs), origin(tag_base + r))
                 .unwrap();
         }
@@ -906,8 +906,8 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
             .collect();
         b.add_linear_domain(
             upper_terms,
-            domain::Range::AtMost(115),
-            origin(tag_base + 9),
+            domain::Range::AtMost(320),
+            origin(tag_base + 19),
         )
         .unwrap();
     }

@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use num_bigint::BigInt;
+use num_rational::BigRational;
 use num_traits::ToPrimitive as _;
 
 use milp_core::problem::{self, column, objective};
@@ -88,6 +90,8 @@ pub struct ObjectiveState {
     pub base_validity: validity::Validity,
     /// `true` iff every nonzero objective term at this level lies on an integer column.
     pub all_integer_objective: bool,
+    /// Objective lattice step `g >= 1` when every feasible objective value is a multiple of `g`.
+    pub objective_grid: Option<i128>,
 }
 
 impl ObjectiveState {
@@ -95,36 +99,44 @@ impl ObjectiveState {
     #[must_use]
     pub fn from_problem(prob: &problem::Problem, active_slot: usize) -> Self {
         let active_level = objective::LevelId::new(u32::try_from(active_slot).unwrap_or(0));
-        let (position, hold_rule, offset, obj_terms_all_int) =
-            if let Some(lvl) = prob.objectives().level(active_level) {
-                let obj = prob.objectives().objective(lvl.objective());
-                let all_int = obj.is_some_and(|o| {
+        let (position, hold_rule, offset, obj_terms_all_int, objective_grid) = if let Some(lvl) =
+            prob.objectives().level(active_level)
+        {
+            let obj = prob.objectives().objective(lvl.objective());
+            let all_int = obj.is_some_and(|o| {
+                o.terms().iter().all(|(col, _)| {
+                    prob.columns()
+                        .get(*col)
+                        .is_some_and(|c| c.integrality() == column::Integrality::Integer)
+                })
+            });
+            let grid = lvl.grid().filter(|&g| {
+                g >= 1
+                    && all_int
+                    && lvl.offset() % g == 0
+                    && obj.is_some_and(|o| o.terms().iter().all(|(_, c)| i128::from(*c) % g == 0))
+            });
+            (lvl.position(), lvl.rule(), lvl.offset(), all_int, grid)
+        } else {
+            let all_int = prob
+                .objectives()
+                .objectives()
+                .get(active_slot)
+                .is_some_and(|o| {
                     o.terms().iter().all(|(col, _)| {
                         prob.columns()
                             .get(*col)
                             .is_some_and(|c| c.integrality() == column::Integrality::Integer)
                     })
                 });
-                (lvl.position(), lvl.rule(), lvl.offset(), all_int)
-            } else {
-                let all_int = prob
-                    .objectives()
-                    .objectives()
-                    .get(active_slot)
-                    .is_some_and(|o| {
-                        o.terms().iter().all(|(col, _)| {
-                            prob.columns()
-                                .get(*col)
-                                .is_some_and(|c| c.integrality() == column::Integrality::Integer)
-                        })
-                    });
-                (
-                    objective::Position::Last,
-                    objective::HoldRule::exact(),
-                    0_i128,
-                    all_int,
-                )
-            };
+            (
+                objective::Position::Last,
+                objective::HoldRule::exact(),
+                0_i128,
+                all_int,
+                None,
+            )
+        };
 
         Self {
             active_level,
@@ -138,20 +150,75 @@ impl ObjectiveState {
                 objective::View::new(active_level, position).after()
             },
             all_integer_objective: obj_terms_all_int,
+            objective_grid,
         }
     }
 
     /// Converts a low-level exact [`value::Value`] safe dual bound into canonical [`number::Rational`],
-    /// including this level's constant [`Self::offset`], tightening to the integer lattice when
-    /// every objective variable is integral.
+    /// including this level's constant [`Self::offset`], tightening to the integer lattice (or
+    /// [`Self::objective_grid`] when `grid > 1`) when every objective variable is integral.
     #[must_use]
     pub fn bound_from_safe(&self, safe: value::Value) -> number::Rational {
-        let raw = number::Rational::from_value(safe) + number::Rational::from(self.offset);
-        if self.all_integer_objective && raw.as_i128().is_none() {
+        self.snap_rational_to_lattice(&number::Rational::from_value(safe))
+    }
+
+    /// Adds [`Self::offset`] to `raw_lp_bound` and snaps onto the integer or objective grid
+    /// lattice when every objective variable is integral.
+    #[must_use]
+    pub(crate) fn snap_rational_to_lattice(
+        &self,
+        raw_lp_bound: &number::Rational,
+    ) -> number::Rational {
+        let raw = raw_lp_bound.clone() + number::Rational::from(self.offset);
+        if !self.all_integer_objective {
+            return raw;
+        }
+        if let Some(grid) = self.objective_grid.filter(|&g| g > 1) {
+            let g_big = BigInt::from(grid);
+            let scaled = raw.to_big_rational() / BigRational::from_integer(g_big.clone());
+            let snapped = scaled.ceil().to_integer() * g_big;
+            return number::Rational::from_big(BigRational::from_integer(snapped));
+        }
+        if raw.as_i128().is_none() {
             number::Rational::from_big(raw.ceil_bigint().into())
         } else {
             raw
         }
+    }
+
+    /// Computes the exact reduced-cost cutoff bound for `incumbent`, tightening by one grid
+    /// quantum when `self.position == Position::Last`, `prob.tie()` is empty, and all objective
+    /// columns are integral.
+    #[must_use]
+    pub(crate) fn strict_rc_cutoff(
+        &self,
+        prob: &problem::Problem,
+        incumbent: &number::Rational,
+    ) -> number::Rational {
+        let can_prune_ties =
+            self.position == objective::Position::Last && prob.tie().entries().is_empty();
+        if !can_prune_ties || !self.all_integer_objective {
+            return incumbent.clone();
+        }
+        let grid = self.objective_grid.filter(|&g| g > 1).unwrap_or(1);
+        if grid == 1 {
+            let ceil_big = incumbent.ceil_bigint();
+            return number::Rational::from_big(BigRational::from_integer(
+                ceil_big - BigInt::from(1),
+            ));
+        }
+        let g_big = BigInt::from(grid);
+        let scaled = incumbent.to_big_rational() / BigRational::from_integer(g_big.clone());
+        let snapped = (scaled.ceil().to_integer() - BigInt::from(1)) * g_big;
+
+        number::Rational::from_big(BigRational::from_integer(snapped))
+    }
+
+    /// Returns the level-scoped validity (`Reach::Level(active_level)`) required for any
+    /// objective-cutoff-dependent fixing or deduction made at this level.
+    #[must_use]
+    pub fn cutoff_validity(&self) -> validity::Validity {
+        objective::View::new(self.active_level, self.position).at_cutoff()
     }
 
     /// Computes a conservative integer LP cutoff from `incumbent` such that any node whose
@@ -164,14 +231,24 @@ impl ObjectiveState {
     ) -> Option<i64> {
         let can_prune_ties =
             self.position == objective::Position::Last && prob.tie().entries().is_empty();
-        let ceil_int = integer_ceil_i128(incumbent)?;
-        let global_cut = if can_prune_ties && self.all_integer_objective {
-            // Every integral feasible point achieves an integer objective; safe_bound > k - 1
-            // proves no integer solution strictly improves upon incumbent `k` or ties at `< k`.
-            ceil_int.checked_sub(1)?
+        let global_cut = if self.all_integer_objective
+            && let Some(grid) = self.objective_grid.filter(|&g| g > 1)
+        {
+            if can_prune_ties {
+                ceil_grid_i128(incumbent, grid)?.checked_sub(grid)?
+            } else {
+                floor_grid_i128(incumbent, grid)?
+            }
         } else {
-            // Otherwise only strictly worse values (> ceil(incumbent)) can be cut safely.
-            ceil_int
+            let ceil_int = integer_ceil_i128(incumbent)?;
+            if can_prune_ties && self.all_integer_objective {
+                // Every integral feasible point achieves an integer objective; safe_bound > k - 1
+                // proves no integer solution strictly improves upon incumbent `k` or ties at `< k`.
+                ceil_int.checked_sub(1)?
+            } else {
+                // Otherwise only strictly worse values (> ceil(incumbent)) can be cut safely.
+                ceil_int
+            }
         };
         let adj = global_cut.checked_sub(self.offset)?;
 
@@ -308,6 +385,22 @@ fn integer_ceil_i128(q: &number::Rational) -> Option<i128> {
     ceil_big.to_i128()
 }
 
+fn ceil_grid_i128(q: &number::Rational, grid: i128) -> Option<i128> {
+    let g_big = BigInt::from(grid);
+    let scaled = q.to_big_rational() / BigRational::from_integer(g_big.clone());
+    let snapped = scaled.ceil().to_integer() * g_big;
+
+    snapped.to_i128()
+}
+
+fn floor_grid_i128(q: &number::Rational, grid: i128) -> Option<i128> {
+    let g_big = BigInt::from(grid);
+    let scaled = q.to_big_rational() / BigRational::from_integer(g_big.clone());
+    let snapped = scaled.floor().to_integer() * g_big;
+
+    snapped.to_i128()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -349,5 +442,64 @@ mod tests {
         // Fractional bound 5/2 -> ceil = 3 -> cutoff = 2 (lb > 2 => integer obj >= 3).
         let frac = number::Rational::new(5, 2).unwrap();
         assert_eq!(ctx.objective.safe_lp_cutoff(&prob, &frac), Some(2));
+    }
+
+    #[test]
+    fn objective_state_aligns_bounds_and_cutoffs_to_objective_grid() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        // Coefficients (4, 6) and offset 2 yield objective_grid = 2 via raw level.
+        let obj_id = mb.objective(vec![(x0, 4), (x1, 6)]).unwrap();
+        mb.level(objective::Level::new(
+            obj_id,
+            2_i128,
+            Some(2_i128),
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        assert_eq!(ctx.objective.objective_grid, Some(2));
+
+        // safe = 5 -> raw = 7 -> snapped up to multiple of 2 = 8.
+        let safe5 = milp_exact::value::Value::from_i128(5);
+        assert_eq!(
+            ctx.objective.bound_from_safe(safe5),
+            number::Rational::from(8_i128)
+        );
+        // safe = 9/2 -> raw = 13/2 -> snapped up to multiple of 2 = 8.
+        let safe_half = milp_exact::value::Value::new(milp_exact::wide::Wide::from_i128(9), 1);
+        assert_eq!(
+            ctx.objective.bound_from_safe(safe_half),
+            number::Rational::from(8_i128)
+        );
+        // Negative safe = -7 -> raw = -5 -> snapped up to multiple of 2 = -4.
+        let safe_neg = milp_exact::value::Value::from_i128(-7);
+        assert_eq!(
+            ctx.objective.bound_from_safe(safe_neg),
+            number::Rational::from(-4_i128)
+        );
+
+        // Position::Last, empty ties, inc = 10 -> global_cut = 8 -> adj = 8 - 2 = 6.
+        let inc10 = number::Rational::from(10_i128);
+        assert_eq!(ctx.objective.safe_lp_cutoff(&prob, &inc10), Some(6));
+
+        // Position::Earlier must preserve ties: inc = 10 -> global_cut = 10 -> adj = 10 - 2 = 8,
+        // while off-grid inc = 9 -> floor_grid(9, 2) = 8 -> adj = 6.
+        let mut earlier_obj = ctx.objective;
+        earlier_obj.position = objective::Position::Earlier;
+        assert_eq!(earlier_obj.safe_lp_cutoff(&prob, &inc10), Some(8));
+        let inc9 = number::Rational::from(9_i128);
+        assert_eq!(earlier_obj.safe_lp_cutoff(&prob, &inc9), Some(6));
     }
 }

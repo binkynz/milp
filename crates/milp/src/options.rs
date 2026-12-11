@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use milp_core::clock;
+use milp_core::{clock, problem};
 use milp_mip::policy as mip_policy;
 use milp_simplex::policy as simplex_policy;
 
@@ -880,77 +880,44 @@ impl CertifiedOptions {
 pub(crate) struct DerivedPolicies {
     pub(crate) mip: mip_policy::MipPolicy,
     pub(crate) simplex: simplex_policy::SimplexPolicy,
+    pub(crate) level_policies: Vec<(problem::objective::LevelId, mip_policy::MipPolicy)>,
 }
 
-/// Maps public user-intent [`Options`] (and optional [`CertifiedOptions`]) in one pure function
-/// onto validated exhaustive [`mip_policy::MipPolicy`] and [`simplex_policy::SimplexPolicy`].
-pub(crate) fn derive_policies(
-    options: &Options,
-    certified: Option<&CertifiedOptions>,
-) -> Result<DerivedPolicies, OptionsError> {
-    let primary_level = model::LevelId::from_slot(0);
-    let level_override = options.level_overrides.get(&primary_level);
+struct MipDerivationParams<'a> {
+    budget: Budget,
+    tree_memory: TreeMemoryLimit,
+    parallelism: &'a Parallelism,
+    seed: Seed,
+    unsettled: UnsettledPolicy,
+    effort: Effort,
+    cert_requested: bool,
+}
 
-    let (budget, time_limit, tree_memory, parallelism, seed, unsettled, effort, cert_requested) =
-        match certified {
-            Some(cert) => (
-                cert.budget,
-                cert.time_limit,
-                cert.tree_memory,
-                &cert.parallelism,
-                cert.seed,
-                cert.unsettled,
-                Effort::Standard,
-                true,
-            ),
-            None => {
-                let effective_unsettled = if options.level_overrides.is_empty() {
-                    options.unsettled
-                } else if options
-                    .level_overrides
-                    .values()
-                    .any(|ov| ov.unsettled == UnsettledPolicy::DropHold)
-                {
-                    UnsettledPolicy::DropHold
-                } else {
-                    options.unsettled
-                };
-                let effective_effort = level_override
-                    .and_then(|ov| ov.effort)
-                    .unwrap_or(options.effort);
-                (
-                    options.budget,
-                    options.time_limit,
-                    options.tree_memory,
-                    &options.parallelism,
-                    options.seed,
-                    effective_unsettled,
-                    effective_effort,
-                    false,
-                )
-            }
-        };
-    let _ = time_limit;
-
+fn build_mip_policy(
+    params: &MipDerivationParams<'_>,
+    level_budget: Option<Budget>,
+) -> Result<mip_policy::MipPolicy, OptionsError> {
     let mut mip = mip_policy::MipPolicy::default();
-    apply_effort(&mut mip, effort);
-    apply_budget(&mut mip, budget, options.level_overrides.values());
+    apply_effort(&mut mip, params.effort);
+    apply_budget(&mut mip, params.budget, level_budget);
 
-    mip.execution.seed = seed.get();
-    mip.execution.workers = mip_policy::WorkerCount::new(parallelism.worker_count().get())
-        .map_err(|e| OptionsError::InvalidPolicy {
-            detail: e.to_string(),
-        })?;
-    mip.search.epoch.tree_memory_limit = mip_policy::TreeMemoryBytes::new(tree_memory.as_bytes())
+    mip.execution.seed = params.seed.get();
+    mip.execution.workers = mip_policy::WorkerCount::new(params.parallelism.worker_count().get())
         .map_err(|e| OptionsError::InvalidPolicy {
         detail: e.to_string(),
     })?;
-    mip.search.lex_hold.unsettled_exact = match unsettled {
+    mip.search.epoch.tree_memory_limit =
+        mip_policy::TreeMemoryBytes::new(params.tree_memory.as_bytes()).map_err(|e| {
+            OptionsError::InvalidPolicy {
+                detail: e.to_string(),
+            }
+        })?;
+    mip.search.lex_hold.unsettled_exact = match params.unsettled {
         UnsettledPolicy::Stop => mip_policy::UnsettledExactMode::Stop,
         UnsettledPolicy::DropHold => mip_policy::UnsettledExactMode::DropHold,
     };
 
-    if cert_requested {
+    if params.cert_requested {
         mip.cert.mode = if cfg!(feature = "vipr") {
             mip_policy::CertifiedMode::Vipr
         } else {
@@ -972,10 +939,79 @@ pub(crate) fn derive_policies(
         detail: e.to_string(),
     })?;
 
+    Ok(mip)
+}
+
+/// Maps public user-intent [`Options`] (and optional [`CertifiedOptions`]) in one pure function
+/// onto validated exhaustive [`mip_policy::MipPolicy`], per-level policy overrides, and
+/// [`simplex_policy::SimplexPolicy`].
+pub(crate) fn derive_policies(
+    options: &Options,
+    certified: Option<&CertifiedOptions>,
+) -> Result<DerivedPolicies, OptionsError> {
+    let (base_params, seed, has_certified) = match certified {
+        Some(cert) => {
+            let _ = cert.time_limit;
+            (
+                MipDerivationParams {
+                    budget: cert.budget,
+                    tree_memory: cert.tree_memory,
+                    parallelism: &cert.parallelism,
+                    seed: cert.seed,
+                    unsettled: cert.unsettled,
+                    effort: Effort::Standard,
+                    cert_requested: true,
+                },
+                cert.seed,
+                true,
+            )
+        }
+        None => {
+            let _ = options.time_limit;
+            (
+                MipDerivationParams {
+                    budget: options.budget,
+                    tree_memory: options.tree_memory,
+                    parallelism: &options.parallelism,
+                    seed: options.seed,
+                    unsettled: options.unsettled,
+                    effort: options.effort,
+                    cert_requested: false,
+                },
+                options.seed,
+                false,
+            )
+        }
+    };
+
+    let mip = build_mip_policy(&base_params, None)?;
+    let mut level_policies = Vec::new();
+    if !has_certified {
+        level_policies.reserve(options.level_overrides.len());
+        for (&level_id, ov) in &options.level_overrides {
+            let level_unsettled = if ov.unsettled == UnsettledPolicy::DropHold {
+                UnsettledPolicy::DropHold
+            } else {
+                options.unsettled
+            };
+            let level_params = MipDerivationParams {
+                effort: ov.effort.unwrap_or(options.effort),
+                unsettled: level_unsettled,
+                ..base_params
+            };
+            let level_mip = build_mip_policy(&level_params, ov.budget)?;
+            level_policies.push((level_id.to_core(), level_mip));
+        }
+    }
+
     let mut simplex = mip.lp_bridge.to_simplex_policy();
     simplex.perturbation.seed = seed.get();
 
-    Ok(DerivedPolicies { mip, simplex })
+    Ok(DerivedPolicies {
+        mip,
+        simplex,
+        level_policies,
+    })
 }
 
 fn apply_effort(mip: &mut mip_policy::MipPolicy, effort: Effort) {
@@ -987,7 +1023,7 @@ fn apply_effort(mip: &mut mip_policy::MipPolicy, effort: Effort) {
             mip.cuts.strategy = mip_policy::CutStrategy::Conservative;
             mip.cuts.root_rounds = mip_policy::BoundCount::const_new(6);
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.heur.dive_and_pump.dive_max_depth = mip_policy::PositiveCount::const_new(4);
+            mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(4));
         }
         Effort::Standard => {}
         Effort::Thorough => {
@@ -1070,7 +1106,7 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
         Heuristics::Light => {
             mip.heur.enabled = mip_policy::Switch::On;
             mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
-            mip.heur.dive_and_pump.dive_max_depth = mip_policy::PositiveCount::const_new(2);
+            mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(2));
             mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
         }
         Heuristics::Standard => {
@@ -1084,10 +1120,10 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
     }
 }
 
-fn apply_budget<'a>(
+fn apply_budget(
     mip: &mut mip_policy::MipPolicy,
     global_budget: Budget,
-    level_overrides: impl Iterator<Item = &'a LevelOptions>,
+    level_budget: Option<Budget>,
 ) {
     match global_budget {
         Budget::Unlimited => {
@@ -1110,28 +1146,31 @@ fn apply_budget<'a>(
         }
     }
 
-    for ov in level_overrides {
-        if let Some(level_budget) = ov.budget {
-            match level_budget {
-                Budget::Unlimited => {}
-                Budget::Work(units) => {
-                    let next = mip_policy::DetBudget::from_sub_ticks(
-                        clock::DetClock::work_units_to_sub_ticks(units.get()),
-                    );
-                    let merged = match mip.search.budgets.level_work_limit {
-                        Some(prev) if prev < next => prev,
-                        _ => next,
-                    };
-                    mip.search.budgets.level_work_limit = Some(merged);
-                }
-                Budget::Nodes(nodes) => {
-                    mip.search.budgets.node_limit =
-                        mip_policy::PositiveU64::new(nodes.get(), "node_limit").ok();
-                }
-                Budget::Solutions(sols) => {
-                    mip.search.budgets.solution_limit =
-                        mip_policy::PositiveCount::new(sols.get(), "solution_limit").ok();
-                }
+    if let Some(lvl_budget) = level_budget {
+        match lvl_budget {
+            Budget::Unlimited => {
+                mip.search.budgets.level_work_limit = None;
+                mip.search.budgets.node_limit = None;
+                mip.search.budgets.solution_limit = None;
+            }
+            Budget::Work(units) => {
+                mip.search.budgets.level_work_limit = Some(mip_policy::DetBudget::from_sub_ticks(
+                    clock::DetClock::work_units_to_sub_ticks(units.get()),
+                ));
+                mip.search.budgets.node_limit = None;
+                mip.search.budgets.solution_limit = None;
+            }
+            Budget::Nodes(nodes) => {
+                mip.search.budgets.node_limit =
+                    mip_policy::PositiveU64::new(nodes.get(), "node_limit").ok();
+                mip.search.budgets.level_work_limit = None;
+                mip.search.budgets.solution_limit = None;
+            }
+            Budget::Solutions(sols) => {
+                mip.search.budgets.solution_limit =
+                    mip_policy::PositiveCount::new(sols.get(), "solution_limit").ok();
+                mip.search.budgets.level_work_limit = None;
+                mip.search.budgets.node_limit = None;
             }
         }
     }
@@ -1238,14 +1277,128 @@ mod tests {
             )),
         );
         let level_derived = options::derive_policies(&level_opts, None).expect("level derives");
+        assert!(
+            level_derived.mip.search.budgets.level_work_limit.is_none(),
+            "level overrides must not squash into global base policy"
+        );
+        let lvl0_pol = level_derived
+            .level_policies
+            .iter()
+            .find(|(id, _)| *id == model::LevelId::from_slot(0).to_core())
+            .map(|(_, pol)| pol)
+            .expect("level 0 policy");
         assert_eq!(
-            level_derived
-                .mip
+            lvl0_pol
                 .search
                 .budgets
                 .level_work_limit
                 .map(mip_policy::DetBudget::sub_ticks),
             Some(512_000_000),
+        );
+    }
+
+    #[test]
+    fn per_level_overrides_resolve_independently_without_cross_level_squashing() {
+        let l0 = model::LevelId::from_slot(0);
+        let l1 = model::LevelId::from_slot(1);
+        let l2 = model::LevelId::from_slot(2);
+        let opts = options::Options::new()
+            .with_budget(options::Budget::Work(
+                options::WorkUnits::new(1_000_000).expect("1M"),
+            ))
+            .with_level_override(
+                l0,
+                options::LevelOptions::new()
+                    .with_effort(options::Effort::Thorough)
+                    .with_budget(options::Budget::Nodes(NonZeroU64::new(500).expect("500"))),
+            )
+            .with_level_override(
+                l1,
+                options::LevelOptions::new()
+                    .with_effort(options::Effort::Fast)
+                    .with_budget(options::Budget::Work(
+                        options::WorkUnits::new(200_000).expect("200k"),
+                    ))
+                    .with_unsettled(options::UnsettledPolicy::DropHold),
+            )
+            .with_level_override(
+                l2,
+                options::LevelOptions::new()
+                    .with_effort(options::Effort::SearchOnly)
+                    .with_budget(options::Budget::Solutions(NonZeroU32::new(3).expect("3"))),
+            );
+
+        let derived = options::derive_policies(&opts, None).expect("derives");
+        assert_eq!(
+            derived.mip.search.lex_hold.unsettled_exact,
+            mip_policy::UnsettledExactMode::Stop
+        );
+        assert!(derived.mip.search.budgets.level_work_limit.is_none());
+        assert!(derived.mip.search.budgets.node_limit.is_none());
+        assert!(derived.mip.search.budgets.solution_limit.is_none());
+        assert_eq!(derived.level_policies.len(), 3);
+
+        let p0 = derived
+            .level_policies
+            .iter()
+            .find(|(id, _)| *id == l0.to_core())
+            .map(|(_, p)| p)
+            .expect("l0");
+        let p1 = derived
+            .level_policies
+            .iter()
+            .find(|(id, _)| *id == l1.to_core())
+            .map(|(_, p)| p)
+            .expect("l1");
+        let p2 = derived
+            .level_policies
+            .iter()
+            .find(|(id, _)| *id == l2.to_core())
+            .map(|(_, p)| p)
+            .expect("l2");
+
+        assert_eq!(p0.cuts.strategy, mip_policy::CutStrategy::Aggressive);
+        assert_eq!(
+            p0.search
+                .budgets
+                .node_limit
+                .map(mip_policy::PositiveU64::get),
+            Some(500)
+        );
+        assert!(p0.search.budgets.level_work_limit.is_none());
+        assert!(p0.search.budgets.solution_limit.is_none());
+        assert_eq!(
+            p0.search.lex_hold.unsettled_exact,
+            mip_policy::UnsettledExactMode::Stop
+        );
+
+        assert_eq!(p1.cuts.strategy, mip_policy::CutStrategy::Conservative);
+        assert_eq!(
+            p1.search
+                .budgets
+                .level_work_limit
+                .map(mip_policy::DetBudget::sub_ticks),
+            Some(200_000 * clock::DetClock::SUB_TICKS_PER_WORK_UNIT)
+        );
+        assert!(p1.search.budgets.node_limit.is_none());
+        assert_eq!(
+            p1.search.lex_hold.unsettled_exact,
+            mip_policy::UnsettledExactMode::DropHold
+        );
+
+        assert!(p2.heur.enabled.is_off());
+        assert_eq!(
+            p2.search
+                .budgets
+                .solution_limit
+                .map(mip_policy::PositiveCount::get),
+            Some(3)
+        );
+        assert!(p2.search.budgets.level_work_limit.is_none());
+        assert!(p2.search.budgets.node_limit.is_none());
+        assert_eq!(
+            p2.search.lex_hold.unsettled_exact,
+            mip_policy::UnsettledExactMode::Stop
         );
     }
 }

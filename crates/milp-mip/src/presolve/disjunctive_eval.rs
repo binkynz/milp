@@ -116,9 +116,7 @@ pub(super) fn collect_row_implied(
         let Some(&kind) = boxes.ws.kinds.get(slot as usize) else {
             continue;
         };
-        if !matches!(kind, problem::column::Integrality::Integer) {
-            continue;
-        }
+        let is_int = matches!(kind, problem::column::Integrality::Integer);
         let Some((lo, hi, lo_open, hi_open)) = boxes.cur_box(slot) else {
             continue;
         };
@@ -141,7 +139,11 @@ pub(super) fn collect_row_implied(
                     d
                 };
                 if let Some(rem) = u.checked_sub(min_rest)
-                    && let Some(raw_ub) = math::RowMath::floor_div(rem, coeff)
+                    && let Some(raw_ub) = if is_int {
+                        math::RowMath::floor_div(rem, coeff)
+                    } else {
+                        math::RowMath::ceil_div(rem, coeff)
+                    }
                     && let Ok(v64) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(v64))
                     && (hi_open || v64 < hi)
@@ -161,7 +163,11 @@ pub(super) fn collect_row_implied(
                     d
                 };
                 if let Some(rem) = u.checked_sub(min_rest)
-                    && let Some(raw_lb) = math::RowMath::ceil_div(rem, coeff)
+                    && let Some(raw_lb) = if is_int {
+                        math::RowMath::ceil_div(rem, coeff)
+                    } else {
+                        math::RowMath::floor_div(rem, coeff)
+                    }
                     && let Ok(v64) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(v64))
                     && (lo_open || v64 > lo)
@@ -185,7 +191,11 @@ pub(super) fn collect_row_implied(
                     d
                 };
                 if let Some(rem) = l.checked_sub(max_rest)
-                    && let Some(raw_lb) = math::RowMath::ceil_div(rem, coeff)
+                    && let Some(raw_lb) = if is_int {
+                        math::RowMath::ceil_div(rem, coeff)
+                    } else {
+                        math::RowMath::floor_div(rem, coeff)
+                    }
                     && let Ok(v64) = i64::try_from(raw_lb)
                     && domain::Bounds::admits(i128::from(v64))
                     && (lo_open || v64 > lo)
@@ -205,7 +215,11 @@ pub(super) fn collect_row_implied(
                     d
                 };
                 if let Some(rem) = l.checked_sub(max_rest)
-                    && let Some(raw_ub) = math::RowMath::floor_div(rem, coeff)
+                    && let Some(raw_ub) = if is_int {
+                        math::RowMath::floor_div(rem, coeff)
+                    } else {
+                        math::RowMath::ceil_div(rem, coeff)
+                    }
                     && let Ok(v64) = i64::try_from(raw_ub)
                     && domain::Bounds::admits(i128::from(v64))
                     && (hi_open || v64 < hi)

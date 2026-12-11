@@ -978,11 +978,14 @@ impl std::hash::Hash for DetBudget {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct PresolvePolicy {
     /// Master switch for presolve execution prior to LP solving.
     pub enabled: Switch,
     /// Maximum reduction passes per presolve cycle.
     pub rounds: PositiveCount,
+    /// Minimum completed presolve rounds before `least_removed_per_mille` stops further rounds.
+    pub min_rounds_before_least: PositiveCount,
     /// Multiplicative effort budget relative to problem nonzeros.
     pub effort_factor: PositiveCount,
     /// Smooth per-round effort decay threshold controlling extra passes without
@@ -1009,6 +1012,7 @@ impl Default for PresolvePolicy {
         Self {
             enabled: Switch::On,
             rounds: PositiveCount::const_new(32),
+            min_rounds_before_least: PositiveCount::const_new(2),
             effort_factor: PositiveCount::const_new(16),
             effort_decay_per_mille: PerMille::const_clamped(500),
             least_removed_per_mille: PerMille::const_clamped(100),
@@ -1125,16 +1129,16 @@ impl Default for CutsPolicy {
             root_rounds: BoundCount::const_new(16),
             node_rounds: BoundCount::const_new(1),
             node_max_depth: BoundCount::const_new(4),
-            min_ortho_per_mille: PerMille::const_clamped(500),
+            min_ortho_per_mille: PerMille::const_clamped(100),
             tail_off_mode: CutTailOffMode::ScaleAwareRelative,
             tail_off_rel_ppm: RatioPpm::const_clamped(1_000),
-            stagnation_rounds: PositiveCount::const_new(4),
-            budget_cuts_cap: PositiveCount::const_new(256),
+            stagnation_rounds: PositiveCount::const_new(2),
+            budget_cuts_cap: PositiveCount::const_new(64),
             budget_nnz_mult: PositiveCount::const_new(8),
             work_cap_multiple: PositiveCount::const_new(2),
             work_cap_floor: DetBudget::from_ticks(64),
             tighten_pass_trigger_coeff: PositiveU64::const_new(10_000),
-            wide_dynamism_guard: PositiveU64::const_new(1_000),
+            wide_dynamism_guard: PositiveU64::const_new(100_000),
             pool_capacity: PositiveCount::const_new(4_096),
         }
     }
@@ -1329,7 +1333,7 @@ impl Default for ExecutionPolicy {
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct BranchProbePolicy {
     /// Exactness level requested during strong-branching probes (defaults to
-    /// [`BoundEvalMode::SteeringOnly`] because closed leaves still run full checks).
+    /// [`BoundEvalMode::Direct`]).
     pub bound_mode: BoundEvalMode,
     /// Baseline pivot budget allocated per strong-branching probe.
     pub base_pivots: PositiveCount,
@@ -1357,7 +1361,7 @@ impl BranchProbePolicy {
 impl Default for BranchProbePolicy {
     fn default() -> Self {
         Self {
-            bound_mode: BoundEvalMode::SteeringOnly,
+            bound_mode: BoundEvalMode::Direct,
             base_pivots: PositiveCount::const_new(32),
             max_pivots: PositiveCount::const_new(96),
             lookahead_cap: PositiveCount::const_new(8),
@@ -1402,8 +1406,6 @@ pub struct BranchScoringPolicy {
     pub mode: HybridBranchMode,
     /// Minimum observations per branch direction before pseudocost reliability triggers.
     pub reliability_threshold: PositiveCount,
-    /// Exponential moving average smoothing weight applied to new pseudocost samples.
-    pub pseudocost_ema_per_mille: PerMille,
     /// Linear weight placed on normalized conflict activity in hybrid scoring.
     pub conflict_weight_per_mille: PerMille,
     /// Linear weight placed on propagation inference gain in hybrid scoring.
@@ -1417,7 +1419,6 @@ impl Default for BranchScoringPolicy {
         Self {
             mode: HybridBranchMode::ReliabilityConflictInference,
             reliability_threshold: PositiveCount::const_new(4),
-            pseudocost_ema_per_mille: PerMille::const_clamped(250),
             conflict_weight_per_mille: PerMille::const_clamped(250),
             inference_weight_per_mille: PerMille::const_clamped(150),
             honor_priority_orders: Switch::On,
@@ -1443,7 +1444,7 @@ impl Default for NodeSelectionPolicy {
     fn default() -> Self {
         Self {
             mode: NodeSelectionMode::HybridPlungeEstimate,
-            pre_incumbent_plunge_limit: PositiveCount::const_new(16),
+            pre_incumbent_plunge_limit: PositiveCount::const_new(48),
             post_incumbent_plunge_limit: PositiveCount::const_new(2),
         }
     }
@@ -1561,8 +1562,8 @@ pub struct DiveAndPumpPolicy {
     pub feasibility_pump_enabled: Switch,
     /// Maximum pump projection-and-rounding iterations per pass.
     pub feasibility_pump_rounds: PositiveCount,
-    /// Maximum branching depth explored inside a single LP dive.
-    pub dive_max_depth: PositiveCount,
+    /// Optional maximum branching depth explored inside a single LP dive (`None` = clock-bounded).
+    pub dive_max_depth: Option<PositiveCount>,
     /// Relaxation exactness used while steering internal dive steps (all candidate
     /// solutions still undergo full original-model exact checks before acceptance).
     pub dive_lp_bound_mode: BoundEvalMode,
@@ -1575,8 +1576,8 @@ impl Default for DiveAndPumpPolicy {
             bandit_window: PositiveCount::const_new(32),
             bandit_exploration_per_mille: ScalePerMille::const_clamped(1_414),
             feasibility_pump_enabled: Switch::On,
-            feasibility_pump_rounds: PositiveCount::const_new(20),
-            dive_max_depth: PositiveCount::const_new(64),
+            feasibility_pump_rounds: PositiveCount::const_new(2_000),
+            dive_max_depth: None,
             dive_lp_bound_mode: BoundEvalMode::SteeringOnly,
         }
     }
@@ -1600,8 +1601,8 @@ pub struct SubMipPolicy {
     pub local_branching_enabled: Switch,
     /// Enable relaxation-enforced neighborhood search (RENS) prior to incumbent discovery.
     pub rens_enabled: Switch,
-    /// Disable expensive strong branching inside small auxiliary sub-MIPs in favor
-    /// of lightweight pseudocost branching.
+    /// Enable bounded shallow strong branching inside auxiliary sub-MIPs
+    /// rather than relying solely on pseudocost branching.
     pub submip_strong_branching: Switch,
     /// Node ceiling per sub-MIP solve.
     pub submip_node_limit: PositiveCount,
@@ -1635,10 +1636,10 @@ impl Default for SubMipPolicy {
             dins_enabled: Switch::On,
             local_branching_enabled: Switch::On,
             rens_enabled: Switch::On,
-            submip_strong_branching: Switch::Off,
+            submip_strong_branching: Switch::On,
             submip_node_limit: PositiveCount::const_new(500),
-            // 1 tick = 1,024 WU, so 256 ticks = 262,144 WU.
-            submip_work_cap: DetBudget::from_ticks(256),
+            // 1 tick = 1,024 WU, so 2,048 ticks = 2,097,152 WU.
+            submip_work_cap: DetBudget::from_ticks(2_048),
             min_fixing_ratio_per_mille: PerMille::const_clamped(250),
             lns_dual_reset_exempt: Switch::On,
         }
@@ -1751,7 +1752,7 @@ impl Default for BeforeLpGatePolicy {
             ring_capacity: PositiveCount::const_new(16),
             scale_min: ScalePerMille::HALF,
             scale_max: ScalePerMille::DOUBLE,
-            work_ceiling: DetBudget::from_ticks(128),
+            work_ceiling: DetBudget::from_ticks(512),
             heavy_int_density_per_mille: PerMille::const_clamped(900),
         }
     }
@@ -2122,6 +2123,21 @@ mod tests {
         let mip = policy::MipPolicy::default();
         assert_eq!(mip.validate(), Ok(()));
         assert!(mip.cuts.tail_off_mode == policy::CutTailOffMode::ScaleAwareRelative);
+        assert_eq!(mip.cuts.min_ortho_per_mille.get(), 100);
+        assert_eq!(mip.cuts.budget_cuts_cap.get(), 64);
+        assert_eq!(mip.cuts.stagnation_rounds.get(), 2);
+        assert_eq!(mip.cuts.wide_dynamism_guard.get(), 100_000);
+        assert_eq!(mip.presolve.min_rounds_before_least.get(), 2);
+        assert_eq!(mip.presolve.effort_factor.get(), 16);
+        assert_eq!(mip.heur.dive_and_pump.feasibility_pump_rounds.get(), 2_000);
+        assert_eq!(
+            mip.branch.node_selection.post_incumbent_plunge_limit.get(),
+            2
+        );
+        assert_eq!(
+            mip.heur.submip.submip_work_cap,
+            policy::DetBudget::from_ticks(2_048)
+        );
         assert!(mip.lp_bridge.aux_settle_adopt_settled.is_on());
 
         let simplex = mip.lp_bridge.to_simplex_policy();
@@ -2195,13 +2211,16 @@ mod tests {
     #[test]
     fn branch_heur_and_search_policies_validate_invariants() {
         let mip = policy::MipPolicy::default();
-        assert_eq!(
-            mip.branch.probe.bound_mode,
-            policy::BoundEvalMode::SteeringOnly
-        );
+        assert_eq!(mip.branch.probe.bound_mode, policy::BoundEvalMode::Direct);
+        assert_eq!(mip.branch.probe.base_pivots.get(), 32);
         assert!(mip.branch.probe.base_pivots.get() < mip.branch.probe.max_pivots.get());
         assert!(mip.heur.pre_lp_skip_when_incumbent_present.is_on());
+        assert!(mip.heur.submip.submip_strong_branching.is_on());
         assert!(mip.heur.submip.lns_dual_reset_exempt.is_on());
+        assert_eq!(
+            mip.search.before_lp_gate.work_ceiling,
+            policy::DetBudget::from_ticks(512)
+        );
         assert!(mip.search.par_root.aux_lp_enabled.is_on());
         assert!(mip.search.epoch.delta_sync_cuts_and_clauses.is_on());
         assert!(mip.search.lex_hold.fail_closed_cancel_reassembly.is_on());

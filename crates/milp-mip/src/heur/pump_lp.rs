@@ -12,8 +12,8 @@ use milp_simplex::session::basis as simplex_basis;
 use milp_simplex::{model as simplex_model, session as simplex_session, solve};
 
 use crate::heur::verify;
-use crate::kernel::model;
-use crate::lp_bridge::{basis, direct};
+use crate::kernel::{model, structure};
+use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
 
 /// Scale factor multiplying fractional projection coefficients into `i64`
@@ -29,15 +29,16 @@ struct InteriorPair {
 struct InteriorSession {
     orig_col_map: Vec<simplex_model::column::Id>,
     pairs: Vec<Option<InteriorPair>>,
-    simplex: simplex_session::Session,
+    simplex: Box<simplex_session::Session>,
 }
 
 /// Persistent warm-started dual-simplex projection LP engine.
 pub struct ProjectionLp {
     lowered: Arc<direct::LoweredModel>,
-    simplex: simplex_session::Session,
-    interior: Option<InteriorSession>,
+    simplex: Box<simplex_session::Session>,
+    interior: Option<Box<InteriorSession>>,
     lp_policy: policy::LpBridgePolicy,
+    projection_work_cap: Option<clock::QuantizedCap>,
 }
 
 impl ProjectionLp {
@@ -57,17 +58,38 @@ impl ProjectionLp {
         lowered: Arc<direct::LoweredModel>,
         lp_policy: policy::LpBridgePolicy,
     ) -> Self {
-        let simplex = simplex_session::Session::new(
+        let simplex = Box::new(simplex_session::Session::new(
             Arc::clone(&lowered.simplex_model),
             lp_policy.to_simplex_policy(),
-        );
+        ));
 
         Self {
             lowered,
             simplex,
             interior: None,
             lp_policy,
+            projection_work_cap: None,
         }
+    }
+
+    /// Sets the deterministic per-projection LP work cap.
+    pub(crate) const fn set_projection_work_cap(&mut self, cap: clock::QuantizedCap) {
+        self.projection_work_cap = Some(cap);
+    }
+
+    /// Switches the active original objective on the projection LP session to `obj_slot`.
+    pub(crate) fn activate_objective(&mut self, obj_slot: usize) -> Result<(), heur::HeurError> {
+        let oid = self
+            .lowered
+            .objective_ids
+            .get(obj_slot)
+            .copied()
+            .ok_or(session::SessionError::InvalidObjective { slot: obj_slot })?;
+        self.simplex.activate(oid).map_err(|_| {
+            heur::HeurError::from(session::SessionError::InvalidObjective { slot: obj_slot })
+        })?;
+
+        Ok(())
     }
 
     /// Attempts to install `state` onto the underlying projection simplex session.
@@ -112,12 +134,8 @@ impl ProjectionLp {
         clock: &mut clock::DetClock,
     ) -> Result<Option<Vec<f64>>, heur::HeurError> {
         let req = solve::Request::new(
-            solve::Budget::new(solve::Pivots::new(max_pivots.max(1))).with_work(
-                self.lp_policy
-                    .node_work_cap
-                    .as_cap()
-                    .max(clock::QuantizedCap::from_sub_ticks(1_073_741_824)),
-            ),
+            solve::Budget::new(solve::Pivots::new(max_pivots.max(1)))
+                .with_work(self.lp_policy.node_work_cap.as_cap()),
         )
         .with_bound(solve::Bound::SteeringOnly);
 
@@ -126,8 +144,13 @@ impl ProjectionLp {
             .simplex
             .solve_with_clock(req, cancel_flag, clock)
             .map_err(direct::DirectError::from)?;
+        let action = classify_outcome(&self.lowered.col_map, out);
 
-        Ok(extract_primal(&self.lowered.col_map, out))
+        Ok(finish_primal_extract(
+            &self.lowered.col_map,
+            &self.simplex,
+            action,
+        ))
     }
 
     /// Replaces the active objective with a convex blend `(1 - alpha) * L1_dist(x, target)`
@@ -171,6 +194,7 @@ impl ProjectionLp {
                 .any(|(col_slot, spec)| {
                     if !proj.active_mask.get(col_slot).copied().unwrap_or(false)
                         || !is_bounded_non_binary_int(spec)
+                        || is_one_sided_lock(proj.locks, spec.id)
                     {
                         return false;
                     }
@@ -203,7 +227,8 @@ impl ProjectionLp {
                 let orig_c = proj.obj_coeffs.get(col_slot).copied().unwrap_or(0.0);
                 let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
                 let is_active_int = spec.integrality == problem::column::Integrality::Integer
-                    && proj.active_mask.get(col_slot).copied().unwrap_or(false);
+                    && proj.active_mask.get(col_slot).copied().unwrap_or(false)
+                    && !is_one_sided_lock(proj.locks, spec.id);
                 let t_v = verify::clamp_i64_to_box(
                     spec.lower,
                     spec.upper,
@@ -263,13 +288,15 @@ impl ProjectionLp {
                 return Ok(None);
             }
 
-            let req = projection_solve_request(max_pivots, self.lp_policy);
+            let req =
+                projection_solve_request(max_pivots, self.lp_policy, self.projection_work_cap);
             let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
             let out = interior
                 .simplex
                 .solve_with_clock(req, cancel_flag, clock)
                 .map_err(direct::DirectError::from)?;
-            let res = extract_primal(&interior.orig_col_map, out);
+            let action = classify_outcome(&interior.orig_col_map, out);
+            let res = finish_primal_extract(&interior.orig_col_map, &interior.simplex, action);
             let _ = interior.simplex.undo(mark);
 
             return Ok(res);
@@ -286,7 +313,8 @@ impl ProjectionLp {
             let mut coeff_f = alpha * (orig_c / safe_norm) * PROJ_WEIGHT_SCALE;
 
             let is_active_int = spec.integrality == problem::column::Integrality::Integer
-                && proj.active_mask.get(col_slot).copied().unwrap_or(false);
+                && proj.active_mask.get(col_slot).copied().unwrap_or(false)
+                && !is_one_sided_lock(proj.locks, spec.id);
             if is_active_int {
                 let t_v = proj.target.get(col_slot).copied().unwrap_or(0);
                 coeff_f += dist_w
@@ -306,27 +334,43 @@ impl ProjectionLp {
             return Ok(None);
         }
 
-        let req = projection_solve_request(max_pivots, self.lp_policy);
+        let req = projection_solve_request(max_pivots, self.lp_policy, self.projection_work_cap);
         let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
         let out = self
             .simplex
             .solve_with_clock(req, cancel_flag, clock)
             .map_err(direct::DirectError::from)?;
+        let action = classify_outcome(&self.lowered.col_map, out);
 
-        Ok(extract_primal(&self.lowered.col_map, out))
+        Ok(finish_primal_extract(
+            &self.lowered.col_map,
+            &self.simplex,
+            action,
+        ))
     }
 }
 
-fn projection_solve_request(max_pivots: u32, lp_policy: policy::LpBridgePolicy) -> solve::Request {
-    solve::Request::new(
-        solve::Budget::new(solve::Pivots::new(max_pivots.max(1))).with_work(
-            lp_policy
-                .node_work_cap
-                .as_cap()
-                .max(clock::QuantizedCap::from_sub_ticks(1_073_741_824)),
-        ),
-    )
-    .with_bound(solve::Bound::SteeringOnly)
+fn is_one_sided_lock(locks: Option<&structure::LockTable>, id: problem::column::Id) -> bool {
+    locks.is_some_and(|table| {
+        let lc = table.get(id);
+        (lc.down == 0) != (lc.up == 0)
+    })
+}
+
+fn projection_solve_request(
+    max_pivots: u32,
+    lp_policy: policy::LpBridgePolicy,
+    work_cap: Option<clock::QuantizedCap>,
+) -> solve::Request {
+    let default_cap =
+        clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(262_144))
+            .min(lp_policy.node_work_cap.as_cap());
+    let cap = work_cap
+        .unwrap_or(default_cap)
+        .min(lp_policy.node_work_cap.as_cap());
+
+    solve::Request::new(solve::Budget::new(solve::Pivots::new(max_pivots.max(1))).with_work(cap))
+        .with_bound(solve::Bound::SteeringOnly)
 }
 
 fn is_bounded_non_binary_int(spec: &model::ColumnSpec) -> bool {
@@ -366,13 +410,14 @@ fn side_role(ep: domain::Endpoint) -> simplex_model::column::SideRole {
     }
 }
 
+#[inline(never)]
 fn build_interior_session(
     km: &model::Model,
     lp_policy: policy::LpBridgePolicy,
     base_simplex: &simplex_session::Session,
     target: &[i64],
     prev_lp: &[f64],
-) -> Result<Option<InteriorSession>, heur::HeurError> {
+) -> Result<Option<Box<InteriorSession>>, heur::HeurError> {
     let mut pb = simplex_model::builder::Builder::new();
     let mut orig_col_map = Vec::with_capacity(km.num_cols());
     for col_spec in km.columns() {
@@ -541,11 +586,11 @@ fn build_interior_session(
         }
     }
 
-    Ok(Some(InteriorSession {
+    Ok(Some(Box::new(InteriorSession {
         orig_col_map,
         pairs,
-        simplex: int_simplex,
-    }))
+        simplex: Box::new(int_simplex),
+    })))
 }
 
 /// Parameters describing one weighted L1-plus-objective projection LP solve.
@@ -560,29 +605,64 @@ pub struct ProjectionObjective<'a> {
     pub prev_lp: &'a [f64],
     /// Boolean mask indicating which integer columns participate in the projection norm.
     pub active_mask: &'a [bool],
+    /// Optional column lock table used to exclude one-sided-lock variables from L1 penalties.
+    pub locks: Option<&'a structure::LockTable>,
     /// Blending weight on the normalized original objective in per-mille units (`0..=1_000`).
     pub alpha_ppm: u32,
-    /// Dense original objective coefficients for level 0.
+    /// Dense original objective coefficients for the active objective level.
     pub obj_coeffs: &'a [f64],
     /// Euclidean norm of `obj_coeffs` for normalization.
     pub obj_norm: f64,
 }
 
-fn extract_primal(
+enum PrimalExtract {
+    Ready(Vec<f64>),
+    TryIterate,
+    None,
+}
+
+fn classify_outcome(
     col_map: &[simplex_model::column::Id],
     out: solve::Outcome<'_>,
-) -> Option<Vec<f64>> {
+) -> PrimalExtract {
     match out {
-        solve::Outcome::Optimal(view) => Some(
+        solve::Outcome::Optimal(view) => PrimalExtract::Ready(
             col_map
                 .iter()
                 .map(|&sid| view.value(sid).unwrap_or(0.0))
                 .collect(),
         ),
+        solve::Outcome::Unsolved(u) if !matches!(u.cause, solve::Cause::Cancelled) => {
+            PrimalExtract::TryIterate
+        }
         solve::Outcome::Infeasible(_)
         | solve::Outcome::Cutoff(_)
         | solve::Outcome::Unsolved(_)
-        | _ => None,
+        | _ => PrimalExtract::None,
+    }
+}
+
+fn finish_primal_extract(
+    col_map: &[simplex_model::column::Id],
+    simplex: &simplex_session::Session,
+    action: PrimalExtract,
+) -> Option<Vec<f64>> {
+    match action {
+        PrimalExtract::Ready(vals) => Some(vals),
+        PrimalExtract::TryIterate => {
+            let iter = simplex.iterate()?;
+            let mut vals = Vec::with_capacity(col_map.len());
+            for &sid in col_map {
+                let v = iter.value(sid)?;
+                if !v.is_finite() {
+                    return None;
+                }
+                vals.push(v);
+            }
+
+            Some(vals)
+        }
+        PrimalExtract::None => None,
     }
 }
 
@@ -629,6 +709,7 @@ mod tests {
                     target: &[1, 0],
                     prev_lp: &orig,
                     active_mask: &[true, true],
+                    locks: None,
                     alpha_ppm: 0,
                     obj_coeffs: &[5.0, 1.0],
                     obj_norm: 5.1,
@@ -681,6 +762,7 @@ mod tests {
                     target: &[3, 4],
                     prev_lp: &[3.2, 3.8],
                     active_mask: &[true, true],
+                    locks: None,
                     alpha_ppm: 0,
                     obj_coeffs: &[5.0, 1.0],
                     obj_norm: 5.1,
@@ -696,6 +778,69 @@ mod tests {
         assert!(
             (l1 - 1.0).abs() <= 1e-4,
             "expected minimal interior L1 distance 1.0, got {l1} at {proj:?}"
+        );
+    }
+
+    #[test]
+    fn one_sided_lock_variables_are_excluded_from_l1_objective() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_linear(
+            [(x1, 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("ub_x1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 10_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+        let mut lp =
+            super::ProjectionLp::new(&km, policy::LpBridgePolicy::default()).expect("lp init");
+        let _orig = lp
+            .solve_original(64, None, &mut clk)
+            .expect("orig")
+            .expect("opt");
+
+        // Target [1, 0], alpha = 950‰: x0 has one-sided lock (down=1, up=0), so L1 does NOT pull
+        // x0 -> 1; instead blended original obj (10*x0 + x1) keeps x0 = 0, x1 = 1.
+        let proj = lp
+            .solve_projection(
+                super::ProjectionObjective {
+                    km: &km,
+                    target: &[1, 0],
+                    prev_lp: &[0.0, 1.0],
+                    active_mask: &[true, true],
+                    locks: Some(&st.locks),
+                    alpha_ppm: 950,
+                    obj_coeffs: &[10.0, 1.0],
+                    obj_norm: 10.05,
+                },
+                64,
+                None,
+                &mut clk,
+            )
+            .expect("proj")
+            .expect("proj opt");
+        assert!(
+            proj.first().copied().unwrap_or(1.0) <= 1e-6,
+            "one-sided lock x0 must not be pulled toward 1 by L1 penalty: {proj:?}"
         );
     }
 }

@@ -235,14 +235,18 @@ pub enum BranchDecision {
     IntegralRelaxation,
 }
 
-/// Exponentially smoothed per-variable branching pseudocosts and observation counts.
+/// Per-variable branching pseudocost arithmetic means, accumulators, and observation counts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PseudocostEntry {
-    /// Smoothed downward unit bound gain (parts-per-million).
+    /// Arithmetic mean downward unit bound gain (parts-per-million).
     pub down_ema_ppm: u64,
-    /// Smoothed upward unit bound gain (parts-per-million).
+    /// Arithmetic mean upward unit bound gain (parts-per-million).
     pub up_ema_ppm: u64,
+    /// Cumulative observed downward unit bound gain sum (parts-per-million).
+    pub down_sum_ppm: u128,
+    /// Cumulative observed upward unit bound gain sum (parts-per-million).
+    pub up_sum_ppm: u128,
     /// Total observed down branches or probes.
     pub down_obs: u32,
     /// Total observed up branches or probes.
@@ -252,68 +256,89 @@ pub struct PseudocostEntry {
 }
 
 impl PseudocostEntry {
+    /// Builds a [`PseudocostEntry`] directly from directional means and observation counts.
+    #[must_use]
+    pub const fn from_means(
+        down_mean_ppm: u64,
+        up_mean_ppm: u64,
+        down_obs: u32,
+        up_obs: u32,
+    ) -> Self {
+        Self {
+            down_ema_ppm: down_mean_ppm,
+            up_ema_ppm: up_mean_ppm,
+            down_sum_ppm: (down_mean_ppm as u128).saturating_mul(down_obs as u128),
+            up_sum_ppm: (up_mean_ppm as u128).saturating_mul(up_obs as u128),
+            down_obs,
+            up_obs,
+            total_probe_work_sub_ticks: 0,
+        }
+    }
+
     /// Returns `true` when both branching directions satisfy `min_observations`.
     #[must_use]
     pub const fn is_reliable(self, min_observations: u32) -> bool {
         self.down_obs >= min_observations && self.up_obs >= min_observations
     }
 
-    /// Updates directional EMA estimate smoothly from a unit bound gain observation.
+    /// Updates exact arithmetic mean estimate from a unit bound gain observation.
     pub fn record_observation(
         &mut self,
         dir: BranchDirection,
         unit_gain_ppm: u64,
         probe_work_sub_ticks: u64,
-        scoring: policy::BranchScoringPolicy,
+        _scoring: policy::BranchScoringPolicy,
     ) {
-        let alpha_num = u128::from(scoring.pseudocost_ema_per_mille.get());
-        let alpha_den = 1000_u128;
-        let sample = u128::from(unit_gain_ppm);
-        let (ema, obs) = match dir {
-            BranchDirection::Down => (&mut self.down_ema_ppm, &mut self.down_obs),
-            BranchDirection::Up => (&mut self.up_ema_ppm, &mut self.up_obs),
+        let (mean, sum, obs) = match dir {
+            BranchDirection::Down => (
+                &mut self.down_ema_ppm,
+                &mut self.down_sum_ppm,
+                &mut self.down_obs,
+            ),
+            BranchDirection::Up => (&mut self.up_ema_ppm, &mut self.up_sum_ppm, &mut self.up_obs),
         };
-        if *obs == 0 {
-            *ema = unit_gain_ppm;
-        } else {
-            let prev = u128::from(*ema);
-            let blended = (prev
-                .saturating_mul(alpha_num)
-                .saturating_add(sample.saturating_mul(alpha_den.saturating_sub(alpha_num))))
-                / alpha_den;
-            *ema = u64::try_from(blended).unwrap_or(u64::MAX);
-        }
+        *sum = sum.saturating_add(u128::from(unit_gain_ppm));
         *obs = obs.saturating_add(1);
+        let avg = *sum / u128::from(*obs);
+        *mean = u64::try_from(avg).unwrap_or(u64::MAX);
         self.total_probe_work_sub_ticks = self
             .total_probe_work_sub_ticks
             .saturating_add(probe_work_sub_ticks);
     }
 
-    /// Deterministically merges a peer worker's observation stats using observation-weighted averaging.
+    /// Deterministically merges a peer worker's observation stats using exact sum accumulation.
     pub fn merge_peer(&mut self, peer: Self) {
-        self.down_ema_ppm = weighted_merge_u64(
-            self.down_ema_ppm,
-            self.down_obs,
-            peer.down_ema_ppm,
-            peer.down_obs,
-        );
-        self.up_ema_ppm =
-            weighted_merge_u64(self.up_ema_ppm, self.up_obs, peer.up_ema_ppm, peer.up_obs);
+        self.down_sum_ppm = self.down_sum_ppm.saturating_add(peer.down_sum_ppm);
+        self.up_sum_ppm = self.up_sum_ppm.saturating_add(peer.up_sum_ppm);
         self.down_obs = self.down_obs.saturating_add(peer.down_obs);
         self.up_obs = self.up_obs.saturating_add(peer.up_obs);
+        self.down_ema_ppm = if self.down_obs > 0 {
+            u64::try_from(self.down_sum_ppm / u128::from(self.down_obs)).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        self.up_ema_ppm = if self.up_obs > 0 {
+            u64::try_from(self.up_sum_ppm / u128::from(self.up_obs)).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
         self.total_probe_work_sub_ticks = self
             .total_probe_work_sub_ticks
             .saturating_add(peer.total_probe_work_sub_ticks);
     }
 }
 
-/// Deterministic ordered pseudocost table supporting smooth zero-gain SB backoff and
-/// order-independent peer state merging across barrier epochs.
+/// Deterministic ordered pseudocost table supporting smooth zero-gain SB backoff,
+/// global directional mean priors, and order-independent peer state merging across barrier epochs.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PseudocostTable {
     seed: u64,
     entries: BTreeMap<column::Id, PseudocostEntry>,
+    global_down_sum_ppm: u128,
+    global_up_sum_ppm: u128,
+    global_down_obs: u64,
+    global_up_obs: u64,
     consecutive_sb_zero_gain: u32,
     sb_cooldown_remaining_nodes: u32,
 }
@@ -325,6 +350,10 @@ impl PseudocostTable {
         Self {
             seed,
             entries: BTreeMap::new(),
+            global_down_sum_ppm: 0,
+            global_up_sum_ppm: 0,
+            global_down_obs: 0,
+            global_up_obs: 0,
             consecutive_sb_zero_gain: 0,
             sb_cooldown_remaining_nodes: 0,
         }
@@ -342,6 +371,32 @@ impl PseudocostTable {
         self.entries.get(&col)
     }
 
+    /// Global arithmetic mean downward unit bound gain across all observed columns (PPM),
+    /// or `None` when no downward observation has been recorded.
+    #[must_use]
+    pub fn global_down_mean_ppm(&self) -> Option<u64> {
+        (self.global_down_obs > 0).then(|| {
+            u64::try_from(self.global_down_sum_ppm / u128::from(self.global_down_obs))
+                .unwrap_or(u64::MAX)
+        })
+    }
+
+    /// Global arithmetic mean upward unit bound gain across all observed columns (PPM),
+    /// or `None` when no upward observation has been recorded.
+    #[must_use]
+    pub fn global_up_mean_ppm(&self) -> Option<u64> {
+        (self.global_up_obs > 0).then(|| {
+            u64::try_from(self.global_up_sum_ppm / u128::from(self.global_up_obs))
+                .unwrap_or(u64::MAX)
+        })
+    }
+
+    /// Global directional `(down_mean_ppm, up_mean_ppm)` priors across all observed columns.
+    #[must_use]
+    pub fn global_directional_means_ppm(&self) -> (Option<u64>, Option<u64>) {
+        (self.global_down_mean_ppm(), self.global_up_mean_ppm())
+    }
+
     /// Records a directional unit bound gain sample for `col`.
     pub fn record_observation(
         &mut self,
@@ -357,6 +412,20 @@ impl PseudocostTable {
             probe_work_sub_ticks,
             scoring,
         );
+        match dir {
+            BranchDirection::Down => {
+                self.global_down_sum_ppm = self
+                    .global_down_sum_ppm
+                    .saturating_add(u128::from(unit_gain_ppm));
+                self.global_down_obs = self.global_down_obs.saturating_add(1);
+            }
+            BranchDirection::Up => {
+                self.global_up_sum_ppm = self
+                    .global_up_sum_ppm
+                    .saturating_add(u128::from(unit_gain_ppm));
+                self.global_up_obs = self.global_up_obs.saturating_add(1);
+            }
+        }
     }
 
     /// Updates exponential strong-branching cooldown backoff on SB round outcome.
@@ -410,6 +479,14 @@ impl PseudocostTable {
         for (&col, &entry) in &peer.entries {
             self.entries.entry(col).or_default().merge_peer(entry);
         }
+        self.global_down_sum_ppm = self
+            .global_down_sum_ppm
+            .saturating_add(peer.global_down_sum_ppm);
+        self.global_up_sum_ppm = self
+            .global_up_sum_ppm
+            .saturating_add(peer.global_up_sum_ppm);
+        self.global_down_obs = self.global_down_obs.saturating_add(peer.global_down_obs);
+        self.global_up_obs = self.global_up_obs.saturating_add(peer.global_up_obs);
         self.consecutive_sb_zero_gain = self
             .consecutive_sb_zero_gain
             .max(peer.consecutive_sb_zero_gain);
@@ -483,19 +560,6 @@ pub trait NodeQueue: Send {
     }
 }
 
-fn weighted_merge_u64(a_val: u64, a_obs: u32, b_val: u64, b_obs: u32) -> u64 {
-    let total = u128::from(a_obs).saturating_add(u128::from(b_obs));
-    if total == 0 {
-        return 0;
-    }
-    let weighted = (u128::from(a_val)
-        .saturating_mul(u128::from(a_obs))
-        .saturating_add(u128::from(b_val).saturating_mul(u128::from(b_obs))))
-        / total;
-
-    u64::try_from(weighted).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -517,10 +581,12 @@ mod tests {
         let mut t1 = branch::PseudocostTable::new(42);
         let mut t2 = branch::PseudocostTable::new(42);
         let col = column::Id::new(3);
+        let col2 = column::Id::new(4);
 
         t1.record_observation(col, branch::BranchDirection::Down, 500_000, 120, scoring);
         t1.record_observation(col, branch::BranchDirection::Up, 1_500_000, 120, scoring);
         t2.record_observation(col, branch::BranchDirection::Down, 900_000, 80, scoring);
+        t2.record_observation(col2, branch::BranchDirection::Down, 100_000, 40, scoring);
 
         t1.merge_peer(&t2);
         let entry = t1.entry(col).unwrap();
@@ -528,6 +594,14 @@ mod tests {
         assert_eq!(entry.up_obs, 1);
         assert_eq!(entry.down_ema_ppm, 700_000);
         assert_eq!(entry.total_probe_work_sub_ticks, 320);
+        assert_eq!(t1.global_down_mean_ppm(), Some(500_000));
+        assert_eq!(t1.global_up_mean_ppm(), Some(1_500_000));
+
+        // Sequential observations converge by exact arithmetic mean instead of forgetting 75% per sample.
+        t1.record_observation(col, branch::BranchDirection::Down, 100_000, 0, scoring);
+        let after_third = t1.entry(col).unwrap();
+        assert_eq!(after_third.down_obs, 3);
+        assert_eq!(after_third.down_ema_ppm, 500_000);
 
         for _ in 0..backoff.zero_gain_trigger_rounds.get() {
             t1.note_sb_round_outcome(branch::SbRoundOutcome::ZeroGain, backoff);

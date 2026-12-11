@@ -35,43 +35,50 @@ pub fn run(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if matches!(mode, policy::IndicatorPresolveMode::Off) || ws.indicators.is_empty() {
+    if matches!(mode, policy::IndicatorPresolveMode::Off) {
         return Ok(false);
     }
 
     let mut progress = false;
 
-    // Phase 0 (both Basic and SixPhase): resolve fixed trigger literals.
-    progress |= resolve_fixed_triggers(ws, cancel, clock)?;
-    if matches!(mode, policy::IndicatorPresolveMode::Basic)
+    if !ws.indicators.is_empty() {
+        // Phase 0 (both Basic and SixPhase): resolve fixed trigger literals.
+        progress |= resolve_fixed_triggers(ws, cancel, clock)?;
+        if matches!(mode, policy::IndicatorPresolveMode::Basic)
+            || clock::CancelToken::any_cancelled(cancel)
+            || clock.is_frame_expired()
+        {
+            return Ok(progress);
+        }
+
+        // Phase 1: Fold fixed payload terms, GCD-scale integer payloads, tighten conditional coeffs,
+        // and compress simple IFF single-binary equivalences.
+        progress |= normalize_indicator_payloads(ws, cancel, clock)?;
+        progress |= compress_iff_equivalences(ws, problem, acceptance, cancel, clock)?;
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+
+        // Phase 2 & 3: Recompute global locks across all forms and simplify contrapositives/senses.
+        ws.recompute_locks(problem, clock);
+        progress |= simplify_spans_and_dual_locks(ws, acceptance, cancel, clock)?;
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+
+        // Phase 5: Conditional Big-M LP shadow row materialization & synchronization.
+        progress |= synchronize_big_m_shadows(ws, big_m_limit, cancel, clock);
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+    } else if matches!(mode, policy::IndicatorPresolveMode::Basic)
         || clock::CancelToken::any_cancelled(cancel)
         || clock.is_frame_expired()
     {
-        return Ok(progress);
+        return Ok(false);
     }
 
-    // Phase 1: Fold fixed payload terms, GCD-scale integer payloads, tighten conditional coeffs,
-    // and compress simple IFF single-binary equivalences.
-    progress |= normalize_indicator_payloads(ws, cancel, clock)?;
-    progress |= compress_iff_equivalences(ws, problem, acceptance, cancel, clock)?;
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(progress);
-    }
-
-    // Phase 2 & 3: Recompute global locks across all forms and simplify contrapositives/senses.
-    ws.recompute_locks(problem, clock);
-    progress |= simplify_spans_and_dual_locks(ws, acceptance, cancel, clock)?;
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(progress);
-    }
-
-    // Phase 5: Conditional Big-M LP shadow row materialization & synchronization.
-    progress |= synchronize_big_m_shadows(ws, big_m_limit, cancel, clock);
-    if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-        return Ok(progress);
-    }
-
-    // Phase 6: Complementary binary branch pairing across all trigger buckets (DetClock metered).
+    // Phase 6: Complementary binary branch pairing across indicator and 2-var linear trigger buckets.
     progress |= pair_complementary_branches(ws, cancel, clock)?;
 
     Ok(progress)
@@ -623,6 +630,23 @@ fn synchronize_big_m_shadows(
         );
 
         if let Some(spec) = build_big_m_shadow(&ind, span, max_m) {
+            if can_linearize_single_var_if(&ind) {
+                let row = working::WorkingRow {
+                    terms: spec.terms,
+                    lower: spec.lower,
+                    upper: spec.upper,
+                    live: true,
+                    guard: working::Guard::Open,
+                    origin: ind.origin,
+                    orig_id: ind.orig_id,
+                    shadow_of_indicator: None,
+                };
+                ws.push_linear_row(row);
+                retire_indicator_and_shadow(ws, i_idx, ind.shadow_row, ind.orig_id);
+                ws.binary_dirty = true;
+                progress = true;
+                continue;
+            }
             if let Some(existing_r) = ind.shadow_row {
                 let needs_update = ws.rows.get(existing_r).is_some_and(|r| {
                     r.terms != spec.terms || r.lower != spec.lower || r.upper != spec.upper
@@ -666,6 +690,17 @@ fn synchronize_big_m_shadows(
     }
 
     progress
+}
+
+fn can_linearize_single_var_if(ind: &working::WorkingIndicator) -> bool {
+    if !matches!(ind.mode, problem::constraint::IndicatorMode::If) {
+        return false;
+    }
+    if ind.lower.is_some() == ind.upper.is_some() {
+        return false;
+    }
+
+    matches!(ind.terms.as_slice(), &[(col, coeff)] if col != ind.literal && coeff != 0)
 }
 
 struct BigMShadowSpec {
@@ -759,13 +794,20 @@ fn combine_shadow_terms(
     Some(out)
 }
 
+#[derive(Default)]
+struct LiteralBranchBucket {
+    ones: Vec<usize>,
+    zeros: Vec<usize>,
+    linear_rows: Vec<usize>,
+}
+
 fn pair_complementary_branches(
     ws: &mut working::Working,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let mut progress = false;
-    let mut by_lit: BTreeMap<u32, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    let mut by_lit: BTreeMap<u32, LiteralBranchBucket> = BTreeMap::new();
 
     for (i_idx, ind) in ws.indicators.iter().enumerate() {
         if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
@@ -773,25 +815,110 @@ fn pair_complementary_branches(
         }
         let entry = by_lit.entry(ind.literal).or_default();
         match ind.active_on {
-            problem::constraint::ActiveOn::One => entry.0.push(i_idx),
-            problem::constraint::ActiveOn::Zero => entry.1.push(i_idx),
+            problem::constraint::ActiveOn::One => entry.ones.push(i_idx),
+            problem::constraint::ActiveOn::Zero => entry.zeros.push(i_idx),
         }
     }
 
-    for (lit, (ones, zeros)) in by_lit {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ws.rows.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    for (r_idx, row) in ws.rows.iter().enumerate() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
         }
-        if ones.is_empty() || zeros.is_empty() {
+        if !row.live || row.shadow_of_indicator.is_some() || row.terms.len() != 2 {
+            continue;
+        }
+        let (Some(&(c0, a0)), Some(&(c1, a1))) = (row.terms.first(), row.terms.get(1)) else {
+            continue;
+        };
+        if a0 == 0 || a1 == 0 || c0 == c1 {
+            continue;
+        }
+        if ws.is_binary(c0) {
+            by_lit.entry(c0).or_default().linear_rows.push(r_idx);
+        }
+        if ws.is_binary(c1) {
+            by_lit.entry(c1).or_default().linear_rows.push(r_idx);
+        }
+    }
+
+    for (lit, bucket) in by_lit {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+        if !ws.is_binary(lit) {
+            continue;
+        }
+        let one_count = bucket.ones.len().saturating_add(bucket.linear_rows.len());
+        let zero_count = bucket.zeros.len().saturating_add(bucket.linear_rows.len());
+        if one_count == 0
+            || zero_count == 0
+            || (bucket.ones.is_empty() && bucket.zeros.is_empty() && bucket.linear_rows.len() < 2)
+        {
             continue;
         }
         clock.record(
             clock::CounterFamily::Propagation,
-            u64::try_from(ones.len().saturating_add(zeros.len())).unwrap_or(u64::MAX),
+            u64::try_from(one_count.saturating_add(zero_count)).unwrap_or(u64::MAX),
         );
 
-        let one_bounds = collect_singleton_implications(ws, &ones);
-        let zero_bounds = collect_singleton_implications(ws, &zeros);
+        let mut one_bounds = collect_singleton_implications(ws, &bucket.ones);
+        let mut zero_bounds = collect_singleton_implications(ws, &bucket.zeros);
+        collect_linear_two_var_implications(ws, lit, &bucket.linear_rows, 1, &mut one_bounds);
+        collect_linear_two_var_implications(ws, lit, &bucket.linear_rows, 0, &mut zero_bounds);
+
+        // Check per-branch contradictions first (`lo1 > hi1` fixes lit = 0; `lo0 > hi0` fixes lit = 1).
+        let mut fixed_lit: Option<i64> = None;
+        for &(lo1, hi1) in one_bounds.values() {
+            if let (Some(a), Some(b)) = (lo1, hi1)
+                && a > b
+            {
+                match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
+                    working::BoundUpdate::Infeasible => {
+                        return Err(ws.contradiction.clone().unwrap_or(
+                            record::Contradiction::Column {
+                                column: problem::column::Id::new(lit),
+                                row: None,
+                            },
+                        ));
+                    }
+                    working::BoundUpdate::Updated => {
+                        progress = true;
+                        fixed_lit = Some(0);
+                    }
+                    working::BoundUpdate::Unchanged => fixed_lit = Some(0),
+                }
+                break;
+            }
+        }
+        for &(lo0, hi0) in zero_bounds.values() {
+            if let (Some(a), Some(b)) = (lo0, hi0)
+                && a > b
+            {
+                match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
+                    working::BoundUpdate::Infeasible => {
+                        return Err(ws.contradiction.clone().unwrap_or(
+                            record::Contradiction::Column {
+                                column: problem::column::Id::new(lit),
+                                row: None,
+                            },
+                        ));
+                    }
+                    working::BoundUpdate::Updated => {
+                        progress = true;
+                        fixed_lit = Some(1);
+                    }
+                    working::BoundUpdate::Unchanged => fixed_lit = Some(1),
+                }
+                break;
+            }
+        }
+        if fixed_lit.is_some() {
+            continue;
+        }
 
         for (&col, &(lo1, hi1)) in &one_bounds {
             if let Some(&(lo0, hi0)) = zero_bounds.get(&col) {
@@ -843,44 +970,62 @@ fn pair_complementary_branches(
                         working::BoundUpdate::Unchanged => {}
                     }
                 }
-                // Check branch contradiction when `x` in `col` is impossible on one branch (`lo1 > hi1`):
-                if let (Some(a), Some(b)) = (lo1, hi1)
-                    && a > b
-                {
-                    match ws.fix_column(lit, 0, record::Fixing::IndicatorOrCardinality, None) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(lit),
-                                    row: None,
-                                },
-                            ));
-                        }
-                        working::BoundUpdate::Updated => progress = true,
-                        working::BoundUpdate::Unchanged => {}
-                    }
-                }
-                if let (Some(a), Some(b)) = (lo0, hi0)
-                    && a > b
-                {
-                    match ws.fix_column(lit, 1, record::Fixing::IndicatorOrCardinality, None) {
-                        working::BoundUpdate::Infeasible => {
-                            return Err(ws.contradiction.clone().unwrap_or(
-                                record::Contradiction::Column {
-                                    column: problem::column::Id::new(lit),
-                                    row: None,
-                                },
-                            ));
-                        }
-                        working::BoundUpdate::Updated => progress = true,
-                        working::BoundUpdate::Unchanged => {}
-                    }
-                }
             }
         }
     }
 
     Ok(progress)
+}
+
+fn record_implied_singleton_bounds(
+    ws: &working::Working,
+    col: u32,
+    coeff: i64,
+    lower: Option<i128>,
+    upper: Option<i128>,
+    map: &mut BTreeMap<u32, (Option<i64>, Option<i64>)>,
+) {
+    if coeff == 0 {
+        return;
+    }
+    let is_int = ws
+        .kinds
+        .get(col as usize)
+        .copied()
+        .is_some_and(|k| matches!(k, problem::column::Integrality::Integer));
+    let coeff_w = i128::from(coeff);
+    let (raw_lo, raw_hi) = if coeff > 0 {
+        (lower, upper)
+    } else {
+        (upper, lower)
+    };
+    let imp_lo = raw_lo.and_then(|num| {
+        let raw = if is_int {
+            math::RowMath::ceil_div(num, coeff_w)?
+        } else {
+            math::RowMath::floor_div(num, coeff_w)?
+        };
+        domain::Bounds::admits(raw)
+            .then(|| i64::try_from(raw).ok())
+            .flatten()
+    });
+    let imp_hi = raw_hi.and_then(|num| {
+        let raw = if is_int {
+            math::RowMath::floor_div(num, coeff_w)?
+        } else {
+            math::RowMath::ceil_div(num, coeff_w)?
+        };
+        domain::Bounds::admits(raw)
+            .then(|| i64::try_from(raw).ok())
+            .flatten()
+    });
+    let entry = map.entry(col).or_insert((None, None));
+    if let Some(v) = imp_lo {
+        entry.0 = Some(entry.0.map_or(v, |cur| cur.max(v)));
+    }
+    if let Some(v) = imp_hi {
+        entry.1 = Some(entry.1.map_or(v, |cur| cur.min(v)));
+    }
 }
 
 fn collect_singleton_implications(
@@ -898,48 +1043,43 @@ fn collect_singleton_implications(
         let Some(&(col, coeff)) = ind.terms.first() else {
             continue;
         };
-        if coeff == 0 {
-            continue;
-        }
-        let is_int = ws
-            .kinds
-            .get(col as usize)
-            .copied()
-            .is_some_and(|k| matches!(k, problem::column::Integrality::Integer));
-        let coeff_w = i128::from(coeff);
-        let (raw_lo, raw_hi) = if coeff > 0 {
-            (ind.lower, ind.upper)
-        } else {
-            (ind.upper, ind.lower)
-        };
-        let imp_lo = raw_lo.and_then(|num| {
-            if is_int {
-                math::RowMath::ceil_div(num, coeff_w).and_then(|v| i64::try_from(v).ok())
-            } else if num % coeff_w == 0 {
-                i64::try_from(num / coeff_w).ok()
-            } else {
-                None
-            }
-        });
-        let imp_hi = raw_hi.and_then(|num| {
-            if is_int {
-                math::RowMath::floor_div(num, coeff_w).and_then(|v| i64::try_from(v).ok())
-            } else if num % coeff_w == 0 {
-                i64::try_from(num / coeff_w).ok()
-            } else {
-                None
-            }
-        });
-        let entry = map.entry(col).or_insert((None, None));
-        if let Some(v) = imp_lo {
-            entry.0 = Some(entry.0.map_or(v, |cur| cur.max(v)));
-        }
-        if let Some(v) = imp_hi {
-            entry.1 = Some(entry.1.map_or(v, |cur| cur.min(v)));
-        }
+        record_implied_singleton_bounds(ws, col, coeff, ind.lower, ind.upper, &mut map);
     }
 
     map
+}
+
+fn collect_linear_two_var_implications(
+    ws: &working::Working,
+    lit: u32,
+    row_indices: &[usize],
+    lit_val: i64,
+    map: &mut BTreeMap<u32, (Option<i64>, Option<i64>)>,
+) {
+    for &r_idx in row_indices {
+        let Some(row) = ws.rows.get(r_idx) else {
+            continue;
+        };
+        if !row.live || row.terms.len() != 2 {
+            continue;
+        }
+        let (Some(&(c0, a0)), Some(&(c1, a1))) = (row.terms.first(), row.terms.get(1)) else {
+            continue;
+        };
+        let (a_lit, col, a_col) = if c0 == lit {
+            (a0, c1, a1)
+        } else if c1 == lit {
+            (a1, c0, a0)
+        } else {
+            continue;
+        };
+        let Some(shift) = i128::from(a_lit).checked_mul(i128::from(lit_val)) else {
+            continue;
+        };
+        let rem_lo = row.lower.and_then(|l| l.checked_sub(shift));
+        let rem_hi = row.upper.and_then(|u| u.checked_sub(shift));
+        record_implied_singleton_bounds(ws, col, a_col, rem_lo, rem_hi, map);
+    }
 }
 
 fn retire_indicator_and_shadow(
@@ -961,5 +1101,46 @@ fn retire_indicator_and_shadow(
     if let Some(id) = orig_id {
         ws.records
             .push(record::Record::IndicatorReduced { constraint: id });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem, space};
+
+    use crate::policy;
+    use crate::presolve::{indicator, working};
+
+    #[test]
+    fn complementary_pairing_runs_on_pure_linear_vubs_without_native_indicators() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let y = b.add_binary().unwrap();
+        let x = b.add_integer(0, 100).unwrap();
+        // y == 0 => x <= 7, y == 1 => x <= 17
+        b.add_linear_domain(vec![(x, 1), (y, -10)], domain::Range::AtMost(7), tag(0))
+            .unwrap();
+        // y == 0 => x <= 17, y == 1 => x <= 9
+        b.add_linear_domain(vec![(x, 1), (y, 8)], domain::Range::AtMost(17), tag(1))
+            .unwrap();
+        b.objective(vec![(x, 1), (y, 2)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(ws.indicators.is_empty());
+
+        let progressed = indicator::run(
+            &mut ws,
+            &prob,
+            policy::IndicatorPresolveMode::SixPhase,
+            10_000,
+            space::Acceptance::Every,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        assert!(progressed);
+        assert_eq!(ws.boxes.get(x.slot()).map(|bx| bx.upper()), Some(9));
     }
 }

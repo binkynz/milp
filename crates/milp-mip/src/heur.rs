@@ -246,6 +246,8 @@ pub struct SlotStats {
     pub work_spent_sub_ticks: u64,
     /// Maximum relative objective improvement observed across hits (PPM).
     pub best_improvement_ppm: u64,
+    /// Cumulative `NodeLp` work (in sub-ticks) recorded at the most recent tree attempt.
+    pub tree_lp_checkpoint_sub_ticks: u64,
 }
 
 impl SlotStats {
@@ -319,6 +321,7 @@ impl HeuristicLedger {
                 consecutive_misses: 0,
                 work_spent_sub_ticks: 0,
                 best_improvement_ppm: 0,
+                tree_lp_checkpoint_sub_ticks: 0,
             }; policy::HEURISTIC_SLOT_COUNT],
         }
     }
@@ -360,6 +363,9 @@ impl HeuristicLedger {
                 .work_spent_sub_ticks
                 .saturating_add(src.work_spent_sub_ticks);
             dst.best_improvement_ppm = dst.best_improvement_ppm.max(src.best_improvement_ppm);
+            dst.tree_lp_checkpoint_sub_ticks = dst
+                .tree_lp_checkpoint_sub_ticks
+                .max(src.tree_lp_checkpoint_sub_ticks);
         }
     }
 

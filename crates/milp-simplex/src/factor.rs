@@ -389,6 +389,14 @@ impl Factor {
         std::mem::take(&mut self.stats.touched)
     }
 
+    pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
+        (
+            std::mem::take(&mut self.stats.tally.factor),
+            std::mem::take(&mut self.stats.tally.eliminated),
+            std::mem::take(&mut self.stats.tally.replaced),
+        )
+    }
+
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.stats.tally.drain_into(diagnostics);
     }

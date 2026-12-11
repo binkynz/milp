@@ -87,8 +87,6 @@ impl Presolve {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Result<record::Outcome, record::PresolveError> {
-        const MAX_CLIQUE_REBUILDS: usize = 2;
-
         if policy.enabled.is_off() {
             return unchanged_outcome(
                 problem,
@@ -107,7 +105,7 @@ impl Presolve {
         let mut ws = working::Working::from_problem(problem, hold_lowering, clock)?;
         let init_nnz = ws.total_live_nnz().max(1);
         let max_rounds = policy.rounds.as_usize();
-        let effort_base = effective_presolve_nnz(init_nnz);
+        let effort_base = math::effective_presolve_nnz(init_nnz);
         // Scale default `effort_factor = 16` to 16 * eff_nnz WorkUnits (16,384 WU floor) for round 0,
         // decaying smoothly toward a 4,096 WU floor on subsequent rounds.
         let mut round_budget_sub_ticks = effort_base
@@ -118,7 +116,8 @@ impl Presolve {
         let mut last_cliques: Option<clique::CliqueAnalysis> = None;
         let mut stopped_reason: Option<clock::StopReason> = None;
         let mut any_modification = false;
-        let mut clique_rebuilds = 0_usize;
+        let mut gates = RoundPassGates::default();
+        let effort = policy.effort_factor.get();
 
         for round_idx in 0..max_rounds {
             if clock::CancelToken::any_cancelled(cancel) {
@@ -133,6 +132,7 @@ impl Presolve {
                     .max(4_194_304);
             }
             let mut frame = clock.push_frame_sub_ticks(round_budget_sub_ticks);
+            let round_start_rev = ws_revision(&ws);
             let prev_nnz = ws.total_live_nnz();
             let prev_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
             let prev_recs = ws.records.len();
@@ -154,14 +154,103 @@ impl Presolve {
                 }
             }
 
-            // 2. Native six-phase indicator pass.
-            match indicator::run(
+            let cur_nnz = ws.total_live_nnz().max(1);
+
+            // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
+            if gates
+                .indicator
+                .should_run(round_idx, ws_revision(&ws), gates.prior_round)
+            {
+                let ind_cap = presolve_pass_sub_ticks(cur_nnz, 6, effort);
+                let ind_res = {
+                    let mut iframe = frame.push_frame_sub_ticks(ind_cap);
+                    let res = indicator::run(
+                        &mut ws,
+                        problem,
+                        policy.indicator,
+                        policy.big_m_numeric_limit.get(),
+                        acceptance,
+                        cancel,
+                        iframe.clock_mut(),
+                    );
+                    let _ = iframe.finish();
+                    res
+                };
+                match ind_res {
+                    Ok(prog) => gates.indicator.record(prog, ws_revision(&ws)),
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
+            }
+
+            if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                break;
+            }
+
+            // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast column reductions.
+            if policy.strengthen.is_on()
+                && gates
+                    .tighten_coeff
+                    .should_run(round_idx, ws_revision(&ws), gates.prior_round)
+            {
+                let coeff_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
+                let coeff_res = {
+                    let mut tframe = frame.push_frame_sub_ticks(coeff_cap);
+                    let res = reduce::tighten_coefficients(&mut ws, cancel, tframe.clock_mut());
+                    let _ = tframe.finish();
+                    res
+                };
+                match coeff_res {
+                    Ok(prog) => gates.tighten_coeff.record(prog, ws_revision(&ws)),
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
+            }
+            if gates
+                .parallel_rows
+                .should_run(round_idx, ws_revision(&ws), gates.prior_round)
+            {
+                let prow_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
+                let prow_res = {
+                    let mut rframe = frame.push_frame_sub_ticks(prow_cap);
+                    let res = reduce::merge_parallel_rows(&mut ws, cancel, rframe.clock_mut());
+                    let _ = rframe.finish();
+                    res
+                };
+                match prow_res {
+                    Ok(prog) => gates.parallel_rows.record(prog, ws_revision(&ws)),
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
+            }
+            let fast_ctx = FastColCtx {
+                acceptance,
+                round_idx,
+                nnz: cur_nnz,
+                effort,
+                cancel,
+            };
+            match run_fast_column_reductions(
                 &mut ws,
                 problem,
-                policy.indicator,
-                policy.big_m_numeric_limit.get(),
-                acceptance,
-                cancel,
+                fast_ctx,
+                &mut gates,
                 frame.clock_mut(),
             ) {
                 Ok(_) => {}
@@ -179,74 +268,17 @@ impl Presolve {
                 break;
             }
 
-            // 3. Linear matrix reductions: coeff tightening, parallel rows, equality subs, parallel cols, dual fix.
-            if policy.strengthen.is_on() {
-                match reduce::tighten_coefficients(&mut ws, cancel, frame.clock_mut()) {
-                    Ok(_) => {}
-                    Err(c) => {
-                        return Ok(infeasible_outcome(
-                            &ws,
-                            c,
-                            frame.clock_mut().spent_sub_ticks(),
-                        ));
-                    }
-                }
-            }
-            match reduce::merge_parallel_rows(&mut ws, cancel, frame.clock_mut()) {
-                Ok(_) => {}
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
-            }
-            match reduce::substitute_equalities(&mut ws, acceptance, cancel, frame.clock_mut()) {
-                Ok(_) => {}
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
-            }
-            match reduce::merge_parallel_cols(&mut ws, acceptance, cancel, frame.clock_mut()) {
-                Ok(_) => {}
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
-            }
-            match reduce::dual_fix(&mut ws, problem, acceptance, cancel, frame.clock_mut()) {
-                Ok(_) => {}
-                Err(c) => {
-                    return Ok(infeasible_outcome(
-                        &ws,
-                        c,
-                        frame.clock_mut().spent_sub_ticks(),
-                    ));
-                }
-            }
-
-            if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
-                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
-                break;
-            }
-
-            // 4. Clique/GUB/implication graph + Tarjan SCC + generalized ranked switch/card probing.
+            // 4. Clique/GUB/implication graph -> probing -> Tarjan SCC equivalence harvesting.
+            let mut probing_prog = false;
+            let mut scc_progressed = false;
             if policy.structure.is_on()
                 && (round_idx == 0 || ws.binary_dirty)
-                && clique_rebuilds < MAX_CLIQUE_REBUILDS
+                && !clock::CancelToken::any_cancelled(cancel)
+                && !frame.is_expired()
             {
                 ws.binary_dirty = false;
-                clique_rebuilds = clique_rebuilds.saturating_add(1);
-                let cur_nnz = ws.total_live_nnz().max(1);
-                let clique_cap = presolve_pass_sub_ticks(cur_nnz, 2, policy.effort_factor.get());
+                let clique_nnz = ws.total_live_nnz().max(1);
+                let clique_cap = presolve_pass_sub_ticks(clique_nnz, 2, effort);
                 let mut ca = {
                     let mut cframe = frame.push_frame_sub_ticks(clique_cap);
                     let res = clique::run(&mut ws, acceptance, cancel, cframe.clock_mut());
@@ -263,28 +295,90 @@ impl Presolve {
                     }
                 };
                 if policy.strengthen.is_on() && !frame.is_expired() {
-                    let probe_cap = presolve_pass_sub_ticks(cur_nnz, 4, policy.effort_factor.get());
-                    let mut pframe = frame.push_frame_sub_ticks(probe_cap);
-                    let res = probing::run(
-                        &mut ws,
-                        &mut ca.implications,
-                        acceptance,
-                        cancel,
-                        pframe.clock_mut(),
-                    );
-                    let _ = pframe.finish();
-                    match res {
-                        Ok(_) => {}
-                        Err(c) => {
-                            return Ok(infeasible_outcome(
-                                &ws,
-                                c,
-                                frame.clock_mut().spent_sub_ticks(),
-                            ));
+                    if gates
+                        .probing
+                        .should_run(round_idx, ws_revision(&ws), gates.prior_round)
+                    {
+                        let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
+                        let mut pframe = frame.push_frame_sub_ticks(probe_cap);
+                        let res = probing::run(
+                            &mut ws,
+                            &mut ca.implications,
+                            acceptance,
+                            cancel,
+                            pframe.clock_mut(),
+                        );
+                        let _ = pframe.finish();
+                        match res {
+                            Ok(prog) => {
+                                probing_prog = prog;
+                                gates.probing.record(prog, ws_revision(&ws));
+                            }
+                            Err(c) => {
+                                return Ok(infeasible_outcome(
+                                    &ws,
+                                    c,
+                                    frame.clock_mut().spent_sub_ticks(),
+                                ));
+                            }
+                        }
+                    }
+                    if !clock::CancelToken::any_cancelled(cancel) && !frame.is_expired() {
+                        let scc_cap = presolve_pass_sub_ticks(clique_nnz, 3, effort);
+                        let mut sframe = frame.push_frame_sub_ticks(scc_cap);
+                        let res = clique::harvest_implication_scc(
+                            &mut ws,
+                            &ca.implications,
+                            acceptance,
+                            cancel,
+                            sframe.clock_mut(),
+                        );
+                        let _ = sframe.finish();
+                        match res {
+                            Ok(prog) => scc_progressed = prog,
+                            Err(c) => {
+                                return Ok(infeasible_outcome(
+                                    &ws,
+                                    c,
+                                    frame.clock_mut().spent_sub_ticks(),
+                                ));
+                            }
                         }
                     }
                 }
                 last_cliques = Some(ca);
+            }
+
+            if clock::CancelToken::any_cancelled(cancel) || frame.clock_mut().is_frame_expired() {
+                stopped_reason = Some(stop_reason_now(cancel, frame.clock_mut()));
+                break;
+            }
+
+            // 5. Re-run fast column reductions so probing and SCC equivalences substitute same-round.
+            if probing_prog || scc_progressed {
+                let post_ctx = FastColCtx {
+                    acceptance,
+                    round_idx,
+                    nnz: ws.total_live_nnz().max(1),
+                    effort,
+                    cancel,
+                };
+                match run_fast_column_reductions(
+                    &mut ws,
+                    problem,
+                    post_ctx,
+                    &mut gates,
+                    frame.clock_mut(),
+                ) {
+                    Ok(_) => {}
+                    Err(c) => {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
             }
 
             // Post-round cleanup to fold any newly fixed values/rows cleanly.
@@ -317,37 +411,46 @@ impl Presolve {
                 .checked_div(prev_live_cols)
                 .unwrap_or(0);
 
+            let round_progressed = removed_nnz > 0
+                || removed_cols > 0
+                || round_recs > 0
+                || ws_revision(&ws) != round_start_rev;
+            gates.prior_round = if round_progressed {
+                PriorRoundProgress::Progressed
+            } else {
+                PriorRoundProgress::None
+            };
             if removed_nnz == 0 && removed_cols == 0 && round_recs == 0 {
                 break;
             }
-            // Terminate gracefully if reduction tail drops below configured threshold after round 0.
+            // Terminate gracefully if reduction tail drops below configured threshold once minimum rounds ran.
             let least = policy.least_removed_per_mille.get() as usize;
-            if round_idx > 0 && removed_per_mille < least && removed_cols_per_mille < least {
+            if ws.counts.rounds >= policy.min_rounds_before_least.as_usize()
+                && removed_per_mille < least
+                && removed_cols_per_mille < least
+            {
                 break;
             }
         }
 
         // 5. O(N+M+nnz) connected-component decomposition + LP-free trivial block solving.
-        let decomp = if stopped_reason.is_none() {
-            let d = component::decompose(&ws, clock);
-            if policy.trivial_block_solve.is_on() {
-                match trivial::solve_trivial_components(
-                    &mut ws, problem, &d, acceptance, cancel, clock,
-                ) {
-                    Ok(rep) => {
-                        if rep.solved_trivial > 0 {
-                            any_modification = true;
-                        }
+        let decomp = component::decompose(&ws, clock);
+        if stopped_reason.is_none()
+            && policy.trivial_block_solve.is_on()
+            && !clock::CancelToken::any_cancelled(cancel)
+            && !clock.is_frame_expired()
+        {
+            match trivial::solve_trivial_components(
+                &mut ws, problem, &decomp, acceptance, cancel, clock,
+            ) {
+                Ok(rep) => {
+                    if rep.solved_trivial > 0 {
+                        any_modification = true;
                     }
-                    Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
                 }
-                component::decompose(&ws, clock)
-            } else {
-                d
+                Err(c) => return Ok(infeasible_outcome(&ws, c, clock.spent_sub_ticks())),
             }
-        } else {
-            component::decompose(&ws, clock)
-        };
+        }
 
         let comp_report = record::ComponentReport {
             total_components: decomp.components.len(),
@@ -398,35 +501,117 @@ impl Presolve {
     }
 }
 
-fn integer_sqrt(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let mut lo = 1_u64;
-    let mut hi = n.min(1_u64 << 32);
-    while lo < hi {
-        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
-        if mid.saturating_mul(mid) <= n {
-            lo = mid;
-        } else {
-            hi = mid.saturating_sub(1);
-        }
-    }
-
-    lo
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PriorRoundProgress {
+    #[default]
+    None,
+    Progressed,
 }
 
-fn effective_presolve_nnz(nonzeros: usize) -> u64 {
-    const SATURATION_NNZ: u64 = 24_576;
-    const SUBLINEAR_SLOPE: u64 = 64;
+#[derive(Clone, Copy, Default)]
+struct PassGate {
+    last_yielded: bool,
+    rev_after_run: usize,
+}
 
-    let nnz = u64::try_from(nonzeros.max(1)).unwrap_or(u64::MAX);
-    if nnz <= SATURATION_NNZ {
-        return nnz;
+impl PassGate {
+    const fn should_run(
+        self,
+        round_idx: usize,
+        cur_rev: usize,
+        prior_round: PriorRoundProgress,
+    ) -> bool {
+        round_idx == 0
+            || (round_idx == 1 && matches!(prior_round, PriorRoundProgress::Progressed))
+            || self.last_yielded
+            || cur_rev != self.rev_after_run
     }
-    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
 
-    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
+    const fn record(&mut self, yielded: bool, rev_after_run: usize) {
+        self.last_yielded = yielded;
+        self.rev_after_run = rev_after_run;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RoundPassGates {
+    prior_round: PriorRoundProgress,
+    indicator: PassGate,
+    tighten_coeff: PassGate,
+    parallel_rows: PassGate,
+    subst_eq: PassGate,
+    parallel_cols: PassGate,
+    dual_fix: PassGate,
+    probing: PassGate,
+}
+
+#[derive(Clone, Copy)]
+struct FastColCtx<'a> {
+    acceptance: space::Acceptance,
+    round_idx: usize,
+    nnz: usize,
+    effort: u32,
+    cancel: Option<&'a clock::CancelToken>,
+}
+
+const fn ws_revision(ws: &working::Working) -> usize {
+    ws.records
+        .len()
+        .saturating_add(ws.substitutions.len())
+        .saturating_add(ws.merges.len())
+        .saturating_add(ws.counts.cols_removed)
+        .saturating_add(ws.counts.rows_removed)
+        .saturating_add(ws.counts.bounds_tightened)
+        .saturating_add(ws.counts.coeffs_tightened)
+        .saturating_add(ws.counts.indicators_reduced)
+        .saturating_add(ws.counts.cardinalities_reduced)
+        .saturating_add(ws.counts.probing_fixings)
+}
+
+fn run_fast_column_reductions(
+    ws: &mut working::Working,
+    problem: &problem::Problem,
+    ctx: FastColCtx<'_>,
+    gates: &mut RoundPassGates,
+    clock: &mut clock::DetClock,
+) -> Result<(), record::Contradiction> {
+    let pass_cap = presolve_pass_sub_ticks(ctx.nnz, 5, ctx.effort);
+
+    if gates
+        .subst_eq
+        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
+    {
+        let mut sframe = clock.push_frame_sub_ticks(pass_cap);
+        let res = reduce::substitute_equalities(ws, ctx.acceptance, ctx.cancel, sframe.clock_mut());
+        let _ = sframe.finish();
+        gates.subst_eq.record(res?, ws_revision(ws));
+    }
+    if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
+        return Ok(());
+    }
+    if gates
+        .parallel_cols
+        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
+    {
+        let mut mframe = clock.push_frame_sub_ticks(pass_cap);
+        let res = reduce::merge_parallel_cols(ws, ctx.acceptance, ctx.cancel, mframe.clock_mut());
+        let _ = mframe.finish();
+        gates.parallel_cols.record(res?, ws_revision(ws));
+    }
+    if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
+        return Ok(());
+    }
+    if gates
+        .dual_fix
+        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
+    {
+        let mut dframe = clock.push_frame_sub_ticks(pass_cap);
+        let res = reduce::dual_fix(ws, problem, ctx.acceptance, ctx.cancel, dframe.clock_mut());
+        let _ = dframe.finish();
+        gates.dual_fix.record(res?, ws_revision(ws));
+    }
+
+    Ok(())
 }
 
 fn unchanged_outcome(
@@ -446,7 +631,7 @@ fn unchanged_outcome(
 }
 
 fn presolve_pass_sub_ticks(nnz: usize, mult: u64, effort_factor: u32) -> u64 {
-    effective_presolve_nnz(nnz)
+    math::effective_presolve_nnz(nnz)
         .saturating_mul(mult)
         .saturating_mul(u64::from(effort_factor.max(1)))
         .saturating_mul(64)
@@ -833,5 +1018,93 @@ mod tests {
                 .unwrap();
         assert!(!sub);
         assert!(ws.rows.iter().any(|r| r.live));
+    }
+
+    #[test]
+    fn min_rounds_before_least_runs_two_rounds_and_probing_scc_substitutes_same_round() {
+        // Construct two binaries coupled via an integer helper so probing discovers a 3-cycle
+        // implication (`x0 -> x1 -> x2 -> x0`), Tarjan SCC collapses them, and same-round
+        // substitution eliminates the equivalents before round 1.
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_binary().unwrap();
+        let aux = b.add_integer(0, 10).unwrap();
+        let tag = problem::constraint::Tag::new(0);
+        b.add_indicator_domain(
+            x0,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x1, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_indicator_domain(
+            x1,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x2, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_indicator_domain(
+            x2,
+            problem::constraint::ActiveOn::One,
+            problem::constraint::IndicatorMode::If,
+            vec![(x0, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(x0, 2), (x1, 3), (aux, 1)],
+            domain::Range::AtLeast(4),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        b.objective(vec![(x0, 1), (x1, 2), (x2, 3), (aux, 4)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut pol = policy::PresolvePolicy::default();
+        assert_eq!(pol.min_rounds_before_least.get(), 2);
+        pol.least_removed_per_mille = policy::PerMille::ONE_THOUSAND;
+
+        // With min_rounds_before_least = 1, a high least_removed threshold stops after 1 round.
+        pol.min_rounds_before_least = policy::PositiveCount::const_new(1);
+        let mut clk_one = test_clock();
+        let out_one = super::Presolve::run(
+            &prob,
+            pol,
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk_one,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red_one) = out_one else {
+            panic!("expected Reduced");
+        };
+        assert_eq!(red_one.counts.rounds, 1);
+        assert!(red_one.records.iter().any(|r| matches!(
+            r,
+            record::Record::BinaryEquivalent { .. } | record::Record::Substituted { .. }
+        )));
+
+        // Setting min_rounds_before_least = 2 forces at least two rounds.
+        pol.min_rounds_before_least = policy::PositiveCount::const_new(2);
+        let mut clk = test_clock();
+        let out = super::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut clk)
+            .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        assert!(red.counts.rounds >= 2);
+        assert!(red.records.iter().any(|r| matches!(
+            r,
+            record::Record::BinaryEquivalent { .. } | record::Record::Substituted { .. }
+        )));
     }
 }

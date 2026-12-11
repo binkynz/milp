@@ -26,7 +26,7 @@ use crate::cuts::{cut, exact, gomory_tableau, separate, settings};
 use crate::kernel::structure;
 use crate::lp_bridge::{basis, session};
 
-const BOUND_MAGNITUDE_LIMIT: i64 = 1_000_000_000_000_000;
+const BOUND_MAGNITUDE_LIMIT: i64 = 1 << 30;
 
 /// Smooth row-count taper for extra Gomory cut support allowance above `max_support`.
 struct SupportBudgetPolicy {
@@ -49,19 +49,19 @@ impl SupportBudgetPolicy {
     fn bonus(&self, rows: usize, cols: usize) -> usize {
         let floor_bonus = cols / self.floor_divisor.max(1);
         if rows <= self.full_bonus_rows || self.floor_bonus_rows <= self.full_bonus_rows {
-            return cols;
-        }
-        if rows >= self.floor_bonus_rows {
-            return floor_bonus;
-        }
-        let span = u64::try_from(self.floor_bonus_rows.saturating_sub(self.full_bonus_rows))
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let remaining = u64::try_from(self.floor_bonus_rows.saturating_sub(rows)).unwrap_or(0);
-        let extra = u64::try_from(cols.saturating_sub(floor_bonus)).unwrap_or(u64::MAX);
-        let taper = u128::from(extra).saturating_mul(u128::from(remaining)) / u128::from(span);
+            cols
+        } else if rows >= self.floor_bonus_rows {
+            floor_bonus
+        } else {
+            let span = u64::try_from(self.floor_bonus_rows.saturating_sub(self.full_bonus_rows))
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let remaining = u64::try_from(self.floor_bonus_rows.saturating_sub(rows)).unwrap_or(0);
+            let extra = u64::try_from(cols.saturating_sub(floor_bonus)).unwrap_or(u64::MAX);
+            let taper = u128::from(extra).saturating_mul(u128::from(remaining)) / u128::from(span);
 
-        floor_bonus.saturating_add(usize::try_from(taper).unwrap_or(usize::MAX))
+            floor_bonus.saturating_add(usize::try_from(taper).unwrap_or(usize::MAX))
+        }
     }
 }
 
@@ -291,14 +291,19 @@ pub fn separate_session(
         return separate::SeparationResult::cancelled(Vec::new(), work);
     }
 
-    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(
-        env.model.problem.constraints().linear_count(),
-        env.model.problem.columns().len(),
-    );
+    let max_support_cfg = cfg.max_support.as_usize();
+    let rows_cnt = env.model.problem.constraints().linear_count();
+    let cols_cnt = env.model.problem.columns().len();
+    let nnz_mult = usize::try_from(env.control.settings.policy.budget_nnz_mult.get()).unwrap_or(8);
+    let nnz_cap = rows_cnt
+        .max(1)
+        .saturating_add(cols_cnt)
+        .saturating_mul(nnz_mult);
+    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(rows_cnt, cols_cnt);
     let limits = gomory_tableau::GomoryLimits {
         away_rhs: cfg.away_rhs.approximate(),
         min_eff: cfg.min_efficacy.approximate(),
-        max_support: cfg.max_support.as_usize().saturating_add(support_bonus),
+        max_support: max_support_cfg.saturating_add(support_bonus).min(nnz_cap),
         max_range: u128::from(cfg.max_range),
     };
     let statuses = gomory_tableau::TableauStatuses {
@@ -354,14 +359,19 @@ pub fn separate_explicit_row(
         .map(|ac| (ac.row_ref, ac.clone()))
         .collect();
     let cut_statuses = BTreeMap::new();
-    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(
-        env.model.problem.constraints().linear_count(),
-        env.model.problem.columns().len(),
-    );
+    let max_support_cfg = cfg.max_support.as_usize();
+    let rows_cnt = env.model.problem.constraints().linear_count();
+    let cols_cnt = env.model.problem.columns().len();
+    let nnz_mult = usize::try_from(env.control.settings.policy.budget_nnz_mult.get()).unwrap_or(8);
+    let nnz_cap = rows_cnt
+        .max(1)
+        .saturating_add(cols_cnt)
+        .saturating_mul(nnz_mult);
+    let support_bonus = SupportBudgetPolicy::DEFAULT.bonus(rows_cnt, cols_cnt);
     let limits = gomory_tableau::GomoryLimits {
         away_rhs: cfg.away_rhs.approximate(),
         min_eff: cfg.min_efficacy.approximate(),
-        max_support: cfg.max_support.as_usize().saturating_add(support_bonus),
+        max_support: max_support_cfg.saturating_add(support_bonus).min(nnz_cap),
         max_range: u128::from(cfg.max_range),
     };
     let statuses = gomory_tableau::TableauStatuses {
@@ -901,4 +911,30 @@ fn derive_gmi_cut(
     }
 
     best_cut
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cuts::gomory;
+
+    #[test]
+    fn support_budget_policy_scales_smoothly_with_columns_without_truncation_cliff() {
+        let low_row_medium_wide = gomory::SupportBudgetPolicy::DEFAULT.bonus(126, 2_700);
+        assert_eq!(low_row_medium_wide, 2_700);
+
+        let small_rows_wide_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(100, 127_000);
+        assert_eq!(small_rows_wide_cols, 127_000);
+
+        let mid_rows_wide_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(512, 127_000);
+        assert_eq!(mid_rows_wide_cols, 127_000);
+
+        let large_rows_mod_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(2_048, 8_000);
+        assert_eq!(large_rows_mod_cols, 2_000);
+
+        let large_rows_wide_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(2_048, 20_000);
+        assert_eq!(large_rows_wide_cols, 5_000);
+
+        let large_rows_wider_cols = gomory::SupportBudgetPolicy::DEFAULT.bonus(2_048, 40_000);
+        assert_eq!(large_rows_wider_cols, 10_000);
+    }
 }

@@ -7,8 +7,6 @@
 //!   results. In IPCO 2017, Springer LNCS 10328, pp. 148-160.
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, TU Berlin.
 
-use std::collections::BTreeMap;
-
 use milp_core::problem::{column, constraint};
 use milp_core::space::{node as space_node, validity};
 use milp_core::{domain, row_origin};
@@ -259,6 +257,43 @@ impl SplitProof {
     }
 }
 
+/// Post-derivation coarsening witness wrapping a base [`ProofEvidence`] after remainder
+/// substitution and power-of-two scaling.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelaxedProof {
+    /// Underlying proof witness prior to coarsening.
+    pub base: Box<ProofEvidence>,
+    /// Positive coarsening divisor applied after `base`.
+    pub divisor: i128,
+    /// Additional row premises consumed when substituting unbounded remainders.
+    pub extra_rows: Vec<(RowPremise, i128)>,
+    /// Column bounds and substitution weights consumed to absorb remainder coefficients.
+    pub extra_columns: Vec<(ColumnPremise, i128)>,
+    /// Rounding discipline applied after dividing the right-hand side by `divisor`.
+    pub round: RoundMode,
+}
+
+impl RelaxedProof {
+    /// Constructs a [`RelaxedProof`].
+    #[must_use]
+    pub const fn new(
+        base: Box<ProofEvidence>,
+        divisor: i128,
+        extra_rows: Vec<(RowPremise, i128)>,
+        extra_columns: Vec<(ColumnPremise, i128)>,
+        round: RoundMode,
+    ) -> Self {
+        Self {
+            base,
+            divisor,
+            extra_rows,
+            extra_columns,
+            round,
+        }
+    }
+}
+
 /// Exact derivation evidence backing a emitted cutting plane.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,6 +302,33 @@ pub enum ProofEvidence {
     Combined(CombinedProof),
     /// Disjunctive split (`Unsplit`) witness.
     Split(SplitProof),
+    /// Post-derivation coarsened or mixed-integer relaxed witness.
+    Relaxed(Box<RelaxedProof>),
+}
+
+impl ProofEvidence {
+    /// Returns `true` iff every premise in this evidence references only original problem axioms.
+    #[must_use]
+    pub fn is_rank_one(&self) -> bool {
+        match self {
+            Self::Combined(comb) => comb
+                .rows
+                .iter()
+                .all(|(rp, _)| !matches!(rp, RowPremise::Cut { .. })),
+            Self::Split(split) => split.arms.iter().all(|arm| {
+                arm.premises
+                    .iter()
+                    .all(|(sp, _)| !matches!(sp, SplitPremise::Row(RowPremise::Cut { .. })))
+            }),
+            Self::Relaxed(rel) => {
+                rel.base.is_rank_one()
+                    && rel
+                        .extra_rows
+                        .iter()
+                        .all(|(rp, _)| !matches!(rp, RowPremise::Cut { .. }))
+            }
+        }
+    }
 }
 
 /// Complete exact mathematical validity witness and scope attached to every [`Cut`].
@@ -298,6 +360,15 @@ impl CutProof {
         }
     }
 
+    /// Wraps a [`RelaxedProof`] with explicit scope `validity`.
+    #[must_use]
+    pub fn relaxed(validity: validity::Validity, proof: RelaxedProof) -> Self {
+        Self {
+            validity,
+            evidence: ProofEvidence::Relaxed(Box::new(proof)),
+        }
+    }
+
     /// Returns the cut's validity scope.
     #[must_use]
     pub const fn validity(&self) -> validity::Validity {
@@ -309,7 +380,7 @@ impl CutProof {
     pub const fn as_combined(&self) -> Option<&CombinedProof> {
         match &self.evidence {
             ProofEvidence::Combined(c) => Some(c),
-            ProofEvidence::Split(_) => None,
+            ProofEvidence::Split(_) | ProofEvidence::Relaxed(_) => None,
         }
     }
 
@@ -318,7 +389,7 @@ impl CutProof {
     pub const fn as_split(&self) -> Option<&SplitProof> {
         match &self.evidence {
             ProofEvidence::Split(s) => Some(s),
-            ProofEvidence::Combined(_) => None,
+            ProofEvidence::Combined(_) | ProofEvidence::Relaxed(_) => None,
         }
     }
 
@@ -326,17 +397,7 @@ impl CutProof {
     /// (zero references to earlier pool/local cutting planes).
     #[must_use]
     pub fn is_rank_one(&self) -> bool {
-        match &self.evidence {
-            ProofEvidence::Combined(comb) => comb
-                .rows
-                .iter()
-                .all(|(rp, _)| !matches!(rp, RowPremise::Cut { .. })),
-            ProofEvidence::Split(split) => split.arms.iter().all(|arm| {
-                arm.premises
-                    .iter()
-                    .all(|(sp, _)| !matches!(sp, SplitPremise::Row(RowPremise::Cut { .. })))
-            }),
-        }
+        self.evidence.is_rank_one()
     }
 
     /// Returns a cloned copy upgraded to target validity when joining scopes.
@@ -401,6 +462,8 @@ pub enum ViprDerivationKind {
         /// Arms `[arm_down, arm_up]` discharging both assumptions into the final inequality.
         arms: [SplitArm; 2],
     },
+    /// Post-derivation coarsened or mixed-integer relaxed witness not certifiable as a single step.
+    Relaxed,
 }
 
 /// Complete self-contained VIPR-ready derivation metadata attached directly to each [`Cut`].
@@ -432,6 +495,7 @@ impl ViprCutMetadata {
                 floor: split.floor,
                 arms: split.arms.clone(),
             },
+            ProofEvidence::Relaxed(_) => ViprDerivationKind::Relaxed,
         };
 
         Self {
@@ -452,37 +516,42 @@ pub struct Cut {
     upper: i64,
     proof: CutProof,
     hash: CutHash,
-    vipr: ViprCutMetadata,
 }
 
 impl Cut {
-    /// Constructs a canonicalized [`Cut`] merging duplicate columns, dropping zero terms, dividing by
-    /// positive coefficient GCD when safe, and materializing VIPR-ready metadata.
+    /// Constructs a canonicalized [`Cut`] merging duplicate columns and dropping zero terms.
     #[must_use]
     pub fn new(
         slot: SeparatorSlot,
-        raw_terms: Vec<(column::Id, i64)>,
+        mut raw_terms: Vec<(column::Id, i64)>,
         upper: i64,
         proof: CutProof,
     ) -> Option<Self> {
-        let mut combined: BTreeMap<column::Id, i128> = BTreeMap::new();
-        for (col, coeff) in raw_terms {
-            if coeff != 0 {
-                let entry = combined.entry(col).or_insert(0);
-                *entry = entry.checked_add(i128::from(coeff))?;
-            }
+        raw_terms.retain(|&(_, coeff)| coeff != 0);
+        if raw_terms.is_empty() {
+            return None;
         }
-        let mut terms: Vec<(column::Id, i64)> = Vec::with_capacity(combined.len());
-        for (col, c128) in combined {
-            if c128 != 0 {
-                terms.push((col, i64::try_from(c128).ok()?));
+        raw_terms.sort_unstable_by_key(|&(col, _)| col);
+        let mut terms: Vec<(column::Id, i64)> = Vec::with_capacity(raw_terms.len());
+        let mut idx = 0_usize;
+        while let Some(&(col, first_coeff)) = raw_terms.get(idx) {
+            let mut acc = i128::from(first_coeff);
+            idx = idx.saturating_add(1);
+            while let Some(&(next_col, next_coeff)) = raw_terms.get(idx) {
+                if next_col != col {
+                    break;
+                }
+                acc = acc.checked_add(i128::from(next_coeff))?;
+                idx = idx.saturating_add(1);
+            }
+            if acc != 0 {
+                terms.push((col, i64::try_from(acc).ok()?));
             }
         }
         if terms.is_empty() {
             return None;
         }
         let hash = CutHash::from_terms(&terms);
-        let vipr = ViprCutMetadata::from_cut(terms.clone(), upper, &proof);
 
         Some(Self {
             slot,
@@ -490,7 +559,6 @@ impl Cut {
             upper,
             proof,
             hash,
-            vipr,
         })
     }
 
@@ -524,10 +592,10 @@ impl Cut {
         &self.proof
     }
 
-    /// Borrows the deterministic VIPR-ready derivation metadata attached on emission.
+    /// Constructs deterministic VIPR-ready derivation metadata matching this cut's proof.
     #[must_use]
-    pub const fn vipr_metadata(&self) -> &ViprCutMetadata {
-        &self.vipr
+    pub fn vipr_metadata(&self) -> ViprCutMetadata {
+        ViprCutMetadata::from_cut(self.terms.clone(), self.upper, &self.proof)
     }
 
     /// Returns the precomputed structural hash signature.

@@ -2,16 +2,39 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use milp_core::{clock, problem, row_origin, space};
+use milp_core::{clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
 use crate::branch::{candidate_lazy, eval, reduced_costs, state, store, trail};
-use crate::cuts::{gomory, pool, round, scheduler, separate, settings};
-use crate::kernel::metrics;
+use crate::cuts::{cut, gomory, pool, round, scheduler, separate, settings};
+use crate::kernel::{metrics, trail as kernel_trail};
 use crate::lp_bridge::{basis, session, verify};
 use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
+
+const MAX_ROOT_LP_SEED_WU: u64 = 524_288;
+const RESUME_ROOT_LP_FALLBACK_WU: u64 = 4_096;
+const FRESH_ROOT_LP_FALLBACK_WU: u64 = 1_024;
+
+/// Persistent Stage 3 cutting-plane loop state conserved across `TreeQuantum` slices.
+pub(crate) struct ResumableRootCutLoopState {
+    pub(crate) root_node: store::StoredNode,
+    pub(crate) last_primals: Option<Vec<f64>>,
+    pub(crate) controller: scheduler::CutLoopController,
+    pub(crate) max_rounds: u32,
+    pub(crate) rounds_done: u32,
+    pub(crate) applied_refs_total: usize,
+    pub(crate) lazy_rounds_done: u32,
+    pub(crate) pending_deferred_purge: bool,
+    pub(crate) pending_resync_after_compaction: bool,
+    pub(crate) need_initial_lp_reseed: bool,
+    pub(crate) best_reduced_costs: Option<verify::RawReducedCostBundle>,
+    pub(crate) applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
+    pub(crate) applied_order: Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
+    pub(crate) slack_streaks: BTreeMap<row_origin::RowRef, u32>,
+    pub(crate) pending_purge_lp_work: u64,
+}
 
 /// Bundled request parameters entering [`run_root_cut_loop`].
 pub(crate) struct RootCutLoopRequest<'a> {
@@ -20,7 +43,11 @@ pub(crate) struct RootCutLoopRequest<'a> {
     pub(crate) initial_node: store::StoredNode,
     pub(crate) initial_primals: Option<Vec<f64>>,
     pub(crate) initial_incumbent: Option<&'a search::IncumbentRecord>,
+    pub(crate) exact_held: &'a [number::Rational],
     pub(crate) is_restart: bool,
+    pub(crate) root_lp_sub_ticks: u64,
+    pub(crate) resumable: bool,
+    pub(crate) resume_state: Option<Box<ResumableRootCutLoopState>>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -62,20 +89,22 @@ pub(crate) enum RootCutLoopOutcome {
     Stopped {
         reason: clock::StopReason,
         best_dual_bound: Option<number::Rational>,
+        state: Option<Box<ResumableRootCutLoopState>>,
     },
 }
 
 /// Executes coordinated root cutting-plane separation rounds using [`scheduler::CutLoopController`],
-/// fractional lazy callbacks, reduced-cost fixing, and safe post-purge re-solving.
+/// fractional lazy callbacks, reduced-cost fixing, and safe post-purge re-solving, optionally
+/// persisting and resuming [`ResumableRootCutLoopState`] across quantum slices.
 pub(crate) fn run_root_cut_loop(
     req_in: RootCutLoopRequest<'_>,
     targets: RootCutLoopTargets<'_>,
 ) -> Result<RootCutLoopOutcome, search::SearchError> {
     let ctx = req_in.ctx;
     let mip_policy = req_in.mip_policy;
-    let mut initial_node = req_in.initial_node;
     let initial_incumbent = req_in.initial_incumbent;
-    let is_restart = req_in.is_restart;
+    let exact_held = req_in.exact_held;
+    let resumable = req_in.resumable;
     let cancel = req_in.cancel;
     let lp = targets.lp;
     let root_trail = targets.root_trail;
@@ -95,9 +124,12 @@ pub(crate) fn run_root_cut_loop(
         || mip_policy.cuts.root_rounds.get() == 0
         || mip_policy.search.cut_loop.adaptive_root_pass_base.get() == 0
     {
+        let root_node = req_in
+            .resume_state
+            .map_or(req_in.initial_node, |st| st.root_node);
         return Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
             BranchReadyState {
-                root_node: initial_node,
+                root_node,
                 primals: None,
                 basis: Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis)),
                 reduced_costs: None,
@@ -112,71 +144,151 @@ pub(crate) fn run_root_cut_loop(
     }
 
     let cut_settings = settings::CutSettings::from_policy(mip_policy.cuts);
-    let max_rounds = compute_regime_round_cap(
-        prob,
-        &mip_policy.search.cut_loop,
-        mip_policy.cuts.root_rounds.get(),
-        is_restart,
-    );
-    let mut controller = scheduler::CutLoopController::new(
-        mip_policy.cuts,
-        scheduler::ContextMode::Root,
-        prob.constraints().len(),
-        prob.columns().len(),
-        lp_sub_ticks_from_clock(det_clock).max(1),
-        initial_node.bound.lower.clone(),
-    )
-    .with_max_rounds(max_rounds);
-    let round_driver = round::CutRound::new(mip_policy.cuts);
-    let mut applied_refs_total: usize = 0;
-    let mut lazy_rounds_done: u32 = 0;
-    let mut pending_deferred_purge = false;
-    let mut last_primals: Option<Vec<f64>> = req_in.initial_primals;
-    let mut best_reduced_costs: Option<verify::RawReducedCostBundle> = None;
-    let mut applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef> = BTreeMap::new();
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
-    let held_rats: Vec<number::Rational> = Vec::new();
+    let max_lp_seed = clock::DetClock::work_units_to_sub_ticks(MAX_ROOT_LP_SEED_WU);
+    let mut state = match req_in.resume_state {
+        Some(existing) => existing,
+        None => {
+            let max_rounds = compute_regime_round_cap(
+                prob,
+                &mip_policy.search.cut_loop,
+                mip_policy.cuts.root_rounds.get(),
+                req_in.is_restart,
+            );
+            let measured_lp = req_in
+                .root_lp_sub_ticks
+                .max(lp_sub_ticks_from_clock(det_clock));
+            let mut need_initial_lp_reseed = false;
+            let root_lp_seed = if measured_lp > 0 {
+                measured_lp.min(max_lp_seed).max(1)
+            } else if req_in.initial_primals.is_some() {
+                clock::DetClock::work_units_to_sub_ticks(RESUME_ROOT_LP_FALLBACK_WU)
+            } else {
+                need_initial_lp_reseed = true;
+                clock::DetClock::work_units_to_sub_ticks(FRESH_ROOT_LP_FALLBACK_WU)
+            };
+            let controller = scheduler::CutLoopController::new(
+                mip_policy.cuts,
+                scheduler::ContextMode::Root,
+                prob.constraints().len(),
+                prob.columns().len(),
+                root_lp_seed,
+                req_in.initial_node.bound.lower.clone(),
+            )
+            .with_max_rounds(max_rounds);
 
-    for round_idx in 0..max_rounds {
+            Box::new(ResumableRootCutLoopState {
+                root_node: req_in.initial_node,
+                last_primals: req_in.initial_primals,
+                controller,
+                max_rounds,
+                rounds_done: 0,
+                applied_refs_total: 0,
+                lazy_rounds_done: 0,
+                pending_deferred_purge: false,
+                pending_resync_after_compaction: false,
+                need_initial_lp_reseed,
+                best_reduced_costs: None,
+                applied_dyn_rows: BTreeMap::new(),
+                applied_order: Vec::new(),
+                slack_streaks: BTreeMap::new(),
+                pending_purge_lp_work: 0,
+            })
+        }
+    };
+
+    let round_driver = round::CutRound::new(mip_policy.cuts);
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let has_frac_lazy = orig_prob
+        .families()
+        .iter()
+        .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
+
+    while state.rounds_done < state.max_rounds {
+        let round_idx = state.rounds_done;
         if let clock::CheckOutcome::Stop(reason) =
             flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
         {
+            let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
                 reason,
-                best_dual_bound: initial_node.bound.lower.clone(),
+                best_dual_bound,
+                state: resumable.then_some(state),
             });
         }
-        let budget = controller.next_round_budget();
+        let budget = state.controller.next_round_budget();
         if budget.cuts_remaining == 0 || budget.work_remaining == 0 {
             break;
         }
 
         // Honor deferred post-purge cleanup cleanly before applying the next pass when enabled.
-        if mip_policy.search.cut_loop.defer_purge_to_next_round.is_on() && pending_deferred_purge {
-            pending_deferred_purge = false;
-            let _purged = cut_pool.age_and_purge(16, |_| true);
-            match resolve_after_purge(
-                ctx,
+        if mip_policy.search.cut_loop.defer_purge_to_next_round.is_on()
+            && state.pending_deferred_purge
+        {
+            state.pending_deferred_purge = false;
+            let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool(
                 mip_policy,
                 lp,
-                &mut initial_node,
-                initial_incumbent,
-                cancel_atomic,
-                (det_clock, global_clock, delta, cancel),
-            )? {
-                PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
-                PurgeResolveResult::StopCutting => break,
-                PurgeResolveResult::Resolved(maybe_p) => {
-                    if maybe_p.is_some() {
-                        last_primals = maybe_p;
+                cut_pool,
+                &mut state.applied_dyn_rows,
+                &mut state.applied_order,
+                &mut state.slack_streaks,
+                det_clock,
+            )?;
+            if compacted {
+                reapply_trail_fixings_to_lp(prob, root_trail, lp);
+                state.pending_resync_after_compaction = true;
+            }
+            if deactivated_in_lp > 0 {
+                state.last_primals = None;
+                match resolve_after_purge(
+                    PurgeResolveEnv {
+                        ctx,
+                        mip_policy,
+                        initial_incumbent,
+                        has_frac_lazy,
+                        cancel_atomic,
+                    },
+                    lp,
+                    &mut state.root_node,
+                    (det_clock, global_clock, delta, cancel),
+                )? {
+                    PurgeResolveResult::StopOrClose(RootCutLoopOutcome::Stopped {
+                        reason,
+                        best_dual_bound,
+                        ..
+                    }) => {
+                        return Ok(RootCutLoopOutcome::Stopped {
+                            reason,
+                            best_dual_bound,
+                            state: resumable.then_some(state),
+                        });
                     }
+                    PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
+                    PurgeResolveResult::StopCutting => break,
+                    PurgeResolveResult::Resolved { primals, lp_work } => {
+                        state.pending_purge_lp_work =
+                            state.pending_purge_lp_work.saturating_add(lp_work);
+                        if primals.is_some() {
+                            state.last_primals = primals;
+                        }
+                    }
+                }
+                if state.pending_resync_after_compaction {
+                    state.pending_resync_after_compaction = false;
+                    resync_applied_order_after_compaction(
+                        lp,
+                        cut_pool,
+                        &mut state.applied_dyn_rows,
+                        &mut state.applied_order,
+                        det_clock,
+                    );
                 }
             }
         }
 
         // Ensure we have current LP primal iterate before separation, bounding the solve
         // strictly by the hard global remaining budget when set.
-        if last_primals.is_none() {
+        if state.last_primals.is_none() {
             let t_init = det_clock.spent_sub_ticks();
             let rem_init =
                 search::remaining_work_sub_ticks(mip_policy, global_clock).map(|r| r.max(1));
@@ -185,13 +297,23 @@ pub(crate) fn run_root_cut_loop(
             let lp_delta = det_clock.spent_sub_ticks().saturating_sub(t_init);
             delta.add_phase_sub_ticks(metrics::Phase::RootLp, lp_delta);
             delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(lp_delta);
+            if state.need_initial_lp_reseed && lp_delta > 0 {
+                state
+                    .controller
+                    .seed_root_lp_work(lp_delta.min(max_lp_seed).max(1));
+                state.need_initial_lp_reseed = false;
+            }
             let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
             match out {
                 session::LpOutcome::Infeasible { .. } => return Ok(RootCutLoopOutcome::Infeasible),
                 session::LpOutcome::Cutoff { safe_bound } => {
-                    if let Some(outcome) =
-                        handle_cutoff_outcome(ctx, &mut initial_node, initial_incumbent, safe_bound)
-                    {
+                    if let Some(outcome) = handle_cutoff_outcome(
+                        ctx,
+                        &mut state.root_node,
+                        initial_incumbent,
+                        has_frac_lazy,
+                        safe_bound,
+                    ) {
                         return Ok(outcome);
                     }
                     break;
@@ -201,41 +323,100 @@ pub(crate) fn run_root_cut_loop(
                 } => {
                     if let Some(sb) = safe_bound {
                         let lb = ctx.objective.bound_from_safe(sb.value());
-                        if initial_node
+                        if state
+                            .root_node
                             .bound
                             .lower
                             .as_ref()
                             .is_none_or(|old| lb > *old)
                         {
-                            initial_node.bound.lower = Some(lb);
+                            state.root_node.bound.lower = Some(lb);
                         }
                     }
                     if let Some(rc) = lp.take_reduced_costs() {
-                        best_reduced_costs = Some(rc);
+                        state.best_reduced_costs = Some(rc);
                     }
-                    last_primals = Some(primal);
+                    if eval::should_polish_dual_bound(
+                        mip_policy.cert.mode,
+                        initial_incumbent.map(|i| &i.point.objective),
+                        state.root_node.bound.lower.as_ref(),
+                    ) {
+                        polish_root_lp_dual_bound(
+                            ctx,
+                            mip_policy,
+                            lp,
+                            initial_incumbent.map(|i| &i.point.objective),
+                            &mut state.root_node.bound.lower,
+                            (det_clock, global_clock, delta),
+                            cancel_atomic,
+                        );
+                    }
+                    if !has_frac_lazy
+                        && let Some(inc) = initial_incumbent
+                        && state
+                            .root_node
+                            .bound
+                            .lower
+                            .as_ref()
+                            .is_some_and(|lb| *lb >= inc.point.objective)
+                    {
+                        return Ok(RootCutLoopOutcome::Optimal {
+                            incumbent: inc.clone(),
+                            dual_bound: state
+                                .root_node
+                                .bound
+                                .lower
+                                .clone()
+                                .unwrap_or_else(|| inc.point.objective.clone()),
+                            reduced_costs: state.best_reduced_costs.take().map(Box::new),
+                        });
+                    }
+                    state.last_primals = Some(primal);
+                    if state.pending_resync_after_compaction {
+                        state.pending_resync_after_compaction = false;
+                        resync_applied_order_after_compaction(
+                            lp,
+                            cut_pool,
+                            &mut state.applied_dyn_rows,
+                            &mut state.applied_order,
+                            det_clock,
+                        );
+                    }
                     if let clock::CheckOutcome::Stop(reason) = check {
+                        let best_dual_bound = state.root_node.bound.lower.clone();
                         return Ok(RootCutLoopOutcome::Stopped {
                             reason,
-                            best_dual_bound: initial_node.bound.lower.clone(),
+                            best_dual_bound,
+                            state: resumable.then_some(state),
                         });
                     }
                 }
                 session::LpOutcome::Unsolved { cause, bound } => {
-                    if last_primals.is_none() {
-                        last_primals = lp.primal_iterate();
+                    if state.last_primals.is_none() {
+                        state.last_primals = lp.primal_iterate();
                     }
                     if let Some(outcome) =
-                        handle_unsolved_outcome(ctx, &mut initial_node, cause, bound, check)
+                        handle_unsolved_outcome(ctx, &mut state.root_node, cause, bound, check)
                     {
-                        return Ok(outcome);
+                        return Ok(match outcome {
+                            RootCutLoopOutcome::Stopped {
+                                reason,
+                                best_dual_bound,
+                                ..
+                            } => RootCutLoopOutcome::Stopped {
+                                reason,
+                                best_dual_bound,
+                                state: resumable.then_some(state),
+                            },
+                            other => other,
+                        });
                     }
                     break;
                 }
             }
         }
 
-        let Some(ref lp_primals) = last_primals else {
+        let Some(lp_primals) = state.last_primals.clone() else {
             break;
         };
 
@@ -258,10 +439,11 @@ pub(crate) fn run_root_cut_loop(
         let col_sides = crate::cuts::exact::read_session_col_bound_sides(prob, lp);
         let row_sides = crate::cuts::exact::read_session_row_bound_sides(prob, lp);
         let model_ctx = separate::ModelContext::new(prob, &ctx.problems.structure);
-        let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, lp_primals);
+        let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, &lp_primals);
         let scope = separate::SeparationScope::root(ctx.objective.base_validity, active_level);
 
-        let active_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = applied_dyn_rows
+        let active_entries: Vec<(basis::DynamicRowId, pool::PoolEntry)> = state
+            .applied_dyn_rows
             .iter()
             .filter_map(|(&dyn_id, &rref)| cut_pool.entry(rref).cloned().map(|e| (dyn_id, e)))
             .collect();
@@ -295,13 +477,16 @@ pub(crate) fn run_root_cut_loop(
 
         let cut_input =
             round::CutRoundInput::new(model_ctx, relax_state, scope, budget, eff_settings)
-                .with_cancel(cancel);
+                .with_cancel(cancel)
+                .with_certified(mip_policy.cert.mode);
         let round_out =
             if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
                 if rem == 0 {
+                    let best_dual_bound = state.root_node.bound.lower.clone();
                     return Ok(RootCutLoopOutcome::Stopped {
                         reason: clock::StopReason::WorkLimit,
-                        best_dual_bound: initial_node.bound.lower.clone(),
+                        best_dual_bound,
+                        state: resumable.then_some(state),
                     });
                 }
                 let mut rem_frame = det_clock.push_frame_sub_ticks(rem);
@@ -313,7 +498,7 @@ pub(crate) fn run_root_cut_loop(
                         mapping: &mapping,
                     }),
                     cut_pool,
-                    &mut controller,
+                    &mut state.controller,
                     rem_frame.clock_mut(),
                 );
                 let _ = rem_frame.finish();
@@ -327,7 +512,7 @@ pub(crate) fn run_root_cut_loop(
                         mapping: &mapping,
                     }),
                     cut_pool,
-                    &mut controller,
+                    &mut state.controller,
                     det_clock,
                 )
             };
@@ -335,33 +520,34 @@ pub(crate) fn run_root_cut_loop(
         if let clock::CheckOutcome::Stop(reason) =
             flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
         {
+            let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
                 reason,
-                best_dual_bound: initial_node.bound.lower.clone(),
+                best_dual_bound,
+                state: resumable.then_some(state),
             });
         }
 
         let mut active_rrefs: BTreeSet<row_origin::RowRef> =
-            applied_dyn_rows.values().copied().collect();
+            state.applied_dyn_rows.values().copied().collect();
         for &rref in &active_rrefs {
-            cut_pool.mark_active(rref);
+            if state.slack_streaks.get(&rref).copied().unwrap_or(0) == 0 {
+                cut_pool.mark_active(rref);
+            }
         }
 
         let mut added_this_round = 0_usize;
         let mut nnz_this_round = 0_usize;
+        let mut batch_items: Vec<(Option<row_origin::RowRef>, cut::Cut)> = Vec::new();
         for hit in &round_out.pool_hits {
             if !active_rrefs.contains(&hit.row_ref)
-                && let Some(hit_cut) = cut_pool.entry(hit.row_ref).map(|e| e.cut.clone())
-                && let Ok(row_id) = lp.append_integer_row(
-                    hit_cut.terms(),
-                    milp_core::domain::Range::AtMost(hit_cut.upper()),
-                )
+                && let Some(hit_cut) = cut_pool
+                    .entry(hit.row_ref)
+                    .filter(|e| e.generation == hit.generation)
+                    .map(|e| e.cut.clone())
             {
-                applied_dyn_rows.insert(row_id, hit.row_ref);
                 active_rrefs.insert(hit.row_ref);
-                cut_pool.mark_active(hit.row_ref);
-                added_this_round = added_this_round.saturating_add(1);
-                nnz_this_round = nnz_this_round.saturating_add(hit_cut.terms().len());
+                batch_items.push((Some(hit.row_ref), hit_cut));
             }
         }
         for (idx, cut_obj) in round_out.accepted.iter().enumerate() {
@@ -370,30 +556,47 @@ pub(crate) fn run_root_cut_loop(
                 .get(idx)
                 .map(|s| s.row_ref)
                 .or_else(|| cut_pool.insert(cut_obj.clone()).map(|s| s.row_ref));
-            if let Ok(row_id) = lp.append_integer_row(
-                cut_obj.terms(),
-                milp_core::domain::Range::AtMost(cut_obj.upper()),
-            ) {
-                if let Some(rref) = pool_ref {
-                    applied_dyn_rows.insert(row_id, rref);
-                    active_rrefs.insert(rref);
-                    cut_pool.mark_active(rref);
+            if pool_ref.is_some_and(|rref| active_rrefs.contains(&rref)) {
+                continue;
+            }
+            if let Some(rref) = pool_ref {
+                active_rrefs.insert(rref);
+            }
+            batch_items.push((pool_ref, cut_obj.clone()));
+        }
+        if !batch_items.is_empty() {
+            let base_mark = lp.dynamic_cut_mark();
+            let batch_rows: Vec<(&[(problem::column::Id, i64)], domain::Range)> = batch_items
+                .iter()
+                .map(|(_, c)| (c.terms(), domain::Range::AtMost(c.upper())))
+                .collect();
+            if let Ok(appended) = lp.append_integer_rows(&batch_rows) {
+                let mut mark_offset = 0_usize;
+                for (maybe_id, (pool_ref, cut_obj)) in appended.into_iter().zip(batch_items) {
+                    let Some(row_id) = maybe_id else {
+                        continue;
+                    };
+                    let cut_mark = base_mark.saturating_add(mark_offset);
+                    mark_offset = mark_offset.saturating_add(1);
+                    if let Some(rref) = pool_ref {
+                        lp.set_dynamic_cut_ref(row_id, rref);
+                        state.applied_dyn_rows.insert(row_id, rref);
+                        state.applied_order.push((cut_mark, row_id, rref));
+                        state.slack_streaks.insert(rref, 0);
+                        cut_pool.mark_active(rref);
+                    }
+                    added_this_round = added_this_round.saturating_add(1);
+                    nnz_this_round = nnz_this_round.saturating_add(cut_obj.terms().len());
                 }
-                added_this_round = added_this_round.saturating_add(1);
-                nnz_this_round = nnz_this_round.saturating_add(cut_obj.terms().len());
             }
         }
-        applied_refs_total = applied_refs_total.saturating_add(added_this_round);
+        state.applied_refs_total = state.applied_refs_total.saturating_add(added_this_round);
 
         // Separate fractional lazy callbacks up to the configured root cap.
-        let has_frac_lazy = orig_prob
-            .families()
-            .iter()
-            .any(|f| f.capabilities() == space::lazy::Capabilities::Fractional);
         if has_frac_lazy
-            && lazy_rounds_done < mip_policy.search.cut_loop.lazy_cut_root_rounds_cap.get()
+            && state.lazy_rounds_done < mip_policy.search.cut_loop.lazy_cut_root_rounds_cap.get()
         {
-            lazy_rounds_done = lazy_rounds_done.saturating_add(1);
+            state.lazy_rounds_done = state.lazy_rounds_done.saturating_add(1);
             let t_lazy = det_clock.spent_sub_ticks();
             if let Ok(relaxed_orig) = ctx
                 .problems
@@ -421,14 +624,15 @@ pub(crate) fn run_root_cut_loop(
                         candidate_lazy::LazyCutApplyOutcome::Applied { applied_refs, .. } => {
                             let applied = applied_refs.len();
                             added_this_round = added_this_round.saturating_add(applied);
-                            applied_refs_total = applied_refs_total.saturating_add(applied);
+                            state.applied_refs_total =
+                                state.applied_refs_total.saturating_add(applied);
                         }
                     }
                 }
             }
         }
 
-        if mip_policy.cuts.root_fixing.is_on() && cut_pool.is_empty() {
+        if mip_policy.cuts.root_fixing.is_on() {
             let promoted: Vec<reduced_costs::GlobalFixing> = root_trail
                 .kernel()
                 .entries()
@@ -453,24 +657,34 @@ pub(crate) fn run_root_cut_loop(
         }
 
         if added_this_round == 0 {
-            let _ = controller.record_round(
+            let _ = state.controller.record_round_with_roi_work(
                 0,
                 0,
-                round_out.work_spent,
-                initial_node.bound.lower.as_ref(),
+                (
+                    round_out.work_spent,
+                    round_out
+                        .work_spent
+                        .saturating_add(state.pending_purge_lp_work),
+                ),
+                state.root_node.bound.lower.as_ref(),
                 initial_incumbent.map(|i| &i.point.objective),
                 clock::CancelToken::any_cancelled(cancel),
             );
+            state.pending_purge_lp_work = 0;
+            state.rounds_done = state.rounds_done.saturating_add(1);
             break;
         }
 
-        // Re-solve root LP after separation; never silently discard LP state after cuts/purge!
+        // Invalidate stale pre-cut primals before resolving so a quantum stop triggers a re-solve.
+        state.last_primals = None;
         if let clock::CheckOutcome::Stop(reason) =
             flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
         {
+            let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
                 reason,
-                best_dual_bound: initial_node.bound.lower.clone(),
+                best_dual_bound,
+                state: resumable.then_some(state),
             });
         }
         let t_lp = det_clock.spent_sub_ticks();
@@ -486,9 +700,13 @@ pub(crate) fn run_root_cut_loop(
         match lp_res {
             session::LpOutcome::Infeasible { .. } => return Ok(RootCutLoopOutcome::Infeasible),
             session::LpOutcome::Cutoff { safe_bound } => {
-                if let Some(outcome) =
-                    handle_cutoff_outcome(ctx, &mut initial_node, initial_incumbent, safe_bound)
-                {
+                if let Some(outcome) = handle_cutoff_outcome(
+                    ctx,
+                    &mut state.root_node,
+                    initial_incumbent,
+                    has_frac_lazy,
+                    safe_bound,
+                ) {
                     return Ok(outcome);
                 }
                 break;
@@ -501,19 +719,132 @@ pub(crate) fn run_root_cut_loop(
             } => {
                 if let Some(sb) = safe_bound {
                     let exact_lb = ctx.objective.bound_from_safe(sb.value());
-                    if initial_node
+                    if state
+                        .root_node
                         .bound
                         .lower
                         .as_ref()
                         .is_none_or(|old| exact_lb > *old)
                     {
-                        initial_node.bound.lower = Some(exact_lb);
+                        state.root_node.bound.lower = Some(exact_lb);
+                    }
+                    if eval::should_polish_dual_bound(
+                        mip_policy.cert.mode,
+                        initial_incumbent.map(|i| &i.point.objective),
+                        state.root_node.bound.lower.as_ref(),
+                    ) {
+                        polish_root_lp_dual_bound(
+                            ctx,
+                            mip_policy,
+                            lp,
+                            initial_incumbent.map(|i| &i.point.objective),
+                            &mut state.root_node.bound.lower,
+                            (det_clock, global_clock, delta),
+                            cancel_atomic,
+                        );
+                    }
+                    if !has_frac_lazy
+                        && let Some(inc) = initial_incumbent
+                        && state
+                            .root_node
+                            .bound
+                            .lower
+                            .as_ref()
+                            .is_some_and(|lb| *lb >= inc.point.objective)
+                    {
+                        return Ok(RootCutLoopOutcome::Optimal {
+                            incumbent: inc.clone(),
+                            dual_bound: state
+                                .root_node
+                                .bound
+                                .lower
+                                .clone()
+                                .unwrap_or_else(|| inc.point.objective.clone()),
+                            reduced_costs: lp
+                                .take_reduced_costs()
+                                .or(state.best_reduced_costs.take())
+                                .map(Box::new),
+                        });
                     }
                     if let Some(rc) = lp.take_reduced_costs() {
-                        best_reduced_costs = Some(rc);
+                        if mip_policy.cuts.root_fixing.is_on()
+                            && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                            && let Some(inc) = initial_incumbent
+                            && let Some(cutoff_val) = ctx
+                                .objective
+                                .base_validity
+                                .join(ctx.objective.cutoff_validity())
+                        {
+                            let existing = fixings.active_slice(active_level, None);
+                            if let Some(rc_table) =
+                                reduced_costs::SafeReducedCostTable::from_root_outcome(
+                                    active_level,
+                                    cutoff_val,
+                                    ctx.objective.offset,
+                                    prob,
+                                    &rc,
+                                    &existing,
+                                )
+                            {
+                                let mut rc_fixings = Vec::new();
+                                for (col, side, val) in
+                                    rc_table.exact_optimal_face_fixings(&inc.point.objective)
+                                {
+                                    match root_trail.tighten(
+                                        col,
+                                        side,
+                                        val,
+                                        kernel_trail::TrailReason::ObjectiveCutoff {
+                                            level: active_level,
+                                        },
+                                        trail::BoxOrigin::Exact,
+                                        false,
+                                    ) {
+                                        Ok(kernel_trail::TightenOutcome::Tightened) => {
+                                            let _ = lp.tighten_column(col, side, val);
+                                            rc_fixings.push(reduced_costs::GlobalFixing::new(
+                                                col, side, val, cutoff_val,
+                                            ));
+                                            state.root_node.payload.deltas.push(
+                                                trail::PendingBoundDelta::new(
+                                                    col,
+                                                    side,
+                                                    val,
+                                                    trail::BoxOrigin::Exact,
+                                                ),
+                                            );
+                                        }
+                                        Ok(kernel_trail::TightenOutcome::Unchanged) => {}
+                                        Ok(kernel_trail::TightenOutcome::Conflict) | Err(_) => {
+                                            state.best_reduced_costs = Some(rc);
+                                            return Ok(RootCutLoopOutcome::Optimal {
+                                                dual_bound: inc.point.objective.clone(),
+                                                incumbent: inc.clone(),
+                                                reduced_costs: state
+                                                    .best_reduced_costs
+                                                    .take()
+                                                    .map(Box::new),
+                                            });
+                                        }
+                                    }
+                                }
+                                if !rc_fixings.is_empty() {
+                                    let _ = fixings.merge_fixings(&rc_fixings);
+                                }
+                            }
+                        }
+                        state.best_reduced_costs = Some(rc);
                     }
                 }
-                last_primals = Some(primal.clone());
+                state.last_primals = Some(primal.clone());
+                update_cut_slack_streaks(
+                    lp,
+                    cut_pool,
+                    &primal,
+                    &state.applied_order,
+                    &mut state.slack_streaks,
+                    det_clock,
+                );
 
                 let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
                 let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
@@ -523,12 +854,12 @@ pub(crate) fn run_root_cut_loop(
                 if fracs.is_empty() {
                     let int_req = eval::IntegralNodeRequest {
                         ctx,
-                        node: &initial_node,
+                        node: &state.root_node,
                         lp_policy: mip_policy.lp_bridge,
                         incumbent_bound: initial_incumbent.map(|i| &i.point.objective),
                         incumbent_rank: None,
-                        held_limits: &held_rats,
-                        node_lower: initial_node.bound.lower.as_ref(),
+                        held_limits: exact_held,
+                        node_lower: state.root_node.bound.lower.as_ref(),
                         objective_approx,
                         cancel: cancel_atomic,
                     };
@@ -555,36 +886,73 @@ pub(crate) fn run_root_cut_loop(
                         return Ok(RootCutLoopOutcome::Optimal {
                             dual_bound: obj_rat,
                             incumbent: inc,
-                            reduced_costs: best_reduced_costs.map(Box::new),
+                            reduced_costs: state.best_reduced_costs.take().map(Box::new),
                         });
                     }
                 }
 
-                let decision = controller.record_round_with_roi_work(
+                let total_lp_work = lp_work.saturating_add(state.pending_purge_lp_work);
+                state.pending_purge_lp_work = 0;
+                let decision = state.controller.record_round_with_roi_work(
                     added_this_round,
                     nnz_this_round,
                     (
                         round_out.work_spent,
-                        round_out.work_spent.saturating_add(lp_work),
+                        round_out.work_spent.saturating_add(total_lp_work),
                     ),
-                    initial_node.bound.lower.as_ref(),
+                    state.root_node.bound.lower.as_ref(),
                     initial_incumbent.map(|i| &i.point.objective),
                     clock::CancelToken::any_cancelled(cancel),
                 );
+                state.rounds_done = state.rounds_done.saturating_add(1);
                 if matches!(decision, scheduler::CutLoopDecision::Stop(_)) {
                     if !mip_policy.search.cut_loop.defer_purge_to_next_round.is_on() {
-                        let _purged = cut_pool.age_and_purge(16, |_| true);
-                        match resolve_after_purge(
-                            ctx,
+                        let (deactivated_in_lp, compacted) = deactivate_stale_cuts_and_age_pool(
                             mip_policy,
                             lp,
-                            &mut initial_node,
-                            initial_incumbent,
-                            cancel_atomic,
-                            (det_clock, global_clock, delta, cancel),
-                        )? {
-                            PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
-                            PurgeResolveResult::StopCutting | PurgeResolveResult::Resolved(_) => {}
+                            cut_pool,
+                            &mut state.applied_dyn_rows,
+                            &mut state.applied_order,
+                            &mut state.slack_streaks,
+                            det_clock,
+                        )?;
+                        if compacted {
+                            reapply_trail_fixings_to_lp(prob, root_trail, lp);
+                            state.pending_resync_after_compaction = true;
+                        }
+                        if deactivated_in_lp > 0 {
+                            state.last_primals = None;
+                            match resolve_after_purge(
+                                PurgeResolveEnv {
+                                    ctx,
+                                    mip_policy,
+                                    initial_incumbent,
+                                    has_frac_lazy,
+                                    cancel_atomic,
+                                },
+                                lp,
+                                &mut state.root_node,
+                                (det_clock, global_clock, delta, cancel),
+                            )? {
+                                PurgeResolveResult::StopOrClose(RootCutLoopOutcome::Stopped {
+                                    reason,
+                                    best_dual_bound,
+                                    ..
+                                }) => {
+                                    return Ok(RootCutLoopOutcome::Stopped {
+                                        reason,
+                                        best_dual_bound,
+                                        state: resumable.then_some(state),
+                                    });
+                                }
+                                PurgeResolveResult::StopOrClose(outcome) => return Ok(outcome),
+                                PurgeResolveResult::StopCutting => {}
+                                PurgeResolveResult::Resolved { primals, .. } => {
+                                    if primals.is_some() {
+                                        state.last_primals = primals;
+                                    }
+                                }
+                            }
                         }
                     }
                     break;
@@ -592,26 +960,37 @@ pub(crate) fn run_root_cut_loop(
             }
             session::LpOutcome::Unsolved { cause, bound } => {
                 if let Some(outcome) =
-                    handle_unsolved_outcome(ctx, &mut initial_node, cause, bound, post_lp_check)
+                    handle_unsolved_outcome(ctx, &mut state.root_node, cause, bound, post_lp_check)
                 {
-                    return Ok(outcome);
+                    return Ok(match outcome {
+                        RootCutLoopOutcome::Stopped {
+                            reason,
+                            best_dual_bound,
+                            ..
+                        } => RootCutLoopOutcome::Stopped {
+                            reason,
+                            best_dual_bound,
+                            state: resumable.then_some(state),
+                        },
+                        other => other,
+                    });
                 }
                 break;
             }
         }
 
         if mip_policy.search.cut_loop.defer_purge_to_next_round.is_on() {
-            pending_deferred_purge = true;
+            state.pending_deferred_purge = true;
         }
     }
 
     Ok(RootCutLoopOutcome::ReadyForBranch(Box::new(
         BranchReadyState {
-            root_node: initial_node,
-            primals: last_primals,
+            root_node: state.root_node,
+            primals: state.last_primals,
             basis: Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis)),
-            reduced_costs: best_reduced_costs,
-            cuts_applied: applied_refs_total,
+            reduced_costs: state.best_reduced_costs,
+            cuts_applied: state.applied_refs_total,
             zero_root_flags_on_branch_entry: mip_policy
                 .search
                 .cut_loop
@@ -624,7 +1003,10 @@ pub(crate) fn run_root_cut_loop(
 enum PurgeResolveResult {
     StopOrClose(RootCutLoopOutcome),
     StopCutting,
-    Resolved(Option<Vec<f64>>),
+    Resolved {
+        primals: Option<Vec<f64>>,
+        lp_work: u64,
+    },
 }
 
 pub(crate) fn root_lp_request(
@@ -675,13 +1057,15 @@ fn handle_cutoff_outcome(
     ctx: &state::LevelContext,
     node: &mut store::StoredNode,
     initial_incumbent: Option<&search::IncumbentRecord>,
+    has_frac_lazy: bool,
     safe_bound: milp_simplex::bound::Safe,
 ) -> Option<RootCutLoopOutcome> {
     let exact_lb = ctx.objective.bound_from_safe(safe_bound.value());
     if node.bound.lower.as_ref().is_none_or(|old| exact_lb > *old) {
         node.bound.lower = Some(exact_lb);
     }
-    if let Some(inc) = initial_incumbent
+    if !has_frac_lazy
+        && let Some(inc) = initial_incumbent
         && node
             .bound
             .lower
@@ -719,27 +1103,34 @@ fn handle_unsolved_outcome(
         return Some(RootCutLoopOutcome::Stopped {
             reason: clock::StopReason::Cancelled,
             best_dual_bound: node.bound.lower.clone(),
+            state: None,
         });
     }
     if let clock::CheckOutcome::Stop(reason) = global_check {
         return Some(RootCutLoopOutcome::Stopped {
             reason,
             best_dual_bound: node.bound.lower.clone(),
+            state: None,
         });
     }
 
     None
 }
 
+struct PurgeResolveEnv<'a> {
+    ctx: &'a state::LevelContext,
+    mip_policy: &'a policy::MipPolicy,
+    initial_incumbent: Option<&'a search::IncumbentRecord>,
+    has_frac_lazy: bool,
+    cancel_atomic: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
 /// Never drops an LP outcome after purging cuts (`resolve_after_purge`); preserves infeasibility,
 /// improved safe dual bounds, and deterministic stops cleanly.
 fn resolve_after_purge(
-    ctx: &state::LevelContext,
-    mip_policy: &policy::MipPolicy,
+    env: PurgeResolveEnv<'_>,
     lp: &mut session::LpSession,
     node: &mut store::StoredNode,
-    initial_incumbent: Option<&search::IncumbentRecord>,
-    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
     clock_ctx: (
         &mut clock::DetClock,
         &mut clock::GlobalClock,
@@ -747,6 +1138,13 @@ fn resolve_after_purge(
         Option<&clock::CancelToken>,
     ),
 ) -> Result<PurgeResolveResult, search::SearchError> {
+    let PurgeResolveEnv {
+        ctx,
+        mip_policy,
+        initial_incumbent,
+        has_frac_lazy,
+        cancel_atomic,
+    } = env;
     let (det_clock, global_clock, delta, cancel) = clock_ctx;
     if let clock::CheckOutcome::Stop(reason) =
         flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
@@ -755,6 +1153,7 @@ fn resolve_after_purge(
             RootCutLoopOutcome::Stopped {
                 reason,
                 best_dual_bound: node.bound.lower.clone(),
+                state: None,
             },
         ));
     }
@@ -775,7 +1174,9 @@ fn resolve_after_purge(
             RootCutLoopOutcome::Infeasible,
         )),
         session::LpOutcome::Cutoff { safe_bound } => {
-            if let Some(res) = handle_cutoff_outcome(ctx, node, initial_incumbent, safe_bound) {
+            if let Some(res) =
+                handle_cutoff_outcome(ctx, node, initial_incumbent, has_frac_lazy, safe_bound)
+            {
                 return Ok(PurgeResolveResult::StopOrClose(res));
             }
             Ok(PurgeResolveResult::StopCutting)
@@ -789,7 +1190,45 @@ fn resolve_after_purge(
                     node.bound.lower = Some(exact_lb);
                 }
             }
-            Ok(PurgeResolveResult::Resolved(Some(primal)))
+            if eval::should_polish_dual_bound(
+                mip_policy.cert.mode,
+                initial_incumbent.map(|i| &i.point.objective),
+                node.bound.lower.as_ref(),
+            ) {
+                polish_root_lp_dual_bound(
+                    ctx,
+                    mip_policy,
+                    lp,
+                    initial_incumbent.map(|i| &i.point.objective),
+                    &mut node.bound.lower,
+                    (det_clock, global_clock, delta),
+                    cancel_atomic,
+                );
+            }
+            if !has_frac_lazy
+                && let Some(inc) = initial_incumbent
+                && node
+                    .bound
+                    .lower
+                    .as_ref()
+                    .is_some_and(|lb| *lb >= inc.point.objective)
+            {
+                return Ok(PurgeResolveResult::StopOrClose(
+                    RootCutLoopOutcome::Optimal {
+                        incumbent: inc.clone(),
+                        dual_bound: node
+                            .bound
+                            .lower
+                            .clone()
+                            .unwrap_or_else(|| inc.point.objective.clone()),
+                        reduced_costs: lp.take_reduced_costs().map(Box::new),
+                    },
+                ));
+            }
+            Ok(PurgeResolveResult::Resolved {
+                primals: Some(primal),
+                lp_work: lp_delta,
+            })
         }
         session::LpOutcome::Unsolved { cause, bound } => {
             if let Some(res) = handle_unsolved_outcome(ctx, node, cause, bound, check) {
@@ -798,6 +1237,53 @@ fn resolve_after_purge(
             Ok(PurgeResolveResult::StopCutting)
         }
     }
+}
+
+pub(crate) fn polish_root_lp_dual_bound(
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    lp: &mut session::LpSession,
+    incumbent: Option<&number::Rational>,
+    root_lb: &mut Option<number::Rational>,
+    clock_ctx: (
+        &mut clock::DetClock,
+        &mut clock::GlobalClock,
+        &mut metrics::MetricsDelta,
+    ),
+    cancel_atomic: Option<&std::sync::atomic::AtomicBool>,
+) {
+    if !eval::should_polish_dual_bound(mip_policy.cert.mode, incumbent, root_lb.as_ref()) {
+        return;
+    }
+    let (det_clock, global_clock, delta) = clock_ctx;
+    let Some(frame_cap) = search::remaining_work_sub_ticks(mip_policy, global_clock)
+        .map_or(Some(u64::MAX / 2), |rem| (rem > 0).then_some(rem))
+    else {
+        return;
+    };
+    let before = det_clock.spent_sub_ticks();
+    let mut frame = det_clock.push_frame_sub_ticks(frame_cap);
+    let pol = eval::polish_optimal_dual_bound(
+        lp,
+        eval::DualPolishRequest {
+            ctx,
+            certified: mip_policy.cert.mode,
+            incumbent,
+            raw_lp_bound: None,
+            current_lb: root_lb.as_ref(),
+            cancel: cancel_atomic,
+        },
+        frame.clock_mut(),
+    );
+    let _ = frame.finish();
+    let spent = det_clock.spent_sub_ticks().saturating_sub(before);
+    if spent > 0 {
+        delta.add_phase_sub_ticks(metrics::Phase::RootLp, spent);
+        delta.node_lp_sub_ticks = delta.node_lp_sub_ticks.saturating_add(spent);
+        let d = det_clock.take_delta();
+        global_clock.merge_deltas([d]);
+    }
+    pol.apply_monotone(root_lb);
 }
 
 fn compute_regime_round_cap(
@@ -863,5 +1349,529 @@ fn lp_sub_ticks_from_clock(det_clock: &clock::DetClock) -> u64 {
         lp_sub
     } else {
         det_clock.spent_sub_ticks()
+    }
+}
+
+fn update_cut_slack_streaks(
+    lp: &session::LpSession,
+    cut_pool: &mut pool::CutPool,
+    primal: &[f64],
+    applied_order: &[(usize, basis::DynamicRowId, row_origin::RowRef)],
+    slack_streaks: &mut BTreeMap<row_origin::RowRef, u32>,
+    det_clock: &mut clock::DetClock,
+) {
+    if applied_order.is_empty() {
+        return;
+    }
+    let dyn_statuses: BTreeMap<basis::DynamicRowId, basis::BasisStatus> =
+        lp.dynamic_row_statuses().into_iter().collect();
+    let mut scan_ops = applied_order.len();
+    for &(_, dyn_id, rref) in applied_order {
+        let Some(entry) = cut_pool.entry(rref) else {
+            slack_streaks.insert(rref, u32::MAX);
+            continue;
+        };
+        scan_ops = scan_ops.saturating_add(entry.cut.terms().len());
+        let status = dyn_statuses.get(&dyn_id).copied();
+        if round::is_active_cut_slack(&entry.cut, primal, status) {
+            let streak = slack_streaks.entry(rref).or_insert(0);
+            *streak = streak.saturating_add(1);
+        } else {
+            slack_streaks.insert(rref, 0);
+            cut_pool.mark_active(rref);
+        }
+    }
+    det_clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(scan_ops).unwrap_or(u64::MAX),
+    );
+}
+
+fn deactivate_stale_cuts_and_age_pool(
+    mip_policy: &policy::MipPolicy,
+    lp: &mut session::LpSession,
+    cut_pool: &mut pool::CutPool,
+    applied_dyn_rows: &mut BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
+    applied_order: &mut Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
+    slack_streaks: &mut BTreeMap<row_origin::RowRef, u32>,
+    det_clock: &mut clock::DetClock,
+) -> Result<(usize, bool), search::SearchError> {
+    let lp_age = mip_policy.cuts.stagnation_rounds.get().max(4);
+    let pool_age = lp_age.saturating_mul(2).max(8);
+
+    det_clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(applied_order.len().saturating_add(cut_pool.len())).unwrap_or(u64::MAX),
+    );
+
+    let mut stale_ids = Vec::new();
+    let mut kept_order = Vec::with_capacity(applied_order.len());
+    for &(mark, dyn_id, rref) in applied_order.iter() {
+        let is_stale = cut_pool.entry(rref).is_none()
+            || slack_streaks.get(&rref).copied().unwrap_or(0) >= lp_age;
+        if is_stale {
+            stale_ids.push((dyn_id, rref));
+        } else {
+            kept_order.push((mark, dyn_id, rref));
+        }
+    }
+
+    let deactivated = stale_ids.len();
+    let mut compacted = false;
+    if !stale_ids.is_empty() {
+        let ids_only: Vec<basis::DynamicRowId> = stale_ids.iter().map(|&(id, _)| id).collect();
+        let mark_before = lp.dynamic_cut_mark();
+        lp.deactivate_dynamic_cuts(&ids_only)?;
+        compacted = lp.dynamic_cut_mark() < mark_before;
+        *applied_order = kept_order;
+        for (dyn_id, rref) in stale_ids {
+            applied_dyn_rows.remove(&dyn_id);
+            slack_streaks.remove(&rref);
+        }
+    }
+
+    // Never evict a pool entry while its RowRef remains tracked in `applied_dyn_rows`;
+    // parked deactivated cuts age smoothly up to `pool_age` so they remain re-offerable.
+    let live_rrefs: Vec<row_origin::RowRef> = applied_dyn_rows.values().copied().collect();
+    for rref in live_rrefs {
+        if cut_pool
+            .entry(rref)
+            .is_some_and(|e| !e.sticky && e.age >= pool_age)
+        {
+            cut_pool.mark_active(rref);
+        }
+    }
+    let _purged = cut_pool.age_and_purge(pool_age, |_| true);
+
+    Ok((deactivated, compacted))
+}
+
+fn reapply_trail_fixings_to_lp(
+    prob: &problem::Problem,
+    root_trail: &trail::BranchTrail,
+    lp: &mut session::LpSession,
+) {
+    for entry in root_trail.kernel().entries() {
+        if prob.columns().get(entry.column).is_some() {
+            let _ = lp.tighten_column(entry.column, entry.side, entry.applied);
+        }
+    }
+}
+
+fn resync_applied_order_after_compaction(
+    lp: &session::LpSession,
+    cut_pool: &pool::CutPool,
+    applied_dyn_rows: &mut BTreeMap<basis::DynamicRowId, row_origin::RowRef>,
+    applied_order: &mut Vec<(usize, basis::DynamicRowId, row_origin::RowRef)>,
+    det_clock: &mut clock::DetClock,
+) {
+    let live_ids: Vec<basis::DynamicRowId> = lp
+        .dynamic_row_statuses()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if live_ids.len() == applied_order.len() {
+        det_clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(applied_order.len()).unwrap_or(u64::MAX),
+        );
+        applied_dyn_rows.clear();
+        for (idx, ((mark, dyn_id, rref), new_id)) in
+            applied_order.iter_mut().zip(live_ids).enumerate()
+        {
+            *mark = idx;
+            *dyn_id = new_id;
+            applied_dyn_rows.insert(new_id, *rref);
+        }
+        return;
+    }
+
+    let live_pos: BTreeMap<basis::DynamicRowId, usize> = live_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let active_rows = lp.active_dynamic_cut_rows();
+    det_clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(active_rows.len().saturating_add(applied_order.len())).unwrap_or(u64::MAX),
+    );
+    type CutRowKey<'a> = ((Option<i64>, Option<i64>), &'a [(problem::column::Id, i64)]);
+
+    let mut active_by_terms: BTreeMap<CutRowKey<'_>, Vec<usize>> = BTreeMap::new();
+    for (pos, row) in active_rows.iter().enumerate() {
+        active_by_terms
+            .entry((row.range.bounds(), row.terms))
+            .or_default()
+            .push(pos);
+    }
+    let mut used_active = vec![false; active_rows.len()];
+    let mut retained = Vec::with_capacity(applied_order.len().min(active_rows.len()));
+    let mut unmatched = Vec::new();
+
+    for &(_, dyn_id, rref) in applied_order.iter() {
+        if let Some(&pos) = live_pos.get(&dyn_id) {
+            if let Some(slot) = used_active.get_mut(pos) {
+                *slot = true;
+            }
+            retained.push((pos, dyn_id, rref));
+        } else {
+            unmatched.push(rref);
+        }
+    }
+
+    for rref in unmatched {
+        let Some(entry) = cut_pool.entry(rref) else {
+            continue;
+        };
+        let target_bounds = domain::Range::AtMost(entry.cut.upper()).bounds();
+        if let Some(positions) = active_by_terms.get(&(target_bounds, entry.cut.terms()))
+            && let Some(&pos) = positions
+                .iter()
+                .find(|&&idx| !used_active.get(idx).copied().unwrap_or(true))
+            && let Some(row) = active_rows.get(pos)
+        {
+            if let Some(slot) = used_active.get_mut(pos) {
+                *slot = true;
+            }
+            retained.push((pos, row.row_id, rref));
+        }
+    }
+
+    retained.sort_by_key(|&(pos, _, _)| pos);
+    applied_dyn_rows.clear();
+    for &(_, dyn_id, rref) in &retained {
+        applied_dyn_rows.insert(dyn_id, rref);
+    }
+    *applied_order = retained;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain, row_origin};
+
+    use crate::cuts::{cut, pool};
+    use crate::lp_bridge::{basis, session};
+    use crate::policy;
+
+    fn sample_cut(
+        prob_val: milp_core::space::validity::Validity,
+        terms: Vec<(milp_core::problem::column::Id, i64)>,
+        upper: i64,
+    ) -> cut::Cut {
+        let proof = cut::CutProof::combined(
+            prob_val,
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        );
+        cut::Cut::new(cut::SeparatorSlot::Mir, terms, upper, proof).expect("cut")
+    }
+
+    #[test]
+    fn lp_deactivation_parks_cuts_in_pool_and_never_evicts_applied_rows() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+
+        let c_interior = sample_cut(prob.validity(), vec![(x0, 1)], 1);
+        let c_tail = sample_cut(prob.validity(), vec![(x1, 1)], 1);
+        let ref_interior = cut_pool.insert(c_interior.clone()).expect("ins1").row_ref;
+        let ref_tail = cut_pool.insert(c_tail.clone()).expect("ins2").row_ref;
+
+        let mark0 = lp.dynamic_cut_mark();
+        let id0 = lp
+            .append_integer_row(
+                c_interior.terms(),
+                domain::Range::AtMost(c_interior.upper()),
+            )
+            .expect("app0");
+        let mark1 = lp.dynamic_cut_mark();
+        let id1 = lp
+            .append_integer_row(c_tail.terms(), domain::Range::AtMost(c_tail.upper()))
+            .expect("app1");
+
+        let mut applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef> =
+            BTreeMap::from([(id0, ref_interior), (id1, ref_tail)]);
+        let mut applied_order = vec![(mark0, id0, ref_interior), (mark1, id1, ref_tail)];
+        // Interior cut is stale (>= 4), active cut blocks tail? No, mark tail stale at 4 and
+        // keep interior at 0 first, then verify tail is deactivated at lp_age=4 yet parked in pool.
+        let mut slack_streaks: BTreeMap<row_origin::RowRef, u32> =
+            BTreeMap::from([(ref_interior, 0), (ref_tail, 4)]);
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let (deactivated, _) = super::deactivate_stale_cuts_and_age_pool(
+            &mip,
+            &mut lp,
+            &mut cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut slack_streaks,
+            &mut clk,
+        )
+        .expect("deactivate");
+        assert!(clk.spent_sub_ticks() > 0);
+        assert_eq!(deactivated, 1);
+        assert!(
+            cut_pool.entry(ref_tail).is_some(),
+            "deactivated cut must stay parked in pool"
+        );
+        assert!(cut_pool.entry(ref_interior).is_some());
+
+        // Interior stale cut (`streak = 10`) is deactivated while live `ref_tail` (`streak = 0`)
+        // remains active in `applied_dyn_rows`, parked cleanly in `cut_pool`, and is never evicted.
+        let id2 = lp
+            .append_integer_row(c_tail.terms(), domain::Range::AtMost(c_tail.upper()))
+            .expect("app2");
+        applied_dyn_rows.insert(id2, ref_tail);
+        applied_order.push((lp.dynamic_cut_mark(), id2, ref_tail));
+        slack_streaks.insert(ref_interior, 10);
+        slack_streaks.insert(ref_tail, 0);
+
+        let (deact_int, _) = super::deactivate_stale_cuts_and_age_pool(
+            &mip,
+            &mut lp,
+            &mut cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut slack_streaks,
+            &mut clk,
+        )
+        .expect("interior deactivate");
+        assert_eq!(deact_int, 1);
+        assert!(applied_dyn_rows.values().any(|&r| r == ref_tail));
+        assert!(
+            cut_pool.entry(ref_interior).is_some(),
+            "deactivated interior cut stays parked in pool"
+        );
+
+        for _ in 0..10 {
+            let _ = super::deactivate_stale_cuts_and_age_pool(
+                &mip,
+                &mut lp,
+                &mut cut_pool,
+                &mut applied_dyn_rows,
+                &mut applied_order,
+                &mut slack_streaks,
+                &mut clk,
+            )
+            .expect("age");
+            assert!(
+                cut_pool.entry(ref_tail).is_some(),
+                "CutPool entry in applied_dyn_rows must never be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn deactivate_stale_root_cuts_preserves_live_pool_entries_and_separates_ages() {
+        use std::sync::Arc;
+
+        use milp_core::space::{node, validity};
+
+        use crate::kernel::model;
+        use crate::lp_bridge::direct;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let tag = constraint::Tag::new(0);
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lowered = Arc::new(direct::lower_kernel_model(&km).unwrap());
+        let mip_policy = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+
+        let make_cut = |col: milp_core::problem::column::Id, upper: i64| {
+            let proof = cut::CutProof::combined(
+                validity::Validity::below(node::NodeId::new(0, 0)),
+                cut::CombinedProof::new(
+                    vec![(
+                        cut::RowPremise::problem(constraint::Id::new(0), domain::Side::Upper, 1, 1),
+                        1,
+                    )],
+                    Vec::new(),
+                    1,
+                    cut::RoundMode::Exact,
+                ),
+            );
+            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(col, 1)], upper, proof).expect("cut")
+        };
+
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+        let c0 = make_cut(x0, 1);
+        let c1 = make_cut(x1, 1);
+        let r0 = cut_pool.insert(c0.clone()).expect("s0").row_ref;
+        let r1 = cut_pool.insert(c1.clone()).expect("s1").row_ref;
+
+        let m0 = lp.dynamic_cut_mark();
+        let d0 = lp
+            .append_integer_row(c0.terms(), domain::Range::AtMost(c0.upper()))
+            .expect("d0");
+        lp.set_dynamic_cut_ref(d0, r0);
+        let m1 = lp.dynamic_cut_mark();
+        let d1 = lp
+            .append_integer_row(c1.terms(), domain::Range::AtMost(c1.upper()))
+            .expect("d1");
+        lp.set_dynamic_cut_ref(d1, r1);
+
+        let mut applied_dyn_rows: BTreeMap<basis::DynamicRowId, row_origin::RowRef> =
+            BTreeMap::new();
+        applied_dyn_rows.insert(d0, r0);
+        applied_dyn_rows.insert(d1, r1);
+        let mut applied_order = vec![(m0, d0, r0), (m1, d1, r1)];
+        let mut slack_streaks = BTreeMap::new();
+        slack_streaks.insert(r0, 3);
+        slack_streaks.insert(r1, 0);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        for _ in 0..10 {
+            let (deact, _) = super::deactivate_stale_cuts_and_age_pool(
+                &mip_policy,
+                &mut lp,
+                &mut cut_pool,
+                &mut applied_dyn_rows,
+                &mut applied_order,
+                &mut slack_streaks,
+                &mut clk,
+            )
+            .expect("age ok");
+            assert_eq!(deact, 0);
+            assert!(cut_pool.entry(r0).is_some());
+            assert!(cut_pool.entry(r1).is_some());
+        }
+
+        slack_streaks.insert(r1, 3);
+        let (deact_3, _) = super::deactivate_stale_cuts_and_age_pool(
+            &mip_policy,
+            &mut lp,
+            &mut cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut slack_streaks,
+            &mut clk,
+        )
+        .expect("streak 3 ok");
+        assert_eq!(deact_3, 0, "lp_age = 4 must retain streak-3 cut in LP");
+
+        slack_streaks.insert(r1, 4);
+        let (deact_4, _) = super::deactivate_stale_cuts_and_age_pool(
+            &mip_policy,
+            &mut lp,
+            &mut cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut slack_streaks,
+            &mut clk,
+        )
+        .expect("streak 4 ok");
+        assert_eq!(deact_4, 1);
+        assert_eq!(applied_dyn_rows.len(), 1);
+        assert!(cut_pool.entry(r1).is_some());
+
+        slack_streaks.insert(r0, 4);
+        let (deact_r0, _) = super::deactivate_stale_cuts_and_age_pool(
+            &mip_policy,
+            &mut lp,
+            &mut cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut slack_streaks,
+            &mut clk,
+        )
+        .expect("r0 streak 4 ok");
+        assert_eq!(deact_r0, 1);
+        assert!(applied_dyn_rows.is_empty());
+        assert!(cut_pool.entry(r1).is_some());
+    }
+
+    #[test]
+    fn resync_applied_order_retains_surviving_ids_on_length_mismatch() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().expect("x0");
+        let x1 = mb.add_binary().expect("x1");
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = mb.build().expect("prob");
+        let mip = policy::MipPolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, mip.lp_bridge).expect("lp");
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+
+        let c_global = sample_cut(prob.validity(), vec![(x0, 1)], 1);
+        let c_local = sample_cut(prob.validity(), vec![(x1, 1)], 1);
+        let r_local = cut_pool.insert(c_local.clone()).expect("ins").row_ref;
+
+        let _global_id = lp
+            .append_global_integer_row(c_global.terms(), domain::Range::AtMost(c_global.upper()))
+            .expect("global");
+        let mark_local = lp.dynamic_cut_mark();
+        let local_id = lp
+            .append_integer_row(c_local.terms(), domain::Range::AtMost(c_local.upper()))
+            .expect("local");
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let _ = lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .expect("solve");
+
+        // live_ids has length 2 (global + local), whereas applied_order has length 1 (local only).
+        let mut applied_dyn_rows = BTreeMap::from([(local_id, r_local)]);
+        let mut applied_order = vec![(mark_local, local_id, r_local)];
+
+        super::resync_applied_order_after_compaction(
+            &lp,
+            &cut_pool,
+            &mut applied_dyn_rows,
+            &mut applied_order,
+            &mut clk,
+        );
+        assert_eq!(applied_order.len(), 1);
+        assert_eq!(applied_dyn_rows.get(&local_id), Some(&r_local));
     }
 }

@@ -1,17 +1,22 @@
 //! Parallel barrier dispatch (`Execution::execute_epoch`) and canonical `WorkerId` collection.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use milp_core::{clock, exec};
 
-use crate::branch::{state, worker};
+use crate::branch::{pseudocost, state, worker};
 #[cfg(feature = "vipr")]
 use crate::cert;
+use crate::cuts::pool;
 use crate::heur;
-use crate::lp_bridge::{basis, direct};
+use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
 use crate::search::{commit, epoch, node_tasks};
+use crate::symmetry::propagate as sym_prop;
 
 /// Inputs bundling coordinator state to construct an [`node_tasks::EpochSharedView`].
 pub(crate) struct EpochViewInput<'a> {
@@ -32,6 +37,7 @@ pub(crate) struct BarrierRunner {
     execution: exec::Execution,
     solve_id: exec::SolveId,
     slots: Vec<Arc<Mutex<node_tasks::WorkerSlot>>>,
+    steering_rev: AtomicU64,
 }
 
 impl BarrierRunner {
@@ -64,7 +70,28 @@ impl BarrierRunner {
             execution,
             solve_id,
             slots,
+            steering_rev: AtomicU64::new(1),
         })
+    }
+
+    /// Replaces Worker 0's initial LP session and cut records so Worker 0 inherits
+    /// `primary_lp`'s live LU factorization directly on Node 0.
+    #[must_use]
+    pub(crate) fn with_initial_worker0_lp(
+        self,
+        lp: Box<session::LpSession>,
+        cuts: Vec<pool::WorkerCutRecord>,
+    ) -> Self {
+        if let Some(slot_arc) = self.slots.first() {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.state.relaxation.lp = *lp;
+            slot.state.on_lp_rebuilt();
+            slot.worker_cuts = cuts;
+        }
+
+        self
     }
 
     /// Re-initializes worker slots on a fresh formulation after a root restart.
@@ -90,8 +117,20 @@ impl BarrierRunner {
             fresh.push(Arc::new(Mutex::new(slot)));
         }
         self.slots = fresh;
+        self.steering_rev.store(1, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    /// Synchronizes worker node allocators for a `CleanFrontier` restart while preserving
+    /// worker LP sessions, warm bases, learned clauses, cuts, and heuristic state.
+    pub(crate) fn clean_frontier_epoch_sync(&self, epoch_gen: u32) {
+        for slot_arc in &self.slots {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.state.runtime.node_allocator.reset_epoch(epoch_gen, 1);
+        }
     }
 
     /// Returns active worker count (`>= 1`).
@@ -120,6 +159,72 @@ impl BarrierRunner {
         }
     }
 
+    /// Synchronizes a newly detected [`sym_prop::SymmetryPropagator`] into every worker slot.
+    pub(crate) fn sync_symmetry(&self, sym: Option<&Arc<sym_prop::SymmetryPropagator>>) {
+        for slot_arc in &self.slots {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.state.sync_symmetry(sym);
+        }
+    }
+
+    /// Deterministically collects worker-local steering deltas in canonical `WorkerId` order,
+    /// merges them into `steering`, and broadcasts the normalized table back to worker slots
+    /// only when another worker contributed or a slot has not synced yet.
+    pub(crate) fn sync_steering(&self, steering: &mut pseudocost::SteeringTable) {
+        if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
+            let mut slot = sole_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delta = slot.state.take_steering_delta();
+            let changed = !delta.is_empty();
+            if changed {
+                steering.merge_delta(&delta);
+            }
+            let rev = if changed {
+                self.steering_rev
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1)
+            } else {
+                self.steering_rev.load(Ordering::Relaxed)
+            };
+            if slot.synced_steering_rev == 0 {
+                slot.state.sync_steering(steering);
+            }
+            slot.synced_steering_rev = rev;
+            return;
+        }
+
+        let mut any_changed = false;
+        for slot_arc in &self.slots {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delta = slot.state.take_steering_delta();
+            if !delta.is_empty() {
+                steering.merge_delta(&delta);
+                any_changed = true;
+            }
+        }
+        let target_rev = if any_changed {
+            self.steering_rev
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1)
+        } else {
+            self.steering_rev.load(Ordering::Relaxed)
+        };
+        for slot_arc in &self.slots {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.synced_steering_rev != target_rev {
+                slot.state.sync_steering(steering);
+                slot.synced_steering_rev = target_rev;
+            }
+        }
+    }
+
     /// Constructs the shared immutable [`node_tasks::EpochSharedView`] for one planned epoch.
     pub(crate) fn build_epoch_view(
         &self,
@@ -143,38 +248,68 @@ impl BarrierRunner {
             None
         };
 
+        let (shared_pool, shared_clauses, shared_pseudocosts) =
+            if let Some(sole_arc) = self.slots.first().filter(|_| self.slots.len() == 1) {
+                let (sole_id, synced_pool_rev, synced_clauses_rev, synced_ps_rev) = {
+                    let slot = sole_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        slot.worker_id,
+                        slot.synced_local_pool_rev,
+                        slot.synced_clauses_rev,
+                        slot.synced_pseudocost_rev,
+                    )
+                };
+                let pool_caught_up = synced_pool_rev == input.coord.pool_rev
+                    || input.coord.pool_last_writer == Some((sole_id, synced_pool_rev));
+                let clauses_caught_up = synced_clauses_rev == input.coord.clauses_rev
+                    || input.coord.clauses_last_writer == Some((sole_id, synced_clauses_rev));
+                let ps_caught_up = synced_ps_rev == input.coord.pseudocost_rev
+                    || input.coord.pseudocost_last_writer == Some((sole_id, synced_ps_rev));
+
+                (
+                    (!pool_caught_up).then(|| Arc::clone(&input.coord.cut_pool)),
+                    (!clauses_caught_up).then(|| Arc::clone(&input.coord.conflict_store)),
+                    (!ps_caught_up).then(|| Arc::clone(&input.coord.pseudocost_table)),
+                )
+            } else {
+                (
+                    Some(Arc::clone(&input.coord.cut_pool)),
+                    Some(Arc::clone(&input.coord.conflict_store)),
+                    Some(Arc::clone(&input.coord.pseudocost_table)),
+                )
+            };
+
         Ok(Arc::new(node_tasks::EpochSharedView {
             ctx: Arc::clone(input.ctx),
             mip_policy: *input.mip_policy,
-            shared_pool: Arc::clone(&input.coord.cut_pool),
+            shared_pool,
             pool_rev: input.coord.pool_rev,
-            shared_clauses: Arc::clone(&input.coord.conflict_store),
+            pool_last_writer: input.coord.pool_last_writer,
+            shared_clauses,
             clauses_rev: input.coord.clauses_rev,
-            shared_pseudocosts: Arc::clone(&input.coord.pseudocost_table),
+            clauses_last_writer: input.coord.clauses_last_writer,
+            shared_pseudocosts,
             pseudocost_rev: input.coord.pseudocost_rev,
-            global_fixings: Arc::new(
-                input
-                    .coord
-                    .global_fixings
-                    .active_slice(input.ctx.objective.active_level, None),
-            ),
+            pseudocost_last_writer: input.coord.pseudocost_last_writer,
+            global_fixings: input
+                .coord
+                .active_global_fixings_slice(input.ctx.objective.active_level),
             incumbent_bound: input
                 .coord
                 .incumbent
                 .as_ref()
                 .map(|i| i.point.objective.clone()),
-            incumbent_kernel_cand: input.coord.incumbent_kernel_cand.clone(),
+            incumbent_kernel_pool: Arc::new(input.coord.incumbent_kernel_pool.clone()),
             incumbent_rev: input.coord.incumbent_rev,
             incumbent_rank: None,
             held_limits: Arc::new(input.coord.held_limits.clone()),
             heur_ledger: Arc::new(*input.heur_ledger),
             heur_ledger_rev: input.coord.heur_ledger_rev,
             topology,
-            root_primals: input
-                .coord
-                .last_primals
-                .as_ref()
-                .map(|v| Arc::new(v.clone())),
+            root_primals: input.coord.last_primals.clone(),
+            frac_snapshot: input.coord.last_frac_snapshot.clone(),
             nodes_explored: input.metrics.nodes_processed(),
             epoch_index: input.coord.epoch_index,
             metrics: input.metrics.clone(),
@@ -261,5 +396,159 @@ impl BarrierRunner {
         sorted.sort_by_key(|r| r.worker_id);
 
         Ok(sorted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain, exec};
+
+    use crate::branch::state;
+    use crate::lp_bridge::direct;
+    use crate::policy;
+    use crate::search::barrier;
+    use crate::symmetry;
+
+    #[test]
+    fn barrier_runner_syncs_symmetry_into_existing_workers() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap());
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap());
+
+        let runner = barrier::BarrierRunner::new_with_lowered(
+            execution,
+            exec::SolveId::new(1),
+            &ctx,
+            lowered,
+            None,
+            &mip,
+            0,
+        )
+        .unwrap();
+        for slot_arc in &runner.slots {
+            let slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(slot.state.relaxation.sym_prop.is_none());
+        }
+
+        let mut sym_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let sym_det = symmetry::detect_symmetries(
+            &prob,
+            mip.symmetry,
+            symmetry::graph::DetectionContext::default(),
+            None,
+            &mut sym_clk,
+        )
+        .unwrap();
+        assert!(!sym_det.propagator.is_empty());
+        let sym_arc = Arc::new(sym_det.propagator);
+        runner.sync_symmetry(Some(&sym_arc));
+
+        for slot_arc in &runner.slots {
+            let slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(slot.state.relaxation.sym_prop.is_some());
+        }
+    }
+
+    #[test]
+    fn with_initial_worker0_lp_preserves_live_factorization_and_cut_records() {
+        use crate::cuts::{cut, pool};
+        use crate::lp_bridge::session;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).unwrap());
+
+        let mut primary_lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip.lp_bridge);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut cpool = pool::CutPool::with_capacity(16);
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        );
+        let root_cut =
+            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 1), (x1, 1)], 2, proof).unwrap();
+        let sref = cpool.insert(root_cut.clone()).unwrap();
+        let _ = primary_lp
+            .append_global_integer_row(root_cut.terms(), domain::Range::AtMost(root_cut.upper()))
+            .unwrap();
+        let _ = primary_lp
+            .solve(
+                session::LpRequest::from_policy(&mip.lp_bridge),
+                None,
+                &mut clk,
+            )
+            .unwrap();
+        assert!(primary_lp.tableau(&prob).is_some());
+
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).unwrap());
+        let runner = barrier::BarrierRunner::new_with_lowered(
+            execution,
+            exec::SolveId::new(1),
+            &ctx,
+            lowered,
+            None,
+            &mip,
+            0,
+        )
+        .unwrap()
+        .with_initial_worker0_lp(
+            Box::new(primary_lp),
+            vec![pool::WorkerCutRecord::active(sref)],
+        );
+
+        let mut slot0 = runner
+            .slots
+            .first()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(slot0.state.relaxation.lp.tableau(&prob).is_some());
+        assert_eq!(slot0.worker_cuts, vec![pool::WorkerCutRecord::active(sref)]);
+        assert_eq!(slot0.state.relaxation.lp.dynamic_cut_count(), 1);
     }
 }

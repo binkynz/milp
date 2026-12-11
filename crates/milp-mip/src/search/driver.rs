@@ -12,6 +12,9 @@ pub(crate) fn run_solve_driver(
     observer: &mut dyn search::SearchObserver,
 ) -> Result<search::SolveOutcome, search::SearchError> {
     request.policy.validate()?;
+    for (_, level_pol) in &request.level_overrides {
+        level_pol.validate()?;
+    }
 
     let sanitized_starts: Vec<Vec<number::Rational>> = request
         .initial_starts
@@ -25,9 +28,10 @@ pub(crate) fn run_solve_driver(
         })
         .collect();
 
-    levels::solve_all_levels(
+    levels::solve_all_levels_with_overrides(
         request.problem,
         request.policy,
+        &request.level_overrides,
         &request.execution,
         &sanitized_starts,
         request.cancel,

@@ -653,6 +653,36 @@ impl RowMath {
         col_lower: i64,
         a: i64,
     ) -> Option<TightenStep> {
+        let m_slack = match (cur_lower, cur_upper) {
+            (None, Some(_)) if span.open_most == 0 => {
+                if a > 0 {
+                    span.most.checked_sub(i128::from(a))?
+                } else {
+                    span.most.checked_add(i128::from(a))?
+                }
+            }
+            (Some(_), None) if span.open_least == 0 => {
+                if a < 0 {
+                    span.least.checked_sub(i128::from(a))?
+                } else {
+                    span.least.checked_add(i128::from(a))?
+                }
+            }
+            _ => return None,
+        };
+
+        Self::try_step_unit_span_tighten_with_slack((cur_lower, cur_upper), m_slack, col_lower, a)
+    }
+
+    /// Applies Savelsbergh's coefficient tightening identity given precomputed residual slack
+    /// `m_slack` (excluding the target term's active endpoint contribution).
+    #[must_use]
+    pub fn try_step_unit_span_tighten_with_slack(
+        (cur_lower, cur_upper): (Option<i128>, Option<i128>),
+        m_slack: i128,
+        col_lower: i64,
+        a: i64,
+    ) -> Option<TightenStep> {
         if a == 0 {
             return None;
         }
@@ -664,13 +694,7 @@ impl RowMath {
         let lp1 = l.checked_add(1)?;
 
         match (cur_lower, cur_upper) {
-            (None, Some(u)) if span.open_most == 0 => {
-                // Maximum residual activity when x takes its tight (least-contributing) value:
-                let m_slack = if a > 0 {
-                    span.most.checked_sub(i128::from(a))?
-                } else {
-                    span.most.checked_add(i128::from(a))?
-                };
+            (None, Some(u)) => {
                 if m_slack >= u {
                     return None;
                 }
@@ -702,12 +726,7 @@ impl RowMath {
                     next_upper: Some(new_u),
                 })
             }
-            (Some(lo), None) if span.open_least == 0 => {
-                let m_slack = if a < 0 {
-                    span.least.checked_sub(i128::from(a))?
-                } else {
-                    span.least.checked_add(i128::from(a))?
-                };
+            (Some(lo), None) => {
                 if m_slack <= lo {
                     return None;
                 }
@@ -768,6 +787,41 @@ fn clamp_implied_endpoint(
 pub fn side_fits(value: i128) -> bool {
     i64::try_from(value)
         .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
+}
+
+/// Deterministic integer square root `floor(sqrt(n))`.
+#[must_use]
+pub(crate) fn integer_sqrt(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut lo = 1_u64;
+    let mut hi = n.min(1_u64 << 32);
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) / 2);
+        if mid.saturating_mul(mid) <= n {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+
+    lo
+}
+
+/// Sublinear nonzeros work-scaling anchor shared between presolve rounds and probing budgets.
+#[must_use]
+pub(crate) fn effective_presolve_nnz(live_nnz: usize) -> u64 {
+    const SATURATION_NNZ: u64 = 24_576;
+    const SUBLINEAR_SLOPE: u64 = 64;
+
+    let nnz = u64::try_from(live_nnz.max(1)).unwrap_or(1);
+    if nnz <= SATURATION_NNZ {
+        return nnz;
+    }
+    let tail = integer_sqrt(nnz).saturating_sub(integer_sqrt(SATURATION_NNZ));
+
+    SATURATION_NNZ.saturating_add(tail.saturating_mul(SUBLINEAR_SLOPE))
 }
 
 #[cfg(test)]
