@@ -262,3 +262,102 @@ fn lex_working_clone_presolve_transitions_disconnected_components_and_level_over
     assert_eq!(opt.get(y1).unwrap(), &exact::Rational::from(4));
     assert_eq!(opt.get(y2).unwrap(), &exact::Rational::ZERO);
 }
+
+#[test]
+fn per_level_overrides_enforce_work_node_and_unsettled_policies_strictly_per_level() {
+    let mut m = model::Model::new();
+    let x0 = m.bin_var().unwrap();
+    let mut clique = Vec::with_capacity(8);
+    for _ in 0..8 {
+        clique.push(m.bin_var().unwrap());
+    }
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            let u = clique.get(i).copied().unwrap();
+            let v = clique.get(j).copied().unwrap();
+            m.constrain((u + v).le(1)).unwrap();
+        }
+    }
+    let y2 = m.bin_var().unwrap();
+
+    let l0 = m.minimize(x0).unwrap();
+    let l1_expr: model::LinearExpr = clique
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, -10_i64 - i64::try_from(i).unwrap()))
+        .collect();
+    let l1 = m
+        .add_level(model::Sense::Minimize, l1_expr, model::HoldRule::Exact)
+        .unwrap();
+    let l2 = m
+        .add_level(model::Sense::Minimize, y2, model::HoldRule::Exact)
+        .unwrap();
+
+    let built = m.build().unwrap();
+
+    // Level 0 uses DropHold + generous work, while Level 1 uses SearchOnly + 1 node + Stop.
+    // Level 0's DropHold must NOT leak into Level 1: Level 1 must stop before Level 2.
+    let opts_stop = options::Options::new()
+        .with_effort(options::Effort::Minimal)
+        .with_level_override(
+            l0,
+            options::LevelOptions::new()
+                .with_effort(options::Effort::Minimal)
+                .with_budget(options::Budget::Work(milp::work_units!(100_000)))
+                .with_unsettled(options::UnsettledPolicy::DropHold),
+        )
+        .with_level_override(
+            l1,
+            options::LevelOptions::new()
+                .with_effort(options::Effort::Minimal)
+                .with_budget(options::Budget::Nodes(NonZeroU64::new(1).unwrap()))
+                .with_unsettled(options::UnsettledPolicy::Stop),
+        )
+        .with_level_override(
+            l2,
+            options::LevelOptions::new().with_effort(options::Effort::Minimal),
+        );
+
+    let out_stop = built.solve(&opts_stop).unwrap();
+    support::assert_outcome_valid("per_lvl_stop", &built, &out_stop);
+    assert!(!out_stop.is_optimal());
+    assert_eq!(out_stop.levels().len(), 2);
+    assert_eq!(
+        out_stop.levels().first().unwrap().status,
+        outcome::LevelStatus::Optimal
+    );
+    assert_ne!(
+        out_stop.levels().get(1).unwrap().status,
+        outcome::LevelStatus::Optimal
+    );
+
+    // Switching only Level 1 to DropHold + 1 work unit advances to Level 2 without dropping Level 0's hold.
+    let opts_drop = options::Options::new()
+        .with_effort(options::Effort::Minimal)
+        .with_level_override(
+            l0,
+            options::LevelOptions::new()
+                .with_effort(options::Effort::Minimal)
+                .with_budget(options::Budget::Work(milp::work_units!(100_000))),
+        )
+        .with_level_override(
+            l1,
+            options::LevelOptions::new()
+                .with_effort(options::Effort::Minimal)
+                .with_budget(options::Budget::Work(milp::work_units!(1)))
+                .with_unsettled(options::UnsettledPolicy::DropHold),
+        )
+        .with_level_override(
+            l2,
+            options::LevelOptions::new().with_effort(options::Effort::Minimal),
+        );
+
+    let out_drop = built.solve(&opts_drop).unwrap();
+    support::assert_outcome_valid("per_lvl_drop", &built, &out_drop);
+    assert!(!out_drop.is_optimal());
+    assert_eq!(out_drop.levels().len(), 3);
+    assert_eq!(
+        out_drop.levels().get(1).unwrap().hold,
+        outcome::LevelHold::DroppedUnsettled
+    );
+}

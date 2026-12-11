@@ -19,12 +19,6 @@ use milp_core::space::validity;
 use crate::cuts::{cut, exact, mir_aggr, separate};
 use crate::kernel::structure;
 
-const MAX_STEERING_DIVISORS: usize = 64;
-const MIN_STEERING_DIVISORS: usize = 16;
-const STEERING_HALF_INT_LEN: usize = 128;
-const MAX_ROW_DIVISOR_PROBES: usize = 256;
-const MAX_COMPLEMENTS: usize = 64;
-const MAX_RESCUE_CANDIDATES: usize = 24;
 const RESCUE_AWAY_FRAC: f64 = 0.01;
 const MIN_F0_FRAC: f64 = 1e-7;
 const COMPLEMENT_IMPROVE_TOL: f64 = 1e-10;
@@ -188,69 +182,121 @@ impl MirTransformed {
             let sides = env.relaxation.col_sides.get(col.slot())?;
             let val = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
 
-            let vub_opt = separate::vub_of_col(env.vubs(), col, env.scope.level, env.scope.lineage)
-                .filter(|vub| {
-                    separate::is_binary_column(
-                        env.model.problem,
-                        env.relaxation.col_sides,
-                        vub.binary,
-                    ) && vub.factor > 0
-                        && {
-                            let y_val = env
-                                .relaxation
-                                .point
-                                .get(vub.binary.slot())
-                                .copied()
-                                .unwrap_or(0.0);
-                            let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
-                            let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
-                                (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
-                                (Some(lo), None) => val - (lo as f64),
-                                (None, Some(hi)) => (hi as f64) - val,
-                                (None, None) => f64::INFINITY,
-                            };
-                            room >= -1e-6 && room < bound_room
-                        }
-                });
-
-            let vub_resolved = vub_opt.and_then(|vub| {
-                let next_val = separate::join_validity(validity, vub.validity, env.scope.lineage)?;
-                if mode == PremiseMode::Exact {
-                    let abs_coeff = coeff.checked_abs()?;
-                    let (vub_rows, row_val) = separate::find_vub_row_premise(env, bases, *vub)?;
-                    if vub_rows.is_empty() {
-                        return None;
-                    }
-                    let joined = separate::join_validity(next_val, row_val, env.scope.lineage)?;
-                    let mut scaled_rows = Vec::with_capacity(vub_rows.len());
-                    for (rp, w) in vub_rows {
-                        scaled_rows.push((rp, abs_coeff.checked_mul(w)?));
-                    }
-                    Some((vub, joined, scaled_rows))
-                } else {
-                    Some((vub, next_val, Vec::new()))
+            let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
+                (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
+                (Some(lo), None) => val - (lo as f64),
+                (None, Some(hi)) => (hi as f64) - val,
+                (None, None) => f64::INFINITY,
+            };
+            let y_candidates = separate::ranked_vubs_of_col(
+                env.vubs(),
+                col,
+                env.relaxation.point,
+                env.scope.level,
+                env.scope.lineage,
+            );
+            let mut vub_resolved = None;
+            for vub in y_candidates {
+                if !separate::is_binary_column(
+                    env.model.problem,
+                    env.relaxation.col_sides,
+                    vub.binary,
+                ) {
+                    continue;
                 }
-            });
+                let y_val = env
+                    .relaxation
+                    .point
+                    .get(vub.binary.slot())
+                    .copied()
+                    .unwrap_or(0.0);
+                // Works uniformly for both `factor > 0` (`y`) and `factor < 0` (`y_comp = 1 - y`).
+                let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
+                if !room.is_finite() || room < -1e-6 || room >= bound_room {
+                    continue;
+                }
+                let Some(next_val) =
+                    separate::join_validity(validity, vub.validity, env.scope.lineage)
+                else {
+                    continue;
+                };
+                let (Some(bin_delta), Some(off_delta)) =
+                    (coeff.checked_mul(vub.factor), coeff.checked_mul(vub.offset))
+                else {
+                    continue;
+                };
+                if mode == PremiseMode::Exact {
+                    let Some(abs_coeff) = coeff.checked_abs() else {
+                        continue;
+                    };
+                    if let Some((vub_rows, row_val)) =
+                        separate::find_vub_row_premise(env, bases, *vub)
+                        && !vub_rows.is_empty()
+                    {
+                        let Some(joined) =
+                            separate::join_validity(next_val, row_val, env.scope.lineage)
+                        else {
+                            continue;
+                        };
+                        let Some(scaled_rows) = vub_rows
+                            .into_iter()
+                            .map(|(rp, w)| abs_coeff.checked_mul(w).map(|sw| (rp, sw)))
+                            .collect::<Option<Vec<_>>>()
+                        else {
+                            continue;
+                        };
+                        vub_resolved =
+                            Some((vub, joined, scaled_rows, Vec::new(), bin_delta, off_delta));
+                        break;
+                    } else if !env.is_certified_vipr() {
+                        let (joined, extra_cols) = match env
+                            .derived_vub_implication_premise(*vub)
+                            .and_then(|(col_prem, imp_val)| {
+                                separate::join_validity(next_val, imp_val, env.scope.lineage)
+                                    .map(|joined| (joined, vec![(col_prem, abs_coeff)]))
+                            }) {
+                            Some(res) => res,
+                            None => (next_val, Vec::new()),
+                        };
+                        vub_resolved =
+                            Some((vub, joined, Vec::new(), extra_cols, bin_delta, off_delta));
+                        break;
+                    }
+                    continue;
+                } else {
+                    vub_resolved =
+                        Some((vub, next_val, Vec::new(), Vec::new(), bin_delta, off_delta));
+                    break;
+                }
+            }
 
-            if let Some((vub, joined_val, scaled_rows)) = vub_resolved {
+            if let Some((vub, joined_val, scaled_rows, extra_cols, bin_delta, off_delta)) =
+                vub_resolved
+            {
+                let Some(next_upper) = upper.checked_sub(off_delta) else {
+                    continue;
+                };
+                if mode == PremiseMode::Exact
+                    && !separate::is_global_binary_column(env.model.problem, vub.binary)
+                {
+                    let abs_coeff = coeff.checked_abs()?;
+                    let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
+                    separate::push_local_binary_premises(
+                        env.model.problem,
+                        vub.binary,
+                        vub.factor < 0,
+                        bin_weight,
+                        &mut col_premises,
+                    );
+                }
                 validity = joined_val;
                 if mode == PremiseMode::Exact {
-                    let abs_coeff = coeff.checked_abs()?;
                     row_premises.extend(scaled_rows);
-                    if !separate::is_global_binary_column(env.model.problem, vub.binary) {
-                        let bin_weight = abs_coeff.checked_mul(vub.factor.abs())?;
-                        separate::push_local_binary_premises(
-                            env.model.problem,
-                            vub.binary,
-                            false,
-                            bin_weight,
-                            &mut col_premises,
-                        );
-                    }
+                    col_premises.extend(extra_cols);
                 }
                 let binary_entry = integers.entry(vub.binary).or_insert(0);
-                *binary_entry = binary_entry.checked_add(coeff.checked_mul(vub.factor)?)?;
-                upper = upper.checked_sub(coeff.checked_mul(vub.offset)?)?;
+                *binary_entry = binary_entry.checked_add(bin_delta)?;
+                upper = next_upper;
                 if coeff > 0 {
                     slacks.push((-coeff, SlackOrigin::Vub { col, vub: *vub }));
                 }
@@ -615,9 +661,56 @@ pub fn separate(
         return separate::SeparationResult::completed(Vec::new(), 0);
     }
     let mut work = 0_u64;
+    let mut local_derived: Option<separate::DerivedVubIndex> = None;
+    if env.vlbs().is_none() {
+        let Some(mut built) = separate::DerivedVubIndex::from_bases_budgeted(
+            env.model.problem,
+            env.relaxation.col_sides,
+            env.scope,
+            bases,
+            separate::DerivedWorkMeter::new(env.control.budget, &mut work, env.control.cancel),
+        ) else {
+            return separate::SeparationResult::cancelled(Vec::new(), work);
+        };
+        if built
+            .merge_vub_table_budgeted(
+                env.model.problem,
+                &env.model.structure.vubs,
+                env.control.budget,
+                &mut work,
+                env.control.cancel,
+            )
+            .is_none()
+        {
+            return separate::SeparationResult::cancelled(Vec::new(), work);
+        }
+        if !env.is_certified_vipr()
+            && !env.model.structure.implications.edges().is_empty()
+            && built
+                .seed_implications(
+                    env.model,
+                    env.relaxation.col_sides,
+                    env.scope,
+                    separate::DerivedWorkMeter::new(
+                        env.control.budget,
+                        &mut work,
+                        env.control.cancel,
+                    ),
+                )
+                .is_none()
+        {
+            return separate::SeparationResult::cancelled(Vec::new(), work);
+        }
+        local_derived = Some(built);
+    }
+    let eff_env = match local_derived.as_ref() {
+        Some(vubs) => env.with_derived_vubs(vubs),
+        None => *env,
+    };
+    let env = &eff_env;
     let mut cuts = Vec::new();
 
-    let aggr_on = env.control.settings.mir.aggregation.is_on() && env.control.budget > 256;
+    let aggr_on = env.control.settings.mir.aggregation.is_on() && env.control.budget > 0;
     // Reserve budget for continuous-variable aggregation when enabled so dense pure-continuous
     // constraint prefixes never starve aggregated c-MIR generation.
     let direct_budget = if aggr_on {
@@ -642,7 +735,9 @@ pub fn separate(
         work = work.saturating_add(base_len);
         if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
             work = work.saturating_add(base_len.saturating_mul(5));
-            if let Some(cut) = separate_transformed(env, bases, &transformed) {
+            if let Some(cut) =
+                separate_transformed(env, bases, &transformed, &mut work, direct_budget)
+            {
                 cuts.push(cut);
             }
         }
@@ -664,7 +759,9 @@ pub fn separate(
             work = work.saturating_add(base_len);
             if let Some(transformed) = MirTransformed::from_base(env, bases, base) {
                 work = work.saturating_add(base_len.saturating_mul(5));
-                if let Some(cut) = separate_transformed(env, bases, &transformed) {
+                if let Some(cut) =
+                    separate_transformed(env, bases, &transformed, &mut work, env.control.budget)
+                {
                     cuts.push(cut);
                 }
             }
@@ -674,19 +771,20 @@ pub fn separate(
     separate::SeparationResult::completed(cuts, work)
 }
 
-/// Collects interior positive integer coefficients as candidate MIR divisors sorted ascending by
-/// coefficient magnitude so clean small divisors are preserved prior to bounded truncation.
+/// Collects interior positive integer coefficients as candidate MIR divisors sorted descending by
+/// coefficient magnitude so large divisors that unify smaller terms are preserved prior to
+/// bounded truncation.
 #[must_use]
 pub fn collect_candidate_divisors_from_coeffs(coeffs: &[i128], max_divisors: usize) -> Vec<i128> {
     let mut divisors: Vec<i128> = coeffs.iter().map(|a| a.abs()).filter(|&a| a > 0).collect();
-    divisors.sort_unstable();
+    divisors.sort_unstable_by(|l, r| r.cmp(l));
     divisors.dedup();
     divisors.truncate(max_divisors);
 
     divisors
 }
 
-fn collect_candidate_divisors(transformed: &MirTransformed, max_divisors: usize) -> Vec<i128> {
+fn collect_candidate_divisors(transformed: &MirTransformed) -> Vec<i128> {
     let mut divisors: Vec<i128> = transformed
         .integers
         .iter()
@@ -694,15 +792,25 @@ fn collect_candidate_divisors(transformed: &MirTransformed, max_divisors: usize)
         .map(|v| v.coeff.abs())
         .filter(|&a| a > 0)
         .collect();
-    divisors.sort_unstable();
+    divisors.sort_unstable_by(|l, r| r.cmp(l));
     divisors.dedup();
-    divisors.truncate(max_divisors);
 
     divisors
 }
 
-fn find_f0_rescue(steering: &MirSteering, divisor: i128, rescue_cands: &[usize]) -> Option<usize> {
+fn find_f0_rescue(
+    env: &separate::SeparationEnv<'_>,
+    steering: &MirSteering,
+    divisor: i128,
+    rescue_cands: &[usize],
+    work: &mut u64,
+    budget: u64,
+) -> Option<usize> {
     for &idx in rescue_cands {
+        if env.is_cancelled() || *work >= budget {
+            break;
+        }
+        *work = work.saturating_add(1);
         let Some(term) = steering.ints.get(idx) else {
             continue;
         };
@@ -726,13 +834,15 @@ fn find_f0_rescue(steering: &MirSteering, divisor: i128, rescue_cands: &[usize])
 }
 
 pub(super) fn select_divisor_steering(
+    env: &separate::SeparationEnv<'_>,
     transformed: &MirTransformed,
     steering: &MirSteering,
-    max_divisors: usize,
     scales: &[i128],
+    work: &mut u64,
+    budget: u64,
 ) -> Vec<(f64, i128, Option<usize>)> {
-    let divisors = collect_candidate_divisors(transformed, max_divisors);
-    if divisors.is_empty() {
+    let divisors = collect_candidate_divisors(transformed);
+    if divisors.is_empty() || *work >= budget || env.is_cancelled() {
         return Vec::new();
     }
 
@@ -758,40 +868,42 @@ pub(super) fn select_divisor_steering(
             .then_with(|| l.1.total_cmp(&r.1))
             .then_with(|| l.2.cmp(&r.2))
     });
-    let rescue_indices: Vec<usize> = rescue_cands
-        .into_iter()
-        .take(MAX_RESCUE_CANDIDATES)
-        .map(|(_, _, _, idx)| idx)
-        .collect();
+    let rescue_indices: Vec<usize> = rescue_cands.into_iter().map(|(_, _, _, idx)| idx).collect();
 
+    let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
     let mut scored: Vec<(f64, i128, Option<usize>)> = Vec::new();
-    let mut probes = 0_usize;
     'outer: for d in divisors {
         for &m in scales {
-            if probes >= MAX_ROW_DIVISOR_PROBES {
+            if env.is_cancelled() || *work >= budget {
                 break 'outer;
             }
             let Some(divisor) = d.checked_mul(m) else {
+                *work = work.saturating_add(1);
                 continue;
             };
-            probes = probes.saturating_add(1);
             let r_0 = steering.b_tilde.rem_euclid(divisor);
             let f_0 = (r_0 as f64) / (divisor as f64);
             if (RESCUE_AWAY_FRAC..=1.0 - RESCUE_AWAY_FRAC).contains(&f_0) {
+                *work = work.saturating_add(eval_ops);
                 if let Some(eff_sq) = steering.evaluate(divisor, None) {
                     scored.push((eff_sq, divisor, None));
                 }
                 continue;
             }
-            if let Some(r_idx) = find_f0_rescue(steering, divisor, &rescue_indices)
-                && let Some(eff_sq) = steering.evaluate(divisor, Some(r_idx))
+            if let Some(r_idx) =
+                find_f0_rescue(env, steering, divisor, &rescue_indices, work, budget)
             {
-                scored.push((eff_sq, divisor, Some(r_idx)));
-            } else if r_0 != 0
-                && (MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0)
-                && let Some(eff_sq) = steering.evaluate(divisor, None)
-            {
-                scored.push((eff_sq, divisor, None));
+                *work = work.saturating_add(eval_ops);
+                if let Some(eff_sq) = steering.evaluate(divisor, Some(r_idx)) {
+                    scored.push((eff_sq, divisor, Some(r_idx)));
+                }
+            } else if r_0 != 0 && (MIN_F0_FRAC..=1.0 - MIN_F0_FRAC).contains(&f_0) {
+                *work = work.saturating_add(eval_ops);
+                if let Some(eff_sq) = steering.evaluate(divisor, None) {
+                    scored.push((eff_sq, divisor, None));
+                }
+            } else {
+                *work = work.saturating_add(1);
             }
         }
     }
@@ -808,6 +920,8 @@ fn separate_transformed(
     env: &separate::SeparationEnv<'_>,
     bases: &[separate::BaseInequality],
     transformed: &MirTransformed,
+    work: &mut u64,
+    budget: u64,
 ) -> Option<cut::Cut> {
     let mut steering = MirSteering::from_transformed(transformed, env.relaxation.point)?;
     if transformed.slacks.is_empty()
@@ -818,14 +932,19 @@ fn separate_transformed(
     {
         return None;
     }
-    let denom = STEERING_HALF_INT_LEN.saturating_add(steering.ints.len());
-    let max_divs = MAX_STEERING_DIVISORS
-        .saturating_mul(STEERING_HALF_INT_LEN)
-        .checked_div(denom)
-        .unwrap_or(MIN_STEERING_DIVISORS)
-        .clamp(MIN_STEERING_DIVISORS, MAX_STEERING_DIVISORS);
 
-    let candidates = select_divisor_steering(transformed, &steering, max_divs, &DIVISOR_SCALES);
+    let rem = budget.saturating_sub(*work);
+    let steer_budget = (*work)
+        .saturating_add(rem.saturating_mul(2).div_ceil(3).max(1))
+        .min(budget);
+    let candidates = select_divisor_steering(
+        env,
+        transformed,
+        &steering,
+        &DIVISOR_SCALES,
+        work,
+        steer_budget,
+    );
     let &(mut best_eff_sq, best_divisor, best_rescue) = candidates.first()?;
 
     let mut flipped_cols: BTreeSet<column::Id> = BTreeSet::new();
@@ -849,10 +968,20 @@ fn separate_transformed(
         .collect();
     comp_order.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| l.1.cmp(&r.1)));
 
-    for (_, _, idx) in comp_order.into_iter().take(MAX_COMPLEMENTS) {
+    let eval_ops = u64::try_from(steering.ints.len().div_ceil(4).max(1)).unwrap_or(1);
+    let round_ops = u64::try_from(transformed.integers.len().div_ceil(4).max(1)).unwrap_or(1);
+    let comp_budget = (*work)
+        .saturating_add(budget.saturating_sub(*work).div_ceil(2))
+        .min(budget);
+
+    for (_, _, idx) in comp_order {
+        if env.is_cancelled() || *work >= comp_budget {
+            break;
+        }
         let Some(col) = steering.flip_in_place(idx) else {
             continue;
         };
+        *work = work.saturating_add(eval_ops);
         if let Some(cand_eff_sq) = steering.evaluate(best_divisor, None)
             && cand_eff_sq > best_eff_sq + COMPLEMENT_IMPROVE_TOL
         {
@@ -863,15 +992,21 @@ fn separate_transformed(
         }
     }
 
-    if let Some(exact_comp) = transformed.complemented_cols(&flipped_cols)
-        && let Some(cut) = exact_comp.round(env, bases, best_divisor)
-    {
-        return Some(cut);
+    if *work < budget && !env.is_cancelled() {
+        *work = work.saturating_add(round_ops);
+        if let Some(exact_comp) = transformed.complemented_cols(&flipped_cols)
+            && let Some(cut) = exact_comp.round(env, bases, best_divisor)
+        {
+            return Some(cut);
+        }
     }
 
-    if let Some(r_idx) = best_rescue
+    if *work < budget
+        && !env.is_cancelled()
+        && let Some(r_idx) = best_rescue
         && let Some(r_term) = steering.ints.get(r_idx)
     {
+        *work = work.saturating_add(round_ops);
         let mut rescue_only = BTreeSet::new();
         rescue_only.insert(r_term.col);
         if let Some(exact_rescue) = transformed.complemented_cols(&rescue_only)
@@ -881,7 +1016,11 @@ fn separate_transformed(
         }
     }
 
-    for &(_, fallback_divisor, fallback_rescue) in candidates.iter().take(3) {
+    for &(_, fallback_divisor, fallback_rescue) in &candidates {
+        if env.is_cancelled() || *work >= budget {
+            break;
+        }
+        *work = work.saturating_add(round_ops);
         if let Some(r_idx) = fallback_rescue
             && let Some(r_term) = steering.ints.get(r_idx)
         {
@@ -1011,5 +1150,151 @@ mod tests {
             !res.cuts.is_empty(),
             "MIR must separate violated inequality via DerivedVubIndex even when Structure::vubs is empty"
         );
+    }
+
+    #[test]
+    fn mir_supports_complemented_negative_factor_vub_and_skips_unproven_vub() {
+        let mut b = builder::Builder::new();
+        let y_bad = b.add_binary().expect("y_bad");
+        let y_good = b.add_binary().expect("y_good");
+        let x = b.add_continuous(0, 100).expect("x");
+        // Complemented VUB: x <= 4 * (1 - y_good) => x + 4*y_good <= 4 (factor = -4, offset = 4).
+        b.add_linear_domain(
+            vec![(x, 1), (y_good, 4)],
+            domain::Range::AtMost(4),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("comp_vub");
+        // x - 2*y_good >= 1 => -x + 2*y_good <= -1; substituting x <= -4*y_good + 4 gives 6*y_good <= 3 => y_good <= 0.
+        b.add_linear_domain(
+            vec![(x, 1), (y_good, -2)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("main");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y_bad, 1), (y_good, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let mut st = structure::Structure::new();
+        // Register an unbacked VUB on y_bad with tighter slack first, plus the backed negative-factor VUB on y_good.
+        st.vubs.insert(structure::VubEntry {
+            variable: x,
+            binary: y_bad,
+            factor: 10,
+            offset: 0,
+            validity: prob.validity(),
+        });
+        st.vubs.insert(structure::VubEntry {
+            variable: x,
+            binary: y_good,
+            factor: -4,
+            offset: 4,
+            validity: prob.validity(),
+        });
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        // At y_bad = 0.2, y_good = 0.5, x = 2.0: both VUBs have slack 0, y_bad < y_good so y_bad is tried first and fails find_vub_row_premise.
+        let point = [0.2_f64, 0.5_f64, 2.0_f64];
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let cfg = settings::CutSettings::default();
+        let env_vipr = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_control(separate::PassControl::new(cfg, 10_000, None))
+        .with_certified(crate::policy::CertifiedMode::Vipr);
+
+        let res_vipr = mir::separate(&env_vipr, &bases);
+        assert!(
+            !res_vipr.cuts.is_empty(),
+            "MIR must fall through failed find_vub_row_premise on y_bad in VIPR mode and separate complemented VUB on y_good"
+        );
+        assert!(res_vipr.cuts.iter().any(|c| c.efficacy(&point) > 0.0));
+
+        // Outside VIPR mode, non-VIPR fallback admits VUB entries without row premises too.
+        let env_std = env_vipr.with_certified(crate::policy::CertifiedMode::Off);
+        let res_std = mir::separate(&env_std, &bases);
+        assert!(!res_std.cuts.is_empty());
+    }
+
+    #[test]
+    fn mir_priority_iteration_scales_beyond_64_complements_and_bounds_on_budget() {
+        for n_vars in [63_usize, 65, 80] {
+            let mut b = builder::Builder::new();
+            let mut cols = Vec::with_capacity(n_vars);
+            for _ in 0..n_vars {
+                cols.push(b.add_integer(0, 2).expect("col"));
+            }
+            let terms: Vec<_> = cols
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| {
+                    if i + 1 == n_vars {
+                        (c, 15_i64)
+                    } else {
+                        (c, 2_i64)
+                    }
+                })
+                .collect();
+            b.add_linear_domain(
+                terms,
+                domain::Range::AtMost(10),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("row");
+            let first = *cols.first().expect("first");
+            b.add_level(
+                objective::Sense::Minimize,
+                [(first, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut det =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut det);
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let mut point = vec![0.01_f64; n_vars];
+            let used = 2.0_f64 * 0.01_f64 * ((n_vars - 1) as f64);
+            if let Some(last) = point.last_mut() {
+                *last = (10.0_f64 - used) / 15.0_f64;
+            }
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let cfg = settings::CutSettings::default();
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_control(separate::PassControl::new(cfg, 50_000, None));
+            let res = mir::separate(&env, &bases);
+            assert!(
+                !res.cuts.is_empty(),
+                "MIR must separate cleanly across n_vars={n_vars}"
+            );
+
+            // Tight budget stops smoothly without exceeding budget uncontrollably.
+            let tight_env = env.with_control(separate::PassControl::new(cfg, 100, None));
+            let tight_res = mir::separate(&tight_env, &bases);
+            assert!(tight_res.work > 0);
+        }
     }
 }

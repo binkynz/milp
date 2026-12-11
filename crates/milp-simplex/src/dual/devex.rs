@@ -1370,6 +1370,10 @@ pub(crate) mod weight {
             }
         }
 
+        pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
+            self.tally.take_clock_work_deltas()
+        }
+
         pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
             self.tally.drain_into(diagnostics);
         }

@@ -50,9 +50,33 @@ enum InitialBlocks {
 /// Orchestrates all declared lexicographic objective levels on `problem` using persistent
 /// [`holds::LexWorkingClone`], root/dynamic component analysis, optimal-face fixing extraction,
 /// strict hold verification, tie resolution, and fail-closed cancel reassembly.
+#[cfg(test)]
 pub(crate) fn solve_all_levels(
     problem: &problem::Problem,
     mip_policy: &policy::MipPolicy,
+    execution: &exec::Execution,
+    warm_starts: &[Vec<number::Rational>],
+    cancel: Option<&clock::CancelToken>,
+    observer: &mut dyn search::SearchObserver,
+) -> Result<search::SolveOutcome, search::SearchError> {
+    solve_all_levels_with_overrides(
+        problem,
+        mip_policy,
+        &[],
+        execution,
+        warm_starts,
+        cancel,
+        observer,
+    )
+}
+
+/// Orchestrates all declared lexicographic objective levels on `problem` applying independent
+/// per-level [`policy::MipPolicy`] overrides keyed by [`problem::objective::LevelId`] without
+/// cross-level squashing.
+pub(crate) fn solve_all_levels_with_overrides(
+    problem: &problem::Problem,
+    mip_policy: &policy::MipPolicy,
+    level_overrides: &[(problem::objective::LevelId, policy::MipPolicy)],
     execution: &exec::Execution,
     warm_starts: &[Vec<number::Rational>],
     cancel: Option<&clock::CancelToken>,
@@ -77,7 +101,8 @@ pub(crate) fn solve_all_levels(
     }
 
     let num_levels = level_defs.len();
-    let lex_pol = &mip_policy.search.lex_hold;
+    let global_lex_pol = &mip_policy.search.lex_hold;
+    let first_policy = policy_for_level(mip_policy, level_overrides, first_id);
 
     let (
         mut blocks,
@@ -85,7 +110,7 @@ pub(crate) fn solve_all_levels(
         mut all_fixed_obj_offsets,
         mut cumulative_sub_ticks,
         mut cumulative_stats,
-    ) = match build_initial_blocks(problem, &level_defs, mip_policy, warm_starts) {
+    ) = match build_initial_blocks(problem, &level_defs, first_policy, warm_starts) {
         InitialBlocks::Infeasible => {
             return Ok(infeasible_outcome(first_id, 0, 0));
         }
@@ -125,6 +150,8 @@ pub(crate) fn solve_all_levels(
 
     for (lvl_idx, &(lvl_id, lvl_def)) in level_defs.iter().enumerate() {
         let is_last = lvl_idx + 1 == num_levels;
+        let level_policy = policy_for_level(mip_policy, level_overrides, lvl_id);
+        let lex_pol = &level_policy.search.lex_hold;
         if lvl_idx > 0 && !lex_pol.quiet_sublevel_logs.is_on() {
             observer.on_event(&search::SearchEvent::StageEntered {
                 stage: search::DriverStage::LexHoldTransition,
@@ -181,15 +208,20 @@ pub(crate) fn solve_all_levels(
             && fixed_parent_cols.iter().all(Option::is_none);
 
         let level_start_sub_ticks = cumulative_sub_ticks;
-        let level_cap_sub = mip_policy
+        let level_cap_sub = level_policy
             .search
             .budgets
             .level_work_limit
             .map(|lim| level_start_sub_ticks.saturating_add(lim.sub_ticks()));
-        let exec_cap_sub = mip_policy
-            .execution
-            .work_limit
-            .map(policy::DetBudget::sub_ticks);
+        let exec_cap_sub = match (
+            mip_policy.execution.work_limit,
+            level_policy.execution.work_limit,
+        ) {
+            (Some(a), Some(b)) => Some(a.sub_ticks().min(b.sub_ticks())),
+            (Some(a), None) => Some(a.sub_ticks()),
+            (None, Some(b)) => Some(b.sub_ticks()),
+            (None, None) => None,
+        };
         let hard_cap_sub = match (exec_cap_sub, level_cap_sub) {
             (Some(e), Some(l)) => Some(e.min(l)),
             (Some(e), None) => Some(e),
@@ -246,6 +278,7 @@ pub(crate) fn solve_all_levels(
                 }
                 let hard_reached_before =
                     search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
+                        || search::execution_limit_reached(level_policy, cumulative_sub_ticks)
                         || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
                 if hard_reached_before {
                     level_stop_reason = level_stop_reason.or(Some(clock::StopReason::WorkLimit));
@@ -255,7 +288,9 @@ pub(crate) fn solve_all_levels(
 
                 let (phase_mode, slice_policy, hard_hit_possible) = match pass {
                     BlockPass::RootInit => {
-                        let mut p = *mip_policy;
+                        let mut p = *level_policy;
+                        p.execution.work_limit =
+                            exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
                         p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
                             policy::DetBudget::from_sub_ticks(
                                 cap.saturating_sub(cumulative_sub_ticks).max(1),
@@ -268,12 +303,17 @@ pub(crate) fn solve_all_levels(
                         )
                     }
                     BlockPass::TreeQuantum(Some(q_ticks)) => {
-                        let quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
+                        let block_nnz = problem_nnz(&block.working.current_problem);
+                        let base_quantum_sub = policy::DetBudget::from_ticks(q_ticks).sub_ticks();
+                        let quantum_sub =
+                            base_quantum_sub.max(clock::DetClock::work_units_to_sub_ticks(
+                                block_nnz.saturating_mul(q_ticks),
+                            ));
                         let target_sub = cumulative_sub_ticks.saturating_add(quantum_sub);
                         let hit_possible = hard_cap_sub.is_some_and(|cap| target_sub >= cap);
                         let exec_bounded =
                             exec_cap_sub.map_or(target_sub, |cap| target_sub.min(cap));
-                        let mut p = *mip_policy;
+                        let mut p = *level_policy;
                         p.execution.work_limit =
                             Some(policy::DetBudget::from_sub_ticks(exec_bounded));
                         p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
@@ -284,7 +324,9 @@ pub(crate) fn solve_all_levels(
                         (coordinator::SolvePhaseMode::TreeQuantum, p, hit_possible)
                     }
                     BlockPass::TreeQuantum(None) => {
-                        let mut p = *mip_policy;
+                        let mut p = *level_policy;
+                        p.execution.work_limit =
+                            exec_cap_sub.map(policy::DetBudget::from_sub_ticks);
                         p.search.budgets.level_work_limit = level_cap_sub.map(|cap| {
                             policy::DetBudget::from_sub_ticks(
                                 cap.saturating_sub(cumulative_sub_ticks).max(1),
@@ -414,6 +456,10 @@ pub(crate) fn solve_all_levels(
                     | search::SolveStatus::UnsettledStopped { reason } => {
                         let hard_reached =
                             search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
+                                || search::execution_limit_reached(
+                                    level_policy,
+                                    cumulative_sub_ticks,
+                                )
                                 || level_cap_sub.is_some_and(|cap| cumulative_sub_ticks >= cap);
                         let continue_next_slice = match pass {
                             BlockPass::RootInit => {
@@ -509,6 +555,7 @@ pub(crate) fn solve_all_levels(
         };
 
         let global_stopped = search::execution_limit_reached(mip_policy, cumulative_sub_ticks)
+            || search::execution_limit_reached(level_policy, cumulative_sub_ticks)
             || matches!(
                 level_stop_reason,
                 Some(clock::StopReason::Cancelled | clock::StopReason::MemoryLimit)
@@ -545,6 +592,8 @@ pub(crate) fn solve_all_levels(
                     problem::objective::LevelId::new(u32::try_from(next_lvl_idx).unwrap_or(0)),
                     |(id, _)| *id,
                 );
+                let next_level_policy = policy_for_level(mip_policy, level_overrides, next_lvl_id);
+                let next_lex_pol = &next_level_policy.search.lex_hold;
                 let installed_parent_lim = hold_table
                     .exact_holds_for_component(0, next_lvl_idx)
                     .into_iter()
@@ -552,10 +601,10 @@ pub(crate) fn solve_all_levels(
                     .map(|(_, lim)| lim);
                 let mut trans_clk = clock::DetClock::new(
                     clock::WorkerId::MAIN,
-                    mip_policy.execution.family_weights(),
+                    next_level_policy.execution.family_weights(),
                 );
                 let can_split_next = !hold_table.has_dropped()
-                    && can_auto_split_from(problem, &level_defs, mip_policy, next_lvl_idx);
+                    && can_auto_split_from(problem, &level_defs, next_level_policy, next_lvl_idx);
                 let single_block_mode = blocks.len() == 1;
                 let mut next_blocks = Vec::with_capacity(blocks.len());
 
@@ -564,15 +613,13 @@ pub(crate) fn solve_all_levels(
                         resumable
                             .extract_working_tables(&mut block.working, &mut block.cached_reduced);
                     }
-                    let postsolve_is_identity = block.cached_reduced.as_ref().map_or_else(
-                        || {
-                            block
-                                .last_postsolve
-                                .as_ref()
-                                .is_none_or(|ps| ps.is_identity())
-                        },
-                        |cached| cached.ctx.problems.postsolve.is_identity(),
-                    );
+                    let level_postsolve = block
+                        .cached_reduced
+                        .as_ref()
+                        .map(|cached| Arc::clone(&cached.ctx.problems.postsolve))
+                        .or_else(|| block.last_postsolve.clone());
+                    let postsolve_is_identity =
+                        level_postsolve.as_ref().is_none_or(|ps| ps.is_identity());
                     block.cached_reduced = None;
                     let next_limit = if single_block_mode {
                         installed_parent_lim
@@ -618,38 +665,75 @@ pub(crate) fn solve_all_levels(
                         Vec::new()
                     };
 
-                    let consistent = block.working.tighten_holds_with_fixings(
-                        &block.local_exact_holds,
-                        &face_fixings,
-                        next_lvl_id,
-                        lex_pol,
-                        &mut trans_clk,
-                    )?;
                     if !postsolve_is_identity {
-                        block.working.carried_basis = None;
-                        block.working.carried_pseudocosts = None;
-                        block.working.carried_fixings.clear();
+                        let ps_ref = level_postsolve.as_deref();
+                        if !ps_ref.is_some_and(coordinator::is_column_identity) {
+                            block.working.carried_basis = None;
+                        }
+                        block.working.carried_pseudocosts = block
+                            .working
+                            .carried_pseudocosts
+                            .take()
+                            .and_then(|pending| {
+                                let ps = ps_ref?;
+                                if ps.is_identity() {
+                                    Some(pending)
+                                } else {
+                                    coordinator::remap_pending_pseudocosts(pending, |col| {
+                                        ps.unmerged_original_column(col)
+                                    })
+                                }
+                            });
+                        block.working.carried_fixings =
+                            map_fixings_to_working(&block.working.carried_fixings, ps_ref);
                         block.working.carried_clauses =
-                            conflict::ConflictStore::from_policy(&mip_policy.kernel);
+                            conflict::ConflictStore::from_policy(&next_level_policy.kernel);
                         block.working.carried_cuts = pool::CutPool::with_capacity(
-                            usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+                            usize::try_from(next_level_policy.cuts.pool_capacity.get())
+                                .unwrap_or(4_096),
                         );
                     }
                     block
                         .working
-                        .filter_for_next_level(next_lvl_id, &hold_table, lex_pol);
-
-                    if !consistent {
-                        pending_infeasible_next_level = true;
-                        next_blocks.push(block);
-                        continue;
-                    }
+                        .filter_for_next_level(next_lvl_id, &hold_table, next_lex_pol);
 
                     if can_split_next {
+                        // Apply ONLY face fixings and prior column tightenings onto the hold-free
+                        // `base_problem` before splitting so dense objective hold rows never couple
+                        // independent components; lower `local_exact_holds` onto children afterward.
+                        let split_fixings = collect_split_face_fixings(
+                            &block.working.base_problem,
+                            &block.working.current_problem,
+                            &face_fixings,
+                        );
+                        let base_ok = match holds_apply::apply_exact_holds_and_face_fixings(
+                            &block.working.base_problem,
+                            &[],
+                            &split_fixings,
+                            next_lvl_id,
+                            &mut trans_clk,
+                        )? {
+                            holds_apply::HoldApplyOutcome::Applied(rebuilt) => {
+                                block.working.base_problem = *rebuilt;
+                                true
+                            }
+                            holds_apply::HoldApplyOutcome::Infeasible => false,
+                        };
+                        if !base_ok {
+                            pending_infeasible_next_level = true;
+                            next_blocks.push(block);
+                            continue;
+                        }
+
+                        let split_ctx = SplitContext {
+                            lvl_id,
+                            next_lvl_idx,
+                            exact_hold_satisfied,
+                            mip_policy: next_level_policy,
+                        };
                         match try_split_block_after_level(
                             block,
-                            next_lvl_idx,
-                            mip_policy,
+                            &split_ctx,
                             &mut fixed_parent_cols,
                             &mut all_fixed_obj_offsets,
                             &mut trans_clk,
@@ -657,17 +741,64 @@ pub(crate) fn solve_all_levels(
                             SplitAction::Infeasible => {
                                 pending_infeasible_next_level = true;
                             }
-                            SplitAction::ReplaceWith(children) => {
-                                next_blocks.extend(children);
+                            SplitAction::Unsplit(mut unsplit_block) => {
+                                let consistent = unsplit_block.working.tighten_holds_with_fixings(
+                                    &unsplit_block.local_exact_holds,
+                                    &face_fixings,
+                                    next_lvl_id,
+                                    next_lex_pol,
+                                    &mut trans_clk,
+                                )?;
+                                if !consistent {
+                                    pending_infeasible_next_level = true;
+                                }
+                                next_blocks.push(*unsplit_block);
+                            }
+                            SplitAction::Children(children) => {
+                                for mut child in children {
+                                    let consistent = child.working.tighten_holds_with_fixings(
+                                        &child.local_exact_holds,
+                                        &[],
+                                        next_lvl_id,
+                                        next_lex_pol,
+                                        &mut trans_clk,
+                                    )?;
+                                    if !consistent {
+                                        pending_infeasible_next_level = true;
+                                    }
+                                    next_blocks.push(child);
+                                }
                             }
                         }
                     } else {
+                        if !face_fixings.is_empty()
+                            && let holds_apply::HoldApplyOutcome::Applied(rebuilt) =
+                                holds_apply::apply_exact_holds_and_face_fixings(
+                                    &block.working.base_problem,
+                                    &[],
+                                    &face_fixings,
+                                    next_lvl_id,
+                                    &mut trans_clk,
+                                )?
+                        {
+                            block.working.base_problem = *rebuilt;
+                        }
+                        let consistent = block.working.tighten_holds_with_fixings(
+                            &block.local_exact_holds,
+                            &face_fixings,
+                            next_lvl_id,
+                            next_lex_pol,
+                            &mut trans_clk,
+                        )?;
+                        if !consistent {
+                            pending_infeasible_next_level = true;
+                        }
                         next_blocks.push(block);
                     }
                 }
                 blocks = next_blocks;
                 let trans_sub = merge_transition_clock(
-                    mip_policy,
+                    next_level_policy,
                     &mut cumulative_sub_ticks,
                     &mut cumulative_stats,
                     trans_clk.take_delta(),
@@ -709,7 +840,7 @@ pub(crate) fn solve_all_levels(
         problem,
         &blocks,
         &fixed_parent_cols,
-        lex_pol.fail_closed_cancel_reassembly.is_on(),
+        global_lex_pol.fail_closed_cancel_reassembly.is_on(),
     );
 
     if final_status == search::SolveStatus::Optimal
@@ -791,6 +922,32 @@ pub(crate) fn solve_all_levels(
             vipr_proof: final_vipr_proof,
         },
     })
+}
+
+fn policy_for_level<'a>(
+    base: &'a policy::MipPolicy,
+    overrides: &'a [(problem::objective::LevelId, policy::MipPolicy)],
+    level_id: problem::objective::LevelId,
+) -> &'a policy::MipPolicy {
+    overrides
+        .iter()
+        .find(|&&(id, _)| id == level_id)
+        .map_or(base, |(_, pol)| pol)
+}
+
+fn problem_nnz(prob: &problem::Problem) -> u64 {
+    let mut nnz = 0_usize;
+    for (_, row) in prob.constraints().linear() {
+        nnz = nnz.saturating_add(row.terms().len());
+    }
+    for (_, ind) in prob.constraints().indicators() {
+        nnz = nnz.saturating_add(ind.terms().len()).saturating_add(1);
+    }
+    for (_, card) in prob.constraints().cardinalities() {
+        nnz = nnz.saturating_add(card.columns().len());
+    }
+
+    u64::try_from(nnz.max(1)).unwrap_or(u64::MAX)
 }
 
 fn can_auto_split_from(
@@ -936,23 +1093,30 @@ fn build_initial_blocks(
     }
 }
 
+struct SplitContext<'a> {
+    lvl_id: problem::objective::LevelId,
+    next_lvl_idx: usize,
+    exact_hold_satisfied: bool,
+    mip_policy: &'a policy::MipPolicy,
+}
+
 enum SplitAction {
     Infeasible,
-    ReplaceWith(Vec<ActiveBlock>),
+    Unsplit(Box<ActiveBlock>),
+    Children(Vec<ActiveBlock>),
 }
 
 fn try_split_block_after_level(
     block: ActiveBlock,
-    next_lvl_idx: usize,
-    mip_policy: &policy::MipPolicy,
+    split_ctx: &SplitContext<'_>,
     fixed_parent_cols: &mut [Option<i64>],
     all_fixed_obj_offsets: &mut [i128],
     trans_clk: &mut clock::DetClock,
 ) -> SplitAction {
-    let parent_n_cols = block.working.current_problem.columns().len();
-    let parent_n_cons = block.working.current_problem.constraints().len();
+    let parent_n_cols = block.working.base_problem.columns().len();
+    let parent_n_cons = block.working.base_problem.constraints().len();
 
-    match component::decompose_macro_problem(&block.working.current_problem, trans_clk) {
+    match component::decompose_macro_problem(&block.working.base_problem, trans_clk) {
         component::ProblemDecomposition::Infeasible => SplitAction::Infeasible,
         component::ProblemDecomposition::AllFixed {
             fixed,
@@ -965,7 +1129,7 @@ fn try_split_block_after_level(
             {
                 *dst = dst.saturating_add(add);
             }
-            SplitAction::ReplaceWith(Vec::new())
+            SplitAction::Children(Vec::new())
         }
         component::ProblemDecomposition::Components {
             slices,
@@ -979,7 +1143,7 @@ fn try_split_block_after_level(
                         && s.problem.constraints().len() == parent_n_cons
                 });
             if unchanged_single || slices.is_empty() {
-                return SplitAction::ReplaceWith(vec![block]);
+                return SplitAction::Unsplit(Box::new(block));
             }
 
             let mut cand_fixed = fixed_parent_cols.to_vec();
@@ -990,7 +1154,7 @@ fn try_split_block_after_level(
             for slice in slices {
                 if !try_fold_unconstrained_slice(
                     &slice,
-                    next_lvl_idx,
+                    split_ctx.next_lvl_idx,
                     block.orig_col_map.as_deref(),
                     &mut cand_fixed,
                     &mut cand_offsets,
@@ -998,67 +1162,103 @@ fn try_split_block_after_level(
                     kept_slices.push(slice);
                 }
             }
-            let single_child = kept_slices.len() == 1;
-            let mut out = Vec::with_capacity(kept_slices.len());
 
-            for slice in kept_slices {
-                let composed_map: Vec<problem::column::Id> = match &block.orig_col_map {
-                    Some(parent_map) => slice
-                        .orig_cols
-                        .iter()
-                        .filter_map(|c| parent_map.get(c.slot()).copied())
-                        .collect(),
-                    None => slice.orig_cols.clone(),
+            if kept_slices.is_empty() {
+                fixed_parent_cols.copy_from_slice(&cand_fixed);
+                all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
+                return SplitAction::Children(Vec::new());
+            }
+
+            if kept_slices.len() == 1 {
+                let child_holds = adjust_single_child_holds(
+                    &block.local_exact_holds,
+                    &cand_offsets_before_fold,
+                    &cand_offsets,
+                );
+                let Some(slice) = kept_slices.into_iter().next() else {
+                    return SplitAction::Unsplit(Box::new(block));
                 };
+                let composed_map = compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
                 let mut child_ws = project_warm_starts(&block.warm_starts, &slice.orig_cols);
-                let child_inc = block.working.carried_incumbent.as_ref().and_then(|inc| {
-                    let vals: Vec<number::Rational> = slice
-                        .orig_cols
-                        .iter()
-                        .map(|c| {
-                            inc.point
-                                .values
-                                .get(c.slot())
-                                .cloned()
-                                .unwrap_or_else(number::Rational::zero)
-                        })
-                        .collect();
-                    if !child_ws.contains(&vals) {
-                        child_ws.insert(0, vals.clone());
-                    }
-                    let lvls =
-                        check::check_problem(&slice.problem, &vals, check::CheckMode::Integral)
-                            .ok()?;
-                    let next_obj = lvls
-                        .get(next_lvl_idx)
-                        .cloned()
-                        .unwrap_or_else(number::Rational::zero);
-                    Some(search::IncumbentRecord {
-                        rank_objectives: lvls,
-                        point: heur::PrimalCandidate {
-                            values: vals,
-                            objective: next_obj,
-                            source: inc.point.source,
-                            slot: inc.point.slot,
-                        },
-                        found_at_node: 0,
-                        found_work_sub_ticks: 0,
-                    })
-                });
-
-                let child_holds = if single_child {
-                    adjust_single_child_holds(
-                        &block.local_exact_holds,
-                        &cand_offsets_before_fold,
-                        &cand_offsets,
-                    )
-                } else {
-                    compute_safe_child_holds(&slice.problem, &block.local_exact_holds)
-                };
-
-                let mut working = holds::LexWorkingClone::new(slice.problem, mip_policy);
+                let child_inc = project_incumbent_to_slice(
+                    &slice,
+                    block.working.carried_incumbent.as_ref(),
+                    split_ctx.next_lvl_idx,
+                    &mut child_ws,
+                );
+                let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
                 working.carried_incumbent = child_inc;
 
+                fixed_parent_cols.copy_from_slice(&cand_fixed);
+                all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
+                return SplitAction::Children(vec![ActiveBlock {
+                    orig_col_map: Some(composed_map),
+                    working,
+                    warm_starts: child_ws,
+                    local_exact_holds: child_holds,
+                    last_postsolve: None,
+                    last_reduced_costs: None,
+                    last_reading: None,
+                    cached_reduced: None,
+                    resumable: None,
+                    settled_optimal: false,
+                }]);
+            }
+
+            let Some(parent_inc) = block.working.carried_incumbent.as_ref() else {
+                return SplitAction::Unsplit(Box::new(block));
+            };
+            let fixed_match = fixed.iter().all(|fc| {
+                parent_inc
+                    .point
+                    .values
+                    .get(fc.column.slot())
+                    .and_then(number::Rational::as_i128)
+                    == Some(i128::from(fc.value))
+            });
+            if !fixed_match {
+                return SplitAction::Unsplit(Box::new(block));
+            }
+
+            let mut child_ws_list = Vec::with_capacity(kept_slices.len());
+            let mut child_incs = Vec::with_capacity(kept_slices.len());
+            for slice in &kept_slices {
+                let mut child_ws = project_warm_starts(&block.warm_starts, &slice.orig_cols);
+                let Some(child_inc) = project_incumbent_to_slice(
+                    slice,
+                    Some(parent_inc),
+                    split_ctx.next_lvl_idx,
+                    &mut child_ws,
+                ) else {
+                    return SplitAction::Unsplit(Box::new(block));
+                };
+                child_ws_list.push(child_ws);
+                child_incs.push(child_inc);
+            }
+
+            let Some(per_slice_holds) = project_holds_to_slices(HoldProjectionInput {
+                parent_prob: &block.working.base_problem,
+                parent_holds: &block.local_exact_holds,
+                kept_slices: &kept_slices,
+                child_incs: &child_incs,
+                offsets_before: &cand_offsets_before_fold,
+                offsets_after: &cand_offsets,
+                current_lvl_id: split_ctx.lvl_id,
+                exact_hold_satisfied: split_ctx.exact_hold_satisfied,
+                last_reading: block.last_reading.as_ref(),
+            }) else {
+                return SplitAction::Unsplit(Box::new(block));
+            };
+
+            let mut out = Vec::with_capacity(kept_slices.len());
+            for ((slice, child_inc), (child_ws, child_holds)) in kept_slices
+                .into_iter()
+                .zip(child_incs)
+                .zip(child_ws_list.into_iter().zip(per_slice_holds))
+            {
+                let composed_map = compose_orig_col_map(&block.orig_col_map, &slice.orig_cols);
+                let mut working = holds::LexWorkingClone::new(slice.problem, split_ctx.mip_policy);
+                working.carried_incumbent = Some(child_inc);
                 out.push(ActiveBlock {
                     orig_col_map: Some(composed_map),
                     working,
@@ -1075,10 +1275,202 @@ fn try_split_block_after_level(
 
             fixed_parent_cols.copy_from_slice(&cand_fixed);
             all_fixed_obj_offsets.copy_from_slice(&cand_offsets);
-            SplitAction::ReplaceWith(out)
+            SplitAction::Children(out)
         }
-        component::ProblemDecomposition::Bypassed => SplitAction::ReplaceWith(vec![block]),
+        component::ProblemDecomposition::Bypassed => SplitAction::Unsplit(Box::new(block)),
     }
+}
+
+fn collect_split_face_fixings(
+    base: &problem::Problem,
+    current: &problem::Problem,
+    face_fixings: &[(problem::column::Id, domain::Side, i64)],
+) -> Vec<(problem::column::Id, domain::Side, i64)> {
+    let mut out = face_fixings.to_vec();
+    for (col_id, cur_col) in current.columns().iter() {
+        let Some(base_col) = base.columns().get(col_id) else {
+            continue;
+        };
+        if let Some(cur_lo) = cur_col.lower().finite()
+            && base_col.lower().finite().is_none_or(|b_lo| cur_lo > b_lo)
+        {
+            out.push((col_id, domain::Side::Lower, cur_lo));
+        }
+        if let Some(cur_hi) = cur_col.upper().finite()
+            && base_col.upper().finite().is_none_or(|b_hi| cur_hi < b_hi)
+        {
+            out.push((col_id, domain::Side::Upper, cur_hi));
+        }
+    }
+
+    out
+}
+
+fn compose_orig_col_map(
+    parent_map: &Option<Vec<problem::column::Id>>,
+    slice_orig_cols: &[problem::column::Id],
+) -> Vec<problem::column::Id> {
+    match parent_map {
+        Some(map) => slice_orig_cols
+            .iter()
+            .filter_map(|c| map.get(c.slot()).copied())
+            .collect(),
+        None => slice_orig_cols.to_vec(),
+    }
+}
+
+fn project_incumbent_to_slice(
+    slice: &component::ProblemSlice,
+    parent_inc: Option<&search::IncumbentRecord>,
+    next_lvl_idx: usize,
+    child_ws: &mut Vec<Vec<number::Rational>>,
+) -> Option<search::IncumbentRecord> {
+    let inc = parent_inc?;
+    let vals: Vec<number::Rational> = slice
+        .orig_cols
+        .iter()
+        .map(|c| {
+            inc.point
+                .values
+                .get(c.slot())
+                .cloned()
+                .unwrap_or_else(number::Rational::zero)
+        })
+        .collect();
+    if !child_ws.contains(&vals) {
+        child_ws.insert(0, vals.clone());
+    }
+    let lvls = check::check_problem(&slice.problem, &vals, check::CheckMode::Integral).ok()?;
+    let next_obj = lvls
+        .get(next_lvl_idx)
+        .cloned()
+        .unwrap_or_else(number::Rational::zero);
+
+    Some(search::IncumbentRecord {
+        rank_objectives: lvls,
+        point: heur::PrimalCandidate {
+            values: vals,
+            objective: next_obj,
+            source: inc.point.source,
+            slot: inc.point.slot,
+        },
+        found_at_node: 0,
+        found_work_sub_ticks: 0,
+    })
+}
+
+struct HoldProjectionInput<'a> {
+    parent_prob: &'a problem::Problem,
+    parent_holds: &'a [(problem::objective::LevelId, number::Rational)],
+    kept_slices: &'a [component::ProblemSlice],
+    child_incs: &'a [search::IncumbentRecord],
+    offsets_before: &'a [i128],
+    offsets_after: &'a [i128],
+    current_lvl_id: problem::objective::LevelId,
+    exact_hold_satisfied: bool,
+    last_reading: Option<&'a number::Rational>,
+}
+
+fn project_holds_to_slices(
+    input: HoldProjectionInput<'_>,
+) -> Option<Vec<Vec<(problem::objective::LevelId, number::Rational)>>> {
+    let HoldProjectionInput {
+        parent_prob,
+        parent_holds,
+        kept_slices,
+        child_incs,
+        offsets_before,
+        offsets_after,
+        current_lvl_id,
+        exact_hold_satisfied,
+        last_reading,
+    } = input;
+    let mut per_slice = vec![Vec::with_capacity(parent_holds.len()); kept_slices.len()];
+    for &(h_lvl, ref h_lim) in parent_holds {
+        let h_slot = h_lvl.slot();
+        let folded_delta = offsets_after
+            .get(h_slot)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(offsets_before.get(h_slot).copied().unwrap_or(0));
+        let folded_rat = number::Rational::from(folded_delta);
+
+        let mut slice_vals = Vec::with_capacity(kept_slices.len());
+        let mut sum_slice = number::Rational::zero();
+        let mut owner_indices = Vec::new();
+        for (s_idx, (slice, inc)) in kept_slices.iter().zip(child_incs.iter()).enumerate() {
+            let val = inc.rank_objectives.get(h_slot)?.clone();
+            sum_slice = sum_slice + &val;
+            slice_vals.push(val);
+            let sl_lvl = slice.problem.objectives().level(h_lvl)?;
+            let sl_obj = slice.problem.objectives().objective(sl_lvl.objective())?;
+            if sl_obj.terms().iter().any(|&(_, c)| c != 0) {
+                owner_indices.push(s_idx);
+            }
+        }
+
+        let total_at_inc = &sum_slice + &folded_rat;
+        if &total_at_inc > h_lim {
+            return None;
+        }
+        if h_lvl == current_lvl_id
+            && exact_hold_satisfied
+            && let Some(reading) = last_reading
+            && &total_at_inc != reading
+        {
+            return None;
+        }
+
+        match owner_indices.as_slice() {
+            [] => {
+                for (dst, val) in per_slice.iter_mut().zip(slice_vals) {
+                    dst.push((h_lvl, val));
+                }
+            }
+            &[owner_idx] => {
+                let mut non_owner_sum = folded_rat;
+                for (s_idx, val) in slice_vals.iter().enumerate() {
+                    if s_idx != owner_idx {
+                        non_owner_sum = non_owner_sum + val;
+                    }
+                }
+                for (s_idx, (dst, val)) in per_slice.iter_mut().zip(slice_vals).enumerate() {
+                    if s_idx == owner_idx {
+                        dst.push((h_lvl, h_lim - &non_owner_sum));
+                    } else {
+                        dst.push((h_lvl, val));
+                    }
+                }
+            }
+            _ => {
+                let is_exact_rule = parent_prob
+                    .objectives()
+                    .level(h_lvl)
+                    .is_some_and(|l| matches!(l.rule(), problem::objective::HoldRule::Exact));
+                if is_exact_rule && &total_at_inc == h_lim {
+                    for (dst, val) in per_slice.iter_mut().zip(slice_vals) {
+                        dst.push((h_lvl, val));
+                    }
+                } else {
+                    let mut box_ubs = Vec::with_capacity(kept_slices.len());
+                    let mut sum_ubs = folded_rat;
+                    for slice in kept_slices {
+                        let ub = compute_level_box_upper_bound(&slice.problem, h_lvl)?;
+                        sum_ubs = sum_ubs + &ub;
+                        box_ubs.push(ub);
+                    }
+                    if &sum_ubs > h_lim {
+                        return None;
+                    }
+                    for (dst, ub) in per_slice.iter_mut().zip(box_ubs) {
+                        dst.push((h_lvl, ub));
+                    }
+                }
+            }
+        }
+    }
+
+    Some(per_slice)
 }
 
 /// Folds an unconstrained `ProblemSlice` directly into exact `fixed_parent_cols` and
@@ -1229,22 +1621,6 @@ fn adjust_single_child_holds(
             (lvl_id, next_val)
         })
         .collect()
-}
-
-fn compute_safe_child_holds(
-    slice_prob: &problem::Problem,
-    parent_holds: &[(problem::objective::LevelId, number::Rational)],
-) -> Vec<(problem::objective::LevelId, number::Rational)> {
-    let mut out = Vec::with_capacity(parent_holds.len());
-    for &(lvl_id, _) in parent_holds {
-        if let Some(upper) = compute_level_box_upper_bound(slice_prob, lvl_id) {
-            out.push((lvl_id, upper));
-        } else {
-            return Vec::new();
-        }
-    }
-
-    out
 }
 
 fn compute_level_box_upper_bound(
@@ -1544,6 +1920,30 @@ fn infeasible_outcome(
             vipr_proof: None,
         },
     }
+}
+
+fn map_fixings_to_working(
+    fixings: &[reduced_costs::GlobalFixing],
+    ps: Option<&postsolve::Postsolve>,
+) -> Vec<reduced_costs::GlobalFixing> {
+    let Some(ps) = ps else {
+        return Vec::new();
+    };
+    if ps.is_identity() {
+        return fixings.to_vec();
+    }
+    fixings
+        .iter()
+        .filter_map(|fix| {
+            let orig_col = ps.unmerged_original_column(fix.column)?;
+            Some(reduced_costs::GlobalFixing::new(
+                orig_col,
+                fix.side,
+                fix.value,
+                fix.validity,
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2143,6 +2543,326 @@ mod tests {
         assert_eq!(
             tree_entries, 0,
             "expected resumed RootCuts to close all 5-cycle blocks at Node 0 without entering tree search"
+        );
+    }
+
+    #[test]
+    fn inter_level_split_projects_exact_holds_after_face_fixings_across_eight_levels() {
+        let mut mb = builder::Builder::new();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let a0 = mb.add_binary().unwrap();
+        let a1 = mb.add_binary().unwrap();
+        let a2 = mb.add_binary().unwrap();
+        let a3 = mb.add_binary().unwrap();
+        let a4 = mb.add_binary().unwrap();
+        let a5 = mb.add_binary().unwrap();
+        let b0 = mb.add_binary().unwrap();
+        let b1 = mb.add_binary().unwrap();
+        let b2 = mb.add_binary().unwrap();
+        let b3 = mb.add_binary().unwrap();
+        let b4 = mb.add_binary().unwrap();
+        let b5 = mb.add_binary().unwrap();
+        let u = mb.add_binary().unwrap();
+
+        // Couple block A and block B via u (with both positive and negative locks so presolve
+        // cannot dual-fix u; u + a1 + b1 <= 5 always has positive slack so rc(u) > 0 fixes u = 0
+        // after level 0, decoupling 5-cycle blocks A and B across levels 1..=7).
+        mb.add_linear_domain(
+            vec![(a0, 1), (u, -1)],
+            domain::Range::AtMost(0),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(b0, 1), (u, -1)],
+            domain::Range::AtMost(0),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(u, 1), (a1, 1), (b1, 1)],
+            domain::Range::AtMost(5),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Block A: 5-cycle on (a1..=a5) + a0 + a5 >= 1.
+        for &(x, y) in &[(a1, a2), (a2, a3), (a3, a4), (a4, a5), (a5, a1)] {
+            mb.add_linear_domain(
+                vec![(x, 1), (y, 1)],
+                domain::Range::AtLeast(1),
+                milp_core::problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        mb.add_linear_domain(
+            vec![(a0, 1), (a5, 1)],
+            domain::Range::AtLeast(1),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Block B: 5-cycle on (b1..=b5) + b0 + b5 >= 1.
+        for &(x, y) in &[(b1, b2), (b2, b3), (b3, b4), (b4, b5), (b5, b1)] {
+            mb.add_linear_domain(
+                vec![(x, 1), (y, 1)],
+                domain::Range::AtLeast(1),
+                milp_core::problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        mb.add_linear_domain(
+            vec![(b0, 1), (b5, 1)],
+            domain::Range::AtLeast(1),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+
+        // Level 0 has dense terms across u, block A, and block B.
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![
+                (u, 20),
+                (a0, 1),
+                (a1, 2),
+                (a2, 2),
+                (a3, 2),
+                (a4, 2),
+                (a5, 2),
+                (b0, 1),
+                (b1, 3),
+                (b2, 3),
+                (b3, 3),
+                (b4, 3),
+                (b5, 3),
+            ],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        for lvl_idx in 1..8_i64 {
+            let s = if lvl_idx % 2 == 0 { 1 } else { -1 };
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![
+                    (a1, s * lvl_idx),
+                    (a2, -s),
+                    (a3, s),
+                    (a4, -s),
+                    (b1, -s * lvl_idx),
+                    (b2, s),
+                    (b3, -s),
+                    (b4, s),
+                ],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        }
+        let prob = mb.build().unwrap();
+
+        let mip_on = policy::MipPolicy::default();
+        let mut mip_off = policy::MipPolicy::default();
+        mip_off.search.epoch.component_decomposition = policy::Switch::Off;
+        let execution = exec::Execution::Inline;
+        let mut obs_on = RecordingObserver::new();
+        let mut obs_off = NoopObserver;
+
+        let out_on = super::solve_all_levels(&prob, &mip_on, &execution, &[], None, &mut obs_on)
+            .expect("split solve succeeds");
+        let out_off = super::solve_all_levels(&prob, &mip_off, &execution, &[], None, &mut obs_off)
+            .expect("unsplit solve succeeds");
+
+        assert_eq!(out_on.status, search::SolveStatus::Optimal);
+        assert_eq!(out_off.status, search::SolveStatus::Optimal);
+        let inc_on = out_on.incumbent.expect("inc on");
+        let inc_off = out_off.incumbent.expect("inc off");
+        assert_eq!(inc_on.rank_objectives, inc_off.rank_objectives);
+
+        let lvl1_id = milp_core::problem::objective::LevelId::new(1);
+        let lvl1_roots = obs_on
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::ParRoot,
+                        level,
+                    } if *level == lvl1_id
+                )
+            })
+            .count();
+        assert!(
+            lvl1_roots >= 2,
+            "expected block to split into >= 2 components by level 1, got {lvl1_roots} ParRoot entries"
+        );
+    }
+
+    #[test]
+    fn build_initial_blocks_always_decomposes_independent_components_without_dimension_cutoff() {
+        let mut mb = builder::Builder::new();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let mut obj_terms = Vec::new();
+        // Block A: 130 binary columns and 130 constraints (no arbitrary 128x128 cutoff).
+        let mut block_a = Vec::with_capacity(130);
+        for _ in 0..130 {
+            let v = mb.add_binary().unwrap();
+            obj_terms.push((v, 1));
+            block_a.push(v);
+        }
+        for i in 0..130 {
+            let u = block_a.get(i).copied().unwrap();
+            let v = block_a.get((i + 1) % 130).copied().unwrap();
+            mb.add_linear_domain(
+                vec![(u, 1), (v, 1)],
+                domain::Range::AtLeast(1),
+                milp_core::problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        // Block B: small 5-cycle component.
+        let mut block_b = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let v = mb.add_binary().unwrap();
+            obj_terms.push((v, 1));
+            block_b.push(v);
+        }
+        for i in 0..5 {
+            let u = block_b.get(i).copied().unwrap();
+            let v = block_b.get((i + 1) % 5).copied().unwrap();
+            mb.add_linear_domain(
+                vec![(u, 1), (v, 1)],
+                domain::Range::AtLeast(1),
+                milp_core::problem::constraint::Origin::Model(tag),
+            )
+            .unwrap();
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj_terms,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let mip_policy = policy::MipPolicy::default();
+        let level_defs: Vec<_> = prob.objectives().levels().map(|(id, l)| (id, *l)).collect();
+
+        let super::InitialBlocks::Ready { blocks, .. } =
+            super::build_initial_blocks(&prob, &level_defs, &mip_policy, &[])
+        else {
+            panic!("expected Ready initial blocks");
+        };
+        assert_eq!(
+            blocks.len(),
+            2,
+            "independent components must decompose regardless of row/column dimensions"
+        );
+    }
+
+    #[test]
+    fn solve_all_levels_with_overrides_applies_independent_per_level_policies() {
+        let mut mb = builder::Builder::new();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let x0 = mb.add_binary().unwrap();
+        let mut clique_vars = Vec::with_capacity(8);
+        for _ in 0..8 {
+            clique_vars.push(mb.add_binary().unwrap());
+        }
+        for i in 0..8 {
+            for j in (i + 1)..8 {
+                let u = clique_vars.get(i).copied().unwrap();
+                let v = clique_vars.get(j).copied().unwrap();
+                mb.add_linear_domain(
+                    vec![(u, 1), (v, 1)],
+                    domain::Range::AtMost(1),
+                    milp_core::problem::constraint::Origin::Model(tag),
+                )
+                .unwrap();
+            }
+        }
+        let y2 = mb.add_binary().unwrap();
+
+        let l0 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let l1 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                clique_vars
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v, -10_i64 - i64::try_from(i).unwrap_or(0))),
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let l2 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(y2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+
+        // Level 0 settles Optimal and requests DropHold; Level 1 has tight node/work cap and
+        // Stop mode: Level 0's DropHold must NOT leak into Level 1 and force advancing to Level 2.
+        let mut base = policy::MipPolicy::default();
+        base.cuts.enabled = policy::Switch::Off;
+        base.search.par_root.enabled = policy::Switch::Off;
+        base.heur.enabled = policy::Switch::Off;
+        base.presolve.enabled = policy::Switch::Off;
+
+        let mut pol_l0 = base;
+        pol_l0.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::DropHold;
+        pol_l0.search.budgets.level_work_limit = Some(policy::DetBudget::from_ticks(16));
+
+        let mut pol_l1 = base;
+        pol_l1.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::Stop;
+        pol_l1.search.budgets.level_work_limit = Some(policy::DetBudget::from_ticks(1));
+        pol_l1.search.budgets.node_limit =
+            Some(policy::PositiveU64::new(1, "node_limit").expect("positive"));
+
+        let pol_l2 = base;
+        let overrides = vec![(l0, pol_l0), (l1, pol_l1), (l2, pol_l2)];
+        let execution = exec::Execution::Inline;
+        let mut obs = NoopObserver;
+        let out = super::solve_all_levels_with_overrides(
+            &prob,
+            &base,
+            &overrides,
+            &execution,
+            &[],
+            None,
+            &mut obs,
+        )
+        .expect("lex solve with overrides succeeds");
+        assert_eq!(
+            out.levels.len(),
+            2,
+            "Stop on unsettled level 1 must halt before level 2: {:?}",
+            out.levels
+        );
+        assert_eq!(
+            out.levels.first().map(|l| l.status),
+            Some(search::SolveStatus::Optimal)
+        );
+        assert!(
+            matches!(
+                out.levels.get(1).map(|l| l.status),
+                Some(
+                    search::SolveStatus::FeasibleStopped { .. }
+                        | search::SolveStatus::UnsettledStopped { .. }
+                )
+            ),
+            "level 1 should hit its independent tight budget, got {:?}",
+            out.levels.get(1).map(|l| l.status)
         );
     }
 }

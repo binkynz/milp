@@ -37,6 +37,7 @@ pub(crate) fn solve(
         SolveInput {
             built,
             mip_policy: &derived.mip,
+            level_policies: derived.level_policies,
             execution,
             warm_starts,
             time_limit: opts.time_limit,
@@ -79,6 +80,7 @@ pub(crate) fn solve_certified(
         SolveInput {
             built,
             mip_policy: &derived.mip,
+            level_policies: derived.level_policies,
             execution,
             warm_starts: &[],
             time_limit: opts.time_limit,
@@ -93,6 +95,10 @@ pub(crate) fn solve_certified(
 struct SolveInput<'a> {
     built: &'a model::BuiltModel,
     mip_policy: &'a milp_mip::policy::MipPolicy,
+    level_policies: Vec<(
+        milp_core::problem::objective::LevelId,
+        milp_mip::policy::MipPolicy,
+    )>,
     execution: exec::Execution,
     warm_starts: &'a [outcome::WarmStart],
     time_limit: Option<options::TimeLimit>,
@@ -190,7 +196,8 @@ fn run_solve(
 
     let req = mip_search::SearchRequest::new(prob_ref, input.mip_policy, input.execution.to_core())
         .with_cancel(Some(&internal_cancel))
-        .with_initial_starts(&scaled_starts);
+        .with_initial_starts(&scaled_starts)
+        .with_level_overrides(input.level_policies);
 
     let rescale_opt = prob_ref.rescale();
     let senses = input.built.senses();

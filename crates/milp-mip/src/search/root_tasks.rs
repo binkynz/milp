@@ -6,7 +6,7 @@ use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
-use crate::cuts::{cut, gomory, pool, round, scheduler, separate, settings};
+use crate::cuts::cut;
 use crate::heur::{self, suite};
 use crate::kernel::metrics;
 use crate::lp_bridge::{basis, direct, session, verify};
@@ -28,6 +28,7 @@ pub(crate) struct RootTaskOutput {
     pub(crate) primals: Option<Vec<f64>>,
     pub(crate) basis: Option<basis::BasisState>,
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
+    pub(crate) lp_session: Option<Box<session::LpSession>>,
 }
 
 /// Shared read-only environment passed to all parallel root workers (`Send + Sync`).
@@ -96,7 +97,7 @@ pub(crate) fn run_root_worker_task(
             let rc_bundle = lp.take_reduced_costs();
             let bas = Some(lp.capture_basis(env.mip_policy.search.lex_hold.carry_warm_basis));
             let mut primals = lp.primal_iterate();
-            let mut separated_cuts = Vec::new();
+            let separated_cuts = Vec::new();
             let fixings = Vec::new();
 
             if let session::LpOutcome::Optimal {
@@ -104,57 +105,6 @@ pub(crate) fn run_root_worker_task(
             } = out
             {
                 primals = Some(opt_p.clone());
-
-                if env.mip_policy.cuts.enabled.is_on() {
-                    let t_cut = clk.spent_sub_ticks();
-                    let cut_settings = settings::CutSettings::from_policy(env.mip_policy.cuts);
-                    let col_sides = crate::cuts::exact::read_session_col_bound_sides(prob, &lp);
-                    let row_sides = crate::cuts::exact::read_session_row_bound_sides(prob, &lp);
-                    let model_ctx = separate::ModelContext::new(prob, &env.ctx.problems.structure);
-                    let relax_state = separate::RelaxationState::new(&col_sides, &row_sides, opt_p);
-                    let scope = separate::SeparationScope::root(
-                        env.ctx.objective.base_validity,
-                        active_level,
-                    );
-                    let mut local_pool = pool::CutPool::with_capacity(
-                        cut_settings.policy.pool_capacity.get() as usize,
-                    );
-                    let budget = scheduler::RoundBudget::new(
-                        cut_settings.policy.budget_cuts_cap.get() as usize,
-                        cut_settings.policy.budget_nnz_mult.get() as usize
-                            * prob.columns().len().max(1),
-                        env.worker_stage_budget_sub_ticks,
-                    );
-                    let round_driver = round::CutRound::new(env.mip_policy.cuts);
-                    let rem_cut_cap = frame_cap.saturating_sub(t_cut);
-                    let mapping = gomory::TableauRowMapping::empty();
-                    let tableau = round::TableauInput {
-                        session: &mut lp,
-                        mapping: &mapping,
-                    };
-                    let mut cut_frame = clk.push_frame_sub_ticks(rem_cut_cap);
-                    let _c_out = round_driver.run(
-                        round::CutRoundInput::new(
-                            model_ctx,
-                            relax_state,
-                            scope,
-                            budget,
-                            cut_settings,
-                        )
-                        .with_cancel(cancel),
-                        &[],
-                        Some(tableau),
-                        &mut local_pool,
-                        cut_frame.clock_mut(),
-                    );
-                    let _ = cut_frame.finish();
-                    for entry in local_pool.iter() {
-                        if accept_nonbin_cut(prob, &entry.cut, &env.mip_policy.search.par_root) {
-                            separated_cuts.push(entry.cut.clone());
-                        }
-                    }
-                    delta.record_phase_elapsed(metrics::Phase::RootCuts, t_cut, &clk);
-                }
             }
 
             let clk_delta = clk.take_delta();
@@ -172,12 +122,15 @@ pub(crate) fn run_root_worker_task(
                 primals,
                 basis: bas,
                 reduced_costs: rc_bundle,
+                lp_session: Some(Box::new(lp)),
             })
         }
         search::RootTaskRole::AuxLp => {
             // Meter auxiliary LP creation and solve strictly with DetClock frames without dimension blacklists.
             let t_setup = clk.spent_sub_ticks();
-            let mut frame = clk.push_frame_sub_ticks(env.effective_frame_cap());
+            let aux_cap = aux_lp_budget_sub_ticks(env.worker_stage_budget_sub_ticks);
+            let frame_cap = aux_cap.min(env.effective_frame_cap()).max(1);
+            let mut frame = clk.push_frame_sub_ticks(frame_cap);
             let mut aux = session::LpSession::from_lowered(
                 Arc::clone(&env.lowered),
                 alternate_aux_lp_policy(env.mip_policy.lp_bridge, env.round_index),
@@ -187,7 +140,7 @@ pub(crate) fn run_root_worker_task(
             }
             let mut req = session::LpRequest::from_policy(&env.mip_policy.lp_bridge)
                 .with_reduced_costs(policy::Switch::On);
-            let cap = clock::QuantizedCap::from_sub_ticks(env.worker_stage_budget_sub_ticks);
+            let cap = clock::QuantizedCap::from_sub_ticks(aux_cap);
             req.work = policy::DetBudget::from_sub_ticks(cap.sub_ticks().max(1));
             let out = aux.solve(req, cancel_atomic, frame.clock_mut())?;
             let _ = frame.finish();
@@ -219,21 +172,20 @@ pub(crate) fn run_root_worker_task(
                 primals,
                 basis: bas,
                 reduced_costs: aux_rc,
+                lp_session: None,
             })
         }
         search::RootTaskRole::DiveWorker => {
             let t_heur = clk.spent_sub_ticks();
-            let heur_cap_ticks = if env.incumbent_bound.is_none() {
-                512
-            } else {
-                256
-            };
-            let heur_cap = env
-                .effective_frame_cap()
-                .min(policy::DetBudget::from_ticks(heur_cap_ticks).sub_ticks());
-            let mut frame = clk.push_frame_sub_ticks(heur_cap.max(1));
+            let stage_cap = env
+                .worker_stage_budget_sub_ticks
+                .min(dive_worker_cap_sub_ticks(env.round_index))
+                .max(1);
+            let frame_cap = stage_cap.min(env.effective_frame_cap()).max(1);
+            let mut frame = clk.push_frame_sub_ticks(frame_cap);
             let mut suite_driver =
                 suite::HeurSuite::new(env.mip_policy.heur, env.mip_policy.lp_bridge);
+            suite_driver.set_shared_model(Some(Arc::clone(&env.ctx.problems.kernel_model)));
             suite_driver.set_lowered_model(Some(Arc::clone(&env.lowered)));
             suite_driver.set_warm_basis(env.initial_basis.clone());
             let relaxed = env
@@ -262,15 +214,21 @@ pub(crate) fn run_root_worker_task(
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 tree_nodes_explored: 0,
                 metrics: &m_snap,
-                stage_budget_sub_ticks: Some(heur_cap.max(1)),
+                stage_budget_sub_ticks: Some(stage_cap),
                 cancel,
                 selected_rules: Some(explicit_rules),
+                active_slot: env.ctx.objective.active_slot,
             };
             let candidates = suite_driver.run_stage(stage_req, frame.clock_mut())?;
             let _ = frame.finish();
             let spent = clk.spent_sub_ticks().saturating_sub(t_heur);
             let sw = suite_driver.last_stage_work();
-            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent);
+            let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent);
+            let root_heur_ticks = spent.saturating_sub(sub_mip_ticks);
+            delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, root_heur_ticks);
+            if sub_mip_ticks > 0 {
+                delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip_ticks);
+            }
             delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
             let mut ledger = suite_driver.ledger;
             let outcome = if candidates.is_empty() {
@@ -300,6 +258,7 @@ pub(crate) fn run_root_worker_task(
                 primals: None,
                 basis: None,
                 reduced_costs: None,
+                lp_session: None,
             })
         }
     }
@@ -374,18 +333,17 @@ fn root_worker_rule_slice(
                     ]
                 } else if has_lp {
                     &[
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Coefficient),
-                        heur::ledger::RuleFamily::Rens,
                         heur::ledger::RuleFamily::DepGraph,
                         heur::ledger::RuleFamily::RapidClique,
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Coefficient),
                     ]
                 } else {
                     &[
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::IntervalSweep,
                         heur::ledger::RuleFamily::DepGraph,
                         heur::ledger::RuleFamily::RapidClique,
+                        heur::ledger::RuleFamily::FeasibilityPump,
+                        heur::ledger::RuleFamily::IntervalSweep,
                     ]
                 }
             }
@@ -480,4 +438,59 @@ pub(crate) fn should_trigger_root_fixing_restart(
         .saturating_add(usize::try_from(par_root.restart_fixing_minor_offset.get()).unwrap_or(0));
 
     fixed_count >= minor_threshold.max(1)
+}
+
+/// Maximum deterministic `DetClock` work budget (in ticks) for parallel `AuxLp` lanes.
+const AUX_LP_CAP_TICKS: u64 = 256;
+
+const fn aux_lp_budget_sub_ticks(worker_stage_budget_sub_ticks: u64) -> u64 {
+    let cap = policy::DetBudget::from_ticks(AUX_LP_CAP_TICKS).sub_ticks();
+    if worker_stage_budget_sub_ticks == 0 {
+        1
+    } else if worker_stage_budget_sub_ticks < cap {
+        worker_stage_budget_sub_ticks
+    } else {
+        cap
+    }
+}
+
+/// Deterministic `DetClock` per-round heuristic work cap for parallel `DiveWorker` lanes
+/// (128 ticks initially, decaying smoothly by 2x per round down to a 32-tick floor).
+const fn dive_worker_cap_sub_ticks(round_index: u32) -> u64 {
+    let shift = if round_index > 2 { 2 } else { round_index };
+    let ticks = 128_u64 >> shift;
+
+    policy::DetBudget::from_ticks(ticks).sub_ticks()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::policy;
+
+    #[test]
+    fn dive_worker_cap_is_bounded_by_128_ticks_per_round_and_decays() {
+        let max_round0 = policy::DetBudget::from_ticks(128).sub_ticks();
+        assert_eq!(super::dive_worker_cap_sub_ticks(0), max_round0);
+        assert_eq!(
+            super::dive_worker_cap_sub_ticks(1),
+            policy::DetBudget::from_ticks(64).sub_ticks()
+        );
+        assert_eq!(
+            super::dive_worker_cap_sub_ticks(2),
+            policy::DetBudget::from_ticks(32).sub_ticks()
+        );
+        assert_eq!(
+            super::dive_worker_cap_sub_ticks(5),
+            policy::DetBudget::from_ticks(32).sub_ticks()
+        );
+    }
+
+    #[test]
+    fn aux_lp_budget_is_capped_at_256_ticks() {
+        let cap_256 = policy::DetBudget::from_ticks(256).sub_ticks();
+        let cap_512 = policy::DetBudget::from_ticks(512).sub_ticks();
+        let cap_64 = policy::DetBudget::from_ticks(64).sub_ticks();
+        assert_eq!(super::aux_lp_budget_sub_ticks(cap_512), cap_256);
+        assert_eq!(super::aux_lp_budget_sub_ticks(cap_64), cap_64);
+    }
 }

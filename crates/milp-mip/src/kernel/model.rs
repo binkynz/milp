@@ -6,6 +6,8 @@ use thiserror::Error;
 use milp_core::domain;
 use milp_core::problem::{self, column, constraint, objective};
 
+use crate::policy;
+
 /// Errors produced when lowering a [`problem::Problem`] into [`Model`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -194,6 +196,8 @@ pub struct Model {
     col_ind_payload_entries: Vec<ColRowEntry>,
     col_card_offsets: Vec<usize>,
     col_card_slots: Vec<usize>,
+    integer_density_per_mille: policy::PerMille,
+    has_continuous_columns: bool,
 }
 
 impl Model {
@@ -202,15 +206,28 @@ impl Model {
     pub fn from_problem(problem: &problem::Problem) -> Result<Self, ModelError> {
         let num_cols = problem.columns().len();
         let mut columns = Vec::with_capacity(num_cols);
+        let mut int_cols = 0_usize;
+        let mut has_continuous_columns = false;
         for (id, col) in problem.columns().iter() {
+            let integrality = col.integrality();
+            match integrality {
+                column::Integrality::Integer => int_cols = int_cols.saturating_add(1),
+                column::Integrality::Continuous => has_continuous_columns = true,
+            }
             columns.push(ColumnSpec {
                 id,
                 lower: side_to_endpoint(col.lower()),
                 upper: side_to_endpoint(col.upper()),
-                integrality: col.integrality(),
+                integrality,
                 binary: col.is_binary(),
             });
         }
+        let integer_density_per_mille = int_cols
+            .saturating_mul(1_000)
+            .checked_div(num_cols)
+            .map_or(policy::PerMille::ZERO, |ratio| {
+                policy::PerMille::const_clamped(u32::try_from(ratio).unwrap_or(1_000))
+            });
 
         let mut linear_rows = Vec::with_capacity(problem.constraints().linear_count());
         let mut linear_terms = Vec::new();
@@ -351,7 +368,21 @@ impl Model {
             col_ind_payload_entries,
             col_card_offsets,
             col_card_slots,
+            integer_density_per_mille,
+            has_continuous_columns,
         })
+    }
+
+    /// Fraction of integer columns across all variables in per-mille units.
+    #[must_use]
+    pub const fn integer_density_per_mille(&self) -> policy::PerMille {
+        self.integer_density_per_mille
+    }
+
+    /// Returns `true` when this model contains at least one continuous column.
+    #[must_use]
+    pub const fn has_continuous_columns(&self) -> bool {
+        self.has_continuous_columns
     }
 
     /// Number of problem columns.

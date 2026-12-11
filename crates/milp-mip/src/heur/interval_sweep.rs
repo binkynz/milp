@@ -225,6 +225,11 @@ pub fn sweep_in_place(
     inc.is_all_satisfied()
 }
 
+pub(crate) struct IntervalSweepSuiteOpts {
+    pub(crate) cfg: IntervalSweepConfig,
+    pub(crate) active_slot: usize,
+}
+
 /// Runs multi-seed 1-opt coordinate interval sweep within `clock`'s active frame.
 pub fn run_interval_sweep(
     km: &model::Model,
@@ -235,6 +240,30 @@ pub fn run_interval_sweep(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    run_interval_sweep_in_suite(
+        km,
+        st_opt,
+        relaxation,
+        lp_policy,
+        IntervalSweepSuiteOpts {
+            cfg,
+            active_slot: 0,
+        },
+        cancel,
+        clock,
+    )
+}
+
+pub(crate) fn run_interval_sweep_in_suite(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    relaxation: Option<&space::Relaxed>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: IntervalSweepSuiteOpts,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let cfg = opts.cfg;
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
         return Ok(None);
     }
@@ -256,14 +285,14 @@ pub fn run_interval_sweep(
         return Ok(None);
     }
 
-    let obj_coeffs = verify::objective_coeffs_i64(km);
+    let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
     let km_arc = Arc::new(km.clone());
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
     let mut base_trail = trail::Trail::from_model(km);
     let level_id = km
         .levels()
-        .first()
+        .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     match prop.propagate(&mut base_trail, st, level_id, None, clock) {
@@ -336,12 +365,16 @@ pub fn run_interval_sweep(
             continue;
         }
 
-        if let Some(cand) = verify::complete_and_verify_i64(
+        if let Some(cand) = verify::complete_and_verify_target(
             km,
             &vals,
             lp_policy,
-            heur::CandidateSource::Rounding,
-            slot,
+            verify::CompletionTarget {
+                source: heur::CandidateSource::Rounding,
+                slot,
+                defer_completion: false,
+                active_slot: opts.active_slot,
+            },
             cancel,
             clock,
         )? {

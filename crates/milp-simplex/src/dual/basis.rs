@@ -470,6 +470,20 @@ impl Basis {
         touched
     }
 
+    pub(crate) fn take_clock_work_deltas(&mut self) -> counter::ClockWorkDeltas {
+        let (factor, eliminated, replaced) = self.inverse.take_clock_work_deltas();
+        let (dse_update, refresh, devex) = self.pricing.take_clock_work_deltas();
+        counter::ClockWorkDeltas {
+            factor,
+            eliminated,
+            replaced,
+            dse_update,
+            refresh,
+            devex,
+            ..counter::ClockWorkDeltas::default()
+        }
+    }
+
     // The diagnostics the factor and pricing recorded since the last call.
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.inverse.drain_into(diagnostics);
@@ -1916,6 +1930,10 @@ pub(crate) mod inverse {
 
         pub(crate) fn take_touched(&mut self) -> counter::Touched {
             self.factor.take_touched()
+        }
+
+        pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64, u64) {
+            self.factor.take_clock_work_deltas()
         }
 
         pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {

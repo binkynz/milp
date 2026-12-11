@@ -61,6 +61,17 @@ pub fn run_polish(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let (cand, _) = run_polish_detailed(km, req, cancel, clock)?;
+
+    Ok(cand)
+}
+
+pub(crate) fn run_polish_detailed(
+    km: &model::Model,
+    req: PolishRequest<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<(Option<heur::PrimalCandidate>, u64), heur::HeurError> {
     let pool = req.pool;
     let incumbent = req.incumbent;
     let heur_policy = req.heur_policy;
@@ -71,7 +82,7 @@ pub fn run_polish(
         || heur_policy.polish_submip_enabled == policy::Switch::Off
         || cfg.mode == policy::PolishMode::Off
     {
-        return Ok(None);
+        return Ok((None, 0));
     }
 
     let base_vals = if let Some(best_entry) = pool.best() {
@@ -79,13 +90,14 @@ pub fn run_polish(
     } else if let Some(inc) = incumbent {
         inc
     } else {
-        return Ok(None);
+        return Ok((None, 0));
     };
 
     let slot = ledger::RuleFamily::Polish.slot();
     let obj_coeffs = verify::objective_coeffs_i64(km);
     let mut best_obj = verify::evaluate_level_objective_exact(km, 0, base_vals);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
+    let mut total_lp_solves = 0_u64;
 
     // 1. Fast local coordinate interval sweep polish over incumbent.
     let all_int = base_vals.iter().enumerate().all(|(c, v)| {
@@ -140,11 +152,43 @@ pub fn run_polish(
     }
 
     // 2. Bounded pool-consensus / partial-fix polishing sub-MIP passes.
+    //    `PolishMode::Auto` activates sub-MIP passes only when sub-MIPs are enabled
+    //    and either a diverse pool partner exists (consensus fixing) or local
+    //    branching polishing is enabled (using tighter single-pass fixing).
     let partner_vals = pool
         .diverse_partner(km)
         .map(|p| p.candidate.values.as_slice());
+    let (run_submip_passes, eff_passes, eff_fixing_pm) = match cfg.mode {
+        policy::PolishMode::Off => (false, 0, cfg.target_fixing_per_mille),
+        policy::PolishMode::On => (
+            heur_policy.submip.enabled == policy::Switch::On,
+            cfg.max_passes.max(1),
+            cfg.target_fixing_per_mille,
+        ),
+        policy::PolishMode::Auto => {
+            let has_pool_consensus = partner_vals.is_some() || pool.entries().len() >= 2;
+            let allowed = heur_policy.submip.enabled == policy::Switch::On
+                && (has_pool_consensus
+                    || heur_policy.submip.local_branching_enabled == policy::Switch::On);
+            let passes = if has_pool_consensus {
+                cfg.max_passes.max(1)
+            } else {
+                1
+            };
+            let fix_pm = if has_pool_consensus {
+                cfg.target_fixing_per_mille
+            } else {
+                cfg.target_fixing_per_mille.max(650)
+            };
+            (allowed, passes, fix_pm)
+        }
+    };
 
-    for pass in 0..cfg.max_passes.max(1) {
+    if !run_submip_passes {
+        return Ok((best_cand, total_lp_solves));
+    }
+
+    for pass in 0..eff_passes {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -191,7 +235,7 @@ pub fn run_polish(
 
         let target_fix = (int_candidates
             .len()
-            .saturating_mul(usize::try_from(cfg.target_fixing_per_mille.min(900)).unwrap_or(500)))
+            .saturating_mul(usize::try_from(eff_fixing_pm.min(900)).unwrap_or(500)))
             / 1_000;
         let fix_count = target_fix
             .max(1)
@@ -211,9 +255,14 @@ pub fn run_polish(
             cutoff_objective_upper: Some(best_obj.clone()),
             source: heur::CandidateSource::Polish,
             slot,
+            active_slot: 0,
+            stop_mode: submip::SubMipStopMode::ContinueImproving,
         };
 
-        if let Some(cand) = submip::run_submip(km, &spec, heur_policy, lp_policy, cancel, clock)?
+        let sub_out =
+            submip::run_submip_detailed(km, &spec, None, heur_policy, lp_policy, cancel, clock)?;
+        total_lp_solves = total_lp_solves.saturating_add(sub_out.lp_solves);
+        if let Some(cand) = sub_out.candidate
             && cand.objective < best_obj
         {
             best_obj = cand.objective.clone();
@@ -221,7 +270,7 @@ pub fn run_polish(
         }
     }
 
-    Ok(best_cand)
+    Ok((best_cand, total_lp_solves))
 }
 
 #[cfg(test)]

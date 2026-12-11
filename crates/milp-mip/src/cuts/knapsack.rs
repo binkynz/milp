@@ -37,130 +37,12 @@ enum BoundSense {
 }
 
 #[derive(Clone)]
-pub(super) struct VarBound {
-    pub(super) binary: column::Id,
-    pub(super) factor: i128,
-    pub(super) offset: i128,
-    pub(super) validity: validity::Validity,
-    pub(super) rows: Vec<(cut::RowPremise, i128)>,
-}
-
-type VubKey = (column::Id, column::Id, i128, i128);
-type CachedVubPremise = Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)>;
-
-pub(super) struct VarBoundIndex {
-    vubs: BTreeMap<column::Id, Vec<VarBound>>,
-    vlbs: BTreeMap<column::Id, Vec<VarBound>>,
-    premise_cache: BTreeMap<VubKey, CachedVubPremise>,
-}
-
-impl VarBoundIndex {
-    fn from_bases(
-        env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
-        work: &mut u64,
-    ) -> Option<Self> {
-        let mut vubs: BTreeMap<column::Id, Vec<VarBound>> = BTreeMap::new();
-        let mut vlbs: BTreeMap<column::Id, Vec<VarBound>> = BTreeMap::new();
-
-        for base in bases {
-            if env.is_cancelled() {
-                return None;
-            }
-            if *work >= env.control.budget {
-                break;
-            }
-            *work = work.saturating_add(1);
-            if base.derivation.len() != 2 {
-                continue;
-            }
-            let mut terms = base.derivation.terms();
-            let (Some((c0, a0)), Some((c1, a1)), None) = (terms.next(), terms.next(), terms.next())
-            else {
-                continue;
-            };
-            let b0 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c0);
-            let b1 = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, c1);
-            if b0 == b1 {
-                continue;
-            }
-            let (var, a_var, bin, a_bin) = if b1 {
-                (c0, a0, c1, a1)
-            } else {
-                (c1, a1, c0, a0)
-            };
-            if a_var == 0 || a_bin == 0 || is_fixed_col(env, var) || is_fixed_col(env, bin) {
-                continue;
-            }
-            let Some(abs_var) = a_var.checked_abs() else {
-                continue;
-            };
-            let rhs = base.derivation.upper();
-            if a_bin % abs_var != 0 || rhs % abs_var != 0 {
-                continue;
-            }
-            let Some(rows) = separate::scale_vub_rows(&base.rows, abs_var) else {
-                continue;
-            };
-            let scope = if separate::is_global_binary_column(env.model.problem, bin) {
-                base.validity
-            } else if let Some(joined) =
-                separate::join_validity(base.validity, env.scope.validity, env.scope.lineage)
-            {
-                joined
-            } else {
-                continue;
-            };
-
-            if a_var > 0 {
-                if let (Some(factor), Some(offset)) = (
-                    a_bin.checked_neg().and_then(|n| n.checked_div(abs_var)),
-                    rhs.checked_div(abs_var),
-                ) && factor != 0
-                {
-                    vubs.entry(var).or_default().push(VarBound {
-                        binary: bin,
-                        factor,
-                        offset,
-                        validity: scope,
-                        rows,
-                    });
-                }
-            } else if let (Some(factor), Some(offset)) = (
-                a_bin.checked_div(abs_var),
-                rhs.checked_div(abs_var).and_then(i128::checked_neg),
-            ) && factor != 0
-            {
-                vlbs.entry(var).or_default().push(VarBound {
-                    binary: bin,
-                    factor,
-                    offset,
-                    validity: scope,
-                    rows,
-                });
-            }
-        }
-
-        Some(Self {
-            vubs,
-            vlbs,
-            premise_cache: BTreeMap::new(),
-        })
-    }
-
-    fn vub_premise(
-        &mut self,
-        env: &separate::SeparationEnv<'_>,
-        bases: &[separate::BaseInequality],
-        vub: structure::VubEntry,
-    ) -> Option<&(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
-        let key = (vub.variable, vub.binary, vub.factor, vub.offset);
-
-        self.premise_cache
-            .entry(key)
-            .or_insert_with(|| separate::find_vub_row_premise(env, bases, vub))
-            .as_ref()
-    }
+struct VarBound {
+    binary: column::Id,
+    factor: i128,
+    offset: i128,
+    validity: validity::Validity,
+    rows: Vec<(cut::RowPremise, i128)>,
 }
 
 pub(super) struct BinaryKnapsack {
@@ -193,14 +75,37 @@ pub fn separate(
     let mut work = 0_u64;
     let mut cuts = Vec::new();
     let cfg = env.control.settings.knapsack;
-    let mut var_bounds = if cfg.bound_substitution.is_on() {
-        match VarBoundIndex::from_bases(env, bases, &mut work) {
-            Some(vb) => Some(vb),
-            None => return separate::SeparationResult::cancelled(cuts, work),
+    let bound_sub_on = cfg.bound_substitution.is_on();
+    let mut local_derived: Option<separate::DerivedVubIndex> = None;
+    if bound_sub_on && env.vlbs().is_none() {
+        let Some(mut built) = separate::DerivedVubIndex::from_bases_budgeted(
+            env.model.problem,
+            env.relaxation.col_sides,
+            env.scope,
+            bases,
+            separate::DerivedWorkMeter::new(env.control.budget, &mut work, env.control.cancel),
+        ) else {
+            return separate::SeparationResult::cancelled(cuts, work);
+        };
+        if built
+            .merge_vub_table_budgeted(
+                env.model.problem,
+                &env.model.structure.vubs,
+                env.control.budget,
+                &mut work,
+                env.control.cancel,
+            )
+            .is_none()
+        {
+            return separate::SeparationResult::cancelled(cuts, work);
         }
-    } else {
-        None
+        local_derived = Some(built);
+    }
+    let eff_env = match local_derived.as_ref() {
+        Some(idx) => env.with_derived_vubs(idx),
+        None => *env,
     };
+    let env = &eff_env;
     if work >= env.control.budget {
         return separate::SeparationResult::completed(cuts, work);
     }
@@ -211,7 +116,7 @@ pub fn separate(
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
         }
-        if !cuts.is_empty() && work >= env.control.budget {
+        if work >= env.control.budget {
             break;
         }
         work = work.saturating_add(
@@ -219,10 +124,13 @@ pub fn separate(
                 .unwrap_or(0)
                 .saturating_mul(4),
         );
-        if let Some(knapsack) = extract_knapsack(env, bases, base, var_bounds.as_mut())
-            && let Some(cut) = separate_knapsack(env, &mut base_lookup, &knapsack)
+        if let Some(knapsack) = extract_knapsack(env, base, bound_sub_on)
+            && let Some(cut) = separate_knapsack(env, &mut base_lookup, &knapsack, &mut work)
         {
             cuts.push(cut);
+        }
+        if env.is_cancelled() {
+            return separate::SeparationResult::cancelled(cuts, work);
         }
         if work >= env.control.budget {
             break;
@@ -241,9 +149,8 @@ fn is_fixed_col(env: &separate::SeparationEnv<'_>, col: column::Id) -> bool {
 
 fn extract_knapsack(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
     base: &separate::BaseInequality,
-    mut var_bounds: Option<&mut VarBoundIndex>,
+    bound_sub_on: bool,
 ) -> Option<BinaryKnapsack> {
     let mut capacity = base.derivation.upper();
     let mut validity =
@@ -277,8 +184,8 @@ fn extract_knapsack(
             continue;
         }
 
-        if let Some(bounds) = var_bounds.as_deref_mut()
-            && let Some(sub) = select_var_bound(env, bases, bounds, col, coeff, *sides, fix_tol)
+        if bound_sub_on
+            && let Some(sub) = select_var_bound(env, col, coeff, *sides, fix_tol)
             && let Some(next_val) =
                 separate::join_validity(validity, sub.validity, env.scope.lineage)
             && let Some(delta_bin) = coeff.checked_mul(sub.factor)
@@ -292,7 +199,7 @@ fn extract_knapsack(
                 .checked_add(delta_bin)
         {
             let mut scaled_rows = Vec::with_capacity(sub.rows.len());
-            let mut rows_ok = !sub.rows.is_empty();
+            let mut rows_ok = !env.is_certified_vipr() || !sub.rows.is_empty();
             for &(rp, w) in &sub.rows {
                 if let Some(mult) = abs_c.checked_mul(w) {
                     scaled_rows.push((rp, mult));
@@ -372,8 +279,6 @@ fn extract_knapsack(
 
 fn select_var_bound(
     env: &separate::SeparationEnv<'_>,
-    bases: &[separate::BaseInequality],
-    bounds: &mut VarBoundIndex,
     col: column::Id,
     coeff: i128,
     sides: exact::BoundSides,
@@ -393,7 +298,10 @@ fn select_var_bound(
     let mut best: Option<(f64, i128, VarBound)> = None;
 
     let mut consider_candidate = |cand: VarBound| {
-        if cand.binary == col || cand.factor == 0 || cand.rows.is_empty() {
+        if cand.binary == col
+            || cand.factor == 0
+            || (env.is_certified_vipr() && cand.rows.is_empty())
+        {
             return;
         }
         let lit = structure::BinaryLiteral::new(cand.binary, structure::BinaryPolarity::One);
@@ -444,36 +352,46 @@ fn select_var_bound(
         }
     };
 
-    let list = match sense {
-        BoundSense::Upper => bounds.vubs.get(&col),
-        BoundSense::Lower => bounds.vlbs.get(&col),
+    let table_entries: &[structure::VubEntry] = match sense {
+        BoundSense::Upper => env.vubs().entries_of(col),
+        BoundSense::Lower => env.vlbs().map_or(&[], |t| t.entries_of(col)),
     };
-    if let Some(entries) = list {
-        for vb in entries {
-            consider_candidate(vb.clone());
+    for &entry in table_entries {
+        if entry.variable != col
+            || entry.factor == 0
+            || !structure::is_valid_at(entry.validity, env.scope.level, env.scope.lineage)
+            || !separate::is_binary_column(
+                env.model.problem,
+                env.relaxation.col_sides,
+                entry.binary,
+            )
+            || is_fixed_col(env, entry.binary)
+        {
+            continue;
         }
-    }
-
-    if sense == BoundSense::Upper
-        && let Some(&vub) =
-            separate::vub_of_col(env.vubs(), col, env.scope.level, env.scope.lineage)
-        && vub.variable != col
-        && vub.factor != 0
-        && separate::is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
-        && !is_fixed_col(env, vub.binary)
-        && let Some((rows, row_val)) = bounds.vub_premise(env, bases, vub).cloned()
-        && let Some(vub_scope) = separate::join_validity(vub.validity, row_val, env.scope.lineage)
-    {
-        let scope = if separate::is_global_binary_column(env.model.problem, vub.binary) {
-            Some(vub_scope)
+        let premise = match sense {
+            BoundSense::Upper => env.derived_vub_premise(entry),
+            BoundSense::Lower => env.derived_vlb_premise(entry),
+        };
+        let (rows, row_val) = match premise {
+            Some((rows, row_val)) if !rows.is_empty() => (rows, row_val),
+            _ if !env.is_certified_vipr() => (Vec::new(), entry.validity),
+            _ => continue,
+        };
+        let Some(entry_scope) = separate::join_validity(entry.validity, row_val, env.scope.lineage)
+        else {
+            continue;
+        };
+        let scope = if separate::is_global_binary_column(env.model.problem, entry.binary) {
+            Some(entry_scope)
         } else {
-            separate::join_validity(vub_scope, env.scope.validity, env.scope.lineage)
+            separate::join_validity(entry_scope, env.scope.validity, env.scope.lineage)
         };
         if let Some(validity) = scope {
             consider_candidate(VarBound {
-                binary: vub.binary,
-                factor: vub.factor,
-                offset: vub.offset,
+                binary: entry.binary,
+                factor: entry.factor,
+                offset: entry.offset,
                 validity,
                 rows,
             });
@@ -487,6 +405,7 @@ fn separate_knapsack(
     env: &separate::SeparationEnv<'_>,
     base_lookup: &mut separate::SupportBaseLookup<'_>,
     knapsack: &BinaryKnapsack,
+    work: &mut u64,
 ) -> Option<cut::Cut> {
     let cfg = env.control.settings.knapsack;
     let fix_tol = cfg.fix_tol.approximate();
@@ -599,7 +518,7 @@ fn separate_knapsack(
             }
             if !f1.is_empty() {
                 for order in [CoverOrder::Density, CoverOrder::Value] {
-                    consider(lift_cover(
+                    let cand_cut = lift_cover(
                         env,
                         knapsack,
                         CoverPartition {
@@ -609,7 +528,9 @@ fn separate_knapsack(
                         },
                         res_cap,
                         order,
-                    ));
+                        work,
+                    );
+                    consider(cand_cut);
                 }
             }
         }
@@ -623,7 +544,7 @@ fn separate_knapsack(
     let all_cand: Vec<(structure::BinaryLiteral, i128)> = frac.into_iter().chain(f1_cand).collect();
     if !all_cand.is_empty() {
         for order in [CoverOrder::Density, CoverOrder::Value] {
-            consider(lift_cover(
+            let cand_cut = lift_cover(
                 env,
                 knapsack,
                 CoverPartition {
@@ -633,7 +554,9 @@ fn separate_knapsack(
                 },
                 capacity,
                 order,
-            ));
+                work,
+            );
+            consider(cand_cut);
         }
     }
 
@@ -655,6 +578,7 @@ fn lift_cover(
     part: CoverPartition<'_>,
     capacity: i128,
     order: CoverOrder,
+    work: &mut u64,
 ) -> Option<cut::Cut> {
     if capacity < 0 {
         return None;
@@ -732,23 +656,48 @@ fn lift_cover(
         && f1.len() <= max_f1
         && (f1.is_empty() || minimal.len() < dp_len)
     {
+        let dp_step_cost = u64::try_from(dp_len.div_ceil(8).max(1)).unwrap_or(1);
         let mut dp: Vec<Option<i128>> = vec![None; dp_len];
         if let Some(zero) = dp.first_mut() {
             *zero = Some(0);
         }
         for &(_, w) in &minimal {
+            if env.is_cancelled() || *work >= env.control.budget {
+                return None;
+            }
+            *work = work.saturating_add(dp_step_cost);
             dp_insert(&mut dp, 1, w);
         }
         for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
+            if env.is_cancelled() {
+                return None;
+            }
+            if *work >= env.control.budget {
+                break;
+            }
+            let lift_cost = usize::try_from(rhs)
+                .unwrap_or(dp_len)
+                .min(dp_len)
+                .div_ceil(8)
+                .max(1);
+            *work = work.saturating_add(u64::try_from(lift_cost).unwrap_or(1));
             let alpha = dp_up_lift(&dp, rhs, cap_cur, w)?;
             if alpha > 0 {
                 lifted.push((lit, alpha));
                 if let Ok(step) = usize::try_from(alpha) {
+                    if *work >= env.control.budget {
+                        break;
+                    }
+                    *work = work.saturating_add(dp_step_cost);
                     dp_insert(&mut dp, step, w);
                 }
             }
         }
         for &(lit, w) in f1 {
+            if env.is_cancelled() || *work >= env.control.budget {
+                return None;
+            }
+            *work = work.saturating_add(dp_step_cost);
             cap_cur = cap_cur.checked_add(w)?;
             if dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
                 return None;
@@ -760,6 +709,10 @@ fn lift_cover(
             if beta > 0 {
                 lifted.push((lit, beta));
                 if let Ok(step) = usize::try_from(beta) {
+                    if *work >= env.control.budget {
+                        return None;
+                    }
+                    *work = work.saturating_add(dp_step_cost);
                     dp_insert(&mut dp, step, w);
                 }
             }

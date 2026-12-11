@@ -3,8 +3,9 @@
 
 use milp_core::clock;
 use milp_core::domain;
-use milp_core::problem::{self, column, constraint};
+use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::validity;
+use milp_exact::number;
 
 use crate::branch::{self, learn, pseudocost, reduced_costs, state, store, trail};
 use crate::kernel::{conflict, metrics, model, propagation, structure, trail as kernel_trail};
@@ -401,6 +402,8 @@ pub struct PropagateNodeState<'a> {
     pub node: &'a store::StoredNode,
     /// Shared active global domain fixings valid across workers.
     pub global_fixings: &'a [reduced_costs::GlobalFixing],
+    /// Active verified incumbent objective bound, if available.
+    pub incumbent_bound: Option<&'a number::Rational>,
     /// Active solver policy bundle.
     pub mip: policy::MipPolicy,
     /// Worker domain trail.
@@ -419,68 +422,32 @@ pub struct PropagateNodeState<'a> {
     pub pseudocosts: &'a mut pseudocost::PendingPseudocostUpdates,
     /// Epoch-barrier learned clause queue.
     pub learned_clauses: &'a mut Vec<learn::LearnedClauseRecord>,
+    /// Cumulative search nodes processed so far (for symmetry orbital gate checks).
+    pub nodes_explored: u64,
 }
 
-/// Applies valid global fixings and node bound deltas before running kernel/symmetry/clause propagation.
-pub fn tighten_and_propagate_node(
-    st: &mut PropagateNodeState<'_>,
-    clock: &mut clock::DetClock,
-) -> Result<bool, branch::BranchError> {
-    for fixing in st.global_fixings {
-        if !fixing
-            .validity
-            .reach()
-            .holds_at(st.ctx.objective.active_level)
-            || fixing.validity.region() != validity::Region::Global
-        {
-            continue;
-        }
-        if !trail::tighten_trail_and_lp(
-            st.trail,
-            st.lp,
-            &mut st.metrics.tightenings,
-            (fixing.column, fixing.side, fixing.value),
-            kernel_trail::TrailReason::ObjectiveCutoff {
-                level: st.ctx.objective.active_level,
-            },
-            trail::BoxOrigin::Exact,
-        )? {
-            return Ok(false);
-        }
-    }
+fn propagation_work_units(depth: u32) -> (u64, u64, u64) {
+    let prop_wu = if depth == 0 {
+        12_288_u64
+    } else {
+        let d = u64::from(depth);
+        256_u64.saturating_add(4_096_u64 / d.saturating_add(4))
+    };
+    let sym_wu = (prop_wu / 2).clamp(256, 4_096);
+    let clause_wu = (prop_wu / 2).clamp(256, 4_096);
 
-    for delta in &st.node.payload.deltas {
-        if !trail::tighten_trail_and_lp(
-            st.trail,
-            st.lp,
-            &mut st.metrics.tightenings,
-            (delta.column, delta.side, delta.value),
-            kernel_trail::TrailReason::Decision,
-            delta.origin,
-        )? {
-            return Ok(false);
-        }
-    }
-
-    propagate_remaining_fixpoints(st, clock)
+    (prop_wu, sym_wu, clause_wu)
 }
 
-/// Propagates activity, symmetry, and learned conflict clauses from current `trail` bounds to `lp`.
-pub fn propagate_remaining_fixpoints(
+fn run_kernel_propagation_pass(
     st: &mut PropagateNodeState<'_>,
+    cap_sub_ticks: u64,
     clock: &mut clock::DetClock,
 ) -> Result<bool, branch::BranchError> {
     let prop_before = clock.spent_sub_ticks();
     let entries_before_prop = st.trail.kernel().len();
-    let prop_wu = if st.node.tree.depth == 0 {
-        65_536_u64
-    } else {
-        let d = u64::from(st.node.tree.depth);
-        1_024_u64.saturating_add(3_072_u64.saturating_mul(8) / d.saturating_add(8))
-    };
-    let prop_cap = clock::DetClock::work_units_to_sub_ticks(prop_wu);
     let outcome = {
-        let mut pframe = clock.push_frame_sub_ticks(prop_cap);
+        let mut pframe = clock.push_frame_sub_ticks(cap_sub_ticks);
         let out = st.propagator.propagate(
             st.trail.kernel_mut(),
             &st.ctx.problems.structure,
@@ -519,12 +486,103 @@ pub fn propagate_remaining_fixpoints(
         return Ok(false);
     }
 
-    if !trail::sync_trail_entries_to_lp(
+    trail::sync_trail_entries_to_lp(
         st.trail,
         entries_before_prop,
         st.lp,
         &mut st.metrics.tightenings,
-    )? {
+    )
+}
+
+/// Applies valid global fixings and node bound deltas before running kernel/symmetry/clause propagation.
+pub fn tighten_and_propagate_node(
+    st: &mut PropagateNodeState<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    for fixing in st.global_fixings {
+        if !fixing
+            .validity
+            .reach()
+            .holds_at(st.ctx.objective.active_level)
+            || fixing.validity.region() != validity::Region::Global
+        {
+            continue;
+        }
+        if !trail::tighten_trail_and_lp(
+            st.trail,
+            st.lp,
+            &mut st.metrics.tightenings,
+            (fixing.column, fixing.side, fixing.value),
+            kernel_trail::TrailReason::ObjectiveCutoff {
+                level: st.ctx.objective.active_level,
+            },
+            trail::BoxOrigin::Exact,
+        )? {
+            return Ok(false);
+        }
+    }
+
+    let node_depth = st.node.tree.depth;
+    let mut prev_depth = 0_u32;
+    for (idx, &delta) in st.node.payload.deltas.iter().enumerate() {
+        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
+        prev_depth = target_depth;
+        if target_depth > st.trail.depth() {
+            let lit = kernel_trail::Literal::new(delta.column, delta.side, delta.value);
+            let out = st.trail.push_decision(lit, delta.origin).map_err(|_| {
+                branch::BranchError::InvalidDomainBound {
+                    col: delta.column,
+                    lower: delta.value,
+                    upper: delta.value,
+                }
+            })?;
+            if out == kernel_trail::TightenOutcome::Conflict {
+                return Ok(false);
+            }
+            if out == kernel_trail::TightenOutcome::Tightened {
+                st.metrics.tightenings = st.metrics.tightenings.saturating_add(1);
+                if st
+                    .lp
+                    .column_bounds(delta.column)
+                    .is_some_and(|cur| match delta.side {
+                        domain::Side::Lower => delta.value > cur.upper(),
+                        domain::Side::Upper => delta.value < cur.lower(),
+                    })
+                {
+                    return Ok(false);
+                }
+                let _ = st
+                    .lp
+                    .tighten_column(delta.column, delta.side, delta.value)
+                    .map_err(branch::BranchError::Session)?;
+            }
+        } else if !trail::tighten_trail_and_lp(
+            st.trail,
+            st.lp,
+            &mut st.metrics.tightenings,
+            (delta.column, delta.side, delta.value),
+            kernel_trail::TrailReason::Decision,
+            delta.origin,
+        )? {
+            return Ok(false);
+        }
+    }
+
+    propagate_remaining_fixpoints(st, clock)
+}
+
+/// Propagates activity, symmetry, learned conflict clauses, and objective cutoffs from current
+/// `trail` bounds to `lp`.
+pub fn propagate_remaining_fixpoints(
+    st: &mut PropagateNodeState<'_>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, branch::BranchError> {
+    let (prop_wu, sym_wu, clause_wu) = propagation_work_units(st.node.tree.depth);
+    let prop_cap = clock::DetClock::work_units_to_sub_ticks(prop_wu);
+    let sym_cap = clock::DetClock::work_units_to_sub_ticks(sym_wu);
+    let clause_cap = clock::DetClock::work_units_to_sub_ticks(clause_wu);
+
+    if !run_kernel_propagation_pass(st, prop_cap, clock)? {
         return Ok(false);
     }
 
@@ -534,13 +592,14 @@ pub fn propagate_remaining_fixpoints(
     {
         let sym_before = clock.spent_sub_ticks();
         let entries_before_sym = st.trail.kernel().len();
+        let branch_path = build_symmetry_branch_path(st.node, &st.ctx.problems.kernel_model);
         let sym_out = {
-            let mut sframe = clock.push_frame_sub_ticks(prop_cap);
+            let mut sframe = clock.push_frame_sub_ticks(sym_cap);
             let out = sym_prop_local.propagate_trail(
                 &st.mip.symmetry,
                 st.trail.kernel_mut(),
-                &[],
-                0,
+                &branch_path,
+                st.nodes_explored,
                 None,
                 sframe.clock_mut(),
             );
@@ -572,7 +631,7 @@ pub fn propagate_remaining_fixpoints(
         let clause_before = clock.spent_sub_ticks();
         let entries_before_cl = st.trail.kernel().len();
         let c_out = {
-            let mut cframe = clock.push_frame_sub_ticks(prop_cap);
+            let mut cframe = clock.push_frame_sub_ticks(clause_cap);
             let out = clauses.propagate(
                 st.trail.kernel_mut(),
                 st.ctx.objective.active_level,
@@ -619,7 +678,119 @@ pub fn propagate_remaining_fixpoints(
         }
     }
 
+    if !matches!(st.mip.cert.mode, policy::CertifiedMode::Vipr)
+        && let Some(incumbent) = st.incumbent_bound
+    {
+        let prune_ties = st.ctx.objective.position == objective::Position::Last
+            && st.ctx.problems.problem.tie().entries().is_empty();
+        let follow_cap = clock::DetClock::work_units_to_sub_ticks((prop_wu / 2).max(8));
+        let obj_loop_cap = follow_cap.saturating_mul(4);
+        let mut obj_loop_frame = clock.push_frame_sub_ticks(obj_loop_cap);
+        let mut first_round = true;
+
+        loop {
+            if obj_loop_frame.is_expired() {
+                break;
+            }
+            if !first_round
+                && st.propagator.is_objective_cutoff_clean(
+                    st.ctx.objective.active_slot,
+                    incumbent,
+                    prune_ties,
+                )
+            {
+                break;
+            }
+            first_round = false;
+            let obj_before = obj_loop_frame.clock_mut().spent_sub_ticks();
+            let entries_before_obj = st.trail.kernel().len();
+            let obj_out = {
+                let mut oframe = obj_loop_frame.push_frame_sub_ticks(follow_cap);
+                let out = st.propagator.propagate_objective_cutoff(
+                    st.ctx.objective.active_slot,
+                    incumbent,
+                    prune_ties,
+                    st.trail.kernel_mut(),
+                    oframe.clock_mut(),
+                );
+                let _ = oframe.finish();
+                out
+            };
+            st.trail
+                .sync_propagated_entries_from(entries_before_obj, trail::BoxOrigin::Exact);
+            st.metrics.record_phase_elapsed(
+                metrics::Phase::PropagationConflict,
+                obj_before,
+                obj_loop_frame.clock_mut(),
+            );
+
+            match obj_out {
+                propagation::PropagateOutcome::Conflict { .. } => return Ok(false),
+                propagation::PropagateOutcome::Consistent { applied }
+                | propagation::PropagateOutcome::BudgetExpired { applied } => {
+                    if applied == 0 {
+                        break;
+                    }
+                    if !trail::sync_trail_entries_to_lp(
+                        st.trail,
+                        entries_before_obj,
+                        st.lp,
+                        &mut st.metrics.tightenings,
+                    )? {
+                        return Ok(false);
+                    }
+                    if obj_loop_frame.is_expired() || !st.propagator.has_pending_work() {
+                        break;
+                    }
+                    if !run_kernel_propagation_pass(st, follow_cap, obj_loop_frame.clock_mut())? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let _ = obj_loop_frame.finish();
+    }
+
     Ok(true)
+}
+
+fn build_symmetry_branch_path(
+    node: &store::StoredNode,
+    km: &model::Model,
+) -> Vec<sym_prop::BranchDecision> {
+    let node_depth = node.tree.depth;
+    let mut prev_depth = 0_u32;
+    let mut path = Vec::new();
+    for (idx, &delta) in node.payload.deltas.iter().enumerate() {
+        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
+        let is_decision = target_depth > prev_depth;
+        prev_depth = target_depth;
+        if !is_decision {
+            continue;
+        }
+        if !km
+            .columns()
+            .get(delta.column.slot())
+            .is_some_and(|c| c.binary)
+        {
+            continue;
+        }
+        let branched_val = match delta.side {
+            domain::Side::Upper if delta.value == 0 => 0,
+            domain::Side::Lower if delta.value == 1 => 1,
+            _ => continue,
+        };
+        let Ok(col_slot) = u32::try_from(delta.column.slot()) else {
+            continue;
+        };
+        path.push(sym_prop::BranchDecision {
+            column: col_slot,
+            branched_val,
+            sibling_explored: false,
+        });
+    }
+
+    path
 }
 
 #[cfg(test)]
@@ -763,5 +934,118 @@ mod tests {
         let (lits2, _) =
             explain::explain_linear_conflict(&km2, &tr2, 0).expect("root continuous ok");
         assert_eq!(lits2, vec![kernel_trail::Literal::upper(rb, 0)]);
+    }
+
+    #[test]
+    fn propagation_budgets_scale_smoothly_and_cap_sub_phases() {
+        let (root_prop, root_sym, root_cl) = explain::propagation_work_units(0);
+        assert_eq!(root_prop, 12_288);
+        assert_eq!(root_sym, 4_096);
+        assert_eq!(root_cl, 4_096);
+
+        let (d1_prop, d1_sym, d1_cl) = explain::propagation_work_units(1);
+        assert_eq!(d1_prop, 1_075);
+        assert!(d1_sym < d1_prop && d1_sym >= 256);
+        assert!(d1_cl < d1_prop && d1_cl >= 256);
+
+        let (d8_prop, _, _) = explain::propagation_work_units(8);
+        let (deep_prop, deep_sym, deep_cl) = explain::propagation_work_units(10_000);
+        assert!(d1_prop >= d8_prop && d8_prop >= deep_prop);
+        assert_eq!(deep_prop, 256);
+        assert_eq!(deep_sym, 256);
+        assert_eq!(deep_cl, 256);
+    }
+
+    #[test]
+    fn tighten_and_propagate_node_advances_trail_depth_to_node_depth() {
+        use std::sync::Arc;
+
+        use milp_core::clock;
+        use milp_core::space::node as space_node;
+
+        use crate::branch::{pseudocost, state, store};
+        use crate::kernel::{conflict, metrics, propagation};
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+
+        let mut tr =
+            trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let mut lp =
+            session::LpSession::from_kernel_model(&ctx.problems.kernel_model, mip.lp_bridge)
+                .unwrap();
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&ctx.problems.kernel_model));
+        prop.sync_root_boxes_idle(tr.kernel());
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut metrics = metrics::MetricsDelta::default();
+        let mut ps = pseudocost::PendingPseudocostUpdates::new();
+        let mut learned = Vec::new();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        let nid = space_node::NodeId::new(0, 1);
+        let node = store::StoredNode::new(
+            nid,
+            store::NodeTreeMeta {
+                depth: 2,
+                generation: 0,
+                lineage: space_node::Lineage::root(nid),
+                parent: None,
+                last_branch_col: Some(x1),
+            },
+            store::NodeBoundMeta {
+                lower: None,
+                estimate: milp_exact::number::Rational::zero(),
+                parent_lp_obj: None,
+            },
+            vec![
+                trail::PendingBoundDelta::new(x0, domain::Side::Lower, 1, trail::BoxOrigin::Exact)
+                    .with_depth(1),
+                trail::PendingBoundDelta::new(x1, domain::Side::Upper, 0, trail::BoxOrigin::Exact)
+                    .with_depth(2),
+            ],
+        );
+        let mut st = explain::PropagateNodeState {
+            ctx: &ctx,
+            node: &node,
+            global_fixings: &[],
+            incumbent_bound: None,
+            mip,
+            trail: &mut tr,
+            lp: &mut lp,
+            propagator: &mut prop,
+            sym_prop: None,
+            clauses: Some(&mut clauses),
+            metrics: &mut metrics,
+            pseudocosts: &mut ps,
+            learned_clauses: &mut learned,
+            nodes_explored: 5,
+        };
+        assert!(explain::tighten_and_propagate_node(&mut st, &mut clk).unwrap());
+        assert_eq!(st.trail.depth(), 2);
+        let bp = explain::build_symmetry_branch_path(&node, &ctx.problems.kernel_model);
+        assert_eq!(bp.len(), 2);
+        assert_eq!(bp.first().unwrap().branched_val, 1);
+        assert_eq!(bp.get(1).unwrap().branched_val, 0);
+        assert!(!bp.first().unwrap().sibling_explored);
     }
 }

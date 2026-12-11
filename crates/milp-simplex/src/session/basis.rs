@@ -292,6 +292,11 @@ impl Snapshot {
     pub(crate) fn weights(&self) -> Option<&Carried> {
         self.weights.as_ref()
     }
+
+    /// Returns the carried dual steepest-edge pricing weights in basic-variable order, if present.
+    pub fn carried_weights(&self) -> Option<&[f64]> {
+        self.weights.as_ref().map(Carried::weights)
+    }
 }
 
 // The dual steepest-edge weights a snapshot carries, one per basic variable in variable order,

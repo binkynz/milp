@@ -14,7 +14,8 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, space};
 
@@ -29,13 +30,6 @@ struct RawClique {
     linear_row_idx: Option<usize>,
     pure_at_most_one: bool,
 }
-
-/// Maximum clique width expanded into pairwise implications and Tarjan SCC edges.
-/// Larger cliques stay exact inside [`kernel::structure::CliqueTable`] for linear-time propagation.
-const CLIQUE_PAIRWISE_LIMIT: usize = 32;
-
-/// Global cap on directed edges inserted into the temporary clique/Tarjan implication graph.
-const DEFAULT_IMPLICATION_EDGE_LIMIT: usize = 250_000;
 
 /// Extracted root structural tables plus binary equivalence collapse result.
 pub struct CliqueAnalysis {
@@ -150,94 +144,132 @@ pub fn run(
         ws.counts.cliques_extracted = ws.counts.cliques_extracted.saturating_add(1);
     }
 
-    // Build directed binary implication graph (`lit -> target`) for small cliques, keeping
-    // wide cliques in `CliqueTable` to avoid `O(|C|^2)` implication explosions.
+    // Build directed binary implication graph (`lit -> target`) with an O(|C|) prefix/suffix
+    // gadget for cliques of size >= 3, avoiding O(|C|^2) pairwise edge expansion.
     let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    let mut adj_edge_count = 0_usize;
+    let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
     let lit_count = ws.boxes.len().saturating_mul(2);
+    let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
     for (members, sense, orig_id) in &kept_cliques {
-        if clock::CancelToken::any_cancelled(cancel)
-            || clock.is_frame_expired()
-            || implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
-            || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
-        {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
         let deg = members.len();
-        if deg > CLIQUE_PAIRWISE_LIMIT {
-            clock.record(clock::CounterFamily::Detection, 1);
+        if deg < 2 {
             continue;
         }
-        for (i, &lit_a) in members.iter().enumerate() {
-            if clock::CancelToken::any_cancelled(cancel)
-                || clock.is_frame_expired()
-                || implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
-                || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
-            {
-                break;
-            }
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(deg.saturating_sub(1)).unwrap_or(u64::MAX),
-            );
-            let trig = literal_node_id(lit_a);
-            let trig_neg = trig ^ 1;
-            for (j, &lit_b) in members.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                if implications.edges().len() >= DEFAULT_IMPLICATION_EDGE_LIMIT
-                    || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
-                {
-                    break;
-                }
-                let neg_b = literal_node_id(lit_b) ^ 1;
-                adj.entry(trig).or_default().push(neg_b);
-                adj_edge_count = adj_edge_count.saturating_add(1);
-                let imp_target = negated_literal(lit_b);
-                implications.insert(kernel::structure::ImplicationEdge {
-                    trigger: kernel::trail::Literal::from_indicator(
-                        lit_a.column,
-                        match lit_a.polarity {
-                            kernel::structure::BinaryPolarity::One => {
-                                problem::constraint::ActiveOn::One
-                            }
-                            kernel::structure::BinaryPolarity::Zero => {
-                                problem::constraint::ActiveOn::Zero
-                            }
-                        },
-                    ),
-                    implied: kernel::trail::Literal::from_indicator(
-                        imp_target.column,
-                        match imp_target.polarity {
-                            kernel::structure::BinaryPolarity::One => {
-                                problem::constraint::ActiveOn::One
-                            }
-                            kernel::structure::BinaryPolarity::Zero => {
-                                problem::constraint::ActiveOn::Zero
-                            }
-                        },
-                    ),
+        if deg == 2 {
+            let (Some(&lit_a), Some(&lit_b)) = (members.first(), members.get(1)) else {
+                continue;
+            };
+            clock.record(clock::CounterFamily::Detection, 1);
+            let trig_a = literal_node_id(lit_a);
+            let trig_b = literal_node_id(lit_b);
+            adj.entry(trig_a).or_default().push(trig_b ^ 1);
+            adj.entry(trig_b).or_default().push(trig_a ^ 1);
+            push_unique_implication(
+                &mut implications,
+                &mut seen_imps,
+                kernel::structure::ImplicationEdge {
+                    trigger: binary_lit_to_trail(lit_a),
+                    implied: binary_lit_to_trail(negated_literal(lit_b)),
                     support: *orig_id,
                     validity: root_val,
-                });
+                },
+            );
+            push_unique_implication(
+                &mut implications,
+                &mut seen_imps,
+                kernel::structure::ImplicationEdge {
+                    trigger: binary_lit_to_trail(lit_b),
+                    implied: binary_lit_to_trail(negated_literal(lit_a)),
+                    support: *orig_id,
+                    validity: root_val,
+                },
+            );
+            if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) {
+                adj.entry(trig_a ^ 1).or_default().push(trig_b);
+                adj.entry(trig_b ^ 1).or_default().push(trig_a);
+                push_unique_implication(
+                    &mut implications,
+                    &mut seen_imps,
+                    kernel::structure::ImplicationEdge {
+                        trigger: binary_lit_to_trail(negated_literal(lit_a)),
+                        implied: binary_lit_to_trail(lit_b),
+                        support: *orig_id,
+                        validity: root_val,
+                    },
+                );
+                push_unique_implication(
+                    &mut implications,
+                    &mut seen_imps,
+                    kernel::structure::ImplicationEdge {
+                        trigger: binary_lit_to_trail(negated_literal(lit_b)),
+                        implied: binary_lit_to_trail(lit_a),
+                        support: *orig_id,
+                        validity: root_val,
+                    },
+                );
+            }
+            continue;
+        }
 
-                if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) && deg == 2 {
-                    adj.entry(trig_neg)
-                        .or_default()
-                        .push(literal_node_id(lit_b));
-                    adj_edge_count = adj_edge_count.saturating_add(1);
-                }
+        // O(|C|) prefix/suffix implication gadget for cliques of arbitrary width `deg >= 3`:
+        // `p_i -> !l_i`, `p_i -> p_{i-1}`, `l_i -> p_{i-1}`, `s_i -> !l_i`, `s_i -> s_{i+1}`, `l_i -> s_{i+1}`.
+        let Some(deg_u32) = u32::try_from(deg).ok() else {
+            continue;
+        };
+        let Some(aux_end) = deg_u32
+            .checked_mul(2)
+            .and_then(|span| next_aux_node.checked_add(span))
+        else {
+            break;
+        };
+        let p_base = next_aux_node;
+        let s_base = next_aux_node.saturating_add(deg_u32);
+        next_aux_node = aux_end;
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(deg.div_ceil(4).max(1)).unwrap_or(1),
+        );
+        for (i, &lit_i) in members.iter().enumerate() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
+            let Ok(i_u32) = u32::try_from(i) else {
+                break;
+            };
+            let node_i = literal_node_id(lit_i);
+            let neg_i = node_i ^ 1;
+            let p_i = p_base.saturating_add(i_u32);
+            let s_i = s_base.saturating_add(i_u32);
+            adj.entry(p_i).or_default().push(neg_i);
+            adj.entry(s_i).or_default().push(neg_i);
+            if i_u32 > 0 {
+                let p_prev = p_base.saturating_add(i_u32.saturating_sub(1));
+                adj.entry(p_i).or_default().push(p_prev);
+                adj.entry(node_i).or_default().push(p_prev);
+            }
+            if i_u32.saturating_add(1) < deg_u32 {
+                let s_next = s_base.saturating_add(i_u32.saturating_add(1));
+                adj.entry(s_i).or_default().push(s_next);
+                adj.entry(node_i).or_default().push(s_next);
             }
         }
     }
 
-    // Native binary indicator unit implications: `(lit == active) => x_j == v` (or bound).
+    // 2-variable linear binary-binary and VUB/VLB implications for probing & Tarjan SCC.
+    let mut imp_ctx = LinearImplicationCtx {
+        adj: &mut adj,
+        implications: &mut implications,
+        seen_imps: &mut seen_imps,
+        root_val,
+    };
+    populate_two_var_linear_implications(ws, &mut imp_ctx, cancel, clock);
+
+    // Native binary indicator unit implications: `(lit == active) => x_j bound/value`.
     for ind in &ws.indicators {
-        if clock::CancelToken::any_cancelled(cancel)
-            || clock.is_frame_expired()
-            || adj_edge_count >= DEFAULT_IMPLICATION_EDGE_LIMIT
-        {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
         if !ind.live || !ind.mode.includes_if() || !ws.is_binary(ind.literal) {
@@ -248,24 +280,71 @@ pub fn run(
             let Some(&(target, a)) = ind.terms.first() else {
                 continue;
             };
-            if ws.is_binary(target) && a != 0 {
-                let trig = match ind.active_on {
-                    problem::constraint::ActiveOn::One => ind.literal.saturating_mul(2),
-                    problem::constraint::ActiveOn::Zero => ind.literal.saturating_mul(2) | 1,
-                };
+            if a == 0 {
+                continue;
+            }
+            let trig = match ind.active_on {
+                problem::constraint::ActiveOn::One => ind.literal.saturating_mul(2),
+                problem::constraint::ActiveOn::Zero => ind.literal.saturating_mul(2) | 1,
+            };
+            let trig_lit = kernel::trail::Literal::from_indicator(
+                problem::column::Id::new(ind.literal),
+                ind.active_on,
+            );
+            if ws.is_binary(target) {
                 if let (Some(lo), Some(hi)) = (ind.lower, ind.upper) {
                     let zero_ok = 0 >= lo && 0 <= hi;
                     let one_ok = i128::from(a) >= lo && i128::from(a) <= hi;
                     if zero_ok && !one_ok {
                         let dst = target.saturating_mul(2) | 1;
                         adj.entry(trig).or_default().push(dst);
-                        adj_edge_count = adj_edge_count.saturating_add(1);
+                        adj.entry(dst ^ 1).or_default().push(trig ^ 1);
+                        push_unique_implication(
+                            &mut implications,
+                            &mut seen_imps,
+                            kernel::structure::ImplicationEdge {
+                                trigger: trig_lit,
+                                implied: kernel::trail::Literal::upper(
+                                    problem::column::Id::new(target),
+                                    0,
+                                ),
+                                support: ind.orig_id,
+                                validity: root_val,
+                            },
+                        );
                     } else if one_ok && !zero_ok {
                         let dst = target.saturating_mul(2);
                         adj.entry(trig).or_default().push(dst);
-                        adj_edge_count = adj_edge_count.saturating_add(1);
+                        adj.entry(dst ^ 1).or_default().push(trig ^ 1);
+                        push_unique_implication(
+                            &mut implications,
+                            &mut seen_imps,
+                            kernel::structure::ImplicationEdge {
+                                trigger: trig_lit,
+                                implied: kernel::trail::Literal::lower(
+                                    problem::column::Id::new(target),
+                                    1,
+                                ),
+                                support: ind.orig_id,
+                                validity: root_val,
+                            },
+                        );
                     }
                 }
+            } else {
+                record_scalar_bound_implications(
+                    ws,
+                    &mut implications,
+                    &mut seen_imps,
+                    ScalarBoundEdgeSpec {
+                        trigger: trig_lit,
+                        var: target,
+                        a_var: a,
+                        bounds: (ind.lower, ind.upper),
+                        support: ind.orig_id,
+                        validity: root_val,
+                    },
+                );
             }
         }
     }
@@ -286,12 +365,484 @@ pub fn run(
         modified |= tighten_with_cliques(ws, &cliques, acceptance, cancel, clock)?;
     }
 
+    extract_gub_links(ws, &cliques, &mut gubs, root_val, cancel, clock);
+
     Ok(CliqueAnalysis {
         cliques,
         gubs,
         implications,
         modified,
     })
+}
+
+fn extract_gub_links(
+    ws: &working::Working,
+    cliques: &kernel::structure::CliqueTable,
+    gubs: &mut kernel::structure::GubTable,
+    validity: milp_core::space::validity::Validity,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) {
+    if cliques.records().is_empty() {
+        return;
+    }
+
+    let mut seen_gubs: BTreeSet<(problem::column::Id, usize)> = gubs
+        .links()
+        .iter()
+        .map(|link| (link.target, link.clique_index))
+        .collect();
+    let mut active_terms: Vec<(u32, i64)> = Vec::new();
+    let mut bin_terms: Vec<(u32, i64)> = Vec::new();
+    let mut non_bin: Vec<(u32, i64)> = Vec::new();
+    let mut sorted_cols: Vec<u32> = Vec::new();
+
+    for row in &ws.rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        if !row.live
+            || row.shadow_of_indicator.is_some()
+            || !matches!(row.guard, working::Guard::Open)
+            || (row.lower.is_none() && row.upper.is_none())
+        {
+            continue;
+        }
+        let Some(row_id) = row.orig_id else {
+            continue;
+        };
+        if row.terms.len() < 3 {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        active_terms.clear();
+        for &(slot, coeff) in &row.terms {
+            if coeff != 0 && ws.fixed_value(slot).is_none() {
+                active_terms.push((slot, coeff));
+            }
+        }
+        if active_terms.len() < 3 {
+            continue;
+        }
+
+        bin_terms.clear();
+        non_bin.clear();
+        for &(slot, coeff) in &active_terms {
+            if ws.is_binary(slot) {
+                bin_terms.push((slot, coeff));
+            } else {
+                non_bin.push((slot, coeff));
+            }
+        }
+        if non_bin.len() > 1 {
+            continue;
+        }
+
+        if let &[(target_slot, _)] = non_bin.as_slice() {
+            if bin_terms.len() >= 2
+                && let Some(c_idx) = find_covering_clique_slot(
+                    row_id,
+                    target_slot,
+                    &bin_terms,
+                    cliques,
+                    &mut sorted_cols,
+                )
+            {
+                let target = problem::column::Id::new(target_slot);
+                if seen_gubs.insert((target, c_idx)) {
+                    gubs.insert(kernel::structure::GubLink {
+                        target,
+                        clique_index: c_idx,
+                        support: Some(row_id),
+                        validity,
+                    });
+                }
+            }
+        } else if bin_terms.len() >= 3 {
+            let is_weighted_or_eq = bin_terms.iter().any(|&(_, a)| a.unsigned_abs() != 1)
+                || (row.lower.is_some() && row.lower == row.upper);
+            if !is_weighted_or_eq {
+                continue;
+            }
+            let mut zero_clique_pos: Option<usize> = None;
+            let mut zero_clique_count = 0_usize;
+            for (pos, &(slot, _)) in bin_terms.iter().enumerate() {
+                if cliques
+                    .cliques_of(problem::column::Id::new(slot))
+                    .is_empty()
+                {
+                    zero_clique_pos = Some(pos);
+                    zero_clique_count = zero_clique_count.saturating_add(1);
+                    if zero_clique_count >= 2 {
+                        break;
+                    }
+                }
+            }
+            if zero_clique_count >= 2 {
+                continue;
+            }
+            let mut rest: Vec<(u32, i64)> = Vec::with_capacity(bin_terms.len().saturating_sub(1));
+            let mut best: Option<(bool, bool, usize, bool, u64, u32, usize)> = None;
+            let step_ops = u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1);
+            for (skip_idx, &(t_slot, a_x)) in bin_terms.iter().enumerate() {
+                if let Some(only_pos) = zero_clique_pos
+                    && skip_idx != only_pos
+                {
+                    continue;
+                }
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    break;
+                }
+                clock.record(clock::CounterFamily::Detection, step_ops);
+                rest.clear();
+                for (i, &other) in bin_terms.iter().enumerate() {
+                    if i != skip_idx {
+                        rest.push(other);
+                    }
+                }
+                if let Some(c_idx) =
+                    find_covering_clique_slot(row_id, t_slot, &rest, cliques, &mut sorted_cols)
+                    && let Some(rec) = cliques.records().get(c_idx)
+                {
+                    let key = (
+                        rec.sense == kernel::structure::CliqueSense::ExactlyOne,
+                        rec.members.len() == rest.len(),
+                        usize::MAX.saturating_sub(rec.members.len()),
+                        rec.support.is_some(),
+                        a_x.unsigned_abs(),
+                        t_slot,
+                        c_idx,
+                    );
+                    let better = best.is_none_or(|b| {
+                        (key.0, key.1, key.2, key.3, key.4) > (b.0, b.1, b.2, b.3, b.4)
+                            || ((key.0, key.1, key.2, key.3, key.4) == (b.0, b.1, b.2, b.3, b.4)
+                                && (key.6, key.5) < (b.6, b.5))
+                    });
+                    if better {
+                        best = Some(key);
+                    }
+                }
+            }
+            if let Some((_, _, _, _, _, t_slot, c_idx)) = best {
+                let target = problem::column::Id::new(t_slot);
+                if seen_gubs.insert((target, c_idx)) {
+                    gubs.insert(kernel::structure::GubLink {
+                        target,
+                        clique_index: c_idx,
+                        support: Some(row_id),
+                        validity,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn find_covering_clique_slot(
+    row_id: problem::constraint::Id,
+    target_slot: u32,
+    bin_terms: &[(u32, i64)],
+    cliques: &kernel::structure::CliqueTable,
+    sorted_cols: &mut Vec<u32>,
+) -> Option<usize> {
+    if bin_terms.len() < 2 {
+        return None;
+    }
+    let mut rarest: Option<(u32, usize)> = None;
+    for &(col_slot, _) in bin_terms {
+        let cnt = cliques.cliques_of(problem::column::Id::new(col_slot)).len();
+        if cnt == 0 {
+            return None;
+        }
+        if rarest.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
+            rarest = Some((col_slot, cnt));
+        }
+    }
+    let (rarest_slot, _) = rarest?;
+
+    let mut best: Option<(bool, bool, usize, bool, usize)> = None;
+    for &c_idx in cliques.cliques_of(problem::column::Id::new(rarest_slot)) {
+        let Some(rec) = cliques.records().get(c_idx) else {
+            continue;
+        };
+        if rec.support == Some(row_id) || rec.members.len() < bin_terms.len() {
+            continue;
+        }
+        sorted_cols.clear();
+        let mut contains_target = false;
+        for m in &rec.members {
+            if m.column.get() == target_slot {
+                contains_target = true;
+                break;
+            }
+            sorted_cols.push(m.column.get());
+        }
+        if contains_target {
+            continue;
+        }
+        sorted_cols.sort_unstable();
+        if sorted_cols.windows(2).any(|w| w.first() == w.get(1)) {
+            continue;
+        }
+        if !bin_terms
+            .iter()
+            .all(|&(c, _)| sorted_cols.binary_search(&c).is_ok())
+        {
+            continue;
+        }
+        let key = (
+            rec.sense == kernel::structure::CliqueSense::ExactlyOne,
+            rec.members.len() == bin_terms.len(),
+            usize::MAX.saturating_sub(rec.members.len()),
+            rec.support.is_some(),
+            c_idx,
+        );
+        let better = best.is_none_or(|b| {
+            (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3) && key.4 < b.4)
+        });
+        if better {
+            best = Some(key);
+        }
+    }
+
+    best.map(|(_, _, _, _, c_idx)| c_idx)
+}
+
+fn binary_lit_to_trail(lit: kernel::structure::BinaryLiteral) -> kernel::trail::Literal {
+    kernel::trail::Literal::from_indicator(
+        lit.column,
+        match lit.polarity {
+            kernel::structure::BinaryPolarity::One => problem::constraint::ActiveOn::One,
+            kernel::structure::BinaryPolarity::Zero => problem::constraint::ActiveOn::Zero,
+        },
+    )
+}
+
+fn push_unique_implication(
+    implications: &mut kernel::structure::ImplicationTable,
+    seen: &mut BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)>,
+    edge: kernel::structure::ImplicationEdge,
+) {
+    if edge.trigger.column == edge.implied.column {
+        return;
+    }
+    let key = (
+        edge.trigger.column.get(),
+        edge.trigger.side,
+        edge.trigger.value,
+        edge.implied.column.get(),
+        edge.implied.side,
+        edge.implied.value,
+    );
+    if seen.insert(key) {
+        let _ = implications.insert(edge);
+    }
+}
+
+struct LinearImplicationCtx<'a> {
+    adj: &'a mut BTreeMap<u32, Vec<u32>>,
+    implications: &'a mut kernel::structure::ImplicationTable,
+    seen_imps: &'a mut BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)>,
+    root_val: milp_core::space::validity::Validity,
+}
+
+struct ScalarBoundEdgeSpec {
+    trigger: kernel::trail::Literal,
+    var: u32,
+    a_var: i64,
+    bounds: (Option<i128>, Option<i128>),
+    support: Option<problem::constraint::Id>,
+    validity: milp_core::space::validity::Validity,
+}
+
+fn populate_two_var_linear_implications(
+    ws: &working::Working,
+    ctx: &mut LinearImplicationCtx<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) {
+    for row in &ws.rows {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        if !row.live || row.shadow_of_indicator.is_some() || row.terms.len() != 2 {
+            continue;
+        }
+        let (Some(&(c0, a0)), Some(&(c1, a1))) = (row.terms.first(), row.terms.get(1)) else {
+            continue;
+        };
+        if c0 == c1 || a0 == 0 || a1 == 0 {
+            continue;
+        }
+        let b0 = ws.is_binary(c0);
+        let b1 = ws.is_binary(c1);
+        if !b0 && !b1 {
+            continue;
+        }
+        clock.record(clock::CounterFamily::Detection, 1);
+
+        if b0 && b1 {
+            let satisfies = |sum: i128| -> bool {
+                row.lower.is_none_or(|lo| sum >= lo) && row.upper.is_none_or(|hi| sum <= hi)
+            };
+            for (src, a_src, dst, a_dst) in [(c0, a0, c1, a1), (c1, a1, c0, a0)] {
+                for v_src in [0_i64, 1_i64] {
+                    let s_term = i128::from(a_src).saturating_mul(i128::from(v_src));
+                    let ok0 = satisfies(s_term);
+                    let ok1 = satisfies(s_term.saturating_add(i128::from(a_dst)));
+                    let trig_node = if v_src == 1 {
+                        src.saturating_mul(2)
+                    } else {
+                        src.saturating_mul(2) | 1
+                    };
+                    let trig_lit = if v_src == 1 {
+                        kernel::trail::Literal::lower(problem::column::Id::new(src), 1)
+                    } else {
+                        kernel::trail::Literal::upper(problem::column::Id::new(src), 0)
+                    };
+                    if !ok0 && !ok1 {
+                        // Self-forcing: `src == v_src` is infeasible -> `src == v_src => src == 1 - v_src`.
+                        ctx.adj.entry(trig_node).or_default().push(trig_node ^ 1);
+                    } else if !ok0 && ok1 {
+                        let dst_node = dst.saturating_mul(2);
+                        ctx.adj.entry(trig_node).or_default().push(dst_node);
+                        ctx.adj.entry(dst_node ^ 1).or_default().push(trig_node ^ 1);
+                        push_unique_implication(
+                            ctx.implications,
+                            ctx.seen_imps,
+                            kernel::structure::ImplicationEdge {
+                                trigger: trig_lit,
+                                implied: kernel::trail::Literal::lower(
+                                    problem::column::Id::new(dst),
+                                    1,
+                                ),
+                                support: row.orig_id,
+                                validity: ctx.root_val,
+                            },
+                        );
+                    } else if ok0 && !ok1 {
+                        let dst_node = dst.saturating_mul(2) | 1;
+                        ctx.adj.entry(trig_node).or_default().push(dst_node);
+                        ctx.adj.entry(dst_node ^ 1).or_default().push(trig_node ^ 1);
+                        push_unique_implication(
+                            ctx.implications,
+                            ctx.seen_imps,
+                            kernel::structure::ImplicationEdge {
+                                trigger: trig_lit,
+                                implied: kernel::trail::Literal::upper(
+                                    problem::column::Id::new(dst),
+                                    0,
+                                ),
+                                support: row.orig_id,
+                                validity: ctx.root_val,
+                            },
+                        );
+                    }
+                }
+            }
+        } else {
+            let (bin, a_bin, var, a_var) = if b0 {
+                (c0, a0, c1, a1)
+            } else {
+                (c1, a1, c0, a0)
+            };
+            for v_bin in [0_i64, 1_i64] {
+                let Some(shift) = i128::from(a_bin).checked_mul(i128::from(v_bin)) else {
+                    continue;
+                };
+                let rem_lo = row.lower.and_then(|l| l.checked_sub(shift));
+                let rem_hi = row.upper.and_then(|u| u.checked_sub(shift));
+                let trig_lit = if v_bin == 1 {
+                    kernel::trail::Literal::lower(problem::column::Id::new(bin), 1)
+                } else {
+                    kernel::trail::Literal::upper(problem::column::Id::new(bin), 0)
+                };
+                record_scalar_bound_implications(
+                    ws,
+                    ctx.implications,
+                    ctx.seen_imps,
+                    ScalarBoundEdgeSpec {
+                        trigger: trig_lit,
+                        var,
+                        a_var,
+                        bounds: (rem_lo, rem_hi),
+                        support: row.orig_id,
+                        validity: ctx.root_val,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn record_scalar_bound_implications(
+    ws: &working::Working,
+    implications: &mut kernel::structure::ImplicationTable,
+    seen_imps: &mut BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)>,
+    spec: ScalarBoundEdgeSpec,
+) {
+    let var_idx = spec.var as usize;
+    let (Some(&b), Some(&o), Some(&k)) = (
+        ws.boxes.get(var_idx),
+        ws.opens.get(var_idx),
+        ws.kinds.get(var_idx),
+    ) else {
+        return;
+    };
+    let is_int = matches!(k, problem::column::Integrality::Integer);
+    let a_w = i128::from(spec.a_var);
+    let (rem_lo, rem_hi) = spec.bounds;
+
+    let lb_num = if spec.a_var > 0 { rem_lo } else { rem_hi };
+    if let Some(num) = lb_num
+        && let Some(raw_lb) = if is_int {
+            math::RowMath::ceil_div(num, a_w)
+        } else {
+            math::RowMath::floor_div(num, a_w)
+        }
+        && domain::Bounds::admits(raw_lb)
+        && let Ok(val) = i64::try_from(raw_lb)
+        && (o.lower_open || val > b.lower())
+    {
+        push_unique_implication(
+            implications,
+            seen_imps,
+            kernel::structure::ImplicationEdge {
+                trigger: spec.trigger,
+                implied: kernel::trail::Literal::lower(problem::column::Id::new(spec.var), val),
+                support: spec.support,
+                validity: spec.validity,
+            },
+        );
+    }
+
+    let ub_num = if spec.a_var > 0 { rem_hi } else { rem_lo };
+    if let Some(num) = ub_num
+        && let Some(raw_ub) = if is_int {
+            math::RowMath::floor_div(num, a_w)
+        } else {
+            math::RowMath::ceil_div(num, a_w)
+        }
+        && domain::Bounds::admits(raw_ub)
+        && let Ok(val) = i64::try_from(raw_ub)
+        && (o.upper_open || val < b.upper())
+    {
+        push_unique_implication(
+            implications,
+            seen_imps,
+            kernel::structure::ImplicationEdge {
+                trigger: spec.trigger,
+                implied: kernel::trail::Literal::upper(problem::column::Id::new(spec.var), val),
+                support: spec.support,
+                validity: spec.validity,
+            },
+        );
+    }
 }
 
 fn extract_linear_cliques(
@@ -318,6 +869,7 @@ fn extract_linear_cliques(
         {
             let neg_count = i128::try_from(row.terms.iter().filter(|&&(_, a)| a < 0).count())
                 .unwrap_or(i128::MAX);
+            let total_i128 = i128::try_from(row.terms.len()).unwrap_or(i128::MAX);
             let shifted_hi = row.upper.and_then(|u| u.checked_add(neg_count));
             let shifted_lo = row.lower.and_then(|l| l.checked_add(neg_count));
             if shifted_hi == Some(1) {
@@ -349,47 +901,326 @@ fn extract_linear_cliques(
                     linear_row_idx: Some(r_idx),
                     pure_at_most_one,
                 });
+            } else if let Some(target_lo) = total_i128.checked_sub(1)
+                && shifted_lo == Some(target_lo)
+            {
+                let mut members: Vec<_> = row
+                    .terms
+                    .iter()
+                    .map(|&(s, a)| kernel::structure::BinaryLiteral {
+                        column: problem::column::Id::new(s),
+                        polarity: if a > 0 {
+                            kernel::structure::BinaryPolarity::Zero
+                        } else {
+                            kernel::structure::BinaryPolarity::One
+                        },
+                    })
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
+                let sense = if shifted_hi == Some(target_lo) {
+                    kernel::structure::CliqueSense::ExactlyOne
+                } else {
+                    kernel::structure::CliqueSense::AtMostOne
+                };
+                let pure_at_most_one = row.upper.is_none()
+                    && matches!(sense, kernel::structure::CliqueSense::AtMostOne);
+                raw.push(RawClique {
+                    members,
+                    sense,
+                    orig_id: row.orig_id,
+                    linear_row_idx: Some(r_idx),
+                    pure_at_most_one,
+                });
             }
             continue;
         }
 
-        if let Some(u) = row.upper
-            && row.terms.iter().all(|&(s, _)| ws.is_binary(s))
-        {
-            let neg_sum: i128 = row
-                .terms
-                .iter()
-                .filter(|&&(_, a)| a < 0)
-                .map(|&(_, a)| i128::from(a).abs())
-                .sum();
-            let norm_rhs = u.saturating_add(neg_sum);
-            if norm_rhs > 0 {
-                let half_rhs = norm_rhs / 2;
-                let mut large: Vec<_> = row
-                    .terms
-                    .iter()
-                    .filter(|&&(_, a)| i128::from(a).abs() > half_rhs)
-                    .map(|&(s, a)| kernel::structure::BinaryLiteral {
-                        column: problem::column::Id::new(s),
-                        polarity: if a > 0 {
-                            kernel::structure::BinaryPolarity::One
-                        } else {
-                            kernel::structure::BinaryPolarity::Zero
-                        },
-                    })
-                    .collect();
-                large.sort_unstable();
-                large.dedup();
-                if large.len() >= 2 {
-                    raw.push(RawClique {
-                        members: large,
-                        sense: kernel::structure::CliqueSense::AtMostOne,
-                        orig_id: row.orig_id,
-                        linear_row_idx: Some(r_idx),
-                        pure_at_most_one: false,
-                    });
+        // General knapsack & mixed binary + bounded cliques on both `<=` (`row.upper`) and `>=` (`row.lower`).
+        let mut bin_terms: Vec<(u32, i64)> = Vec::new();
+        let mut nonbin_min = 0_i128;
+        let mut nonbin_max = 0_i128;
+        let mut open_min = 0_usize;
+        let mut open_max = 0_usize;
+        let mut span_ok = true;
+
+        for &(s, a) in &row.terms {
+            if a == 0 {
+                continue;
+            }
+            if ws.is_binary(s) {
+                bin_terms.push((s, a));
+                continue;
+            }
+            let idx = s as usize;
+            let (Some(&b), Some(&o)) = (ws.boxes.get(idx), ws.opens.get(idx)) else {
+                span_ok = false;
+                break;
+            };
+            let aw = i128::from(a);
+            if a > 0 {
+                if o.lower_open {
+                    open_min = open_min.saturating_add(1);
+                } else if let Some(next) = aw
+                    .checked_mul(i128::from(b.lower()))
+                    .and_then(|v| nonbin_min.checked_add(v))
+                {
+                    nonbin_min = next;
+                } else {
+                    span_ok = false;
+                    break;
+                }
+                if o.upper_open {
+                    open_max = open_max.saturating_add(1);
+                } else if let Some(next) = aw
+                    .checked_mul(i128::from(b.upper()))
+                    .and_then(|v| nonbin_max.checked_add(v))
+                {
+                    nonbin_max = next;
+                } else {
+                    span_ok = false;
+                    break;
+                }
+            } else {
+                if o.upper_open {
+                    open_min = open_min.saturating_add(1);
+                } else if let Some(next) = aw
+                    .checked_mul(i128::from(b.upper()))
+                    .and_then(|v| nonbin_min.checked_add(v))
+                {
+                    nonbin_min = next;
+                } else {
+                    span_ok = false;
+                    break;
+                }
+                if o.lower_open {
+                    open_max = open_max.saturating_add(1);
+                } else if let Some(next) = aw
+                    .checked_mul(i128::from(b.lower()))
+                    .and_then(|v| nonbin_max.checked_add(v))
+                {
+                    nonbin_max = next;
+                } else {
+                    span_ok = false;
+                    break;
                 }
             }
+        }
+        if !span_ok || bin_terms.len() < 2 {
+            continue;
+        }
+
+        if let Some(u) = row.upper
+            && open_min == 0
+            && let Some(eff_u) = u.checked_sub(nonbin_min)
+        {
+            let mut neg_sum = 0_i128;
+            let mut sum_ok = true;
+            for &(_, a) in &bin_terms {
+                if a < 0 {
+                    if let Some(next) = neg_sum.checked_add(i128::from(a).abs()) {
+                        neg_sum = next;
+                    } else {
+                        sum_ok = false;
+                        break;
+                    }
+                }
+            }
+            if sum_ok
+                && let Some(norm_rhs) = eff_u.checked_add(neg_sum)
+                && norm_rhs > 0
+            {
+                emit_knapsack_cliques(
+                    &bin_terms,
+                    norm_rhs,
+                    KnapsackRowMeta {
+                        orig_id: row.orig_id,
+                        linear_row_idx: r_idx,
+                        flip_polarity: false,
+                    },
+                    raw,
+                    cancel,
+                    clock,
+                );
+            }
+        }
+
+        if let Some(l) = row.lower
+            && open_max == 0
+            && let Some(eff_u_neg) = nonbin_max.checked_sub(l)
+        {
+            let mut pos_sum = 0_i128;
+            let mut sum_ok = true;
+            for &(_, a) in &bin_terms {
+                if a > 0 {
+                    if let Some(next) = pos_sum.checked_add(i128::from(a)) {
+                        pos_sum = next;
+                    } else {
+                        sum_ok = false;
+                        break;
+                    }
+                }
+            }
+            if sum_ok
+                && let Some(norm_rhs) = eff_u_neg.checked_add(pos_sum)
+                && norm_rhs > 0
+            {
+                emit_knapsack_cliques(
+                    &bin_terms,
+                    norm_rhs,
+                    KnapsackRowMeta {
+                        orig_id: row.orig_id,
+                        linear_row_idx: r_idx,
+                        flip_polarity: true,
+                    },
+                    raw,
+                    cancel,
+                    clock,
+                );
+            }
+        }
+    }
+}
+
+struct KnapsackRowMeta {
+    orig_id: Option<problem::constraint::Id>,
+    linear_row_idx: usize,
+    flip_polarity: bool,
+}
+
+fn emit_knapsack_cliques(
+    bin_terms: &[(u32, i64)],
+    norm_rhs: i128,
+    meta: KnapsackRowMeta,
+    raw: &mut Vec<RawClique>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) {
+    let Ok(cap_u128) = u128::try_from(norm_rhs) else {
+        return;
+    };
+    if cap_u128 == 0 {
+        return;
+    }
+    let mut bin_weights: Vec<(kernel::structure::BinaryLiteral, u128)> = bin_terms
+        .iter()
+        .filter_map(|&(s, a)| {
+            let abs_a = i128::from(a).unsigned_abs();
+            (abs_a > 0).then(|| {
+                let positive = if meta.flip_polarity { a < 0 } else { a > 0 };
+                let lit = kernel::structure::BinaryLiteral {
+                    column: problem::column::Id::new(s),
+                    polarity: if positive {
+                        kernel::structure::BinaryPolarity::One
+                    } else {
+                        kernel::structure::BinaryPolarity::Zero
+                    },
+                };
+                (lit, abs_a)
+            })
+        })
+        .collect();
+    if bin_weights.len() < 2 {
+        return;
+    }
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(bin_weights.len().div_ceil(8).max(1)).unwrap_or(1),
+    );
+    bin_weights.sort_unstable_by_key(|&(lit, w)| (Reverse(w), lit));
+    let Some(&(_, first_w)) = bin_weights.first() else {
+        return;
+    };
+    if bin_weights.iter().all(|&(_, w)| w == first_w) {
+        if first_w > 0 && cap_u128 / first_w == 1 {
+            let mut lits: Vec<_> = bin_weights.into_iter().map(|(lit, _)| lit).collect();
+            lits.sort_unstable();
+            lits.dedup();
+            if lits.len() >= 2 {
+                raw.push(RawClique {
+                    members: lits,
+                    sense: kernel::structure::CliqueSense::AtMostOne,
+                    orig_id: meta.orig_id,
+                    linear_row_idx: Some(meta.linear_row_idx),
+                    pure_at_most_one: false,
+                });
+            }
+        }
+        return;
+    }
+    let mut cutoff = 0_usize;
+    for idx in 1..bin_weights.len() {
+        let (Some(&(_, prev)), Some(&(_, curr))) =
+            (bin_weights.get(idx.saturating_sub(1)), bin_weights.get(idx))
+        else {
+            return;
+        };
+        if prev.saturating_add(curr) > cap_u128 {
+            cutoff = idx;
+        } else {
+            break;
+        }
+    }
+    if cutoff == 0 {
+        return;
+    }
+    let mut primary: Vec<_> = bin_weights
+        .iter()
+        .take(cutoff.saturating_add(1))
+        .map(|&(lit, _)| lit)
+        .collect();
+    primary.sort_unstable();
+    primary.dedup();
+    if primary.len() >= 2 {
+        raw.push(RawClique {
+            members: primary,
+            sense: kernel::structure::CliqueSense::AtMostOne,
+            orig_id: meta.orig_id,
+            linear_row_idx: Some(meta.linear_row_idx),
+            pure_at_most_one: false,
+        });
+    }
+    let mut m = cutoff;
+    for &(lit_k, w_k) in bin_weights.iter().skip(cutoff.saturating_add(1)) {
+        if clock::CancelToken::any_cancelled(cancel)
+            || clock.is_frame_expired()
+            || first_w.saturating_add(w_k) <= cap_u128
+        {
+            break;
+        }
+        while m > 0
+            && bin_weights
+                .get(m)
+                .is_none_or(|&(_, w_m)| w_m.saturating_add(w_k) <= cap_u128)
+        {
+            m = m.saturating_sub(1);
+        }
+        if !bin_weights
+            .get(m)
+            .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > cap_u128)
+        {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(m.div_ceil(8).max(1)).unwrap_or(1),
+        );
+        let mut star: Vec<_> = bin_weights
+            .iter()
+            .take(m.saturating_add(1))
+            .map(|&(lit, _)| lit)
+            .collect();
+        star.push(lit_k);
+        star.sort_unstable();
+        star.dedup();
+        if star.len() >= 2 {
+            raw.push(RawClique {
+                members: star,
+                sense: kernel::structure::CliqueSense::AtMostOne,
+                orig_id: meta.orig_id,
+                linear_row_idx: Some(meta.linear_row_idx),
+                pure_at_most_one: false,
+            });
         }
     }
 }
@@ -509,6 +1340,71 @@ fn is_sorted_subset(
     true
 }
 
+fn binary_literal_node(ws: &working::Working, lit: kernel::trail::Literal) -> Option<u32> {
+    let slot = u32::try_from(lit.column.slot()).ok()?;
+    if !ws.is_binary(slot) {
+        return None;
+    }
+    match (lit.side, lit.value) {
+        (domain::Side::Lower, 1) => slot.checked_mul(2),
+        (domain::Side::Upper, 0) => slot.checked_mul(2).map(|v| v | 1),
+        _ => None,
+    }
+}
+
+/// Runs Tarjan SCC contradiction, self-forcing, and binary-equivalence extraction
+/// over directed implications in `implications`, bounded smoothly by `clock` and `cancel`.
+pub(crate) fn harvest_implication_scc(
+    ws: &mut working::Working,
+    implications: &kernel::structure::ImplicationTable,
+    acceptance: space::Acceptance,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    if clock::CancelToken::any_cancelled(cancel)
+        || clock.is_frame_expired()
+        || implications.edges().is_empty()
+    {
+        return Ok(false);
+    }
+    let lit_count = ws.boxes.len().saturating_mul(2);
+    if lit_count < 2 {
+        return Ok(false);
+    }
+
+    let root_val = kernel::structure::global_validity();
+    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for edge in implications.edges() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        if edge.validity != root_val {
+            continue;
+        }
+        let (Some(u), Some(v)) = (
+            binary_literal_node(ws, edge.trigger),
+            binary_literal_node(ws, edge.implied),
+        ) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        clock.record(clock::CounterFamily::Detection, 1);
+        adj.entry(u).or_default().push(v);
+        adj.entry(v ^ 1).or_default().push(u ^ 1);
+    }
+    if adj.is_empty() {
+        return Ok(false);
+    }
+    for list in adj.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    harvest_tarjan_equivalences(ws, lit_count, &adj, acceptance, cancel, clock)
+}
+
 fn harvest_tarjan_equivalences(
     ws: &mut working::Working,
     lit_count: usize,
@@ -520,10 +1416,17 @@ fn harvest_tarjan_equivalences(
     if adj.is_empty() || lit_count < 2 {
         return Ok(false);
     }
-    let mut index = vec![u32::MAX; lit_count];
-    let mut lowlink = vec![u32::MAX; lit_count];
-    let mut on_stack = vec![false; lit_count];
-    let mut comp_of = vec![u32::MAX; lit_count];
+    let max_adj_node = adj
+        .iter()
+        .flat_map(|(&u, nbrs)| core::iter::once(u).chain(nbrs.iter().copied()))
+        .max()
+        .map_or(0, |m| (m as usize).saturating_add(1));
+    let total_nodes = lit_count.max(max_adj_node);
+
+    let mut index = vec![u32::MAX; total_nodes];
+    let mut lowlink = vec![u32::MAX; total_nodes];
+    let mut on_stack = vec![false; total_nodes];
+    let mut comp_of = vec![u32::MAX; total_nodes];
     let mut stack = Vec::new();
     let mut cur_index = 0_u32;
     let mut num_comps = 0_u32;
@@ -537,9 +1440,11 @@ fn harvest_tarjan_equivalences(
         next_edge: usize,
     }
     let mut dfs_stack: Vec<Frame> = Vec::new();
+    let mut edge_visits = 0_u64;
+    let mut dfs_aborted = false;
 
     for start in active_nodes {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        if dfs_aborted || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
         if index.get(start as usize).copied() != Some(u32::MAX) {
@@ -562,6 +1467,14 @@ fn harvest_tarjan_equivalences(
         });
 
         while let Some(top) = dfs_stack.last_mut() {
+            edge_visits = edge_visits.saturating_add(1);
+            if edge_visits.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+                if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                    dfs_aborted = true;
+                    break;
+                }
+            }
             let u = top.node;
             let nbrs = adj.get(&u).map_or(&[][..], Vec::as_slice);
             if let Some(&v) = nbrs.get(top.next_edge) {
@@ -629,6 +1542,12 @@ fn harvest_tarjan_equivalences(
     let mut progress = false;
     let num_cols = ws.boxes.len();
     for col in 0..num_cols {
+        if col % 32 == 0 {
+            clock.record(clock::CounterFamily::Detection, 1);
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return Ok(progress);
+            }
+        }
         let pos = col.saturating_mul(2);
         let neg = pos | 1;
         let cp = comp_of.get(pos).copied().unwrap_or(u32::MAX);
@@ -684,9 +1603,9 @@ fn harvest_tarjan_equivalences(
         return Ok(progress);
     }
 
-    // Group literals sharing a finished SCC -> lowest slot positive literal becomes representative!
+    // Group real binary literals sharing a finished SCC -> lowest un-substituted binary becomes representative.
     let mut scc_groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (lit_idx, &cid) in comp_of.iter().enumerate() {
+    for (lit_idx, &cid) in comp_of.iter().take(lit_count).enumerate() {
         if cid != u32::MAX
             && let Ok(lit_u32) = u32::try_from(lit_idx)
         {
@@ -694,18 +1613,29 @@ fn harvest_tarjan_equivalences(
         }
     }
     let mut substituted_cols = vec![false; num_cols];
+    for rec in &ws.records {
+        if let record::Record::BinaryEquivalent { target, .. } = rec
+            && let Some(flag) = substituted_cols.get_mut(target.slot())
+        {
+            *flag = true;
+        }
+    }
     for group in scc_groups.into_values() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
         if group.len() < 2 {
             continue;
         }
-        let Some(&rep_lit) = group.first() else {
+        clock.record(clock::CounterFamily::Detection, 1);
+        let Some(&rep_lit) = group.iter().find(|&&lit| {
+            let col = lit / 2;
+            ws.is_binary(col) && !substituted_cols.get(col as usize).copied().unwrap_or(true)
+        }) else {
             continue;
         };
         let rep_col = rep_lit / 2;
-        if !ws.is_binary(rep_col) {
-            continue;
-        }
-        for &other_lit in group.iter().skip(1) {
+        for &other_lit in &group {
             let other_col = other_lit / 2;
             if other_col == rep_col
                 || !ws.is_binary(other_col)
@@ -813,7 +1743,8 @@ fn tighten_with_cliques(
             u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
         );
 
-        let Some(groups) = assign_row_clique_groups(ws, &row.terms, &col_cliques, cliques, clock)
+        let Some(groups) =
+            assign_row_clique_groups(ws, row.orig_id, &row.terms, &col_cliques, cliques, clock)
         else {
             continue;
         };
@@ -937,13 +1868,360 @@ fn tighten_with_cliques(
                 progress = true;
             }
         }
+
+        // Tighten one-sided open linear row coefficients using clique-partitioned activity spans.
+        if !clock::CancelToken::any_cancelled(cancel)
+            && !clock.is_frame_expired()
+            && tighten_row_coefficients(ws, r_idx, &col_cliques, cliques, cancel, clock)
+        {
+            progress = true;
+        }
     }
 
     Ok(progress)
 }
 
+fn compute_clique_term_slack(
+    pos: usize,
+    a: i64,
+    upper_side: bool,
+    term_group: &[Option<usize>],
+    groups: &[CliqueRowGroup],
+    span_anchor: i128,
+) -> Option<i128> {
+    if let Some(g_idx) = term_group.get(pos).copied().flatten() {
+        let grp = groups.get(g_idx)?;
+        let (g_pos, &(_, _, pol, w)) = grp
+            .terms
+            .iter()
+            .enumerate()
+            .find(|&(_, &(t_idx, _, _, _))| t_idx == pos)?;
+        let fixed_lit_one = if upper_side {
+            (matches!(pol, kernel::structure::BinaryPolarity::One) && a < 0)
+                || (matches!(pol, kernel::structure::BinaryPolarity::Zero) && a > 0)
+        } else {
+            (matches!(pol, kernel::structure::BinaryPolarity::One) && a > 0)
+                || (matches!(pol, kernel::structure::BinaryPolarity::Zero) && a < 0)
+        };
+        let rest_anchor = span_anchor.checked_sub(if upper_side {
+            grp.max_contrib
+        } else {
+            grp.min_contrib
+        })?;
+        let grp_tight = if fixed_lit_one {
+            grp.const_offset.checked_add(w)
+        } else if upper_side {
+            let mut rem_max = if grp.all_members_present {
+                i128::MIN
+            } else {
+                0
+            };
+            for (other_pos, &(_, _, _, ow)) in grp.terms.iter().enumerate() {
+                if other_pos != g_pos {
+                    rem_max = rem_max.max(ow);
+                }
+            }
+            (rem_max != i128::MIN)
+                .then(|| grp.const_offset.checked_add(rem_max))
+                .flatten()
+        } else {
+            let mut rem_min = if grp.all_members_present {
+                i128::MAX
+            } else {
+                0
+            };
+            for (other_pos, &(_, _, _, ow)) in grp.terms.iter().enumerate() {
+                if other_pos != g_pos {
+                    rem_min = rem_min.min(ow);
+                }
+            }
+            (rem_min != i128::MAX)
+                .then(|| grp.const_offset.checked_add(rem_min))
+                .flatten()
+        }?;
+
+        rest_anchor.checked_add(grp_tight)
+    } else if upper_side {
+        if a > 0 {
+            span_anchor.checked_sub(i128::from(a))
+        } else {
+            span_anchor.checked_add(i128::from(a))
+        }
+    } else if a < 0 {
+        span_anchor.checked_sub(i128::from(a))
+    } else {
+        span_anchor.checked_add(i128::from(a))
+    }
+}
+
+struct TermCoeffStep {
+    pos: usize,
+    old_a: i64,
+    new_a: i64,
+    col_lower: i64,
+}
+
+fn update_tightened_clique_state(
+    step: TermCoeffStep,
+    term_group: &[Option<usize>],
+    groups: &mut [CliqueRowGroup],
+    clique_least: &mut i128,
+    clique_most: &mut i128,
+) -> bool {
+    let old_w = i128::from(step.old_a);
+    let new_w = i128::from(step.new_a);
+    let Some(delta_w) = new_w.checked_sub(old_w) else {
+        return false;
+    };
+
+    if let Some(g_idx) = term_group.get(step.pos).copied().flatten() {
+        let Some(grp) = groups.get_mut(g_idx) else {
+            return false;
+        };
+        let Some(term_entry) = grp.terms.iter_mut().find(|entry| entry.0 == step.pos) else {
+            return false;
+        };
+        match term_entry.2 {
+            kernel::structure::BinaryPolarity::One => {
+                term_entry.3 = new_w;
+            }
+            kernel::structure::BinaryPolarity::Zero => {
+                let (Some(next_const), Some(neg_new)) =
+                    (grp.const_offset.checked_add(delta_w), new_w.checked_neg())
+                else {
+                    return false;
+                };
+                grp.const_offset = next_const;
+                term_entry.3 = neg_new;
+            }
+        }
+        let mut min_lit = if grp.all_members_present {
+            i128::MAX
+        } else {
+            0
+        };
+        let mut max_lit = if grp.all_members_present {
+            i128::MIN
+        } else {
+            0
+        };
+        for &(_, _, _, w) in &grp.terms {
+            min_lit = min_lit.min(w);
+            max_lit = max_lit.max(w);
+        }
+        let (Some(next_min), Some(next_max)) = (
+            grp.const_offset.checked_add(min_lit),
+            grp.const_offset.checked_add(max_lit),
+        ) else {
+            return false;
+        };
+        let (Some(new_least), Some(new_most)) = (
+            clique_least
+                .checked_sub(grp.min_contrib)
+                .and_then(|v| v.checked_add(next_min)),
+            clique_most
+                .checked_sub(grp.max_contrib)
+                .and_then(|v| v.checked_add(next_max)),
+        ) else {
+            return false;
+        };
+        grp.min_contrib = next_min;
+        grp.max_contrib = next_max;
+        *clique_least = new_least;
+        *clique_most = new_most;
+
+        true
+    } else {
+        let l = i128::from(step.col_lower);
+        let Some(lp1) = l.checked_add(1) else {
+            return false;
+        };
+        let (old_min, old_max) = if step.old_a >= 0 {
+            let (Some(mn), Some(mx)) = (old_w.checked_mul(l), old_w.checked_mul(lp1)) else {
+                return false;
+            };
+            (mn, mx)
+        } else {
+            let (Some(mn), Some(mx)) = (old_w.checked_mul(lp1), old_w.checked_mul(l)) else {
+                return false;
+            };
+            (mn, mx)
+        };
+        let (new_min, new_max) = if step.new_a >= 0 {
+            let (Some(mn), Some(mx)) = (new_w.checked_mul(l), new_w.checked_mul(lp1)) else {
+                return false;
+            };
+            (mn, mx)
+        } else {
+            let (Some(mn), Some(mx)) = (new_w.checked_mul(lp1), new_w.checked_mul(l)) else {
+                return false;
+            };
+            (mn, mx)
+        };
+        let (Some(new_least), Some(new_most)) = (
+            clique_least
+                .checked_sub(old_min)
+                .and_then(|v| v.checked_add(new_min)),
+            clique_most
+                .checked_sub(old_max)
+                .and_then(|v| v.checked_add(new_max)),
+        ) else {
+            return false;
+        };
+        *clique_least = new_least;
+        *clique_most = new_most;
+
+        true
+    }
+}
+
+fn tighten_row_coefficients(
+    ws: &mut working::Working,
+    r_idx: usize,
+    col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
+    cliques: &kernel::structure::CliqueTable,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let mut any_changed = false;
+    loop {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            break;
+        }
+        let Some(row) = ws.rows.get(r_idx).cloned() else {
+            break;
+        };
+        if !row.live
+            || !matches!(row.guard, working::Guard::Open)
+            || row.shadow_of_indicator.is_some()
+            || row.terms.len() < 2
+            || row.lower.is_none() == row.upper.is_none()
+        {
+            break;
+        }
+        let Some(mut groups) =
+            assign_row_clique_groups(ws, row.orig_id, &row.terms, col_cliques, cliques, clock)
+        else {
+            break;
+        };
+        if groups.is_empty() {
+            break;
+        }
+        let mut term_group: Vec<Option<usize>> = vec![None; row.terms.len()];
+        for (g_idx, grp) in groups.iter().enumerate() {
+            for &(t_idx, _, _, _) in &grp.terms {
+                if let Some(slot) = term_group.get_mut(t_idx) {
+                    *slot = Some(g_idx);
+                }
+            }
+        }
+        let Some((mut clique_least, open_least, mut clique_most, open_most)) =
+            compute_clique_row_span(ws, &row.terms, &term_group, &groups)
+        else {
+            break;
+        };
+
+        let upper_side = match (row.lower, row.upper) {
+            (None, Some(_)) if open_most == 0 => true,
+            (Some(_), None) if open_least == 0 => false,
+            _ => break,
+        };
+
+        let mut terms = row.terms;
+        let mut cur_lo = row.lower;
+        let mut cur_hi = row.upper;
+        let mut step_applied = false;
+
+        for pos in 0..terms.len() {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
+            }
+            let Some(&(slot, a)) = terms.get(pos) else {
+                continue;
+            };
+            if a.unsigned_abs() <= 1
+                || !math::RowMath::is_unit_span_integer(
+                    slot as usize,
+                    &ws.boxes,
+                    &ws.opens,
+                    &ws.kinds,
+                )
+            {
+                continue;
+            }
+            let Some(&bounds) = ws.boxes.get(slot as usize) else {
+                continue;
+            };
+            clock.record(clock::CounterFamily::Detection, 1);
+
+            let span_anchor = if upper_side {
+                clique_most
+            } else {
+                clique_least
+            };
+            let Some(m_slack) =
+                compute_clique_term_slack(pos, a, upper_side, &term_group, &groups, span_anchor)
+            else {
+                continue;
+            };
+            let Some(step) = math::RowMath::try_step_unit_span_tighten_with_slack(
+                (cur_lo, cur_hi),
+                m_slack,
+                bounds.lower(),
+                a,
+            ) else {
+                continue;
+            };
+
+            if let Some(entry) = terms.get_mut(pos) {
+                entry.1 = step.new_coeff;
+            }
+            cur_lo = step.next_lower;
+            cur_hi = step.next_upper;
+            ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+            if let Some(id) = row.orig_id {
+                ws.records.push(record::Record::CoefficientTightened {
+                    row: id,
+                    column: problem::column::Id::new(slot),
+                    coeff: step.new_coeff,
+                });
+            }
+            step_applied = true;
+
+            if !update_tightened_clique_state(
+                TermCoeffStep {
+                    pos,
+                    old_a: a,
+                    new_a: step.new_coeff,
+                    col_lower: bounds.lower(),
+                },
+                &term_group,
+                &mut groups,
+                &mut clique_least,
+                &mut clique_most,
+            ) {
+                break;
+            }
+        }
+
+        if !step_applied {
+            break;
+        }
+        if let Some(row_mut) = ws.rows.get_mut(r_idx) {
+            row_mut.terms = terms;
+            row_mut.lower = cur_lo;
+            row_mut.upper = cur_hi;
+        }
+        ws.mark_row_dirty(r_idx);
+        any_changed = true;
+    }
+
+    any_changed
+}
+
 fn assign_row_clique_groups(
     ws: &working::Working,
+    row_orig_id: Option<problem::constraint::Id>,
     terms: &[(u32, i64)],
     col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
     cliques: &kernel::structure::CliqueTable,
@@ -964,6 +2242,14 @@ fn assign_row_clique_groups(
             );
         }
         for &(c_idx, _) in entries {
+            if let Some(id) = row_orig_id
+                && cliques
+                    .records()
+                    .get(c_idx)
+                    .is_some_and(|rec| rec.support == Some(id))
+            {
+                continue;
+            }
             let count = hits.entry(c_idx).or_insert(0);
             *count = count.saturating_add(1);
         }
@@ -1375,6 +2661,7 @@ mod tests {
     use milp_core::{clock, domain, problem, space};
 
     use super::super::clique;
+    use super::super::record;
     use super::super::working;
 
     fn test_clock() -> clock::DetClock {
@@ -1485,5 +2772,288 @@ mod tests {
             ws2.boxes.get(y1.slot()).copied(),
             Some(domain::Bounds::new(0, 0).unwrap())
         );
+    }
+
+    #[test]
+    fn lower_and_mixed_cliques_two_var_implications_and_coeff_tightening() {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_binary().unwrap();
+        let x3 = b.add_binary().unwrap();
+        let w = b.add_integer(1, 4).unwrap();
+        let c = b.add_integer(0, 50).unwrap();
+
+        // Lower-side unit clique: x0 + x1 >= 1 => AtMostOne({x0=0, x1=0}).
+        b.add_linear_domain(vec![(x0, 1), (x1, 1)], domain::Range::AtLeast(1), tag)
+            .unwrap();
+        // Mixed binary+bounded lower clique: 4*x2 + 4*x3 - w >= 2 (w in [1, 4], max_nonbin = -1):
+        // negated: -4*x2 - 4*x3 + w <= -2 => (1-x2) + (1-x3) -> 4*(1-x2) + 4*(1-x3) <= 5 (norm_rhs=5, half=2).
+        b.add_linear_domain(
+            vec![(x2, 4), (x3, 4), (w, -1)],
+            domain::Range::AtLeast(2),
+            tag,
+        )
+        .unwrap();
+        // 2-var VUB row: c - 20*x0 <= 5 => x0 == 1 => c <= 25, x0 == 0 => c <= 5.
+        b.add_linear_domain(vec![(c, 1), (x0, -20)], domain::Range::AtMost(5), tag)
+            .unwrap();
+        // Row whose coefficients tighten only with clique span:
+        // AtMostOne({x0=0, x1=0}) forces 3*x0 + 3*x1 >= 3, so pinning x2 = 1 gives
+        // min(5*1 + 3*x0 + 3*x1) = 8 > 4 (m_slack = 8, d = 4) => tightens coeff of x2 from 5 to 1!
+        b.add_linear_domain(
+            vec![(x2, 5), (x0, 3), (x1, 3)],
+            domain::Range::AtLeast(4),
+            tag,
+        )
+        .unwrap();
+        b.objective(vec![(x0, 1), (x1, 1), (x2, 1), (c, 1)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+
+        assert!(analysis.cliques.records().iter().any(|cl| {
+            cl.members
+                .contains(&crate::kernel::structure::BinaryLiteral::new(
+                    x0,
+                    crate::kernel::structure::BinaryPolarity::Zero,
+                ))
+                && cl
+                    .members
+                    .contains(&crate::kernel::structure::BinaryLiteral::new(
+                        x1,
+                        crate::kernel::structure::BinaryPolarity::Zero,
+                    ))
+        }));
+        assert!(analysis.cliques.records().iter().any(|cl| {
+            cl.members
+                .contains(&crate::kernel::structure::BinaryLiteral::new(
+                    x2,
+                    crate::kernel::structure::BinaryPolarity::Zero,
+                ))
+                && cl
+                    .members
+                    .contains(&crate::kernel::structure::BinaryLiteral::new(
+                        x3,
+                        crate::kernel::structure::BinaryPolarity::Zero,
+                    ))
+        }));
+        assert!(analysis.implications.edges().iter().any(|e| {
+            e.trigger == crate::kernel::trail::Literal::upper(x0, 0)
+                && e.implied == crate::kernel::trail::Literal::upper(c, 5)
+        }));
+        assert!(ws.counts.coeffs_tightened >= 1);
+    }
+
+    #[test]
+    fn star_clique_extraction_recovers_primary_and_star_cliques_for_both_row_senses() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let x0 = b.add_binary().unwrap();
+        let x1 = b.add_binary().unwrap();
+        let x2 = b.add_binary().unwrap();
+        let x3 = b.add_binary().unwrap();
+        let y0 = b.add_binary().unwrap();
+        let y1 = b.add_binary().unwrap();
+        let y2 = b.add_binary().unwrap();
+        let y3 = b.add_binary().unwrap();
+        // 8*x0 + 7*x1 + 4*x2 + 3*x3 <= 10 -> primary {x0=1, x1=1, x2=1}, star {x0=1, x3=1}.
+        b.add_linear_domain(
+            vec![(x0, 8), (x1, 7), (x2, 4), (x3, 3)],
+            domain::Range::AtMost(10),
+            tag,
+        )
+        .unwrap();
+        // 8*y0 + 7*y1 + 4*y2 + 3*y3 >= 12 -> primary {y0=0, y1=0, y2=0}, star {y0=0, y3=0}.
+        b.add_linear_domain(
+            vec![(y0, 8), (y1, 7), (y2, 4), (y3, 3)],
+            domain::Range::AtLeast(12),
+            tag,
+        )
+        .unwrap();
+        b.objective(vec![
+            (x0, 1),
+            (x1, 1),
+            (x2, 1),
+            (x3, 1),
+            (y0, 1),
+            (y1, 1),
+            (y2, 1),
+            (y3, 1),
+        ])
+        .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+
+        let lit_one = |c| {
+            crate::kernel::structure::BinaryLiteral::new(
+                c,
+                crate::kernel::structure::BinaryPolarity::One,
+            )
+        };
+        let lit_zero = |c| {
+            crate::kernel::structure::BinaryLiteral::new(
+                c,
+                crate::kernel::structure::BinaryPolarity::Zero,
+            )
+        };
+        assert!(
+            analysis
+                .cliques
+                .records()
+                .iter()
+                .any(|cl| cl.members == vec![lit_one(x0), lit_one(x1), lit_one(x2)])
+        );
+        assert!(
+            analysis
+                .cliques
+                .records()
+                .iter()
+                .any(|cl| cl.members == vec![lit_one(x0), lit_one(x3)])
+        );
+        assert!(
+            analysis
+                .cliques
+                .records()
+                .iter()
+                .any(|cl| cl.members == vec![lit_zero(y0), lit_zero(y1), lit_zero(y2)])
+        );
+        assert!(
+            analysis
+                .cliques
+                .records()
+                .iter()
+                .any(|cl| cl.members == vec![lit_zero(y0), lit_zero(y3)])
+        );
+    }
+
+    #[test]
+    fn extract_gub_links_recovers_epigraph_and_weighted_binary_gubs() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let b0 = b.add_binary().unwrap();
+        let b1 = b.add_binary().unwrap();
+        let b2 = b.add_binary().unwrap();
+        let y_assign = b.add_binary().unwrap();
+        let z_epi = b.add_continuous(0, 1_000).unwrap();
+
+        b.add_linear_domain(
+            vec![(b0, 1), (b1, 1), (b2, 1)],
+            domain::Range::Equal(1),
+            tag,
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(z_epi, 1), (b0, -12), (b1, -18)],
+            domain::Range::AtLeast(0),
+            tag,
+        )
+        .unwrap();
+        b.add_linear_domain(
+            vec![(y_assign, 4), (b0, -4), (b1, -2)],
+            domain::Range::AtMost(0),
+            tag,
+        )
+        .unwrap();
+        b.objective(vec![(z_epi, 1), (y_assign, 1)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+
+        assert!(analysis.gubs.links().iter().any(|g| g.target == z_epi));
+        assert!(analysis.gubs.links().iter().any(|g| g.target == y_assign));
+    }
+
+    #[test]
+    fn large_clique_above_32_members_enters_tarjan_and_equates_literals() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut xs = Vec::new();
+        for _ in 0..40 {
+            xs.push(b.add_binary().unwrap());
+        }
+        let clique_terms: Vec<_> = xs.iter().map(|&c| (c, 1)).collect();
+        b.add_linear_domain(clique_terms, domain::Range::AtMost(1), tag)
+            .unwrap();
+        let x0 = xs.first().copied().unwrap();
+        let x39 = xs.get(39).copied().unwrap();
+        b.add_linear_domain(vec![(x0, 1), (x39, 1)], domain::Range::AtLeast(1), tag)
+            .unwrap();
+        let obj: Vec<_> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, (i + 1) as i64))
+            .collect();
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+
+        assert!(analysis.modified);
+        assert!(ws.records.iter().any(|rec| {
+            matches!(
+                rec,
+                record::Record::BinaryEquivalent {
+                    target,
+                    source,
+                    relation: record::Relation::Complement,
+                } if *target == x39 && *source == x0
+            )
+        }));
+    }
+
+    #[test]
+    fn clique_row_tightens_four_plus_terms_to_fixpoint_without_sweep_cliff() {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut a = Vec::new();
+        let mut c = Vec::new();
+        for _ in 0..4 {
+            let ak = b.add_binary().unwrap();
+            let ck = b.add_binary().unwrap();
+            b.add_linear_domain(vec![(ak, 1), (ck, 1)], domain::Range::AtMost(1), tag)
+                .unwrap();
+            a.push(ak);
+            c.push(ck);
+        }
+        let mut big_terms = Vec::new();
+        for k in 0..4 {
+            big_terms.push((a.get(k).copied().unwrap(), 10));
+            big_terms.push((c.get(k).copied().unwrap(), 1));
+        }
+        b.add_linear_domain(big_terms, domain::Range::AtMost(38), tag)
+            .unwrap();
+        let obj: Vec<_> = a
+            .iter()
+            .chain(c.iter())
+            .enumerate()
+            .map(|(i, &col)| (col, (i + 1) as i64))
+            .collect();
+        b.objective(obj).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+
+        assert!(analysis.modified);
+        assert_eq!(ws.counts.coeffs_tightened, 4);
+        let tightened_row = ws
+            .rows
+            .iter()
+            .find(|r| r.live && r.terms.len() == 8)
+            .expect("8-term row remains live");
+        assert_eq!(tightened_row.upper, Some(10));
     }
 }

@@ -1,15 +1,21 @@
 //! Incremental LP relaxation session bridging search node domain changes,
 //! scaled cutting-plane appends, basis snapshots, and verification boundaries.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use num_bigint::BigInt;
 use num_rational::BigRational;
+use num_traits::{One as _, Zero as _};
 use thiserror::Error;
 
-use milp_core::{clock, domain, problem};
-use milp_exact::value;
-use milp_simplex::{bound, counter, model as simplex_model, session as simplex_session, solve};
+use milp_core::{clock, domain, problem, row_origin};
+use milp_exact::{dixon, linear, number, value};
+use milp_simplex::session::basis as simplex_basis;
+use milp_simplex::{
+    bound, cert, counter, model as simplex_model, session as simplex_session, solve,
+};
 
 use crate::kernel::model;
 use crate::lp_bridge::{basis, direct, row_scale, verify};
@@ -54,6 +60,13 @@ pub enum SessionError {
         #[from]
         error: simplex_session::trail::Error,
     },
+    /// Simplex hot-start hold resume rejected a stale or foreign hold.
+    #[error("simplex hot-start resume failed: {error}")]
+    Hold {
+        /// Underlying hold error.
+        #[from]
+        error: simplex_session::basis::hold::Error,
+    },
     /// Appending a dynamic cutting plane was rejected by simplex rowset checks.
     #[error("simplex session rejected appended cutting plane")]
     CutRejected,
@@ -77,6 +90,13 @@ pub enum SessionError {
     },
 }
 
+/// Metadata snapshot of one active dynamic cut row held by [`LpSession`].
+pub(crate) struct ActiveDynamicCutRow<'a> {
+    pub(crate) row_id: basis::DynamicRowId,
+    pub(crate) terms: &'a [(problem::column::Id, i64)],
+    pub(crate) range: domain::Range,
+}
+
 /// Per-solve request parameters governing budget, cutoff, and exactness boundary.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +111,8 @@ pub struct LpRequest {
     pub cutoff: Option<i64>,
     /// Whether an optimal LP solve also extracts exact nonbasic reduced costs.
     pub capture_reduced_costs: policy::Switch,
+    /// Whether an optimal LP solve allocates and populates the primal iterate vector.
+    pub capture_primal: policy::Switch,
 }
 
 impl LpRequest {
@@ -103,6 +125,7 @@ impl LpRequest {
             bound_mode: lp_policy.bound_evaluation,
             cutoff: None,
             capture_reduced_costs: policy::Switch::Off,
+            capture_primal: policy::Switch::On,
         }
     }
 
@@ -124,6 +147,13 @@ impl LpRequest {
     #[must_use]
     pub const fn with_reduced_costs(mut self, capture: policy::Switch) -> Self {
         self.capture_reduced_costs = capture;
+        self
+    }
+
+    /// Enables or disables extraction of the column primal iterate upon optimal settlement.
+    #[must_use]
+    pub const fn with_capture_primal(mut self, mode: policy::Switch) -> Self {
+        self.capture_primal = mode;
         self
     }
 
@@ -176,10 +206,55 @@ pub enum LpOutcome {
     },
 }
 
+impl LpOutcome {
+    /// Returns `true` when the LP solve stopped solely due to pivot or work budget exhaustion.
+    #[must_use]
+    pub const fn is_budget_pause(&self) -> bool {
+        matches!(
+            self,
+            Self::Unsolved {
+                cause: solve::Cause::Budget,
+                ..
+            }
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DynamicCutScope {
     Global,
     NodeLocal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseRowOrigin {
+    Linear(usize),
+    Card(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FarkasRowOrigin {
+    LinearRow(usize),
+    CardinalityRow(usize),
+    GlobalCut {
+        terms: Vec<(problem::column::Id, i64)>,
+        range: domain::Range,
+    },
+    NodeLocal {
+        terms: Vec<(problem::column::Id, i64)>,
+        range: domain::Range,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FarkasRayEntry {
+    pub origin: FarkasRowOrigin,
+    pub multiplier: number::Rational,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FarkasRay {
+    pub entries: Vec<FarkasRayEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,9 +262,15 @@ struct DynamicCutRow {
     row: simplex_model::row::Id,
     active: bool,
     scope: DynamicCutScope,
+    row_ref: Option<row_origin::RowRef>,
     terms: Vec<(problem::column::Id, i64)>,
     range: domain::Range,
 }
+
+/// Opaque single-slot hot-start receipt captured by [`LpSession::hold`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpHold(simplex_session::basis::hold::Hold);
 
 /// Stateful incremental dual simplex relaxation session for branch-and-bound nodes.
 #[non_exhaustive]
@@ -198,7 +279,13 @@ pub struct LpSession {
     simplex: simplex_session::Session,
     policy: policy::LpBridgePolicy,
     dynamic_cuts: Vec<DynamicCutRow>,
+    dynamic_cut_index: BTreeMap<simplex_model::row::Id, usize>,
     last_reduced_costs: Option<verify::RawReducedCostBundle>,
+    loaded_basis: Option<basis::BasisState>,
+    held_basis: Option<basis::BasisState>,
+    last_farkas_ray: Option<FarkasRay>,
+    base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
+    restricted_base_rows: bool,
 }
 
 impl LpSession {
@@ -208,17 +295,22 @@ impl LpSession {
         lowered: Arc<direct::LoweredModel>,
         lp_policy: policy::LpBridgePolicy,
     ) -> Self {
-        let simplex = simplex_session::Session::new(
-            Arc::clone(&lowered.simplex_model),
-            lp_policy.to_simplex_policy(),
-        );
+        let simplex_policy = lp_policy.to_simplex_policy();
+        let simplex =
+            simplex_session::Session::new(Arc::clone(&lowered.simplex_model), simplex_policy);
 
         Self {
             lowered,
             simplex,
             policy: lp_policy,
             dynamic_cuts: Vec::new(),
+            dynamic_cut_index: BTreeMap::new(),
             last_reduced_costs: None,
+            loaded_basis: None,
+            held_basis: None,
+            last_farkas_ray: None,
+            base_row_origins: None,
+            restricted_base_rows: false,
         }
     }
 
@@ -273,6 +365,7 @@ impl LpSession {
 
     /// Switches active minimization objective to level slot `obj_slot`.
     pub fn activate_objective(&mut self, obj_slot: usize) -> Result<(), SessionError> {
+        self.last_farkas_ray = None;
         let oid = self
             .lowered
             .objective_ids
@@ -294,6 +387,10 @@ impl LpSession {
         self.last_reduced_costs.take()
     }
 
+    pub(crate) fn last_farkas_ray(&self) -> Option<&FarkasRay> {
+        self.last_farkas_ray.as_ref()
+    }
+
     /// Executes incremental dual simplex metered onto `clock`, honoring `request.bound_mode`.
     pub fn solve(
         &mut self,
@@ -301,6 +398,8 @@ impl LpSession {
         cancel: Option<&AtomicBool>,
         clock: &mut clock::DetClock,
     ) -> Result<LpOutcome, SessionError> {
+        self.last_farkas_ray = None;
+        let before_counters = self.simplex.counters();
         let simplex_req = solve::Request::new(
             solve::Budget::new(solve::Pivots::new(request.pivots.get()))
                 .with_work(request.work.as_cap()),
@@ -308,37 +407,70 @@ impl LpSession {
         .with_cutoff(request.cutoff)
         .with_bound(direct::map_bound_eval_mode(request.bound_mode));
 
-        let (out, rc_bundle) = direct::solve_session_with_reduced_costs(
+        let detailed = match direct::solve_session_detailed(
             &mut self.simplex,
             simplex_req,
             cancel,
             &self.lowered,
-            request.bound_mode,
-            request.capture_reduced_costs,
+            direct::SessionSolveOptions {
+                bound_mode: request.bound_mode,
+                capture_primal: request.capture_primal,
+                capture_reduced_costs: request.capture_reduced_costs,
+            },
             clock,
-        )?;
-        self.last_reduced_costs = rc_bundle;
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.loaded_basis = None;
+                self.last_reduced_costs = None;
+                return Err(err.into());
+            }
+        };
 
-        Ok(match out {
+        match detailed.outcome {
             direct::DirectOutcome::Optimal {
                 objective_approx,
                 safe_bound,
                 primal_dual_verified,
                 primal,
-            } => LpOutcome::Optimal {
-                objective_approx,
-                safe_bound,
-                primal_dual_verified,
-                primal,
-            },
+            } => {
+                self.last_reduced_costs = detailed.reduced_costs;
+                let after_counters = self.simplex.counters();
+                if after_counters.pivots != before_counters.pivots
+                    || after_counters.search.flips != before_counters.search.flips
+                {
+                    self.loaded_basis = None;
+                }
+
+                Ok(LpOutcome::Optimal {
+                    objective_approx,
+                    safe_bound,
+                    primal_dual_verified,
+                    primal,
+                })
+            }
             direct::DirectOutcome::Infeasible { verified, margin } => {
-                LpOutcome::Infeasible { verified, margin }
+                self.loaded_basis = None;
+                self.last_reduced_costs = None;
+                if verified && let Some(ref farkas) = detailed.farkas {
+                    self.last_farkas_ray = self.build_farkas_ray(farkas);
+                }
+
+                Ok(LpOutcome::Infeasible { verified, margin })
             }
-            direct::DirectOutcome::Cutoff { safe_bound } => LpOutcome::Cutoff { safe_bound },
+            direct::DirectOutcome::Cutoff { safe_bound } => {
+                self.loaded_basis = None;
+                self.last_reduced_costs = None;
+
+                Ok(LpOutcome::Cutoff { safe_bound })
+            }
             direct::DirectOutcome::Unsolved { cause, bound } => {
-                LpOutcome::Unsolved { cause, bound }
+                self.loaded_basis = None;
+                self.last_reduced_costs = None;
+
+                Ok(LpOutcome::Unsolved { cause, bound })
             }
-        })
+        }
     }
 
     /// Captures a reversible simplex trail mark before pushing node domain changes.
@@ -348,7 +480,25 @@ impl LpSession {
 
     /// Rewinds simplex domain bounds back to `mark`.
     pub fn undo(&mut self, mark: simplex_session::trail::Mark) -> Result<(), SessionError> {
+        self.last_farkas_ray = None;
         self.simplex.undo(mark)?;
+
+        Ok(())
+    }
+
+    /// Captures a single-slot hot-start hold over the current basis, factorization,
+    /// and steepest-edge pricing weights.
+    pub fn hold(&mut self) -> LpHold {
+        self.held_basis = self.loaded_basis.clone();
+
+        LpHold(self.simplex.hold())
+    }
+
+    /// Restores the basis, factorization, and pricing weights saved in `hold`.
+    pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
+        self.last_farkas_ray = None;
+        self.simplex.resume(&hold.0)?;
+        self.loaded_basis = self.held_basis.clone();
 
         Ok(())
     }
@@ -360,6 +510,7 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
+        self.last_farkas_ray = None;
         let sid = self
             .lowered
             .col_map
@@ -378,6 +529,7 @@ impl LpSession {
         side: domain::Side,
         value: i64,
     ) -> Result<bound::Tightened, SessionError> {
+        self.last_farkas_ray = None;
         let rid = self
             .lowered
             .linear_row_map
@@ -386,6 +538,7 @@ impl LpSession {
             .flatten()
             .ok_or(SessionError::UnknownRow { slot: row_slot })?;
         let tightened = self.simplex.restrict(rid, side, value)?;
+        self.restricted_base_rows = true;
 
         Ok(tightened)
     }
@@ -433,15 +586,141 @@ impl LpSession {
             .simplex
             .append_row(simplex_terms, range)
             .map_err(|_| SessionError::CutRejected)?;
+        let idx = self.dynamic_cuts.len();
         self.dynamic_cuts.push(DynamicCutRow {
             row: rid,
             active: true,
             scope,
+            row_ref: None,
             terms: terms.to_vec(),
             range,
         });
+        self.dynamic_cut_index.insert(rid, idx);
+        self.loaded_basis = None;
+        self.held_basis = None;
+        self.last_farkas_ray = None;
 
         Ok(basis::DynamicRowId::from_simplex(rid))
+    }
+
+    /// Appends a batch of integer-validated branch-local rows into the active relaxation with
+    /// a single workspace expansion and refactorization.
+    ///
+    /// Returns one slot per entry in `rows`: accepted cuts yield `Some(id)`, while cuts rejected
+    /// by simplex rowset checks yield `None`. Column mapping or term validation failures return
+    /// `Err` without mutating the session.
+    pub(crate) fn append_integer_rows(
+        &mut self,
+        rows: &[(&[(problem::column::Id, i64)], domain::Range)],
+    ) -> Result<Vec<Option<basis::DynamicRowId>>, SessionError> {
+        self.append_scoped_integer_rows(rows, DynamicCutScope::NodeLocal)
+    }
+
+    /// Appends a batch of globally valid integer rows into the active relaxation with a single
+    /// workspace expansion and refactorization.
+    pub(crate) fn append_global_integer_rows(
+        &mut self,
+        rows: &[(&[(problem::column::Id, i64)], domain::Range)],
+    ) -> Result<Vec<Option<basis::DynamicRowId>>, SessionError> {
+        self.append_scoped_integer_rows(rows, DynamicCutScope::Global)
+    }
+
+    fn append_scoped_integer_rows(
+        &mut self,
+        rows: &[(&[(problem::column::Id, i64)], domain::Range)],
+        scope: DynamicCutScope,
+    ) -> Result<Vec<Option<basis::DynamicRowId>>, SessionError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut prepared = Vec::with_capacity(rows.len());
+        for (orig_idx, &(terms, range)) in rows.iter().enumerate() {
+            let mapped = terms
+                .iter()
+                .map(|&(col, coeff)| {
+                    let sid = self
+                        .lowered
+                        .col_map
+                        .get(col.slot())
+                        .copied()
+                        .ok_or(SessionError::UnknownColumn { slot: col.slot() })?;
+                    Ok((sid, coeff))
+                })
+                .collect::<Result<Vec<_>, SessionError>>()?;
+            let simplex_terms = simplex_model::term::Terms::from_values(mapped)
+                .map_err(direct::DirectError::from)?;
+            prepared.push((orig_idx, simplex_terms, range));
+        }
+
+        let mut out = vec![None; rows.len()];
+        let rids = loop {
+            if prepared.is_empty() {
+                return Ok(out);
+            }
+            match self.simplex.append_rows(
+                prepared
+                    .iter()
+                    .map(|(_, terms, range)| (terms.clone(), *range)),
+                simplex_session::rowset::cut::Charge::Batch,
+            ) {
+                Ok(ids) => break ids,
+                Err(simplex_session::rowset::cut::BatchError::Refused { at, .. }) => {
+                    if at < prepared.len() {
+                        let _ = prepared.remove(at);
+                    } else {
+                        return Err(SessionError::CutRejected);
+                    }
+                }
+                Err(_) => return Err(SessionError::CutRejected),
+            }
+        };
+
+        for ((orig_idx, _, range), rid) in prepared.into_iter().zip(rids) {
+            let terms = rows.get(orig_idx).map_or(&[][..], |&(terms, _)| terms);
+            let idx = self.dynamic_cuts.len();
+            self.dynamic_cuts.push(DynamicCutRow {
+                row: rid,
+                active: true,
+                scope,
+                row_ref: None,
+                terms: terms.to_vec(),
+                range,
+            });
+            self.dynamic_cut_index.insert(rid, idx);
+            if let Some(slot) = out.get_mut(orig_idx) {
+                *slot = Some(basis::DynamicRowId::from_simplex(rid));
+            }
+        }
+        self.loaded_basis = None;
+        self.held_basis = None;
+        self.last_farkas_ray = None;
+
+        Ok(out)
+    }
+
+    /// Associates origin reference `rref` with dynamic cut row `id`.
+    pub(crate) fn set_dynamic_cut_ref(
+        &mut self,
+        id: basis::DynamicRowId,
+        rref: row_origin::RowRef,
+    ) {
+        let target = id.into_simplex();
+        if let Some(&idx) = self.dynamic_cut_index.get(&target)
+            && let Some(entry) = self.dynamic_cuts.get_mut(idx)
+        {
+            entry.row_ref = Some(rref);
+        }
+    }
+
+    /// Returns origin references aligned to this session's dynamic row slots
+    /// (`base_rows..rows`), yielding `None` for inactive or untagged rows.
+    #[must_use]
+    pub(crate) fn active_dynamic_cut_refs(&self) -> Vec<Option<row_origin::RowRef>> {
+        self.dynamic_cuts
+            .iter()
+            .map(|entry| if entry.active { entry.row_ref } else { None })
+            .collect()
     }
 
     /// Scales a rational cut cleanly via [`row_scale::scale_rational_row`] and
@@ -472,6 +751,30 @@ impl LpSession {
         let s_row = (*self.lowered.linear_row_map.get(row_slot)?)?;
 
         self.simplex.bounds(bound::Target::Row(s_row))
+    }
+
+    /// Extracts floating-point dual multipliers for canonical linear rows in model order.
+    pub(crate) fn row_duals(&mut self, prob: &problem::Problem) -> Option<Vec<f64>> {
+        let tab = self.simplex.tableau()?;
+        let mut linear_idx = 0_usize;
+        let mut duals = Vec::with_capacity(self.lowered.linear_row_map.len());
+        for (_, con) in prob.constraints().iter() {
+            if matches!(con.kind(), problem::constraint::ConstraintKind::Linear(_)) {
+                let dual = self
+                    .lowered
+                    .linear_row_map
+                    .get(linear_idx)
+                    .copied()
+                    .flatten()
+                    .and_then(|sr| tab.dual(sr))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                duals.push(dual);
+                linear_idx = linear_idx.saturating_add(1);
+            }
+        }
+
+        Some(duals)
     }
 
     /// Captures a read/inverse-row tableau view over the current settled basis, mapping all
@@ -570,13 +873,29 @@ impl LpSession {
 
     /// Captures the current basis and crossover pricing snapshot.
     #[must_use]
-    pub fn capture_basis(&self, keep_weights: policy::Switch) -> basis::BasisState {
-        basis::BasisState::capture(&self.simplex, keep_weights)
+    pub fn capture_basis(&mut self, keep_weights: policy::Switch) -> basis::BasisState {
+        let captured = basis::BasisState::capture(&self.simplex, keep_weights)
+            .with_cut_refs(self.active_dynamic_cut_refs());
+        self.loaded_basis = Some(captured.clone());
+
+        captured
     }
 
     /// Loads `state` onto the underlying simplex session.
     pub fn load_basis(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
-        state.apply(&mut self.simplex)?;
+        self.last_farkas_ray = None;
+        if self
+            .loaded_basis
+            .as_ref()
+            .is_some_and(|cur| cur.ptr_eq(state))
+        {
+            return Ok(());
+        }
+        if let Err(err) = state.apply(&mut self.simplex) {
+            self.loaded_basis = None;
+            return Err(err.into());
+        }
+        self.loaded_basis = Some(state.clone());
 
         Ok(())
     }
@@ -584,7 +903,24 @@ impl LpSession {
     /// Loads `state` onto the underlying simplex session, adapting basis statuses deterministically
     /// when dynamic cut counts or row lineage differ.
     pub fn load_basis_or_adapt(&mut self, state: &basis::BasisState) -> Result<(), SessionError> {
-        basis::apply_or_adapt(state, &self.lowered, &mut self.simplex)?;
+        self.last_farkas_ray = None;
+        if self
+            .loaded_basis
+            .as_ref()
+            .is_some_and(|cur| cur.ptr_eq(state))
+        {
+            return Ok(());
+        }
+        let dst_cut_refs = self.active_dynamic_cut_refs();
+        match basis::apply_or_adapt_tracked(state, &self.lowered, &mut self.simplex, &dst_cut_refs)
+        {
+            Ok(true) => self.loaded_basis = Some(state.clone()),
+            Ok(false) => self.loaded_basis = None,
+            Err(err) => {
+                self.loaded_basis = None;
+                return Err(err.into());
+            }
+        }
 
         Ok(())
     }
@@ -597,7 +933,8 @@ impl LpSession {
         outcome: &LpOutcome,
         work_sub_ticks: u64,
     ) -> Option<basis::AuxSettlement> {
-        let basis_state = self.capture_basis(policy::Switch::On);
+        let basis_state = basis::BasisState::capture(&self.simplex, policy::Switch::On)
+            .with_cut_refs(self.active_dynamic_cut_refs());
         let settled = match outcome {
             LpOutcome::Optimal {
                 objective_approx,
@@ -644,6 +981,42 @@ impl LpSession {
         self.dynamic_cuts.len()
     }
 
+    /// Deactivates the specified dynamic cutting planes in place (including interior rows),
+    /// compacting inactive dynamic rows once they reach a proportional fraction of base model rows.
+    pub(crate) fn deactivate_dynamic_cuts(
+        &mut self,
+        ids: &[basis::DynamicRowId],
+    ) -> Result<(), SessionError> {
+        self.last_farkas_ray = None;
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        let requested: BTreeSet<simplex_model::row::Id> =
+            ids.iter().map(|&id| id.into_simplex()).collect();
+        let to_deactivate: Vec<simplex_model::row::Id> = self
+            .dynamic_cuts
+            .iter()
+            .filter(|entry| entry.active && requested.contains(&entry.row))
+            .map(|entry| entry.row)
+            .collect();
+        if !to_deactivate.is_empty() {
+            let _ = self
+                .simplex
+                .deactivate(&to_deactivate)
+                .map_err(|_| SessionError::CutRejected)?;
+            for entry in &mut self.dynamic_cuts {
+                if requested.contains(&entry.row) {
+                    entry.active = false;
+                }
+            }
+            self.loaded_basis = None;
+            self.held_basis = None;
+        }
+
+        self.compact_inactive_dynamic_cuts_if_needed()
+    }
+
     /// Deactivates every node-local dynamic cutting plane appended at or after `mark` (preserving
     /// globally valid lazy cuts), compacting inactive dynamic rows once they reach a proportional
     /// fraction of base model rows.
@@ -651,6 +1024,7 @@ impl LpSession {
     /// Unwind any outer `undo(mark)` box marks pushed after row additions first, since compaction
     /// rebuilds the underlying simplex session from lowered problem bounds.
     pub fn deactivate_dynamic_cuts_since(&mut self, mark: usize) -> Result<(), SessionError> {
+        self.last_farkas_ray = None;
         let Some(slice) = self.dynamic_cuts.get_mut(mark..) else {
             return Ok(());
         };
@@ -669,8 +1043,14 @@ impl LpSession {
                     entry.active = false;
                 }
             }
+            self.loaded_basis = None;
+            self.held_basis = None;
         }
 
+        self.compact_inactive_dynamic_cuts_if_needed()
+    }
+
+    fn compact_inactive_dynamic_cuts_if_needed(&mut self) -> Result<(), SessionError> {
         let inactive_count = self
             .dynamic_cuts
             .iter()
@@ -682,18 +1062,55 @@ impl LpSession {
             .max(16);
         if inactive_count >= compact_threshold {
             let active_obj = self.simplex.active_objective();
-            let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
-            fresh
+            if let Ok(rebuilt) = self
                 .simplex
-                .activate(active_obj)
-                .map_err(|_| SessionError::CutRejected)?;
-            for entry in &self.dynamic_cuts {
-                if entry.active {
-                    let _ =
-                        fresh.append_scoped_integer_row(&entry.terms, entry.range, entry.scope)?;
+                .rebuild(&[], simplex_session::basis::Weights::Keep)
+            {
+                let (mut fresh_simplex, renumbering) = rebuilt.into_parts();
+                fresh_simplex
+                    .activate(active_obj)
+                    .map_err(|_| SessionError::CutRejected)?;
+                let mut kept_cuts = Vec::new();
+                for mut entry in self.dynamic_cuts.drain(..) {
+                    if entry.active {
+                        let new_row = renumbering
+                            .get(entry.row)
+                            .ok_or(SessionError::CutRejected)?;
+                        entry.row = new_row;
+                        kept_cuts.push(entry);
+                    }
                 }
+                self.simplex = fresh_simplex;
+                self.dynamic_cuts = kept_cuts;
+                self.dynamic_cut_index.clear();
+                for (idx, entry) in self.dynamic_cuts.iter().enumerate() {
+                    self.dynamic_cut_index.insert(entry.row, idx);
+                }
+                self.last_reduced_costs = None;
+                self.loaded_basis = None;
+                self.held_basis = None;
+            } else {
+                let prior_basis = self.capture_basis(policy::Switch::On);
+                let mut fresh = Self::from_lowered(Arc::clone(&self.lowered), self.policy);
+                fresh
+                    .simplex
+                    .activate(active_obj)
+                    .map_err(|_| SessionError::CutRejected)?;
+                for entry in &self.dynamic_cuts {
+                    if entry.active {
+                        let dyn_id = fresh.append_scoped_integer_row(
+                            &entry.terms,
+                            entry.range,
+                            entry.scope,
+                        )?;
+                        if let Some(rref) = entry.row_ref {
+                            fresh.set_dynamic_cut_ref(dyn_id, rref);
+                        }
+                    }
+                }
+                let _ = fresh.load_basis_or_adapt(&prior_basis);
+                *self = fresh;
             }
-            *self = fresh;
         }
 
         Ok(())
@@ -707,6 +1124,462 @@ impl LpSession {
             .filter(|entry| entry.active)
             .count()
     }
+
+    /// Returns active dynamic cut row statuses directly from the current simplex iterate in
+    /// `O(|dynamic_cuts|)` without constructing a full [`LpTableau`].
+    #[must_use]
+    pub(crate) fn dynamic_row_statuses(&self) -> Vec<(basis::DynamicRowId, basis::BasisStatus)> {
+        let Some(iter) = self.simplex.iterate() else {
+            return Vec::new();
+        };
+
+        self.dynamic_cuts
+            .iter()
+            .filter(|entry| entry.active)
+            .filter_map(|entry| {
+                iter.row_status(entry.row).map(|st| {
+                    (
+                        basis::DynamicRowId::from_simplex(entry.row),
+                        basis::BasisStatus::from_simplex(st),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Returns active dynamic cut row metadata `(row_id, terms, range)` from the current session.
+    #[must_use]
+    pub(crate) fn active_dynamic_cut_rows(&self) -> Vec<ActiveDynamicCutRow<'_>> {
+        self.dynamic_cuts
+            .iter()
+            .filter(|entry| entry.active)
+            .map(|entry| ActiveDynamicCutRow {
+                row_id: basis::DynamicRowId::from_simplex(entry.row),
+                terms: entry.terms.as_slice(),
+                range: entry.range,
+            })
+            .collect()
+    }
+
+    /// Computes and certifies an exact rational dual lower bound from the current optimal LP basis
+    /// by solving `B^T y_N = c_B` via p-adic lifting with bounded sparse Markowitz fallback.
+    pub(crate) fn exact_dual_polish(
+        &mut self,
+        km: &model::Model,
+        clock: &mut clock::DetClock,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<number::Rational> {
+        if clock::CancelToken::flag_cancelled(cancel)
+            || clock.is_frame_expired()
+            || !self.simplex.is_optimal()
+        {
+            return None;
+        }
+        let polish_start_sub = clock.spent_sub_ticks();
+
+        let iterate = self.simplex.iterate()?;
+        let eng_model = self.simplex.model();
+        let active_obj = self.simplex.active_objective();
+        let num_cols = usize::try_from(eng_model.columns()).ok()?;
+
+        let mut km_slot_to_eng_idx: Vec<Option<u32>> = vec![None; km.num_cols()];
+        let mut eng_idx_to_km_slot: Vec<Option<usize>> = vec![None; num_cols];
+        for (km_slot, &sid) in self.lowered.col_map.iter().enumerate() {
+            let c_u32 = sid.get();
+            let c_idx = usize::try_from(c_u32).ok()?;
+            if c_idx >= num_cols {
+                return None;
+            }
+            if let Some(dst) = km_slot_to_eng_idx.get_mut(km_slot) {
+                *dst = Some(c_u32);
+            }
+            if let Some(dst) = eng_idx_to_km_slot.get_mut(c_idx) {
+                *dst = Some(km_slot);
+            }
+        }
+
+        let mut costs_min = vec![0_i64; num_cols];
+        for (cid, cost) in eng_model.costs(active_obj)? {
+            let c_idx = usize::try_from(cid.get()).ok()?;
+            let dst = costs_min.get_mut(c_idx)?;
+            *dst = cost;
+        }
+
+        let mut cols = Vec::with_capacity(num_cols);
+        let mut col_statuses = Vec::with_capacity(num_cols);
+        let mut col_to_basic = vec![u32::MAX; num_cols];
+        let mut basic_cols = Vec::new();
+        for c_idx in 0..num_cols {
+            let c_u32 = u32::try_from(c_idx).ok()?;
+            let eng_col = eng_model.column_id(c_u32)?;
+            let km_slot = eng_idx_to_km_slot.get(c_idx).copied().flatten()?;
+            let col_spec = km.columns().get(km_slot)?;
+            let built_bounds = domain::Bounds::steered(col_spec.lower, col_spec.upper).ok()?;
+            let built_steering = eng_model.steering(bound::Target::Column(eng_col))?;
+            let bounds = self.simplex.bounds(bound::Target::Column(eng_col))?;
+            let status = iterate.status(eng_col)?;
+            if status == simplex_basis::Status::Basic {
+                let b_slot = u32::try_from(basic_cols.len()).ok()?;
+                if let Some(dst) = col_to_basic.get_mut(c_idx) {
+                    *dst = b_slot;
+                }
+                basic_cols.push(c_u32);
+            }
+            cols.push(verify::PolishCol {
+                lower: bounds.lower(),
+                upper: bounds.upper(),
+                free_lower: verify::SideFreedom::from_free(
+                    built_steering.lower.is_steering() && bounds.lower() == built_bounds.lower(),
+                ),
+                free_upper: verify::SideFreedom::from_free(
+                    built_steering.upper.is_steering() && bounds.upper() == built_bounds.upper(),
+                ),
+            });
+            col_statuses.push(status);
+        }
+
+        #[derive(Clone, Copy)]
+        enum PolishRowSource {
+            Linear(usize),
+            Card(usize),
+            Dynamic(usize),
+        }
+
+        let num_rows = usize::try_from(eng_model.rows()).ok()?;
+        let mut row_sources: Vec<Option<PolishRowSource>> = vec![None; num_rows];
+        for (slot, maybe_rid) in self.lowered.linear_row_map.iter().enumerate() {
+            if let Some(rid) = maybe_rid
+                && let Ok(r_idx) = usize::try_from(rid.get())
+                && let Some(dst) = row_sources.get_mut(r_idx)
+            {
+                *dst = Some(PolishRowSource::Linear(slot));
+            }
+        }
+        for (slot, maybe_rid) in self.lowered.card_row_map.iter().enumerate() {
+            if let Some(rid) = maybe_rid
+                && let Ok(r_idx) = usize::try_from(rid.get())
+                && let Some(dst) = row_sources.get_mut(r_idx)
+            {
+                *dst = Some(PolishRowSource::Card(slot));
+            }
+        }
+        for (d_idx, entry) in self.dynamic_cuts.iter().enumerate() {
+            if entry.active
+                && let Ok(r_idx) = usize::try_from(entry.row.get())
+                && let Some(dst) = row_sources.get_mut(r_idx)
+            {
+                *dst = Some(PolishRowSource::Dynamic(d_idx));
+            }
+        }
+
+        struct OwnedPolishRow {
+            terms: Vec<(u32, i64)>,
+            box_lower: i64,
+            box_upper: i64,
+            free_lower: verify::SideFreedom,
+            free_upper: verify::SideFreedom,
+        }
+
+        let mut owned_rows = Vec::with_capacity(num_rows);
+        let mut row_statuses = Vec::with_capacity(num_rows);
+        let mut nonbasic_rows = Vec::new();
+        let mut total_nnz = 0_usize;
+
+        for r_idx in 0..num_rows {
+            let r_u32 = u32::try_from(r_idx).ok()?;
+            let eng_row = eng_model.row_id(r_u32)?;
+            let status = iterate.row_status(eng_row)?;
+            let deactivated = self.simplex.row_deactivated(eng_row);
+
+            let row_entry = if deactivated {
+                if status != simplex_basis::Status::Basic {
+                    return None;
+                }
+                OwnedPolishRow {
+                    terms: Vec::new(),
+                    box_lower: 0,
+                    box_upper: 0,
+                    free_lower: verify::SideFreedom::Free,
+                    free_upper: verify::SideFreedom::Free,
+                }
+            } else {
+                let source = row_sources.get(r_idx).copied().flatten()?;
+                let mut terms = Vec::new();
+                match source {
+                    PolishRowSource::Linear(slot) => {
+                        for t in km.linear_terms(slot) {
+                            if t.coeff == 0 {
+                                continue;
+                            }
+                            let c_u32 =
+                                km_slot_to_eng_idx.get(t.column.slot()).copied().flatten()?;
+                            terms.push((c_u32, t.coeff));
+                        }
+                    }
+                    PolishRowSource::Card(slot) => {
+                        for col in km.cardinality_columns(slot) {
+                            let c_u32 = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
+                            terms.push((c_u32, 1));
+                        }
+                    }
+                    PolishRowSource::Dynamic(d_idx) => {
+                        let cut = self.dynamic_cuts.get(d_idx)?;
+                        for &(col, coeff) in &cut.terms {
+                            if coeff == 0 {
+                                continue;
+                            }
+                            let c_u32 = km_slot_to_eng_idx.get(col.slot()).copied().flatten()?;
+                            terms.push((c_u32, coeff));
+                        }
+                    }
+                }
+                let bounds = self.simplex.bounds(bound::Target::Row(eng_row))?;
+                let st = eng_model.steering(bound::Target::Row(eng_row))?;
+                OwnedPolishRow {
+                    terms,
+                    box_lower: bounds.lower(),
+                    box_upper: bounds.upper(),
+                    free_lower: verify::SideFreedom::from_free(st.lower.is_steering()),
+                    free_upper: verify::SideFreedom::from_free(st.upper.is_steering()),
+                }
+            };
+
+            total_nnz = total_nnz.saturating_add(row_entry.terms.len());
+            owned_rows.push(row_entry);
+            row_statuses.push(status);
+            if status != simplex_basis::Status::Basic {
+                nonbasic_rows.push(r_u32);
+            }
+        }
+
+        let scan_ops = u64::try_from(
+            cols.len()
+                .saturating_add(owned_rows.len())
+                .saturating_add(total_nnz),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        clock.record(clock::CounterFamily::Scan, scan_ops);
+
+        if basic_cols.len() != nonbasic_rows.len() || clock::CancelToken::flag_cancelled(cancel) {
+            return None;
+        }
+
+        let row_views: Vec<verify::PolishRow<'_>> = owned_rows
+            .iter()
+            .map(|r| verify::PolishRow {
+                terms: &r.terms,
+                box_lower: r.box_lower,
+                box_upper: r.box_upper,
+                free_lower: r.free_lower,
+                free_upper: r.free_upper,
+            })
+            .collect();
+
+        let k = basic_cols.len();
+        let has_nonzero_basic_cost = basic_cols.iter().any(|&c_slot| {
+            usize::try_from(c_slot)
+                .ok()
+                .and_then(|idx| costs_min.get(idx).copied())
+                .unwrap_or(0)
+                != 0
+        });
+        let (mut y_n_nums, mut y_den, nb_nnz) = if k == 0 || !has_nonzero_basic_cost {
+            let nb_nnz: usize = nonbasic_rows
+                .iter()
+                .filter_map(|&r_slot| {
+                    usize::try_from(r_slot)
+                        .ok()
+                        .and_then(|r_idx| row_views.get(r_idx))
+                        .map(|row| row.terms.len())
+                })
+                .sum();
+            (vec![BigInt::zero(); k], BigInt::one(), nb_nnz)
+        } else {
+            let mut bt_rows: Vec<Vec<(u32, i64)>> = vec![Vec::new(); k];
+            let mut bt_nnz = 0_usize;
+            let mut nb_nnz = 0_usize;
+            for (n_idx_usize, &r_slot) in nonbasic_rows.iter().enumerate() {
+                let n_idx = u32::try_from(n_idx_usize).ok()?;
+                let r_idx = usize::try_from(r_slot).ok()?;
+                let row = row_views.get(r_idx)?;
+                nb_nnz = nb_nnz.saturating_add(row.terms.len());
+                for &(c_slot, coeff) in row.terms {
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let c_idx = usize::try_from(c_slot).ok()?;
+                    let &b_slot = col_to_basic.get(c_idx)?;
+                    if b_slot == u32::MAX {
+                        continue;
+                    }
+                    let b_idx = usize::try_from(b_slot).ok()?;
+                    bt_rows.get_mut(b_idx)?.push((n_idx, coeff));
+                    bt_nnz = bt_nnz.saturating_add(1);
+                }
+            }
+            let c_b_rhs: Vec<BigInt> = basic_cols
+                .iter()
+                .map(|&c_slot| {
+                    let cost = usize::try_from(c_slot)
+                        .ok()
+                        .and_then(|idx| costs_min.get(idx).copied())
+                        .unwrap_or(0);
+                    BigInt::from(cost)
+                })
+                .collect();
+            let factor_ops = u64::try_from(k.saturating_add(bt_nnz))
+                .unwrap_or(u64::MAX)
+                .max(1);
+            clock.record(clock::CounterFamily::Factorisation, factor_ops);
+
+            let (mut nums, mut den) = match dixon::solve_i64_scaled(k, &bt_rows, &c_b_rhs) {
+                Some((nums, den)) => {
+                    let lift_steps = (den.bits() / 60).max(1);
+                    let dixon_ops = lift_steps.saturating_mul(factor_ops);
+                    clock.record(clock::CounterFamily::CorrectionWide, dixon_ops);
+                    (nums, den)
+                }
+                None => {
+                    clock.record(clock::CounterFamily::CorrectionWide, factor_ops);
+                    if clock::CancelToken::flag_cancelled(cancel) || clock.is_frame_expired() {
+                        return None;
+                    }
+                    let polish_spent = clock.spent_sub_ticks().saturating_sub(polish_start_sub);
+                    let cw_rate =
+                        u64::from(clock.weights().rate(clock::CounterFamily::CorrectionWide))
+                            .max(1);
+                    let rem_sub = self
+                        .policy
+                        .node_work_cap
+                        .sub_ticks()
+                        .saturating_sub(polish_spent);
+                    let step_cap = (rem_sub / cw_rate).max(1);
+                    let res = linear::solve_i64_scaled(
+                        k,
+                        &bt_rows,
+                        &c_b_rhs,
+                        linear::Limit::Steps(step_cap),
+                        cancel,
+                    )?;
+                    clock.record(
+                        clock::CounterFamily::CorrectionWide,
+                        res.markowitz_ops.max(1),
+                    );
+                    res.solution
+                }
+            };
+            verify::normalize_positive_den(&mut nums, &mut den);
+            (nums, den, nb_nnz)
+        };
+
+        verify::normalize_positive_den(&mut y_n_nums, &mut y_den);
+        let verify_ops = u64::try_from(
+            cols.len()
+                .saturating_add(basic_cols.len())
+                .saturating_add(nb_nnz),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
+        clock.record(clock::CounterFamily::CorrectionWide, verify_ops);
+
+        let eval_ctx = verify::PolishEvalContext {
+            cols: &cols,
+            rows: &row_views,
+            costs_min: &costs_min,
+            offset_min: 0,
+            col_statuses: &col_statuses,
+            row_statuses: &row_statuses,
+            nonbasic_rows: &nonbasic_rows,
+        };
+
+        verify::verify_duals_and_bound(&eval_ctx, &y_n_nums, &y_den)
+    }
+
+    fn build_farkas_ray(&mut self, farkas: &cert::Farkas) -> Option<FarkasRay> {
+        if self.restricted_base_rows {
+            return None;
+        }
+        let mults = farkas.multipliers();
+        if mults.is_empty() {
+            return None;
+        }
+        if self.base_row_origins.is_none() {
+            let base_count = usize::try_from(self.lowered.simplex_model.rows()).unwrap_or(0);
+            let mut origins = vec![None; base_count];
+            for (slot, maybe_rid) in self.lowered.linear_row_map.iter().enumerate() {
+                if let Some(rid) = maybe_rid
+                    && let Ok(idx) = usize::try_from(rid.get())
+                    && let Some(dst) = origins.get_mut(idx)
+                {
+                    *dst = Some(BaseRowOrigin::Linear(slot));
+                }
+            }
+            for (slot, maybe_rid) in self.lowered.card_row_map.iter().enumerate() {
+                if let Some(rid) = maybe_rid
+                    && let Ok(idx) = usize::try_from(rid.get())
+                    && let Some(dst) = origins.get_mut(idx)
+                {
+                    *dst = Some(BaseRowOrigin::Card(slot));
+                }
+            }
+            self.base_row_origins = Some(origins);
+        }
+        let origins = self.base_row_origins.as_ref()?;
+        let mut entries = Vec::with_capacity(mults.len());
+        for &(rid, mult) in mults {
+            if mult.numerator() == 0 {
+                continue;
+            }
+            let multiplier = multiplier_to_rational(mult)?;
+            let origin = if let Ok(idx) = usize::try_from(rid.get())
+                && let Some(Some(base)) = origins.get(idx)
+            {
+                match *base {
+                    BaseRowOrigin::Linear(slot) => FarkasRowOrigin::LinearRow(slot),
+                    BaseRowOrigin::Card(slot) => FarkasRowOrigin::CardinalityRow(slot),
+                }
+            } else {
+                let &d_idx = self.dynamic_cut_index.get(&rid)?;
+                let cut = self.dynamic_cuts.get(d_idx).filter(|entry| entry.active)?;
+                match cut.scope {
+                    DynamicCutScope::Global => FarkasRowOrigin::GlobalCut {
+                        terms: cut.terms.clone(),
+                        range: cut.range,
+                    },
+                    DynamicCutScope::NodeLocal => FarkasRowOrigin::NodeLocal {
+                        terms: cut.terms.clone(),
+                        range: cut.range,
+                    },
+                }
+            };
+            entries.push(FarkasRayEntry { origin, multiplier });
+        }
+
+        (!entries.is_empty()).then_some(FarkasRay { entries })
+    }
+}
+
+fn multiplier_to_rational(mult: bound::Multiplier) -> Option<number::Rational> {
+    let num = BigInt::from(mult.numerator());
+    let exp = mult.exponent();
+    let rational = if exp >= 0 {
+        let shift = usize::try_from(exp).ok()?;
+        if shift > 1024 {
+            return None;
+        }
+        let den = BigInt::from(1_u8) << shift;
+        BigRational::new(num, den)
+    } else {
+        let shift = usize::try_from(-i32::from(exp)).ok()?;
+        if shift > 1024 {
+            return None;
+        }
+        let scale = BigInt::from(1_u8) << shift;
+        BigRational::from_integer(num * scale)
+    };
+
+    Some(number::Rational::from_big(rational))
 }
 
 /// Origin of a tableau row mapped back to canonical MIP problem or dynamic rows.
@@ -838,7 +1711,10 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::row_origin;
+    use milp_exact::number;
 
+    use crate::kernel::model;
     use crate::lp_bridge::session;
     use crate::policy;
 
@@ -1023,5 +1899,472 @@ mod tests {
             lp1.solve(req, None, &mut clk).unwrap(),
             session::LpOutcome::Optimal { .. }
         ));
+    }
+
+    #[test]
+    fn compaction_preserves_surviving_active_cuts_and_warm_basis() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x2 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1), (x2, 1)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3), (x2, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        // Append a surviving global cut (`x1 + x2 >= 2`) so optimal basis must keep x0=1, x1=2, x2=0.
+        let _ = lp
+            .append_global_integer_row(&[(x1, 1), (x2, 1)], domain::Range::AtLeast(2))
+            .unwrap();
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                // min x0 + 3 x1 + 5 x2 s.t. x0+x1+x2 >= 3, x1+x2 >= 2 -> x0=1, x1=2 -> obj=7.
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(7));
+            }
+            other => panic!("expected global-cut Optimal, got {other:?}"),
+        }
+
+        // Accumulate 16 inactive node-local cuts so compaction triggers right on the last iteration.
+        for _ in 0..16 {
+            let dyn_mark = lp.dynamic_cut_mark();
+            let _ = lp
+                .append_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(1))
+                .unwrap();
+            lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+        }
+        assert_eq!(lp.dynamic_cut_count(), 1);
+        assert_eq!(lp.dynamic_cut_mark(), 1);
+
+        // Resolving immediately after compaction must preserve the global cut and take 0 pivots
+        // via the warm basis, and the surviving global cut remains visible in the tableau.
+        let pivots_before = lp.counters().pivots;
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(7));
+            }
+            other => panic!("expected compacted Optimal, got {other:?}"),
+        }
+        assert_eq!(lp.counters().pivots, pivots_before);
+
+        let tab = lp.tableau(&prob).expect("tableau");
+        assert_eq!(tab.dynamic_row_statuses().len(), 1);
+    }
+
+    #[test]
+    fn loaded_basis_elides_redundant_loads_across_undo_resume_and_records_farkas_ray() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 1, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        assert!(matches!(
+            lp.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        let captured = lp.capture_basis(policy::Switch::On);
+        let mark = lp.mark();
+        let dyn_mark = lp.dynamic_cut_mark();
+        let hold = lp.hold();
+
+        // Short-circuits immediately when `loaded_basis` matches via `Arc::ptr_eq`, and survives
+        // `undo`, no-op `deactivate_dynamic_cuts_since`, and `resume`.
+        let factors_before = lp.counters().touched.linear.factor;
+        lp.load_basis_or_adapt(&captured).unwrap();
+        lp.undo(mark).unwrap();
+        lp.deactivate_dynamic_cuts_since(dyn_mark).unwrap();
+        lp.load_basis_or_adapt(&captured).unwrap();
+        assert_eq!(lp.counters().touched.linear.factor, factors_before);
+
+        // Proving infeasibility populates `last_farkas_ray`; `resume` clears it and restores `loaded_basis`.
+        let _ = lp.tighten_column(x0, domain::Side::Upper, 0).unwrap();
+        let out = lp.solve(req, None, &mut clk).unwrap();
+        assert!(matches!(
+            out,
+            session::LpOutcome::Infeasible { verified: true, .. }
+        ));
+        assert!(lp.last_farkas_ray().is_some());
+
+        lp.undo(mark).unwrap();
+        assert!(lp.last_farkas_ray().is_none());
+        lp.resume(&hold).unwrap();
+        let factors_after_resume = lp.counters().touched.linear.factor;
+        lp.load_basis_or_adapt(&captured).unwrap();
+        assert_eq!(lp.counters().touched.linear.factor, factors_after_resume);
+    }
+
+    #[test]
+    fn exact_dual_polish_recovers_exact_bound_from_non_dyadic_dual_basis() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 4), (x1, 3)],
+            domain::Range::AtMost(7),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 3), (x1, 4)],
+            domain::Range::AtMost(7),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        let obj_id = mb.objective(vec![(x0, -150), (x1, -159)]).unwrap();
+        mb.level(objective::Level::new(
+            obj_id,
+            0_i128,
+            None,
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_kernel_model(&km, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                let sb_rat = number::Rational::from_value(safe_bound.unwrap().value());
+                assert!(sb_rat <= number::Rational::from(-309_i128));
+            }
+            other => panic!("expected Optimal LP, got {other:?}"),
+        }
+
+        let polished = lp.exact_dual_polish(&km, &mut clk, None).unwrap();
+        assert_eq!(polished, number::Rational::from(-309_i128));
+    }
+
+    #[test]
+    fn refactor_trigger_respects_policy_across_row_counts() {
+        let build_lp = |rows: usize, refactor: policy::RefactorMode| {
+            let mut mb = builder::Builder::new();
+            let x0 = mb
+                .add_column(
+                    column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap(),
+                )
+                .unwrap();
+            for r in 0..rows {
+                mb.add_linear_domain(
+                    vec![(x0, 1)],
+                    domain::Range::AtLeast(1),
+                    constraint::Origin::Model(constraint::Tag::new(u32::try_from(r).unwrap())),
+                )
+                .unwrap();
+            }
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let lp_pol = policy::LpBridgePolicy {
+                refactor,
+                ..policy::LpBridgePolicy::default()
+            };
+            session::LpSession::from_problem(&prob, lp_pol).unwrap()
+        };
+
+        for rows in [100, 4_000, 4_001] {
+            let amort = build_lp(rows, policy::RefactorMode::Amortised);
+            assert_eq!(
+                amort.simplex.policy().refactor.trigger,
+                milp_simplex::policy::RefactorTrigger::Amortised
+            );
+            let fixed = build_lp(rows, policy::RefactorMode::UpdateLimit);
+            assert_eq!(
+                fixed.simplex.policy().refactor.trigger,
+                milp_simplex::policy::RefactorTrigger::UpdateLimit
+            );
+        }
+    }
+
+    #[test]
+    fn fast_paths_skip_primal_capture_and_read_dynamic_row_statuses() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let cut_id = lp
+            .append_integer_row(&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3))
+            .unwrap();
+
+        let req = session::LpRequest::from_policy(&lp_pol).with_capture_primal(policy::Switch::Off);
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { primal, .. } => {
+                assert!(primal.is_empty());
+            }
+            other => panic!("expected Optimal, got {other:?}"),
+        }
+
+        let dyn_statuses = lp.dynamic_row_statuses();
+        let tab_statuses = lp
+            .tableau(&prob)
+            .expect("tableau")
+            .dynamic_row_statuses()
+            .to_vec();
+        assert_eq!(dyn_statuses.len(), 1);
+        assert_eq!(dyn_statuses.first().map(|&(id, _)| id), Some(cut_id));
+        assert_eq!(dyn_statuses, tab_statuses);
+    }
+
+    #[test]
+    fn append_integer_rows_batches_cuts_and_filters_rejected_rows() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        assert!(matches!(
+            lp.solve(req, None, &mut clk).unwrap(),
+            session::LpOutcome::Optimal { .. }
+        ));
+        assert!(lp.append_integer_rows(&[]).unwrap().is_empty());
+
+        let cut_refactors_before = lp.counters().rebuilds.routine.cut;
+        let ids = lp
+            .append_integer_rows(&[
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(4)),
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(25)),
+                (&[(x0, 1), (x1, 2)], domain::Range::AtLeast(6)),
+            ])
+            .unwrap();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.first().copied().flatten().is_some());
+        assert!(ids.get(1).copied().flatten().is_none());
+        assert!(ids.get(2).copied().flatten().is_some());
+        assert_eq!(lp.dynamic_cut_count(), 2);
+
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(6));
+            }
+            other => panic!("expected batch-cut Optimal, got {other:?}"),
+        }
+        assert_eq!(lp.counters().rebuilds.routine.cut, cut_refactors_before + 1);
+
+        let unknown_col = column::Id::new(99);
+        assert!(matches!(
+            lp.append_integer_rows(&[(&[(unknown_col, 1)], domain::Range::AtLeast(1))]),
+            Err(session::SessionError::UnknownColumn { slot: 99 })
+        ));
+        assert_eq!(lp.dynamic_cut_count(), 2);
+    }
+
+    #[test]
+    fn deactivate_dynamic_cuts_removes_interior_rows_and_tracks_refs() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Integer).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 3)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+
+        let ids = lp
+            .append_integer_rows(&[
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(3)),
+                (&[(x0, 1), (x1, 1)], domain::Range::AtLeast(5)),
+                (&[(x0, 1)], domain::Range::AtLeast(4)),
+            ])
+            .unwrap();
+        let id0 = ids.first().copied().flatten().unwrap();
+        let id1 = ids.get(1).copied().flatten().unwrap();
+        let id2 = ids.get(2).copied().flatten().unwrap();
+
+        let r0 = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+        let r1 = row_origin::RowRef::Pool(row_origin::PoolRef::new(1));
+        let r2 = row_origin::RowRef::Pool(row_origin::PoolRef::new(2));
+        lp.set_dynamic_cut_ref(id0, r0);
+        lp.set_dynamic_cut_ref(id1, r1);
+        lp.set_dynamic_cut_ref(id2, r2);
+        assert_eq!(
+            lp.active_dynamic_cut_refs(),
+            vec![Some(r0), Some(r1), Some(r2)]
+        );
+
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(5));
+            }
+            other => panic!("expected all-cuts Optimal, got {other:?}"),
+        }
+
+        // Deactivate only the interior cut (`id1`) while retaining `id0` and `id2`.
+        lp.deactivate_dynamic_cuts(&[id1]).unwrap();
+        assert_eq!(lp.dynamic_cut_count(), 2);
+        assert_eq!(lp.active_dynamic_cut_refs(), vec![Some(r0), None, Some(r2)]);
+
+        match lp.solve(req, None, &mut clk).unwrap() {
+            session::LpOutcome::Optimal { safe_bound, .. } => {
+                assert_eq!(safe_bound.unwrap().value().floor(), Some(4));
+            }
+            other => panic!("expected interior-deactivated Optimal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn row_duals_extracts_linear_row_multipliers_in_model_order() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let x1 = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        // Row 0: x0 + x1 >= 3 (binding at optimum -> dual = 2)
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        // Row 1: x0 <= 10 (slack at optimum -> dual = 0)
+        mb.add_linear_domain(
+            vec![(x0, 1)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        // min 2 x0 + 5 x1 -> x0 = 3, x1 = 0, y0 = 2, y1 = 0.
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 5)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let req = session::LpRequest::from_policy(&lp_pol);
+        let outcome = lp.solve(req, None, &mut clk).unwrap();
+        assert!(matches!(outcome, session::LpOutcome::Optimal { .. }));
+
+        let duals = lp
+            .row_duals(&prob)
+            .expect("duals available after optimal solve");
+        assert_eq!(duals.len(), 2);
+        let d0 = duals.first().copied().unwrap_or(0.0);
+        let d1 = duals.get(1).copied().unwrap_or(0.0);
+        assert!((d0.abs() - 2.0).abs() < 1e-6, "unexpected row 0 dual: {d0}");
+        assert!(d1.abs() < 1e-6, "unexpected row 1 dual: {d1}");
     }
 }

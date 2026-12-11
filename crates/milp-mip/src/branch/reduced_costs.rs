@@ -16,9 +16,10 @@ use crate::branch::trail;
 use crate::kernel::structure;
 use crate::lp_bridge::verify;
 
-const REDUCED_COST_ZERO_TOL: f64 = 1e-7;
-const GAP_SAFETY_FRACTION: f64 = 1.0 - 1e-6;
-const INTEGER_SAFETY_MARGIN: f64 = 1e-5;
+const REDUCED_COST_ZERO_TOL: f64 = 1e-5;
+const GAP_SAFETY_UPPER_FRACTION: f64 = 1.0 + 1e-6;
+const GAP_SAFETY_ABS_EPS: f64 = 1e-9;
+const RC_SAFETY_LOWER_FRACTION: f64 = 1.0 - 1e-6;
 
 /// Verified reduced-cost or conflict domain fixing propagated across workers via epoch barriers.
 #[non_exhaustive]
@@ -344,13 +345,9 @@ impl ReducedCostFixer {
         scope_validity: validity::Validity,
         clock: &mut clock::DetClock,
     ) -> Vec<GlobalFixing> {
-        let gap_rat = incumbent_cutoff.clone() - lp_lower_bound.clone();
-        let gap_f64 = gap_rat.to_f64_lossy();
-        if !gap_f64.is_finite() || gap_f64 < 0.0 {
+        let Some(safe_gap) = compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
             return Vec::new();
-        }
-        let safe_gap = gap_f64 * GAP_SAFETY_FRACTION;
-        let strict_ties_empty = prob.tie().entries().is_empty();
+        };
         let num_cols = prob.columns().len();
         clock.record(
             clock::CounterFamily::Propagation,
@@ -358,53 +355,65 @@ impl ReducedCostFixer {
         );
 
         let mut out = Vec::new();
-        for (col_id, col_def) in prob.columns().iter() {
-            if col_def.integrality() != column::Integrality::Integer {
-                continue;
-            }
+        for (col_id, _) in prob.columns().iter() {
             let Some(&rc) = reduced_costs.get(col_id.slot()) else {
                 continue;
             };
-            if !rc.is_finite() || rc.abs() <= REDUCED_COST_ZERO_TOL {
+            if !rc.is_finite() {
                 continue;
             }
-            let Some(cbox) = trail.box_of(col_id) else {
-                continue;
-            };
-            let (Some(lo), Some(hi)) = (cbox.lower.finite(), cbox.upper.finite()) else {
-                continue;
-            };
-            if lo >= hi {
-                continue;
-            }
-            if rc > 0.0 {
-                // Moving up from lower bound costs rc per unit: max increment = safe_gap / rc.
-                let delta = compute_safe_integer_delta(safe_gap, rc, strict_ties_empty);
-                if let Some(new_hi) = lo.checked_add(delta)
-                    && new_hi < hi
-                    && new_hi >= lo
-                {
-                    out.push(GlobalFixing::new(
-                        col_id,
-                        domain::Side::Upper,
-                        new_hi,
-                        scope_validity,
-                    ));
-                }
+            let (anchor_side, mag_rc) = if rc > 0.0 {
+                (domain::Side::Lower, rc)
             } else {
-                // Moving down from upper bound costs |rc| per unit: min decrement = safe_gap / |rc|.
-                let delta = compute_safe_integer_delta(safe_gap, -rc, strict_ties_empty);
-                if let Some(new_lo) = hi.checked_sub(delta)
-                    && new_lo > lo
-                    && new_lo <= hi
-                {
-                    out.push(GlobalFixing::new(
-                        col_id,
-                        domain::Side::Lower,
-                        new_lo,
-                        scope_validity,
-                    ));
-                }
+                (domain::Side::Upper, -rc)
+            };
+            if let Some(fixing) = try_rc_bound_fixing(
+                col_id,
+                prob,
+                trail,
+                anchor_side,
+                safe_gap,
+                mag_rc,
+                scope_validity,
+            ) {
+                out.push(fixing);
+            }
+        }
+
+        out
+    }
+
+    /// Extracts conservative integer bound tightenings from a verified [`verify::RawReducedCostBundle`].
+    #[must_use]
+    pub(crate) fn deduce_fixings_from_raw(
+        prob: &problem::Problem,
+        trail: &trail::BranchTrail,
+        raw_rc: &verify::RawReducedCostBundle,
+        lp_lower_bound: &number::Rational,
+        incumbent_cutoff: &number::Rational,
+        scope_validity: validity::Validity,
+        clock: &mut clock::DetClock,
+    ) -> Vec<GlobalFixing> {
+        let Some(safe_gap) = compute_safe_gap_f64(lp_lower_bound, incumbent_cutoff) else {
+            return Vec::new();
+        };
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(raw_rc.entries.len().max(1)).unwrap_or(u64::MAX),
+        );
+
+        let mut out = Vec::new();
+        for entry in &raw_rc.entries {
+            if let Some(fixing) = try_rc_bound_fixing(
+                entry.column,
+                prob,
+                trail,
+                entry.anchor_side,
+                safe_gap,
+                entry.abs_rc.to_f64_lossy(),
+                scope_validity,
+            ) {
+                out.push(fixing);
             }
         }
 
@@ -412,21 +421,73 @@ impl ReducedCostFixer {
     }
 }
 
-fn compute_safe_integer_delta(gap: f64, magnitude_rc: f64, strict_ties_empty: bool) -> i64 {
+fn compute_safe_gap_f64(
+    lp_lower_bound: &number::Rational,
+    incumbent_cutoff: &number::Rational,
+) -> Option<f64> {
+    if incumbent_cutoff < lp_lower_bound {
+        return None;
+    }
+    let gap_rat = incumbent_cutoff.clone() - lp_lower_bound.clone();
+    let gap_f64 = gap_rat.to_f64_lossy();
+    if !gap_f64.is_finite() || gap_f64 < 0.0 {
+        return None;
+    }
+    // Widen the gap conservatively so finite `f64` rounding never under-estimates `floor(gap / |rc|)`.
+    Some(gap_f64 * GAP_SAFETY_UPPER_FRACTION + GAP_SAFETY_ABS_EPS)
+}
+
+fn try_rc_bound_fixing(
+    col_id: column::Id,
+    prob: &problem::Problem,
+    trail: &trail::BranchTrail,
+    anchor_side: domain::Side,
+    safe_gap: f64,
+    mag_rc: f64,
+    scope_validity: validity::Validity,
+) -> Option<GlobalFixing> {
+    let col_def = prob.columns().get(col_id)?;
+    if col_def.integrality() != column::Integrality::Integer {
+        return None;
+    }
+    if !mag_rc.is_finite() || mag_rc <= REDUCED_COST_ZERO_TOL {
+        return None;
+    }
+    let cbox = trail.box_of(col_id)?;
+    let (lo, hi) = (cbox.lower.finite()?, cbox.upper.finite()?);
+    if lo >= hi {
+        return None;
+    }
+    if trail.origin_of(col_id, anchor_side) != trail::BoxOrigin::Exact {
+        return None;
+    }
+    let delta = compute_safe_integer_delta(safe_gap, mag_rc);
+
+    match anchor_side {
+        domain::Side::Lower => lo
+            .checked_add(delta)
+            .filter(|&new_hi| new_hi < hi && new_hi >= lo)
+            .map(|new_hi| GlobalFixing::new(col_id, domain::Side::Upper, new_hi, scope_validity)),
+        domain::Side::Upper => hi
+            .checked_sub(delta)
+            .filter(|&new_lo| new_lo > lo && new_lo <= hi)
+            .map(|new_lo| GlobalFixing::new(col_id, domain::Side::Lower, new_lo, scope_validity)),
+    }
+}
+
+fn compute_safe_integer_delta(gap: f64, magnitude_rc: f64) -> i64 {
     if !gap.is_finite() || !magnitude_rc.is_finite() || magnitude_rc <= REDUCED_COST_ZERO_TOL {
         return i64::MAX / 2;
     }
-    let ratio = gap / magnitude_rc;
+    let safe_rc = magnitude_rc * RC_SAFETY_LOWER_FRACTION;
+    if !safe_rc.is_finite() || safe_rc <= 0.0 {
+        return i64::MAX / 2;
+    }
+    let ratio = gap / safe_rc;
     if !ratio.is_finite() || ratio >= 1e15 {
         return i64::MAX / 2;
     }
-    // Keep strictly below equality unless we want >= inc cutoff when no tie coordinates exist.
-    let adjusted = if strict_ties_empty {
-        (ratio - INTEGER_SAFETY_MARGIN).floor()
-    } else {
-        (ratio + INTEGER_SAFETY_MARGIN).floor()
-    };
-    let clamped = adjusted.max(0.0);
+    let clamped = ratio.floor().max(0.0);
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -506,5 +567,63 @@ mod tests {
         let mut table = reduced_costs::GlobalFixingTable::new();
         assert_eq!(table.merge_fixings(&fixings), 2);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn deduce_fixings_avoids_over_fixing_near_integer_boundaries_and_noise() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        let x2 = mb.add_integer(0, 10).unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(x0, 1), (x1, 2), (x2, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+
+        let tr = trail::BranchTrail::from_problem(&prob).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let lb = number::Rational::from(10_i128);
+        // Gap = 2.000001:
+        // - x0 (rc=1.0): x0 = 2 has obj = 12.0 < 12.000001, so delta MUST be >= 2 (never 1!).
+        // - x1 (rc=2.0): x1 = 1 has obj = 12.0 < 12.000001, so delta >= 1.
+        // - x2 (rc=1e-7): simplex dual noise below REDUCED_COST_ZERO_TOL must NOT fix anything.
+        let inc = number::Rational::new(2_000_001, 1_000_000).unwrap() + lb.clone();
+        let fixings = reduced_costs::ReducedCostFixer::deduce_fixings(
+            &prob,
+            &tr,
+            &[1.0, 2.0, 1e-7],
+            &lb,
+            &inc,
+            structure::global_validity(),
+            &mut clk,
+        );
+        let fx_x0 = fixings.iter().find(|f| f.column == x0).expect("x0 fixing");
+        assert!(fx_x0.value >= 2, "must not over-fix x0 to {}", fx_x0.value);
+        let fx_x1 = fixings.iter().find(|f| f.column == x1).expect("x1 fixing");
+        assert!(fx_x1.value >= 1, "must not over-fix x1 to {}", fx_x1.value);
+        assert!(
+            !fixings.iter().any(|f| f.column == x2),
+            "dual-noise reduced cost must not emit fixing"
+        );
+
+        // Negative rational gap must return empty immediately.
+        let lower_inc = number::Rational::from(9_i128);
+        assert!(
+            reduced_costs::ReducedCostFixer::deduce_fixings(
+                &prob,
+                &tr,
+                &[5.0, 5.0, 5.0],
+                &lb,
+                &lower_inc,
+                structure::global_validity(),
+                &mut clk,
+            )
+            .is_empty()
+        );
     }
 }

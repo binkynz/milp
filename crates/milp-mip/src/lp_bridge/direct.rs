@@ -308,6 +308,8 @@ pub struct LoweredModel {
     pub simplex_model: Arc<simplex_model::Model>,
     /// Maps MIP column slot -> simplex column identifier.
     pub col_map: Vec<simplex_model::column::Id>,
+    /// Maps MIP column slot -> column integrality (`Integer` vs `Continuous`).
+    pub col_integrality: Vec<problem::column::Integrality>,
     /// Maps MIP linear row slot -> optional simplex row identifier (`None` if empty).
     pub linear_row_map: Vec<Option<simplex_model::row::Id>>,
     /// Maps MIP cardinality slot -> optional simplex row identifier.
@@ -357,6 +359,7 @@ pub enum DirectOutcome {
 pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError> {
     let mut pb = simplex_model::builder::Builder::new();
     let mut col_map = Vec::with_capacity(km.num_cols());
+    let mut col_integrality = Vec::with_capacity(km.num_cols());
 
     for col_spec in km.columns() {
         let bounds = domain::Bounds::steered(col_spec.lower, col_spec.upper)?;
@@ -365,6 +368,7 @@ pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError
         let steering = simplex_model::column::Steering::of(lo_role, hi_role);
         let sid = pb.steered(bounds, steering)?;
         col_map.push(sid);
+        col_integrality.push(col_spec.integrality);
     }
 
     let mut objective_ids = Vec::with_capacity(km.levels().len().max(1));
@@ -422,6 +426,7 @@ pub fn lower_kernel_model(km: &model::Model) -> Result<LoweredModel, DirectError
     Ok(LoweredModel {
         simplex_model: Arc::new(ob.build()),
         col_map,
+        col_integrality,
         linear_row_map,
         card_row_map,
         objective_ids,
@@ -533,6 +538,18 @@ pub fn solve_direct(
     solve_session_with_request(&mut sess, req, cancel, lowered, request.bound_mode, clock)
 }
 
+pub(crate) struct SessionSolveOptions {
+    pub(crate) bound_mode: policy::BoundEvalMode,
+    pub(crate) capture_primal: policy::Switch,
+    pub(crate) capture_reduced_costs: policy::Switch,
+}
+
+pub(crate) struct DetailedSessionOutcome {
+    pub(crate) outcome: DirectOutcome,
+    pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
+    pub(crate) farkas: Option<cert::Farkas>,
+}
+
 pub(crate) fn solve_session_with_request(
     sess: &mut session::Session,
     req: solve::Request,
@@ -541,28 +558,30 @@ pub(crate) fn solve_session_with_request(
     bound_mode: policy::BoundEvalMode,
     clock: &mut clock::DetClock,
 ) -> Result<DirectOutcome, DirectError> {
-    let (outcome, _) = solve_session_with_reduced_costs(
+    let detailed = solve_session_detailed(
         sess,
         req,
         cancel,
         lowered,
-        bound_mode,
-        policy::Switch::Off,
+        SessionSolveOptions {
+            bound_mode,
+            capture_primal: policy::Switch::On,
+            capture_reduced_costs: policy::Switch::Off,
+        },
         clock,
     )?;
 
-    Ok(outcome)
+    Ok(detailed.outcome)
 }
 
-pub(crate) fn solve_session_with_reduced_costs(
+pub(crate) fn solve_session_detailed(
     sess: &mut session::Session,
     req: solve::Request,
     cancel: Option<&AtomicBool>,
     lowered: &LoweredModel,
-    bound_mode: policy::BoundEvalMode,
-    capture_reduced_costs: policy::Switch,
+    options: SessionSolveOptions,
     clock: &mut clock::DetClock,
-) -> Result<(DirectOutcome, Option<verify::RawReducedCostBundle>), DirectError> {
+) -> Result<DetailedSessionOutcome, DirectError> {
     enum RawSolved {
         Optimal {
             objective_approx: f64,
@@ -580,16 +599,31 @@ pub(crate) fn solve_session_with_reduced_costs(
         match outcome {
             solve::Outcome::Optimal(view) => {
                 let objective_approx = view.objective();
-                let verified = Box::new(verify::extract_safe_bounds(&view, bound_mode, clock)?);
-                let reduced_costs = if capture_reduced_costs.is_on() {
-                    verify::extract_safe_reduced_costs(&view, &lowered.col_map, bound_mode, clock)?
+                let verified = Box::new(verify::extract_safe_bounds(
+                    &view,
+                    options.bound_mode,
+                    clock,
+                )?);
+                let reduced_costs = if options.capture_reduced_costs.is_on() {
+                    verify::extract_safe_reduced_costs(
+                        &view,
+                        &lowered.col_map,
+                        &lowered.col_integrality,
+                        options.bound_mode,
+                        clock,
+                    )?
                 } else {
                     None
                 };
-                let mut primal = Vec::with_capacity(lowered.col_map.len());
-                for &sid in &lowered.col_map {
-                    primal.push(view.value(sid).unwrap_or(0.0));
-                }
+                let primal = if options.capture_primal.is_on() {
+                    let mut primal = Vec::with_capacity(lowered.col_map.len());
+                    for &sid in &lowered.col_map {
+                        primal.push(view.value(sid).unwrap_or(0.0));
+                    }
+                    primal
+                } else {
+                    Vec::new()
+                };
                 RawSolved::Optimal {
                     objective_approx,
                     verified,
@@ -630,30 +664,40 @@ pub(crate) fn solve_session_with_reduced_costs(
                 None => false,
             };
 
-            Ok((
-                DirectOutcome::Optimal {
+            Ok(DetailedSessionOutcome {
+                outcome: DirectOutcome::Optimal {
                     objective_approx,
                     safe_bound,
                     primal_dual_verified,
                     primal,
                 },
                 reduced_costs,
-            ))
+                farkas: None,
+            })
         }
         RawSolved::Infeasible(farkas) => {
             let margin = farkas.margin();
             let verified = verify::verify_farkas(sess, &farkas, clock)?;
 
-            Ok((DirectOutcome::Infeasible { verified, margin }, None))
+            Ok(DetailedSessionOutcome {
+                outcome: DirectOutcome::Infeasible { verified, margin },
+                reduced_costs: None,
+                farkas: verified.then_some(farkas),
+            })
         }
-        RawSolved::Cutoff(safe_bound) => Ok((DirectOutcome::Cutoff { safe_bound }, None)),
-        RawSolved::Unsolved(unsolved) => Ok((
-            DirectOutcome::Unsolved {
+        RawSolved::Cutoff(safe_bound) => Ok(DetailedSessionOutcome {
+            outcome: DirectOutcome::Cutoff { safe_bound },
+            reduced_costs: None,
+            farkas: None,
+        }),
+        RawSolved::Unsolved(unsolved) => Ok(DetailedSessionOutcome {
+            outcome: DirectOutcome::Unsolved {
                 cause: unsolved.cause,
                 bound: unsolved.bound,
             },
-            None,
-        )),
+            reduced_costs: None,
+            farkas: None,
+        }),
     }
 }
 

@@ -1,9 +1,11 @@
 //! Clock-isolated exact dual, Farkas, primal-dual, and rational candidate
 //! verification helpers enforcing `SteeringOnly` vs. `safe_direct()` contracts.
 
+use std::cmp::Ordering;
+
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One as _, Zero as _};
+use num_traits::{One as _, Signed as _, ToPrimitive as _, Zero as _};
 use thiserror::Error;
 
 use milp_core::clock;
@@ -77,15 +79,17 @@ pub struct RawReducedCostBundle {
     pub entries: Vec<RawReducedCost>,
 }
 
-/// Extracts exact safe lower bounds paired with nonbasic reduced costs inside a
-/// [`clock::DummyClockGuard`], returning `Ok(None)` under [`policy::BoundEvalMode::SteeringOnly`]
-/// or whenever exact reduced-cost certification cannot certify without free-column correction.
+/// Extracts exact safe lower bounds paired with nonbasic reduced costs for integer columns
+/// inside a [`clock::DummyClockGuard`], returning `Ok(None)` under
+/// [`policy::BoundEvalMode::SteeringOnly`] or whenever exact reduced-cost certification cannot
+/// certify without free-column correction.
 ///
 /// Caller populates `session_lower`/`session_upper` on each returned entry from the session's
 /// active box bounds.
 pub fn extract_safe_reduced_costs(
     view: &solve::solution::View<'_>,
     col_map: &[simplex_model::column::Id],
+    col_integrality: &[column::Integrality],
     eval_mode: policy::BoundEvalMode,
     clock: &mut clock::DetClock,
 ) -> Result<Option<RawReducedCostBundle>, VerifyError> {
@@ -95,19 +99,17 @@ pub fn extract_safe_reduced_costs(
 
     let guard = clock.enter_dummy();
     let res = (|| -> Result<Option<RawReducedCostBundle>, VerifyError> {
-        if view
+        let Some(lp_bound) = view
             .safe_direct()
             .map_err(|_| VerifyError::SimplexInvariant)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let Some(lp_bound) = view.safe().map_err(|_| VerifyError::SimplexInvariant)? else {
+        else {
             return Ok(None);
         };
-        let zero = BigRational::zero();
         let mut entries = Vec::new();
         for (slot, &sid) in col_map.iter().enumerate() {
+            if col_integrality.get(slot).copied() != Some(column::Integrality::Integer) {
+                continue;
+            }
             let expected_side = match view.status(sid) {
                 Some(simplex_basis::Status::Lower) => domain::Side::Lower,
                 Some(simplex_basis::Status::Upper) => domain::Side::Upper,
@@ -119,11 +121,15 @@ pub fn extract_safe_reduced_costs(
             else {
                 continue;
             };
-            let rc_rat = number::Rational::from_value(rc.value());
-            let rc_br = rc_rat.to_big_rational();
-            let abs_rc = match expected_side {
-                domain::Side::Lower if rc_br > zero => rc_rat,
-                domain::Side::Upper if rc_br < zero => number::Rational::from_big(-rc_br),
+            let rc_val = rc.value();
+            let abs_rc = match (expected_side, rc_val.sign()) {
+                (domain::Side::Lower, Ordering::Greater) => number::Rational::from_value(rc_val),
+                (domain::Side::Upper, Ordering::Less) => match rc_val.negated() {
+                    Some(neg) => number::Rational::from_value(neg),
+                    None => number::Rational::from_big(
+                        -number::Rational::from_value(rc_val).into_big_rational(),
+                    ),
+                },
                 _ => continue,
             };
             let Ok(slot_u32) = u32::try_from(slot) else {
@@ -224,21 +230,33 @@ pub fn verify_primal_dual(
     Ok(())
 }
 
-/// Verifies an exact [`cert::Farkas`] infeasibility proof against `session`
-/// inside [`clock::DummyClockGuard`] without charging search ticks to `clock`.
+/// Confirms an exact [`cert::Farkas`] infeasibility proof's binding against `session`
+/// in `O(1)` in release builds, and additionally re-verifies the matrix proof under
+/// `debug_assertions` inside [`clock::DummyClockGuard`] without charging search ticks to `clock`.
 pub fn verify_farkas(
     session: &simplex_session::Session,
     farkas: &cert::Farkas,
     clock: &mut clock::DetClock,
 ) -> Result<bool, VerifyError> {
-    let mut guard = clock.enter_dummy();
-    let ok = session.verify_with_clock(farkas, guard.clock_mut())?;
-    let _ = guard.finish();
-    if !ok {
-        return Err(VerifyError::FarkasRejected);
+    #[cfg(debug_assertions)]
+    {
+        let mut guard = clock.enter_dummy();
+        let ok = session.verify_with_clock(farkas, guard.clock_mut())?;
+        let _ = guard.finish();
+        if !ok {
+            return Err(VerifyError::FarkasRejected);
+        }
+
+        Ok(true)
     }
 
-    Ok(true)
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = clock;
+        session.confirm(farkas.binding())?;
+
+        Ok(true)
+    }
 }
 
 /// Independently verifies exact rational assignments `values` against all linear
@@ -424,6 +442,312 @@ pub fn verify_exact_rational_candidate(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideFreedom {
+    Bounded,
+    Free,
+}
+
+impl SideFreedom {
+    pub(crate) const fn from_free(is_free: bool) -> Self {
+        if is_free { Self::Free } else { Self::Bounded }
+    }
+
+    pub(crate) const fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PolishCol {
+    pub(crate) lower: i64,
+    pub(crate) upper: i64,
+    pub(crate) free_lower: SideFreedom,
+    pub(crate) free_upper: SideFreedom,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PolishRow<'a> {
+    pub(crate) terms: &'a [(u32, i64)],
+    pub(crate) box_lower: i64,
+    pub(crate) box_upper: i64,
+    pub(crate) free_lower: SideFreedom,
+    pub(crate) free_upper: SideFreedom,
+}
+
+pub(crate) struct PolishEvalContext<'a> {
+    pub(crate) cols: &'a [PolishCol],
+    pub(crate) rows: &'a [PolishRow<'a>],
+    pub(crate) costs_min: &'a [i64],
+    pub(crate) offset_min: i128,
+    pub(crate) col_statuses: &'a [simplex_basis::Status],
+    pub(crate) row_statuses: &'a [simplex_basis::Status],
+    pub(crate) nonbasic_rows: &'a [u32],
+}
+
+#[derive(Clone, Copy)]
+enum SignClass {
+    Zero,
+    Positive,
+    Negative,
+}
+
+impl SignClass {
+    const fn of_i128(v: i128) -> Self {
+        if v == 0 {
+            Self::Zero
+        } else if v > 0 {
+            Self::Positive
+        } else {
+            Self::Negative
+        }
+    }
+
+    fn of_big(v: &BigInt) -> Self {
+        if v.is_zero() {
+            Self::Zero
+        } else if v.is_positive() {
+            Self::Positive
+        } else {
+            Self::Negative
+        }
+    }
+}
+
+pub(crate) fn normalize_positive_den(nums: &mut [BigInt], den: &mut BigInt) {
+    if den.is_negative() {
+        *den = -&*den;
+        for num in nums {
+            *num = -&*num;
+        }
+    }
+}
+
+pub(crate) fn verify_duals_and_bound(
+    ctx: &PolishEvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    if !y_den.is_positive() {
+        return None;
+    }
+    if let Some(den_i128) = y_den.to_i128()
+        && let Some(y_i128) = y_n_nums
+            .iter()
+            .map(BigInt::to_i128)
+            .collect::<Option<Vec<_>>>()
+        && let Some(res) = verify_duals_and_bound_i128(ctx, &y_i128, den_i128)
+    {
+        return res;
+    }
+
+    verify_duals_and_bound_big(ctx, y_n_nums, y_den)
+}
+
+fn nonbasic_row_side(row: &PolishRow<'_>, status: simplex_basis::Status) -> Option<i64> {
+    match status {
+        simplex_basis::Status::Basic => None,
+        simplex_basis::Status::Lower => Some(row.box_lower),
+        simplex_basis::Status::Upper => Some(row.box_upper),
+    }
+}
+
+fn dual_row_sign_ok(row: &PolishRow<'_>, status: simplex_basis::Status, sign: SignClass) -> bool {
+    let Some(val) = nonbasic_row_side(row, status) else {
+        return false;
+    };
+    let at_lo = !row.free_lower.is_free() && val == row.box_lower;
+    let at_hi = !row.free_upper.is_free() && val == row.box_upper;
+    match sign {
+        SignClass::Zero => true,
+        SignClass::Positive => at_lo,
+        SignClass::Negative => at_hi,
+    }
+}
+
+fn rc_sign_ok(col: &PolishCol, status: simplex_basis::Status, sign: SignClass) -> bool {
+    if !col.free_lower.is_free() && !col.free_upper.is_free() && col.lower == col.upper {
+        return true;
+    }
+    match status {
+        simplex_basis::Status::Basic => matches!(sign, SignClass::Zero),
+        simplex_basis::Status::Lower if col.free_lower.is_free() => matches!(sign, SignClass::Zero),
+        simplex_basis::Status::Upper if col.free_upper.is_free() => matches!(sign, SignClass::Zero),
+        simplex_basis::Status::Lower => !matches!(sign, SignClass::Negative),
+        simplex_basis::Status::Upper => !matches!(sign, SignClass::Positive),
+    }
+}
+
+fn rational_from_i128_pair(num: i128, den: i128) -> number::Rational {
+    number::Rational::new(num, den).unwrap_or_else(|_| {
+        number::Rational::from_big(BigRational::new(BigInt::from(num), BigInt::from(den)))
+    })
+}
+
+fn rational_from_big_pair(num: &BigInt, den: &BigInt) -> number::Rational {
+    if num.is_zero() {
+        return number::Rational::zero();
+    }
+    if let (Some(n), Some(d)) = (num.to_i128(), den.to_i128())
+        && d != 0
+    {
+        return rational_from_i128_pair(n, d);
+    }
+
+    number::Rational::from_bigint_parts(num.clone(), den.clone())
+        .unwrap_or_else(|_| number::Rational::from_big(BigRational::new(num.clone(), den.clone())))
+}
+
+fn compute_rc_i128(
+    ctx: &PolishEvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<Vec<i128>>> {
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        if !dual_row_sign_ok(row, status, SignClass::of_i128(y)) {
+            return Some(None);
+        }
+    }
+
+    let mut rc_nums = Vec::with_capacity(ctx.cols.len());
+    for &c in ctx.costs_min {
+        rc_nums.push(i128::from(c).checked_mul(y_den)?);
+    }
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for &(c_slot, coeff) in row.terms {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            let prod = i128::from(coeff).checked_mul(y)?;
+            let slot = rc_nums.get_mut(c_idx)?;
+            *slot = slot.checked_sub(prod)?;
+        }
+    }
+
+    for ((col, &status), &rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
+        if !rc_sign_ok(col, status, SignClass::of_i128(rc)) {
+            return Some(None);
+        }
+    }
+
+    Some(Some(rc_nums))
+}
+
+fn verify_duals_and_bound_i128(
+    ctx: &PolishEvalContext<'_>,
+    y_n_nums: &[i128],
+    y_den: i128,
+) -> Option<Option<number::Rational>> {
+    let rc_nums = match compute_rc_i128(ctx, y_n_nums, y_den)? {
+        Some(rc) => rc,
+        None => return Some(None),
+    };
+
+    let mut obj_num = ctx.offset_min.checked_mul(y_den)?;
+    for (&r_slot, &y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y == 0 {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let side = if y > 0 { row.box_lower } else { row.box_upper };
+        obj_num = obj_num.checked_add(y.checked_mul(i128::from(side))?)?;
+    }
+    for (col, &rc) in ctx.cols.iter().zip(&rc_nums) {
+        if rc == 0 {
+            continue;
+        }
+        let side = if rc > 0 { col.lower } else { col.upper };
+        obj_num = obj_num.checked_add(rc.checked_mul(i128::from(side))?)?;
+    }
+
+    Some(Some(rational_from_i128_pair(obj_num, y_den)))
+}
+
+fn compute_rc_big(
+    ctx: &PolishEvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<Vec<BigInt>> {
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let status = *ctx.row_statuses.get(r_idx)?;
+        if !dual_row_sign_ok(row, status, SignClass::of_big(y)) {
+            return None;
+        }
+    }
+
+    let mut rc_nums: Vec<BigInt> = ctx
+        .costs_min
+        .iter()
+        .map(|&c| BigInt::from(c) * y_den)
+        .collect();
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        for &(c_slot, coeff) in row.terms {
+            let c_idx = usize::try_from(c_slot).ok()?;
+            if let Some(rc) = rc_nums.get_mut(c_idx) {
+                *rc -= y * coeff;
+            }
+        }
+    }
+
+    for ((col, &status), rc) in ctx.cols.iter().zip(ctx.col_statuses).zip(&rc_nums) {
+        if !rc_sign_ok(col, status, SignClass::of_big(rc)) {
+            return None;
+        }
+    }
+
+    Some(rc_nums)
+}
+
+fn verify_duals_and_bound_big(
+    ctx: &PolishEvalContext<'_>,
+    y_n_nums: &[BigInt],
+    y_den: &BigInt,
+) -> Option<number::Rational> {
+    let rc_nums = compute_rc_big(ctx, y_n_nums, y_den)?;
+    let mut obj_num = BigInt::from(ctx.offset_min) * y_den;
+
+    for (&r_slot, y) in ctx.nonbasic_rows.iter().zip(y_n_nums) {
+        if y.is_zero() {
+            continue;
+        }
+        let r_idx = usize::try_from(r_slot).ok()?;
+        let row = ctx.rows.get(r_idx)?;
+        let side = if y.is_positive() {
+            row.box_lower
+        } else {
+            row.box_upper
+        };
+        obj_num += y * side;
+    }
+    for (col, rc) in ctx.cols.iter().zip(&rc_nums) {
+        if rc.is_zero() {
+            continue;
+        }
+        let side = if rc.is_positive() {
+            col.lower
+        } else {
+            col.upper
+        };
+        obj_num += rc * side;
+    }
+
+    Some(rational_from_big_pair(&obj_num, y_den))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -570,6 +894,7 @@ mod tests {
         let rc = verify::extract_safe_reduced_costs(
             &view,
             &[w, x0],
+            &[column::Integrality::Integer; 2],
             policy::BoundEvalMode::Direct,
             &mut clk,
         )

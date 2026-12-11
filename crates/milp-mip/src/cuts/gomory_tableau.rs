@@ -184,7 +184,7 @@ pub(crate) fn determine_var_shift(
             .get(col.slot())
             .copied()
             .unwrap_or(0.0);
-        if let Some(sub) = find_vub_substitution(ctx, col, sides, val) {
+        if let Some(sub) = find_vub_substitution(ctx, col, cand_var, sides, val, bound_limit) {
             return Some(VarShift::Vub(sub));
         }
     }
@@ -245,10 +245,8 @@ pub(crate) fn determine_bound_shift(
         TableauVar::CutRow(rref) => {
             let act = activities.get(&TableauRowOrigin::Cut(rref))?;
             let hi = act.exact_upper.filter(|&v| v.abs() <= bound_limit)?;
-            match ctx.statuses.cut_statuses.get(&rref).copied() {
-                Some(basis::BasisStatus::Upper) | None => Some(exact::Shift::Upper(hi)),
-                Some(_) => None,
-            }
+            let _ = ctx.statuses.cut_statuses.get(&rref);
+            Some(exact::Shift::Upper(hi))
         }
     }
 }
@@ -287,8 +285,10 @@ fn column_bound_sides(ctx: &GomoryContext<'_>, col: column::Id) -> Option<exact:
 fn find_vub_substitution(
     ctx: &GomoryContext<'_>,
     col: column::Id,
+    cand_var: TableauVar,
     sides: exact::BoundSides,
     val: f64,
+    bound_limit: i64,
 ) -> Option<VubSubstitution> {
     let scope = ctx.env.control.settings.gomory.scope;
     let effective_lineage = if scope == settings::GomoryScope::Level {
@@ -296,17 +296,38 @@ fn find_vub_substitution(
     } else {
         ctx.env.scope.lineage
     };
+    let limit_i128 = i128::from(bound_limit);
+    let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
+        (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
+        (Some(lo), None) => val - (lo as f64),
+        (None, Some(hi)) => (hi as f64) - val,
+        (None, None) => f64::INFINITY,
+    };
 
-    for vub in ctx.env.vubs().entries_of(col) {
+    for vub in separate::ranked_vubs_of_col(
+        ctx.env.vubs(),
+        col,
+        ctx.env.relaxation.point,
+        ctx.env.scope.level,
+        effective_lineage,
+    ) {
         if scope == settings::GomoryScope::Level
             && vub.validity.region() != validity::Region::Global
         {
             continue;
         }
-        if !structure::is_valid_at(vub.validity, ctx.env.scope.level, effective_lineage) {
+        if vub.variable != col || vub.binary == col || vub.factor == 0 {
             continue;
         }
-        if vub.factor <= 0 {
+        if TableauVar::Column(vub.binary) == cand_var {
+            continue;
+        }
+        let (Some(factor_abs), Some(offset_abs)) =
+            (vub.factor.checked_abs(), vub.offset.checked_abs())
+        else {
+            continue;
+        };
+        if factor_abs >= limit_i128 || offset_abs >= limit_i128 {
             continue;
         }
         let bin_valid = if scope == settings::GomoryScope::Level {
@@ -328,20 +349,19 @@ fn find_vub_substitution(
             .get(vub.binary.slot())
             .copied()
             .unwrap_or(0.0);
+        // Works uniformly for both `factor > 0` and complemented `factor < 0` (`y_comp = 1 - y`).
         let room = (vub.factor as f64) * y_val + (vub.offset as f64) - val;
-        let bound_room = match (sides.exact_lower(), sides.exact_upper()) {
-            (Some(lo), Some(hi)) => (val - (lo as f64)).min((hi as f64) - val),
-            (Some(lo), None) => val - (lo as f64),
-            (None, Some(hi)) => (hi as f64) - val,
-            (None, None) => f64::INFINITY,
-        };
-        if room < -1e-6 || room >= bound_room {
+        if !room.is_finite() || room < -1e-6 || room >= bound_room {
             continue;
         }
-        let Some((row_premises, row_val)) = separate::find_vub_row_premise(ctx.env, &[], *vub)
-        else {
-            continue;
+        let (row_premises, row_val) = match separate::find_vub_row_premise(ctx.env, &[], *vub) {
+            Some(found) => found,
+            None if !ctx.env.is_certified_vipr() => (Vec::new(), vub.validity),
+            None => continue,
         };
+        if scope == settings::GomoryScope::Level && row_val.region() != validity::Region::Global {
+            continue;
+        }
         let Some(validity) = separate::join_validity(vub.validity, row_val, effective_lineage)
         else {
             continue;
@@ -353,8 +373,8 @@ fn find_vub_substitution(
             separate::push_local_binary_premises(
                 ctx.env.model.problem,
                 vub.binary,
-                false,
-                vub.factor.abs(),
+                vub.factor < 0,
+                factor_abs,
                 &mut col_premises,
             );
         }
@@ -369,4 +389,186 @@ fn find_vub_substitution(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::{clock, domain};
+
+    use crate::cuts::{exact, gomory, gomory_tableau, separate};
+    use crate::kernel::{model, structure};
+    use crate::lp_bridge::basis;
+
+    #[test]
+    fn gomory_tableau_supports_complemented_negative_factor_vub() {
+        let mut b = builder::Builder::new();
+        let y = b.add_binary().expect("y");
+        let x = b.add_continuous(0, 100).expect("x");
+        let z = b.add_integer(0, 10).expect("z");
+        // Complemented VUB: x + 10*y <= 10  =>  x <= -10*y + 10 (factor = -10, offset = 10).
+        b.add_linear_domain(
+            vec![(x, 1), (y, 10)],
+            domain::Range::AtMost(10),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("vub");
+        // x + 2*z >= 5 => at y = 0.5, x = 5, z = 0: VUB slack is 0 while bound_room = 5.
+        b.add_linear_domain(
+            vec![(x, 1), (z, 2)],
+            domain::Range::AtLeast(5),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("main");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(y, 1), (z, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut det = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut det);
+        let col_sides: Vec<_> = prob
+            .columns()
+            .iter()
+            .map(|(_, c)| exact::BoundSides::from_column(c))
+            .collect();
+        let row_sides: Vec<_> = prob
+            .constraints()
+            .iter()
+            .filter_map(|(_, c)| c.as_linear())
+            .map(exact::BoundSides::from_linear_constraint)
+            .collect();
+        let point = [0.5_f64, 5.0_f64, 0.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let col_statuses = [
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Basic),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let row_statuses = [
+            Some(basis::BasisStatus::Upper),
+            Some(basis::BasisStatus::Lower),
+        ];
+        let cut = gomory::separate_explicit_row(
+            &env,
+            gomory_tableau::TableauVar::Column(y),
+            &[
+                (
+                    gomory_tableau::TableauRowOrigin::Problem(constraint::Id::new(0)),
+                    0.1,
+                ),
+                (
+                    gomory_tableau::TableauRowOrigin::Problem(constraint::Id::new(1)),
+                    -0.1,
+                ),
+            ],
+            &col_statuses,
+            &row_statuses,
+            &[],
+        );
+        let cut = cut.expect("Gomory cut must accept complemented VUB (factor < 0)");
+        assert!(cut.efficacy(&point) > 0.0);
+    }
+
+    #[test]
+    fn cut_row_falls_through_to_upper_shift_on_basic_or_lower_status() {
+        use std::collections::BTreeMap;
+
+        use milp_core::row_origin;
+
+        use crate::cuts::cut;
+
+        let mut b = builder::Builder::new();
+        let x0 = b.add_integer(0, 5).expect("x0");
+        let x1 = b.add_integer(0, 5).expect("x1");
+        let r0 = b
+            .add_linear_domain(
+                vec![(x0, 2), (x1, 2)],
+                domain::Range::AtMost(5),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x0, 1), (x1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let st = structure::Structure::new();
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [1.0_f64, 1.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+        let cut_ref = row_origin::RowRef::Pool(row_origin::PoolRef::new(0));
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(
+                vec![(cut::RowPremise::problem(r0, domain::Side::Upper, 2, 5), 1)],
+                Vec::new(),
+                1,
+                cut::RoundMode::Exact,
+            ),
+        );
+        let cut_obj =
+            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 1), (x1, 1)], 2, proof).expect("cut");
+        let mut active_cuts = BTreeMap::new();
+        active_cuts.insert(
+            cut_ref,
+            separate::ActiveCutSnapshot::new(
+                cut_ref,
+                Some(&cut_obj),
+                Some(cut_obj.proof()),
+                prob.validity(),
+            ),
+        );
+        let mut cut_statuses = BTreeMap::new();
+        for status in [basis::BasisStatus::Basic, basis::BasisStatus::Lower] {
+            cut_statuses.insert(cut_ref, status);
+            let ctx = gomory_tableau::GomoryContext {
+                env: &env,
+                statuses: gomory_tableau::TableauStatuses {
+                    active_cuts: &active_cuts,
+                    col_statuses: &[],
+                    row_statuses: &[],
+                    cut_statuses: &cut_statuses,
+                },
+                limits: gomory_tableau::GomoryLimits {
+                    away_rhs: 1e-2,
+                    min_eff: 1e-6,
+                    max_support: 100,
+                    max_range: 1_000_000,
+                },
+            };
+            let mut activities = BTreeMap::new();
+            activities.insert(
+                gomory_tableau::TableauRowOrigin::Cut(cut_ref),
+                gomory_tableau::read_row_activity(
+                    &ctx,
+                    gomory_tableau::TableauRowOrigin::Cut(cut_ref),
+                )
+                .expect("activity"),
+            );
+            let shift = gomory_tableau::determine_bound_shift(
+                &ctx,
+                &activities,
+                gomory_tableau::TableauVar::CutRow(cut_ref),
+                1_000,
+            );
+            assert_eq!(shift, Some(exact::Shift::Upper(2)));
+        }
+    }
 }

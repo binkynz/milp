@@ -5,10 +5,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use num_traits::ToPrimitive as _;
+
 use milp_core::clock;
 use milp_core::domain;
 use milp_core::problem::{column, constraint, objective};
 use milp_core::space::node as space_node;
+use milp_exact::number;
 
 use crate::kernel::{model, structure, trail};
 
@@ -275,6 +278,45 @@ pub enum PropagateOutcome {
     },
 }
 
+#[derive(Clone, Debug)]
+struct ObjectiveCutoffCache {
+    level_slot: usize,
+    terms: Vec<model::CsrTerm>,
+    act: RowActivity,
+    max_spread: Option<i128>,
+    coalesce_overflow: bool,
+    last_checked: Option<(number::Rational, bool)>,
+    obj_dirty: bool,
+}
+
+impl ObjectiveCutoffCache {
+    fn build(model: &model::Model, level_slot: usize, boxes_cache: &[trail::ColBox]) -> Self {
+        let Some(terms) = coalesce_objective_terms(model.level_terms(level_slot)) else {
+            return Self {
+                level_slot,
+                terms: Vec::new(),
+                act: RowActivity::default(),
+                max_spread: None,
+                coalesce_overflow: true,
+                last_checked: None,
+                obj_dirty: false,
+            };
+        };
+        let act = RowActivity::compute(&terms, boxes_cache);
+        let max_spread = compute_root_max_spread(&terms, model.columns());
+
+        Self {
+            level_slot,
+            terms,
+            act,
+            max_spread,
+            coalesce_overflow: false,
+            last_checked: None,
+            obj_dirty: true,
+        }
+    }
+}
+
 /// Incremental sparse `i128` activity and residual propagator.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -291,6 +333,7 @@ pub struct Propagation {
     ind_queue: BTreeSet<usize>,
     card_queue: BTreeSet<usize>,
     col_struct_queue: BTreeSet<column::Id>,
+    objective_cache: Option<ObjectiveCutoffCache>,
 }
 
 impl Propagation {
@@ -342,6 +385,7 @@ impl Propagation {
             ind_queue: BTreeSet::new(),
             card_queue: BTreeSet::new(),
             col_struct_queue: BTreeSet::new(),
+            objective_cache: None,
         }
     }
 
@@ -382,6 +426,10 @@ impl Propagation {
         self.ind_queue.clear();
         self.card_queue.clear();
         self.col_struct_queue.clear();
+        if let Some(cache) = self.objective_cache.as_mut() {
+            cache.last_checked = None;
+            cache.obj_dirty = true;
+        }
         self.synced_trail_len = trail.len();
     }
 
@@ -404,6 +452,10 @@ impl Propagation {
         self.ind_queue.clear();
         self.card_queue.clear();
         self.col_struct_queue.clear();
+        if let Some(cache) = self.objective_cache.as_mut() {
+            cache.last_checked = None;
+            cache.obj_dirty = true;
+        }
         self.synced_trail_len = synced_trail_len;
     }
 
@@ -423,6 +475,7 @@ impl Propagation {
             }
         } else {
             // Trail shrank due to backtrack: restore modified columns against cache.
+            let mut any_widened = false;
             for slot in 0..self.boxes_cache.len().min(target.len()) {
                 let Some(&old_box) = self.boxes_cache.get(slot) else {
                     continue;
@@ -435,11 +488,16 @@ impl Propagation {
                 {
                     let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
                     if widened {
+                        any_widened = true;
                         self.restore_col_box_without_enqueue(spec.id, new_box);
                     } else {
                         self.apply_col_change(spec.id, new_box);
                     }
                 }
+            }
+            if any_widened && let Some(cache) = self.objective_cache.as_mut() {
+                cache.last_checked = None;
+                cache.obj_dirty = true;
             }
         }
         self.synced_trail_len = new_len;
@@ -505,6 +563,169 @@ impl Propagation {
                     }
                 }
             }
+        }
+
+        PropagateOutcome::Consistent { applied }
+    }
+
+    /// Returns `true` when the cached objective cutoff state for `level_slot` is already at a
+    /// clean fixpoint for `(cutoff, prune_ties)` with no objective column tightenings pending.
+    #[must_use]
+    pub fn is_objective_cutoff_clean(
+        &self,
+        level_slot: usize,
+        cutoff: &number::Rational,
+        prune_ties: bool,
+    ) -> bool {
+        self.objective_cache.as_ref().is_some_and(|cache| {
+            cache.level_slot == level_slot
+                && !cache.obj_dirty
+                && cache
+                    .last_checked
+                    .as_ref()
+                    .is_some_and(|(prev_cut, prev_ties)| {
+                        prev_cut == cutoff && *prev_ties == prune_ties
+                    })
+        })
+    }
+
+    /// Propagates an active-level objective cutoff bound (`c^T x + offset <= cutoff`, or
+    /// `< cutoff` when `prune_ties` is true) over `trail`, using an incrementally maintained
+    /// objective [`RowActivity`] cache so no-op checks complete in `O(1)`.
+    pub fn propagate_objective_cutoff(
+        &mut self,
+        level_slot: usize,
+        cutoff: &number::Rational,
+        prune_ties: bool,
+        trail: &mut trail::Trail,
+        clock: &mut clock::DetClock,
+    ) -> PropagateOutcome {
+        self.sync_from_trail(trail);
+        if clock.is_frame_expired() {
+            return PropagateOutcome::BudgetExpired { applied: 0 };
+        }
+        let Some(level_spec) = self.model.levels().get(level_slot).copied() else {
+            return PropagateOutcome::Consistent { applied: 0 };
+        };
+        let Some((int_rhs, cont_rhs)) =
+            cutoff_activity_limits(cutoff, level_spec.offset, prune_ties)
+        else {
+            return PropagateOutcome::Consistent { applied: 0 };
+        };
+
+        let needs_rebuild = self
+            .objective_cache
+            .as_ref()
+            .is_none_or(|c| c.level_slot != level_slot);
+        if needs_rebuild {
+            let cache = ObjectiveCutoffCache::build(&self.model, level_slot, &self.boxes_cache);
+            clock.record(
+                clock::CounterFamily::Propagation,
+                u64::try_from(cache.terms.len().max(1)).unwrap_or(u64::MAX),
+            );
+            self.objective_cache = Some(cache);
+        }
+
+        let Some(cache_ref) = self.objective_cache.as_ref() else {
+            return PropagateOutcome::Consistent { applied: 0 };
+        };
+        if cache_ref.coalesce_overflow || cache_ref.terms.is_empty() {
+            return PropagateOutcome::Consistent { applied: 0 };
+        }
+        if !cache_ref.obj_dirty
+            && cache_ref
+                .last_checked
+                .as_ref()
+                .is_some_and(|(prev_cut, prev_ties)| prev_cut == cutoff && *prev_ties == prune_ties)
+        {
+            return PropagateOutcome::Consistent { applied: 0 };
+        }
+
+        let act = cache_ref.act;
+        let max_spread = cache_ref.max_spread;
+        if act.overflow_terms > 0 {
+            return PropagateOutcome::Consistent { applied: 0 };
+        }
+        if act.free_min == 0 && act.min_finite > int_rhs {
+            clock.record(clock::CounterFamily::Propagation, 1);
+            return PropagateOutcome::Conflict { constraint: None };
+        }
+        if act.free_min > 1
+            || (act.free_max == 0 && act.max_finite <= int_rhs)
+            || (act.free_min == 0
+                && max_spread.is_some_and(|ms| {
+                    int_rhs
+                        .checked_sub(act.min_finite)
+                        .is_none_or(|gap| gap >= ms)
+                }))
+        {
+            clock.record(clock::CounterFamily::Propagation, 1);
+            if let Some(cache_mut) = self.objective_cache.as_mut() {
+                cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
+                cache_mut.obj_dirty = false;
+            }
+            return PropagateOutcome::Consistent { applied: 0 };
+        }
+
+        let terms_len = cache_ref.terms.len();
+        clock.record(
+            clock::CounterFamily::Propagation,
+            u64::try_from(terms_len.max(1)).unwrap_or(u64::MAX),
+        );
+
+        let mut applied = 0_usize;
+        for idx in 0..terms_len {
+            if clock.is_frame_expired() {
+                if let Some(cache_mut) = self.objective_cache.as_mut() {
+                    cache_mut.last_checked = None;
+                    cache_mut.obj_dirty = true;
+                }
+                return PropagateOutcome::BudgetExpired { applied };
+            }
+            let Some(&term) = self.objective_cache.as_ref().and_then(|c| c.terms.get(idx)) else {
+                continue;
+            };
+            let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+                continue;
+            };
+            let Some(cur_act) = self.objective_cache.as_ref().map(|c| c.act) else {
+                continue;
+            };
+            let rhs = if cbox.integrality == column::Integrality::Integer {
+                int_rhs
+            } else {
+                cont_rhs
+            };
+            let Some(lit) = derive_upper_cutoff_literal(term, cbox, cur_act, rhs) else {
+                continue;
+            };
+
+            match self.apply_literal(
+                trail,
+                lit,
+                trail::TrailReason::ObjectiveCutoff {
+                    level: level_spec.id,
+                },
+            ) {
+                Ok(n) => {
+                    if n > 0 {
+                        applied = applied.saturating_add(n);
+                        if let Some(next_act) = self.objective_cache.as_ref().map(|c| c.act)
+                            && next_act.overflow_terms == 0
+                            && next_act.free_min == 0
+                            && next_act.min_finite > int_rhs
+                        {
+                            return PropagateOutcome::Conflict { constraint: None };
+                        }
+                    }
+                }
+                Err(()) => return PropagateOutcome::Conflict { constraint: None },
+            }
+        }
+
+        if let Some(cache_mut) = self.objective_cache.as_mut() {
+            cache_mut.last_checked = Some((cutoff.clone(), prune_ties));
+            cache_mut.obj_dirty = false;
         }
 
         PropagateOutcome::Consistent { applied }
@@ -603,6 +824,19 @@ impl Propagation {
 
         if enqueue {
             self.col_struct_queue.insert(col);
+        }
+
+        if let Some(cache) = self.objective_cache.as_mut()
+            && !cache.coalesce_overflow
+            && let Ok(idx) = cache.terms.binary_search_by_key(&col, |t| t.column)
+            && let Some(&term) = cache.terms.get(idx)
+        {
+            if !cache.act.try_adjust_term(term.coeff, old_box, new_box) {
+                cache.act = RowActivity::compute(&cache.terms, &self.boxes_cache);
+            }
+            if enqueue {
+                cache.obj_dirty = true;
+            }
         }
     }
 
@@ -1166,6 +1400,114 @@ fn div_ceil_i128(num: i128, den: i128) -> Option<i128> {
     if r == 0 { Some(q) } else { q.checked_add(1) }
 }
 
+fn cutoff_activity_limits(
+    cutoff: &number::Rational,
+    offset: i128,
+    prune_ties: bool,
+) -> Option<(i128, i128)> {
+    let (floor_inc, ceil_inc) = match cutoff.as_i128() {
+        Some(whole) => (whole, whole),
+        None => {
+            let br = cutoff.to_big_rational();
+            let fl = br.floor().to_integer().to_i128()?;
+            let ce = br.ceil().to_integer().to_i128()?;
+            (fl, ce)
+        }
+    };
+    let int_global = if prune_ties {
+        ceil_inc.checked_sub(1)?
+    } else {
+        floor_inc
+    };
+    let int_rhs = int_global.checked_sub(offset)?;
+    let cont_rhs = ceil_inc.checked_sub(offset)?;
+
+    Some((int_rhs, cont_rhs))
+}
+
+fn compute_root_max_spread(
+    terms: &[model::CsrTerm],
+    columns: &[model::ColumnSpec],
+) -> Option<i128> {
+    let mut max_spread = 0_i128;
+    for term in terms {
+        if term.coeff == 0 {
+            continue;
+        }
+        let spec = columns.get(term.column.slot())?;
+        let lo = spec.lower.finite()?;
+        let hi = spec.upper.finite()?;
+        let width = i128::from(hi).checked_sub(i128::from(lo))?;
+        let abs_c = i128::from(term.coeff).checked_abs()?;
+        let spread = abs_c.checked_mul(width)?;
+        if spread > max_spread {
+            max_spread = spread;
+        }
+    }
+
+    Some(max_spread)
+}
+
+fn coalesce_objective_terms(terms: &[model::CsrTerm]) -> Option<Vec<model::CsrTerm>> {
+    let mut merged = terms.to_vec();
+    merged.sort_by_key(|t| t.column);
+    let mut out: Vec<model::CsrTerm> = Vec::with_capacity(merged.len());
+    for term in merged {
+        if term.coeff == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && last.column == term.column
+        {
+            last.coeff = last.coeff.checked_add(term.coeff)?;
+            if last.coeff == 0 {
+                let _ = out.pop();
+            }
+        } else {
+            out.push(term);
+        }
+    }
+
+    Some(out)
+}
+
+fn derive_upper_cutoff_literal(
+    term: model::CsrTerm,
+    cbox: trail::ColBox,
+    act: RowActivity,
+    rhs: i128,
+) -> Option<trail::Literal> {
+    if term.coeff == 0 {
+        return None;
+    }
+    let rest_min = act.residual_min(term.coeff, cbox)?;
+    let num = rhs.checked_sub(rest_min)?;
+    let is_int = cbox.integrality == column::Integrality::Integer;
+    let a = i128::from(term.coeff);
+
+    let lit = if a > 0 {
+        let raw = if is_int {
+            div_floor_i128(num, a)?
+        } else {
+            div_ceil_i128(num, a)?
+        };
+        let val = i64::try_from(raw).ok()?;
+        trail::Literal::upper(term.column, val)
+    } else {
+        let neg_a = a.checked_neg()?;
+        let neg_num = num.checked_neg()?;
+        let raw = if is_int {
+            div_ceil_i128(neg_num, neg_a)?
+        } else {
+            div_floor_i128(neg_num, neg_a)?
+        };
+        let val = i64::try_from(raw).ok()?;
+        trail::Literal::lower(term.column, val)
+    };
+
+    accept_candidate_bound(lit, cbox).then_some(lit)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1173,6 +1515,7 @@ mod tests {
     use milp_core::clock;
     use milp_core::domain;
     use milp_core::problem::{builder, column, constraint, objective};
+    use milp_exact::number;
 
     use crate::kernel::{model, propagation, structure, trail};
 
@@ -1485,5 +1828,188 @@ mod tests {
         );
         assert_eq!(out_c2, out_fresh);
         assert_eq!(tr.boxes(), fresh_tr.boxes());
+    }
+
+    #[test]
+    fn objective_cutoff_propagates_integer_continuous_ties_and_vub_conflicts() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_integer(0, 5).unwrap();
+        let y_cont = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        let b_vub = mb.add_binary().unwrap();
+        let flow = mb.add_integer(0, 10).unwrap();
+        // VUB: flow <= 5 * b_vub and demand flow >= 2 (active when b_vub == 1, impossible when b_vub == 0).
+        mb.add_linear_domain(
+            vec![(flow, 1), (b_vub, -5)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(flow, 1)],
+            domain::Range::AtLeast(2),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        // Minimize 2*x0 + y_cont + 10*b_vub + 1 (offset 1).
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 2), (y_cont, 1), (b_vub, 10)],
+            1_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+
+        // Cutoff = 11/2 (5.5), prune_ties = true:
+        // int_rhs = ceil(5.5) - 1 - offset(1) = 6 - 1 - 1 = 4; cont_rhs = 6 - 1 = 5.
+        // b_vub >= 1 would cost 10 > 4 -> b_vub <= 0!
+        // x0: 2*x0 <= 4 -> x0 <= 2!
+        // y_cont: y_cont <= 5 (outer continuous bound for < 4.5)!
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+        let mark = tr.mark();
+        let prop_mark = prop.mark();
+
+        let inc = number::Rational::new(11, 2).unwrap();
+        let out = prop.propagate_objective_cutoff(0, &inc, true, &mut tr, &mut clk);
+        assert!(matches!(
+            out,
+            propagation::PropagateOutcome::Consistent { applied } if applied >= 3
+        ));
+        assert_eq!(tr.box_of(b_vub).unwrap().upper, domain::Endpoint::Finite(0));
+        assert_eq!(tr.box_of(x0).unwrap().upper, domain::Endpoint::Finite(2));
+        assert_eq!(
+            tr.box_of(y_cont).unwrap().upper,
+            domain::Endpoint::Finite(5)
+        );
+        // Follow-up FBBT sees b_vub == 0 -> flow <= 0 vs flow >= 2 -> conflict!
+        let follow = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+        assert!(matches!(
+            follow,
+            propagation::PropagateOutcome::Conflict { .. }
+        ));
+
+        // Rollback and test strict vs non-strict tie handling on exact integer boundary:
+        // Cutoff = 11 (offset 1 -> linear cutoff 10 with ties allowed vs 9 with strict prune_ties).
+        tr.rollback_to(mark);
+        prop.rollback_to(prop_mark, &tr);
+        let inc11 = number::Rational::from(11_i128);
+        let out_tie = prop.propagate_objective_cutoff(0, &inc11, false, &mut tr, &mut clk);
+        assert!(matches!(
+            out_tie,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        // With ties allowed: 10*b_vub <= 10 -> b_vub <= 1 remains open!
+        assert_eq!(tr.box_of(b_vub).unwrap().upper, domain::Endpoint::Finite(1));
+
+        // With strict prune_ties = true at inc = 11: 10*b_vub <= 9 -> b_vub <= 0!
+        let out_strict = prop.propagate_objective_cutoff(0, &inc11, true, &mut tr, &mut clk);
+        assert!(matches!(
+            out_strict,
+            propagation::PropagateOutcome::Consistent { applied } if applied >= 1
+        ));
+        assert_eq!(tr.box_of(b_vub).unwrap().upper, domain::Endpoint::Finite(0));
+    }
+
+    #[test]
+    fn objective_cutoff_respects_continuous_strict_outward_bound_and_detects_direct_conflict() {
+        let mut mb = builder::Builder::new();
+        let x_int = mb.add_integer(1, 5).unwrap();
+        let y_cont = mb
+            .add_column(column::Column::bounded(0, 5, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        // Minimize 2*x_int + y_cont (min_act = 2).
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x_int, 2), (y_cont, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        // Incumbent = 3, prune_ties = true: 2*x_int + y_cont < 3 with x_int >= 1 -> y_cont < 1.
+        // Continuous integer outer bound for y_cont < 1 MUST remain >= 1 (y_cont <= 1, NOT 0)!
+        let inc3 = number::Rational::from(3_i128);
+        let out = prop.propagate_objective_cutoff(0, &inc3, true, &mut tr, &mut clk);
+        assert!(matches!(
+            out,
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        assert_eq!(tr.box_of(x_int).unwrap().upper, domain::Endpoint::Finite(1));
+        assert_eq!(
+            tr.box_of(y_cont).unwrap().upper,
+            domain::Endpoint::Finite(1)
+        );
+
+        // Incumbent = 2, prune_ties = true: min_act = 2 >= 2 -> immediate conflict!
+        let inc2 = number::Rational::from(2_i128);
+        let conf = prop.propagate_objective_cutoff(0, &inc2, true, &mut tr, &mut clk);
+        assert!(matches!(
+            conf,
+            propagation::PropagateOutcome::Conflict { constraint: None }
+        ));
+    }
+
+    #[test]
+    fn objective_cutoff_incremental_cache_skips_wide_cutoffs_and_clean_rounds_in_constant_work() {
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..16).map(|_| mb.add_binary().unwrap()).collect();
+        let obj_terms: Vec<_> = vars.iter().map(|&v| (v, 1_i64)).collect();
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj_terms,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new_idle(Arc::clone(&km));
+        prop.sync_root_boxes_idle(&tr);
+
+        // Wide cutoff (100 >> max_spread = 1) builds cache once, then exits O(1) without scanning terms.
+        let wide_inc = number::Rational::from(100_i128);
+        let t0 = clk.spent_sub_ticks();
+        let out1 = prop.propagate_objective_cutoff(0, &wide_inc, false, &mut tr, &mut clk);
+        let first_cost = clk.spent_sub_ticks() - t0;
+        assert!(matches!(
+            out1,
+            propagation::PropagateOutcome::Consistent { applied: 0 }
+        ));
+        assert!(prop.is_objective_cutoff_clean(0, &wide_inc, false));
+
+        // Repeated call at the same clean cutoff consumes zero additional work.
+        let t1 = clk.spent_sub_ticks();
+        let out2 = prop.propagate_objective_cutoff(0, &wide_inc, false, &mut tr, &mut clk);
+        assert!(matches!(
+            out2,
+            propagation::PropagateOutcome::Consistent { applied: 0 }
+        ));
+        assert_eq!(clk.spent_sub_ticks() - t1, 0);
+
+        // Tighter wide cutoff (50) with cached table only pays O(1) (1 op), far less than initial build.
+        let wide_inc2 = number::Rational::from(50_i128);
+        let t2 = clk.spent_sub_ticks();
+        let out3 = prop.propagate_objective_cutoff(0, &wide_inc2, false, &mut tr, &mut clk);
+        let third_cost = clk.spent_sub_ticks() - t2;
+        assert!(matches!(
+            out3,
+            propagation::PropagateOutcome::Consistent { applied: 0 }
+        ));
+        assert!(third_cost < first_cost);
     }
 }

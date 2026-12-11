@@ -13,20 +13,20 @@
 //! - M. W. P. Savelsbergh (1994). Preprocessing and probing techniques for mixed
 //!   integer programming problems. ORSA Journal on Computing 6(4):445-454.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use milp_core::{clock, domain, problem, space};
 
 use super::{math, record, working};
 
-const MAX_SUBSTITUTE_DEGREE: usize = 16;
-const MAX_SUBSTITUTE_FILL: i64 = 12;
-const MAX_SCALED_SUBSTITUTE_DEGREE: usize = 8;
-const MAX_SCALED_SUBSTITUTE_FILL: i64 = 8;
+const MAX_SUBSTITUTE_FILL: i128 = 12;
+const MAX_SCALED_SUBSTITUTE_FILL: i128 = 8;
 const MAX_PIVOT_DENOM: i64 = 64;
 const MAX_FOLD_DEGREE: usize = 2;
 
-/// Runs Savelsbergh unit-span coefficient tightening on open linear constraints.
+/// Runs Savelsbergh unit-span coefficient tightening on open linear constraints
+/// to fixpoint per row under `DetClock` and cancellation.
 pub fn tighten_coefficients(
     ws: &mut working::Working,
     cancel: Option<&clock::CancelToken>,
@@ -54,47 +54,63 @@ pub fn tighten_coefficients(
         let Some(mut span) = math::Span::over(&row_snap.terms, &ws.boxes, &ws.opens) else {
             continue;
         };
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(row_snap.terms.len()).unwrap_or(u64::MAX),
-        );
 
         let mut terms = row_snap.terms;
         let mut lo = row_snap.lower;
         let mut hi = row_snap.upper;
         let mut changed = false;
 
-        for pos in 0..terms.len() {
-            let Some(&(slot, coeff)) = terms.get(pos) else {
-                continue;
-            };
-            if !math::RowMath::is_unit_span_integer(slot as usize, &ws.boxes, &ws.opens, &ws.kinds)
-            {
-                continue;
+        loop {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                break;
             }
-            let Some(&bounds) = ws.boxes.get(slot as usize) else {
-                continue;
-            };
-            if let Some(step) =
-                math::RowMath::try_step_unit_span_tighten((lo, hi), span, bounds.lower(), coeff)
-            {
-                if let Some(e) = terms.get_mut(pos) {
-                    e.1 = step.new_coeff;
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(terms.len()).unwrap_or(u64::MAX),
+            );
+            let mut sweep_changed = false;
+
+            for pos in 0..terms.len() {
+                let Some(&(slot, coeff)) = terms.get(pos) else {
+                    continue;
+                };
+                if !math::RowMath::is_unit_span_integer(
+                    slot as usize,
+                    &ws.boxes,
+                    &ws.opens,
+                    &ws.kinds,
+                ) {
+                    continue;
                 }
-                lo = step.next_lower;
-                hi = step.next_upper;
-                if let Some(next_span) = math::Span::over(&terms, &ws.boxes, &ws.opens) {
-                    span = next_span;
+                let Some(&bounds) = ws.boxes.get(slot as usize) else {
+                    continue;
+                };
+                if let Some(step) =
+                    math::RowMath::try_step_unit_span_tighten((lo, hi), span, bounds.lower(), coeff)
+                {
+                    if let Some(e) = terms.get_mut(pos) {
+                        e.1 = step.new_coeff;
+                    }
+                    lo = step.next_lower;
+                    hi = step.next_upper;
+                    if let Some(next_span) = math::Span::over(&terms, &ws.boxes, &ws.opens) {
+                        span = next_span;
+                    }
+                    sweep_changed = true;
+                    changed = true;
+                    ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
+                    if let Some(id) = row_snap.orig_id {
+                        ws.records.push(record::Record::CoefficientTightened {
+                            row: id,
+                            column: problem::column::Id::new(slot),
+                            coeff: step.new_coeff,
+                        });
+                    }
                 }
-                changed = true;
-                ws.counts.coeffs_tightened = ws.counts.coeffs_tightened.saturating_add(1);
-                if let Some(id) = row_snap.orig_id {
-                    ws.records.push(record::Record::CoefficientTightened {
-                        row: id,
-                        column: problem::column::Id::new(slot),
-                        coeff: step.new_coeff,
-                    });
-                }
+            }
+
+            if !sweep_changed {
+                break;
             }
         }
 
@@ -319,7 +335,7 @@ pub fn substitute_equalities(
             u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
         );
 
-        let Some(choice) = select_pivot_candidate(ws, &row.terms, lo) else {
+        let Some(choice) = select_pivot_candidate(ws, r_idx, &row.terms, lo, clock) else {
             continue;
         };
         let applied = match choice {
@@ -329,10 +345,17 @@ pub fn substitute_equalities(
                 row.orig_id,
                 formula,
                 SubstitutionRecordKind::Equality,
+                clock,
             )?,
-            PivotChoice::SingletonBound(formula) => {
-                apply_singleton_bound_substitution(ws, r_idx, row.orig_id, &row.terms, lo, formula)?
-            }
+            PivotChoice::SingletonBound(formula) => apply_singleton_bound_substitution(
+                ws,
+                r_idx,
+                row.orig_id,
+                &row.terms,
+                lo,
+                formula,
+                clock,
+            )?,
         };
         if applied {
             progress = true;
@@ -379,15 +402,33 @@ struct FoldCandidate {
     all_nonpos: bool,
 }
 
+fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i128) -> bool {
+    let added = i128::try_from(
+        row_len
+            .saturating_sub(1)
+            .saturating_mul(deg.saturating_sub(1)),
+    )
+    .unwrap_or(i128::MAX);
+    let removed =
+        i128::try_from(row_len.saturating_add(deg.saturating_sub(1))).unwrap_or(i128::MAX);
+
+    added.saturating_sub(removed) <= max_net_fill
+}
+
 fn select_pivot_candidate(
     ws: &working::Working,
+    pivot_row_idx: usize,
     terms: &[(u32, i64)],
     rhs_eq: i128,
+    clock: &mut clock::DetClock,
 ) -> Option<PivotChoice> {
     let mut best_implied: Option<(bool, i64, usize, working::Formula)> = None;
     let mut best_singleton: Option<(bool, i64, working::Formula)> = None;
 
     for &(slot, a_k) in terms {
+        if clock.is_frame_expired() {
+            break;
+        }
         if a_k == 0 {
             continue;
         }
@@ -405,11 +446,11 @@ fn select_pivot_candidate(
             continue;
         };
         let is_int = matches!(kind, problem::column::Integrality::Integer);
-        let max_deg = if a_k.unsigned_abs() == 1 {
-            MAX_SUBSTITUTE_DEGREE
-        } else {
-            MAX_SCALED_SUBSTITUTE_DEGREE
-        };
+        let inc_len = ws.row_inc.get(idx).map_or(0, Vec::len);
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+        );
         let deg = ws.row_inc.get(idx).map_or(0, |v| {
             v.iter()
                 .filter(|&&r| {
@@ -423,16 +464,20 @@ fn select_pivot_candidate(
             continue;
         }
 
-        if deg <= max_deg {
-            let fill = (terms.len().saturating_sub(1)).saturating_mul(deg.saturating_sub(1));
-            let max_fill = if a_k.unsigned_abs() == 1 {
-                MAX_SUBSTITUTE_FILL
-            } else {
-                MAX_SCALED_SUBSTITUTE_FILL
-            };
-            if i64::try_from(fill).unwrap_or(i64::MAX) <= max_fill
-                && pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int)
-                && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+        let max_fill = if a_k.unsigned_abs() == 1 {
+            MAX_SUBSTITUTE_FILL
+        } else {
+            MAX_SCALED_SUBSTITUTE_FILL
+        };
+        if substitution_preserves_sparsity(terms.len(), deg, max_fill)
+            && let Some(formula) = build_formula(ws, slot, a_k, rhs_eq, terms, is_int)
+        {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
+            );
+            if pivot_implied_free(ws, slot, a_k, rhs_eq, terms, is_int)
+                || is_implied_free_with_incident_witnesses(ws, pivot_row_idx, &formula, idx)
             {
                 let scaled = formula.denom > 1;
                 let key = (scaled, formula.denom, deg, slot);
@@ -465,6 +510,29 @@ fn select_pivot_candidate(
     best_implied
         .map(|(_, _, _, f)| PivotChoice::Implied(f))
         .or_else(|| best_singleton.map(|(_, _, f)| PivotChoice::SingletonBound(f)))
+}
+
+fn is_implied_free_with_incident_witnesses(
+    ws: &working::Working,
+    pivot_row_idx: usize,
+    formula: &working::Formula,
+    col_idx: usize,
+) -> bool {
+    let (Some(&bounds), Some(&open)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx)) else {
+        return false;
+    };
+    if is_implied_free_with_witness(ws, formula, bounds, open, None) {
+        return true;
+    }
+
+    ws.row_inc.get(col_idx).is_some_and(|inc| {
+        inc.iter().any(|&w_idx| {
+            w_idx != pivot_row_idx
+                && ws.rows.get(w_idx).is_some_and(|row| {
+                    is_implied_free_with_witness(ws, formula, bounds, open, Some(row))
+                })
+        })
+    })
 }
 
 fn is_zero_cost(ws: &working::Working, slot: u32) -> bool {
@@ -651,6 +719,7 @@ fn apply_singleton_bound_substitution(
     terms: &[(u32, i64)],
     rhs_eq: i128,
     formula: working::Formula,
+    clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let slot = formula.column;
     let Ok(idx) = usize::try_from(slot) else {
@@ -706,6 +775,7 @@ fn apply_singleton_bound_substitution(
             pivot_row_id,
             formula,
             SubstitutionRecordKind::BoundSingleton,
+            clock,
         );
     }
 
@@ -747,6 +817,7 @@ fn apply_formula_substitution(
     pivot_row_id: Option<problem::constraint::Id>,
     formula: working::Formula,
     record_kind: SubstitutionRecordKind,
+    clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let pivot = formula.column;
     let denom_i = i128::from(formula.denom);
@@ -764,6 +835,20 @@ fn apply_formula_substitution(
         if !row.live {
             continue;
         }
+        if clock.is_frame_expired() {
+            return Ok(false);
+        }
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                row.terms
+                    .len()
+                    .saturating_add(formula.terms.len())
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
         if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
             return Ok(false);
         }
@@ -1007,7 +1092,7 @@ fn fold_continuous_inequalities(
         };
         let try_count = if incidents.len() == 1 { 1 } else { 2 };
         for &(def_inc, other_inc) in pairs.iter().take(try_count) {
-            if try_fold_continuous_slack(ws, cand, def_inc, other_inc)? {
+            if try_fold_continuous_slack(ws, cand, def_inc, other_inc, clock)? {
                 progress = true;
                 break;
             }
@@ -1058,6 +1143,7 @@ fn try_fold_continuous_slack(
     cand: FoldCandidate,
     def_inc: RowIncident,
     other_inc: Option<RowIncident>,
+    clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
     let Some(def_row) = ws.rows.get(def_inc.row_idx).cloned() else {
         return Ok(false);
@@ -1094,13 +1180,12 @@ fn try_fold_continuous_slack(
         return Ok(false);
     };
     if other_inc.is_some() {
-        let fill = def_row.terms.len().saturating_sub(1);
         let max_fill = if formula.denom == 1 {
             MAX_SUBSTITUTE_FILL
         } else {
             MAX_SCALED_SUBSTITUTE_FILL
         };
-        if i64::try_from(fill).unwrap_or(i64::MAX) > max_fill {
+        if !substitution_preserves_sparsity(def_row.terms.len(), MAX_FOLD_DEGREE, max_fill) {
             return Ok(false);
         }
     }
@@ -1114,6 +1199,7 @@ fn try_fold_continuous_slack(
         def_row.orig_id,
         formula,
         SubstitutionRecordKind::SlackFold,
+        clock,
     )
 }
 
@@ -1360,7 +1446,8 @@ fn row_implies_column_side(
     }
 }
 
-/// Merges identical/parallel unfixed integer columns with compatible zero-based domains `[0, u]`.
+/// Merges identical/parallel unfixed integer or continuous columns (same integrality)
+/// with compatible zero-based domains `[0, u]` and identical objective profiles across all levels.
 pub fn merge_parallel_cols(
     ws: &mut working::Working,
     acceptance: space::Acceptance,
@@ -1398,9 +1485,6 @@ pub fn merge_parallel_cols(
             continue;
         }
         let is_int = matches!(kind, problem::column::Integrality::Integer);
-        if !is_int {
-            continue;
-        }
 
         let mut row_profile = Vec::new();
         if let Some(inc) = ws.row_inc.get(idx) {
@@ -1808,6 +1892,640 @@ pub fn dual_fix(
         }
     }
 
+    if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
+        progress |= run_marginal_singletons(ws, problem, cancel, clock)?;
+    }
+
+    Ok(progress)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarginalRowSide {
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexCostProfile {
+    ZeroAll,
+    Single { obj_idx: usize, coeff: i128 },
+    ParetoNonNegative,
+    ParetoNonPositive,
+    Mixed,
+}
+
+impl LexCostProfile {
+    const fn is_zero(self) -> bool {
+        matches!(self, Self::ZeroAll)
+    }
+
+    const fn is_nonnegative(self) -> bool {
+        match self {
+            Self::ZeroAll | Self::ParetoNonNegative => true,
+            Self::Single { coeff, .. } => coeff >= 0,
+            Self::ParetoNonPositive | Self::Mixed => false,
+        }
+    }
+
+    const fn single_coeff(self) -> Option<(usize, i128)> {
+        match self {
+            Self::Single { obj_idx, coeff } => Some((obj_idx, coeff)),
+            Self::ZeroAll | Self::ParetoNonNegative | Self::ParetoNonPositive | Self::Mixed => None,
+        }
+    }
+
+    fn merge_term(self, obj_idx: usize, coeff: i128) -> Self {
+        if coeff == 0 {
+            return self;
+        }
+        match self {
+            Self::ZeroAll => Self::Single { obj_idx, coeff },
+            Self::Single {
+                obj_idx: prev_idx,
+                coeff: prev_coeff,
+            } => {
+                if prev_idx == obj_idx {
+                    Self::Single { obj_idx, coeff }
+                } else if prev_coeff > 0 && coeff > 0 {
+                    Self::ParetoNonNegative
+                } else if prev_coeff < 0 && coeff < 0 {
+                    Self::ParetoNonPositive
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::ParetoNonNegative => {
+                if coeff > 0 {
+                    Self::ParetoNonNegative
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::ParetoNonPositive => {
+                if coeff < 0 {
+                    Self::ParetoNonPositive
+                } else {
+                    Self::Mixed
+                }
+            }
+            Self::Mixed => Self::Mixed,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LevelSpec {
+    obj_slot: usize,
+    rule: problem::objective::HoldRule,
+    position: problem::objective::Position,
+}
+
+#[derive(Clone, Copy)]
+struct MarginalCandidate {
+    col_slot: u32,
+    target: i64,
+    abs_cost: u128,
+    abs_coeff: u64,
+    cost_profile: LexCostProfile,
+    min_act: i128,
+    max_act: i128,
+    delta_act: i128,
+}
+
+struct MarginalContext<'a> {
+    live_degrees: &'a [u32],
+    is_merged_head: &'a [bool],
+    pinned_objs: &'a [bool],
+    level_order: &'a [LevelSpec],
+    has_tol_before_last: bool,
+}
+
+fn run_marginal_singletons(
+    ws: &mut working::Working,
+    problem: &problem::Problem,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<bool, record::Contradiction> {
+    let live_degrees = count_live_degrees(ws, clock);
+    let mut is_merged_head = vec![false; ws.boxes.len()];
+    for merge in &ws.merges {
+        if let Some(flag) = is_merged_head.get_mut(merge.rep as usize) {
+            *flag = true;
+        }
+    }
+    let (pinned_objs, level_order, has_tol_before_last) =
+        build_level_metadata(problem, ws.objectives.len());
+    let ctx = MarginalContext {
+        live_degrees: &live_degrees,
+        is_merged_head: &is_merged_head,
+        pinned_objs: &pinned_objs,
+        level_order: &level_order,
+        has_tol_before_last,
+    };
+
+    let row_count = ws.rows.len();
+    let mut terms: Vec<(u32, i64)> = Vec::new();
+    let mut progress = false;
+
+    for row_idx in 0..row_count {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return Ok(progress);
+        }
+        let Some(row) = ws.rows.get(row_idx) else {
+            continue;
+        };
+        if !row.live
+            || row.guard != working::Guard::Open
+            || row.shadow_of_indicator.is_some()
+            || row.terms.len() < 2
+            || (row.upper.is_none() && row.lower.is_none())
+        {
+            continue;
+        }
+        let mut has_singleton = false;
+        let mut has_coupled = false;
+        for &(col_slot, coeff) in &row.terms {
+            if coeff != 0
+                && let Ok(idx) = usize::try_from(col_slot)
+                && let Some(&deg) = live_degrees.get(idx)
+            {
+                if deg == 1 {
+                    has_singleton = true;
+                } else if deg >= 2 {
+                    has_coupled = true;
+                }
+            }
+        }
+        if !has_singleton || !has_coupled {
+            continue;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(4).max(1)).unwrap_or(1),
+        );
+
+        terms.clear();
+        terms.extend_from_slice(&row.terms);
+        let upper = row.upper;
+        let lower = row.lower;
+
+        if let Some(rhs) = upper {
+            progress |= fix_marginal_side(ws, &ctx, &terms, MarginalRowSide::Upper, rhs)?;
+        }
+        if let Some(rhs) = lower {
+            progress |= fix_marginal_side(ws, &ctx, &terms, MarginalRowSide::Lower, rhs)?;
+        }
+    }
+
+    Ok(progress)
+}
+
+fn count_live_degrees(ws: &working::Working, clock: &mut clock::DetClock) -> Vec<u32> {
+    let mut degrees = vec![0_u32; ws.boxes.len()];
+    let mut ops = ws.boxes.len();
+    for row in &ws.rows {
+        if !row.live {
+            continue;
+        }
+        ops = ops.saturating_add(row.terms.len());
+        for &(col_slot, coeff) in &row.terms {
+            if coeff != 0
+                && let Ok(col_idx) = usize::try_from(col_slot)
+                && let Some(deg) = degrees.get_mut(col_idx)
+            {
+                *deg = deg.saturating_add(1);
+            }
+        }
+    }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ops.div_ceil(4).max(1)).unwrap_or(1),
+    );
+
+    degrees
+}
+
+fn build_level_metadata(
+    problem: &problem::Problem,
+    num_objs: usize,
+) -> (Vec<bool>, Vec<LevelSpec>, bool) {
+    let mut pinned = vec![false; num_objs];
+    let mut level_order = Vec::new();
+    for (_, lvl) in problem.objectives().levels() {
+        let obj_slot = lvl.objective().slot();
+        level_order.push(LevelSpec {
+            obj_slot,
+            rule: lvl.rule(),
+            position: lvl.position(),
+        });
+        if (lvl.row().is_some() || lvl.grid().is_some_and(|g| g > 1))
+            && let Some(flag) = pinned.get_mut(obj_slot)
+        {
+            *flag = true;
+        }
+    }
+
+    let has_tol_before_last = if num_objs <= 1 {
+        false
+    } else {
+        let mut covered = vec![false; num_objs];
+        for lvl in &level_order {
+            if let Some(slot) = covered.get_mut(lvl.obj_slot) {
+                *slot = true;
+            }
+        }
+        !covered.into_iter().all(|c| c)
+            || level_order.iter().any(|lvl| {
+                lvl.position == problem::objective::Position::Earlier
+                    && lvl.rule != problem::objective::HoldRule::Exact
+            })
+    };
+
+    (pinned, level_order, has_tol_before_last)
+}
+
+fn column_cost_profile(ws: &working::Working, col_slot: u32) -> LexCostProfile {
+    let mut profile = LexCostProfile::ZeroAll;
+    for (obj_idx, obj) in ws.objectives.iter().enumerate() {
+        let coeff = obj.terms.get(&col_slot).copied().unwrap_or(0);
+        profile = profile.merge_term(obj_idx, coeff);
+    }
+
+    profile
+}
+
+fn touches_pinned_objective(ws: &working::Working, pinned_objs: &[bool], col_slot: u32) -> bool {
+    ws.objectives.iter().enumerate().any(|(idx, obj)| {
+        pinned_objs.get(idx).copied().unwrap_or(false)
+            && obj.terms.get(&col_slot).copied().unwrap_or(0) != 0
+    })
+}
+
+fn term_activity(
+    coeff: i64,
+    bounds: domain::Bounds,
+    open: math::Open,
+) -> Option<(Option<i128>, Option<i128>)> {
+    let a = i128::from(coeff);
+    if coeff > 0 {
+        let min = if open.lower_open {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.lower()))?)
+        };
+        let max = if open.upper_open {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.upper()))?)
+        };
+        Some((min, max))
+    } else {
+        let min = if open.upper_open {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.upper()))?)
+        };
+        let max = if open.lower_open {
+            None
+        } else {
+            Some(a.checked_mul(i128::from(bounds.lower()))?)
+        };
+        Some((min, max))
+    }
+}
+
+fn worst_act(cand: &MarginalCandidate, side: MarginalRowSide) -> i128 {
+    match side {
+        MarginalRowSide::Upper => cand.max_act,
+        MarginalRowSide::Lower => cand.min_act,
+    }
+}
+
+fn relax_act(cand: &MarginalCandidate, side: MarginalRowSide) -> i128 {
+    match side {
+        MarginalRowSide::Upper => cand.min_act,
+        MarginalRowSide::Lower => cand.max_act,
+    }
+}
+
+fn mul_u128_u64(a: u128, b: u64) -> (u64, u128) {
+    let mask = u128::from(u64::MAX);
+    let a_lo = a & mask;
+    let a_hi = a >> 64;
+    let b_wide = u128::from(b);
+    let p_lo = a_lo.saturating_mul(b_wide);
+    let p_hi = a_hi.saturating_mul(b_wide).saturating_add(p_lo >> 64);
+    let top = u64::try_from(p_hi >> 64).unwrap_or(u64::MAX);
+    let low = (p_hi << 64) | (p_lo & mask);
+
+    (top, low)
+}
+
+fn cmp_ratio_desc(
+    lhs: &MarginalCandidate,
+    rhs: &MarginalCandidate,
+    objectives: &[working::WorkingObjective],
+    level_order: &[LevelSpec],
+) -> Ordering {
+    match (lhs.cost_profile.is_zero(), rhs.cost_profile.is_zero()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+
+    if objectives.len() <= 1
+        || (lhs.cost_profile.single_coeff().is_some()
+            && lhs.cost_profile.single_coeff().map(|(i, _)| i)
+                == rhs.cost_profile.single_coeff().map(|(i, _)| i))
+    {
+        let lhs_cross = mul_u128_u64(lhs.abs_cost, rhs.abs_coeff);
+        let rhs_cross = mul_u128_u64(rhs.abs_cost, lhs.abs_coeff);
+        return rhs_cross.cmp(&lhs_cross);
+    }
+
+    for lvl in level_order {
+        let Some(obj) = objectives.get(lvl.obj_slot) else {
+            continue;
+        };
+        let l_c = obj
+            .terms
+            .get(&lhs.col_slot)
+            .copied()
+            .unwrap_or(0)
+            .unsigned_abs();
+        let r_c = obj
+            .terms
+            .get(&rhs.col_slot)
+            .copied()
+            .unwrap_or(0)
+            .unsigned_abs();
+        let ord = mul_u128_u64(r_c, lhs.abs_coeff).cmp(&mul_u128_u64(l_c, rhs.abs_coeff));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    Ordering::Equal
+}
+
+fn cmp_candidate_order(
+    lhs: &MarginalCandidate,
+    rhs: &MarginalCandidate,
+    objectives: &[working::WorkingObjective],
+    level_order: &[LevelSpec],
+) -> Ordering {
+    cmp_ratio_desc(lhs, rhs, objectives, level_order).then_with(|| lhs.col_slot.cmp(&rhs.col_slot))
+}
+
+fn shares_single_objective(
+    continuous: &[MarginalCandidate],
+    integers: &[MarginalCandidate],
+) -> bool {
+    let mut common: Option<usize> = None;
+    for cand in continuous.iter().chain(integers) {
+        if cand.cost_profile.is_zero() {
+            continue;
+        }
+        let Some((obj_idx, _)) = cand.cost_profile.single_coeff() else {
+            return false;
+        };
+        match common {
+            None => common = Some(obj_idx),
+            Some(prev) if prev != obj_idx => return false,
+            _ => {}
+        }
+    }
+
+    true
+}
+
+fn fix_marginal_side(
+    ws: &mut working::Working,
+    ctx: &MarginalContext<'_>,
+    terms: &[(u32, i64)],
+    side: MarginalRowSide,
+    rhs: i128,
+) -> Result<bool, record::Contradiction> {
+    let mut rest_worst = 0_i128;
+    let mut continuous = Vec::new();
+    let mut integers = Vec::new();
+
+    for &(col_slot, coeff) in terms {
+        if coeff == 0 {
+            continue;
+        }
+        let Ok(col_idx) = usize::try_from(col_slot) else {
+            return Ok(false);
+        };
+        let (Some(&bounds), Some(&open), Some(&kind), Some(&deg)) = (
+            ws.boxes.get(col_idx),
+            ws.opens.get(col_idx),
+            ws.kinds.get(col_idx),
+            ctx.live_degrees.get(col_idx),
+        ) else {
+            return Ok(false);
+        };
+        let Some((min_opt, max_opt)) = term_activity(coeff, bounds, open) else {
+            return Ok(false);
+        };
+        let term_worst = match side {
+            MarginalRowSide::Upper => max_opt,
+            MarginalRowSide::Lower => min_opt,
+        };
+        let add_to_rest = |acc: i128| -> Option<i128> { acc.checked_add(term_worst?) };
+
+        let open_singleton = deg == 1
+            && !ws.eliminated.get(col_idx).copied().unwrap_or(true)
+            && !ctx.is_merged_head.get(col_idx).copied().unwrap_or(false)
+            && ws.col_guards.get(col_idx).copied() == Some(working::Guard::Open)
+            && !ws.level_cols.get(col_idx).copied().unwrap_or(false)
+            && !has_live_indicator_or_card(ws, col_idx)
+            && !touches_pinned_objective(ws, ctx.pinned_objs, col_slot)
+            && open.both_bounded()
+            && bounds.lower() < bounds.upper();
+        if !open_singleton {
+            let Some(next) = add_to_rest(rest_worst) else {
+                return Ok(false);
+            };
+            rest_worst = next;
+            continue;
+        }
+
+        let cost = column_cost_profile(ws, col_slot);
+        if matches!(cost, LexCostProfile::Mixed) {
+            let Some(next) = add_to_rest(rest_worst) else {
+                return Ok(false);
+            };
+            rest_worst = next;
+            continue;
+        }
+
+        let profitable = if cost.is_zero() {
+            true
+        } else {
+            let cost_nonneg = cost.is_nonnegative();
+            match side {
+                MarginalRowSide::Upper => (coeff > 0 && !cost_nonneg) || (coeff < 0 && cost_nonneg),
+                MarginalRowSide::Lower => (coeff > 0 && cost_nonneg) || (coeff < 0 && !cost_nonneg),
+            }
+        };
+        if !profitable {
+            let Some(next) = add_to_rest(rest_worst) else {
+                return Ok(false);
+            };
+            rest_worst = next;
+            continue;
+        }
+
+        let (Some(min_act), Some(max_act)) = (min_opt, max_opt) else {
+            return Ok(false);
+        };
+        let Some(delta_act) = max_act.checked_sub(min_act) else {
+            return Ok(false);
+        };
+        let target = match side {
+            MarginalRowSide::Upper => {
+                if coeff > 0 {
+                    bounds.upper()
+                } else {
+                    bounds.lower()
+                }
+            }
+            MarginalRowSide::Lower => {
+                if coeff > 0 {
+                    bounds.lower()
+                } else {
+                    bounds.upper()
+                }
+            }
+        };
+        let abs_cost = match cost.single_coeff() {
+            Some((_, val)) => val.unsigned_abs(),
+            None if cost.is_zero() => 0,
+            None => 1,
+        };
+        let candidate = MarginalCandidate {
+            col_slot,
+            target,
+            abs_cost,
+            abs_coeff: coeff.unsigned_abs(),
+            cost_profile: cost,
+            min_act,
+            max_act,
+            delta_act,
+        };
+        match kind {
+            problem::column::Integrality::Continuous => continuous.push(candidate),
+            problem::column::Integrality::Integer => integers.push(candidate),
+        }
+    }
+
+    if continuous.is_empty() && integers.is_empty() {
+        return Ok(false);
+    }
+    let total_cands = continuous.len().saturating_add(integers.len());
+    if ws.objectives.len() > 1
+        && total_cands > 1
+        && !shares_single_objective(&continuous, &integers)
+        && ctx.has_tol_before_last
+    {
+        return Ok(false);
+    }
+
+    let objectives = &ws.objectives;
+    let level_order = ctx.level_order;
+    continuous.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
+    integers.sort_by(|lhs, rhs| cmp_candidate_order(lhs, rhs, objectives, level_order));
+
+    // Sound greedy exchange needs continuous absorbers or integers sharing one uniform `|a|`.
+    // When mixing continuous and integer singletons, only the steepest global integer can lead.
+    let mut plan = Vec::with_capacity(total_cands);
+    if let Some(first_cont) = continuous.first() {
+        let mut int_iter = integers.iter();
+        if let Some(top_int) = int_iter.next() {
+            if cmp_ratio_desc(top_int, first_cont, objectives, level_order) != Ordering::Greater {
+                plan.push(*top_int);
+            } else {
+                let Some(next) = rest_worst.checked_add(worst_act(top_int, side)) else {
+                    return Ok(false);
+                };
+                rest_worst = next;
+            }
+            for rem in int_iter {
+                let Some(next) = rest_worst.checked_add(worst_act(rem, side)) else {
+                    return Ok(false);
+                };
+                rest_worst = next;
+            }
+        }
+        plan.extend_from_slice(&continuous);
+    } else if let Some(top_int) = integers.first() {
+        let weight = top_int.abs_coeff;
+        for item in integers {
+            if item.abs_coeff == weight {
+                plan.push(item);
+            } else {
+                let Some(next) = rest_worst.checked_add(worst_act(&item, side)) else {
+                    return Ok(false);
+                };
+                rest_worst = next;
+            }
+        }
+    }
+
+    if plan.is_empty() {
+        return Ok(false);
+    }
+
+    let mut plan_relax = 0_i128;
+    for cand in &plan {
+        let Some(next) = plan_relax.checked_add(relax_act(cand, side)) else {
+            return Ok(false);
+        };
+        plan_relax = next;
+    }
+
+    let capacity = match side {
+        MarginalRowSide::Upper => rhs
+            .checked_sub(rest_worst)
+            .and_then(|v| v.checked_sub(plan_relax)),
+        MarginalRowSide::Lower => rest_worst
+            .checked_add(plan_relax)
+            .and_then(|v| v.checked_sub(rhs)),
+    };
+    let Some(mut remaining) = capacity else {
+        return Ok(false);
+    };
+    if remaining < 0 {
+        return Ok(false);
+    }
+
+    let mut progress = false;
+    for cand in plan {
+        if remaining < cand.delta_act {
+            break;
+        }
+        match ws.fix_column(cand.col_slot, cand.target, record::Fixing::Dual, None) {
+            working::BoundUpdate::Updated => {
+                remaining = remaining.saturating_sub(cand.delta_act);
+                progress = true;
+            }
+            working::BoundUpdate::Unchanged => {
+                remaining = remaining.saturating_sub(cand.delta_act);
+            }
+            working::BoundUpdate::Infeasible => {
+                return Err(ws
+                    .contradiction
+                    .clone()
+                    .unwrap_or(record::Contradiction::Column {
+                        column: problem::column::Id::new(cand.col_slot),
+                        row: None,
+                    }));
+            }
+        }
+    }
+
     Ok(progress)
 }
 
@@ -1942,18 +2660,11 @@ fn dominates_all_objectives(ws: &working::Working, better_col: u32, worse_col: u
 }
 
 fn row_coeff(terms: &[(u32, i64)], col_slot: u32) -> i64 {
-    if terms.len() <= 16 {
-        terms
-            .iter()
-            .find(|&&(c, _)| c == col_slot)
-            .map_or(0_i64, |&(_, a)| a)
-    } else {
-        terms
-            .binary_search_by_key(&col_slot, |&(c, _)| c)
-            .ok()
-            .and_then(|pos| terms.get(pos).map(|&(_, a)| a))
-            .unwrap_or(0_i64)
-    }
+    terms
+        .binary_search_by_key(&col_slot, |&(c, _)| c)
+        .ok()
+        .and_then(|pos| terms.get(pos).map(|&(_, a)| a))
+        .unwrap_or(0_i64)
 }
 
 fn row_delta_compatible(
@@ -2427,6 +3138,705 @@ mod tests {
                 );
             }
             check::check_problem(&prob, &orig_vals, check::CheckMode::Integral).unwrap();
+        }
+    }
+
+    #[test]
+    fn marginal_dual_fix_handles_continuous_mixed_uniform_integer_lower_and_zero_cost() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // 1. Continuous: 2*c1 + 2*c2 + xr <= 5, c1,c2 in [0, 2] cont, xr in [0, 1] coupled.
+        // Steepest c1 (|c/a|=5) fixes to 2, leaving remaining capacity 0 so c2 stays open.
+        let mut pb = problem::builder::Builder::new();
+        let c1 = pb.add_continuous(0, 2).unwrap();
+        let c2 = pb.add_continuous(0, 2).unwrap();
+        let xr = pb.add_integer(0, 1).unwrap();
+        let y = pb.add_integer(0, 1).unwrap();
+        pb.add_linear_domain(
+            vec![(c1, 2), (c2, 2), (xr, 1)],
+            domain::Range::AtMost(5),
+            tag(0),
+        )
+        .unwrap();
+        pb.add_linear_domain(vec![(xr, 1), (y, 1)], domain::Range::AtMost(2), tag(1))
+            .unwrap();
+        pb.objective(vec![(c1, -10), (c2, -5)]).unwrap();
+        let prob = pb.build().unwrap();
+
+        let mut clk_ref = test_clock();
+        let mut ws_ref = working::Working::from_problem(&prob, None, &mut clk_ref).unwrap();
+        assert!(
+            !reduce::dual_fix(
+                &mut ws_ref,
+                &prob,
+                space::Acceptance::Refusing,
+                None,
+                &mut clk_ref,
+            )
+            .unwrap()
+        );
+
+        let mut clk = test_clock();
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        assert!(
+            reduce::dual_fix(&mut ws, &prob, space::Acceptance::Every, None, &mut clk).unwrap()
+        );
+        assert_eq!(ws.fixed_value(u32::try_from(c1.slot()).unwrap()), Some(2));
+        assert_eq!(
+            ws.boxes.get(c2.slot()),
+            Some(&domain::Bounds::new(0, 2).unwrap())
+        );
+
+        // 2. Mixed-weight integer knapsack counterexample:
+        // 2*x1 + 3*x2 + xrc <= 3 with x1,x2 in {0,1} integer, coupled xrc in {0,1},
+        // c1=-10 (|c/a|=5) and c2=-12 (|c/a|=4). Fixing x1=1 would cut off optimal (0, 1, 0).
+        let mut pb_cnt = problem::builder::Builder::new();
+        let x1 = pb_cnt.add_binary().unwrap();
+        let x2 = pb_cnt.add_binary().unwrap();
+        let xrc = pb_cnt.add_binary().unwrap();
+        let yc = pb_cnt.add_binary().unwrap();
+        pb_cnt
+            .add_linear_domain(
+                vec![(x1, 2), (x2, 3), (xrc, 1)],
+                domain::Range::AtMost(3),
+                tag(0),
+            )
+            .unwrap();
+        pb_cnt
+            .add_linear_domain(vec![(xrc, 1), (yc, 1)], domain::Range::Equal(1), tag(1))
+            .unwrap();
+        pb_cnt.objective(vec![(x1, -10), (x2, -12)]).unwrap();
+        let prob_cnt = pb_cnt.build().unwrap();
+
+        let mut clk_cnt = test_clock();
+        let mut ws_cnt = working::Working::from_problem(&prob_cnt, None, &mut clk_cnt).unwrap();
+        assert!(
+            !reduce::dual_fix(
+                &mut ws_cnt,
+                &prob_cnt,
+                space::Acceptance::Every,
+                None,
+                &mut clk_cnt,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            ws_cnt.boxes.get(x1.slot()),
+            Some(&domain::Bounds::new(0, 1).unwrap())
+        );
+        assert_eq!(
+            ws_cnt.boxes.get(x2.slot()),
+            Some(&domain::Bounds::new(0, 1).unwrap())
+        );
+
+        // 3. Lower-side marginal singleton fixing: x_a + x_b + z >= 1 with obj = 10*x_a + 3*x_b + z.
+        // Steepest x_a (|c/a|=10) fixes to 0 while leaving x_b open.
+        let mut pb_lo = problem::builder::Builder::new();
+        let xa = pb_lo.add_binary().unwrap();
+        let xb = pb_lo.add_binary().unwrap();
+        let zl = pb_lo.add_binary().unwrap();
+        let wl = pb_lo.add_binary().unwrap();
+        pb_lo
+            .add_linear_domain(
+                vec![(xa, 1), (xb, 1), (zl, 1)],
+                domain::Range::AtLeast(1),
+                tag(0),
+            )
+            .unwrap();
+        pb_lo
+            .add_linear_domain(vec![(zl, 1), (wl, 1)], domain::Range::AtLeast(1), tag(1))
+            .unwrap();
+        pb_lo.objective(vec![(xa, 10), (xb, 3), (zl, 1)]).unwrap();
+        let prob_lo = pb_lo.build().unwrap();
+
+        let mut clk_lo = test_clock();
+        let mut ws_lo = working::Working::from_problem(&prob_lo, None, &mut clk_lo).unwrap();
+        assert!(
+            reduce::dual_fix(
+                &mut ws_lo,
+                &prob_lo,
+                space::Acceptance::Every,
+                None,
+                &mut clk_lo,
+            )
+            .unwrap()
+        );
+        assert_eq!(ws_lo.fixed_value(0), Some(0));
+        assert_eq!(
+            ws_lo.boxes.get(xb.slot()),
+            Some(&domain::Bounds::new(0, 1).unwrap())
+        );
+
+        // 4. Zero-cost ranged-row singleton: 1 <= x_zero + z <= 5, x_zero in [0, 2], z in [0, 3]
+        // coupled via z + w <= 4 (obj = z). Global locks are non-zero on both sides, and
+        // marginal dual fixing sets x_zero = 2 cleanly with exact postsolve + replay.
+        let mut pb_z = problem::builder::Builder::new();
+        let x_zero = pb_z.add_continuous(0, 2).unwrap();
+        let zz = pb_z.add_integer(0, 3).unwrap();
+        let wz = pb_z.add_integer(0, 4).unwrap();
+        pb_z.add_linear_domain(
+            vec![(x_zero, 1), (zz, 1)],
+            domain::Range::between(1, 5).unwrap(),
+            tag(0),
+        )
+        .unwrap();
+        pb_z.add_linear_domain(vec![(zz, 1), (wz, 1)], domain::Range::AtMost(4), tag(1))
+            .unwrap();
+        pb_z.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(zz, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob_z = pb_z.build().unwrap();
+
+        let mut clk_z = test_clock();
+        let mut ws_z = working::Working::from_problem(&prob_z, None, &mut clk_z).unwrap();
+        assert!(
+            reduce::dual_fix(
+                &mut ws_z,
+                &prob_z,
+                space::Acceptance::Every,
+                None,
+                &mut clk_z,
+            )
+            .unwrap()
+        );
+        assert_eq!(ws_z.fixed_value(0), Some(2));
+
+        let mut pclk = test_clock();
+        let out = presolve::Presolve::run(
+            &prob_z,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut pclk,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced for zero-cost ranged singleton");
+        };
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob_z, &red.records, None, &mut rclk).unwrap();
+        let red_pt = space::Point::new(vec![0; red.problem.columns().len()]);
+        let orig_pt = red.postsolve.try_uncrush(&red_pt).unwrap();
+        assert_eq!(orig_pt.values().first().copied(), Some(2));
+        let rats: Vec<number::Rational> = orig_pt
+            .values()
+            .iter()
+            .map(|&v| number::Rational::from(v))
+            .collect();
+        check::check_problem(&prob_z, &rats, check::CheckMode::Integral).unwrap();
+    }
+
+    #[test]
+    fn marginal_dual_fix_respects_multilevel_tolerances_pinned_tie_and_shadow_guards() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // 1. Exact multi-level: Level 0 (-x1) strictly precedes Level 1 (-100*x2), so x1 + x2 + z <= 2
+        // fixes x1 = 1 even though |c1| < |c2|.
+        let mut b_exact = problem::builder::Builder::new();
+        let x1 = b_exact.add_binary().unwrap();
+        let x2 = b_exact.add_binary().unwrap();
+        let z = b_exact.add_binary().unwrap();
+        let w = b_exact.add_binary().unwrap();
+        b_exact
+            .add_linear_domain(
+                vec![(x1, 1), (x2, 1), (z, 1)],
+                domain::Range::AtMost(2),
+                tag(0),
+            )
+            .unwrap();
+        b_exact
+            .add_linear_domain(vec![(z, 1), (w, 1)], domain::Range::Equal(1), tag(1))
+            .unwrap();
+        let ex_o0 = b_exact.objective(vec![(x1, -1_i64)]).unwrap();
+        let ex_o1 = b_exact.objective(vec![(x2, -100_i64)]).unwrap();
+        b_exact
+            .level(problem::objective::Level::new(
+                ex_o0,
+                0,
+                None,
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Earlier,
+            ))
+            .unwrap();
+        b_exact
+            .level(problem::objective::Level::new(
+                ex_o1,
+                0,
+                None,
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Last,
+            ))
+            .unwrap();
+        let p_exact = b_exact.build().unwrap();
+
+        let mut clk_ex = test_clock();
+        let mut ws_ex = working::Working::from_problem(&p_exact, None, &mut clk_ex).unwrap();
+        assert!(
+            reduce::dual_fix(
+                &mut ws_ex,
+                &p_exact,
+                space::Acceptance::Every,
+                None,
+                &mut clk_ex,
+            )
+            .unwrap()
+        );
+        assert_eq!(ws_ex.fixed_value(0), Some(1));
+        assert_eq!(
+            ws_ex.boxes.get(x2.slot()),
+            Some(&domain::Bounds::new(0, 1).unwrap())
+        );
+
+        // 2. Non-exact earlier tolerance (HoldRule::Absolute(5)) must block multi-candidate
+        // cross-objective marginal fixing because Level 1 could prefer x2 = 1 over x1 = 1.
+        let mut b_tol = problem::builder::Builder::new();
+        let tx1 = b_tol.add_binary().unwrap();
+        let tx2 = b_tol.add_binary().unwrap();
+        let tz = b_tol.add_binary().unwrap();
+        let tw = b_tol.add_binary().unwrap();
+        b_tol
+            .add_linear_domain(
+                vec![(tx1, 1), (tx2, 1), (tz, 1)],
+                domain::Range::AtMost(2),
+                tag(0),
+            )
+            .unwrap();
+        b_tol
+            .add_linear_domain(vec![(tz, 1), (tw, 1)], domain::Range::Equal(1), tag(1))
+            .unwrap();
+        b_tol
+            .add_level(
+                problem::objective::Sense::Minimize,
+                vec![(tx1, -1_i64)],
+                0_i64,
+                problem::objective::HoldRule::absolute_i128(5).unwrap(),
+            )
+            .unwrap();
+        b_tol
+            .add_level(
+                problem::objective::Sense::Minimize,
+                vec![(tx2, -100_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .unwrap();
+        let p_tol = b_tol.build().unwrap();
+
+        let mut clk_tol = test_clock();
+        let mut ws_tol = working::Working::from_problem(&p_tol, None, &mut clk_tol).unwrap();
+        assert!(
+            !reduce::dual_fix(
+                &mut ws_tol,
+                &p_tol,
+                space::Acceptance::Every,
+                None,
+                &mut clk_tol,
+            )
+            .unwrap()
+        );
+        assert_eq!(ws_tol.fixed_value(0), None);
+        assert_eq!(ws_tol.fixed_value(1), None);
+
+        // 3. Mixed-sign multi-objective cost profile, tie-order column, and pinned-grid level
+        // must all be protected from marginal dual fixing.
+        let mut b_guard = problem::builder::Builder::new();
+        let gx_mixed = b_guard.add_binary().unwrap();
+        let gx_tie = b_guard.add_binary().unwrap();
+        let gx_grid = b_guard.add_binary().unwrap();
+        let gz = b_guard.add_binary().unwrap();
+        let gw = b_guard.add_binary().unwrap();
+        b_guard
+            .add_linear_domain(
+                vec![(gx_mixed, 1), (gx_tie, 1), (gx_grid, 1), (gz, 1)],
+                domain::Range::AtMost(4),
+                tag(0),
+            )
+            .unwrap();
+        b_guard
+            .add_linear_domain(vec![(gz, 1), (gw, 1)], domain::Range::Equal(1), tag(1))
+            .unwrap();
+        let o0 = b_guard
+            .objective(vec![(gx_mixed, -5), (gx_tie, -5), (gx_grid, -5)])
+            .unwrap();
+        let o1 = b_guard.objective(vec![(gx_mixed, 10)]).unwrap();
+        b_guard
+            .level(problem::objective::Level::new(
+                o0,
+                0,
+                Some(5),
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Earlier,
+            ))
+            .unwrap();
+        b_guard
+            .level(problem::objective::Level::new(
+                o1,
+                0,
+                None,
+                problem::objective::HoldRule::Exact,
+                None,
+                problem::objective::Position::Last,
+            ))
+            .unwrap();
+        b_guard
+            .tie(problem::metadata::TieEntry::new(
+                problem::metadata::TieCoordinate::new(0),
+                gx_tie,
+                1,
+            ))
+            .unwrap();
+        let p_guard = b_guard.build().unwrap();
+
+        let mut clk_g = test_clock();
+        let mut ws_g = working::Working::from_problem(&p_guard, None, &mut clk_g).unwrap();
+        assert!(
+            !reduce::dual_fix(
+                &mut ws_g,
+                &p_guard,
+                space::Acceptance::Every,
+                None,
+                &mut clk_g,
+            )
+            .unwrap()
+        );
+        assert_eq!(ws_g.fixed_value(0), None);
+        assert_eq!(ws_g.fixed_value(1), None);
+        assert_eq!(ws_g.fixed_value(2), None);
+    }
+
+    #[test]
+    fn marginal_dual_fix_parametric_ladder_preserves_postsolve_and_replay() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        for k_count in [1_usize, 2, 4] {
+            let mut b = problem::builder::Builder::new();
+            let mut c1s = Vec::with_capacity(k_count);
+            let mut c2s = Vec::with_capacity(k_count);
+            let mut zs = Vec::with_capacity(k_count);
+            let mut obj_terms = Vec::new();
+
+            for idx in 0..k_count {
+                let c1 = b.add_continuous(0, 2).unwrap();
+                let c2 = b.add_continuous(0, 2).unwrap();
+                let z = b.add_integer(0, 1).unwrap();
+                let w = b.add_integer(0, 1).unwrap();
+                b.add_linear_domain(
+                    vec![(c1, 2), (c2, 2), (z, 1)],
+                    domain::Range::AtMost(5),
+                    tag(u32::try_from(idx * 2).unwrap()),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(z, 1), (w, 1)],
+                    domain::Range::AtLeast(1),
+                    tag(u32::try_from(idx * 2 + 1).unwrap()),
+                )
+                .unwrap();
+                obj_terms.push((c1, -10_i64));
+                obj_terms.push((c2, -5_i64));
+                obj_terms.push((z, 1_i64));
+                obj_terms.push((w, 2_i64));
+                c1s.push(c1);
+                c2s.push(c2);
+                zs.push(z);
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                obj_terms,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .unwrap();
+            let prob = b.build().unwrap();
+
+            let mut pclk = test_clock();
+            let out = presolve::Presolve::run(
+                &prob,
+                policy::PresolvePolicy::default(),
+                space::Acceptance::Every,
+                None,
+                None,
+                &mut pclk,
+            )
+            .unwrap();
+            let record::Outcome::Reduced(red) = out else {
+                panic!("expected Reduced for K={k_count}");
+            };
+            let mut rclk = test_clock();
+            presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+
+            let fates = red.postsolve.column_fates().unwrap();
+            for &c1 in &c1s {
+                assert_eq!(
+                    fates.get(c1.slot()).copied(),
+                    Some(crate::presolve::postsolve::Fate::Fixed {
+                        value: 2,
+                        fixing: record::Fixing::Dual,
+                    }),
+                    "steepest marginal singleton c1 must fix to 2 for K={k_count}"
+                );
+            }
+
+            let mut red_vals = vec![number::Rational::from(0_i64); red.problem.columns().len()];
+            for &z in &zs {
+                if let Some(crate::presolve::postsolve::Fate::Kept(rc)) = fates.get(z.slot())
+                    && let Some(dst) = red_vals.get_mut(rc.slot())
+                {
+                    *dst = number::Rational::from(1_i64);
+                }
+            }
+            let orig_vals = red.postsolve.uncrush_rational(&red_vals).unwrap();
+            for &c1 in &c1s {
+                assert_eq!(
+                    orig_vals.get(c1.slot()),
+                    Some(&number::Rational::from(2_i64))
+                );
+            }
+            for &c2 in &c2s {
+                assert_eq!(
+                    orig_vals.get(c2.slot()),
+                    Some(&number::Rational::from(0_i64))
+                );
+            }
+            check::check_problem(&prob, &orig_vals, check::CheckMode::Integral).unwrap();
+        }
+    }
+
+    #[test]
+    fn continuous_parallel_cols_merge_across_multi_objectives_and_uncrush_exactly() {
+        let mut b = problem::builder::Builder::new();
+        let c0 = b.add_continuous(0, 3).unwrap();
+        let c1 = b.add_continuous(0, 5).unwrap();
+        let d0 = b.add_continuous(0, 4).unwrap();
+        let d1 = b.add_continuous(0, 4).unwrap();
+        let h0 = b.add_binary().unwrap();
+        let bin = b.add_binary().unwrap();
+        let tag = problem::constraint::Tag::new(0);
+
+        b.add_linear(
+            [
+                (c0, 2_i64),
+                (c1, 2_i64),
+                (d0, 1_i64),
+                (d1, 1_i64),
+                (h0, 1_i64),
+                (bin, 1_i64),
+            ],
+            problem::scalar::LinearRange::ge(6_i64),
+            problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Level 0 (held): pins `h0`; leaves `c0, c1, d0, d1` outside its protected hold row.
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(h0, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        // Level 1 (last, unheld): `c0/c1` share coeff `(1, 1)` while `d0 != d1` (`1` vs `2`).
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(c0, 1_i64), (c1, 1_i64), (d0, 1_i64), (d1, 2_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut pclk = test_clock();
+        let pol = policy::PresolvePolicy {
+            indicator: policy::IndicatorPresolveMode::Off,
+            trivial_block_solve: policy::Switch::Off,
+            ..policy::PresolvePolicy::default()
+        };
+        let out =
+            presolve::Presolve::run(&prob, pol, space::Acceptance::Every, None, None, &mut pclk)
+                .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+
+        let mut rclk = test_clock();
+        presolve::replay::verify_replay(&prob, &red.records, None, &mut rclk).unwrap();
+
+        let fates = red.postsolve.column_fates().unwrap();
+        let (c0_red, c1_merged) = match (fates.get(c0.slot()), fates.get(c1.slot())) {
+            (
+                Some(crate::presolve::postsolve::Fate::Kept(rc)),
+                Some(crate::presolve::postsolve::Fate::Merged { into, .. }),
+            ) => (*rc, *into == c0),
+            _ => panic!("expected c1 merged into kept c0, got {fates:?}"),
+        };
+        assert!(c1_merged);
+        assert!(
+            matches!(
+                fates.get(d0.slot()),
+                Some(crate::presolve::postsolve::Fate::Kept(_))
+            ) && matches!(
+                fates.get(d1.slot()),
+                Some(crate::presolve::postsolve::Fate::Kept(_))
+            ),
+            "d0 and d1 differ on level 1 and must remain separate"
+        );
+
+        let d0_red = match fates.get(d0.slot()) {
+            Some(crate::presolve::postsolve::Fate::Kept(rc)) => *rc,
+            _ => unreachable!(),
+        };
+        let d1_red = match fates.get(d1.slot()) {
+            Some(crate::presolve::postsolve::Fate::Kept(rc)) => *rc,
+            _ => unreachable!(),
+        };
+
+        // Reconstruct fractional continuous primal `c_merged = 11/2` (`c1 = 5`, `c0 = 1/2`).
+        let mut red_vals = vec![number::Rational::from(0_i64); red.problem.columns().len()];
+        if let Some(dst) = red_vals.get_mut(c0_red.slot()) {
+            *dst = number::Rational::new(11, 2).unwrap();
+        }
+        if let Some(dst) = red_vals.get_mut(d0_red.slot()) {
+            *dst = number::Rational::from(0_i64);
+        }
+        if let Some(dst) = red_vals.get_mut(d1_red.slot()) {
+            *dst = number::Rational::from(0_i64);
+        }
+
+        let orig_vals = red.postsolve.uncrush_rational(&red_vals).unwrap();
+        assert_eq!(
+            orig_vals.get(c1.slot()),
+            Some(&number::Rational::from(5_i64))
+        );
+        assert_eq!(
+            orig_vals.get(c0.slot()),
+            Some(&number::Rational::new(1, 2).unwrap())
+        );
+        check::check_problem(&prob, &orig_vals, check::CheckMode::Relaxed).unwrap();
+
+        let recrushed = red.postsolve.crush_rational(&orig_vals).unwrap();
+        assert_eq!(
+            recrushed.get(c0_red.slot()),
+            Some(&number::Rational::new(11, 2).unwrap())
+        );
+
+        let mut relaxed_vals = vec![0.0_f64; red.problem.columns().len()];
+        if let Some(dst) = relaxed_vals.get_mut(c0_red.slot()) {
+            *dst = 5.5;
+        }
+        let orig_relaxed = red
+            .postsolve
+            .uncrush_relaxed(&space::Relaxed::new(relaxed_vals))
+            .unwrap();
+        assert!((orig_relaxed.value(c1).unwrap_or(0.0) - 5.0).abs() < 1e-12);
+        assert!((orig_relaxed.value(c0).unwrap_or(0.0) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn row_coeff_and_doubleton_substitution_have_no_16_term_cliff() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+
+        // 1. row_coeff lookup continuity across len = 15, 16, 17, 64.
+        for len in [15_usize, 16, 17, 64] {
+            let terms: Vec<(u32, i64)> = (0..len)
+                .map(|i| (u32::try_from(i * 2).unwrap(), i64::try_from(i + 1).unwrap()))
+                .collect();
+            assert_eq!(super::row_coeff(&terms, 0), 1);
+            let last_slot = u32::try_from((len - 1) * 2).unwrap();
+            assert_eq!(
+                super::row_coeff(&terms, last_slot),
+                i64::try_from(len).unwrap()
+            );
+            assert_eq!(super::row_coeff(&terms, last_slot + 1), 0);
+        }
+
+        // 2. Doubleton equality substitution continuity across incident degree 15, 16, 17, 24.
+        for deg in [15_usize, 16, 17, 24] {
+            let mut b = problem::builder::Builder::new();
+            let free_var = b
+                .add_column(
+                    problem::column::Column::sided(
+                        problem::column::Side::Free,
+                        problem::column::Side::Free,
+                        problem::column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let partner = b.add_continuous(0, 100).unwrap();
+            let aux = b.add_binary().unwrap();
+            // Doubleton equality: free_var - partner == 0 (incident to 1 + (deg - 1) = deg rows).
+            b.add_linear_domain(
+                vec![(free_var, 1), (partner, -1)],
+                domain::Range::Equal(0),
+                tag(0),
+            )
+            .unwrap();
+            for row_i in 1..deg {
+                b.add_linear_domain(
+                    vec![(free_var, 1), (aux, i64::try_from(row_i).unwrap())],
+                    domain::Range::AtLeast(1),
+                    tag(u32::try_from(row_i).unwrap()),
+                )
+                .unwrap();
+            }
+            b.objective(vec![(partner, 1), (aux, 2)]).unwrap();
+            let prob = b.build().unwrap();
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            assert!(
+                reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
+                    .unwrap(),
+                "doubleton equality substitution must succeed at deg={deg}"
+            );
+            assert!(
+                ws.eliminated.get(free_var.slot()).copied().unwrap_or(false),
+                "free_var must be eliminated at deg={deg}"
+            );
+        }
+
+        // 3. Continuous slack folding continuity across defining row length 12, 13, 14, 20.
+        for def_len in [12_usize, 13, 14, 20] {
+            let mut b = problem::builder::Builder::new();
+            let slack = b.add_continuous(0, 1_000).unwrap();
+            let mut xs = Vec::with_capacity(def_len - 1);
+            for _ in 0..(def_len - 1) {
+                xs.push(b.add_binary().unwrap());
+            }
+            let mut def_terms = Vec::with_capacity(def_len);
+            def_terms.push((slack, 1));
+            for &x in &xs {
+                def_terms.push((x, -2));
+            }
+            b.add_linear_domain(def_terms, domain::Range::AtLeast(0), tag(0))
+                .unwrap();
+            let x0 = *xs.first().unwrap();
+            b.add_linear_domain(vec![(slack, 1), (x0, 1)], domain::Range::AtMost(10), tag(1))
+                .unwrap();
+            b.objective(
+                std::iter::once((slack, 1))
+                    .chain(xs.iter().map(|&x| (x, 1)))
+                    .collect(),
+            )
+            .unwrap();
+            let prob = b.build().unwrap();
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            assert!(
+                reduce::substitute_equalities(&mut ws, space::Acceptance::Every, None, &mut clk)
+                    .unwrap(),
+                "slack folding must succeed at def_len={def_len}"
+            );
+            assert!(
+                ws.eliminated.get(slack.slot()).copied().unwrap_or(false),
+                "slack must be folded at def_len={def_len}"
+            );
         }
     }
 }

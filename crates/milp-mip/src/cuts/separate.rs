@@ -4,7 +4,7 @@
 //! constraints, and verified rank-1 active cuts, while isolating binary-literal, VUB/VLB, and
 //! scope-joining helpers shared across all cutting-plane families.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::problem::{self, column, constraint, objective};
 use milp_core::space::{node as space_node, validity};
@@ -12,6 +12,7 @@ use milp_core::{clock, domain, row_origin};
 
 use crate::cuts::{cut, exact, settings};
 use crate::kernel::structure;
+use crate::policy;
 
 /// Problem and extracted structural graph borrowed during separation.
 #[non_exhaustive]
@@ -140,6 +141,8 @@ pub struct SeparationEnv<'a> {
     pub scope: SeparationScope<'a>,
     /// Per-separator budget, settings, and cancellation control.
     pub control: PassControl<'a>,
+    /// Certification mode controlling whether un-provable or relaxed steps are skipped.
+    pub certified: policy::CertifiedMode,
     /// Optional derived VUB table + exact premise index populated from base inequalities.
     derived_vubs: Option<&'a DerivedVubIndex>,
 }
@@ -157,6 +160,7 @@ impl<'a> SeparationEnv<'a> {
             relaxation,
             scope,
             control: PassControl::new(settings::CutSettings::default(), u64::MAX, None),
+            certified: policy::CertifiedMode::Off,
             derived_vubs: None,
         }
     }
@@ -168,6 +172,19 @@ impl<'a> SeparationEnv<'a> {
         self
     }
 
+    /// Configures certification mode for downstream cut emission.
+    #[must_use]
+    pub const fn with_certified(mut self, certified: policy::CertifiedMode) -> Self {
+        self.certified = certified;
+        self
+    }
+
+    /// Returns `true` when strict VIPR proof certification is active.
+    #[must_use]
+    pub const fn is_certified_vipr(&self) -> bool {
+        matches!(self.certified, policy::CertifiedMode::Vipr)
+    }
+
     /// Attaches dynamically extracted two-variable VUBs and exact row premises for O(log V) lookup.
     #[must_use]
     pub const fn with_derived_vubs(mut self, derived_vubs: &'a DerivedVubIndex) -> Self {
@@ -175,12 +192,21 @@ impl<'a> SeparationEnv<'a> {
         self
     }
 
-    /// Returns the active [`structure::VubTable`] (derived base-row fallback when present, else `model.structure.vubs`).
+    /// Returns the active [`structure::VubTable`] (merged derived + structure table when present, else `model.structure.vubs`).
     #[must_use]
     pub const fn vubs(&self) -> &'a structure::VubTable {
         match self.derived_vubs {
             Some(derived) => &derived.table,
             None => &self.model.structure.vubs,
+        }
+    }
+
+    /// Returns the derived VLB [`structure::VubTable`] (`variable >= factor * binary + offset`) when populated.
+    #[must_use]
+    pub const fn vlbs(&self) -> Option<&'a structure::VubTable> {
+        match self.derived_vubs {
+            Some(derived) => Some(&derived.vlb_table),
+            None => None,
         }
     }
 
@@ -193,6 +219,27 @@ impl<'a> SeparationEnv<'a> {
         self.derived_vubs
             .and_then(|derived| derived.lookup(vub))
             .map(|(rows, val)| (rows.to_vec(), val))
+    }
+
+    /// Looks up exact VLB support premises from `derived_vubs` when populated from base inequalities.
+    #[must_use]
+    pub fn derived_vlb_premise(
+        &self,
+        vlb: structure::VubEntry,
+    ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
+        self.derived_vubs
+            .and_then(|derived| derived.lookup_vlb(vlb))
+            .map(|(rows, val)| (rows.to_vec(), val))
+    }
+
+    /// Looks up an implication-backed VUB column premise from `derived_vubs` when populated.
+    #[must_use]
+    pub fn derived_vub_implication_premise(
+        &self,
+        vub: structure::VubEntry,
+    ) -> Option<(cut::ColumnPremise, validity::Validity)> {
+        self.derived_vubs
+            .and_then(|derived| derived.lookup_implication(vub))
     }
 
     /// Returns `true` when cooperative cancellation has been signaled.
@@ -627,8 +674,9 @@ pub fn push_local_binary_premises(
     }
 }
 
-/// Finds the first valid VUB entry `variable <= factor * binary + offset` for `col` in
-/// [`structure::VubTable`].
+/// Finds the tightest static valid VUB entry `variable <= factor * binary + offset` for
+/// `col` in [`structure::VubTable`] (minimum `|factor|`, tie-breaking by offset, binary, and
+/// insertion order).
 #[must_use]
 pub fn vub_of_col<'a>(
     vubs: &'a structure::VubTable,
@@ -638,7 +686,101 @@ pub fn vub_of_col<'a>(
 ) -> Option<&'a structure::VubEntry> {
     vubs.entries_of(col)
         .iter()
-        .find(|v| structure::is_valid_at(v.validity, level, lineage))
+        .enumerate()
+        .filter(|(_, v)| {
+            v.variable == col
+                && v.binary != col
+                && v.factor != 0
+                && structure::is_valid_at(v.validity, level, lineage)
+        })
+        .min_by(|(li, lv), (ri, rv)| {
+            lv.factor
+                .unsigned_abs()
+                .cmp(&rv.factor.unsigned_abs())
+                .then_with(|| lv.offset.cmp(&rv.offset))
+                .then_with(|| lv.binary.cmp(&rv.binary))
+                .then_with(|| li.cmp(ri))
+        })
+        .map(|(_, v)| v)
+}
+
+/// Returns all valid VUB entries `variable <= factor * binary + offset` for `col` ordered
+/// deterministically by ascending LP slack `(factor * y_val + offset - x_val)`, breaking ties by
+/// canonical `(binary, |factor|, offset, index)`.
+#[must_use]
+pub fn ranked_vubs_of_col<'a>(
+    vubs: &'a structure::VubTable,
+    col: column::Id,
+    point: &[f64],
+    level: objective::LevelId,
+    lineage: Option<&space_node::Lineage>,
+) -> Vec<&'a structure::VubEntry> {
+    let x_val = point.get(col.slot()).copied().unwrap_or(0.0);
+    let mut ranked: Vec<(
+        u8,
+        f64,
+        column::Id,
+        u128,
+        i128,
+        usize,
+        &'a structure::VubEntry,
+    )> = vubs
+        .entries_of(col)
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| {
+            v.variable == col
+                && v.binary != col
+                && v.factor != 0
+                && structure::is_valid_at(v.validity, level, lineage)
+        })
+        .map(|(idx, v)| {
+            let y_val = point.get(v.binary.slot()).copied().unwrap_or(0.0);
+            let slack = (v.factor as f64) * y_val + (v.offset as f64) - x_val;
+            let (tier, key_slack) = if !slack.is_finite() {
+                (2_u8, f64::INFINITY)
+            } else if slack < -1e-6 {
+                (1_u8, -slack)
+            } else {
+                (0_u8, slack.max(0.0))
+            };
+            (
+                tier,
+                key_slack,
+                v.binary,
+                v.factor.unsigned_abs(),
+                v.offset,
+                idx,
+                v,
+            )
+        })
+        .collect();
+
+    ranked.sort_by(|l, r| {
+        l.0.cmp(&r.0)
+            .then_with(|| l.1.total_cmp(&r.1))
+            .then_with(|| l.2.cmp(&r.2))
+            .then_with(|| l.3.cmp(&r.3))
+            .then_with(|| l.4.cmp(&r.4))
+            .then_with(|| l.5.cmp(&r.5))
+    });
+
+    ranked.into_iter().map(|entry| entry.6).collect()
+}
+
+/// Finds the valid VUB entry for `col` with smallest current LP slack (breaking ties
+/// deterministically by canonical binary column, factor magnitude, offset, and insertion index).
+#[must_use]
+pub fn tightest_vub_of_col<'a>(
+    vubs: &'a structure::VubTable,
+    col: column::Id,
+    point: &[f64],
+    level: objective::LevelId,
+    lineage: Option<&space_node::Lineage>,
+) -> Option<&'a structure::VubEntry> {
+    ranked_vubs_of_col(vubs, col, point, level, lineage)
+        .into_iter()
+        .next()
 }
 
 /// Iterates all valid [`structure::VubEntry`] items registered across problem columns.
@@ -655,18 +797,52 @@ pub fn iter_all_vubs<'a>(
 type DerivedVubKey = (column::Id, column::Id, i128, i128);
 type DerivedVubPremise = (Vec<(cut::RowPremise, i128)>, validity::Validity);
 type DerivedVubMap = BTreeMap<DerivedVubKey, DerivedVubPremise>;
+type DerivedImpPremiseMap = BTreeMap<DerivedVubKey, (cut::ColumnPremise, validity::Validity)>;
 
-/// Dynamically derived two-variable VUB table paired with exact support row premises.
+/// Work budget, mutable spend accumulator, and cancellation token for deriving VUB indices.
+#[non_exhaustive]
+pub struct DerivedWorkMeter<'a> {
+    /// Maximum allowed cumulative work units.
+    pub budget: u64,
+    /// Shared cumulative work counter incremented by derivation scans.
+    pub work: &'a mut u64,
+    /// Optional cooperative cancellation token.
+    pub cancel: Option<&'a clock::CancelToken>,
+}
+
+impl<'a> DerivedWorkMeter<'a> {
+    /// Creates a [`DerivedWorkMeter`] from budget, shared counter, and optional cancel token.
+    #[must_use]
+    pub const fn new(
+        budget: u64,
+        work: &'a mut u64,
+        cancel: Option<&'a clock::CancelToken>,
+    ) -> Self {
+        Self {
+            budget,
+            work,
+            cancel,
+        }
+    }
+}
+
+/// Dynamically derived two-variable VUB/VLB tables paired with exact support row premises.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct DerivedVubIndex {
-    /// Extracted VUB entries indexed by target variable column.
+    /// Extracted VUB entries (`variable <= factor * binary + offset`) indexed by target column.
     pub table: structure::VubTable,
+    /// Extracted VLB entries (`variable >= factor * binary + offset`) indexed by target column.
+    pub vlb_table: structure::VubTable,
     premises: DerivedVubMap,
+    vlb_premises: DerivedVubMap,
+    imp_premises: DerivedImpPremiseMap,
 }
 
 impl DerivedVubIndex {
-    /// Extracts valid `var <= factor * bin + offset` entries from two-variable base inequalities.
+    /// Extracts valid `var <= factor * bin + offset` (VUB) and `var >= factor * bin + offset`
+    /// (VLB) entries from two-variable base inequalities, including binary-binary and
+    /// non-divisible rows.
     #[must_use]
     pub fn from_bases(
         problem: &problem::Problem,
@@ -675,10 +851,41 @@ impl DerivedVubIndex {
         lineage: Option<&space_node::Lineage>,
         bases: &[BaseInequality],
     ) -> Self {
-        let mut table = structure::VubTable::new();
-        let mut premises: DerivedVubMap = BTreeMap::new();
+        let mut work = 0_u64;
+        Self::from_bases_budgeted(
+            problem,
+            col_sides,
+            SeparationScope::root(scope_validity, objective::LevelId::new(0)).with_lineage(lineage),
+            bases,
+            DerivedWorkMeter::new(u64::MAX, &mut work, None),
+        )
+        .unwrap_or_default()
+    }
 
-        for base in bases {
+    /// Extracts valid two-variable VUB and VLB entries from `bases` under `meter`.
+    #[must_use]
+    pub fn from_bases_budgeted(
+        problem: &problem::Problem,
+        col_sides: &[exact::BoundSides],
+        scope: SeparationScope<'_>,
+        bases: &[BaseInequality],
+        meter: DerivedWorkMeter<'_>,
+    ) -> Option<Self> {
+        let mut table = structure::VubTable::new();
+        let mut vlb_table = structure::VubTable::new();
+        let mut premises: DerivedVubMap = BTreeMap::new();
+        let mut vlb_premises: DerivedVubMap = BTreeMap::new();
+
+        for (idx, base) in bases.iter().enumerate() {
+            if clock::CancelToken::any_cancelled(meter.cancel) {
+                return None;
+            }
+            if *meter.work >= meter.budget {
+                break;
+            }
+            if idx.is_multiple_of(8) {
+                *meter.work = meter.work.saturating_add(1);
+            }
             if base.derivation.len() != 2 {
                 continue;
             }
@@ -691,49 +898,431 @@ impl DerivedVubIndex {
             }
             let b0 = is_binary_column(problem, col_sides, c0);
             let b1 = is_binary_column(problem, col_sides, c1);
-            if b0 == b1 {
-                continue;
-            }
-            let (bin, a_bin, var, a_var) = if b0 {
-                (c0, a0, c1, a1)
-            } else {
-                (c1, a1, c0, a0)
+            let pairs: [(column::Id, i128, column::Id, i128); 2];
+            let pair_count = match (b0, b1) {
+                (true, false) => {
+                    pairs = [(c0, a0, c1, a1), (c0, 0, c1, 0)];
+                    1_usize
+                }
+                (false, true) => {
+                    pairs = [(c1, a1, c0, a0), (c0, 0, c1, 0)];
+                    1_usize
+                }
+                (true, true) => {
+                    pairs = [(c0, a0, c1, a1), (c1, a1, c0, a0)];
+                    2_usize
+                }
+                (false, false) => continue,
             };
             let upper = base.derivation.upper();
-            if a_var <= 0 || upper % a_var != 0 || a_bin % a_var != 0 {
-                continue;
+
+            for &(bin, a_bin, var, a_var) in pairs.iter().take(pair_count) {
+                let Some(abs_var) = a_var.checked_abs() else {
+                    continue;
+                };
+                if abs_var == 0 || a_bin == 0 {
+                    continue;
+                }
+                let is_divisible = upper % abs_var == 0 && a_bin % abs_var == 0;
+                if !is_divisible && !is_global_binary_column(problem, bin) {
+                    continue;
+                }
+                let Some(scaled_rows) = scale_vub_rows_ceil(&base.rows, abs_var) else {
+                    continue;
+                };
+                let Some(validity) = (if is_global_binary_column(problem, bin) {
+                    Some(base.validity)
+                } else {
+                    join_validity(base.validity, scope.validity, scope.lineage)
+                }) else {
+                    continue;
+                };
+
+                if a_var > 0 {
+                    let Some(u0) = ceil_div_i128(upper, abs_var) else {
+                        continue;
+                    };
+                    let Some(u1) = upper
+                        .checked_sub(a_bin)
+                        .and_then(|n| ceil_div_i128(n, abs_var))
+                    else {
+                        continue;
+                    };
+                    let Some(factor) = u1.checked_sub(u0) else {
+                        continue;
+                    };
+                    if factor == 0 {
+                        continue;
+                    }
+                    let key = (var, bin, factor, u0);
+                    if premises.contains_key(&key) {
+                        continue;
+                    }
+                    table.insert(structure::VubEntry {
+                        variable: var,
+                        binary: bin,
+                        factor,
+                        offset: u0,
+                        validity,
+                    });
+                    premises.insert(key, (scaled_rows, base.validity));
+                } else {
+                    let Some(neg_upper) = upper.checked_neg() else {
+                        continue;
+                    };
+                    let l0 = neg_upper.div_euclid(abs_var);
+                    let Some(l1_num) = a_bin.checked_sub(upper) else {
+                        continue;
+                    };
+                    let l1 = l1_num.div_euclid(abs_var);
+                    let Some(factor) = l1.checked_sub(l0) else {
+                        continue;
+                    };
+                    if factor == 0 {
+                        continue;
+                    }
+                    let key = (var, bin, factor, l0);
+                    if vlb_premises.contains_key(&key) {
+                        continue;
+                    }
+                    vlb_table.insert(structure::VubEntry {
+                        variable: var,
+                        binary: bin,
+                        factor,
+                        offset: l0,
+                        validity,
+                    });
+                    vlb_premises.insert(key, (scaled_rows, base.validity));
+                }
             }
-            let Some(factor) = a_bin.checked_neg().and_then(|n| n.checked_div(a_var)) else {
-                continue;
-            };
-            let Some(offset) = upper.checked_div(a_var) else {
-                continue;
-            };
-            let Some(scaled_rows) = scale_vub_rows(&base.rows, a_var) else {
-                continue;
-            };
-            let Some(validity) = (if is_global_binary_column(problem, bin) {
-                Some(base.validity)
-            } else {
-                join_validity(base.validity, scope_validity, lineage)
-            }) else {
-                continue;
-            };
-            let key = (var, bin, factor, offset);
-            if premises.contains_key(&key) {
-                continue;
-            }
-            table.insert(structure::VubEntry {
-                variable: var,
-                binary: bin,
-                factor,
-                offset,
-                validity,
-            });
-            premises.insert(key, (scaled_rows, base.validity));
         }
 
-        Self { table, premises }
+        Some(Self {
+            table,
+            vlb_table,
+            premises,
+            vlb_premises,
+            imp_premises: BTreeMap::new(),
+        })
+    }
+
+    /// Merges static formulation [`structure::VubTable`] entries into `self.table` without
+    /// duplicating `(variable, binary, factor, offset)` records already extracted from base rows,
+    /// indexing any missing static VUB row premises in a single linear pass over `problem`.
+    pub fn merge_vub_table(&mut self, problem: &problem::Problem, vubs: &structure::VubTable) {
+        let mut work = 0_u64;
+        let _ = self.merge_vub_table_budgeted(problem, vubs, u64::MAX, &mut work, None);
+    }
+
+    /// Metered version of [`Self::merge_vub_table`] bounded by `work_budget` and `cancel`.
+    pub fn merge_vub_table_budgeted(
+        &mut self,
+        problem: &problem::Problem,
+        vubs: &structure::VubTable,
+        work_budget: u64,
+        work: &mut u64,
+        cancel: Option<&clock::CancelToken>,
+    ) -> Option<()> {
+        let mut missing_by_pair: BTreeMap<(column::Id, column::Id), Vec<structure::VubEntry>> =
+            BTreeMap::new();
+        for (idx, vub) in iter_all_vubs(problem, vubs).enumerate() {
+            if clock::CancelToken::any_cancelled(cancel) {
+                return None;
+            }
+            if *work >= work_budget {
+                break;
+            }
+            if idx.is_multiple_of(8) {
+                *work = work.saturating_add(1);
+            }
+            let key = (vub.variable, vub.binary, vub.factor, vub.offset);
+            let already_present = self.premises.contains_key(&key)
+                || self.table.entries_of(vub.variable).iter().any(|existing| {
+                    existing.binary == vub.binary
+                        && existing.factor == vub.factor
+                        && existing.offset == vub.offset
+                        && existing.validity == vub.validity
+                });
+            if !already_present {
+                self.table.insert(*vub);
+            }
+            if !self.premises.contains_key(&key) {
+                missing_by_pair
+                    .entry((vub.variable, vub.binary))
+                    .or_default()
+                    .push(*vub);
+            }
+        }
+        if missing_by_pair.is_empty() || *work >= work_budget {
+            return Some(());
+        }
+
+        // Index missing static VUB row premises in a single pass over 2-variable linear constraints.
+        let prob_val = problem.validity();
+        for (idx, (cid, con)) in problem.constraints().iter().enumerate() {
+            if clock::CancelToken::any_cancelled(cancel) {
+                return None;
+            }
+            if *work >= work_budget {
+                break;
+            }
+            if idx.is_multiple_of(8) {
+                *work = work.saturating_add(1);
+            }
+            let constraint::ConstraintKind::Linear(lin) = con.kind() else {
+                continue;
+            };
+            if lin.terms().len() != 2 {
+                continue;
+            }
+            let (Some(&(c0, a0)), Some(&(c1, a1))) = (lin.terms().first(), lin.terms().get(1))
+            else {
+                continue;
+            };
+            let (lo_opt, hi_opt) = lin.range().bounds();
+            for (var, ax_i64, bin, ab_i64) in [(c0, a0, c1, a1), (c1, a1, c0, a0)] {
+                let Some(cands) = missing_by_pair.get(&(var, bin)) else {
+                    continue;
+                };
+                let ax = i128::from(ax_i64);
+                let ab = i128::from(ab_i64);
+                for &vub in cands {
+                    let key = (vub.variable, vub.binary, vub.factor, vub.offset);
+                    if self.premises.contains_key(&key) {
+                        continue;
+                    }
+                    if ax > 0
+                        && let Some(hi) = hi_opt
+                        && let Some(expected_ab) =
+                            ax.checked_mul(vub.factor).and_then(i128::checked_neg)
+                        && let Some(expected_hi) = ax.checked_mul(vub.offset)
+                        && ab == expected_ab
+                        && i128::from(hi) == expected_hi
+                        && let Ok(div_i64) = i64::try_from(ax)
+                        && let Ok(val_i64) = i64::try_from(vub.offset)
+                    {
+                        self.premises.insert(
+                            key,
+                            (
+                                vec![(
+                                    cut::RowPremise::problem(
+                                        cid,
+                                        domain::Side::Upper,
+                                        div_i64,
+                                        val_i64,
+                                    ),
+                                    1,
+                                )],
+                                prob_val,
+                            ),
+                        );
+                    } else if ax < 0
+                        && let Some(lo) = lo_opt
+                        && let Some(neg_ax) = ax.checked_neg()
+                        && let Some(expected_ab) = neg_ax.checked_mul(vub.factor)
+                        && let Some(expected_lo) = ax.checked_mul(vub.offset)
+                        && ab == expected_ab
+                        && i128::from(lo) == expected_lo
+                        && let Some(neg_offset) = vub.offset.checked_neg()
+                        && let Ok(div_i64) = i64::try_from(neg_ax)
+                        && let Ok(val_i64) = i64::try_from(neg_offset)
+                    {
+                        self.premises.insert(
+                            key,
+                            (
+                                vec![(
+                                    cut::RowPremise::problem(
+                                        cid,
+                                        domain::Side::Lower,
+                                        div_i64,
+                                        val_i64,
+                                    ),
+                                    1,
+                                )],
+                                prob_val,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        Some(())
+    }
+
+    /// Seeds binary-to-bound VUB/VLB entries and column-premise metadata from
+    /// [`structure::ImplicationTable`] under `meter`.
+    pub fn seed_implications(
+        &mut self,
+        model: ModelContext<'_>,
+        col_sides: &[exact::BoundSides],
+        scope: SeparationScope<'_>,
+        meter: DerivedWorkMeter<'_>,
+    ) -> Option<u64> {
+        let problem = model.problem;
+        let st = model.structure;
+        let mut ops = 0_u64;
+        type ValidityOrdKey = (u8, u32, validity::Region);
+
+        fn validity_ord_key(v: validity::Validity) -> ValidityOrdKey {
+            let (kind, level) = match v.reach() {
+                validity::Reach::AllLevels => (0, 0),
+                validity::Reach::Level(id) => (1, id.get()),
+                validity::Reach::After(id) => (2, id.get()),
+            };
+
+            (kind, level, v.region())
+        }
+
+        let mut seen_vub: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
+            iter_all_vubs(problem, &self.table)
+                .map(|e| {
+                    (
+                        (e.variable, e.binary, e.factor, e.offset),
+                        validity_ord_key(e.validity),
+                    )
+                })
+                .collect();
+        let mut seen_vlb: BTreeSet<(DerivedVubKey, ValidityOrdKey)> =
+            iter_all_vubs(problem, &self.vlb_table)
+                .map(|e| {
+                    (
+                        (e.variable, e.binary, e.factor, e.offset),
+                        validity_ord_key(e.validity),
+                    )
+                })
+                .collect();
+
+        for (idx, edge) in st.implications.edges().iter().enumerate() {
+            if clock::CancelToken::any_cancelled(meter.cancel) {
+                return None;
+            }
+            if *meter.work >= meter.budget {
+                break;
+            }
+            ops = ops.saturating_add(1);
+            if idx.is_multiple_of(4) {
+                *meter.work = meter.work.saturating_add(1);
+            }
+            if !structure::is_valid_at(edge.validity, scope.level, scope.lineage) {
+                continue;
+            }
+            let Some((trig_col, trig_on_one)) = edge_implied_binary_trigger(edge) else {
+                continue;
+            };
+            if !is_binary_column(problem, col_sides, trig_col) {
+                continue;
+            }
+            let var = edge.implied.column;
+            if var == trig_col {
+                continue;
+            }
+            let Some(sides) = col_sides.get(var.slot()) else {
+                continue;
+            };
+            let Some(mut joined) = join_validity(edge.validity, scope.validity, scope.lineage)
+            else {
+                continue;
+            };
+            if !is_global_binary_column(problem, trig_col) {
+                let Some(local_joined) = join_validity(joined, scope.validity, scope.lineage)
+                else {
+                    continue;
+                };
+                joined = local_joined;
+            }
+            match edge.implied.side {
+                domain::Side::Upper => {
+                    let Some(glob_u) = sides.exact_upper() else {
+                        continue;
+                    };
+                    if edge.implied.value >= glob_u {
+                        continue;
+                    }
+                    if !column_bound_is_global(problem, var, domain::Side::Upper, glob_u) {
+                        let Some(local_joined) =
+                            join_validity(joined, scope.validity, scope.lineage)
+                        else {
+                            continue;
+                        };
+                        joined = local_joined;
+                    }
+                    let u_imp = i128::from(edge.implied.value);
+                    let u_glob = i128::from(glob_u);
+                    let Some((factor, offset)) = (if trig_on_one {
+                        u_imp.checked_sub(u_glob).map(|f| (f, u_glob))
+                    } else {
+                        u_glob.checked_sub(u_imp).map(|f| (f, u_imp))
+                    }) else {
+                        continue;
+                    };
+                    if factor == 0 {
+                        continue;
+                    }
+                    let key = (var, trig_col, factor, offset);
+                    if seen_vub.insert((key, validity_ord_key(joined))) {
+                        self.table.insert(structure::VubEntry {
+                            variable: var,
+                            binary: trig_col,
+                            factor,
+                            offset,
+                            validity: joined,
+                        });
+                    }
+                    self.imp_premises.entry(key).or_insert((
+                        cut::ColumnPremise::new(var, domain::Side::Upper, glob_u),
+                        edge.validity,
+                    ));
+                }
+                domain::Side::Lower => {
+                    let Some(glob_l) = sides.exact_lower() else {
+                        continue;
+                    };
+                    if edge.implied.value <= glob_l {
+                        continue;
+                    }
+                    if !column_bound_is_global(problem, var, domain::Side::Lower, glob_l) {
+                        let Some(local_joined) =
+                            join_validity(joined, scope.validity, scope.lineage)
+                        else {
+                            continue;
+                        };
+                        joined = local_joined;
+                    }
+                    let l_imp = i128::from(edge.implied.value);
+                    let l_glob = i128::from(glob_l);
+                    let Some((factor, offset)) = (if trig_on_one {
+                        l_imp.checked_sub(l_glob).map(|f| (f, l_glob))
+                    } else {
+                        l_glob.checked_sub(l_imp).map(|f| (f, l_imp))
+                    }) else {
+                        continue;
+                    };
+                    if factor == 0 {
+                        continue;
+                    }
+                    let key = (var, trig_col, factor, offset);
+                    if seen_vlb.insert((key, validity_ord_key(joined))) {
+                        self.vlb_table.insert(structure::VubEntry {
+                            variable: var,
+                            binary: trig_col,
+                            factor,
+                            offset,
+                            validity: joined,
+                        });
+                    }
+                }
+            }
+        }
+
+        Some(ops.div_ceil(4))
+    }
+
+    /// Returns `true` when either the VUB or VLB derived table contains at least one entry.
+    #[must_use]
+    pub fn has_any(&self, problem: &problem::Problem) -> bool {
+        iter_all_vubs(problem, &self.table).next().is_some()
+            || iter_all_vubs(problem, &self.vlb_table).next().is_some()
     }
 
     fn lookup(
@@ -744,6 +1333,24 @@ impl DerivedVubIndex {
             .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
             .map(|(rows, val)| (rows.as_slice(), *val))
     }
+
+    fn lookup_vlb(
+        &self,
+        vlb: structure::VubEntry,
+    ) -> Option<(&[(cut::RowPremise, i128)], validity::Validity)> {
+        self.vlb_premises
+            .get(&(vlb.variable, vlb.binary, vlb.factor, vlb.offset))
+            .map(|(rows, val)| (rows.as_slice(), *val))
+    }
+
+    fn lookup_implication(
+        &self,
+        vub: structure::VubEntry,
+    ) -> Option<(cut::ColumnPremise, validity::Validity)> {
+        self.imp_premises
+            .get(&(vub.variable, vub.binary, vub.factor, vub.offset))
+            .copied()
+    }
 }
 
 /// Searches `bases` for an exact single-row support inequality proving `x <= factor * b + offset`.
@@ -753,8 +1360,8 @@ pub fn find_vub_row_premise(
     bases: &[BaseInequality],
     vub: structure::VubEntry,
 ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
-    if let Some(found) = env.derived_vub_premise(vub) {
-        return Some(found);
+    if let Some(derived) = env.derived_vubs {
+        return derived.lookup(vub).map(|(rows, val)| (rows.to_vec(), val));
     }
     for base in bases {
         if base.derivation.len() != 2 {
@@ -808,8 +1415,10 @@ pub fn find_vub_row_premise(
         };
         if ax > 0
             && let (_, Some(hi)) = lin.range().bounds()
-            && ab == ax.saturating_mul(vub.factor).saturating_neg()
-            && i128::from(hi) == ax.saturating_mul(vub.offset)
+            && let Some(expected_ab) = ax.checked_mul(vub.factor).and_then(i128::checked_neg)
+            && let Some(expected_hi) = ax.checked_mul(vub.offset)
+            && ab == expected_ab
+            && i128::from(hi) == expected_hi
             && let Ok(div_i64) = i64::try_from(ax)
             && let Ok(val_i64) = i64::try_from(vub.offset)
         {
@@ -820,6 +1429,69 @@ pub fn find_vub_row_premise(
                 )],
                 env.model.problem.validity(),
             ));
+        }
+        if ax < 0
+            && let (Some(lo), _) = lin.range().bounds()
+            && let Some(neg_ax) = ax.checked_neg()
+            && let Some(expected_ab) = neg_ax.checked_mul(vub.factor)
+            && let Some(expected_lo) = ax.checked_mul(vub.offset)
+            && ab == expected_ab
+            && i128::from(lo) == expected_lo
+            && let Some(neg_offset) = vub.offset.checked_neg()
+            && let Ok(div_i64) = i64::try_from(neg_ax)
+            && let Ok(val_i64) = i64::try_from(neg_offset)
+        {
+            return Some((
+                vec![(
+                    cut::RowPremise::problem(cid, domain::Side::Lower, div_i64, val_i64),
+                    1,
+                )],
+                env.model.problem.validity(),
+            ));
+        }
+    }
+
+    None
+}
+
+fn ceil_div_i128(num: i128, den: i128) -> Option<i128> {
+    if den <= 0 {
+        return None;
+    }
+    let q = num.div_euclid(den);
+    let r = num.rem_euclid(den);
+    if r == 0 { Some(q) } else { q.checked_add(1) }
+}
+
+fn scale_vub_rows_ceil(
+    rows: &[(cut::RowPremise, i128)],
+    divisor: i128,
+) -> Option<Vec<(cut::RowPremise, i128)>> {
+    if divisor <= 0 {
+        return None;
+    }
+    if divisor == 1 {
+        return Some(rows.to_vec());
+    }
+    if let [
+        (
+            cut::RowPremise::Problem {
+                constraint,
+                side,
+                divisor: 1,
+                value,
+            },
+            1,
+        ),
+    ] = rows
+    {
+        let rhs128 = i128::from(*value);
+        let scaled = ceil_div_i128(rhs128, divisor)?;
+        if let (Ok(div_i64), Ok(val_i64)) = (i64::try_from(divisor), i64::try_from(scaled)) {
+            return Some(vec![(
+                cut::RowPremise::problem(*constraint, *side, div_i64, val_i64),
+                1,
+            )]);
         }
     }
 
@@ -866,35 +1538,187 @@ pub fn scale_vub_rows(
 }
 
 /// Converts [`exact::Derivation`] into [`cut::Cut`] using `env`'s relaxation bounds and fallback
-/// coercion when exact integer ranges fit cleanly.
+/// VUB/VLB substitution when exact remainder absorption is required.
 #[must_use]
 pub fn finalize_cut_with_fallback(
     deriv: &exact::Derivation,
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
-    _bases: &[BaseInequality],
+    bases: &[BaseInequality],
     proof: cut::CutProof,
 ) -> Option<cut::Cut> {
-    deriv.into_cut(slot, env.model.problem, env.relaxation.col_sides, proof)
+    deriv.build_cut_with_fallback(
+        slot,
+        exact::FallbackContext {
+            problem: env.model.problem,
+            bound_sides: env.relaxation.col_sides,
+            lineage: env.scope.lineage,
+            certified: env.certified,
+        },
+        proof,
+        |col, side| lookup_remainder_sub(env, bases, col, side),
+    )
 }
 
-/// Converts [`exact::Derivation`] into [`cut::Cut`] bounded by `max_dynamism`.
+/// Converts [`exact::Derivation`] into [`cut::Cut`] bounded by `max_dynamism`, using exact VUB/VLB
+/// remainder substitution for unbounded columns when needed.
 #[must_use]
 pub fn finalize_cut_bounded_dynamism_with_fallback(
     deriv: &exact::Derivation,
     slot: cut::SeparatorSlot,
     env: &SeparationEnv<'_>,
-    _bases: &[BaseInequality],
+    bases: &[BaseInequality],
     proof: cut::CutProof,
     max_dynamism: u128,
 ) -> Option<cut::Cut> {
-    deriv.into_cut_bounded_dynamism(
+    deriv.build_cut_bounded_dynamism_with_fallback(
         slot,
-        env.model.problem,
-        env.relaxation.col_sides,
+        exact::FallbackContext {
+            problem: env.model.problem,
+            bound_sides: env.relaxation.col_sides,
+            lineage: env.scope.lineage,
+            certified: env.certified,
+        },
         proof,
         max_dynamism,
+        |col, side| lookup_remainder_sub(env, bases, col, side),
     )
+}
+
+pub(crate) fn lookup_remainder_sub(
+    env: &SeparationEnv<'_>,
+    bases: &[BaseInequality],
+    col: column::Id,
+    side: domain::Side,
+) -> Option<exact::RemainderSub> {
+    if side == domain::Side::Upper {
+        for &vub in env.vubs().entries_of(col) {
+            if vub.factor == 0
+                || !structure::is_valid_at(vub.validity, env.scope.level, env.scope.lineage)
+                || !is_binary_column(env.model.problem, env.relaxation.col_sides, vub.binary)
+            {
+                continue;
+            }
+            let Some((rows, row_val)) = find_vub_row_premise(env, bases, vub) else {
+                continue;
+            };
+            let Some(val) = join_validity(vub.validity, row_val, env.scope.lineage) else {
+                continue;
+            };
+            let mut col_premises = Vec::new();
+            push_local_binary_premises(
+                env.model.problem,
+                vub.binary,
+                vub.factor < 0,
+                vub.factor.abs(),
+                &mut col_premises,
+            );
+            return Some(exact::RemainderSub {
+                side: domain::Side::Upper,
+                binary: vub.binary,
+                factor: vub.factor,
+                offset: vub.offset,
+                row_premises: rows,
+                col_premises,
+                validity: val,
+            });
+        }
+    } else if let Some(vlbs) = env.vlbs() {
+        for &vlb in vlbs.entries_of(col) {
+            if vlb.factor == 0
+                || !structure::is_valid_at(vlb.validity, env.scope.level, env.scope.lineage)
+                || !is_binary_column(env.model.problem, env.relaxation.col_sides, vlb.binary)
+            {
+                continue;
+            }
+            let Some((rows, row_val)) = env.derived_vlb_premise(vlb) else {
+                continue;
+            };
+            let Some(val) = join_validity(vlb.validity, row_val, env.scope.lineage) else {
+                continue;
+            };
+            let mut col_premises = Vec::new();
+            push_local_binary_premises(
+                env.model.problem,
+                vlb.binary,
+                vlb.factor < 0,
+                vlb.factor.abs(),
+                &mut col_premises,
+            );
+            return Some(exact::RemainderSub {
+                side: domain::Side::Lower,
+                binary: vlb.binary,
+                factor: vlb.factor,
+                offset: vlb.offset,
+                row_premises: rows,
+                col_premises,
+                validity: val,
+            });
+        }
+    }
+
+    for base in bases {
+        let mut iter = base.derivation.terms();
+        let (Some((c0, a0)), Some((c1, a1)), None) = (iter.next(), iter.next(), iter.next()) else {
+            continue;
+        };
+        let (a_var, bin, a_bin) = if c0 == col {
+            (a0, c1, a1)
+        } else if c1 == col {
+            (a1, c0, a0)
+        } else {
+            continue;
+        };
+        if !is_binary_column(env.model.problem, env.relaxation.col_sides, bin) {
+            continue;
+        }
+        let mut col_premises = Vec::new();
+        match (side, a_var) {
+            (domain::Side::Upper, 1) => {
+                // `col + a_bin * bin <= upper` => `col <= (-a_bin) * bin + upper`.
+                let factor = a_bin.checked_neg()?;
+                push_local_binary_premises(
+                    env.model.problem,
+                    bin,
+                    factor < 0,
+                    factor.abs(),
+                    &mut col_premises,
+                );
+                return Some(exact::RemainderSub {
+                    side: domain::Side::Upper,
+                    binary: bin,
+                    factor,
+                    offset: base.derivation.upper(),
+                    row_premises: base.rows.clone(),
+                    col_premises,
+                    validity: base.validity,
+                });
+            }
+            (domain::Side::Lower, -1) => {
+                // `-col + a_bin * bin <= upper` => `col >= a_bin * bin - upper`.
+                let offset = base.derivation.upper().checked_neg()?;
+                push_local_binary_premises(
+                    env.model.problem,
+                    bin,
+                    a_bin < 0,
+                    a_bin.abs(),
+                    &mut col_premises,
+                );
+                return Some(exact::RemainderSub {
+                    side: domain::Side::Lower,
+                    binary: bin,
+                    factor: a_bin,
+                    offset,
+                    row_premises: base.rows.clone(),
+                    col_premises,
+                    validity: base.validity,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    None
 }
 
 /// Re-exports [`cut::join_validity`] cleanly inside `separate` so downstream families share one
@@ -927,7 +1751,7 @@ pub type RowValidityMap = BTreeMap<row_origin::RowRef, validity::Validity>;
 
 #[cfg(test)]
 mod tests {
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, objective};
     use milp_core::{clock, domain};
 
     use crate::cuts::{exact, separate};
@@ -988,5 +1812,233 @@ mod tests {
 
         let (premises, _) = separate::find_vub_row_premise(&env, &[], *entry).expect("premise");
         assert_eq!(premises.len(), 1);
+    }
+
+    #[test]
+    fn tightest_vub_of_col_prefers_smallest_lp_slack_with_deterministic_ties() {
+        let mut table = structure::VubTable::new();
+        let x = column::Id::new(0);
+        let y_loose = column::Id::new(1);
+        let y_tight = column::Id::new(2);
+        let y_tie = column::Id::new(3);
+        let global = structure::global_validity();
+
+        table.insert(structure::VubEntry {
+            variable: x,
+            binary: y_loose,
+            factor: 100,
+            offset: 0,
+            validity: global,
+        });
+        table.insert(structure::VubEntry {
+            variable: x,
+            binary: y_tight,
+            factor: -10,
+            offset: 10,
+            validity: global,
+        });
+        table.insert(structure::VubEntry {
+            variable: x,
+            binary: y_tie,
+            factor: 10,
+            offset: 0,
+            validity: global,
+        });
+
+        // At x = 6, y_loose = 0.5 (slack 44), y_tight = 0.4 (slack 0), y_tie = 0.6 (slack 0):
+        // y_tight comes before y_tie by canonical binary column Id (2 < 3).
+        let point = [6.0, 0.5, 0.4, 0.6];
+        let picked =
+            separate::tightest_vub_of_col(&table, x, &point, objective::LevelId::new(0), None)
+                .expect("tightest VUB");
+        assert_eq!(picked.binary, y_tight);
+        assert_eq!(picked.factor, -10);
+    }
+
+    #[test]
+    fn derived_vub_index_handles_binary_binary_non_divisible_vlb_and_structure_merge() {
+        let mut b = builder::Builder::new();
+        let y0 = b.add_binary().expect("y0");
+        let y1 = b.add_binary().expect("y1");
+        let x = b.add_continuous(0, 100).expect("x");
+        // Binary-binary VUB/VLB: y0 - y1 <= 0  =>  y0 <= y1 and y1 >= y0.
+        b.add_linear_domain(
+            vec![(y0, 1), (y1, -1)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("bin_bin");
+        // Non-divisible VUB: 2*x - 3*y0 <= 5  =>  x <= 1*y0 + 3 (ceil(5/2)=3, ceil(8/2)=4).
+        b.add_linear_domain(
+            vec![(x, 2), (y0, -3)],
+            domain::Range::AtMost(5),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .expect("non_div_vub");
+        // Non-divisible VLB: -2*x + 3*y1 <= -1  =>  x >= 2*y1 + 0 (floor(1/2)=0, floor(4/2)=2).
+        b.add_linear_domain(
+            vec![(x, -2), (y1, 3)],
+            domain::Range::AtMost(-1),
+            constraint::Origin::Model(constraint::Tag::new(2)),
+        )
+        .expect("non_div_vlb");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+        let mut derived =
+            separate::DerivedVubIndex::from_bases(&prob, &col_sides, prob.validity(), None, &bases);
+
+        let mut st = structure::Structure::new();
+        st.vubs.insert(structure::VubEntry {
+            variable: x,
+            binary: y1,
+            factor: 10,
+            offset: 0,
+            validity: prob.validity(),
+        });
+        // Also insert an existing derived entry to confirm merge deduplicates cleanly.
+        st.vubs.insert(structure::VubEntry {
+            variable: y0,
+            binary: y1,
+            factor: 1,
+            offset: 0,
+            validity: prob.validity(),
+        });
+        derived.merge_vub_table(&prob, &st.vubs);
+
+        assert_eq!(derived.table.entries_of(y0).len(), 1);
+        assert_eq!(derived.table.entries_of(x).len(), 2);
+        assert!(
+            derived
+                .table
+                .entries_of(x)
+                .iter()
+                .any(|e| e.binary == y0 && e.factor == 1 && e.offset == 3)
+        );
+        assert_eq!(derived.vlb_table.entries_of(y1).len(), 1);
+        assert_eq!(derived.vlb_table.entries_of(x).len(), 1);
+        assert!(
+            derived
+                .vlb_table
+                .entries_of(x)
+                .iter()
+                .any(|e| e.binary == y1 && e.factor == 2 && e.offset == 0)
+        );
+
+        let point = [0.5_f64, 0.5_f64, 1.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        )
+        .with_derived_vubs(&derived);
+        let vub_x = derived
+            .table
+            .entries_of(x)
+            .iter()
+            .find(|e| e.binary == y0)
+            .copied()
+            .expect("vub_x");
+        assert!(separate::find_vub_row_premise(&env, &bases, vub_x).is_some());
+        let vlb_x = *derived.vlb_table.entries_of(x).first().expect("vlb_x");
+        assert!(env.derived_vlb_premise(vlb_x).is_some());
+    }
+
+    #[test]
+    fn find_vub_row_premise_handles_negative_ax_lower_bound_and_remainder_sub() {
+        let mut b = builder::Builder::new();
+        let bin = b.add_binary().expect("bin");
+        let x_free = b
+            .add_column(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Free,
+                    column::Integrality::Continuous,
+                )
+                .expect("x_free"),
+            )
+            .expect("x_free_col");
+        // `-2 * x_free + 10 * bin >= -20`  =>  `x_free <= 5 * bin + 10` (Lower bound row with ax < 0).
+        let r0 = b
+            .add_linear_domain(
+                vec![(x_free, -2), (bin, 10)],
+                domain::Range::AtLeast(-20),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .expect("r0");
+        b.add_level(
+            objective::Sense::Minimize,
+            [(bin, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let mut st = structure::Structure::new();
+        let vub_entry = structure::VubEntry {
+            variable: x_free,
+            binary: bin,
+            factor: 5,
+            offset: 10,
+            validity: prob.validity(),
+        };
+        st.vubs.insert(vub_entry);
+        let col_sides = exact::read_col_bound_sides(&prob);
+        let row_sides = exact::read_row_bound_sides(&prob);
+        let point = [0.5_f64, 1.0_f64];
+        let env = separate::SeparationEnv::new(
+            separate::ModelContext::new(&prob, &st),
+            separate::RelaxationState::new(&col_sides, &row_sides, &point),
+            separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+        );
+
+        let (premises, _) = separate::find_vub_row_premise(&env, &[], vub_entry)
+            .expect("negative ax lower premise");
+        assert_eq!(
+            premises,
+            vec![(
+                crate::cuts::cut::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
+                1
+            )]
+        );
+
+        let sub = separate::lookup_remainder_sub(&env, &[], x_free, domain::Side::Upper)
+            .expect("remainder sub");
+        assert_eq!(sub.binary, bin);
+        assert_eq!(sub.factor, 5);
+        assert_eq!(sub.offset, 10);
+
+        let proof = crate::cuts::cut::CutProof::combined(
+            prob.validity(),
+            crate::cuts::cut::CombinedProof::new(
+                vec![(
+                    crate::cuts::cut::RowPremise::problem(r0, domain::Side::Lower, 2, -10),
+                    1,
+                )],
+                Vec::new(),
+                1,
+                crate::cuts::cut::RoundMode::Exact,
+            ),
+        );
+        let deriv =
+            exact::Derivation::new(vec![(x_free, 1), (bin, 1_000_000)], 1_000_000).expect("deriv");
+        let cut = separate::finalize_cut_bounded_dynamism_with_fallback(
+            &deriv,
+            crate::cuts::cut::SeparatorSlot::Mir,
+            &env,
+            &[],
+            proof,
+            16,
+        )
+        .expect("fallback substitution succeeds on unbounded column");
+        assert!(cut.dynamism().is_some_and(|d| d <= 16));
     }
 }

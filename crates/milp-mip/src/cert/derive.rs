@@ -304,6 +304,7 @@ pub fn derive_cut_with<S: basis::ProofSink, B: basis::BoundTable<S::Ref>>(
             floor,
             arms,
         } => derive_cut::derive_split_cut(basis, active, None, disjunction, *floor, arms, sink),
+        cut::ViprDerivationKind::Relaxed => Err(cert::ViprError::UnsupportedCutProof(None)),
     }
 }
 

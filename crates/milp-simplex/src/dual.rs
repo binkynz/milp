@@ -73,7 +73,7 @@ pub(crate) struct Dual {
     session: session::Session,
     telemetry: iteration::Telemetry,
     clocked_touched: counter::Touched,
-    clocked_diagnostics: counter_diag::Diagnostics,
+    clocked_work: counter::ClockWorkDeltas,
     #[cfg(test)]
     pivot_trip: PivotTrip,
 }
@@ -109,7 +109,7 @@ impl Dual {
                 retried: counter_diag::Retried::default(),
             },
             clocked_touched: counter::Touched::default(),
-            clocked_diagnostics: counter_diag::Diagnostics::default(),
+            clocked_work: counter::ClockWorkDeltas::default(),
             #[cfg(test)]
             pivot_trip: PivotTrip::default(),
         }
@@ -409,6 +409,15 @@ impl Dual {
         Ok(())
     }
 
+    fn take_clock_work_deltas(&mut self) -> counter::ClockWorkDeltas {
+        let mut deltas = self.basis.take_clock_work_deltas();
+        deltas.chuzc = self.step.ratio.take_clock_work_deltas();
+        let (primal_update, dual_update) = self.telemetry.trace.take_clock_work_deltas();
+        deltas.primal_update = primal_update;
+        deltas.dual_update = dual_update;
+        deltas
+    }
+
     fn drain_cycle_diagnostics(&mut self) -> counter_diag::Diagnostics {
         let mut diagnostics = counter_diag::Diagnostics::default();
         self.basis.drain_into(&mut diagnostics);
@@ -422,10 +431,9 @@ impl Dual {
 
     pub(crate) fn flush_touched_to_clock(&mut self, clock: &mut clock::DetClock) {
         let raw = self.basis.take_touched();
-        let diag = self.drain_cycle_diagnostics();
-        let diag_touched = counter::Touched::diagnosed(&diag);
+        let deltas = self.take_clock_work_deltas();
         self.clocked_touched.absorb(raw);
-        self.clocked_diagnostics.absorb(&diag);
+        self.clocked_work.absorb(deltas);
 
         let engine_ops = raw
             .solves()
@@ -436,17 +444,14 @@ impl Dual {
             clock.record(clock::CounterFamily::Engine, engine_ops);
         }
 
-        let factor_ops = diag_touched
-            .linear
-            .factor
-            .saturating_add(diag_touched.passes.eliminated)
-            .saturating_add(diag_touched.passes.replaced);
+        let factor_ops = deltas.factor_ops();
         if factor_ops > 0 {
             clock.record(clock::CounterFamily::Factorisation, factor_ops);
         }
 
-        if diag_touched.linear.update > 0 {
-            clock.record(clock::CounterFamily::Update, diag_touched.linear.update);
+        let update_ops = deltas.update_ops();
+        if update_ops > 0 {
+            clock.record(clock::CounterFamily::Update, update_ops);
         }
     }
 
@@ -458,8 +463,9 @@ impl Dual {
 
     // What the solves measured since the last call; the path digest runs on.
     pub(crate) fn take_diagnostics(&mut self) -> counter_diag::Diagnostics {
-        let mut diagnostics = std::mem::take(&mut self.clocked_diagnostics);
-        diagnostics.absorb(&self.drain_cycle_diagnostics());
+        let work = std::mem::take(&mut self.clocked_work);
+        let mut diagnostics = self.drain_cycle_diagnostics();
+        work.apply_to_diagnostics(&mut diagnostics);
         diagnostics.retried = self.telemetry.retried;
         self.telemetry.retried = counter_diag::Retried::default();
         diagnostics
@@ -1656,6 +1662,13 @@ pub(crate) mod trace {
             }
             self.reference = Some(reference + gain);
             Ok(())
+        }
+
+        pub(crate) fn take_clock_work_deltas(&mut self) -> (u64, u64) {
+            (
+                std::mem::take(&mut self.primal_update),
+                std::mem::take(&mut self.dual_update),
+            )
         }
 
         // The path digest runs on; the counts start again.

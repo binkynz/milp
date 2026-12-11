@@ -4,7 +4,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use num_traits::ToPrimitive as _;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp_core::problem::{self, column, constraint, objective, value};
 use milp_core::space::{self, lazy};
@@ -246,19 +248,14 @@ impl CandidateEvaluator {
             .and_then(|rv| compute_reduced_objective(prob, req.ctx.objective.active_slot, rv))
             .unwrap_or_else(|| active_orig_val.clone());
 
-        let Some(cand_rank) = build_original_rank(orig_prob, &orig_rationals, &orig_levels) else {
-            return rejected(
-                RejectionReason::PostsolveFailed,
-                Vec::new(),
-                completion_used,
-                lazy_verdict.spent_units,
-            );
-        };
+        let cand_tie = build_exact_tie_sums(orig_prob, &orig_rationals);
+        let cand_rank = build_original_rank(&orig_levels, &cand_tie);
 
         let dominated = if let Some(inc_rank) = req.incumbent_rank {
+            let ord = compare_exact_rank(&orig_levels, &cand_tie, inc_rank);
             match req.cutoff_rule {
-                CutoffRule::AtMost => &cand_rank > inc_rank,
-                CutoffRule::StrictlyLess => &cand_rank >= inc_rank,
+                CutoffRule::AtMost => ord == std::cmp::Ordering::Greater,
+                CutoffRule::StrictlyLess => ord != std::cmp::Ordering::Less,
             }
         } else if let Some(inc_bound) = req.incumbent_bound {
             match req.cutoff_rule {
@@ -394,17 +391,10 @@ fn rationals_to_point(
     Some(space::Point::new(vals))
 }
 
-fn build_original_rank(
+fn build_exact_tie_sums(
     prob: &problem::Problem,
     orig_rationals: &[number::Rational],
-    orig_levels: &[number::Rational],
-) -> Option<space::Rank> {
-    let mut level_vals = Vec::with_capacity(orig_levels.len());
-    for lvl in orig_levels {
-        let val = rational_to_value(lvl)?;
-        level_vals.push(val);
-    }
-
+) -> Vec<BigRational> {
     let max_coord = prob
         .tie()
         .entries()
@@ -412,28 +402,111 @@ fn build_original_rank(
         .map(|e| e.coordinate().get())
         .max();
     let num_tie = max_coord.map_or(0, |m| usize::try_from(m).unwrap_or(0).saturating_add(1));
-    let mut tie_sums = vec![0_i128; num_tie];
+    let mut tie_sums = vec![BigRational::zero(); num_tie];
     for entry in prob.tie().entries() {
-        let coord_idx = usize::try_from(entry.coordinate().get()).ok()?;
-        let q = orig_rationals.get(entry.column().slot())?;
-        let val128 = q.as_i128()?;
-        let term = i128::from(entry.scale()).checked_mul(val128)?;
+        let Ok(coord_idx) = usize::try_from(entry.coordinate().get()) else {
+            continue;
+        };
+        let Some(q) = orig_rationals.get(entry.column().slot()) else {
+            continue;
+        };
+        let term = q.to_big_rational() * BigInt::from(entry.scale());
         if let Some(cell) = tie_sums.get_mut(coord_idx) {
-            *cell = cell.checked_add(term)?;
+            *cell += term;
         }
     }
-    let tie: Vec<i64> = tie_sums
-        .into_iter()
-        .map(|v| i64::try_from(v).ok())
-        .collect::<Option<Vec<_>>>()?;
 
-    Some(space::Rank::new(level_vals, tie))
+    tie_sums
+}
+
+fn compare_exact_rank(
+    cand_levels: &[number::Rational],
+    cand_tie: &[BigRational],
+    inc_rank: &space::Rank,
+) -> std::cmp::Ordering {
+    let inc_levels = inc_rank.levels();
+    let common_lvls = cand_levels.len().min(inc_levels.len());
+    for idx in 0..common_lvls {
+        if let (Some(cl), Some(il)) = (cand_levels.get(idx), inc_levels.get(idx)) {
+            let il_rat = number::Rational::new(il.numerator(), il.denominator())
+                .unwrap_or_else(|_| number::Rational::zero());
+            let ord = cl.cmp(&il_rat);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+    let len_ord = cand_levels.len().cmp(&inc_levels.len());
+    if len_ord != std::cmp::Ordering::Equal {
+        return len_ord;
+    }
+
+    let max_tie = cand_tie.len().max(inc_rank.tie().len());
+    for idx in 0..max_tie {
+        let c_val = cand_tie.get(idx).cloned().unwrap_or_else(BigRational::zero);
+        let i_val = inc_rank
+            .tie()
+            .get(idx)
+            .map_or_else(BigRational::zero, |&v| {
+                BigRational::from_integer(BigInt::from(v))
+            });
+        // Higher tie coordinates are better (`Rank::cmp` orders `other.tie.cmp(&self.tie)`).
+        let ord = i_val.cmp(&c_val);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+
+    std::cmp::Ordering::Equal
+}
+
+fn build_original_rank(orig_levels: &[number::Rational], tie_sums: &[BigRational]) -> space::Rank {
+    let level_vals: Vec<value::Value> = orig_levels.iter().map(rational_to_value_lossy).collect();
+    let tie: Vec<i64> = tie_sums
+        .iter()
+        .map(|v| {
+            v.round()
+                .to_integer()
+                .to_i64()
+                .unwrap_or_else(|| if v.is_negative() { i64::MIN } else { i64::MAX })
+        })
+        .collect();
+
+    space::Rank::new(level_vals, tie)
 }
 
 fn rational_to_value(q: &number::Rational) -> Option<value::Value> {
     let (n, d) = q.as_ratio_i128()?;
 
     value::Value::ratio(n, d)
+}
+
+fn rational_to_value_lossy(q: &number::Rational) -> value::Value {
+    if let Some(v) = rational_to_value(q) {
+        return v;
+    }
+    let br = q.to_big_rational();
+    let numer = br.numer();
+    let denom = br.denom();
+    let max_bits = numer.bits().max(denom.bits());
+    let shift = max_bits.saturating_sub(126);
+    let shifted_n = (numer >> shift).to_i128().unwrap_or_else(|| {
+        if numer.is_negative() {
+            i128::MIN + 1
+        } else {
+            i128::MAX
+        }
+    });
+    let shifted_d = (denom >> shift).to_i128().unwrap_or(1).max(1);
+
+    value::Value::ratio(shifted_n, shifted_d).unwrap_or_else(|| {
+        let fallback = if numer.is_negative() {
+            i128::MIN + 1
+        } else {
+            i128::MAX
+        };
+        value::Value::ratio(fallback, 1).unwrap_or(value::Value::ZERO)
+    })
 }
 
 #[cfg(test)]
@@ -565,5 +638,66 @@ mod tests {
         let inc = res_ok.incumbent.unwrap();
         assert!(inc.exact_proven);
         assert_eq!(clk.spent_sub_ticks(), 0);
+    }
+
+    #[test]
+    fn large_denominator_rational_incumbent_is_accepted_without_i128_overflow_rejection() {
+        use num_bigint::BigInt;
+        use num_rational::BigRational;
+
+        use milp_core::problem::value;
+        use milp_exact::number;
+
+        let mut mb = builder::Builder::new();
+        let x = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+        // Denominator exceeds i128::MAX (2^130 + 1), while x = 1 + 1/(2^130 + 1) >= 1 is feasible.
+        let big_den: BigInt = (BigInt::from(1_u8) << 130) + BigInt::from(1_u8);
+        let big_num = big_den.clone() + BigInt::from(1_u8);
+        let x_val = number::Rational::from_big(BigRational::new(big_num, big_den));
+        assert!(x_val.as_ratio_i128().is_none());
+
+        let inc_rank = space::Rank::new(vec![value::Value::ratio(2, 1).unwrap()], vec![]);
+        let inc_bound = number::Rational::from(2_i128);
+        let res = candidate::CandidateEvaluator::evaluate(
+            candidate::EvalRequest {
+                ctx: &ctx,
+                lp_policy: &lp_pol,
+                incumbent_bound: Some(&inc_bound),
+                incumbent_rank: Some(&inc_rank),
+                held_limits: &[],
+                cutoff_rule: candidate::CutoffRule::StrictlyLess,
+                source: lazy::Source::Node,
+            },
+            candidate::CandidatePoint::OriginalRational(vec![x_val.clone()]),
+            None,
+            &mut clk,
+        );
+
+        let inc = res
+            .incumbent
+            .expect("verified rational candidate with >i128 denominator must be accepted");
+        assert_eq!(inc.candidate.active_value, x_val);
+        assert_eq!(res.rejection, None);
     }
 }

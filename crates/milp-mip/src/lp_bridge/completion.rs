@@ -82,10 +82,46 @@ pub fn solve_exact_completion(
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
     let mut guard = clock.enter_dummy();
-    let res = solve_completion_inner(request, cancel, guard.clock_mut());
+    let res = solve_completion_inner(request, ClockAccounting::Dummy, cancel, guard.clock_mut());
     let _ = guard.finish();
 
     res
+}
+
+/// Computes an exact rational continuous completion given `request.fixed` while
+/// honestly charging reduced-LP construction, simplex pivots, and exact basis
+/// reconstruction onto `clock`, bounded by `work_cap` and `pivot_cap`.
+#[must_use]
+pub fn solve_exact_completion_metered(
+    request: &CompletionRequest<'_>,
+    work_cap: clock::QuantizedCap,
+    pivot_cap: u32,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> CompletionStatus {
+    let effective_work = request.policy.node_work_cap.as_cap().min(work_cap);
+    let mut frame = clock.push_frame(effective_work);
+    let res = solve_completion_inner(
+        request,
+        ClockAccounting::Metered {
+            work_cap: effective_work,
+            pivot_cap,
+        },
+        cancel,
+        frame.clock_mut(),
+    );
+    let _ = frame.finish();
+
+    res
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAccounting {
+    Dummy,
+    Metered {
+        work_cap: clock::QuantizedCap,
+        pivot_cap: u32,
+    },
 }
 
 struct ReducedRow {
@@ -95,11 +131,29 @@ struct ReducedRow {
 
 fn solve_completion_inner(
     request: &CompletionRequest<'_>,
+    accounting: ClockAccounting,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
+    let metered = !matches!(accounting, ClockAccounting::Dummy);
+    if clock::CancelToken::flag_cancelled(cancel) || (metered && clock.is_frame_expired()) {
+        return CompletionStatus::Undecided;
+    }
+
     let km = request.model;
     let num_cols = km.num_cols();
+    if metered {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                num_cols
+                    .saturating_add(request.fixed.len())
+                    .div_ceil(16)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
+    }
     let mut fixed_vals: Vec<Option<i64>> = vec![None; num_cols];
 
     for &(col, val) in request.fixed {
@@ -117,6 +171,12 @@ fn solve_completion_inner(
     let mut cont_cols: Vec<usize> = Vec::new();
     let mut col_to_cont: Vec<Option<usize>> = vec![None; num_cols];
     for (slot, (spec, &maybe_fixed)) in km.columns().iter().zip(fixed_vals.iter()).enumerate() {
+        if let (domain::Endpoint::Finite(lo), domain::Endpoint::Finite(hi)) =
+            (spec.lower, spec.upper)
+            && lo > hi
+        {
+            return CompletionStatus::Infeasible;
+        }
         match maybe_fixed {
             Some(v) => {
                 if let domain::Endpoint::Finite(lo) = spec.lower
@@ -148,71 +208,137 @@ fn solve_completion_inner(
                 number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
             })
             .collect::<Vec<_>>();
+        if metered {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
         return match verify::verify_exact_rational_candidate(km, &rats, clock) {
-            Ok(()) => CompletionStatus::OptimalExact { values: rats },
-            Err(_) => CompletionStatus::Infeasible,
+            Ok(()) if verify_indicators_and_cardinalities_exact(km, &rats) => {
+                CompletionStatus::OptimalExact { values: rats }
+            }
+            Ok(()) | Err(_) => CompletionStatus::Infeasible,
         };
     }
 
-    // Build reduced continuous simplex LP over unfixed columns.
+    // Build reduced continuous simplex LP over unfixed columns, including active indicator payloads.
     let mut reduced_rows: Vec<ReducedRow> = Vec::new();
+    let mut row_scan_ops = 0_usize;
     for (row_slot, row_spec) in km.linear_rows().iter().enumerate() {
-        let mut rhs_shift = 0_i128;
-        let mut r_terms = Vec::new();
-        for term in km.linear_terms(row_slot) {
-            match fixed_vals.get(term.column.slot()).copied().flatten() {
-                Some(fv) => {
-                    let Some(delta) = i128::from(term.coeff).checked_mul(i128::from(fv)) else {
-                        return CompletionStatus::Undecided;
-                    };
-                    let Some(next) = rhs_shift.checked_add(delta) else {
-                        return CompletionStatus::Undecided;
-                    };
-                    rhs_shift = next;
-                }
-                None => {
-                    if let Some(c_idx) = col_to_cont.get(term.column.slot()).copied().flatten() {
-                        r_terms.push((c_idx, term.coeff));
+        let terms = km.linear_terms(row_slot);
+        row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
+        match reduce_constraint_row(terms, row_spec.range, &fixed_vals, &col_to_cont) {
+            ReduceRowOutcome::Active(row) => reduced_rows.push(row),
+            ReduceRowOutcome::Trivial => {}
+            ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
+            ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+        }
+    }
+    for (ind_slot, ind) in km.indicators().iter().enumerate() {
+        let lit_fixed = fixed_vals
+            .get(ind.literal.slot())
+            .copied()
+            .flatten()
+            .or_else(|| {
+                km.columns().get(ind.literal.slot()).and_then(|spec| {
+                    match (spec.lower.finite(), spec.upper.finite()) {
+                        (Some(lo), Some(hi)) if lo == hi => Some(lo),
+                        _ => None,
                     }
+                })
+            });
+        let Some(lit_v) = lit_fixed else {
+            continue;
+        };
+        let active = ind.active_on.matches_i64(lit_v);
+        match (ind.mode, active) {
+            (problem::constraint::IndicatorMode::If, true)
+            | (problem::constraint::IndicatorMode::Iff, true) => {
+                let terms = km.indicator_terms(ind_slot);
+                row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
+                match reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
+                    ReduceRowOutcome::Active(row) => reduced_rows.push(row),
+                    ReduceRowOutcome::Trivial => {}
+                    ReduceRowOutcome::Infeasible => return CompletionStatus::Infeasible,
+                    ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                }
+            }
+            (problem::constraint::IndicatorMode::Iff, false)
+            | (problem::constraint::IndicatorMode::OnlyIf, false) => {
+                let terms = km.indicator_terms(ind_slot);
+                row_scan_ops = row_scan_ops.saturating_add(terms.len().max(1));
+                // When every payload column is fixed, `!payload_holds` is decidable before
+                // spawning simplex; continuous-payload negations remain guarded by exact
+                // post-solve verification (`verify_indicators_and_cardinalities_exact`).
+                match reduce_constraint_row(terms, ind.range, &fixed_vals, &col_to_cont) {
+                    ReduceRowOutcome::Trivial => return CompletionStatus::Infeasible,
+                    ReduceRowOutcome::Infeasible | ReduceRowOutcome::Active(_) => {}
+                    ReduceRowOutcome::Undecided => return CompletionStatus::Undecided,
+                }
+            }
+            _ => {}
+        }
+    }
+    if metered {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(row_scan_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
+
+    // Fast FeasibilityOnly check before spawning a simplex session when continuous costs are zero.
+    let mut cont_costs = vec![0_i128; cont_cols.len()];
+    let mut cost_overflow = false;
+    for term in km.level_terms(request.objective_slot) {
+        if let Some(c_idx) = col_to_cont.get(term.column.slot()).copied().flatten()
+            && let Some(acc) = cont_costs.get_mut(c_idx)
+        {
+            match acc.checked_add(i128::from(term.coeff)) {
+                Some(next) => *acc = next,
+                None => {
+                    cost_overflow = true;
+                    break;
                 }
             }
         }
-
-        let (lo, hi) = row_spec.range.bounds();
-        let rem_lo = match lo {
-            Some(l) => match i128::from(l).checked_sub(rhs_shift) {
-                Some(v) => Some(v),
-                None => return CompletionStatus::Undecided,
-            },
-            None => None,
-        };
-        let rem_hi = match hi {
-            Some(h) => match i128::from(h).checked_sub(rhs_shift) {
-                Some(v) => Some(v),
-                None => return CompletionStatus::Undecided,
-            },
-            None => None,
-        };
-        if r_terms.is_empty() {
-            if let Some(l) = rem_lo
-                && l > 0
-            {
-                return CompletionStatus::Infeasible;
+    }
+    if !cost_overflow && cont_costs.iter().all(|&c| c == 0) {
+        let zero_cand = zero_continuous_candidate(km, &cont_cols);
+        if reduced_rows_satisfied_by_i64(&reduced_rows, &zero_cand) {
+            let mut full_values = Vec::with_capacity(num_cols);
+            for (slot, &mv) in fixed_vals.iter().enumerate() {
+                let val = match mv {
+                    Some(v) => v,
+                    None => col_to_cont
+                        .get(slot)
+                        .copied()
+                        .flatten()
+                        .and_then(|c_idx| zero_cand.get(c_idx).copied())
+                        .unwrap_or(0),
+                };
+                full_values.push(number::Rational::from_value(value::Value::from_i128(
+                    i128::from(val),
+                )));
             }
-            if let Some(h) = rem_hi
-                && h < 0
-            {
-                return CompletionStatus::Infeasible;
+            if metered {
+                clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+                );
             }
-            continue;
+            if verify::verify_exact_rational_candidate(km, &full_values, clock).is_ok()
+                && verify_indicators_and_cardinalities_exact(km, &full_values)
+            {
+                return CompletionStatus::OptimalExact {
+                    values: full_values,
+                };
+            }
         }
-        let Ok(range) = range_from_i128(rem_lo, rem_hi) else {
-            return CompletionStatus::Undecided;
-        };
-        reduced_rows.push(ReducedRow {
-            terms: r_terms,
-            range,
-        });
+    }
+
+    if metered && clock.is_frame_expired() {
+        return CompletionStatus::Undecided;
     }
 
     let mut sb = simplex_model::builder::Builder::new();
@@ -260,6 +386,7 @@ fn solve_completion_inner(
         return CompletionStatus::Undecided;
     };
 
+    let mut simplex_nnz = 0_usize;
     for row in &reduced_rows {
         let pairs = row
             .terms
@@ -271,58 +398,372 @@ fn solve_completion_inner(
         if terms.is_empty() {
             continue;
         }
+        simplex_nnz = simplex_nnz.saturating_add(row.terms.len());
         if ob.row(terms, row.range).is_err() {
+            return CompletionStatus::Undecided;
+        }
+    }
+    if metered {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                cont_cols
+                    .len()
+                    .saturating_add(simplex_nnz)
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
+        if clock.is_frame_expired() {
             return CompletionStatus::Undecided;
         }
     }
 
     let sm = Arc::new(ob.build());
-    let mut sess =
-        simplex_session::Session::new(Arc::clone(&sm), request.policy.to_simplex_policy());
+    let mut primary_pol = request.policy.to_simplex_policy();
+    primary_pol.crash = simplex_policy::Crash::Auto;
+    primary_pol.bound = simplex_policy::BoundEvaluationPolicy::SteeringOnly;
+
+    let (solve_pivots, solve_work) = match accounting {
+        ClockAccounting::Dummy => (
+            request.policy.max_node_pivots.get(),
+            request.policy.node_work_cap.as_cap(),
+        ),
+        ClockAccounting::Metered {
+            work_cap,
+            pivot_cap,
+        } => (
+            pivot_cap.min(request.policy.max_node_pivots.get()).max(1),
+            work_cap.min(request.policy.node_work_cap.as_cap()),
+        ),
+    };
+    let start_sub = clock.spent_sub_ticks();
+    let attempt_ctx = CompletionAttemptCtx {
+        km,
+        sm: &sm,
+        cont_cols: &cont_cols,
+        col_to_cont: &col_to_cont,
+        fixed_vals: &fixed_vals,
+        reduced_rows: &reduced_rows,
+        s_cols: &s_cols,
+        solve_pivots,
+        solve_work,
+        start_sub,
+        accounting,
+    };
+
+    let (first_status, retry) = run_completion_attempt(&attempt_ctx, primary_pol, cancel, clock);
+    if retry == RetryPolicy::RetryStrict
+        && !clock::CancelToken::flag_cancelled(cancel)
+        && !(metered && clock.is_frame_expired())
+    {
+        let mut strict_pol = primary_pol;
+        strict_pol.crash = simplex_policy::Crash::Off;
+        strict_pol.perturbation.mode = simplex_policy::Perturbation::Off;
+        strict_pol.numerical.feasibility.primal = 1.0e-12;
+        strict_pol.numerical.feasibility.dual = 1.0e-12;
+
+        let (second_status, _) = run_completion_attempt(&attempt_ctx, strict_pol, cancel, clock);
+        return second_status;
+    }
+
+    first_status
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    Done,
+    RetryStrict,
+}
+
+enum ReduceRowOutcome {
+    Active(ReducedRow),
+    Trivial,
+    Infeasible,
+    Undecided,
+}
+
+fn reduce_constraint_row(
+    terms: &[model::CsrTerm],
+    range: domain::Range,
+    fixed_vals: &[Option<i64>],
+    col_to_cont: &[Option<usize>],
+) -> ReduceRowOutcome {
+    let mut rhs_shift = 0_i128;
+    let mut r_terms = Vec::new();
+    for term in terms {
+        match fixed_vals.get(term.column.slot()).copied().flatten() {
+            Some(fv) => {
+                let Some(delta) = i128::from(term.coeff).checked_mul(i128::from(fv)) else {
+                    return ReduceRowOutcome::Undecided;
+                };
+                let Some(next) = rhs_shift.checked_add(delta) else {
+                    return ReduceRowOutcome::Undecided;
+                };
+                rhs_shift = next;
+            }
+            None => {
+                if let Some(c_idx) = col_to_cont.get(term.column.slot()).copied().flatten() {
+                    r_terms.push((c_idx, term.coeff));
+                }
+            }
+        }
+    }
+
+    let (lo, hi) = range.bounds();
+    let rem_lo = match lo {
+        Some(l) => match i128::from(l).checked_sub(rhs_shift) {
+            Some(v) => Some(v),
+            None => return ReduceRowOutcome::Undecided,
+        },
+        None => None,
+    };
+    let rem_hi = match hi {
+        Some(h) => match i128::from(h).checked_sub(rhs_shift) {
+            Some(v) => Some(v),
+            None => return ReduceRowOutcome::Undecided,
+        },
+        None => None,
+    };
+    if r_terms.is_empty() {
+        if let Some(l) = rem_lo
+            && l > 0
+        {
+            return ReduceRowOutcome::Infeasible;
+        }
+        if let Some(h) = rem_hi
+            && h < 0
+        {
+            return ReduceRowOutcome::Infeasible;
+        }
+        return ReduceRowOutcome::Trivial;
+    }
+    let Ok(reduced_range) = range_from_i128(rem_lo, rem_hi) else {
+        return ReduceRowOutcome::Undecided;
+    };
+
+    ReduceRowOutcome::Active(ReducedRow {
+        terms: r_terms,
+        range: reduced_range,
+    })
+}
+
+struct CompletionAttemptCtx<'a> {
+    km: &'a model::Model,
+    sm: &'a Arc<simplex_model::Model>,
+    cont_cols: &'a [usize],
+    col_to_cont: &'a [Option<usize>],
+    fixed_vals: &'a [Option<i64>],
+    reduced_rows: &'a [ReducedRow],
+    s_cols: &'a [simplex_model::column::Id],
+    solve_pivots: u32,
+    solve_work: clock::QuantizedCap,
+    start_sub: u64,
+    accounting: ClockAccounting,
+}
+
+fn run_completion_attempt(
+    ctx: &CompletionAttemptCtx<'_>,
+    simplex_pol: simplex_policy::SimplexPolicy,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> (CompletionStatus, RetryPolicy) {
+    let metered = !matches!(ctx.accounting, ClockAccounting::Dummy);
+    let mut sess = simplex_session::Session::new(Arc::clone(ctx.sm), simplex_pol);
     let sreq = solve::Request::new(
-        solve::Budget::new(solve::Pivots::new(request.policy.max_node_pivots.get()))
-            .with_work(request.policy.node_work_cap.as_cap()),
+        solve::Budget::new(solve::Pivots::new(ctx.solve_pivots)).with_work(ctx.solve_work),
     )
-    .with_bound(simplex_policy::BoundEvaluationPolicy::Direct);
+    .with_bound(simplex_policy::BoundEvaluationPolicy::SteeringOnly);
 
     let basis_snap = match sess.solve_with_clock(sreq, cancel, clock) {
         Ok(solve::Outcome::Optimal(_)) => sess.basis(simplex_session::basis::Weights::Drop),
-        Ok(solve::Outcome::Infeasible(_)) => return CompletionStatus::Infeasible,
+        Ok(solve::Outcome::Infeasible(_)) => {
+            return (CompletionStatus::Infeasible, RetryPolicy::Done);
+        }
+        Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Numerical(_)) => {
+            return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
+        }
         Ok(solve::Outcome::Cutoff(_) | solve::Outcome::Unsolved(_)) | Ok(_) | Err(_) => {
-            return CompletionStatus::Undecided;
+            return (CompletionStatus::Undecided, RetryPolicy::Done);
         }
     };
 
-    let Some(cont_rationals) =
-        reconstruct_basis_rationals(km, &cont_cols, &reduced_rows, &s_cols, &basis_snap, cancel)
-    else {
-        return CompletionStatus::Undecided;
+    let dixon_limit = match ctx.accounting {
+        ClockAccounting::Dummy => linear::Limit::Unlimited,
+        ClockAccounting::Metered { work_cap, .. } => {
+            if clock.is_frame_expired() {
+                return (CompletionStatus::Undecided, RetryPolicy::Done);
+            }
+            let elapsed_sub = clock.spent_sub_ticks().saturating_sub(ctx.start_sub);
+            let rem_sub = work_cap.sub_ticks().saturating_sub(elapsed_sub);
+            if rem_sub == 0 {
+                return (CompletionStatus::Undecided, RetryPolicy::Done);
+            }
+            let factor_rate =
+                u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
+            linear::Limit::Steps((rem_sub / factor_rate).max(1))
+        }
+    };
+    let Some(cont_rationals) = reconstruct_basis_rationals(
+        ctx,
+        &basis_snap,
+        dixon_limit,
+        cancel,
+        metered.then_some(clock),
+    ) else {
+        let retry = if clock::CancelToken::flag_cancelled(cancel) {
+            RetryPolicy::Done
+        } else {
+            RetryPolicy::RetryStrict
+        };
+        return (CompletionStatus::Undecided, retry);
     };
 
-    let mut full_values: Vec<number::Rational> = Vec::with_capacity(num_cols);
-    for (slot, &mv) in fixed_vals.iter().enumerate() {
+    let mut full_values: Vec<number::Rational> = Vec::with_capacity(ctx.km.num_cols());
+    for (slot, &mv) in ctx.fixed_vals.iter().enumerate() {
         match mv {
             Some(v) => full_values.push(number::Rational::from_value(value::Value::from_i128(
                 i128::from(v),
             ))),
             None => {
-                let Some(c_idx) = col_to_cont.get(slot).copied().flatten() else {
-                    return CompletionStatus::Undecided;
+                let Some(c_idx) = ctx.col_to_cont.get(slot).copied().flatten() else {
+                    return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
                 };
                 let Some(val) = cont_rationals.get(c_idx).cloned() else {
-                    return CompletionStatus::Undecided;
+                    return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
                 };
                 full_values.push(val);
             }
         }
     }
 
-    match verify::verify_exact_rational_candidate(km, &full_values, clock) {
-        Ok(()) => CompletionStatus::OptimalExact {
-            values: full_values,
-        },
-        Err(_) => CompletionStatus::Undecided,
+    if metered {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ctx.km.total_nnz().div_ceil(8).max(1)).unwrap_or(1),
+        );
     }
+    match verify::verify_exact_rational_candidate(ctx.km, &full_values, clock) {
+        Ok(()) if verify_indicators_and_cardinalities_exact(ctx.km, &full_values) => (
+            CompletionStatus::OptimalExact {
+                values: full_values,
+            },
+            RetryPolicy::Done,
+        ),
+        Ok(()) | Err(_) => (CompletionStatus::Undecided, RetryPolicy::RetryStrict),
+    }
+}
+
+fn verify_indicators_and_cardinalities_exact(
+    km: &model::Model,
+    values: &[number::Rational],
+) -> bool {
+    for (slot, ind) in km.indicators().iter().enumerate() {
+        let Some(lit_val) = values.get(ind.literal.slot()) else {
+            return false;
+        };
+        let active_target = ind.active_on.value();
+        let lit_active = lit_val.as_i128() == Some(i128::from(active_target));
+        let lit_inactive = lit_val.as_i128() == Some(i128::from(ind.active_on.other().value()));
+        if !lit_active && !lit_inactive {
+            return false;
+        }
+
+        let mut act = BigRational::zero();
+        for term in km.indicator_terms(slot) {
+            let Some(val) = values.get(term.column.slot()) else {
+                return false;
+            };
+            act += val.to_big_rational() * BigInt::from(term.coeff);
+        }
+        let (lo, hi) = ind.range.bounds();
+        let payload_holds = lo.is_none_or(|l| act >= BigRational::from_integer(BigInt::from(l)))
+            && hi.is_none_or(|u| act <= BigRational::from_integer(BigInt::from(u)));
+
+        let holds = match ind.mode {
+            problem::constraint::IndicatorMode::If => !lit_active || payload_holds,
+            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
+            problem::constraint::IndicatorMode::Iff => lit_active == payload_holds,
+            _ => false,
+        };
+        if !holds {
+            return false;
+        }
+    }
+
+    for (slot, card) in km.cardinalities().iter().enumerate() {
+        let mut ones: i128 = 0;
+        for col in km.cardinality_columns(slot) {
+            let Some(val) = values.get(col.slot()) else {
+                return false;
+            };
+            let Some(int_v) = val.as_i128() else {
+                return false;
+            };
+            if int_v != 0 && int_v != 1 {
+                return false;
+            }
+            ones = ones.saturating_add(int_v);
+        }
+        let rhs = i128::from(card.rhs);
+        let holds = match card.sense {
+            problem::constraint::CardinalitySense::AtMost => ones <= rhs,
+            problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
+            problem::constraint::CardinalitySense::Equal => ones == rhs,
+        };
+        if !holds {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn zero_continuous_candidate(km: &model::Model, cont_cols: &[usize]) -> Vec<i64> {
+    cont_cols
+        .iter()
+        .map(|&orig_slot| {
+            let Some(spec) = km.columns().get(orig_slot) else {
+                return 0;
+            };
+            match (spec.lower.finite(), spec.upper.finite()) {
+                (Some(lo), Some(hi)) => 0_i64.clamp(lo, hi.max(lo)),
+                (Some(lo), None) => 0_i64.max(lo),
+                (None, Some(hi)) => 0_i64.min(hi),
+                (None, None) => 0,
+            }
+        })
+        .collect()
+}
+
+fn reduced_rows_satisfied_by_i64(reduced_rows: &[ReducedRow], cont_vals: &[i64]) -> bool {
+    for row in reduced_rows {
+        let mut act = 0_i128;
+        for &(c_idx, coeff) in &row.terms {
+            let v = cont_vals.get(c_idx).copied().unwrap_or(0);
+            let Some(prod) = i128::from(coeff).checked_mul(i128::from(v)) else {
+                return false;
+            };
+            let Some(next) = act.checked_add(prod) else {
+                return false;
+            };
+            act = next;
+        }
+        let (lo, hi) = row.range.bounds();
+        if let Some(l) = lo
+            && act < i128::from(l)
+        {
+            return false;
+        }
+        if let Some(h) = hi
+            && act > i128::from(h)
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Result of synchronizing primary LP settlement against an optional already
@@ -410,13 +851,16 @@ pub fn settle_primary_or_adopt_aux(
 }
 
 fn reconstruct_basis_rationals(
-    km: &model::Model,
-    cont_cols: &[usize],
-    reduced_rows: &[ReducedRow],
-    s_cols: &[simplex_model::column::Id],
+    ctx: &CompletionAttemptCtx<'_>,
     basis_snap: &simplex_session::basis::Snapshot,
+    dixon_limit: linear::Limit,
     cancel: Option<&AtomicBool>,
+    clock: Option<&mut clock::DetClock>,
 ) -> Option<Vec<number::Rational>> {
+    let km = ctx.km;
+    let cont_cols = ctx.cont_cols;
+    let reduced_rows = ctx.reduced_rows;
+    let s_cols = ctx.s_cols;
     let mut fixed: Vec<Option<i64>> = Vec::with_capacity(cont_cols.len());
     let mut basic_slot: Vec<Option<usize>> = vec![None; cont_cols.len()];
     let mut basic_cols: Vec<usize> = Vec::new();
@@ -494,29 +938,50 @@ fn reconstruct_basis_rationals(
     }
 
     if basic_cols.is_empty() && eqs.is_empty() {
-        return Some(
-            fixed
-                .into_iter()
-                .map(|v| {
-                    number::Rational::from_value(value::Value::from_i128(i128::from(
-                        v.unwrap_or(0),
-                    )))
-                })
-                .collect(),
-        );
+        let vals = fixed
+            .into_iter()
+            .map(|v| {
+                number::Rational::from_value(value::Value::from_i128(i128::from(v.unwrap_or(0))))
+            })
+            .collect();
+        return Some(vals);
     }
 
     if eqs.len() < basic_cols.len() {
         return None;
     }
 
-    let solved = linear::solve_rational_scaled_with(
+    let eq_nnz: usize = eqs.iter().map(|(m, _)| m.len()).sum();
+    let base_ops = u64::try_from(basic_cols.len().saturating_add(eq_nnz))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let solved = match linear::solve_rational_scaled_with(
         eqs,
         linear::DixonPolicy::AlwaysFirst,
-        linear::Limit::Unlimited,
+        dixon_limit,
         cancel,
-    )?;
+    ) {
+        Some(res) => res,
+        None => {
+            if let Some(clk) = clock {
+                let fallback_ops = match dixon_limit {
+                    linear::Limit::Steps(cap) => base_ops.min(cap).max(1),
+                    linear::Limit::Unlimited | _ => base_ops,
+                };
+                clk.record(clock::CounterFamily::Factorisation, fallback_ops);
+            }
+            return None;
+        }
+    };
     let (numer_map, common_den) = solved.solution;
+    if let Some(clk) = clock {
+        let lift_steps = (common_den.bits() / 60).max(1);
+        let dixon_ops = lift_steps.saturating_mul(base_ops);
+        clk.record(
+            clock::CounterFamily::Factorisation,
+            solved.markowitz_ops.max(dixon_ops),
+        );
+    }
     if common_den.is_zero() {
         return None;
     }
@@ -626,7 +1091,7 @@ fn range_from_i128(lo: Option<i128>, hi: Option<i128>) -> Result<domain::Range, 
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, column, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, objective, scalar};
     use milp_exact::number;
 
     use crate::kernel::model;
@@ -738,5 +1203,348 @@ mod tests {
             }
             other => panic!("expected AdoptedAux (or immediate PrimaryOptimal), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn metered_completion_charges_clock_and_uses_feasibility_fast_path() {
+        let mut mb = builder::Builder::new();
+        let x_int = mb.add_binary().unwrap();
+        let z_cont = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x_int, 2), (z_cont, -1)],
+            domain::Range::AtMost(0),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        // Zero cost on z_cont -> FeasibilityOnly fast path when x_int=0 (z=0 is feasible).
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x_int, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob_zero_cost = mb.build().unwrap();
+        let km_zero = model::Model::from_problem(&prob_zero_cost).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fixed_zero = [(x_int, 0)];
+        let req_zero = completion::CompletionRequest::new(&km_zero, &fixed_zero, &lp_pol);
+        let status_zero = completion::solve_exact_completion_metered(
+            &req_zero,
+            clock::QuantizedCap::from_ticks(64),
+            1_024,
+            None,
+            &mut clk,
+        );
+        assert!(matches!(
+            status_zero,
+            completion::CompletionStatus::OptimalExact { .. }
+        ));
+        assert!(clk.spent_sub_ticks() > 0);
+        assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0);
+
+        // Now give continuous column nonzero cost so simplex LP completion runs and charges Engine/Factorisation.
+        let mut mb2 = builder::Builder::new();
+        let x2 = mb2.add_binary().unwrap();
+        let y2 = mb2
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb2.add_linear_domain(
+            vec![(x2, 1), (y2, 3)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb2.add_level(
+            objective::Sense::Minimize,
+            vec![(x2, 1), (y2, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob_priced = mb2.build().unwrap();
+        let km_priced = model::Model::from_problem(&prob_priced).unwrap();
+        let mut clk2 = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fixed_priced = [(x2, 1)];
+        let req_priced = completion::CompletionRequest::new(&km_priced, &fixed_priced, &lp_pol);
+        let status_priced = completion::solve_exact_completion_metered(
+            &req_priced,
+            clock::QuantizedCap::from_ticks(64),
+            1_024,
+            None,
+            &mut clk2,
+        );
+        let expected = number::Rational::new(2, 3).unwrap();
+        match status_priced {
+            completion::CompletionStatus::OptimalExact { values } => {
+                assert_eq!(values.get(1), Some(&expected));
+            }
+            other => panic!("expected OptimalExact, got {other:?}"),
+        }
+        assert!(clk2.spent_sub_ticks() > 0);
+        assert!(
+            clk2.family_count(clock::CounterFamily::Engine) > 0
+                || clk2.family_count(clock::CounterFamily::Factorisation) > 0
+        );
+    }
+
+    #[test]
+    fn feasibility_only_fast_path_falls_through_to_simplex_when_zero_point_is_infeasible() {
+        let mut mb = builder::Builder::new();
+        let x_int = mb.add_binary().unwrap();
+        let z_cont = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        // Zero-cost continuous variable must still solve via simplex when z=0 is infeasible (z >= 3).
+        mb.add_linear_domain(
+            vec![(x_int, 1), (z_cont, 2)],
+            domain::Range::AtLeast(6),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x_int, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fixed = [(x_int, 1)];
+        let req = completion::CompletionRequest::new(&km, &fixed, &lp_pol);
+        let status = completion::solve_exact_completion_metered(
+            &req,
+            clock::QuantizedCap::from_ticks(64),
+            1_024,
+            None,
+            &mut clk,
+        );
+        match status {
+            completion::CompletionStatus::OptimalExact { values } => {
+                // 2 * z_cont >= 5 => z_cont = 5/2.
+                assert_eq!(values.get(1), Some(&number::Rational::new(5, 2).unwrap()));
+            }
+            other => panic!("expected OptimalExact via simplex fallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn metered_completion_retains_optimal_when_solve_finishes_near_frame_limit() {
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(x, 1), (y, 3)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 1), (y, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        // Measure exact work needed to solve, then re-run with a tight frame that expires during
+        // upkeep/flush right as Optimal is reached.
+        let mut probe_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let fixed = [(x, 1)];
+        let req = completion::CompletionRequest::new(&km, &fixed, &lp_pol);
+        let probe_status = completion::solve_exact_completion_metered(
+            &req,
+            clock::QuantizedCap::from_ticks(64),
+            1_024,
+            None,
+            &mut probe_clk,
+        );
+        assert!(matches!(
+            probe_status,
+            completion::CompletionStatus::OptimalExact { .. }
+        ));
+        let tight_cap = clock::QuantizedCap::from_sub_ticks(probe_clk.spent_sub_ticks());
+        let mut tight_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut outer = tight_clk.push_frame(tight_cap);
+        let tight_status = completion::solve_exact_completion_metered(
+            &req,
+            tight_cap,
+            1_024,
+            None,
+            outer.clock_mut(),
+        );
+        let _ = outer.finish();
+        match tight_status {
+            completion::CompletionStatus::OptimalExact { values } => {
+                assert_eq!(values.get(1), Some(&number::Rational::new(2, 3).unwrap()));
+            }
+            other => panic!("expected OptimalExact with exact tight cap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completion_enforces_active_indicator_payloads_on_continuous_columns() {
+        let mut mb = builder::Builder::new();
+        let z_bin = mb.add_binary().unwrap();
+        let y = mb
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb.add_indicator(
+            z_bin,
+            constraint::ActiveOn::One,
+            constraint::IndicatorMode::If,
+            vec![(y, 1_i64)],
+            scalar::LinearRange::ge(5_i64),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(z_bin, 1), (y, 2)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        // Active indicator forces y >= 5 -> optimal completion is y = 5 (not y = 0).
+        let fixed_on = [(z_bin, 1)];
+        let req_on = completion::CompletionRequest::new(&km, &fixed_on, &lp_pol);
+        let mut clk_on =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        match completion::solve_exact_completion_metered(
+            &req_on,
+            clock::QuantizedCap::from_ticks(128),
+            1_024,
+            None,
+            &mut clk_on,
+        ) {
+            completion::CompletionStatus::OptimalExact { values } => {
+                assert_eq!(values.get(1), Some(&number::Rational::from(5_i64)));
+            }
+            other => panic!("expected OptimalExact y=5 when indicator active, got {other:?}"),
+        }
+
+        // Inactive indicator leaves y >= 0 -> optimal completion is y = 0.
+        let fixed_off = [(z_bin, 0)];
+        let req_off = completion::CompletionRequest::new(&km, &fixed_off, &lp_pol);
+        let mut clk_off =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        match completion::solve_exact_completion_metered(
+            &req_off,
+            clock::QuantizedCap::from_ticks(128),
+            1_024,
+            None,
+            &mut clk_off,
+        ) {
+            completion::CompletionStatus::OptimalExact { values } => {
+                assert_eq!(values.get(1), Some(&number::Rational::from(0_i64)));
+            }
+            other => panic!("expected OptimalExact y=0 when indicator inactive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completion_handles_inactive_iff_indicators_without_invalid_completions() {
+        // Inactive Iff with fixed payload that satisfies the range must report Infeasible.
+        let mut mb_fixed = builder::Builder::new();
+        let z_lit = mb_fixed.add_binary().unwrap();
+        let x_int = mb_fixed.add_binary().unwrap();
+        let y_cont = mb_fixed
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb_fixed
+            .add_indicator(
+                z_lit,
+                constraint::ActiveOn::One,
+                constraint::IndicatorMode::Iff,
+                vec![(x_int, 1_i64)],
+                scalar::LinearRange::le(0_i64),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        mb_fixed
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(y_cont, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let km_fixed = model::Model::from_problem(&mb_fixed.build().unwrap()).unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let fixed_bad = [(z_lit, 0), (x_int, 0)];
+        let req_bad = completion::CompletionRequest::new(&km_fixed, &fixed_bad, &lp_pol);
+        let mut clk_bad =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        assert_eq!(
+            completion::solve_exact_completion_metered(
+                &req_bad,
+                clock::QuantizedCap::from_ticks(64),
+                1_024,
+                None,
+                &mut clk_bad,
+            ),
+            completion::CompletionStatus::Infeasible
+        );
+
+        // Inactive Iff over continuous y >= 5 when LP minimizes y -> y = 0 violates y >= 5
+        // (satisfies !payload_holds), whereas y >= 5 when LP maximizes y -> Undecided, never invalid.
+        let mut mb_cont = builder::Builder::new();
+        let z_c = mb_cont.add_binary().unwrap();
+        let y_c = mb_cont
+            .add_column(column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap())
+            .unwrap();
+        mb_cont
+            .add_indicator(
+                z_c,
+                constraint::ActiveOn::One,
+                constraint::IndicatorMode::Iff,
+                vec![(y_c, 1_i64)],
+                scalar::LinearRange::ge(5_i64),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        mb_cont
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(y_c, -1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let km_cont = model::Model::from_problem(&mb_cont.build().unwrap()).unwrap();
+        let fixed_off = [(z_c, 0)];
+        let req_cont = completion::CompletionRequest::new(&km_cont, &fixed_off, &lp_pol);
+        let mut clk_cont =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let status = completion::solve_exact_completion_metered(
+            &req_cont,
+            clock::QuantizedCap::from_ticks(64),
+            1_024,
+            None,
+            &mut clk_cont,
+        );
+        assert!(
+            !matches!(status, completion::CompletionStatus::OptimalExact { .. }),
+            "inactive Iff must never return invalid OptimalExact when continuous payload holds: {status:?}"
+        );
     }
 }

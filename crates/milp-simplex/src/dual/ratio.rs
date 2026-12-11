@@ -78,6 +78,10 @@ impl Ratio {
         self.gain
     }
 
+    pub(crate) fn take_clock_work_deltas(&mut self) -> u64 {
+        std::mem::take(&mut self.tally.work)
+    }
+
     pub(crate) fn drain_into(&mut self, diagnostics: &mut counter_diag::Diagnostics) {
         self.tally.drain_into(diagnostics);
     }

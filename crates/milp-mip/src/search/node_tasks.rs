@@ -1,24 +1,76 @@
 //! Per-worker node batch execution, generation-stamped cut delta sync, clause delta sync,
 //! and metered tree heuristics.
 
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use milp_core::{check, clock, domain, space};
+use milp_core::problem::column;
+use milp_core::{check, clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
 use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
-use crate::cuts::{cut, pool, round};
+use crate::cuts::{cut, pool};
 use crate::heur::{self, dive, ledger, suite};
-use crate::kernel::{conflict, metrics};
+use crate::kernel::{conflict, metrics, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
 use crate::search::epoch;
 
-const MAX_LOCAL_NODES_WITH_INC: usize = 12;
-const MAX_LOCAL_NODES_PRE_INC: usize = 5;
+const PARALLEL_SLICE_MULTIPLIER: u64 = 16;
+
+/// Deepest/tightest solved fractional tree-node snapshot captured for downstream tree heuristics.
+#[derive(Clone, Debug)]
+pub(crate) struct FractionalNodeSnapshot {
+    pub(crate) depth: u32,
+    pub(crate) primals: Vec<f64>,
+    pub(crate) lower_bound: Option<number::Rational>,
+    pub(crate) local_boxes: Vec<trail::ColBox>,
+}
+
+/// Returns `true` when `(depth, lower_bound)` is strictly deeper (or strictly tighter at equal
+/// depth) than `current`.
+pub(crate) fn is_better_frac_snapshot_key(
+    depth: u32,
+    lower_bound: Option<&number::Rational>,
+    current: Option<&FractionalNodeSnapshot>,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if depth != cur.depth {
+        return depth > cur.depth;
+    }
+
+    match (lower_bound, &cur.lower_bound) {
+        (Some(c_lb), Some(cur_lb)) => c_lb > cur_lb,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `cand` is strictly deeper (or strictly tighter at equal depth) than `current`.
+pub(crate) fn is_better_frac_snapshot(
+    cand: &FractionalNodeSnapshot,
+    current: Option<&FractionalNodeSnapshot>,
+) -> bool {
+    is_better_frac_snapshot_key(cand.depth, cand.lower_bound.as_ref(), current)
+}
+
+/// Returns [`candidate::CutoffRule::AtMost`] when earlier lexicographic levels follow.
+pub(crate) fn cutoff_rule_for_ctx(ctx: &state::LevelContext) -> candidate::CutoffRule {
+    if ctx.objective.position == problem::objective::Position::Earlier
+        || ctx.objective.active_slot.saturating_add(1)
+            < ctx.problems.problem.objectives().levels().count()
+    {
+        candidate::CutoffRule::AtMost
+    } else {
+        candidate::CutoffRule::StrictlyLess
+    }
+}
 
 /// Output produced by one worker task execution within a barrier epoch.
 pub(crate) struct WorkerTaskResult {
@@ -30,6 +82,7 @@ pub(crate) struct WorkerTaskResult {
     pub(crate) separated_cuts: Vec<cut::Cut>,
     pub(crate) heur_ledger: heur::HeuristicLedger,
     pub(crate) last_primals: Option<Vec<f64>>,
+    pub(crate) frac_snapshot: Option<FractionalNodeSnapshot>,
     pub(crate) clock_delta: clock::ClockDelta,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_fragment: Option<stitch::WorkerProofFragment>,
@@ -37,6 +90,7 @@ pub(crate) struct WorkerTaskResult {
 
 /// Persistent worker-local synchronization cursor and solver state across epochs.
 pub(crate) struct WorkerSlot {
+    pub(crate) worker_id: clock::WorkerId,
     pub(crate) lowered: Arc<direct::LoweredModel>,
     pub(crate) state: worker::WorkerState,
     pub(crate) heur_suite: suite::HeurSuite,
@@ -47,31 +101,15 @@ pub(crate) struct WorkerSlot {
     pub(crate) local_pool: pool::CutPool,
     pub(crate) synced_local_pool_rev: u64,
     pub(crate) synced_pseudocost_rev: u64,
+    pub(crate) synced_steering_rev: u64,
     pub(crate) synced_incumbent_rev: u64,
+    pub(crate) synced_incumbent_pool_len: usize,
     pub(crate) synced_heur_rev: u64,
     pub(crate) last_dual_bound_f64: Option<f64>,
+    pub(crate) deferred_root_fired: bool,
 }
 
 impl WorkerSlot {
-    /// Initializes a worker slot from shared level context and policy.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "convenience wrapper used in tests when no pre-lowered LP exists"
-        )
-    )]
-    pub(crate) fn new(
-        worker_id: clock::WorkerId,
-        ctx: &state::LevelContext,
-        mip_policy: &policy::MipPolicy,
-        epoch_gen: u32,
-    ) -> Result<Self, search::SearchError> {
-        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
-
-        Self::new_with_lowered(worker_id, ctx, lowered, None, mip_policy, epoch_gen)
-    }
-
     /// Initializes a worker slot reusing a shared pre-lowered LP model and optional warm root basis.
     pub(crate) fn new_with_lowered(
         worker_id: clock::WorkerId,
@@ -91,6 +129,7 @@ impl WorkerSlot {
             epoch_gen,
         )?;
         let mut heur_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+        heur_suite.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
         heur_suite.set_lowered_model(Some(Arc::clone(&lowered)));
         heur_suite.set_warm_basis(warm_basis.cloned());
         let local_clauses = conflict::ConflictStore::from_policy(&mip_policy.kernel);
@@ -99,6 +138,7 @@ impl WorkerSlot {
         );
 
         Ok(Self {
+            worker_id,
             lowered,
             state,
             heur_suite,
@@ -109,9 +149,12 @@ impl WorkerSlot {
             local_pool,
             synced_local_pool_rev: 0,
             synced_pseudocost_rev: 0,
+            synced_steering_rev: 0,
             synced_incumbent_rev: 0,
+            synced_incumbent_pool_len: 0,
             synced_heur_rev: 0,
             last_dual_bound_f64: None,
+            deferred_root_fired: false,
         })
     }
 }
@@ -120,15 +163,18 @@ impl WorkerSlot {
 pub(crate) struct EpochSharedView {
     pub(crate) ctx: Arc<state::LevelContext>,
     pub(crate) mip_policy: policy::MipPolicy,
-    pub(crate) shared_pool: Arc<pool::CutPool>,
+    pub(crate) shared_pool: Option<Arc<pool::CutPool>>,
     pub(crate) pool_rev: u64,
-    pub(crate) shared_clauses: Arc<conflict::ConflictStore>,
+    pub(crate) pool_last_writer: Option<(clock::WorkerId, u64)>,
+    pub(crate) shared_clauses: Option<Arc<conflict::ConflictStore>>,
     pub(crate) clauses_rev: u64,
-    pub(crate) shared_pseudocosts: Arc<branch::PseudocostTable>,
+    pub(crate) clauses_last_writer: Option<(clock::WorkerId, u64)>,
+    pub(crate) shared_pseudocosts: Option<Arc<branch::PseudocostTable>>,
     pub(crate) pseudocost_rev: u64,
+    pub(crate) pseudocost_last_writer: Option<(clock::WorkerId, u64)>,
     pub(crate) global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
     pub(crate) incumbent_bound: Option<number::Rational>,
-    pub(crate) incumbent_kernel_cand: Option<Arc<heur::PrimalCandidate>>,
+    pub(crate) incumbent_kernel_pool: Arc<Vec<Arc<heur::PrimalCandidate>>>,
     pub(crate) incumbent_rev: u64,
     pub(crate) incumbent_rank: Option<space::Rank>,
     pub(crate) held_limits: Arc<Vec<number::Rational>>,
@@ -136,6 +182,7 @@ pub(crate) struct EpochSharedView {
     pub(crate) heur_ledger_rev: u64,
     pub(crate) topology: worker::ExecutionTopology,
     pub(crate) root_primals: Option<Arc<Vec<f64>>>,
+    pub(crate) frac_snapshot: Option<Arc<FractionalNodeSnapshot>>,
     pub(crate) nodes_explored: u64,
     pub(crate) epoch_index: u64,
     pub(crate) metrics: metrics::Metrics,
@@ -168,8 +215,10 @@ pub(crate) fn execute_worker_assignment(
     let mut candidates = Vec::new();
     let mut separated_cuts = Vec::new();
     let mut last_primals = None;
+    let mut frac_snapshot: Option<FractionalNodeSnapshot> = None;
 
-    sync_worker_pool_cuts(slot, view)?;
+    sync_worker_local_pool_if_self_written(slot, view);
+    sync_worker_pool_cuts_for_node(slot, view, assignment.node.as_ref())?;
     sync_worker_epoch_state(slot, view);
 
     let active_node_id = assignment.node.as_ref().map(|n| n.id);
@@ -187,23 +236,16 @@ pub(crate) fn execute_worker_assignment(
                 let use_batch = matches!(view.topology, worker::ExecutionTopology::Parallel)
                     && assignment.kind == search::EpochTaskKind::NodeBatch
                     && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr;
-                let max_local_nodes = if !use_batch {
-                    1
-                } else if view.incumbent_bound.is_some() {
-                    MAX_LOCAL_NODES_WITH_INC
-                } else {
-                    MAX_LOCAL_NODES_PRE_INC
-                };
                 let batch_start = slot.state.runtime.clock.spent_sub_ticks();
                 let mut local_queue = vec![root_node];
-                let mut local_nodes_run = 0_usize;
+                let mut first_node_in_batch = true;
                 let mut tree_heur_ran = false;
 
                 while let Some(mut node) = local_queue.pop() {
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
                         && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
                         && node.tree.depth <= view.mip_policy.cuts.node_max_depth.get()
-                        && if local_nodes_run == 0 {
+                        && if first_node_in_batch {
                             assignment.apply_tree_cuts
                         } else {
                             let mut combined = view.metrics.clone();
@@ -212,8 +254,12 @@ pub(crate) fn execute_worker_assignment(
                         };
                     let tree_cuts_switch = if cuts_on_node {
                         if slot.synced_local_pool_rev != view.pool_rev {
-                            slot.local_pool = (*view.shared_pool).clone();
-                            slot.synced_local_pool_rev = view.pool_rev;
+                            if let Some(ref shared_pool) = view.shared_pool {
+                                slot.local_pool = (**shared_pool).clone();
+                                slot.synced_local_pool_rev = view.pool_rev;
+                            } else {
+                                sync_worker_local_pool_if_self_written(slot, view);
+                            }
                         }
                         policy::Switch::On
                     } else {
@@ -235,12 +281,13 @@ pub(crate) fn execute_worker_assignment(
                         cancel: cancel.map(clock::CancelToken::as_atomic),
                     };
 
+                    let node_lp_before = slot.state.pending.metrics.node_lp_sub_ticks;
                     let step_res =
                         match worker::run_node_step(&spec, &mut node, &mut slot.state, &mut tables)
                         {
                             Ok(res) => res,
                             Err(branch::BranchError::Stopped { .. }) => {
-                                if local_nodes_run == 0 {
+                                if first_node_in_batch {
                                     paused_task = Some(epoch::PausedNodeRecord {
                                         task: store::PausedTask::new(
                                             worker_id,
@@ -259,7 +306,17 @@ pub(crate) fn execute_worker_assignment(
                             }
                             Err(err) => return Err(err.into()),
                         };
-                    local_nodes_run = local_nodes_run.saturating_add(1);
+                    let node_lp_cost = slot
+                        .state
+                        .pending
+                        .metrics
+                        .node_lp_sub_ticks
+                        .saturating_sub(node_lp_before);
+                    if node_lp_cost > 0 {
+                        slot.heur_suite.set_lp_cost_hint_sub_ticks(node_lp_cost);
+                    }
+                    let was_first_node = first_node_in_batch;
+                    first_node_in_batch = false;
                     let is_branched =
                         matches!(step_res.kind, worker::NodeStepKind::Branched { .. });
 
@@ -310,7 +367,7 @@ pub(crate) fn execute_worker_assignment(
                         }
                         worker::NodeStepKind::Paused { task, updated_node } => {
                             step_paused = true;
-                            if local_nodes_run == 1 {
+                            if was_first_node {
                                 paused_task = Some(epoch::PausedNodeRecord {
                                     task,
                                     node: updated_node,
@@ -335,22 +392,41 @@ pub(crate) fn execute_worker_assignment(
                         }
                     }
 
-                    if !tree_heur_ran
-                        && let Some(heur_slot) = assignment.tree_heur
-                        && is_branched
+                    if is_branched
                         && !step_paused
-                        && view.mip_policy.heur.enabled.is_on()
-                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                        && let Some(ref primals) = last_primals
+                        && is_better_frac_snapshot_key(
+                            node.tree.depth,
+                            node.bound.lower.as_ref(),
+                            frac_snapshot.as_ref(),
+                        )
                     {
+                        frac_snapshot = Some(FractionalNodeSnapshot {
+                            depth: node.tree.depth,
+                            primals: primals.clone(),
+                            lower_bound: node.bound.lower.clone(),
+                            local_boxes: build_node_local_boxes(slot, view, &node),
+                        });
+                    }
+
+                    if !tree_heur_ran && is_branched && !step_paused {
                         tree_heur_ran = true;
-                        let tree_budget = compute_tree_heur_budget(view, heur_slot);
-                        let mut out = run_tree_heur_pass(
+                        let live_lp = if assignment.kind == search::EpochTaskKind::NodeBatch {
+                            LiveLpAccess::ReuseWorkerLp
+                        } else {
+                            LiveLpAccess::Detached
+                        };
+                        let local_boxes = build_node_local_boxes(slot, view, &node);
+                        let mut out = dispatch_worker_tree_heur(
                             slot,
                             view,
-                            heur_slot,
-                            last_primals.as_deref(),
-                            node.bound.lower.as_ref(),
-                            tree_budget,
+                            assignment,
+                            TreeNodeHeurContext {
+                                node_primals: last_primals.as_deref(),
+                                node_lower_bound: node.bound.lower.as_ref(),
+                                local_boxes: Some(local_boxes.as_slice()),
+                                live_lp,
+                            },
                             cancel,
                         )?;
                         heur_ledger.merge_barrier_delta(&out.ledger);
@@ -371,35 +447,63 @@ pub(crate) fn execute_worker_assignment(
                         )?;
                     }
 
+                    let batch_work_cap = if use_batch {
+                        let mult = if view.incumbent_bound.is_some() {
+                            PARALLEL_SLICE_MULTIPLIER
+                        } else {
+                            PARALLEL_SLICE_MULTIPLIER / 4
+                        };
+                        assignment.work_cap_sub_ticks.saturating_mul(mult)
+                    } else {
+                        assignment.work_cap_sub_ticks
+                    };
                     if !use_batch
                         || found_candidate
                         || step_paused
-                        || local_nodes_run >= max_local_nodes
                         || slot
                             .state
                             .runtime
                             .clock
                             .spent_sub_ticks()
                             .saturating_sub(batch_start)
-                            >= assignment.work_cap_sub_ticks
+                            >= batch_work_cap
                         || clock::CancelToken::any_cancelled(cancel)
                     {
                         break;
                     }
                 }
-                spawned.extend(local_queue);
+                spawned.extend(local_queue.into_iter().rev());
             }
         }
-        search::EpochTaskKind::HeuristicSlot(heur_slot) => {
-            if view.mip_policy.heur.enabled.is_on()
-                && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
-            {
-                let tree_budget = compute_tree_heur_budget(view, heur_slot);
-                let mut out =
-                    run_tree_heur_pass(slot, view, heur_slot, None, None, tree_budget, cancel)?;
-                heur_ledger.merge_barrier_delta(&out.ledger);
-                candidates.append(&mut out.candidates);
+        search::EpochTaskKind::HeuristicSlot(_) => {
+            let avg_node_lp = view
+                .metrics
+                .phase_sub_ticks(metrics::Phase::NodeLp)
+                .checked_div(view.nodes_explored.max(1))
+                .unwrap_or(0);
+            let fallback_lp_hint = if avg_node_lp > 0 {
+                avg_node_lp
+            } else {
+                view.metrics.phase_sub_ticks(metrics::Phase::RootLp)
+            };
+            if fallback_lp_hint > 0 {
+                slot.heur_suite.set_lp_cost_hint_sub_ticks(fallback_lp_hint);
             }
+            let snap = view.frac_snapshot.as_deref();
+            let mut out = dispatch_worker_tree_heur(
+                slot,
+                view,
+                assignment,
+                TreeNodeHeurContext {
+                    node_primals: snap.map(|s| s.primals.as_slice()),
+                    node_lower_bound: snap.and_then(|s| s.lower_bound.as_ref()),
+                    local_boxes: snap.map(|s| s.local_boxes.as_slice()),
+                    live_lp: LiveLpAccess::Detached,
+                },
+                cancel,
+            )?;
+            heur_ledger.merge_barrier_delta(&out.ledger);
+            candidates.append(&mut out.candidates);
         }
     }
 
@@ -415,6 +519,7 @@ pub(crate) fn execute_worker_assignment(
         separated_cuts,
         heur_ledger,
         last_primals,
+        frac_snapshot,
         clock_delta,
         #[cfg(feature = "vipr")]
         vipr_fragment: vipr_frag.map(stitch::FragmentBuilder::finish),
@@ -426,30 +531,69 @@ struct TreeHeurOutput {
     candidates: Vec<search::IncumbentRecord>,
 }
 
+fn sync_worker_local_pool_if_self_written(slot: &mut WorkerSlot, view: &EpochSharedView) {
+    if slot.synced_local_pool_rev != view.pool_rev
+        && view.shared_pool.is_none()
+        && view.pool_last_writer == Some((slot.worker_id, slot.synced_local_pool_rev))
+    {
+        let max_age = view
+            .mip_policy
+            .cuts
+            .stagnation_rounds
+            .get()
+            .saturating_mul(4);
+        let _purged = slot.local_pool.age_and_purge(max_age, |_| true);
+        let excess = slot
+            .local_pool
+            .len()
+            .saturating_sub(view.mip_policy.cuts.pool_capacity.get() as usize);
+        let _trimmed = slot.local_pool.purge_oldest(excess);
+        slot.synced_local_pool_rev = view.pool_rev;
+    }
+}
+
 fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
     if slot.synced_clauses_rev != view.clauses_rev {
-        slot.local_clauses = (*view.shared_clauses).clone();
-        slot.synced_clauses_rev = view.clauses_rev;
+        if view.shared_clauses.is_none()
+            && view.clauses_last_writer == Some((slot.worker_id, slot.synced_clauses_rev))
+        {
+            slot.synced_clauses_rev = view.clauses_rev;
+        } else if let Some(ref shared_clauses) = view.shared_clauses {
+            slot.local_clauses = (**shared_clauses).clone();
+            slot.synced_clauses_rev = view.clauses_rev;
+        }
     }
     if slot.synced_pseudocost_rev != view.pseudocost_rev {
-        *slot.state.policies.branch_selector.table_mut() = (*view.shared_pseudocosts).clone();
-        slot.synced_pseudocost_rev = view.pseudocost_rev;
+        if view.shared_pseudocosts.is_none()
+            && view.pseudocost_last_writer == Some((slot.worker_id, slot.synced_pseudocost_rev))
+        {
+            slot.synced_pseudocost_rev = view.pseudocost_rev;
+        } else if let Some(ref shared_pseudocosts) = view.shared_pseudocosts {
+            *slot.state.policies.branch_selector.table_mut() = (**shared_pseudocosts).clone();
+            slot.synced_pseudocost_rev = view.pseudocost_rev;
+        }
     }
     if slot.synced_incumbent_rev != view.incumbent_rev
-        || (slot.heur_suite.pool.best().is_none() && view.incumbent_kernel_cand.is_some())
+        || slot.synced_incumbent_pool_len != view.incumbent_kernel_pool.len()
+        || (slot.heur_suite.pool.best().is_none() && !view.incumbent_kernel_pool.is_empty())
     {
-        if let Some(ref cand) = view.incumbent_kernel_cand {
+        for cand in view.incumbent_kernel_pool.iter() {
             let _ = slot
                 .heur_suite
                 .pool
                 .insert(&view.ctx.problems.kernel_model, (**cand).clone());
         }
         slot.synced_incumbent_rev = view.incumbent_rev;
+        slot.synced_incumbent_pool_len = view.incumbent_kernel_pool.len();
     }
     if slot.last_dual_bound_f64.is_none()
         && let Some(ref root_p) = view.root_primals
     {
-        let lb_f = eval_relaxed_obj_f64(&view.ctx.problems.kernel_model, root_p);
+        let lb_f = eval_relaxed_obj_f64(
+            &view.ctx.problems.kernel_model,
+            view.ctx.objective.active_slot,
+            root_p,
+        );
         if lb_f.is_finite() {
             slot.last_dual_bound_f64 = Some(lb_f);
         }
@@ -458,14 +602,21 @@ fn sync_worker_epoch_state(slot: &mut WorkerSlot, view: &EpochSharedView) {
         slot.heur_suite.ledger = *view.heur_ledger;
         slot.synced_heur_rev = view.heur_ledger_rev;
     }
+    if view.heur_ledger.is_deferred_root_fired() {
+        slot.deferred_root_fired = true;
+    }
 }
 
-fn eval_relaxed_obj_f64(km: &crate::kernel::model::Model, primals: &[f64]) -> f64 {
-    let Some(level0) = km.levels().first() else {
+fn eval_relaxed_obj_f64(
+    km: &crate::kernel::model::Model,
+    active_slot: usize,
+    primals: &[f64],
+) -> f64 {
+    let Some(level) = km.levels().get(active_slot) else {
         return 0.0;
     };
-    let mut acc = level0.offset as f64;
-    for term in km.level_terms(0) {
+    let mut acc = level.offset as f64;
+    for term in km.level_terms(active_slot) {
         if let Some(&x) = primals.get(term.column.slot())
             && x.is_finite()
         {
@@ -475,7 +626,7 @@ fn eval_relaxed_obj_f64(km: &crate::kernel::model::Model, primals: &[f64]) -> f6
     acc
 }
 
-fn classify_real_gap_status(
+pub(crate) fn classify_real_gap_status(
     incumbent_bound: Option<&number::Rational>,
     dual_bound_f64: Option<f64>,
     ledger_policy: &policy::LedgerPolicy,
@@ -504,77 +655,91 @@ fn classify_real_gap_status(
     heur::GapStatus::from_signed_gap_per_mille(signed_pm.max(0), ledger_policy)
 }
 
-fn run_tree_heur_pass(
-    slot: &mut WorkerSlot,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveLpAccess {
+    ReuseWorkerLp,
+    Detached,
+}
+
+struct TreeNodeHeurContext<'a> {
+    node_primals: Option<&'a [f64]>,
+    node_lower_bound: Option<&'a number::Rational>,
+    local_boxes: Option<&'a [trail::ColBox]>,
+    live_lp: LiveLpAccess,
+}
+
+fn build_node_local_boxes(
+    slot: &WorkerSlot,
     view: &EpochSharedView,
-    heur_slot: policy::HeuristicSlot,
-    node_primals: Option<&[f64]>,
-    node_lower_bound: Option<&number::Rational>,
-    budget_sub_ticks: u64,
-    cancel: Option<&clock::CancelToken>,
-) -> Result<TreeHeurOutput, search::SearchError> {
-    let mut out = TreeHeurOutput {
-        ledger: heur::HeuristicLedger::new(),
-        candidates: Vec::new(),
-    };
-    let relaxed = node_primals
+    node: &store::StoredNode,
+) -> Vec<trail::ColBox> {
+    let mut boxes = slot.state.relaxation.trail.kernel().boxes().to_vec();
+    for gf in view.global_fixings.as_slice() {
+        if let Some(cbox) = boxes.get_mut(gf.column.slot())
+            && let trail::TightenBoxOutcome::Tightened { next, .. } =
+                cbox.tighten(gf.side, gf.value)
+        {
+            *cbox = next;
+        }
+    }
+    for d in &node.payload.deltas {
+        if let Some(cbox) = boxes.get_mut(d.column.slot())
+            && let trail::TightenBoxOutcome::Tightened { next, .. } = cbox.tighten(d.side, d.value)
+        {
+            *cbox = next;
+        }
+    }
+
+    boxes
+}
+
+fn resolve_tree_heur_relaxation(
+    view: &EpochSharedView,
+    slot: &WorkerSlot,
+    node_ctx: &TreeNodeHeurContext<'_>,
+) -> (Option<space::Relaxed>, Option<f64>) {
+    let relaxed = node_ctx
+        .node_primals
         .map(|p| space::Relaxed::new(p.to_vec()))
         .or_else(|| {
             view.root_primals
                 .as_ref()
                 .map(|p| space::Relaxed::new((**p).clone()))
         });
-    let dual_bound_f64 = node_lower_bound
+    let dual_bound_f64 = node_ctx
+        .node_lower_bound
         .map(number::Rational::to_f64_lossy)
         .filter(|v| v.is_finite())
         .or(slot.last_dual_bound_f64)
         .or_else(|| {
-            view.root_primals
-                .as_deref()
-                .map(|p| eval_relaxed_obj_f64(&view.ctx.problems.kernel_model, p))
+            view.root_primals.as_deref().map(|p| {
+                eval_relaxed_obj_f64(
+                    &view.ctx.problems.kernel_model,
+                    view.ctx.objective.active_slot,
+                    p,
+                )
+            })
         });
-    let gap = classify_real_gap_status(
-        view.incumbent_bound.as_ref(),
-        dual_bound_f64,
-        &view.mip_policy.heur.ledger,
-    );
 
-    let selected_rule = ledger::rule_for_slot(heur_slot);
-    let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
-    let t0 = slot.state.runtime.clock.spent_sub_ticks();
-    let mut h_frame = slot
-        .state
-        .runtime
-        .clock
-        .push_frame_sub_ticks(budget_sub_ticks);
-    let req = suite::SuiteStageRequest {
-        stage: heur::ExecutionStage::Tree,
-        model: &view.ctx.problems.kernel_model,
-        relaxation: relaxed.as_ref(),
-        structure: Some(&view.ctx.problems.structure),
-        gap,
-        dual_stagnated: heur::DualStagnationState::Nominal,
-        tree_nodes_explored: view.nodes_explored,
-        metrics: &view.metrics,
-        stage_budget_sub_ticks: Some(budget_sub_ticks),
-        cancel,
-        selected_rules: selected_slice,
-    };
-    let cands = slot.heur_suite.run_stage_with_hints(
-        req,
-        dive::DiveHints::new()
-            .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
-            .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),
-        h_frame.clock_mut(),
-    )?;
-    let _ = h_frame.finish();
-    let spent = slot
-        .state
-        .runtime
-        .clock
-        .spent_sub_ticks()
-        .saturating_sub(t0);
-    let sw = slot.heur_suite.last_stage_work();
+    (relaxed, dual_bound_f64)
+}
+
+fn tree_comp_headroom(view: &EpochSharedView, budget_sub_ticks: u64) -> u64 {
+    if heur::verify::has_continuous_columns(&view.ctx.problems.kernel_model) {
+        suite::sibling_completion_cap_sub(
+            &view.ctx.problems.kernel_model,
+            heur::ExecutionStage::Tree,
+            &view.metrics,
+            &view.mip_policy.lp_bridge,
+        )
+        .min(budget_sub_ticks)
+        .min(clock::DetClock::work_units_to_sub_ticks(131_072))
+    } else {
+        0
+    }
+}
+
+fn record_tree_heur_metrics(slot: &mut WorkerSlot, spent: u64, sw: suite::StageWorkSummary) {
     let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent);
     let tree_heur_ticks = spent.saturating_sub(sub_mip_ticks);
     slot.state
@@ -595,8 +760,16 @@ fn run_tree_heur_pass(
             .heur_lp_sub_ticks
             .saturating_add(sw.heur_lp_sub_ticks);
     }
+}
 
+fn evaluate_tree_candidates(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    cands: Vec<heur::PrimalCandidate>,
+    cancel: Option<&clock::CancelToken>,
+) -> Vec<search::IncumbentRecord> {
     let cancel_flag = cancel.map(clock::CancelToken::as_atomic);
+    let mut accepted = Vec::new();
     for cand in cands {
         let Ok(orig_rats) = view.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
             continue;
@@ -607,7 +780,7 @@ fn run_tree_heur_pass(
             incumbent_bound: view.incumbent_bound.as_ref(),
             incumbent_rank: view.incumbent_rank.as_ref(),
             held_limits: view.held_limits.as_slice(),
-            cutoff_rule: candidate::CutoffRule::StrictlyLess,
+            cutoff_rule: cutoff_rule_for_ctx(&view.ctx),
             source: space::lazy::Source::Heuristic,
         };
         let eval_res = candidate::CandidateEvaluator::evaluate(
@@ -626,12 +799,15 @@ fn run_tree_heur_pass(
                 view.level_sub_ticks_at_epoch_start,
             )
         {
-            out.candidates.push(rec);
+            accepted.push(rec);
         }
     }
 
-    let lp_sub = view
-        .metrics
+    accepted
+}
+
+fn cumulative_node_lp_sub(slot: &WorkerSlot, view: &EpochSharedView) -> u64 {
+    view.metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)
         .saturating_add(
             slot.state
@@ -641,39 +817,290 @@ fn run_tree_heur_pass(
                 .get(metrics::Phase::NodeLp.index())
                 .copied()
                 .unwrap_or(0),
-        );
-    let lns_no_lp_bailout = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
-        && out.candidates.is_empty()
-        && slot.heur_suite.last_lns_lp_solves() == 0;
-    let recorded_work = if lns_no_lp_bailout {
-        spent.min(clock::DetClock::work_units_to_sub_ticks(1))
-    } else {
-        spent
+        )
+}
+
+fn run_deferred_root_pass(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    node_ctx: TreeNodeHeurContext<'_>,
+    budget_sub_ticks: u64,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<TreeHeurOutput, search::SearchError> {
+    const DEFERRED_ROOT_RULES: &[ledger::RuleFamily] = &[
+        ledger::RuleFamily::FeasibilityPump,
+        ledger::RuleFamily::FeasibilityJump,
+        ledger::RuleFamily::Dive(ledger::DiveArm::Coefficient),
+    ];
+
+    let mut out = TreeHeurOutput {
+        ledger: heur::HeuristicLedger::new(),
+        candidates: Vec::new(),
     };
+    let (relaxed, dual_bound_f64) = resolve_tree_heur_relaxation(view, slot, &node_ctx);
+    let comp_headroom = tree_comp_headroom(view, budget_sub_ticks);
+    let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
+    let frame_cap = view
+        .mip_policy
+        .execution
+        .work_limit
+        .map(|lim| {
+            lim.sub_ticks()
+                .saturating_sub(view.level_sub_ticks_at_epoch_start)
+        })
+        .map_or(unclipped, |rem| unclipped.min(rem));
+    if frame_cap == 0 {
+        out.ledger.mark_deferred_root_fired();
+        out.ledger.record(heur::LedgerDelta::new(
+            policy::HeuristicSlot::GLOBAL,
+            0,
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        return Ok(out);
+    }
+
+    let ledger_before = slot.heur_suite.ledger;
+    let t0 = slot.state.runtime.clock.spent_sub_ticks();
+    let mut h_frame = slot.state.runtime.clock.push_frame_sub_ticks(frame_cap);
+    let req = suite::SuiteStageRequest {
+        stage: heur::ExecutionStage::Root,
+        model: &view.ctx.problems.kernel_model,
+        active_slot: view.ctx.objective.active_slot,
+        relaxation: relaxed.as_ref(),
+        structure: Some(&view.ctx.problems.structure),
+        gap: heur::GapStatus::NoIncumbent,
+        dual_stagnated: heur::DualStagnationState::Nominal,
+        tree_nodes_explored: view.nodes_explored,
+        metrics: &view.metrics,
+        stage_budget_sub_ticks: Some(budget_sub_ticks),
+        cancel,
+        selected_rules: Some(DEFERRED_ROOT_RULES),
+    };
+    slot.heur_suite.set_dual_bound(dual_bound_f64);
+    let live_lp = match node_ctx.live_lp {
+        LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
+        LiveLpAccess::Detached => None,
+    };
+    let cands = slot.heur_suite.run_rules_with_live_lp(
+        req,
+        dive::DiveHints::new()
+            .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
+            .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),
+        node_ctx.local_boxes,
+        live_lp,
+        h_frame.clock_mut(),
+    )?;
+    let _ = h_frame.finish();
+    let spent = slot
+        .state
+        .runtime
+        .clock
+        .spent_sub_ticks()
+        .saturating_sub(t0);
+    let sw = slot.heur_suite.last_stage_work();
+    record_tree_heur_metrics(slot, spent, sw);
+    out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
+
+    let node_lp_sub = cumulative_node_lp_sub(slot, view);
+    let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let mut recorded_total = 0_u64;
+    for desc in ledger::RULE_DESCRIPTORS {
+        let before = ledger_before.slot(desc.slot);
+        let after = slot.heur_suite.ledger.slot(desc.slot);
+        if after.calls > before.calls {
+            let delta_work = after
+                .work_spent_sub_ticks
+                .saturating_sub(before.work_spent_sub_ticks);
+            let outcome = if after.successes > before.successes {
+                heur::SlotOutcome::FoundSolution
+            } else {
+                heur::SlotOutcome::NoSolution
+            };
+            out.ledger
+                .record(heur::LedgerDelta::new(desc.slot, delta_work, outcome, 0));
+            out.ledger.record_tree_work(delta_work);
+            let lp_sub = epoch::tree_lp_axis_sub_ticks(
+                desc.lns_class == heur::LnsClass::Lns,
+                node_lp_sub,
+                root_lp_sub,
+            );
+            out.ledger.record_tree_lp_checkpoint(desc.slot, lp_sub);
+            recorded_total = recorded_total.saturating_add(delta_work);
+        }
+    }
+    let unattributed = spent.saturating_sub(recorded_total);
+    if unattributed > 0 || out.ledger.global().calls == 0 {
+        out.ledger.record(heur::LedgerDelta::new(
+            policy::HeuristicSlot::GLOBAL,
+            unattributed,
+            if out.candidates.is_empty() {
+                heur::SlotOutcome::NoSolution
+            } else {
+                heur::SlotOutcome::FoundSolution
+            },
+            0,
+        ));
+        out.ledger.record_tree_work(unattributed);
+    }
+    out.ledger.mark_deferred_root_fired();
+
+    Ok(out)
+}
+
+fn dispatch_worker_tree_heur(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    assignment: &epoch::WorkerEpochAssignment,
+    mut node_ctx: TreeNodeHeurContext<'_>,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<TreeHeurOutput, search::SearchError> {
+    let empty_out = TreeHeurOutput {
+        ledger: heur::HeuristicLedger::new(),
+        candidates: Vec::new(),
+    };
+    if view.mip_policy.heur.enabled.is_off()
+        || view.mip_policy.cert.mode == policy::CertifiedMode::Vipr
+    {
+        return Ok(empty_out);
+    }
+
+    if assignment.heur_mode == epoch::TreeHeurMode::DeferredRoot {
+        if slot.deferred_root_fired || view.heur_ledger.is_deferred_root_fired() {
+            return Ok(empty_out);
+        }
+        slot.deferred_root_fired = true;
+        let deferred_budget = assignment
+            .tree_heur_cap_sub_ticks
+            .unwrap_or_else(|| clock::DetClock::work_units_to_sub_ticks(524_288));
+        return run_deferred_root_pass(slot, view, node_ctx, deferred_budget, cancel);
+    }
+
+    let Some(heur_slot) = assignment.tree_heur else {
+        return Ok(empty_out);
+    };
+    let min_tree_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&view.mip_policy.heur.submip);
+    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
+        && assignment
+            .tree_heur_cap_sub_ticks
+            .is_some_and(|cap| cap < min_tree_lns_sub)
+    {
+        return Ok(empty_out);
+    }
+
+    let tree_budget = compute_tree_heur_budget(view, heur_slot, assignment.tree_heur_cap_sub_ticks);
+    if ledger::rule_for_slot(heur_slot) == Some(ledger::RuleFamily::Rens) {
+        node_ctx.local_boxes = None;
+    }
+
+    run_tree_heur_pass(slot, view, heur_slot, node_ctx, tree_budget, cancel)
+}
+
+fn run_tree_heur_pass(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    heur_slot: policy::HeuristicSlot,
+    node_ctx: TreeNodeHeurContext<'_>,
+    budget_sub_ticks: u64,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<TreeHeurOutput, search::SearchError> {
+    let mut out = TreeHeurOutput {
+        ledger: heur::HeuristicLedger::new(),
+        candidates: Vec::new(),
+    };
+    let min_tree_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&view.mip_policy.heur.submip);
+    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
+        && budget_sub_ticks < min_tree_lns_sub
+    {
+        return Ok(out);
+    }
+    let (relaxed, dual_bound_f64) = resolve_tree_heur_relaxation(view, slot, &node_ctx);
+    let gap = classify_real_gap_status(
+        view.incumbent_bound.as_ref(),
+        dual_bound_f64,
+        &view.mip_policy.heur.ledger,
+    );
+
+    let selected_rule = ledger::rule_for_slot(heur_slot);
+    let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
+    let comp_headroom = tree_comp_headroom(view, budget_sub_ticks);
+    let t0 = slot.state.runtime.clock.spent_sub_ticks();
+    let mut h_frame = slot
+        .state
+        .runtime
+        .clock
+        .push_frame_sub_ticks(budget_sub_ticks.saturating_add(comp_headroom));
+    let req = suite::SuiteStageRequest {
+        stage: heur::ExecutionStage::Tree,
+        model: &view.ctx.problems.kernel_model,
+        active_slot: view.ctx.objective.active_slot,
+        relaxation: relaxed.as_ref(),
+        structure: Some(&view.ctx.problems.structure),
+        gap,
+        dual_stagnated: heur::DualStagnationState::Nominal,
+        tree_nodes_explored: view.nodes_explored,
+        metrics: &view.metrics,
+        stage_budget_sub_ticks: Some(budget_sub_ticks),
+        cancel,
+        selected_rules: selected_slice,
+    };
+    slot.heur_suite.set_dual_bound(dual_bound_f64);
+    let live_lp = match node_ctx.live_lp {
+        LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
+        LiveLpAccess::Detached => None,
+    };
+    let cands = slot.heur_suite.run_rules_with_live_lp(
+        req,
+        dive::DiveHints::new()
+            .with_root_point(view.root_primals.as_deref().map(Vec::as_slice))
+            .with_pseudocosts(Some(slot.state.policies.branch_selector.table())),
+        node_ctx.local_boxes,
+        live_lp,
+        h_frame.clock_mut(),
+    )?;
+    let _ = h_frame.finish();
+    let spent = slot
+        .state
+        .runtime
+        .clock
+        .spent_sub_ticks()
+        .saturating_sub(t0);
+    let sw = slot.heur_suite.last_stage_work();
+    record_tree_heur_metrics(slot, spent, sw);
+    out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
+
+    let node_lp_sub = cumulative_node_lp_sub(slot, view);
+    let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let is_lns = ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns;
+    let lp_sub = epoch::tree_lp_axis_sub_ticks(is_lns, node_lp_sub, root_lp_sub);
     let delta_outcome = if out.candidates.is_empty() {
         heur::SlotOutcome::NoSolution
     } else {
         heur::SlotOutcome::FoundSolution
     };
-    out.ledger.record(heur::LedgerDelta::new(
-        heur_slot,
-        recorded_work,
-        delta_outcome,
-        0,
-    ));
+    out.ledger
+        .record(heur::LedgerDelta::new(heur_slot, spent, delta_outcome, 0));
+    out.ledger.record_tree_work(spent);
     out.ledger.record_tree_lp_checkpoint(heur_slot, lp_sub);
 
     Ok(out)
 }
 
-fn compute_tree_heur_budget(view: &EpochSharedView, heur_slot: policy::HeuristicSlot) -> u64 {
+fn compute_tree_heur_budget(
+    view: &EpochSharedView,
+    heur_slot: policy::HeuristicSlot,
+    phase_rem_cap_sub_ticks: Option<u64>,
+) -> u64 {
     let node_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
-    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
+    let raw = if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
+        let nnz = u64::try_from(view.ctx.problems.kernel_model.total_nnz().max(1)).unwrap_or(1);
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let warmup_floor = clock::DetClock::work_units_to_sub_ticks(2_048).min(lns_cap);
-        let base_lns = (lp_ref / 8).saturating_add(warmup_floor).min(lns_cap);
+        let warmup_floor =
+            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(32).clamp(4_096, 65_536))
+                .min(lns_cap);
+        let base_lns = (lp_ref / 4).max(warmup_floor).min(lns_cap);
         if view.incumbent_bound.is_none() {
             (base_lns.saturating_mul(3) / 2).min(lns_cap)
         } else {
@@ -681,10 +1108,23 @@ fn compute_tree_heur_budget(view: &EpochSharedView, heur_slot: policy::Heuristic
         }
     } else {
         let std_floor = clock::DetClock::work_units_to_sub_ticks(2_048);
-        let std_cap = clock::DetClock::work_units_to_sub_ticks(131_072);
+        let lp_backed = matches!(
+            ledger::rule_for_slot(heur_slot),
+            Some(ledger::RuleFamily::Dive(_) | ledger::RuleFamily::FeasibilityPump)
+        );
+        let std_cap = if lp_backed {
+            (lp_ref / 8).clamp(
+                clock::DetClock::work_units_to_sub_ticks(131_072),
+                clock::DetClock::work_units_to_sub_ticks(1_048_576),
+            )
+        } else {
+            clock::DetClock::work_units_to_sub_ticks(131_072)
+        };
 
         (lp_ref / 16).saturating_add(std_floor).min(std_cap)
-    }
+    };
+
+    phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1))
 }
 
 /// Bundled parameters calling [`incumbent_from_heur_candidate`].
@@ -717,7 +1157,7 @@ pub(crate) fn incumbent_from_heur_candidate(
         incumbent_bound: input.incumbent_bound,
         incumbent_rank: None,
         held_limits: input.held_limits,
-        cutoff_rule: candidate::CutoffRule::StrictlyLess,
+        cutoff_rule: cutoff_rule_for_ctx(input.ctx),
         source: space::lazy::Source::Heuristic,
     };
     let res = candidate::CandidateEvaluator::evaluate(
@@ -774,9 +1214,18 @@ pub(crate) fn incumbent_from_eval_candidate(
 }
 
 /// Generation-checked delta synchronization of `CutPool` rows into a worker LP session.
+#[cfg(test)]
 pub(crate) fn sync_worker_pool_cuts(
     slot: &mut WorkerSlot,
     view: &EpochSharedView,
+) -> Result<(), search::SearchError> {
+    sync_worker_pool_cuts_for_node(slot, view, None)
+}
+
+fn sync_worker_pool_cuts_for_node(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    node_opt: Option<&store::StoredNode>,
 ) -> Result<(), search::SearchError> {
     if !view
         .mip_policy
@@ -793,38 +1242,182 @@ pub(crate) fn sync_worker_pool_cuts(
     }
 
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
-    let delta = round::sync_worker_pool_cuts(
-        &view.shared_pool,
-        &mut slot.worker_cuts,
-        view.ctx.objective.active_level,
-        None,
+    let base_rows = slot
+        .lowered
+        .linear_row_map
+        .len()
+        .saturating_add(slot.lowered.card_row_map.len());
+    let policy_pool_cap = usize::try_from(view.mip_policy.cuts.pool_capacity.get())
+        .unwrap_or(4_096)
+        .max(1);
+    let base_cut_cap = base_rows.div_ceil(2).max(32).min(policy_pool_cap);
+    let pool_ref = view.shared_pool.as_deref().unwrap_or(&slot.local_pool);
+    let desired_all = pool_ref.valid_stamped_refs(view.ctx.objective.active_level, None);
+    slot.state.runtime.clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(desired_all.len()).unwrap_or(u64::MAX),
     );
+    let active_dual_cuts = desired_all
+        .iter()
+        .filter(|stamped| {
+            pool_ref.entry(stamped.row_ref).is_some_and(|entry| {
+                entry.generation == stamped.generation && (entry.sticky || entry.activations >= 2)
+            })
+        })
+        .count();
+    let basis_cuts = if slot.synced_cuts_rev == 0
+        && let Some(node) = node_opt
+        && node.tree.depth == 0
+        && let Some(ref bas) = node.payload.basis
+    {
+        usize::try_from(bas.snapshot.rows())
+            .unwrap_or(0)
+            .saturating_sub(base_rows)
+    } else {
+        slot.state.relaxation.lp.dynamic_cut_count()
+    };
+    let target_cut_cap = base_cut_cap
+        .max(active_dual_cuts)
+        .max(basis_cuts)
+        .min(policy_pool_cap);
+    let desired_set: BTreeSet<pool::StampedRowRef> = desired_all.iter().copied().collect();
+    let mut desired = Vec::with_capacity(desired_all.len().min(target_cut_cap));
+    let mut chosen_set = BTreeSet::new();
+    for rec in &slot.worker_cuts {
+        if desired.len() >= target_cut_cap {
+            break;
+        }
+        if !rec.deactivated && desired_set.contains(&rec.stamped) && chosen_set.insert(rec.stamped)
+        {
+            desired.push(rec.stamped);
+        }
+    }
+    if desired.len() < target_cut_cap {
+        let mut candidates = desired_all
+            .into_iter()
+            .filter(|stamped| !chosen_set.contains(stamped))
+            .filter_map(|stamped| {
+                let entry = pool_ref.entry(stamped.row_ref)?;
+                (entry.generation == stamped.generation).then_some((
+                    !entry.sticky,
+                    entry.activations <= 1,
+                    stamped.generation,
+                    Reverse(entry.activations),
+                    entry.age,
+                    stamped,
+                ))
+            })
+            .collect::<Vec<_>>();
+        if !candidates.is_empty() {
+            let log_n = usize::try_from(candidates.len().ilog2())
+                .unwrap_or(0)
+                .saturating_add(1);
+            slot.state.runtime.clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(candidates.len().saturating_mul(log_n)).unwrap_or(u64::MAX),
+            );
+            candidates.sort_by_key(|item| (item.0, item.1, item.2, item.3, item.4, item.5));
+        }
+        for (_, _, _, _, _, stamped) in candidates
+            .into_iter()
+            .take(target_cut_cap.saturating_sub(desired.len()))
+        {
+            desired.push(stamped);
+        }
+    }
+    desired.sort_by_key(|stamped| (stamped.generation, stamped.row_ref));
+    slot.state.runtime.clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(slot.worker_cuts.len().saturating_add(desired.len())).unwrap_or(u64::MAX),
+    );
+    let delta = pool_ref.sync_worker_delta(&mut slot.worker_cuts, &desired);
 
-    if !delta.forgotten.is_empty() || delta.generation_mismatch_detected {
+    let needs_rebuild = delta.generation_mismatch_detected
+        || slot.state.relaxation.lp.dynamic_cut_count() >= target_cut_cap.saturating_mul(2);
+    if needs_rebuild {
+        let prev_basis = slot
+            .state
+            .relaxation
+            .lp
+            .primal_iterate()
+            .map(|_| slot.state.relaxation.lp.capture_basis(policy::Switch::On));
         let mut fresh_lp =
             session::LpSession::from_lowered(Arc::clone(&slot.lowered), view.mip_policy.lp_bridge);
         fresh_lp.activate_objective(view.ctx.objective.active_slot)?;
-        for rec in &slot.worker_cuts {
-            if !rec.deactivated
-                && let Some(entry) = view.shared_pool.entry(rec.stamped.row_ref)
-                && entry.generation == rec.stamped.generation
-            {
-                let _ = fresh_lp.append_global_integer_row(
-                    entry.cut.terms(),
-                    domain::Range::AtMost(entry.cut.upper()),
-                );
+        let batch_items: Vec<(row_origin::RowRef, &pool::PoolEntry)> = slot
+            .worker_cuts
+            .iter()
+            .filter(|rec| !rec.deactivated)
+            .filter_map(|rec| {
+                pool_ref
+                    .entry(rec.stamped.row_ref)
+                    .filter(|entry| entry.generation == rec.stamped.generation)
+                    .map(|entry| (rec.stamped.row_ref, entry))
+            })
+            .collect();
+        if !batch_items.is_empty() {
+            let batch_nnz: usize = batch_items.iter().map(|&(_, e)| e.cut.terms().len()).sum();
+            slot.state.runtime.clock.record(
+                clock::CounterFamily::Cut,
+                u64::try_from(batch_items.len()).unwrap_or(u64::MAX),
+            );
+            slot.state.runtime.clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(batch_nnz).unwrap_or(u64::MAX),
+            );
+            let batch_rows: Vec<(&[(column::Id, i64)], domain::Range)> = batch_items
+                .iter()
+                .map(|&(_, entry)| (entry.cut.terms(), domain::Range::AtMost(entry.cut.upper())))
+                .collect();
+            if let Ok(appended) = fresh_lp.append_global_integer_rows(&batch_rows) {
+                for (maybe_id, (rref, _)) in appended.into_iter().zip(batch_items) {
+                    if let Some(row_id) = maybe_id {
+                        fresh_lp.set_dynamic_cut_ref(row_id, rref);
+                    }
+                }
             }
         }
+        if let Some(ref b_state) = prev_basis {
+            let _ = fresh_lp.load_basis_or_adapt(b_state);
+        }
         slot.state.relaxation.lp = fresh_lp;
-    } else {
-        for stamped in delta.added {
-            if let Some(entry) = view.shared_pool.entry(stamped.row_ref)
-                && entry.generation == stamped.generation
+        slot.state.on_lp_rebuilt();
+    } else if !delta.added.is_empty() {
+        let batch_items: Vec<(row_origin::RowRef, &pool::PoolEntry)> = delta
+            .added
+            .iter()
+            .filter_map(|stamped| {
+                pool_ref
+                    .entry(stamped.row_ref)
+                    .filter(|entry| entry.generation == stamped.generation)
+                    .map(|entry| (stamped.row_ref, entry))
+            })
+            .collect();
+        if !batch_items.is_empty() {
+            let batch_nnz: usize = batch_items.iter().map(|&(_, e)| e.cut.terms().len()).sum();
+            slot.state.runtime.clock.record(
+                clock::CounterFamily::Cut,
+                u64::try_from(batch_items.len()).unwrap_or(u64::MAX),
+            );
+            slot.state.runtime.clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(batch_nnz).unwrap_or(u64::MAX),
+            );
+            let batch_rows: Vec<(&[(column::Id, i64)], domain::Range)> = batch_items
+                .iter()
+                .map(|&(_, entry)| (entry.cut.terms(), domain::Range::AtMost(entry.cut.upper())))
+                .collect();
+            if let Ok(appended) = slot
+                .state
+                .relaxation
+                .lp
+                .append_global_integer_rows(&batch_rows)
             {
-                let _ = slot.state.relaxation.lp.append_global_integer_row(
-                    entry.cut.terms(),
-                    domain::Range::AtMost(entry.cut.upper()),
-                );
+                for (maybe_id, (rref, _)) in appended.into_iter().zip(batch_items) {
+                    if let Some(row_id) = maybe_id {
+                        slot.state.relaxation.lp.set_dynamic_cut_ref(row_id, rref);
+                    }
+                }
             }
         }
     }
@@ -889,6 +1482,21 @@ fn record_node_step_vipr(
 }
 
 #[cfg(test)]
+impl WorkerSlot {
+    /// Test helper initializing a worker slot from shared level context and policy.
+    pub(crate) fn new(
+        worker_id: clock::WorkerId,
+        ctx: &state::LevelContext,
+        mip_policy: &policy::MipPolicy,
+        epoch_gen: u32,
+    ) -> Result<Self, search::SearchError> {
+        let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
+
+        Self::new_with_lowered(worker_id, ctx, lowered, None, mip_policy, epoch_gen)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -940,15 +1548,18 @@ mod tests {
         let mk_view = |pool_arc: Arc<pool::CutPool>, rev: u64| super::EpochSharedView {
             ctx: Arc::clone(&ctx),
             mip_policy: mip,
-            shared_pool: pool_arc,
+            shared_pool: Some(pool_arc),
             pool_rev: rev,
-            shared_clauses: Arc::new(conflict::ConflictStore::from_policy(&mip.kernel)),
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
             clauses_rev: 1,
-            shared_pseudocosts: Arc::new(super::branch::PseudocostTable::new(1)),
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
             pseudocost_rev: 1,
+            pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             incumbent_bound: None,
-            incumbent_kernel_cand: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 0,
             incumbent_rank: None,
             held_limits: Arc::new(Vec::new()),
@@ -956,6 +1567,7 @@ mod tests {
             heur_ledger_rev: 1,
             topology: worker::ExecutionTopology::SingleWorker,
             root_primals: None,
+            frac_snapshot: None,
             nodes_explored: 0,
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
@@ -1036,15 +1648,18 @@ mod tests {
         let view = super::EpochSharedView {
             ctx,
             mip_policy: mip,
-            shared_pool: Arc::new(pool::CutPool::with_capacity(4)),
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(4))),
             pool_rev: 1,
-            shared_clauses: Arc::new(conflict::ConflictStore::from_policy(&mip.kernel)),
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
             clauses_rev: 1,
-            shared_pseudocosts: Arc::new(super::branch::PseudocostTable::new(1)),
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
             pseudocost_rev: 1,
+            pseudocost_last_writer: None,
             global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
             incumbent_bound: Some(milp_exact::number::Rational::from(10_i64)),
-            incumbent_kernel_cand: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
             incumbent_rev: 1,
             incumbent_rank: None,
             held_limits: Arc::new(Vec::new()),
@@ -1052,6 +1667,7 @@ mod tests {
             heur_ledger_rev: 1,
             topology: worker::ExecutionTopology::SingleWorker,
             root_primals: None,
+            frac_snapshot: None,
             nodes_explored: 1,
             epoch_index: 1,
             metrics,
@@ -1061,16 +1677,487 @@ mod tests {
         };
 
         let rins_budget =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot());
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None);
         assert!(
-            rins_budget < wu(8_192),
-            "low NodeLp must keep LNS budget proportional ({rins_budget})"
+            rins_budget >= wu(4_096) && rins_budget <= wu(16_384),
+            "tiny model early tree LNS must get nnz-scaled warmup floor, not 524k ({rins_budget})"
         );
-        let round_budget =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rounding.slot());
+        let clamped_budget = super::compute_tree_heur_budget(
+            &view,
+            super::ledger::RuleFamily::Rins.slot(),
+            Some(wu(2_048)),
+        );
+        assert_eq!(
+            clamped_budget,
+            wu(2_048),
+            "phase remaining cap must hard-clamp tree LNS budget"
+        );
+        let round_budget = super::compute_tree_heur_budget(
+            &view,
+            super::ledger::RuleFamily::Rounding.slot(),
+            None,
+        );
         assert!(
             round_budget < wu(8_192),
             "low NodeLp must keep standard tree heur budget proportional ({round_budget})"
         );
+
+        let mut high_metrics = metrics::Metrics::new();
+        high_metrics.record_phase(metrics::Phase::RootLp, wu(2_000_000));
+        high_metrics.record_phase(metrics::Phase::NodeLp, wu(6_000_000));
+        let high_view = super::EpochSharedView {
+            metrics: high_metrics,
+            ..view
+        };
+        let dive_budget = super::compute_tree_heur_budget(
+            &high_view,
+            super::ledger::RuleFamily::Dive(super::ledger::DiveArm::Fractional).slot(),
+            None,
+        );
+        assert!(
+            dive_budget > wu(131_072) && dive_budget <= wu(1_048_576),
+            "LP-backed Dive must scale std_cap up to 1_048_576 WU (got {dive_budget})"
+        );
+        let pump_budget = super::compute_tree_heur_budget(
+            &high_view,
+            super::ledger::RuleFamily::FeasibilityPump.slot(),
+            None,
+        );
+        assert_eq!(pump_budget, dive_budget);
+        let lp_free_budget = super::compute_tree_heur_budget(
+            &high_view,
+            super::ledger::RuleFamily::Rounding.slot(),
+            None,
+        );
+        assert_eq!(
+            lp_free_budget,
+            wu(131_072),
+            "LP-free standard rules must remain capped at 131_072 WU"
+        );
+    }
+
+    #[test]
+    fn single_worker_execute_preserves_plunge_child_order() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(3),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 3), (x2, 5)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let root_node = super::store::StoredNode::root(super::space::node::NodeId::new(0, 1), 0);
+        let mut queue = super::store::FrontierQueue::new(mip.branch.node_selection);
+        queue.push(root_node);
+        let popped = queue.pop_next().expect("root popped");
+
+        let view = super::EpochSharedView {
+            ctx: Arc::clone(&ctx),
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(4))),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(2))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 0,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+        let assignment = super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: super::search::EpochTaskKind::NodeBatch,
+            node: Some(popped),
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            heur_mode: super::epoch::TreeHeurMode::SingleSlot,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
+        };
+        let res = super::execute_worker_assignment(&mut slot, &assignment, &view, None)
+            .expect("worker step");
+
+        assert_eq!(
+            res.spawned.len(),
+            2,
+            "root LP relaxation is fractional and must branch"
+        );
+        let expected_plunge_delta = res
+            .spawned
+            .first()
+            .and_then(|n| n.payload.deltas.last())
+            .map(|d| (d.column, d.side, d.value));
+        for child in res.spawned {
+            queue.push(child);
+        }
+        let plunged = queue.pop_next().expect("plunged child");
+        let actual_delta = plunged
+            .payload
+            .deltas
+            .last()
+            .map(|d| (d.column, d.side, d.value));
+        assert_eq!(
+            actual_delta, expected_plunge_delta,
+            "SingleWorker must plunge into spawned[0] first"
+        );
+    }
+
+    #[test]
+    fn worker_cut_sync_retains_root_cuts_in_generation_order_before_tree_cuts() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..4).map(|_| b.add_binary().expect("x")).collect();
+        for i in 0..4 {
+            let x_a = vars.get(i).copied().expect("xa");
+            let x_b = vars.get((i + 1) % 4).copied().expect("xb");
+            b.add_linear_domain(
+                vec![(x_a, 1), (x_b, 1)],
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        // Base cap = base_rows.div_ceil(2).max(32) = 32; 32 active root cuts remain retained.
+        let mut shared_pool = pool::CutPool::with_capacity(128);
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        );
+
+        // Insert 32 root cuts (activated in primary LP, activations >= 2), freeing slot 0 first so a
+        // later cut reuses slot 0 with a higher generation.
+        let mut root_refs = Vec::new();
+        let x0 = vars.first().copied().expect("x0");
+        let x1 = vars.get(1).copied().expect("x1");
+        let sacrificial = cut::Cut::new(
+            cut::SeparatorSlot::Mir,
+            vec![(x0, 99), (x1, 1)],
+            99,
+            proof.clone(),
+        )
+        .expect("sac");
+        let sac_ref = shared_pool.insert(sacrificial).expect("sac_ins");
+        for k in 0..32_i64 {
+            let c = cut::Cut::new(
+                cut::SeparatorSlot::Mir,
+                vec![(x0, k + 1), (x1, 1)],
+                k + 2,
+                proof.clone(),
+            )
+            .expect("root_cut");
+            let sref = shared_pool.insert(c).expect("root_ins");
+            shared_pool.mark_active(sref.row_ref);
+            root_refs.push(sref);
+        }
+        let _ = shared_pool.remove(sac_ref.row_ref);
+        // Reusing freed slot 0 for a later tree cut (activations == 1, age == 0, higher generation).
+        let tree_reused =
+            cut::Cut::new(cut::SeparatorSlot::Mir, vec![(x0, 77), (x1, 2)], 78, proof)
+                .expect("tree_cut");
+        let tree_sref = shared_pool.insert(tree_reused).expect("tree_ins");
+        assert_eq!(tree_sref.row_ref, sac_ref.row_ref);
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let view = super::EpochSharedView {
+            ctx,
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(shared_pool)),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 0,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+
+        super::sync_worker_pool_cuts(&mut slot, &view).expect("sync");
+        assert_eq!(slot.worker_cuts.len(), 32);
+        let retained: Vec<_> = slot.worker_cuts.iter().map(|r| r.stamped).collect();
+        assert!(
+            !retained.contains(&tree_sref),
+            "later unactivated tree cut reusing slot 0 must not displace root cuts"
+        );
+        assert_eq!(
+            retained, root_refs,
+            "root cuts must be retained in chronological generation order matching primary_lp"
+        );
+        assert!(
+            slot.state
+                .pending
+                .metrics
+                .phase_sub_ticks
+                .get(metrics::Phase::RestartLexHandoff.index())
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "cut pool scan and insertion must be charged honestly to DetClock"
+        );
+    }
+
+    #[test]
+    fn worker_cut_sync_scales_past_256_active_root_cuts_without_thrashing() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtLeast(1),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 2)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut shared_pool = pool::CutPool::with_capacity(512);
+        let proof = cut::CutProof::combined(
+            prob.validity(),
+            cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
+        );
+        for k in 0..300_i64 {
+            let c = cut::Cut::new(
+                cut::SeparatorSlot::Mir,
+                vec![(x0, k + 1), (x1, 1)],
+                k + 2,
+                proof.clone(),
+            )
+            .expect("cut");
+            let sref = shared_pool.insert(c).expect("ins");
+            shared_pool.mark_active(sref.row_ref);
+        }
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let view = super::EpochSharedView {
+            ctx,
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(shared_pool)),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 0,
+            epoch_index: 0,
+            metrics: metrics::Metrics::new(),
+            level_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+        super::sync_worker_pool_cuts(&mut slot, &view).expect("sync");
+        assert_eq!(slot.worker_cuts.len(), 300);
+        assert_eq!(slot.state.relaxation.lp.dynamic_cut_count(), 300);
+    }
+
+    #[test]
+    fn tree_lns_cap_reaches_submip_work_cap_and_deferred_root_fires_once() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(3),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 3), (x2, 5)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mut mip = policy::MipPolicy::default();
+        mip.heur.submip.submip_work_cap = policy::DetBudget::from_ticks(2_048);
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+
+        let mut high_metrics = metrics::Metrics::new();
+        high_metrics.record_phase(metrics::Phase::RootLp, wu(6_000_000));
+        high_metrics.record_phase(metrics::Phase::NodeLp, wu(6_000_000));
+
+        let view = super::EpochSharedView {
+            ctx: Arc::clone(&ctx),
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(4))),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 16,
+            epoch_index: 2,
+            metrics: high_metrics,
+            level_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+
+        // 12M lp_ref / 4 * 3/2 = 4.5M WU, clamped at 2,048 ticks (2,097,152 WU) or phase rem cap.
+        let unclipped =
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None);
+        assert_eq!(unclipped, policy::DetBudget::from_ticks(2_048).sub_ticks());
+        let bounded = super::compute_tree_heur_budget(
+            &view,
+            super::ledger::RuleFamily::Rins.slot(),
+            Some(wu(1_500_000)),
+        );
+        assert_eq!(bounded, wu(1_500_000));
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let assign = super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: super::search::EpochTaskKind::HeuristicSlot(
+                super::ledger::RuleFamily::FeasibilityPump.slot(),
+            ),
+            node: None,
+            tree_heur: Some(super::ledger::RuleFamily::FeasibilityPump.slot()),
+            tree_heur_cap_sub_ticks: Some(wu(524_288)),
+            heur_mode: super::epoch::TreeHeurMode::DeferredRoot,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
+        };
+        let res1 = super::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run1");
+        assert!(slot.deferred_root_fired);
+        assert!(res1.heur_ledger.is_deferred_root_fired());
+        assert!(res1.heur_ledger.global().calls > 0);
+        assert!(!res1.candidates.is_empty());
+
+        let res2 = super::execute_worker_assignment(&mut slot, &assign, &view, None).expect("run2");
+        assert_eq!(res2.heur_ledger.global().calls, 0);
+    }
+
+    #[test]
+    fn eval_relaxed_obj_uses_active_lex_level_slot() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 10), (x1, 1)],
+            1_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 7)],
+            3_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl1");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 1, None);
+        let primals = [1.0_f64, 0.5_f64];
+
+        let val = super::eval_relaxed_obj_f64(
+            &ctx.problems.kernel_model,
+            ctx.objective.active_slot,
+            &primals,
+        );
+        assert!((val - 8.5).abs() < 1e-12);
     }
 }

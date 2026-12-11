@@ -331,7 +331,10 @@ pub fn compute_stage_allowance(
     }
 
     let slot_idx = req.slot.index();
-    let global = slots.first().copied().unwrap_or_default();
+    let tree_global = slots
+        .get(TREE_GLOBAL_SLOT.index())
+        .copied()
+        .unwrap_or_default();
     let stat = slots.get(slot_idx).copied().unwrap_or_default();
 
     let inv_cap = req
@@ -354,17 +357,15 @@ pub fn compute_stage_allowance(
                 .total_node_work_sub_ticks
                 .saturating_mul(u64::from(cfg.global_share_per_mille.get()))
                 / 1_000;
-            let remaining_global = global_cap.saturating_sub(global.work_spent_sub_ticks);
+            let remaining_global = global_cap.saturating_sub(tree_global.work_spent_sub_ticks);
             let decay_num = u128::from(cfg.root_decay_nodes.get());
             let decay_den = decay_num.saturating_add(u128::from(req.tree_nodes_explored));
-            let base = if stat.calls == 0 {
-                cfg.first_call_min_surplus.sub_ticks()
-            } else if req.lns_class == heur::LnsClass::Lns
-                && stat.average_work_sub_ticks() < cfg.first_call_min_surplus.sub_ticks()
-            {
+            let base = if req.lns_class == heur::LnsClass::Lns && stat.calls == 0 {
                 cfg.first_call_min_surplus
                     .sub_ticks()
                     .max(submip.submip_work_cap.sub_ticks() / 2)
+            } else if stat.calls == 0 {
+                cfg.first_call_min_surplus.sub_ticks()
             } else {
                 stat.average_work_sub_ticks()
                     .saturating_mul(u64::from(cfg.repeat_avg_mult.get()))
@@ -375,18 +376,33 @@ pub fn compute_stage_allowance(
                 .checked_div(decay_den.max(1))
                 .unwrap_or(0);
             let decayed_u64 = u64::try_from(decayed).unwrap_or(u64::MAX);
-            let unboosted = decayed_u64.max(cfg.root_base_budget.sub_ticks() / 4);
+            let lns_floor = if req.lns_class == heur::LnsClass::Lns {
+                if req.gap == heur::GapStatus::NoIncumbent {
+                    clock::DetClock::work_units_to_sub_ticks(LNS_NO_INC_FLOOR_WU)
+                } else {
+                    clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU)
+                }
+            } else {
+                0
+            };
+            let unboosted = decayed_u64.max(if req.lns_class == heur::LnsClass::Lns {
+                lns_floor
+            } else {
+                cfg.root_base_budget.sub_ticks() / 4
+            });
             let no_inc_floor = if req.gap == heur::GapStatus::NoIncumbent {
                 cfg.root_base_budget.sub_ticks() / 4
             } else {
                 0
             };
 
-            unboosted.min(
-                remaining_global
-                    .max(cfg.first_call_min_surplus.sub_ticks())
-                    .max(no_inc_floor),
-            )
+            unboosted
+                .min(
+                    remaining_global
+                        .max(cfg.first_call_min_surplus.sub_ticks())
+                        .max(no_inc_floor),
+                )
+                .max(lns_floor)
         }
         heur::ExecutionStage::Polish => cfg
             .root_base_budget
@@ -426,29 +442,80 @@ pub fn compute_stage_allowance(
         scaled = scaled.saturating_mul(3) / 4;
     }
 
+    let lns_inv_floor = if req.lns_class == heur::LnsClass::Lns {
+        if req.gap == heur::GapStatus::NoIncumbent {
+            clock::DetClock::work_units_to_sub_ticks(LNS_NO_INC_FLOOR_WU)
+        } else {
+            clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU)
+        }
+    } else {
+        0
+    };
     let capped = if inv_cap > 0 && req.stage == heur::ExecutionStage::Tree {
-        scaled.min(inv_cap.max(cfg.first_call_min_surplus.sub_ticks()))
+        scaled.min(
+            inv_cap
+                .max(cfg.first_call_min_surplus.sub_ticks())
+                .max(lns_inv_floor),
+        )
     } else {
         scaled
     };
 
-    let lns_bailed_without_lp = req.lns_class == heur::LnsClass::Lns
-        && stat.calls > 0
-        && stat.average_work_sub_ticks() < cfg.first_call_min_surplus.sub_ticks();
-    let shift = if lns_bailed_without_lp {
-        0
+    let max_shift = if req.lns_class == heur::LnsClass::Lns {
+        u32::from(cfg.miss_backoff_max_shift.get()).min(MAX_LNS_BACKOFF_SHIFT)
     } else {
-        stat.consecutive_misses
-            .min(u32::from(cfg.miss_backoff_max_shift.get()))
+        u32::from(cfg.miss_backoff_max_shift.get())
+    };
+    let shift = stat.consecutive_misses.min(max_shift);
+
+    let shifted = capped >> shift;
+    let min_tree_lns = min_tree_lns_budget_sub_ticks(submip);
+    let lp_since_last = req
+        .cumulative_lp_work_sub_ticks
+        .saturating_sub(stat.tree_lp_checkpoint_sub_ticks);
+    let min_lns_due_lp = min_tree_lns.checked_shl(shift).unwrap_or(u64::MAX);
+    let lns_allowance = if req.stage == heur::ExecutionStage::Tree
+        && req.lns_class == heur::LnsClass::Lns
+        && (stat.calls == 0 || lp_since_last >= min_lns_due_lp)
+    {
+        shifted.max(min_tree_lns)
+    } else {
+        shifted
+    };
+    let bounded = if req.lns_class == heur::LnsClass::Lns && submip.submip_work_cap.sub_ticks() > 0
+    {
+        lns_allowance.min(submip.submip_work_cap.sub_ticks())
+    } else {
+        lns_allowance
     };
 
-    (capped >> shift).max(u64::from(stat.calls == 0))
+    bounded.max(u64::from(stat.calls == 0))
 }
 
 const TREE_COOLDOWN_SHALLOW_WU: u64 = 8_192;
 const TREE_COOLDOWN_MEDIUM_WU: u64 = 16_384;
 const TREE_COOLDOWN_HEAVY_WU: u64 = 32_768;
+const LNS_WITH_INC_FLOOR_WU: u64 = 32_768;
+const LNS_NO_INC_FLOOR_WU: u64 = 131_072;
+const MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 const MAX_COOLDOWN_SHIFT: u32 = 16;
+const DEFERRED_ROOT_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(47);
+const TREE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(48);
+
+/// Returns the unified minimum deterministic work threshold (in sub-ticks) required before
+/// launching an LNS sub-MIP pass in tree search or Stage 4.
+#[must_use]
+pub(crate) const fn min_tree_lns_budget_sub_ticks(submip: &policy::SubMipPolicy) -> u64 {
+    let floor = clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU);
+    let cap = submip.submip_work_cap.sub_ticks();
+    if cap == 0 {
+        1
+    } else if floor < cap {
+        floor
+    } else {
+        cap
+    }
+}
 
 /// Returns the baseline LP-work cooldown interval (in deterministic sub-ticks) between tree
 /// heuristic attempts for `slot`.
@@ -490,13 +557,44 @@ pub fn base_tree_cooldown_sub_ticks(slot: policy::HeuristicSlot, has_incumbent: 
 }
 
 impl super::HeuristicLedger {
+    /// Accumulates `Tree`-stage heuristic work separately so `PreLp` and `Root`
+    /// heuristic spending does not exhaust the tree 15% `global_cap`.
+    pub fn record_tree_work(&mut self, work_sub_ticks: u64) {
+        if let Some(entry) = self.slots.get_mut(TREE_GLOBAL_SLOT.index()) {
+            entry.work_spent_sub_ticks = entry.work_spent_sub_ticks.saturating_add(work_sub_ticks);
+        }
+    }
+
+    /// Returns cumulative `Tree`-stage heuristic work recorded via [`Self::record_tree_work`].
+    #[must_use]
+    pub fn tree_work_spent_sub_ticks(&self) -> u64 {
+        self.slots
+            .get(TREE_GLOBAL_SLOT.index())
+            .map_or(0, |s| s.work_spent_sub_ticks)
+    }
+
+    /// Returns `true` once the one-shot tree deferred-root heuristic pass has been dispatched.
+    #[must_use]
+    pub fn is_deferred_root_fired(&self) -> bool {
+        self.slots
+            .get(DEFERRED_ROOT_SLOT.index())
+            .is_some_and(|s| s.calls > 0)
+    }
+
+    /// Marks the one-shot tree deferred-root heuristic pass as dispatched across barriers.
+    pub fn mark_deferred_root_fired(&mut self) {
+        if let Some(entry) = self.slots.get_mut(DEFERRED_ROOT_SLOT.index()) {
+            entry.calls = entry.calls.saturating_add(1);
+        }
+    }
+
     /// Returns the cumulative `NodeLp` work (in sub-ticks) recorded at the most recent tree
     /// attempt for `slot`.
     #[must_use]
     pub fn tree_lp_checkpoint(&self, slot: policy::HeuristicSlot) -> u64 {
         self.slots
             .get(slot.index())
-            .map_or(0, |s| s.best_improvement_ppm)
+            .map_or(0, |s| s.tree_lp_checkpoint_sub_ticks)
     }
 
     /// Records the cumulative `NodeLp` work (in sub-ticks) at the latest tree attempt for `slot`
@@ -506,7 +604,7 @@ impl super::HeuristicLedger {
             return;
         }
         if let Some(entry) = self.slots.get_mut(slot.index()) {
-            entry.best_improvement_ppm = entry.best_improvement_ppm.max(lp_sub);
+            entry.tree_lp_checkpoint_sub_ticks = entry.tree_lp_checkpoint_sub_ticks.max(lp_sub);
         }
     }
 
@@ -521,9 +619,14 @@ impl super::HeuristicLedger {
     ) -> u64 {
         let base = base_tree_cooldown_sub_ticks(slot, has_incumbent);
         let stat = self.slot(slot);
+        let max_shift = if slot_lns_class(slot) == heur::LnsClass::Lns {
+            u32::from(cfg.miss_backoff_max_shift.get()).min(MAX_LNS_BACKOFF_SHIFT)
+        } else {
+            u32::from(cfg.miss_backoff_max_shift.get())
+        };
         let shift = stat
             .consecutive_misses
-            .min(u32::from(cfg.miss_backoff_max_shift.get()))
+            .min(max_shift)
             .min(MAX_COOLDOWN_SHIFT);
 
         base.checked_shl(shift).unwrap_or(u64::MAX)
@@ -541,10 +644,10 @@ impl super::HeuristicLedger {
     ) -> bool {
         let stat = self.slot(slot);
         let cooldown_sub = self.tree_cooldown_sub_ticks(slot, has_incumbent, cfg);
-        if stat.calls == 0 {
+        let last_lp_sub = self.tree_lp_checkpoint(slot);
+        if stat.calls == 0 && last_lp_sub == 0 {
             return lp_sub >= cooldown_sub / 4;
         }
-        let last_lp_sub = self.tree_lp_checkpoint(slot);
 
         lp_sub.saturating_sub(last_lp_sub) >= cooldown_sub
     }
@@ -925,9 +1028,10 @@ mod tests {
     }
 
     #[test]
-    fn lns_allowance_not_slashed_after_zero_lp_build_bailout() {
+    fn lns_allowance_backs_off_smoothly_to_lns_floor_shift_on_small_misses() {
         let mut slots = [heur::SlotStats::default(); policy::HEURISTIC_SLOT_COUNT];
         let rins_slot = super::RuleFamily::Rins.slot();
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
         if let Some(entry) = slots.get_mut(rins_slot.index()) {
             entry.calls = 3;
             entry.consecutive_misses = 3;
@@ -950,9 +1054,10 @@ mod tests {
             &heur_pol.ledger,
             &heur_pol.submip,
         );
-        assert!(
-            allowance >= heur_pol.ledger.first_call_min_surplus.sub_ticks(),
-            "LNS bailout without LP must not slash allowance: got {allowance}"
+        let expected_floor = wu(super::LNS_WITH_INC_FLOOR_WU) >> super::MAX_LNS_BACKOFF_SHIFT;
+        assert_eq!(
+            allowance, expected_floor,
+            "LNS allowance must back off smoothly and stay floored at lns_floor >> MAX_LNS_BACKOFF_SHIFT"
         );
     }
 
@@ -1020,5 +1125,298 @@ mod tests {
         peer.record_tree_lp_checkpoint(slot, wu(64_000));
         ledger.merge_barrier_delta(&peer);
         assert_eq!(ledger.tree_lp_checkpoint(slot), wu(64_000));
+    }
+
+    #[test]
+    fn tree_lns_miss_records_honest_slot_and_paces_via_lp_checkpoint() {
+        let mut ledger = heur::HeuristicLedger::new();
+        let cfg = policy::LedgerPolicy::default();
+        let rins_slot = super::RuleFamily::Rins.slot();
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+
+        let base_cooldown = super::base_tree_cooldown_sub_ticks(rins_slot, true);
+        ledger.record(heur::LedgerDelta::new(
+            rins_slot,
+            wu(1),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        ledger.record_tree_lp_checkpoint(rins_slot, wu(10_000));
+        assert_eq!(ledger.slot(rins_slot).calls, 1);
+        let cooled_once = base_cooldown.saturating_mul(2);
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            cooled_once
+        );
+        assert!(!ledger.is_tree_slot_due(rins_slot, wu(10_000), true, &cfg));
+        assert!(!ledger.is_tree_slot_due(
+            rins_slot,
+            wu(10_000).saturating_add(cooled_once).saturating_sub(1),
+            true,
+            &cfg
+        ));
+        assert!(ledger.is_tree_slot_due(
+            rins_slot,
+            wu(10_000).saturating_add(cooled_once),
+            true,
+            &cfg
+        ));
+
+        for _ in 0..4 {
+            ledger.record(heur::LedgerDelta::new(
+                rins_slot,
+                wu(1),
+                heur::SlotOutcome::NoSolution,
+                0,
+            ));
+        }
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            base_cooldown.saturating_mul(8)
+        );
+    }
+
+    #[test]
+    fn tree_lns_allowance_decays_on_productive_misses_without_524k_floor() {
+        let mut slots = [heur::SlotStats::default(); policy::HEURISTIC_SLOT_COUNT];
+        let rins_slot = super::RuleFamily::Rins.slot();
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+        if let Some(entry) = slots.get_mut(rins_slot.index()) {
+            entry.calls = 4;
+            entry.consecutive_misses = 4;
+            entry.work_spent_sub_ticks = wu(131_072);
+        }
+        let heur_pol = policy::HeurPolicy::default();
+        let allowance = super::compute_stage_allowance(
+            &slots,
+            heur::AllowanceRequest {
+                slot: rins_slot,
+                stage: heur::ExecutionStage::Tree,
+                gap: heur::GapStatus::Wide,
+                total_node_work_sub_ticks: wu(400_000),
+                cumulative_lp_work_sub_ticks: wu(200_000),
+                tree_nodes_explored: 64,
+                integer_density_per_mille: policy::PerMille::const_clamped(500),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: heur::LnsClass::Lns,
+            },
+            &heur_pol.ledger,
+            &heur_pol.submip,
+        );
+        assert!(
+            allowance < wu(16_384),
+            "4 consecutive real LNS misses must decay below 16k WU (got {allowance})"
+        );
+    }
+
+    #[test]
+    fn tree_lns_misses_scale_exponential_cooldown_smoothly_up_to_8x_across_sizes() {
+        let mut ledger = heur::HeuristicLedger::new();
+        let cfg = policy::LedgerPolicy::default();
+        let submip = policy::SubMipPolicy::default();
+        let rins_slot = super::RuleFamily::Rins.slot();
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+        let base_cooldown = super::base_tree_cooldown_sub_ticks(rins_slot, true);
+
+        assert_eq!(
+            super::min_tree_lns_budget_sub_ticks(&submip),
+            wu(super::LNS_WITH_INC_FLOOR_WU)
+        );
+
+        // Misses of all sizes (1_024, 8_192, 10_240 WU) back off smoothly up to 8x.
+        ledger.record(heur::LedgerDelta::new(
+            rins_slot,
+            wu(1_024),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            base_cooldown.saturating_mul(2)
+        );
+
+        ledger.record(heur::LedgerDelta::new(
+            rins_slot,
+            wu(8_192),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            base_cooldown.saturating_mul(4)
+        );
+
+        ledger.record(heur::LedgerDelta::new(
+            rins_slot,
+            wu(10_240),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            base_cooldown.saturating_mul(8)
+        );
+
+        let mut slots = [heur::SlotStats::default(); policy::HEURISTIC_SLOT_COUNT];
+        if let Some(entry) = slots.get_mut(rins_slot.index()) {
+            *entry = ledger.slot(rins_slot);
+        }
+        let shifted_allowance = super::compute_stage_allowance(
+            &slots,
+            heur::AllowanceRequest {
+                slot: rins_slot,
+                stage: heur::ExecutionStage::Tree,
+                gap: heur::GapStatus::Wide,
+                total_node_work_sub_ticks: wu(400_000),
+                cumulative_lp_work_sub_ticks: wu(200_000),
+                tree_nodes_explored: 32,
+                integer_density_per_mille: policy::PerMille::const_clamped(500),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: heur::LnsClass::Lns,
+            },
+            &cfg,
+            &submip,
+        );
+        assert!(shifted_allowance >= wu(super::LNS_WITH_INC_FLOOR_WU) >> 3);
+
+        // Reset misses to 0 to compare shifted vs unshifted allowance cleanly.
+        if let Some(entry) = slots.get_mut(rins_slot.index()) {
+            entry.consecutive_misses = 0;
+        }
+        let unshifted_allowance = super::compute_stage_allowance(
+            &slots,
+            heur::AllowanceRequest {
+                slot: rins_slot,
+                stage: heur::ExecutionStage::Tree,
+                gap: heur::GapStatus::Wide,
+                total_node_work_sub_ticks: wu(400_000),
+                cumulative_lp_work_sub_ticks: wu(200_000),
+                tree_nodes_explored: 32,
+                integer_density_per_mille: policy::PerMille::const_clamped(500),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: heur::LnsClass::Lns,
+            },
+            &cfg,
+            &submip,
+        );
+        assert_eq!(shifted_allowance, unshifted_allowance >> 3);
+
+        // LNS backoff shift is capped at 3 so cooldown never explodes past 8x base.
+        for _ in 0..4 {
+            ledger.record(heur::LedgerDelta::new(
+                rins_slot,
+                wu(10_240),
+                heur::SlotOutcome::NoSolution,
+                0,
+            ));
+        }
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(rins_slot, true, &cfg),
+            base_cooldown.saturating_mul(8)
+        );
+    }
+
+    #[test]
+    fn tree_global_cap_excludes_root_work_and_preserves_lns_floor_after_clamp() {
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+        let heur_pol = policy::HeurPolicy::default();
+        let rins_slot = super::RuleFamily::Rins.slot();
+        let mut ledger = heur::HeuristicLedger::new();
+
+        // Heavy PreLp/Root work recorded only in GLOBAL (slot 0) must not starve Tree allowance.
+        ledger.record(heur::LedgerDelta::new(
+            super::RuleFamily::FeasibilityPump.slot(),
+            wu(4_000_000),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        let req_with_inc = heur::AllowanceRequest {
+            slot: rins_slot,
+            stage: heur::ExecutionStage::Tree,
+            gap: heur::GapStatus::Wide,
+            total_node_work_sub_ticks: wu(5_000_000),
+            cumulative_lp_work_sub_ticks: wu(2_000_000),
+            tree_nodes_explored: 20,
+            integer_density_per_mille: policy::PerMille::const_clamped(500),
+            dual_stagnated: heur::DualStagnationState::Nominal,
+            lns_class: heur::LnsClass::Lns,
+        };
+        let allowance_unstarved = ledger.stage_allowance(req_with_inc, &heur_pol);
+        assert!(
+            allowance_unstarved.sub_ticks() >= wu(262_144),
+            "root work must not zero out Tree remaining_global (got {})",
+            allowance_unstarved.sub_ticks()
+        );
+
+        // Once Tree-stage work itself exhausts global_cap, lns_floor (32,768 WU with incumbent,
+        // 131,072 WU without incumbent) must still survive the first_call_min_surplus clamp.
+        ledger.record_tree_work(wu(1_000_000));
+        let allowance_at_tree_cap_inc = ledger.stage_allowance(req_with_inc, &heur_pol);
+        assert!(
+            allowance_at_tree_cap_inc.sub_ticks() >= wu(32_768),
+            "with-incumbent lns_floor must survive remaining_global == 0 (got {})",
+            allowance_at_tree_cap_inc.sub_ticks()
+        );
+
+        let req_no_inc = heur::AllowanceRequest {
+            gap: heur::GapStatus::NoIncumbent,
+            ..req_with_inc
+        };
+        let allowance_at_tree_cap_no_inc = ledger.stage_allowance(req_no_inc, &heur_pol);
+        assert!(
+            allowance_at_tree_cap_no_inc.sub_ticks() >= wu(131_072),
+            "no-incumbent lns_floor must survive remaining_global == 0 (got {})",
+            allowance_at_tree_cap_no_inc.sub_ticks()
+        );
+    }
+
+    #[test]
+    fn tree_lns_nominal_gap_after_first_miss_waits_for_lp_and_meets_min_budget() {
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+        let heur_pol = policy::HeurPolicy::default();
+        let min_lns = super::min_tree_lns_budget_sub_ticks(&heur_pol.submip);
+        let mut ledger = heur::HeuristicLedger::new();
+        let rins_slot = super::RuleFamily::Rins.slot();
+
+        // First call at checkpoint 10,000 WU misses -> consecutive_misses = 1, cooldown = 65,536 WU.
+        ledger.record(heur::LedgerDelta::new(
+            rins_slot,
+            min_lns,
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        ledger.record_tree_lp_checkpoint(rins_slot, wu(10_000));
+
+        // Before lp_since_last reaches 65,536 WU, slot is not due (waits smoothly).
+        assert!(!ledger.is_tree_slot_due(
+            rins_slot,
+            wu(10_000) + wu(65_536) - 1,
+            true,
+            &heur_pol.ledger,
+        ));
+
+        // Once lp_since_last accrues to 65,536 WU (total LP = 75,536 WU), slot becomes due AND
+        // Nominal-gap allowance meets min_tree_lns_budget_sub_ticks without lockout.
+        let due_lp = wu(10_000) + wu(65_536);
+        assert!(ledger.is_tree_slot_due(rins_slot, due_lp, true, &heur_pol.ledger));
+        let allowance = ledger.stage_allowance(
+            heur::AllowanceRequest {
+                slot: rins_slot,
+                stage: heur::ExecutionStage::Tree,
+                gap: heur::GapStatus::Nominal,
+                total_node_work_sub_ticks: wu(200_000),
+                cumulative_lp_work_sub_ticks: due_lp,
+                tree_nodes_explored: 24,
+                integer_density_per_mille: policy::PerMille::const_clamped(500),
+                dual_stagnated: heur::DualStagnationState::Nominal,
+                lns_class: heur::LnsClass::Lns,
+            },
+            &heur_pol,
+        );
+        assert!(
+            allowance.sub_ticks() >= min_lns,
+            "due Tree LNS under GapStatus::Nominal after 1st miss must meet min_tree_lns_budget_sub_ticks ({min_lns}), got {}",
+            allowance.sub_ticks()
+        );
     }
 }

@@ -71,6 +71,13 @@ pub fn extract_covering_groups(ws: &working::Working) -> Vec<CoveringGroup> {
         }
     }
 
+    groups.sort_by(|a, b| {
+        a.budget_k
+            .cmp(&b.budget_k)
+            .then_with(|| a.literals.len().cmp(&b.literals.len()))
+            .then_with(|| a.literals.cmp(&b.literals))
+    });
+
     groups
 }
 
@@ -878,13 +885,35 @@ pub fn run_cardinality_covering_refutations(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
+    const MIN_WARMUP_SWITCHES: u64 = 24;
+    const MIN_WARMUP_WORK_UNITS: u64 = 1_024;
+    const MIN_REDUCTIONS_PER_K_WU: u64 = 2;
+
+    if groups.is_empty() || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+        return Ok(false);
+    }
+
     let mut progress = false;
     let mut prober = SwitchProber::new(ws);
     let _ = engine;
+    let start_sub = clock.spent_sub_ticks();
+    let start_fixings = ws.counts.probing_fixings;
+    let mut switches_probed = 0_u64;
 
     for group in groups {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             return Ok(progress);
+        }
+        let spent_wu = clock::DetClock::sub_ticks_to_work_units(
+            clock.spent_sub_ticks().saturating_sub(start_sub),
+        );
+        let reductions =
+            u64::try_from(ws.counts.probing_fixings.saturating_sub(start_fixings)).unwrap_or(0);
+        if switches_probed >= MIN_WARMUP_SWITCHES
+            && spent_wu >= MIN_WARMUP_WORK_UNITS
+            && reductions.saturating_mul(1_000) < spent_wu.saturating_mul(MIN_REDUCTIONS_PER_K_WU)
+        {
+            break;
         }
         let k = group.literals.len();
         let mut budget = group.budget_k as usize;
@@ -904,6 +933,7 @@ pub fn run_cardinality_covering_refutations(
             if !ws.is_binary(col) {
                 continue;
             }
+            switches_probed = switches_probed.saturating_add(1);
             let off_val = 1 - trig;
             let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
             let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);

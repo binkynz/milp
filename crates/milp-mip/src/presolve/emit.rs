@@ -10,7 +10,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem};
 
@@ -44,8 +44,10 @@ pub fn emit_reduced(
     // Any column referenced by a live row, indicator (trigger or payload), cardinality,
     // protected level row, or tie order CANNOT be dropped even if fixed on partial crush!
     let mut referenced = vec![false; n];
+    let mut scan_ops = 0_u64;
     for row in &ws.rows {
         if row.live {
+            scan_ops = scan_ops.saturating_add(u64::try_from(row.terms.len()).unwrap_or(0));
             for &(s, a) in &row.terms {
                 if a != 0
                     && let Some(f) = referenced.get_mut(s as usize)
@@ -57,6 +59,9 @@ pub fn emit_reduced(
     }
     for ind in &ws.indicators {
         if ind.live {
+            scan_ops = scan_ops
+                .saturating_add(1)
+                .saturating_add(u64::try_from(ind.terms.len()).unwrap_or(0));
             if let Some(f) = referenced.get_mut(ind.literal as usize) {
                 *f = true;
             }
@@ -71,6 +76,7 @@ pub fn emit_reduced(
     }
     for card in &ws.cardinalities {
         if card.live {
+            scan_ops = scan_ops.saturating_add(u64::try_from(card.columns.len()).unwrap_or(0));
             for &s in &card.columns {
                 if let Some(f) = referenced.get_mut(s as usize) {
                     *f = true;
@@ -78,6 +84,13 @@ pub fn emit_reduced(
             }
         }
     }
+    clock.record(
+        clock::CounterFamily::Detection,
+        scan_ops
+            .saturating_add(u64::try_from(n).unwrap_or(0))
+            .div_ceil(8)
+            .max(1),
+    );
 
     let mut is_subst = vec![false; n];
     for f in &ws.substitutions {
@@ -449,36 +462,21 @@ pub fn emit_reduced(
         red_problem = red_problem.keyed(red_keys)?;
     }
 
-    // 4. Compile structural metadata for the reduced model + preserve clique/probe hints.
+    // 4. Compile structural metadata for the reduced model + preserve clique/GUB/implication/probe hints.
     let km = kernel::model::Model::from_problem(&red_problem)
         .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
     let mut structure = kernel::structure::Structure::extract_from_model(&km, clock);
-    if let Some(ca) = clique_structure {
-        let root_val = kernel::structure::global_validity();
-        for rec in ca.cliques.records() {
-            let mapped_members: Vec<_> = rec
-                .members
-                .iter()
-                .filter_map(|m| {
-                    let red_c = orig_to_red.get(m.column.slot()).copied().flatten()?;
-                    Some(kernel::structure::BinaryLiteral {
-                        column: red_c,
-                        polarity: m.polarity,
-                    })
-                })
-                .collect();
-            if mapped_members.len() >= 2 {
-                structure.cliques.insert(kernel::structure::CliqueRecord {
-                    members: mapped_members,
-                    sense: rec.sense,
-                    support: rec
-                        .support
-                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
-                    validity: root_val,
-                });
-            }
-        }
-    }
+    merge_preserved_structure(
+        &mut structure,
+        &MergeContext {
+            km: &km,
+            ws,
+            clique_structure,
+            orig_to_red: &orig_to_red,
+            orig_cid_to_red: &orig_cid_to_red,
+        },
+        clock,
+    );
 
     let reduced_to_orig: Vec<problem::column::Id> = kept_orig_slots
         .iter()
@@ -667,12 +665,340 @@ pub(super) fn remap_keys(
     problem::metadata::Keys::new(col_keys, con_keys)
 }
 
+type ImplicationKey = (
+    problem::column::Id,
+    domain::Side,
+    i64,
+    problem::column::Id,
+    domain::Side,
+    i64,
+);
+
+struct MergeContext<'a> {
+    km: &'a kernel::model::Model,
+    ws: &'a working::Working,
+    clique_structure: Option<&'a super::clique::CliqueAnalysis>,
+    orig_to_red: &'a [Option<problem::column::Id>],
+    orig_cid_to_red: &'a BTreeMap<usize, problem::constraint::Id>,
+}
+
+fn merge_preserved_structure(
+    structure: &mut kernel::structure::Structure,
+    ctx: &MergeContext<'_>,
+    clock: &mut clock::DetClock,
+) {
+    let ws = ctx.ws;
+    let km = ctx.km;
+    let orig_to_red = ctx.orig_to_red;
+    let orig_cid_to_red = ctx.orig_cid_to_red;
+
+    if (ctx.clique_structure.is_none() && ws.probe_observations.is_empty())
+        || clock.is_frame_expired()
+    {
+        return;
+    }
+
+    let root_val = kernel::structure::global_validity();
+    let cols = km.columns();
+
+    let mut seen_cliques: BTreeMap<
+        (
+            Vec<kernel::structure::BinaryLiteral>,
+            kernel::structure::CliqueSense,
+        ),
+        usize,
+    > = BTreeMap::new();
+    for (idx, rec) in structure.cliques.records().iter().enumerate() {
+        seen_cliques.insert((rec.members.clone(), rec.sense), idx);
+    }
+
+    let mut seen_gubs: BTreeSet<(problem::column::Id, usize)> = structure
+        .gubs
+        .links()
+        .iter()
+        .map(|link| (link.target, link.clique_index))
+        .collect();
+
+    let mut seen_imps: BTreeSet<ImplicationKey> = structure
+        .implications
+        .edges()
+        .iter()
+        .map(|edge| {
+            (
+                edge.trigger.column,
+                edge.trigger.side,
+                edge.trigger.value,
+                edge.implied.column,
+                edge.implied.side,
+                edge.implied.value,
+            )
+        })
+        .collect();
+
+    let seed_ops = structure
+        .cliques
+        .records()
+        .len()
+        .saturating_add(structure.gubs.links().len())
+        .saturating_add(structure.implications.edges().len());
+    if seed_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(seed_ops.div_ceil(8)).unwrap_or(1),
+        );
+    }
+
+    if let Some(ca) = ctx.clique_structure {
+        let mut ca_clique_to_red = vec![None; ca.cliques.records().len()];
+        for (ca_idx, rec) in ca.cliques.records().iter().enumerate() {
+            if clock.is_frame_expired() {
+                return;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(rec.members.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            let mut mapped_members = Vec::with_capacity(rec.members.len());
+            let mut all_dropped_falsified = true;
+            for m in &rec.members {
+                if let Some(red_c) = orig_to_red.get(m.column.slot()).copied().flatten()
+                    && cols.get(red_c.slot()).is_some_and(|c| c.binary)
+                {
+                    mapped_members.push(kernel::structure::BinaryLiteral {
+                        column: red_c,
+                        polarity: m.polarity,
+                    });
+                } else {
+                    let fixed = u32::try_from(m.column.slot())
+                        .ok()
+                        .and_then(|s| ws.fixed_value(s));
+                    let is_falsified = fixed.is_some_and(|v| match m.polarity {
+                        kernel::structure::BinaryPolarity::One => v == 0,
+                        kernel::structure::BinaryPolarity::Zero => v == 1,
+                    });
+                    if !is_falsified {
+                        all_dropped_falsified = false;
+                    }
+                }
+            }
+            mapped_members.sort();
+            mapped_members.dedup();
+            if mapped_members.len() < 2 {
+                continue;
+            }
+            let sense = if matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne)
+                && all_dropped_falsified
+            {
+                kernel::structure::CliqueSense::ExactlyOne
+            } else {
+                kernel::structure::CliqueSense::AtMostOne
+            };
+            let red_c_idx =
+                if let Some(&existing) = seen_cliques.get(&(mapped_members.clone(), sense)) {
+                    existing
+                } else {
+                    let inserted = structure.cliques.insert(kernel::structure::CliqueRecord {
+                        members: mapped_members.clone(),
+                        sense,
+                        support: rec
+                            .support
+                            .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
+                        validity: root_val,
+                    });
+                    seen_cliques.insert((mapped_members, sense), inserted);
+                    inserted
+                };
+            if let Some(slot) = ca_clique_to_red.get_mut(ca_idx) {
+                *slot = Some(red_c_idx);
+            }
+        }
+
+        for (l_idx, link) in ca.gubs.links().iter().enumerate() {
+            if l_idx.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+                if clock.is_frame_expired() {
+                    return;
+                }
+            }
+            if let Some(red_target) = orig_to_red.get(link.target.slot()).copied().flatten()
+                && let Some(red_clique_idx) =
+                    ca_clique_to_red.get(link.clique_index).copied().flatten()
+                && seen_gubs.insert((red_target, red_clique_idx))
+            {
+                structure.gubs.insert(kernel::structure::GubLink {
+                    target: red_target,
+                    clique_index: red_clique_idx,
+                    support: link
+                        .support
+                        .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied()),
+                    validity: root_val,
+                });
+            }
+        }
+
+        let clique_supports: BTreeSet<problem::constraint::Id> = structure
+            .cliques
+            .records()
+            .iter()
+            .filter_map(|rec| rec.support)
+            .collect();
+        let mut vub_pairs: BTreeSet<(problem::column::Id, problem::column::Id)> = BTreeSet::new();
+        for col_slot in 0..km.num_cols() {
+            if col_slot.is_multiple_of(16) {
+                clock.record(clock::CounterFamily::Detection, 1);
+                if clock.is_frame_expired() {
+                    return;
+                }
+            }
+            if let Ok(slot_u32) = u32::try_from(col_slot) {
+                let col_id = problem::column::Id::new(slot_u32);
+                for vub in structure.vubs.entries_of(col_id) {
+                    vub_pairs.insert((vub.variable, vub.binary));
+                }
+            }
+        }
+
+        for (e_idx, edge) in ca.implications.edges().iter().enumerate() {
+            if e_idx.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+                if clock.is_frame_expired() {
+                    return;
+                }
+            }
+            let Some(red_trig) = orig_to_red
+                .get(edge.trigger.column.slot())
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            let Some(red_imp) = orig_to_red
+                .get(edge.implied.column.slot())
+                .copied()
+                .flatten()
+            else {
+                continue;
+            };
+            if red_trig == red_imp || !cols.get(red_trig.slot()).is_some_and(|c| c.binary) {
+                continue;
+            }
+            if !is_non_trivial_literal(cols, red_imp, edge.implied.side, edge.implied.value) {
+                continue;
+            }
+            let red_support = edge
+                .support
+                .and_then(|cid| orig_cid_to_red.get(&cid.slot()).copied());
+            if red_support.is_some_and(|rc| clique_supports.contains(&rc)) {
+                continue;
+            }
+            let imp_is_bin = cols.get(red_imp.slot()).is_some_and(|c| c.binary);
+            if !imp_is_bin
+                && matches!(edge.implied.side, domain::Side::Upper)
+                && vub_pairs.contains(&(red_imp, red_trig))
+            {
+                continue;
+            }
+            let key = (
+                red_trig,
+                edge.trigger.side,
+                edge.trigger.value,
+                red_imp,
+                edge.implied.side,
+                edge.implied.value,
+            );
+            if seen_imps.insert(key) {
+                let _ = structure
+                    .implications
+                    .insert(kernel::structure::ImplicationEdge {
+                        trigger: kernel::trail::Literal::new(
+                            red_trig,
+                            edge.trigger.side,
+                            edge.trigger.value,
+                        ),
+                        implied: kernel::trail::Literal::new(
+                            red_imp,
+                            edge.implied.side,
+                            edge.implied.value,
+                        ),
+                        support: red_support,
+                        validity: root_val,
+                    });
+            }
+        }
+    }
+
+    let mut imp_scan = 0_usize;
+    for obs in &ws.probe_observations {
+        if clock.is_frame_expired() {
+            return;
+        }
+        if !matches!(obs.verdict, record::ProbeVerdict::Feasible) {
+            continue;
+        }
+        let Some(red_trig) = orig_to_red.get(obs.column as usize).copied().flatten() else {
+            continue;
+        };
+        if !cols.get(red_trig.slot()).is_some_and(|c| c.binary) {
+            continue;
+        }
+        let trigger = if obs.value == 1 {
+            kernel::trail::Literal::lower(red_trig, 1)
+        } else if obs.value == 0 {
+            kernel::trail::Literal::upper(red_trig, 0)
+        } else {
+            continue;
+        };
+        for &(imp_col, side, value) in &obs.implied {
+            imp_scan = imp_scan.saturating_add(1);
+            if imp_scan.is_multiple_of(8) {
+                clock.record(clock::CounterFamily::Detection, 1);
+                if clock.is_frame_expired() {
+                    return;
+                }
+            }
+            let Some(red_imp) = orig_to_red.get(imp_col as usize).copied().flatten() else {
+                continue;
+            };
+            if red_imp == red_trig || !is_non_trivial_literal(cols, red_imp, side, value) {
+                continue;
+            }
+            let key = (red_trig, trigger.side, trigger.value, red_imp, side, value);
+            if seen_imps.insert(key) {
+                let _ = structure
+                    .implications
+                    .insert(kernel::structure::ImplicationEdge {
+                        trigger,
+                        implied: kernel::trail::Literal::new(red_imp, side, value),
+                        support: None,
+                        validity: root_val,
+                    });
+            }
+        }
+    }
+}
+
+fn is_non_trivial_literal(
+    cols: &[kernel::model::ColumnSpec],
+    col: problem::column::Id,
+    side: domain::Side,
+    value: i64,
+) -> bool {
+    let Some(spec) = cols.get(col.slot()) else {
+        return false;
+    };
+    match side {
+        domain::Side::Lower => spec.lower.finite().is_none_or(|lo| value > lo),
+        domain::Side::Upper => spec.upper.finite().is_none_or(|hi| value < hi),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::{clock, domain, problem, space};
 
+    use crate::kernel::{structure, trail};
     use crate::policy;
-    use crate::presolve::{self, record};
+    use crate::presolve::{self, clique, emit, record, working};
 
     #[test]
     fn emitted_structure_populates_vubs_on_reduced_model() {
@@ -714,5 +1040,67 @@ mod tests {
         let vubs = red.structure.vubs.entries_of(red_x);
         assert_eq!(vubs.len(), 1);
         assert_eq!(vubs.first().map(|v| (v.factor, v.offset)), Some((300, 0)));
+    }
+
+    #[test]
+    fn emit_merges_clique_implications_gubs_and_probe_observations() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let y0 = b.add_binary().unwrap();
+        let y1 = b.add_binary().unwrap();
+        let x = b.add_integer(0, 20).unwrap();
+        b.add_linear_domain(vec![(y0, 1), (y1, 1)], domain::Range::Equal(1), tag(0))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (y0, -10)], domain::Range::AtMost(5), tag(1))
+            .unwrap();
+        b.objective(vec![(x, 1), (y0, 3), (y1, 2)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+
+        let mut ca = clique::CliqueAnalysis {
+            cliques: structure::CliqueTable::new(),
+            gubs: structure::GubTable::new(),
+            implications: structure::ImplicationTable::new(),
+            modified: false,
+        };
+        let root_val = structure::global_validity();
+        let c_idx = ca.cliques.insert(structure::CliqueRecord {
+            members: vec![
+                structure::BinaryLiteral::new(y0, structure::BinaryPolarity::One),
+                structure::BinaryLiteral::new(y1, structure::BinaryPolarity::One),
+            ],
+            sense: structure::CliqueSense::ExactlyOne,
+            support: None,
+            validity: root_val,
+        });
+        ca.gubs.insert(structure::GubLink {
+            target: x,
+            clique_index: c_idx,
+            support: None,
+            validity: root_val,
+        });
+        let _ = ca.implications.insert(structure::ImplicationEdge {
+            trigger: trail::Literal::lower(y0, 1),
+            implied: trail::Literal::lower(x, 4),
+            support: None,
+            validity: root_val,
+        });
+        ws.probe_observations.push(record::ProbeObservation {
+            column: u32::try_from(y1.slot()).unwrap(),
+            value: 1,
+            verdict: record::ProbeVerdict::Feasible,
+            implied: vec![(u32::try_from(x.slot()).unwrap(), domain::Side::Upper, 7)],
+        });
+
+        let emitted = emit::emit_reduced(&ws, &prob, Some(&ca), &mut clk).unwrap();
+        assert!(emitted.structure.gubs.links().iter().any(|g| g.target == x));
+        assert!(emitted.structure.implications.edges().iter().any(|e| {
+            e.trigger == trail::Literal::lower(y0, 1) && e.implied == trail::Literal::lower(x, 4)
+        }));
+        assert!(emitted.structure.implications.edges().iter().any(|e| {
+            e.trigger == trail::Literal::lower(y1, 1) && e.implied == trail::Literal::upper(x, 7)
+        }));
     }
 }

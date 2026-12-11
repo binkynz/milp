@@ -18,22 +18,24 @@ use crate::heur::verify;
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
+pub(crate) struct DepGraphSuiteOpts<'a> {
+    pub(crate) cfg: DepGraphConfig,
+    pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
+    pub(crate) defer_completion: bool,
+    pub(crate) active_slot: usize,
+}
+
 /// Configuration options controlling [`run_dep_graph`] restart passes and branching.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepGraphConfig {
     /// Deterministic number of ordering passes attempted when budget permits (`<= 4`).
     pub max_restarts: usize,
-    /// Hard clique-degree weight contribution cap per binary column score.
-    pub clique_degree_cap: usize,
 }
 
 impl Default for DepGraphConfig {
     fn default() -> Self {
-        Self {
-            max_restarts: 3,
-            clique_degree_cap: 32,
-        }
+        Self { max_restarts: 3 }
     }
 }
 
@@ -56,7 +58,7 @@ impl SparseGraph {
     fn build(
         km: &model::Model,
         st: &structure::Structure,
-        cfg: DepGraphConfig,
+        active_slot: usize,
         frame: &mut clock::ClockFrame<'_>,
     ) -> Option<Self> {
         let ncols = km.num_cols();
@@ -66,7 +68,7 @@ impl SparseGraph {
         let mut clique_refs = vec![Vec::new(); ncols];
         let mut clique_members = Vec::new();
         let mut out_degree = vec![0_u32; ncols];
-        let obj_coeffs = verify::objective_coeffs_i64(km);
+        let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
 
         for (slot, spec) in cols.iter().enumerate() {
             if frame.is_expired() {
@@ -110,9 +112,7 @@ impl SparseGraph {
             }
             let clq_id = clique_members.len();
             let mut members = Vec::with_capacity(clq.members.len());
-            let deg_weight =
-                u32::try_from((clq.members.len().saturating_sub(1)).min(cfg.clique_degree_cap))
-                    .unwrap_or(1);
+            let deg_weight = u32::try_from(clq.members.len().saturating_sub(1)).unwrap_or(u32::MAX);
 
             for m in &clq.members {
                 let c = m.column.slot();
@@ -136,46 +136,6 @@ impl SparseGraph {
                 u64::try_from(members.len().max(1)).unwrap_or(1),
             );
             clique_members.push(members);
-        }
-
-        for (r, _) in km.linear_rows().iter().enumerate() {
-            if frame.is_expired() {
-                return None;
-            }
-            let terms = km.linear_terms(r);
-            if terms.len() != 2 {
-                continue;
-            }
-            frame.record(clock::CounterFamily::Detection, 2);
-            let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
-                continue;
-            };
-            let (c0, c1) = (t0.column.slot(), t1.column.slot());
-            let (Some(s0), Some(s1)) = (cols.get(c0), cols.get(c1)) else {
-                continue;
-            };
-            if !s0.binary || !s1.binary {
-                continue;
-            }
-            let Some(row_spec) = km.linear_rows().get(r) else {
-                continue;
-            };
-            for &v0 in &[0_i64, 1_i64] {
-                let rem0 = i128::from(t0.coeff) * i128::from(v0);
-                let ok0 = row_spec.range.contains(rem0);
-                let ok1 = row_spec.range.contains(rem0 + i128::from(t1.coeff));
-                if ok0 != ok1 {
-                    if let Some(list) = out_edges.get_mut(c0) {
-                        list.push(OutEdge {
-                            target_col: c1,
-                            cond_val: v0,
-                        });
-                    }
-                    if let Some(deg) = out_degree.get_mut(c0) {
-                        *deg = deg.saturating_add(1);
-                    }
-                }
-            }
         }
 
         Some(Self {
@@ -400,18 +360,45 @@ pub fn run_dep_graph(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let opts = DepGraphSuiteOpts {
+        cfg,
+        local_boxes: None,
+        defer_completion: false,
+        active_slot: 0,
+    };
+    match run_dep_graph_in_suite(km, st_opt, lp_policy, opts, cancel, clock)? {
+        verify::RuleOutcome::Candidate(cand) => Ok(Some(cand)),
+        verify::RuleOutcome::PendingSkeletons(_) | verify::RuleOutcome::None => Ok(None),
+    }
+}
+
+pub(crate) fn run_dep_graph_in_suite(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    lp_policy: &policy::LpBridgePolicy,
+    opts: DepGraphSuiteOpts<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::RuleOutcome, heur::HeurError> {
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
+    let cfg = opts.cfg;
     let slot = heur::ledger::RuleFamily::DepGraph.slot();
+    let target = verify::CompletionTarget {
+        source: heur::CandidateSource::Rounding,
+        slot,
+        defer_completion: opts.defer_completion,
+        active_slot: opts.active_slot,
+    };
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
         None => {
             owned_st = structure::Structure::extract_from_model(km, clock);
             if clock.is_frame_expired() {
-                return Ok(None);
+                return Ok(verify::RuleOutcome::None);
             }
             &owned_st
         }
@@ -419,32 +406,35 @@ pub fn run_dep_graph(
 
     let ncols = km.num_cols();
     if ncols == 0 {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
+    let Some(root_trail) = verify::trail_from_model_and_boxes(km, opts.local_boxes) else {
+        return Ok(verify::RuleOutcome::None);
+    };
     let km_arc = Arc::new(km.clone());
     let mut prop = propagation::Propagation::new(Arc::clone(&km_arc));
-    let root_trail = trail::Trail::from_model(km);
     let level_id = km
         .levels()
-        .first()
+        .get(opts.active_slot)
         .map_or(problem::objective::LevelId::new(0), |l| l.id);
 
     let graph = {
         let mut setup_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let Some(g) = SparseGraph::build(km, st, cfg, &mut setup_frame) else {
+        let Some(g) = SparseGraph::build(km, st, opts.active_slot, &mut setup_frame) else {
             let _ = setup_frame.finish();
-            return Ok(None);
+            return Ok(verify::RuleOutcome::None);
         };
         let _ = setup_frame.finish();
         g
     };
 
     if graph.binary_cols.is_empty() {
-        return Ok(None);
+        return Ok(verify::RuleOutcome::None);
     }
 
     let mut best: Option<heur::PrimalCandidate> = None;
+    let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let max_passes = cfg.max_restarts.clamp(1, 4);
 
     for restart in 0..max_passes {
@@ -628,25 +618,31 @@ pub fn run_dep_graph(
             }
         }
 
-        if let Some(cand) = verify::complete_and_verify_i64(
-            km,
-            &cand_vals,
-            lp_policy,
-            heur::CandidateSource::Rounding,
-            slot,
-            cancel,
-            clock,
-        )? {
-            let better = best
-                .as_ref()
-                .is_none_or(|prev| cand.objective < prev.objective);
-            if better {
-                best = Some(cand);
+        match verify::complete_or_defer_i64(km, &cand_vals, lp_policy, target, cancel, clock)? {
+            verify::RuleOutcome::Candidate(cand) => {
+                let better = best
+                    .as_ref()
+                    .is_none_or(|prev| cand.objective < prev.objective);
+                if better {
+                    best = Some(cand);
+                }
             }
+            verify::RuleOutcome::PendingSkeletons(list) => {
+                for skel in list {
+                    verify::push_unique_skeleton(&mut skeletons, skel);
+                }
+            }
+            verify::RuleOutcome::None => {}
         }
     }
 
-    Ok(best)
+    if let Some(cand) = best {
+        Ok(verify::RuleOutcome::Candidate(cand))
+    } else if !skeletons.is_empty() {
+        Ok(verify::RuleOutcome::PendingSkeletons(skeletons))
+    } else {
+        Ok(verify::RuleOutcome::None)
+    }
 }
 
 #[cfg(test)]

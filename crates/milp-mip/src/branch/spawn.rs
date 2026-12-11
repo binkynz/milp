@@ -23,8 +23,21 @@ pub struct SpawnContext<'a> {
     pub parent_lower: Option<&'a number::Rational>,
     /// Parent LP approximate objective (`f64`).
     pub parent_lp_obj: Option<f64>,
+    /// Pseudocost table used to estimate child dual bounds when strong-branch bounds are absent.
+    pub pseudocosts: Option<&'a branch::PseudocostTable>,
+    /// Optional worker-local full-precision steering table consulted ahead of quantized ppm means.
+    pub steering: Option<&'a pseudocost::SteeringTable>,
     /// Preferred plunge child direction.
     pub plunge_dir: branch::BranchDirection,
+}
+
+impl<'a> SpawnContext<'a> {
+    /// Attaches a full-precision [`pseudocost::SteeringTable`] for child bound estimation.
+    #[must_use]
+    pub const fn with_steering(mut self, steering: Option<&'a pseudocost::SteeringTable>) -> Self {
+        self.steering = steering;
+        self
+    }
 }
 
 /// Derives two child [`store::StoredNode`] instances (`plunge_child`, `other_child`) from a
@@ -152,6 +165,8 @@ pub fn split_column_children(
         candidate: None,
         parent_lower: req.parent_lower,
         parent_lp_obj: None,
+        pseudocosts: None,
+        steering: None,
         plunge_dir: branch::BranchDirection::Down,
     };
     let d = build_child(parent, &down_step, col_id, &ctx, parent_basis, allocator);
@@ -245,6 +260,8 @@ pub fn tie_branch_children(
             candidate: None,
             parent_lower: req.parent_lower,
             parent_lp_obj: None,
+            pseudocosts: None,
+            steering: None,
             plunge_dir: branch::BranchDirection::Up,
         };
         let u = build_child(parent, &up_step, col_id, &ctx, parent_basis, allocator);
@@ -306,9 +323,43 @@ pub fn choose_plunge_direction(
     cand: Option<&branch::BranchCandidate>,
     table: &branch::PseudocostTable,
 ) -> branch::BranchDirection {
-    match cand {
-        Some(c) => pseudocost::preferred_direction(c, table.entry(c.col)),
-        None => branch::BranchDirection::Down,
+    choose_plunge_direction_with_steering(cand, table, None)
+}
+
+/// Computes preferred plunge direction using full-precision [`pseudocost::SteeringTable`] records
+/// ahead of quantized [`branch::PseudocostTable`] entries when available.
+#[must_use]
+pub(crate) fn choose_plunge_direction_with_steering(
+    cand: Option<&branch::BranchCandidate>,
+    table: &branch::PseudocostTable,
+    steering: Option<&pseudocost::SteeringTable>,
+) -> branch::BranchDirection {
+    let Some(c) = cand else {
+        return branch::BranchDirection::Down;
+    };
+    if steering.is_none() {
+        return pseudocost::preferred_direction(c, table.entry(c.col));
+    }
+    let down_step = pseudocost::fractional_step(c.lp_value, branch::BranchDirection::Down);
+    let up_step = pseudocost::fractional_step(c.lp_value, branch::BranchDirection::Up);
+    let d_cost = pseudocost::estimate(
+        table,
+        steering,
+        c.col,
+        branch::BranchDirection::Down,
+        down_step,
+    );
+    let u_cost = pseudocost::estimate(table, steering, c.col, branch::BranchDirection::Up, up_step);
+    match d_cost.total_cmp(&u_cost) {
+        std::cmp::Ordering::Less => branch::BranchDirection::Down,
+        std::cmp::Ordering::Greater => branch::BranchDirection::Up,
+        std::cmp::Ordering::Equal => {
+            if down_step <= up_step {
+                branch::BranchDirection::Down
+            } else {
+                branch::BranchDirection::Up
+            }
+        }
     }
 }
 
@@ -348,12 +399,20 @@ fn build_child(
         (None, false) => Some(arm.dual_bound_estimate.clone()),
     };
 
-    let estimate = if arm.dual_bound_estimate.is_zero() {
+    let estimate = if !arm.dual_bound_estimate.is_zero() {
+        match &conservative_lower {
+            Some(lb) => arm.dual_bound_estimate.clone().max(lb.clone()),
+            None => arm.dual_bound_estimate.clone(),
+        }
+    } else if let Some(ps_est) = pseudocost_child_estimate(ctx, arm) {
+        match &conservative_lower {
+            Some(lb) => ps_est.max(lb.clone()),
+            None => ps_est,
+        }
+    } else {
         conservative_lower
             .clone()
             .unwrap_or_else(number::Rational::zero)
-    } else {
-        arm.dual_bound_estimate.clone()
     };
 
     store::StoredNode::new(
@@ -373,6 +432,75 @@ fn build_child(
         deltas,
     )
     .with_basis(parent_basis.cloned())
+}
+
+fn pseudocost_child_estimate(
+    ctx: &SpawnContext<'_>,
+    arm: &branch::ChildBranchSpec,
+) -> Option<number::Rational> {
+    let parent_obj = ctx.parent_lp_obj.filter(|v| v.is_finite())?;
+    let cand = ctx.candidate?;
+    let step = pseudocost::fractional_step(cand.lp_value, arm.direction);
+    let gain = match (ctx.pseudocosts, ctx.steering) {
+        (Some(table), steering) => {
+            let has_obs = steering.is_some_and(|st| {
+                st.side_mean(cand.col, arm.direction)
+                    .is_some_and(|(_, cnt)| cnt > 0)
+                    || st.global_mean(arm.direction).is_some()
+            }) || table.entry(cand.col).is_some_and(|e| match arm.direction {
+                branch::BranchDirection::Down => e.down_obs > 0,
+                branch::BranchDirection::Up => e.up_obs > 0,
+            }) || match arm.direction {
+                branch::BranchDirection::Down => table.global_down_mean_ppm().is_some(),
+                branch::BranchDirection::Up => table.global_up_mean_ppm().is_some(),
+            };
+            if has_obs {
+                pseudocost::estimate(table, steering, cand.col, arm.direction, step)
+            } else {
+                0.0
+            }
+        }
+        (None, Some(steering)) => {
+            let per_unit = steering
+                .side_mean(cand.col, arm.direction)
+                .filter(|&(_, cnt)| cnt > 0)
+                .or_else(|| steering.global_mean(arm.direction))
+                .map_or(0.0, |(m, _)| m);
+            (per_unit * step).max(0.0)
+        }
+        (None, None) => 0.0,
+    };
+
+    rational_from_approx(parent_obj + gain)
+}
+
+fn rational_from_approx(value: f64) -> Option<number::Rational> {
+    if !value.is_finite() {
+        return None;
+    }
+    const SCALE: f64 = 1_000_000.0;
+    let scaled = (value * SCALE).round();
+    if scaled.is_finite() && scaled.abs() < (i64::MAX as f64) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scaled is finite and strictly within signed i64 range"
+        )]
+        let numer = i128::from(scaled as i64);
+
+        return number::Rational::new(numer, 1_000_000).ok();
+    }
+    let whole = value.round();
+    if whole.is_finite() && whole.abs() < (i64::MAX as f64) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "whole is finite and strictly within signed i64 range"
+        )]
+        let numer = i128::from(whole as i64);
+
+        return Some(number::Rational::from(numer));
+    }
+
+    None
 }
 
 fn split_unfixed_interval(approx: f64, lo: i64, hi: i64) -> (i64, i64) {
@@ -535,6 +663,8 @@ mod tests {
                 candidate: None,
                 parent_lower: root.bound.lower.as_ref(),
                 parent_lp_obj: Some(12.0),
+                pseudocosts: None,
+                steering: None,
                 plunge_dir: branch::BranchDirection::Up,
             },
             None,
@@ -547,5 +677,198 @@ mod tests {
         assert_eq!(first.bound.lower, Some(number::Rational::from(12_i128)));
         assert_eq!(second.bound.lower, Some(number::Rational::from(15_i128)));
         assert_eq!(first.tree.parent, Some(root_id));
+    }
+
+    #[test]
+    fn spawn_uses_pseudocost_estimates_when_arm_bound_is_zero_and_clamps_to_lower() {
+        use milp_core::problem::metadata;
+
+        let root_id = space_node::NodeId::new(0, 0);
+        let root = store::StoredNode::new(
+            root_id,
+            store::NodeTreeMeta {
+                depth: 0,
+                generation: 1,
+                lineage: space_node::Lineage::root(root_id),
+                parent: None,
+                last_branch_col: None,
+            },
+            store::NodeBoundMeta {
+                lower: Some(number::Rational::from(12_i128)),
+                estimate: number::Rational::from(12_i128),
+                parent_lp_obj: Some(12.0),
+            },
+            Vec::new(),
+        );
+
+        let col = column::Id::new(2);
+        let cand = branch::BranchCandidate {
+            col,
+            lp_value: 0.25,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        };
+        let mut ptable = branch::PseudocostTable::new(7);
+        let scoring = crate::policy::BranchScoringPolicy::default();
+        // Down step = 0.25, unit gain 4.0 -> +1.0 (est = 13.0 > lower 12).
+        // Up step = 0.75, unit gain 2.0 -> +1.5 (est = 13.5).
+        ptable.record_observation(col, branch::BranchDirection::Down, 4_000_000, 10, scoring);
+        ptable.record_observation(col, branch::BranchDirection::Up, 2_000_000, 10, scoring);
+
+        let step = branch::BranchStep {
+            selected_col: col,
+            score_ppm: 1_000,
+            score_origin: branch::BranchScoreOrigin::PseudocostEstimate,
+            down: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Down,
+                branching_change: branch::DomainBoundChange::new(col, domain::Side::Upper, 0),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+            up: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Up,
+                branching_change: branch::DomainBoundChange::new(col, domain::Side::Lower, 1),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+        };
+
+        let mut alloc = store::NodeAllocator::new(1, 1);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let [down, up] = spawn::spawn_branch_children(
+            &root,
+            &step,
+            spawn::SpawnContext {
+                candidate: Some(&cand),
+                parent_lower: root.bound.lower.as_ref(),
+                parent_lp_obj: Some(12.0),
+                pseudocosts: Some(&ptable),
+                steering: None,
+                plunge_dir: branch::BranchDirection::Down,
+            },
+            None,
+            &mut alloc,
+            &mut clk,
+        );
+
+        assert_eq!(down.bound.lower, Some(number::Rational::from(12_i128)));
+        assert_eq!(up.bound.lower, Some(number::Rational::from(12_i128)));
+        assert_eq!(down.bound.estimate, number::Rational::from(13_i128));
+        assert_eq!(up.bound.estimate, number::Rational::new(27, 2).unwrap());
+
+        // When parent_lower exceeds LP obj + pseudocost, estimate stays clamped >= conservative_lower.
+        let higher_lb = number::Rational::from(15_i128);
+        let [clamped_down, _] = spawn::spawn_branch_children(
+            &root,
+            &step,
+            spawn::SpawnContext {
+                candidate: Some(&cand),
+                parent_lower: Some(&higher_lb),
+                parent_lp_obj: Some(12.0),
+                pseudocosts: Some(&ptable),
+                steering: None,
+                plunge_dir: branch::BranchDirection::Down,
+            },
+            None,
+            &mut alloc,
+            &mut clk,
+        );
+        assert_eq!(clamped_down.bound.estimate, higher_lb);
+
+        // Unobserved column falls back to global directional pseudocost priors.
+        let unseen_col = column::Id::new(5);
+        let unseen_cand = branch::BranchCandidate {
+            col: unseen_col,
+            lp_value: 0.5,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        };
+        let unseen_step = branch::BranchStep {
+            selected_col: unseen_col,
+            score_ppm: 1_000,
+            score_origin: branch::BranchScoreOrigin::PseudocostEstimate,
+            down: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Down,
+                branching_change: branch::DomainBoundChange::new(
+                    unseen_col,
+                    domain::Side::Upper,
+                    0,
+                ),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+            up: branch::ChildBranchSpec {
+                direction: branch::BranchDirection::Up,
+                branching_change: branch::DomainBoundChange::new(
+                    unseen_col,
+                    domain::Side::Lower,
+                    1,
+                ),
+                extra_fixings: Vec::new(),
+                dual_bound_estimate: number::Rational::zero(),
+                child_node_id: None,
+            },
+        };
+        let [unseen_down, unseen_up] = spawn::spawn_branch_children(
+            &root,
+            &unseen_step,
+            spawn::SpawnContext {
+                candidate: Some(&unseen_cand),
+                parent_lower: root.bound.lower.as_ref(),
+                parent_lp_obj: Some(12.0),
+                pseudocosts: Some(&ptable),
+                steering: None,
+                plunge_dir: branch::BranchDirection::Down,
+            },
+            None,
+            &mut alloc,
+            &mut clk,
+        );
+        // Global means are down=4.0 (*0.5 = +2.0 -> 14) and up=2.0 (*0.5 = +1.0 -> 13).
+        assert_eq!(unseen_down.bound.estimate, number::Rational::from(14_i128));
+        assert_eq!(unseen_up.bound.estimate, number::Rational::from(13_i128));
+
+        // Full-precision SteeringTable overrides quantized PseudocostTable for both plunge direction
+        // and child dual-bound estimates.
+        use crate::branch::pseudocost;
+        let mut steering = pseudocost::SteeringTable::new();
+        steering.observe_per_unit(col, branch::BranchDirection::Down, 10.0);
+        steering.observe_per_unit(col, branch::BranchDirection::Up, 2.0);
+        let cand_half = branch::BranchCandidate {
+            lp_value: 0.5,
+            ..cand
+        };
+        assert_eq!(
+            spawn::choose_plunge_direction_with_steering(
+                Some(&cand_half),
+                &ptable,
+                Some(&steering)
+            ),
+            branch::BranchDirection::Up
+        );
+        let [s_up, s_down] = spawn::spawn_branch_children(
+            &root,
+            &step,
+            spawn::SpawnContext {
+                candidate: Some(&cand_half),
+                parent_lower: root.bound.lower.as_ref(),
+                parent_lp_obj: Some(12.0),
+                pseudocosts: Some(&ptable),
+                steering: Some(&steering),
+                plunge_dir: branch::BranchDirection::Up,
+            },
+            None,
+            &mut alloc,
+            &mut clk,
+        );
+        assert_eq!(s_up.bound.estimate, number::Rational::from(13_i128));
+        assert_eq!(s_down.bound.estimate, number::Rational::from(17_i128));
     }
 }

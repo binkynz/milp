@@ -7,7 +7,7 @@
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{ToPrimitive as _, Zero as _};
+use num_traits::Zero as _;
 
 use milp_core::{check, clock, domain, problem, space};
 use milp_exact::number;
@@ -23,10 +23,8 @@ pub const FREE_SEED_UPPER: i64 = 1_000_000_000;
 
 /// Returns `true` when `km` contains at least one continuous column.
 #[must_use]
-pub fn has_continuous_columns(km: &model::Model) -> bool {
-    km.columns()
-        .iter()
-        .any(|col| col.integrality == problem::column::Integrality::Continuous)
+pub const fn has_continuous_columns(km: &model::Model) -> bool {
+    km.has_continuous_columns()
 }
 
 /// Evaluates the exact [`number::Rational`] value of objective level `level_slot`
@@ -64,17 +62,40 @@ pub fn evaluate_all_objectives(
         .collect()
 }
 
-/// Extracts dense primary-level (`level 0`) linear objective coefficients as `i64`.
+/// Extracts dense objective linear coefficients for `level_slot` as `i64`.
 #[must_use]
-pub fn objective_coeffs_i64(km: &model::Model) -> Vec<i64> {
+pub fn objective_coeffs_i64_at(km: &model::Model, level_slot: usize) -> Vec<i64> {
     let mut coeffs = vec![0_i64; km.num_cols()];
-    if km.levels().is_empty() {
+    if level_slot >= km.levels().len() {
         return coeffs;
     }
 
-    for term in km.level_terms(0) {
+    for term in km.level_terms(level_slot) {
         if let Some(slot) = coeffs.get_mut(term.column.slot()) {
             *slot = slot.saturating_add(term.coeff);
+        }
+    }
+
+    coeffs
+}
+
+/// Extracts dense primary-level (`level 0`) linear objective coefficients as `i64`.
+#[must_use]
+pub fn objective_coeffs_i64(km: &model::Model) -> Vec<i64> {
+    objective_coeffs_i64_at(km, 0)
+}
+
+/// Extracts dense objective linear coefficients for `level_slot` as `f64`.
+#[must_use]
+pub fn objective_coeffs_f64_at(km: &model::Model, level_slot: usize) -> Vec<f64> {
+    let mut coeffs = vec![0.0_f64; km.num_cols()];
+    if level_slot >= km.levels().len() {
+        return coeffs;
+    }
+
+    for term in km.level_terms(level_slot) {
+        if let Some(slot) = coeffs.get_mut(term.column.slot()) {
+            *slot += term.coeff as f64;
         }
     }
 
@@ -84,18 +105,7 @@ pub fn objective_coeffs_i64(km: &model::Model) -> Vec<i64> {
 /// Extracts dense primary-level (`level 0`) linear objective coefficients as `f64`.
 #[must_use]
 pub fn objective_coeffs_f64(km: &model::Model) -> Vec<f64> {
-    let mut coeffs = vec![0.0_f64; km.num_cols()];
-    if km.levels().is_empty() {
-        return coeffs;
-    }
-
-    for term in km.level_terms(0) {
-        if let Some(slot) = coeffs.get_mut(term.column.slot()) {
-            *slot += term.coeff as f64;
-        }
-    }
-
-    coeffs
+    objective_coeffs_f64_at(km, 0)
 }
 
 /// Extracts dense relaxed iterate vector in canonical column order, falling
@@ -365,6 +375,27 @@ pub fn verify_rational_candidate(
     slot: policy::HeuristicSlot,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    verify_rational_candidate_at(
+        km,
+        problem_ref,
+        values,
+        CompletionTarget {
+            source,
+            slot,
+            defer_completion: false,
+            active_slot: 0,
+        },
+        clock,
+    )
+}
+
+pub(crate) fn verify_rational_candidate_at(
+    km: &model::Model,
+    problem_ref: Option<&problem::Problem>,
+    values: Vec<number::Rational>,
+    target: CompletionTarget,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if values.len() != km.num_cols() {
         return Ok(None);
     }
@@ -405,13 +436,13 @@ pub fn verify_rational_candidate(
         return Ok(None);
     }
 
-    let objective = evaluate_level_objective_exact(km, 0, &values);
+    let objective = evaluate_level_objective_exact(km, target.active_slot, &values);
 
     Ok(Some(heur::PrimalCandidate {
         values,
         objective,
-        source,
-        slot,
+        source: target.source,
+        slot: target.slot,
     }))
 }
 
@@ -423,6 +454,17 @@ pub fn verify_integer_values(
     slot: policy::HeuristicSlot,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    verify_integer_values_at(km, vals, 0, source, slot, clock)
+}
+
+pub(crate) fn verify_integer_values_at(
+    km: &model::Model,
+    vals: &[i64],
+    active_slot: usize,
+    source: heur::CandidateSource,
+    slot: policy::HeuristicSlot,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if vals.len() != km.num_cols() || has_continuous_columns(km) {
         return Ok(None);
     }
@@ -430,36 +472,476 @@ pub fn verify_integer_values(
     let rationals: Vec<number::Rational> =
         vals.iter().copied().map(number::Rational::from).collect();
 
-    verify_rational_candidate(km, None, rationals, source, slot, clock)
+    verify_rational_candidate_at(
+        km,
+        None,
+        rationals,
+        CompletionTarget {
+            source,
+            slot,
+            defer_completion: false,
+            active_slot,
+        },
+        clock,
+    )
 }
 
-/// Fixes integer variables from `vals` and completes continuous variables via
-/// exact LP completion (`solve_exact_completion`), verifying all constraints.
-pub fn complete_and_verify_i64(
+/// Evaluates in `O(nnz_int_rows)` metered incrementally on `clock` whether all
+/// integer column bounds, pure-integer linear rows, native cardinalities, and
+/// integer-only indicators hold at `vals`. Returns `false` if `clock` expires
+/// mid-scan or any constraint fails.
+///
+/// Mixed integer-plus-continuous rows (such as epigraph constraints) and
+/// indicators with continuous payload columns are skipped so feasible integer
+/// assignments proceed to continuous LP completion.
+#[must_use]
+pub fn pure_integer_rows_satisfied(
+    km: &model::Model,
+    vals: &[i64],
+    clock: &mut clock::DetClock,
+) -> bool {
+    count_pure_int_violations_inner(km, vals, true, clock) == Some(0)
+}
+
+/// Counts exact integer-only constraint violations on `vals`, returning `None`
+/// if `clock.is_frame_expired()` triggers mid-scan.
+#[must_use]
+pub(crate) fn count_pure_int_violations_metered(
+    km: &model::Model,
+    vals: &[i64],
+    clock: &mut clock::DetClock,
+) -> Option<usize> {
+    count_pure_int_violations_inner(km, vals, false, clock)
+}
+
+fn flush_scan_ops(scan_ops: &mut usize, clock: &mut clock::DetClock) {
+    if *scan_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from((*scan_ops).div_ceil(8).max(1)).unwrap_or(1),
+        );
+        *scan_ops = 0;
+    }
+}
+
+fn count_pure_int_violations_inner(
+    km: &model::Model,
+    vals: &[i64],
+    stop_on_first: bool,
+    clock: &mut clock::DetClock,
+) -> Option<usize> {
+    let cols = km.columns();
+    if vals.len() != cols.len() {
+        return None;
+    }
+
+    let mut violations = 0_usize;
+    let mut scan_ops = 0_usize;
+
+    if stop_on_first {
+        for (spec, &val) in cols.iter().zip(vals.iter()) {
+            if clock.is_frame_expired() {
+                flush_scan_ops(&mut scan_ops, clock);
+                return None;
+            }
+            scan_ops = scan_ops.saturating_add(1);
+            if spec.integrality == problem::column::Integrality::Integer
+                && !in_endpoint_box_i64(spec.lower, spec.upper, val)
+            {
+                flush_scan_ops(&mut scan_ops, clock);
+                return Some(1);
+            }
+            if scan_ops >= 64 {
+                flush_scan_ops(&mut scan_ops, clock);
+            }
+        }
+    }
+
+    for (r, row) in km.linear_rows().iter().enumerate() {
+        if clock.is_frame_expired() {
+            flush_scan_ops(&mut scan_ops, clock);
+            return None;
+        }
+        let terms = km.linear_terms(r);
+        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        if scan_ops >= 64 {
+            flush_scan_ops(&mut scan_ops, clock);
+        }
+        let all_int = terms.iter().all(|t| {
+            t.coeff == 0
+                || cols
+                    .get(t.column.slot())
+                    .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
+        });
+        if !all_int {
+            continue;
+        }
+        let mut act = Some(0_i128);
+        for term in terms {
+            let v = vals.get(term.column.slot()).copied().unwrap_or(0);
+            if v != 0 && term.coeff != 0 {
+                act = act.and_then(|a| {
+                    i128::from(term.coeff)
+                        .checked_mul(i128::from(v))
+                        .and_then(|p| a.checked_add(p))
+                });
+                if act.is_none() {
+                    break;
+                }
+            }
+        }
+        let ok = match act {
+            Some(a) => row.range.contains(a),
+            None => {
+                let mut big_act = BigInt::zero();
+                for term in terms {
+                    let v = vals.get(term.column.slot()).copied().unwrap_or(0);
+                    if v != 0 && term.coeff != 0 {
+                        big_act += BigInt::from(term.coeff) * BigInt::from(v);
+                    }
+                }
+                let (lo, hi) = row.range.bounds();
+                lo.is_none_or(|l| big_act >= BigInt::from(l))
+                    && hi.is_none_or(|h| big_act <= BigInt::from(h))
+            }
+        };
+        if !ok {
+            violations = violations.saturating_add(1);
+            if stop_on_first {
+                flush_scan_ops(&mut scan_ops, clock);
+                return Some(violations);
+            }
+        }
+    }
+
+    for (slot_idx, card) in km.cardinalities().iter().enumerate() {
+        if clock.is_frame_expired() {
+            flush_scan_ops(&mut scan_ops, clock);
+            return None;
+        }
+        let members = km.cardinality_columns(slot_idx);
+        scan_ops = scan_ops.saturating_add(members.len().max(1));
+        if scan_ops >= 64 {
+            flush_scan_ops(&mut scan_ops, clock);
+        }
+        let mut ones = 0_i128;
+        let mut invalid_bin = false;
+        for c in members {
+            let v = vals.get(c.slot()).copied().unwrap_or(0);
+            if stop_on_first && v != 0 && v != 1 {
+                invalid_bin = true;
+                break;
+            }
+            ones = ones.saturating_add(i128::from(v));
+        }
+        let rhs = i128::from(card.rhs);
+        let ok = !invalid_bin
+            && match card.sense {
+                problem::constraint::CardinalitySense::AtMost => ones <= rhs,
+                problem::constraint::CardinalitySense::AtLeast => ones >= rhs,
+                problem::constraint::CardinalitySense::Equal => ones == rhs,
+            };
+        if !ok {
+            violations = violations.saturating_add(1);
+            if stop_on_first {
+                flush_scan_ops(&mut scan_ops, clock);
+                return Some(violations);
+            }
+        }
+    }
+
+    for (slot_idx, ind) in km.indicators().iter().enumerate() {
+        if clock.is_frame_expired() {
+            flush_scan_ops(&mut scan_ops, clock);
+            return None;
+        }
+        let terms = km.indicator_terms(slot_idx);
+        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        if scan_ops >= 64 {
+            flush_scan_ops(&mut scan_ops, clock);
+        }
+        let lit_is_int = cols
+            .get(ind.literal.slot())
+            .is_some_and(|c| c.integrality == problem::column::Integrality::Integer);
+        let all_int = lit_is_int
+            && terms.iter().all(|t| {
+                t.coeff == 0
+                    || cols
+                        .get(t.column.slot())
+                        .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
+            });
+        if !all_int {
+            continue;
+        }
+        let lit_v = vals.get(ind.literal.slot()).copied().unwrap_or(0);
+        if stop_on_first && lit_v != 0 && lit_v != 1 {
+            flush_scan_ops(&mut scan_ops, clock);
+            return Some(violations.saturating_add(1));
+        }
+        let lit_active = ind.active_on.matches_i64(lit_v);
+        let mut act = Some(0_i128);
+        for term in terms {
+            let v = vals.get(term.column.slot()).copied().unwrap_or(0);
+            if v != 0 && term.coeff != 0 {
+                act = act.and_then(|a| {
+                    i128::from(term.coeff)
+                        .checked_mul(i128::from(v))
+                        .and_then(|p| a.checked_add(p))
+                });
+                if act.is_none() {
+                    break;
+                }
+            }
+        }
+        let payload_holds = match act {
+            Some(a) => ind.range.contains(a),
+            None => {
+                let mut big_act = BigInt::zero();
+                for term in terms {
+                    let v = vals.get(term.column.slot()).copied().unwrap_or(0);
+                    if v != 0 && term.coeff != 0 {
+                        big_act += BigInt::from(term.coeff) * BigInt::from(v);
+                    }
+                }
+                let (lo, hi) = ind.range.bounds();
+                lo.is_none_or(|l| big_act >= BigInt::from(l))
+                    && hi.is_none_or(|h| big_act <= BigInt::from(h))
+            }
+        };
+        let holds = match ind.mode {
+            problem::constraint::IndicatorMode::If => !lit_active || payload_holds,
+            problem::constraint::IndicatorMode::OnlyIf => !payload_holds || lit_active,
+            problem::constraint::IndicatorMode::Iff => lit_active == payload_holds,
+            _ => false,
+        };
+        if !holds {
+            violations = violations.saturating_add(1);
+            if stop_on_first {
+                flush_scan_ops(&mut scan_ops, clock);
+                return Some(violations);
+            }
+        }
+    }
+
+    flush_scan_ops(&mut scan_ops, clock);
+
+    Some(violations)
+}
+
+/// Deterministic FNV-style hash over all integer column coordinates of `km`.
+#[must_use]
+pub(crate) fn hash_int_columns(km: &model::Model, vals: &[i64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for (idx, (spec, &v)) in km.columns().iter().zip(vals.iter()).enumerate() {
+        if spec.integrality == problem::column::Integrality::Integer {
+            h ^= (v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(13) ^ u64::try_from(idx).unwrap_or(0);
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+
+    h
+}
+
+fn completion_budgets(
+    km: &model::Model,
+    lp_policy: &policy::LpBridgePolicy,
+) -> (clock::QuantizedCap, u32) {
+    let nnz = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
+    let work_wu = nnz.saturating_mul(64).clamp(16_384, 524_288);
+    let work_cap =
+        clock::QuantizedCap::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(work_wu))
+            .min(lp_policy.node_work_cap.as_cap());
+    let pivot_cap = u32::try_from(
+        km.num_cols()
+            .saturating_add(km.num_linear())
+            .saturating_mul(16)
+            .clamp(512, 16_384),
+    )
+    .unwrap_or(16_384)
+    .min(lp_policy.max_node_pivots.get());
+
+    (work_cap, pivot_cap)
+}
+
+/// Pure-integer-feasible coordinate skeleton awaiting continuous LP completion
+/// inside a decoupled sibling clock frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSkeleton {
+    pub(crate) values: Vec<i64>,
+    pub(crate) source: heur::CandidateSource,
+    pub(crate) slot: policy::HeuristicSlot,
+    pub(crate) active_slot: usize,
+}
+
+/// Outcome returned by heuristic runners supporting deferred continuous completion.
+#[derive(Clone, Debug)]
+pub(crate) enum RuleOutcome {
+    Candidate(heur::PrimalCandidate),
+    PendingSkeletons(Vec<PendingSkeleton>),
+    None,
+}
+
+/// Target metadata and deferral switch for [`complete_or_defer_i64`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompletionTarget {
+    pub(crate) source: heur::CandidateSource,
+    pub(crate) slot: policy::HeuristicSlot,
+    pub(crate) defer_completion: bool,
+    pub(crate) active_slot: usize,
+}
+
+/// Initializes a [`trail::Trail`] from `km`, tightening bounds from `local_boxes`
+/// when supplied (returning `None` if local bounds cross).
+#[must_use]
+pub(crate) fn trail_from_model_and_boxes(
+    km: &model::Model,
+    local_boxes: Option<&[trail::ColBox]>,
+) -> Option<trail::Trail> {
+    let mut t = trail::Trail::from_model(km);
+    if let Some(boxes) = local_boxes {
+        for (spec, cbox) in km.columns().iter().zip(boxes.iter()) {
+            if let Some(lo) = cbox.lower.finite()
+                && t.propagate(
+                    trail::Literal::lower(spec.id, lo),
+                    trail::TrailReason::Decision,
+                ) == Ok(trail::TightenOutcome::Conflict)
+            {
+                return None;
+            }
+            if let Some(hi) = cbox.upper.finite()
+                && t.propagate(
+                    trail::Literal::upper(spec.id, hi),
+                    trail::TrailReason::Decision,
+                ) == Ok(trail::TightenOutcome::Conflict)
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(t)
+}
+
+pub(crate) fn push_unique_skeleton(skeletons: &mut Vec<PendingSkeleton>, cand: PendingSkeleton) {
+    if !skeletons
+        .iter()
+        .any(|existing| existing.values == cand.values)
+    {
+        skeletons.push(cand);
+    }
+}
+
+pub(crate) fn rank_skeletons_by_int_obj(
+    km: &model::Model,
+    active_slot: usize,
+    skeletons: &mut [PendingSkeleton],
+) {
+    if skeletons.len() <= 1 || active_slot >= km.levels().len() {
+        return;
+    }
+    let cols = km.columns();
+    let terms = km.level_terms(active_slot);
+    let mut keyed: Vec<(BigInt, usize, PendingSkeleton)> = skeletons
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(idx, skel)| {
+            let mut int_obj = BigInt::zero();
+            for term in terms {
+                let c_slot = term.column.slot();
+                if cols
+                    .get(c_slot)
+                    .is_some_and(|c| c.integrality == problem::column::Integrality::Integer)
+                    && let Some(&v) = skel.values.get(c_slot)
+                    && v != 0
+                    && term.coeff != 0
+                {
+                    int_obj += BigInt::from(term.coeff) * BigInt::from(v);
+                }
+            }
+            (int_obj, idx, skel)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (dst, (_, _, skel)) in skeletons.iter_mut().zip(keyed) {
+        *dst = skel;
+    }
+}
+
+pub(crate) fn complete_or_defer_i64(
     km: &model::Model,
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
-    source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    target: CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<RuleOutcome, heur::HeurError> {
+    if vals.len() != km.num_cols() {
+        return Ok(RuleOutcome::None);
+    }
+    if !pure_integer_rows_satisfied(km, vals, clock) {
+        return Ok(RuleOutcome::None);
+    }
+    if !has_continuous_columns(km) {
+        return Ok(
+            match verify_integer_values_at(
+                km,
+                vals,
+                target.active_slot,
+                target.source,
+                target.slot,
+                clock,
+            )? {
+                Some(cand) => RuleOutcome::Candidate(cand),
+                None => RuleOutcome::None,
+            },
+        );
+    }
+    if target.defer_completion {
+        return Ok(RuleOutcome::PendingSkeletons(vec![PendingSkeleton {
+            values: vals.to_vec(),
+            source: target.source,
+            slot: target.slot,
+            active_slot: target.active_slot,
+        }]));
+    }
+
+    Ok(
+        match complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)? {
+            Some(cand) => RuleOutcome::Candidate(cand),
+            None => RuleOutcome::None,
+        },
+    )
+}
+
+pub(crate) fn complete_pending_skeleton(
+    km: &model::Model,
+    skeleton: &PendingSkeleton,
+    lp_policy: &policy::LpBridgePolicy,
+    work_cap: clock::QuantizedCap,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    if vals.len() != km.num_cols() {
+    if skeleton.values.len() != km.num_cols() {
         return Ok(None);
     }
-
     if !has_continuous_columns(km) {
-        return verify_integer_values(km, vals, source, slot, clock);
+        return verify_integer_values_at(
+            km,
+            &skeleton.values,
+            skeleton.active_slot,
+            skeleton.source,
+            skeleton.slot,
+            clock,
+        );
     }
 
     let mut fixed = Vec::new();
     for (slot_idx, spec) in km.columns().iter().enumerate() {
         if spec.integrality == problem::column::Integrality::Integer
-            && let Some(&val) = vals.get(slot_idx)
+            && let Some(&val) = skeleton.values.get(slot_idx)
         {
-            if !in_endpoint_box_i64(spec.lower, spec.upper, val) {
-                return Ok(None);
-            }
             fixed.push((spec.id, val));
         }
     }
@@ -469,12 +951,129 @@ pub fn complete_and_verify_i64(
         u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
-    let req = completion::CompletionRequest::new(km, &fixed, lp_policy).with_objective(0);
-    match completion::solve_exact_completion(&req, cancel.map(clock::CancelToken::as_atomic), clock)
-    {
-        completion::CompletionStatus::OptimalExact { values } => {
-            verify_rational_candidate(km, None, values, source, slot, clock)
+    let (_, default_pivots) = completion_budgets(km, lp_policy);
+    let eff_work = work_cap.min(lp_policy.node_work_cap.as_cap());
+    let req = completion::CompletionRequest::new(km, &fixed, lp_policy)
+        .with_objective(skeleton.active_slot);
+    let status = completion::solve_exact_completion_metered(
+        &req,
+        eff_work,
+        default_pivots,
+        cancel.map(clock::CancelToken::as_atomic),
+        clock,
+    );
+
+    match status {
+        completion::CompletionStatus::OptimalExact { values } => verify_rational_candidate_at(
+            km,
+            None,
+            values,
+            CompletionTarget {
+                source: skeleton.source,
+                slot: skeleton.slot,
+                defer_completion: false,
+                active_slot: skeleton.active_slot,
+            },
+            clock,
+        ),
+        completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
+            Ok(None)
         }
+    }
+}
+
+/// Fixes integer variables from `vals` and completes continuous variables via
+/// metered exact LP completion (`solve_exact_completion_metered`), verifying all
+/// constraints after passing an `O(nnz_int_rows)` pure-integer pre-check.
+pub fn complete_and_verify_i64(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    source: heur::CandidateSource,
+    slot: policy::HeuristicSlot,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    complete_and_verify_target(
+        km,
+        vals,
+        lp_policy,
+        CompletionTarget {
+            source,
+            slot,
+            defer_completion: false,
+            active_slot: 0,
+        },
+        cancel,
+        clock,
+    )
+}
+
+pub(crate) fn complete_and_verify_target(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    target: CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    if vals.len() != km.num_cols() {
+        return Ok(None);
+    }
+
+    if !pure_integer_rows_satisfied(km, vals, clock) {
+        return Ok(None);
+    }
+
+    if !has_continuous_columns(km) {
+        return verify_integer_values_at(
+            km,
+            vals,
+            target.active_slot,
+            target.source,
+            target.slot,
+            clock,
+        );
+    }
+
+    let mut fixed = Vec::new();
+    for (slot_idx, spec) in km.columns().iter().enumerate() {
+        if spec.integrality == problem::column::Integrality::Integer
+            && let Some(&val) = vals.get(slot_idx)
+        {
+            fixed.push((spec.id, val));
+        }
+    }
+
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
+    );
+
+    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy);
+    let req = completion::CompletionRequest::new(km, &fixed, lp_policy)
+        .with_objective(target.active_slot);
+    let status = completion::solve_exact_completion_metered(
+        &req,
+        work_cap,
+        pivot_cap,
+        cancel.map(clock::CancelToken::as_atomic),
+        clock,
+    );
+
+    match status {
+        completion::CompletionStatus::OptimalExact { values } => verify_rational_candidate_at(
+            km,
+            None,
+            values,
+            CompletionTarget {
+                source: target.source,
+                slot: target.slot,
+                defer_completion: false,
+                active_slot: target.active_slot,
+            },
+            clock,
+        ),
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
             Ok(None)
         }
@@ -507,9 +1106,17 @@ pub fn complete_fixed_integers(
         u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
     );
 
+    let (work_cap, pivot_cap) = completion_budgets(km, lp_policy);
     let req = completion::CompletionRequest::new(km, fixed, lp_policy).with_objective(0);
-    match completion::solve_exact_completion(&req, cancel.map(clock::CancelToken::as_atomic), clock)
-    {
+    let status = completion::solve_exact_completion_metered(
+        &req,
+        work_cap,
+        pivot_cap,
+        cancel.map(clock::CancelToken::as_atomic),
+        clock,
+    );
+
+    match status {
         completion::CompletionStatus::OptimalExact { values } => {
             verify_rational_candidate(km, None, values, source, slot, clock)
         }
@@ -519,18 +1126,14 @@ pub fn complete_fixed_integers(
     }
 }
 
-/// Converts a canonical [`number::Rational`] to `f64` for heuristic steering.
+/// Converts a canonical [`number::Rational`] to finite `f64` for heuristic steering,
+/// scaling oversized numerators and denominators by bit-length so huge ratios do not
+/// collapse into `inf / inf = NaN`.
 #[must_use]
 pub fn rational_to_f64(value: &number::Rational) -> Option<f64> {
-    if let Some((numer, denom)) = value.as_ratio_i128() {
-        return Some((numer as f64) / (denom as f64));
-    }
-    let br = value.to_big_rational();
+    let f = value.to_f64_lossy();
 
-    br.numer()
-        .to_f64()
-        .zip(br.denom().to_f64())
-        .map(|(n, d)| n / d)
+    f.is_finite().then_some(f)
 }
 
 #[cfg(test)]
@@ -629,5 +1232,188 @@ mod tests {
         inc.update_column(&km, 2, 2, 5, &[1, 0, 5], &mut frame);
         assert_eq!(inc.total_violated(), 0);
         let _ = frame.finish();
+    }
+
+    #[test]
+    fn complete_and_verify_skips_lp_on_pure_integer_infeasible_and_meters_feasible_epigraph() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 100_i64).expect("z");
+        // Pure-integer row: x0 + x1 >= 1.
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        // Epigraph mixed row: 2*x0 + 3*x1 - z <= 0.
+        b.add_linear(
+            [(x0, 2_i64), (x1, 3_i64), (z, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("epi");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let lp_pol = policy::LpBridgePolicy::default();
+
+        // Pure-integer-infeasible point [0, 0, 0]: skips LP completion completely.
+        let mut clk_infeas =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let res_infeas = super::complete_and_verify_i64(
+            &km,
+            &[0, 0, 0],
+            &lp_pol,
+            heur::CandidateSource::Rounding,
+            policy::HeuristicSlot::const_clamped(1),
+            None,
+            &mut clk_infeas,
+        )
+        .expect("ok");
+        assert!(res_infeas.is_none());
+        assert_eq!(clk_infeas.family_count(clock::CounterFamily::Engine), 0);
+        assert_eq!(
+            clk_infeas.family_count(clock::CounterFamily::Factorisation),
+            0
+        );
+        assert!(clk_infeas.family_count(clock::CounterFamily::Scan) > 0);
+
+        // Pure-integer-feasible point [1, 0, 0] proceeds past epigraph row to metered LP completion.
+        let mut clk_feas =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let cand = super::complete_and_verify_i64(
+            &km,
+            &[1, 0, 0],
+            &lp_pol,
+            heur::CandidateSource::Rounding,
+            policy::HeuristicSlot::const_clamped(1),
+            None,
+            &mut clk_feas,
+        )
+        .expect("ok")
+        .expect("feasible epigraph completion");
+        assert_eq!(cand.objective, number::Rational::from(2_i64));
+        assert!(clk_feas.spent_sub_ticks() > 0);
+        assert!(
+            clk_feas.family_count(clock::CounterFamily::Engine) > 0
+                || clk_feas.family_count(clock::CounterFamily::Factorisation) > 0
+        );
+
+        let (work_cap, pivot_cap) = super::completion_budgets(&km, &lp_pol);
+        assert!(work_cap.sub_ticks() >= clock::DetClock::work_units_to_sub_ticks(16_384));
+        assert!(pivot_cap >= 512);
+
+        let fixed_cand = super::complete_fixed_integers(
+            &km,
+            &[(x0, 1), (x1, 0)],
+            &lp_pol,
+            heur::CandidateSource::Rounding,
+            policy::HeuristicSlot::const_clamped(1),
+            None,
+            &mut clk_feas,
+        )
+        .expect("ok")
+        .expect("fixed completion");
+        assert_eq!(fixed_cand.objective, number::Rational::from(2_i64));
+    }
+
+    #[test]
+    fn active_slot_threads_into_coeffs_ranking_and_skeleton_completion() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let z = b.add_continuous(0_i64, 10_i64).expect("z");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_linear(
+            [(x0, 2_i64), (x1, 3_i64), (z, -1_i64)],
+            problem::scalar::LinearRange::le(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("epi");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 10_i64), (x1, 2_i64), (z, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl1");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        assert_eq!(super::objective_coeffs_i64_at(&km, 1), vec![10, 2, 1]);
+        assert_eq!(super::objective_coeffs_f64_at(&km, 1), vec![10.0, 2.0, 1.0]);
+
+        let mut skels = vec![
+            super::PendingSkeleton {
+                values: vec![1, 0, 0],
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::const_clamped(1),
+                active_slot: 1,
+            },
+            super::PendingSkeleton {
+                values: vec![0, 1, 0],
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::const_clamped(1),
+                active_slot: 1,
+            },
+        ];
+        super::rank_skeletons_by_int_obj(&km, 1, &mut skels);
+        assert_eq!(
+            skels.first().map(|s| s.values.as_slice()),
+            Some(&[0, 1, 0][..])
+        );
+
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let top = skels.first().expect("top");
+        let cand = super::complete_pending_skeleton(
+            &km,
+            top,
+            &policy::LpBridgePolicy::default(),
+            clock::QuantizedCap::from_ticks(50_000),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok")
+        .expect("completed on slot 1");
+        let _ = frame.finish();
+        // At [0, 1, 3], level-1 objective is 10*0 + 2*1 + 1*3 = 5.
+        assert_eq!(cand.objective, number::Rational::from(5_i64));
+    }
+
+    #[test]
+    fn rational_to_f64_scales_oversized_big_rationals_without_nan() {
+        let two_pow_1500 = num_bigint::BigInt::from(1_u64) << 1500_usize;
+        let big_ratio = num_rational::BigRational::new(two_pow_1500.clone() * 3_i64, two_pow_1500);
+        let r = number::Rational::from_big(big_ratio);
+        assert_eq!(super::rational_to_f64(&r), Some(3.0));
+
+        let overflow =
+            num_rational::BigRational::from_integer(num_bigint::BigInt::from(1_u64) << 1500_usize);
+        assert_eq!(
+            super::rational_to_f64(&number::Rational::from_big(overflow)),
+            None
+        );
     }
 }

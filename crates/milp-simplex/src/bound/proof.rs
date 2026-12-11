@@ -132,6 +132,14 @@ impl Optimum {
         scaling: &scale::Scaling,
         state: &state::State,
     ) -> Result<Option<&Evaluated>, session::InvariantError> {
+        // Reuse an already computed uncorrected direct evaluation so reading `safe_direct()`
+        // followed by reduced costs or multipliers never re-runs the 384-bit pass.
+        if let Some(Ok(evaluated)) = self.direct.as_ref().and_then(OnceLock::get)
+            && evaluated.reading() != Some(evaluation::Reading::Unbounded)
+        {
+            return Ok(Some(evaluated));
+        }
+
         self.get_with(
             self.settled.as_ref(),
             model,
@@ -302,19 +310,28 @@ impl Proof {
 
     // Records non-dummy exact correction effort onto `DetClock` when metered inside a solve.
     pub(crate) fn record_correction_clock(effort: &effort::Effort, clock: &mut clock::DetClock) {
+        const C384_INT_WEIGHT: u64 = 3;
+        const C384_KERNEL_WEIGHT: u64 = 12;
+        const C384_FRAC_WEIGHT: u64 = 84;
+        const CWIDE_INT_WEIGHT: u64 = 14;
+        const CWIDE_KERNEL_WEIGHT: u64 = 38;
+        const CWIDE_FRAC_WEIGHT: u64 = 58;
+
         let narrow = effort.narrow();
         let ops_384 = narrow
-            .kernel
-            .saturating_add(narrow.fraction)
-            .saturating_add(narrow.integer);
+            .integer
+            .saturating_mul(C384_INT_WEIGHT)
+            .saturating_add(narrow.kernel.saturating_mul(C384_KERNEL_WEIGHT))
+            .saturating_add(narrow.fraction.saturating_mul(C384_FRAC_WEIGHT));
         if ops_384 > 0 {
             clock.record(clock::CounterFamily::Correction384, ops_384);
         }
         let wide = effort.wide();
         let ops_wide = wide
-            .kernel
-            .saturating_add(wide.fraction)
-            .saturating_add(wide.integer);
+            .integer
+            .saturating_mul(CWIDE_INT_WEIGHT)
+            .saturating_add(wide.kernel.saturating_mul(CWIDE_KERNEL_WEIGHT))
+            .saturating_add(wide.fraction.saturating_mul(CWIDE_FRAC_WEIGHT));
         if ops_wide > 0 {
             clock.record(clock::CounterFamily::CorrectionWide, ops_wide);
         }
@@ -390,9 +407,19 @@ impl Proof {
             .get_or_insert_with(|| Evaluated::new(model.rows(), model.columns()));
         let reading = scratch.evaluate_with(model, scaling, state, correction)?;
         self.current = Some(binding);
+        let effort = scratch.effort();
         counters.passed_bound(model.pass());
-        counters.corrected(scratch.effort());
-        Proof::record_correction_clock(&scratch.effort(), clock);
+        counters.corrected(effort);
+        let engine_ops = model
+            .pass()
+            .count()
+            .saturating_add(effort.pass().count())
+            .saturating_mul(2)
+            .saturating_add(effort.scan().count());
+        if engine_ops > 0 {
+            clock.record(clock::CounterFamily::Engine, engine_ops);
+        }
+        Proof::record_correction_clock(&effort, clock);
 
         counters.read(reading);
         self.tallied.read(reading);
