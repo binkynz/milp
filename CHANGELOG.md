@@ -8,6 +8,12 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Incumbent attribution telemetry:** Every solve records the producer (node LP, warm start,
+  caller, or heuristic rule), search stage, and cumulative work of its first and final incumbent
+  (`milp_mip::search::LevelOutcome::incumbent_trail`, `milp::outcome::Stats::first_incumbent` /
+  `final_incumbent`). Bookkeeping is `O(1)` per incumbent, charges no work, and never steers
+  search. `milp-bench run --out` appends `first_inc_source`, `first_inc_stage`, `first_inc_work`,
+  and `final_inc_source` columns.
 - **Kernel v3 solver engine (`milp-mip`):** Unified mixed-integer programming engine across ten
   two-level subsystems (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`, `cuts`, `branch`,
   `heur`, `search`, `cert`), enforcing `#![deny(dead_code)]` on `policy::MipPolicy`, six-phase
@@ -49,6 +55,30 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   imports workspace-wide via `scripts/check_imports.py`.
 - **Lean `milp-cli`:** Updated the `milp` binary (`solve`, `check`, `verify`) directly onto the
   v3 `milp` facade API.
+- **Staged pre-LP primal pipeline (`milp-mip`, breaking policy):** The pre-LP block runs only
+  while no incumbent exists, executes box/lock rounding with one-opt repair, fix-and-propagate,
+  rapid constructive search, and jump/walk repair in canonical order, and stops at the first
+  verified incumbent. Each stage has its own size-relative limit
+  (`policy::BeforeLpGatePolicy::{propagation, box_repair, fix_propagate, constructive,
+  walk_repair}`, typed `policy::PreLpStageLimit`), fix-and-propagate attempts scale with the
+  integer column fraction (`fix_propagate_max_attempts`), and global limits are checked between
+  stages. Concurrent stage jobs merge at a barrier in canonical order and charge the sum of all
+  worker work. Removed `BeforeLpGatePolicy::{ring_capacity, scale_min, scale_max, work_ceiling,
+  heavy_int_density_per_mille}`.
+- **Root heuristic roles (`milp-mip`):** Post-LP constructive rules are chosen by incumbent state
+  (fix-and-propagate, implication-graph, and rapid constructive rules keep running after the LP
+  while no incumbent exists); concurrent root heuristic workers receive the same per-role share
+  of one anchor as the main thread (`policy::SearchPolicy::root_roles`,
+  `policy::RootRolePolicy`), and the remaining sequential roles still run after the concurrent
+  batch instead of ending root heuristics.
+
+- **No-incumbent root primal pipeline (`milp-mip`):** before the root LP, a fixed-order pipeline
+  (box and lock repair, fix-and-propagate, constructive, walk repair) runs only while there is no
+  incumbent and stops at the first one; each stage is bounded by a policy limit that scales with
+  non-zeros and integer columns instead of a fixed ceiling or a share of the remaining budget, and
+  concurrent stage jobs merge in job order with every worker's work charged. After the root LP,
+  rule choice follows incumbent state rather than LP availability, the parallel path keeps running
+  while there is no incumbent, and each role gets the same share of one anchor at any thread count.
 
 ### Fixed
 

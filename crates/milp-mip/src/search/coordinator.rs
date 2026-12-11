@@ -360,6 +360,7 @@ pub(crate) fn solve_single_level_with_control(
                             hold_state: search::HoldState::None,
                             nodes_explored: 0,
                             work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                            incumbent_trail: search::IncumbentTrail::default(),
                         },
                         incumbent: None,
                         ray: None,
@@ -516,8 +517,15 @@ pub(crate) fn solve_single_level_with_control(
                         let inc = commit::verify_carried_or_warm_incumbent(
                             &ctx_arc,
                             mip_policy,
-                            input.clone_state.carried_incumbent.take(),
-                            &input.warm_start_points,
+                            commit::StartOffers {
+                                carried: input.clone_state.carried_incumbent.take(),
+                                warm_starts: &input.warm_start_points,
+                                discovery: search::Discovery::new(
+                                    heur::ExecutionStage::PreLp,
+                                    metrics::Phase::RootHeuristics,
+                                    global_clock.cumulative_sub_ticks(),
+                                ),
+                            },
                             &input.exact_held,
                             cancel,
                             &mut pre_clk,
@@ -580,6 +588,7 @@ pub(crate) fn solve_single_level_with_control(
                             hold_state: search::HoldState::None,
                             nodes_explored: 0,
                             work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                            incumbent_trail: search::IncumbentTrail::default(),
                         },
                         incumbent: initial_incumbent,
                         ray: None,
@@ -700,6 +709,7 @@ pub(crate) fn solve_single_level_with_control(
                                 hold_state: search::HoldState::None,
                                 nodes_explored: global_metrics.nodes_processed().max(1),
                                 work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                                incumbent_trail: search::IncumbentTrail::default(),
                             },
                             incumbent: initial_incumbent,
                             ray,
@@ -798,6 +808,7 @@ pub(crate) fn solve_single_level_with_control(
                                 hold_state: search::HoldState::None,
                                 nodes_explored: global_metrics.nodes_processed().max(1),
                                 work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                                incumbent_trail: search::IncumbentTrail::default(),
                             },
                             incumbent: final_inc,
                             ray: None,
@@ -1474,6 +1485,7 @@ fn run_tree_search_loop(
                     hold_state: search::HoldState::None,
                     nodes_explored,
                     work_spent_sub_ticks: global_clock.level_sub_ticks(),
+                    incumbent_trail: search::IncumbentTrail::default(),
                 },
                 incumbent: inc_clone,
                 ray: None,
@@ -1568,10 +1580,6 @@ fn root_init_policy(mip_policy: &policy::MipPolicy) -> policy::MipPolicy {
     p.heur.polish_submip_enabled = policy::Switch::Off;
     p.heur.dive_and_pump.feasibility_pump_enabled = policy::Switch::Off;
     p.search.epoch.restarts_max = policy::BoundCount::const_new(0);
-    let pre_lp_cap = policy::DetBudget::from_ticks(4);
-    if p.search.before_lp_gate.work_ceiling.sub_ticks() > pre_lp_cap.sub_ticks() {
-        p.search.before_lp_gate.work_ceiling = pre_lp_cap;
-    }
     let stage_cap = policy::DetBudget::from_ticks(1);
     p.search.budgets.root_stage_cap =
         Some(p.search.budgets.root_stage_cap.map_or(stage_cap, |cur| {
@@ -1713,6 +1721,7 @@ fn finalize_root_stop_result(
                 hold_state: search::HoldState::None,
                 nodes_explored: accounting.global_metrics.nodes_processed().max(1),
                 work_spent_sub_ticks: accounting.global_clock.level_sub_ticks(),
+                incumbent_trail: search::IncumbentTrail::default(),
             },
             incumbent: payload.final_inc,
             ray: None,

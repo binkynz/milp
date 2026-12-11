@@ -96,7 +96,38 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
         assert_eq!(parsed.id.suite, "multilevel");
         assert_eq!(parsed.id.instance, expected_name);
         assert!(!parsed.is_wrong());
+        assert_eq!(parsed.to_tsv_line(), *lines.get(idx + 1).unwrap());
+        let trail = &parsed.anytime.incumbent_trail;
+        assert_eq!(
+            parsed.anytime.has_incumbent,
+            trail.final_inc_source.is_some(),
+            "{expected_name}"
+        );
+        if parsed.anytime.has_incumbent {
+            assert!(trail.first_inc_source.is_some());
+            assert!(trail.first_inc_work.is_some_and(|w| w <= parsed.stats.work));
+            assert!(
+                [
+                    "pre_lp",
+                    "root_lp",
+                    "root_cuts",
+                    "root_heuristics",
+                    "tree",
+                    "sub_mip"
+                ]
+                .contains(&trail.first_inc_stage.as_deref().unwrap())
+            );
+        }
     }
+    let header = lines.first().unwrap();
+    assert!(
+        header.ends_with(
+            "rel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source"
+        )
+    );
+    let legacy: Vec<&str> = lines.get(1).unwrap().split('\t').take(21).collect();
+    let legacy_row = milp_bench::BenchRow::parse_tsv_line(&legacy.join("\t"), 2).unwrap();
+    assert_eq!(legacy_row.anytime.incumbent_trail.first_inc_source, None);
 
     let self_diff = run_bench_cli(&[
         "diff",

@@ -187,6 +187,8 @@ pub(crate) struct EpochSharedView {
     pub(crate) epoch_index: u64,
     pub(crate) metrics: metrics::Metrics,
     pub(crate) level_sub_ticks_at_epoch_start: u64,
+    /// Cumulative solve sub-ticks at epoch start (incumbent attribution telemetry only).
+    pub(crate) cumulative_sub_ticks_at_epoch_start: u64,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_snapshot: Option<Arc<stitch::ViprEpochSnapshot>>,
 }
@@ -341,6 +343,11 @@ pub(crate) fn execute_worker_assignment(
                                 policy::HeuristicSlot::GLOBAL,
                                 view.nodes_explored,
                                 view.level_sub_ticks_at_epoch_start,
+                                search::Discovery::new(
+                                    heur::ExecutionStage::Tree,
+                                    metrics::Phase::NodeLp,
+                                    view.cumulative_sub_ticks_at_epoch_start,
+                                ),
                             ) {
                                 if let Some(crushed) =
                                     super::commit::crush_incumbent_for_pool(&view.ctx, &rec)
@@ -797,6 +804,12 @@ fn evaluate_tree_candidates(
                 cand.slot,
                 view.nodes_explored,
                 view.level_sub_ticks_at_epoch_start,
+                search::Discovery::new(
+                    heur::ExecutionStage::Tree,
+                    metrics::Phase::TreeHeuristics,
+                    view.cumulative_sub_ticks_at_epoch_start,
+                )
+                .refined_for_slot(cand.slot),
             )
         {
             accepted.push(rec);
@@ -1135,6 +1148,7 @@ pub(crate) struct HeurEvalInput<'a> {
     pub(crate) held_limits: &'a [number::Rational],
     pub(crate) found_at_node: u64,
     pub(crate) found_work_sub_ticks: u64,
+    pub(crate) discovery: search::Discovery,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -1175,6 +1189,7 @@ pub(crate) fn incumbent_from_heur_candidate(
         cand.slot,
         input.found_at_node,
         input.found_work_sub_ticks,
+        input.discovery.refined_for_slot(cand.slot),
     )
 }
 
@@ -1187,6 +1202,7 @@ pub(crate) fn incumbent_from_eval_candidate(
     slot: policy::HeuristicSlot,
     found_at_node: u64,
     found_work_sub_ticks: u64,
+    discovery: search::Discovery,
 ) -> Option<search::IncumbentRecord> {
     let orig_vals = cand.original_rational_values.clone();
     let lvl_objs = check::check_problem(
@@ -1200,8 +1216,8 @@ pub(crate) fn incumbent_from_eval_candidate(
         .cloned()
         .unwrap_or_else(|| cand.active_value.clone());
 
-    Some(search::IncumbentRecord {
-        point: heur::PrimalCandidate {
+    Some(search::IncumbentRecord::new(
+        heur::PrimalCandidate {
             values: orig_vals,
             objective: active_obj,
             source,
@@ -1209,8 +1225,10 @@ pub(crate) fn incumbent_from_eval_candidate(
         },
         found_at_node,
         found_work_sub_ticks,
-        rank_objectives: lvl_objs,
-    })
+        lvl_objs,
+        cand.source,
+        discovery,
+    ))
 }
 
 /// Generation-checked delta synchronization of `CutPool` rows into a worker LP session.
@@ -1572,6 +1590,7 @@ mod tests {
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };
@@ -1672,6 +1691,7 @@ mod tests {
             epoch_index: 1,
             metrics,
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };
@@ -1793,6 +1813,7 @@ mod tests {
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };
@@ -1930,6 +1951,7 @@ mod tests {
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };
@@ -2026,6 +2048,7 @@ mod tests {
             epoch_index: 0,
             metrics: metrics::Metrics::new(),
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };
@@ -2091,6 +2114,7 @@ mod tests {
             epoch_index: 2,
             metrics: high_metrics,
             level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
             #[cfg(feature = "vipr")]
             vipr_snapshot: None,
         };

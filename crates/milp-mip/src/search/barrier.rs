@@ -314,6 +314,7 @@ impl BarrierRunner {
             epoch_index: input.coord.epoch_index,
             metrics: input.metrics.clone(),
             level_sub_ticks_at_epoch_start: input.global_clock.level_sub_ticks(),
+            cumulative_sub_ticks_at_epoch_start: input.global_clock.cumulative_sub_ticks(),
             #[cfg(feature = "vipr")]
             vipr_snapshot,
         }))

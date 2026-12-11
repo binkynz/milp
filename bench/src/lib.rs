@@ -349,9 +349,37 @@ pub struct BenchStats {
     pub wall_ms: u128,
 }
 
+/// First/final incumbent attribution recorded in [`BenchAnytime`] (`-` in TSV when absent).
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchIncumbentTrail {
+    /// Producer of the first incumbent (`node_lp`, `start`, `caller`, or a heuristic rule name).
+    pub first_inc_source: Option<String>,
+    /// Search stage of the first incumbent (`pre_lp`, `root_lp`, `root_cuts`, `root_heuristics`,
+    /// `tree`, or `sub_mip`).
+    pub first_inc_stage: Option<String>,
+    /// Cumulative deterministic work units at which the first incumbent was verified.
+    pub first_inc_work: Option<u64>,
+    /// Producer of the final reported incumbent.
+    pub final_inc_source: Option<String>,
+}
+
+impl BenchIncumbentTrail {
+    /// Extracts first/final incumbent attribution from [`milp::outcome::Stats`].
+    #[must_use]
+    pub fn from_stats(stats: &milp::outcome::Stats) -> Self {
+        Self {
+            first_inc_source: stats.first_incumbent.map(|a| a.source.to_owned()),
+            first_inc_stage: stats.first_incumbent.map(|a| a.stage.to_owned()),
+            first_inc_work: stats.first_incumbent.map(|a| a.work_units),
+            final_inc_source: stats.final_incumbent.map(|a| a.source.to_owned()),
+        }
+    }
+}
+
 /// Anytime progress and phase-share telemetry recorded in [`BenchRow`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BenchAnytime {
     /// Number of lexicographic levels settled (`Optimal`, `Infeasible`, or `Unbounded`).
     pub levels_done: usize,
@@ -363,6 +391,9 @@ pub struct BenchAnytime {
     pub root_lp_pct: Option<f64>,
     /// Active-level relative optimality gap `|obj - bnd| / max(1, |obj|)` at stop.
     pub rel_gap: Option<f64>,
+    /// First/final incumbent attribution (`first_inc_*`, `final_inc_source` TSV columns).
+    #[serde(flatten)]
+    pub incumbent_trail: BenchIncumbentTrail,
 }
 
 /// Optional 11-phase deterministic work-unit telemetry captured for `--phases-out`.
@@ -430,14 +461,14 @@ pub struct BenchRow {
     /// Anytime level progress, incumbent flag, root phase percentages, and optimality gap.
     #[serde(flatten)]
     pub anytime: BenchAnytime,
-    /// Optional per-phase work breakdown for `--phases-out` (omitted from 21-column TSV/JSON).
+    /// Optional per-phase work breakdown for `--phases-out` (omitted from 25-column TSV/JSON).
     #[serde(skip)]
     pub phases: Option<BenchPhases>,
 }
 
 impl BenchRow {
     /// Tab-separated header line for the unified benchmark schema.
-    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap";
+    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source";
 
     /// Constructs a new empty [`BenchRow`] with default fields.
     #[must_use]
@@ -464,8 +495,10 @@ impl BenchRow {
             Some(g) => format!("{g:.6e}"),
             None => "-".to_owned(),
         };
+        let fmt_label = |v: Option<&String>| v.map_or_else(|| "-".to_owned(), |l| clean(l));
+        let trail = &self.anytime.incumbent_trail;
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             clean(&self.id.suite),
             clean(&self.id.instance),
             clean(&self.id.group),
@@ -487,10 +520,16 @@ impl BenchRow {
             fmt_pct(self.anytime.root_heur_pct),
             fmt_pct(self.anytime.root_lp_pct),
             fmt_gap(self.anytime.rel_gap),
+            fmt_label(trail.first_inc_source.as_ref()),
+            fmt_label(trail.first_inc_stage.as_ref()),
+            trail
+                .first_inc_work
+                .map_or_else(|| "-".to_owned(), |w| w.to_string()),
+            fmt_label(trail.final_inc_source.as_ref()),
         )
     }
 
-    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16-column rows).
+    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16- and 21-column rows).
     pub fn parse_tsv_line(line: &str, line_num: usize) -> Result<Self, BenchError> {
         let parts: Vec<&str> = line.split('\t').collect();
         let (
@@ -511,6 +550,7 @@ impl BenchRow {
             wall_ms,
             detail,
             extra,
+            trail_cols,
         ) = match parts.as_slice() {
             [
                 suite,
@@ -531,7 +571,7 @@ impl BenchRow {
                 detail,
             ] => (
                 *suite, *instance, *group, *rows, *cols, *status, *verdict, *objective, *bound,
-                *published, *check, *work, *nodes, *pivots, *wall_ms, *detail, None,
+                *published, *check, *work, *nodes, *pivots, *wall_ms, *detail, None, None,
             ),
             [
                 suite,
@@ -579,10 +619,68 @@ impl BenchRow {
                     *root_lp_pct,
                     *rel_gap,
                 )),
+                None,
+            ),
+            [
+                suite,
+                instance,
+                group,
+                rows,
+                cols,
+                status,
+                verdict,
+                objective,
+                bound,
+                published,
+                check,
+                work,
+                nodes,
+                pivots,
+                wall_ms,
+                detail,
+                levels_done,
+                has_incumbent,
+                root_heur_pct,
+                root_lp_pct,
+                rel_gap,
+                first_inc_source,
+                first_inc_stage,
+                first_inc_work,
+                final_inc_source,
+            ] => (
+                *suite,
+                *instance,
+                *group,
+                *rows,
+                *cols,
+                *status,
+                *verdict,
+                *objective,
+                *bound,
+                *published,
+                *check,
+                *work,
+                *nodes,
+                *pivots,
+                *wall_ms,
+                *detail,
+                Some((
+                    *levels_done,
+                    *has_incumbent,
+                    *root_heur_pct,
+                    *root_lp_pct,
+                    *rel_gap,
+                )),
+                Some((
+                    *first_inc_source,
+                    *first_inc_stage,
+                    *first_inc_work,
+                    *final_inc_source,
+                )),
             ),
             _ => {
                 return Err(BenchError::Ledger(format!(
-                    "line {line_num}: expected 16 or 21 tab-separated fields, found {}",
+                    "line {line_num}: expected 16, 21, or 25 tab-separated fields, found {}",
                     parts.len()
                 )));
             }
@@ -616,6 +714,23 @@ impl BenchRow {
             Ok(Some(val))
         };
 
+        let parse_label = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "-").then(|| trimmed.to_owned())
+        };
+        let incumbent_trail = match trail_cols {
+            Some((src_s, stage_s, work_s, final_s)) => BenchIncumbentTrail {
+                first_inc_source: parse_label(src_s),
+                first_inc_stage: parse_label(stage_s),
+                first_inc_work: match work_s.trim() {
+                    "" | "-" => None,
+                    w => Some(parse_u64(w, "first_inc_work")?),
+                },
+                final_inc_source: parse_label(final_s),
+            },
+            None => BenchIncumbentTrail::default(),
+        };
+
         let anytime = match extra {
             Some((levels_s, inc_s, heur_s, lp_s, gap_s)) => {
                 let has_incumbent = match inc_s.trim() {
@@ -633,6 +748,7 @@ impl BenchRow {
                     root_heur_pct: parse_opt_f64(heur_s, "root_heur_pct")?,
                     root_lp_pct: parse_opt_f64(lp_s, "root_lp_pct")?,
                     rel_gap: parse_opt_f64(gap_s, "rel_gap")?,
+                    incumbent_trail,
                 }
             }
             None => BenchAnytime {
@@ -641,6 +757,7 @@ impl BenchRow {
                 root_heur_pct: None,
                 root_lp_pct: None,
                 rel_gap: diff::compute_relative_gap_str(objective, bound),
+                incumbent_trail,
             },
         };
 

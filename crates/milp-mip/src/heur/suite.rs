@@ -27,6 +27,7 @@ struct SharedLpArtifacts<'a> {
     lp_cost_hint_sub_ticks: Option<u64>,
     defer_completion: bool,
     active_slot: usize,
+    lock_fixing_orders: Option<usize>,
 }
 
 struct LockFixingPartialFixing {
@@ -191,6 +192,7 @@ impl RuleAdapter {
                 lp_cost_hint_sub_ticks: None,
                 defer_completion: false,
                 active_slot: 0,
+                lock_fixing_orders: None,
             },
             cancel,
             clock,
@@ -279,6 +281,7 @@ impl RuleAdapter {
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
+                        max_orders: artifacts.lock_fixing_orders,
                     },
                     cancel,
                     frame.clock_mut(),
@@ -815,6 +818,7 @@ pub struct HeurSuite {
     lns_cursor: usize,
     last_stage_work: StageWorkSummary,
     dual_bound: Option<f64>,
+    fix_propagate_attempts: Option<usize>,
 }
 
 impl HeurSuite {
@@ -837,6 +841,7 @@ impl HeurSuite {
             lns_cursor: 0,
             last_stage_work: StageWorkSummary::default(),
             dual_bound: None,
+            fix_propagate_attempts: None,
         }
     }
 
@@ -868,6 +873,12 @@ impl HeurSuite {
 
     pub(crate) fn set_pre_lp_seed(&mut self, seed: Option<Vec<i64>>) {
         self.pre_lp_seed = seed;
+    }
+
+    /// Limits the fix-and-propagate (`LockFixing`) rule to `attempts` fixing orders; `None`
+    /// tries every applicable order.
+    pub(crate) fn set_fix_propagate_attempts(&mut self, attempts: Option<usize>) {
+        self.fix_propagate_attempts = attempts;
     }
 
     pub(crate) fn take_pre_lp_seed(&mut self) -> Option<Vec<i64>> {
@@ -1058,9 +1069,6 @@ impl HeurSuite {
             );
             let nnz = req.model.total_nnz().max(1);
             let nnz_u64 = u64::try_from(nnz).unwrap_or(u64::MAX);
-            let lock_fixing_pre_lp_budget = clock::DetClock::work_units_to_sub_ticks(
-                nnz_u64.saturating_mul(4).clamp(4_096, 262_144),
-            );
             let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
             let eff_root_lp_sub = self
                 .lp_cost_hint_sub_ticks
@@ -1109,11 +1117,7 @@ impl HeurSuite {
                         .min(rem_stage)
                 };
                 let bounded_elastic = root_lns_cap.map_or(elastic_cap, |cap| elastic_cap.min(cap));
-                let effective = if req.stage == heur::ExecutionStage::PreLp
-                    && rule == ledger::RuleFamily::LockFixing
-                {
-                    lock_fixing_pre_lp_budget.min(rem_stage).max(1)
-                } else if (req.stage == heur::ExecutionStage::Root
+                let effective = if (req.stage == heur::ExecutionStage::Root
                     && req.gap != heur::GapStatus::Nominal)
                     || (req.stage == heur::ExecutionStage::PreLp && !has_incumbent)
                 {
@@ -1132,10 +1136,6 @@ impl HeurSuite {
                     raw_allowance.sub_ticks().min(bounded_elastic)
                 };
                 policy::DetBudget::from_sub_ticks(effective)
-            } else if req.stage == heur::ExecutionStage::PreLp
-                && rule == ledger::RuleFamily::LockFixing
-            {
-                policy::DetBudget::from_sub_ticks(lock_fixing_pre_lp_budget)
             } else if let Some(sc) = root_lns_cap.or(root_size_cap) {
                 policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().min(sc))
             } else if req.stage == heur::ExecutionStage::Tree
@@ -1197,6 +1197,7 @@ impl HeurSuite {
                     lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                     defer_completion: rule_defer_completion,
                     active_slot: req.active_slot,
+                    lock_fixing_orders: self.fix_propagate_attempts,
                 },
                 req.cancel,
                 frame.clock_mut(),
@@ -1544,6 +1545,7 @@ impl HeurSuite {
                                 lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                                 defer_completion: false,
                                 active_slot: req.active_slot,
+                                lock_fixing_orders: self.fix_propagate_attempts,
                             },
                             req.cancel,
                             jump_frame.clock_mut(),

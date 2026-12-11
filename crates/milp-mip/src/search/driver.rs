@@ -75,9 +75,11 @@ fn clamp_binary_start(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, domain, exec, problem};
+    use milp_core::{clock, domain, exec, problem, space};
     use milp_exact::number;
 
+    use crate::heur;
+    use crate::kernel::metrics;
     use crate::policy;
     use crate::search;
     use crate::search::SolveDriver as _;
@@ -120,8 +122,7 @@ mod tests {
     fn kernel_driver_rejects_invalid_policy_and_solves_binary_mip() {
         let prob = tiny_binary_problem();
         let mut bad_pol = policy::MipPolicy::default();
-        bad_pol.search.before_lp_gate.scale_min = policy::ScalePerMille::DOUBLE;
-        bad_pol.search.before_lp_gate.scale_max = policy::ScalePerMille::HALF;
+        bad_pol.search.before_lp_gate.box_repair = policy::PreLpStageLimit::new(0, 0, 0);
 
         let mut driver = search::KernelSearchDriver::new();
         let mut obs = search::NullObserver;
@@ -177,5 +178,174 @@ mod tests {
         assert_eq!(out.metrics.lp_solves(), 0);
         assert_eq!(out.levels.len(), 1);
         assert_eq!(out.levels.first().map(|l| l.work_spent_sub_ticks), Some(0));
+    }
+
+    const STAGE_LABELS: [&str; 6] = [
+        "pre_lp",
+        "root_lp",
+        "root_cuts",
+        "root_heuristics",
+        "tree",
+        "sub_mip",
+    ];
+
+    /// Two-level covering ladder: `n` binaries, `sum x >= n / 2`, then a conflicting second level.
+    fn two_level_cover(n: usize) -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let half = i64::try_from(n / 2).expect("half");
+        b.add_linear_domain(
+            xs.iter().map(|&x| (x, 1_i64)).collect(),
+            domain::Range::AtLeast(half),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("row");
+        let costs = |k: usize, i: usize| i64::try_from(3 + ((i * k) % 7)).expect("cost");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().enumerate().map(|(i, &x)| (x, costs(5, i))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level 0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter().enumerate().map(|(i, &x)| (x, costs(3, i + 1))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level 1");
+        b.build().expect("prob")
+    }
+
+    fn solve(prob: &problem::Problem, starts: &[Vec<number::Rational>]) -> search::SolveOutcome {
+        let pol = policy::MipPolicy::default();
+        let mut driver = search::KernelSearchDriver::new();
+        let mut obs = search::NullObserver;
+        driver
+            .solve(
+                search::SearchRequest::new(prob, &pol, exec::Execution::Inline)
+                    .with_initial_starts(starts),
+                &mut obs,
+            )
+            .expect("solve ok")
+    }
+
+    #[test]
+    fn incumbent_trail_is_filled_per_level_and_path_neutral_across_ladder() {
+        for n in [4_usize, 8, 16, 32] {
+            let prob = two_level_cover(n);
+            let quiet = solve(&prob, &[]);
+            let read = solve(&prob, &[]);
+            assert_eq!(read.status, search::SolveStatus::Optimal, "n={n}");
+
+            // Reading attribution is side-effect free: identical work, nodes, and objectives.
+            let trail = read.incumbent_trail();
+            assert_eq!(
+                quiet.metrics.total_phase_sub_ticks(),
+                read.metrics.total_phase_sub_ticks(),
+                "n={n}"
+            );
+            assert_eq!(
+                quiet.metrics.nodes_processed(),
+                read.metrics.nodes_processed()
+            );
+            assert_eq!(
+                quiet.incumbent.as_ref().map(|r| &r.rank_objectives),
+                read.incumbent.as_ref().map(|r| &r.rank_objectives)
+            );
+            assert_eq!(quiet.incumbent_trail(), trail, "n={n}");
+
+            let first = trail.first.expect("first incumbent attributed");
+            let last = trail.last.expect("final incumbent attributed");
+            assert!(first.discovery.cumulative_sub_ticks <= last.discovery.cumulative_sub_ticks);
+            for att in [first, last] {
+                assert!(STAGE_LABELS.contains(&att.discovery.stage_label()), "n={n}");
+                assert!(!att.source_label().is_empty());
+            }
+
+            assert_eq!(read.levels.len(), 2, "n={n}");
+            for lvl in &read.levels {
+                let lt = lvl.incumbent_trail;
+                let (lf, ll) = (lt.first.expect("level first"), lt.last.expect("level last"));
+                assert!(lf.discovery.cumulative_sub_ticks <= ll.discovery.cumulative_sub_ticks);
+            }
+            assert_eq!(
+                read.levels.first().and_then(|l| l.incumbent_trail.first),
+                trail.first
+            );
+        }
+    }
+
+    #[test]
+    fn warm_start_incumbent_is_attributed_to_start_origin_before_lp() {
+        let prob = tiny_binary_problem();
+        let starts = vec![vec![number::Rational::one(), number::Rational::one()]];
+        let out = solve(&prob, &starts);
+        let first = out.incumbent_trail().first.expect("first");
+        assert_eq!(first.origin, space::lazy::Source::Start);
+        assert_eq!(first.source_label(), "start");
+        assert_eq!(first.discovery.stage_label(), "pre_lp");
+        let last = out.incumbent_trail().last.expect("last");
+        assert_eq!(out.incumbent.as_ref().map(|r| r.found()), Some(last));
+    }
+
+    #[test]
+    fn lineage_keeps_earliest_first_through_merges_and_fresh_level_restarts() {
+        let at = |work: u64, slot: u8| {
+            search::IncumbentRecord::new(
+                heur::PrimalCandidate {
+                    values: Vec::new(),
+                    objective: number::Rational::from(i64::try_from(100 - work).expect("obj")),
+                    source: heur::CandidateSource::Rounding,
+                    slot: policy::HeuristicSlot::new(slot).expect("slot"),
+                },
+                0,
+                0,
+                Vec::new(),
+                space::lazy::Source::Heuristic,
+                search::Discovery::new(
+                    heur::ExecutionStage::Root,
+                    metrics::Phase::RootHeuristics,
+                    work,
+                ),
+            )
+        };
+        let mut best = None;
+        search::adopt_incumbent(&mut best, at(10, 8));
+        search::adopt_incumbent(&mut best, at(20, 20));
+        search::adopt_incumbent(&mut best, at(30, 11));
+        let rec = best.expect("best");
+        assert_eq!(rec.first_found().discovery.cumulative_sub_ticks, 10);
+        assert_eq!(rec.first_found().source_label(), "feasibility_jump");
+        assert_eq!(rec.found().source_label(), "dive_fractional");
+        // LNS slots are re-attributed to the sub-MIP stage.
+        let lns = search::Discovery::new(
+            heur::ExecutionStage::Root,
+            metrics::Phase::RootHeuristics,
+            0,
+        )
+        .refined_for_slot(policy::HeuristicSlot::new(20).expect("slot"));
+        assert_eq!(lns.stage_label(), "sub_mip");
+
+        let fresh = rec.with_fresh_lineage();
+        assert_eq!(fresh.first_found(), fresh.found());
+        let merged = search::IncumbentRecord::new(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::from(1_i64),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            7,
+            0,
+            Vec::new(),
+            space::lazy::Source::Node,
+            search::Discovery::new(heur::ExecutionStage::Tree, metrics::Phase::NodeLp, 50),
+        )
+        .succeeding(Some(&at(5, 1)));
+        assert_eq!(merged.first_found().discovery.cumulative_sub_ticks, 5);
+        assert_eq!(merged.found().source_label(), "node_lp");
+        assert_eq!(merged.found().discovery.stage_label(), "tree");
     }
 }

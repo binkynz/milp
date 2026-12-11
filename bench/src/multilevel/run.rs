@@ -153,6 +153,7 @@ pub(super) fn run_instance(
             root_heur_pct,
             root_lp_pct,
             rel_gap,
+            incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
         },
         phases: Some(phases),
     }

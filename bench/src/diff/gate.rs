@@ -210,6 +210,7 @@ mod tests {
                 root_heur_pct: None,
                 root_lp_pct: None,
                 rel_gap: None,
+                incumbent_trail: crate::BenchIncumbentTrail::default(),
             },
             phases: None,
         }
@@ -291,6 +292,7 @@ mod tests {
                 root_heur_pct: Some(10.0),
                 root_lp_pct: Some(25.0),
                 rel_gap: None,
+                incumbent_trail: crate::BenchIncumbentTrail::default(),
             },
             phases: None,
         }
@@ -626,6 +628,7 @@ mod tests {
                 root_heur_pct: Some(12.0),
                 root_lp_pct: Some(20.0),
                 rel_gap,
+                incumbent_trail: crate::BenchIncumbentTrail::default(),
             },
             phases: None,
         }

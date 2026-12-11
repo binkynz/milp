@@ -525,17 +525,15 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         m.record_phase(metrics::Phase::NodeLp, wu(16_384));
         m.record_phase(metrics::Phase::TreeHeuristics, wu(100_000));
-        let inc = search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: Vec::new(),
-        };
+            Vec::new(),
+        );
         let lb = number::Rational::from(100_i128);
         let plan_lns = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 2,
@@ -700,17 +698,15 @@ mod tests {
             ledger.record_tree_lp_checkpoint(s, wu(16_384));
         }
 
-        let inc = search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: Vec::new(),
-        };
+            Vec::new(),
+        );
         let lb = number::Rational::from(100_i128);
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let plan = super::plan_epoch(super::EpochPlanInput {
@@ -838,17 +834,15 @@ mod tests {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
 
-        let inc = search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: Vec::new(),
-        };
+            Vec::new(),
+        );
         let lb = number::Rational::from(100_i128);
         let plan = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
@@ -1099,17 +1093,15 @@ mod tests {
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
         // 9.1% gap maps to GapStatus::Nominal under default LedgerPolicy.
-        let inc = search::IncumbentRecord {
-            point: heur::PrimalCandidate {
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(110_i128),
                 source: heur::CandidateSource::Rounding,
                 slot: policy::HeuristicSlot::GLOBAL,
             },
-            found_at_node: 0,
-            found_work_sub_ticks: 0,
-            rank_objectives: Vec::new(),
-        };
+            Vec::new(),
+        );
         let lb = number::Rational::from(100_i128);
         let rins_slot = h_ledger::RuleFamily::Rins.slot();
 

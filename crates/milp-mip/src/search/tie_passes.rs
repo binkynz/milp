@@ -145,19 +145,23 @@ pub(crate) fn resolve_optimal_face_ties(
                     && full_rank < best_rank
                 {
                     best_rank = full_rank;
-                    working_face = search::IncumbentRecord {
-                        point: heur::PrimalCandidate {
+                    working_face = search::IncumbentRecord::new(
+                        heur::PrimalCandidate {
                             values: rats.clone(),
                             objective: working_face.point.objective.clone(),
                             source: improved.point.source,
                             slot: improved.point.slot,
                         },
-                        found_at_node: improved.found_at_node,
-                        found_work_sub_ticks: working_face
+                        improved.found_at_node,
+                        working_face
                             .found_work_sub_ticks
                             .saturating_add(improved.found_work_sub_ticks),
-                        rank_objectives: working_face.rank_objectives.clone(),
-                    };
+                        working_face.rank_objectives.clone(),
+                        improved.found().origin,
+                        improved.found().discovery,
+                    )
+                    .with_attribution_of(&improved)
+                    .succeeding(Some(&working_face));
                 }
             }
 

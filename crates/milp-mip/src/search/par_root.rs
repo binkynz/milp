@@ -446,6 +446,11 @@ pub(crate) fn run_par_root(
                         held_limits: req_in.exact_held,
                         found_at_node: 0,
                         found_work_sub_ticks: global_clock.level_sub_ticks(),
+                        discovery: search::Discovery::new(
+                            heur::ExecutionStage::Root,
+                            metrics::Phase::RootHeuristics,
+                            global_clock.cumulative_sub_ticks(),
+                        ),
                         cancel,
                     },
                     cand,
@@ -457,7 +462,7 @@ pub(crate) fn run_par_root(
                         .as_ref()
                         .is_none_or(|prev| rec.point.objective < prev.point.objective);
                     if replace {
-                        best_incumbent = Some(rec);
+                        search::adopt_incumbent(&mut best_incumbent, rec);
                     }
                 }
             }
@@ -818,6 +823,11 @@ fn run_single_thread_steering_heuristics(
                     held_limits: exact_held,
                     found_at_node: 0,
                     found_work_sub_ticks: global_clock.level_sub_ticks(),
+                    discovery: search::Discovery::new(
+                        heur::ExecutionStage::Root,
+                        metrics::Phase::RootHeuristics,
+                        global_clock.cumulative_sub_ticks(),
+                    ),
                     cancel,
                 },
                 cand,
@@ -829,7 +839,7 @@ fn run_single_thread_steering_heuristics(
                     .as_ref()
                     .is_none_or(|old| rec.point.objective < old.point.objective)
                 {
-                    best_incumbent = Some(rec);
+                    search::adopt_incumbent(&mut best_incumbent, rec);
                 }
             }
         }

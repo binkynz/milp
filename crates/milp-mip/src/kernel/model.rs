@@ -197,6 +197,7 @@ pub struct Model {
     col_card_offsets: Vec<usize>,
     col_card_slots: Vec<usize>,
     integer_density_per_mille: policy::PerMille,
+    integer_cols: usize,
     has_continuous_columns: bool,
 }
 
@@ -369,6 +370,7 @@ impl Model {
             col_card_offsets,
             col_card_slots,
             integer_density_per_mille,
+            integer_cols: int_cols,
             has_continuous_columns,
         })
     }
@@ -377,6 +379,12 @@ impl Model {
     #[must_use]
     pub const fn integer_density_per_mille(&self) -> policy::PerMille {
         self.integer_density_per_mille
+    }
+
+    /// Exact number of integer columns (including binaries).
+    #[must_use]
+    pub const fn num_integer_cols(&self) -> usize {
+        self.integer_cols
     }
 
     /// Returns `true` when this model contains at least one continuous column.
