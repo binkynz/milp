@@ -386,15 +386,10 @@ impl JumpScores {
         cur_val: i64,
         cbox: &trail::ColBox,
     ) -> u64 {
-        let Some(spec) = ctx.km.columns().get(slot) else {
-            self.set_score(slot, None, 0);
-            return 1;
-        };
-        let deg = u64::try_from(ctx.km.col_linear_entries(spec.id).len()).unwrap_or(1);
-        let (landing, score) = compute_best_jump(ctx, slot, cur_val, cbox);
+        let (landing, score, work) = compute_best_jump(ctx, slot, cur_val, cbox);
         self.set_score(slot, landing, score);
 
-        deg.div_ceil(2).max(1)
+        work
     }
 }
 
@@ -535,23 +530,37 @@ fn linear_row_saving(
         .saturating_sub(w.saturating_mul(after_s))
 }
 
+/// Computes the best jump landing for `col` and its weighted-violation saving.
+///
+/// Returns `(landing shift, saving, work)` where `work` counts the operations actually
+/// performed: `3 * deg + 1` for the incidence scan, event/candidate construction, and the
+/// sorted piecewise-linear sweep, plus `touches + 1` per candidate on the exact-evaluation
+/// path (indicator/cardinality incidences or skipped rows), which re-prices every candidate
+/// with an `O(touches)` delta evaluation.
 fn compute_best_jump(
     ctx: &ScoreView<'_>,
     col: usize,
     cur_val: i64,
     cbox: &trail::ColBox,
-) -> (Option<i128>, i128) {
+) -> (Option<i128>, i128, u64) {
     let Some(spec) = ctx.km.columns().get(col) else {
-        return (None, 0);
+        return (None, 0, 1);
     };
     let (blo, bhi) = verify::box_bounds_i64(cbox);
     let least = i128::from(blo) - i128::from(cur_val);
     let most = i128::from(bhi) - i128::from(cur_val);
     if least >= most {
-        return (None, 0);
+        return (None, 0, 1);
     }
 
     let entries = ctx.km.col_linear_entries(spec.id);
+    let has_cutoff_term =
+        ctx.cutoff.is_some() && ctx.obj_coeffs.get(col).copied().unwrap_or(0) != 0;
+    let sweep_work = u64::try_from(entries.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(has_cutoff_term))
+        .saturating_mul(3)
+        .saturating_add(1);
     let mut events = Vec::with_capacity(entries.len().saturating_mul(2).saturating_add(2));
     let mut candidates = Vec::with_capacity(entries.len().saturating_mul(4).saturating_add(6));
     candidates.extend([least, most, -1, 1, -i128::from(cur_val)]);
@@ -627,10 +636,14 @@ fn compute_best_jump(
     candidates.sort_unstable();
     candidates.dedup();
     if candidates.is_empty() {
-        return (None, 0);
+        return (None, 0, sweep_work);
     }
 
     if touches_ind_card || any_inverted_or_skipped {
+        let exact_work = u64::try_from(candidates.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(column_touches(ctx.km, col).saturating_add(1));
+        let work = sweep_work.saturating_add(exact_work);
         let mut best: Option<(i128, i128)> = None;
         for &s in &candidates {
             let Some(s_i64) = i64::try_from(s).ok() else {
@@ -661,8 +674,8 @@ fn compute_best_jump(
             }
         }
         return match best {
-            Some((score, shift)) => (Some(shift), score),
-            None => (None, 0),
+            Some((score, shift)) => (Some(shift), score, work),
+            None => (None, 0, work),
         };
     }
 
@@ -692,9 +705,9 @@ fn compute_best_jump(
     match best {
         Some((best_summed, shift)) => {
             let saving = cur_viol_sum.saturating_sub(best_summed);
-            (Some(shift), saving)
+            (Some(shift), saving, sweep_work)
         }
-        None => (None, 0),
+        None => (None, 0, sweep_work),
     }
 }
 
@@ -780,7 +793,8 @@ impl<'a> WalkSatState<'a> {
             .saturating_add(usize::from(self.cutoff.is_some_and(CutoffRow::is_violated)))
     }
 
-    fn weighted_penalty(&self) -> u128 {
+    fn weighted_penalty(&self, frame: &mut clock::ClockFrame<'_>) -> u128 {
+        charge_dense_scan(frame, self.inc.violated_linear_rows().len());
         let mut pen = 0_u128;
         for &r in self.inc.violated_linear_rows() {
             let w = u128::from(self.lin_weights.get(r).copied().unwrap_or(1));
@@ -989,6 +1003,7 @@ impl<'a> WalkSatState<'a> {
         }
 
         if hit_cap {
+            charge_dense_scan(frame, self.lin_weights.len());
             for w in &mut self.lin_weights {
                 *w = (*w / 2).max(1);
             }
@@ -1130,6 +1145,8 @@ impl<'a> WalkSatState<'a> {
         frame: &mut clock::ClockFrame<'_>,
     ) {
         let ncols = self.km.num_cols();
+        // Seed comparison, dirty-table allocation, and the final dirty sweep: three dense passes.
+        charge_dense_scan(frame, ncols.saturating_mul(3));
         let mut dirty = vec![false; ncols];
         let mut changed_cols = Vec::new();
         for (col, &target) in seed_vals.iter().enumerate() {
@@ -1232,7 +1249,7 @@ impl<'a> WalkSatState<'a> {
             }
         }
         if let Some(ref mut cut) = self.cutoff {
-            cut.act = evaluate_i64_obj(self.obj_coeffs, &self.vals);
+            cut.act = evaluate_i64_obj_charged(self.obj_coeffs, &self.vals, frame);
         }
         let mut work = 0_u64;
         for (col, &is_dirty) in dirty.iter().enumerate() {
@@ -1497,7 +1514,10 @@ impl<'a> WalkSatState<'a> {
                     if new_b == old_b {
                         continue;
                     }
-                    escape_frame.record(clock::CounterFamily::Polish, 2);
+                    escape_frame.record(
+                        clock::CounterFamily::Polish,
+                        column_touches(self.km, c_a).saturating_add(column_touches(self.km, c_b)),
+                    );
 
                     let dv_a = self.inc.delta_weighted_violation(
                         self.km,
@@ -1802,7 +1822,10 @@ impl<'a> WalkSatState<'a> {
                         continue;
                     }
                     checked += 1;
-                    frame.record(clock::CounterFamily::Polish, 2);
+                    frame.record(
+                        clock::CounterFamily::Polish,
+                        column_touches(self.km, c_a).saturating_add(column_touches(self.km, c_b)),
+                    );
 
                     let old_a = self.vals.get(c_a).copied().unwrap_or(0);
                     let old_b = self.vals.get(c_b).copied().unwrap_or(0);
@@ -1866,8 +1889,12 @@ impl<'a> WalkSatState<'a> {
                                 i128::from(oc_b).saturating_mul(i128::from(step_b)),
                             );
                         }
-                        let _ = self.reland_col(c_a);
-                        let _ = self.reland_col(c_b);
+                        let rel_a = self.reland_col(c_a);
+                        let rel_b = self.reland_col(c_b);
+                        frame.record(
+                            clock::CounterFamily::Polish,
+                            rel_a.saturating_add(rel_b).saturating_add(pair_scan_ops),
+                        );
                         return true;
                     }
 
@@ -1885,6 +1912,41 @@ impl<'a> WalkSatState<'a> {
         false
     }
 
+    /// Polishes the current feasible point and returns a copy of it, charging both copies.
+    ///
+    /// Runs single-column objective descent, then equality two-opt descent. From a feasible
+    /// state both only accept moves that keep every row satisfied and strictly lower the
+    /// objective, so the point stays within any objective cutoff and the descent terminates
+    /// (every probe is charged). Like the single-column polish, the two-opt descent runs in its
+    /// own `JUMP_POLISH_TICKS` sub-frame, so a long chain of unit-step swaps cannot consume the
+    /// remaining pass budget. The pre-polish copy is kept only as a defensive fallback.
+    fn polished_feasible_copy(
+        &mut self,
+        max_two_opt_pairs: usize,
+        cancel: Option<&clock::CancelToken>,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> Vec<i64> {
+        charge_dense_scan(frame, self.vals.len());
+        let before = self.vals.clone();
+        self.polish_feasible_objective(cancel, frame);
+        let mut d_frame = frame.push_frame(clock::QuantizedCap::from_ticks(JUMP_POLISH_TICKS));
+        while self.total_violated() == 0
+            && !d_frame.is_expired()
+            && !clock::CancelToken::any_cancelled(cancel)
+        {
+            if !self.try_two_opt_escape(max_two_opt_pairs, &mut d_frame) {
+                break;
+            }
+        }
+        let _ = d_frame.finish();
+        if self.total_violated() == 0 {
+            charge_dense_scan(frame, self.vals.len());
+            self.vals.clone()
+        } else {
+            before
+        }
+    }
+
     fn polish_feasible_objective(
         &mut self,
         cancel: Option<&clock::CancelToken>,
@@ -1894,7 +1956,9 @@ impl<'a> WalkSatState<'a> {
             return;
         }
         let mut p_frame = frame.push_frame(clock::QuantizedCap::from_ticks(JUMP_POLISH_TICKS));
-        let unit_weights = vec![1_u64; self.km.num_linear()];
+        // Every row is satisfied and every learned weight is at least 1, so a weighted delta of
+        // zero under `lin_weights` is exactly "no row becomes violated"; this avoids an `O(rows)`
+        // unit-weight table per call.
         for _pass in 0..2 {
             let mut improved = false;
             let mut scan_ops = 0_u64;
@@ -1960,17 +2024,26 @@ impl<'a> WalkSatState<'a> {
                     if cand == cur {
                         continue;
                     }
-                    let dv =
-                        self.inc
-                            .delta_weighted_violation(self.km, col, cur, cand, &unit_weights);
-                    let deg = u64::try_from(self.km.col_linear_entries(spec.id).len()).unwrap_or(1);
-                    p_frame.record(clock::CounterFamily::Polish, deg.max(1));
+                    let dv = self.inc.delta_weighted_violation(
+                        self.km,
+                        col,
+                        cur,
+                        cand,
+                        &self.lin_weights,
+                    );
+                    p_frame.record(clock::CounterFamily::Polish, column_touches(self.km, col));
                     if dv == 0 {
                         if let Some(slot_ref) = self.vals.get_mut(col) {
                             *slot_ref = cand;
                         }
                         self.inc
                             .update_column(self.km, col, cur, cand, &self.vals, &mut p_frame);
+                        if let Some(ref mut cut) = self.cutoff {
+                            let shift = i128::from(cand) - i128::from(cur);
+                            cut.act = cut
+                                .act
+                                .saturating_add(i128::from(cost).saturating_mul(shift));
+                        }
                         improved = true;
                         break;
                     }
@@ -1992,6 +2065,12 @@ impl<'a> WalkSatState<'a> {
         cancel: Option<&clock::CancelToken>,
         frame: &mut clock::ClockFrame<'_>,
     ) {
+        charge_dense_scan(
+            frame,
+            self.hub_guarded_rows
+                .len()
+                .saturating_add(self.inc.violated_linear_rows().len()),
+        );
         for (h, guarded) in self.hub_guarded_rows.iter().enumerate() {
             if !guarded.is_empty()
                 && self.vals.get(h).copied() != seed_vals.get(h).copied()
@@ -2116,12 +2195,18 @@ fn collect_mixed_int_columns(
 ) -> Vec<usize> {
     let cols = km.columns();
     let ncols = cols.len();
+    // Flag-table allocation plus the final flag sweep (or integer fallback sweep).
+    charge_dense_scan(frame, ncols.saturating_mul(2));
     let mut in_mixed = vec![false; ncols];
     let mut scan_ops = 0_usize;
 
     for (r, _) in km.linear_rows().iter().enumerate() {
+        if charge_scan_backlog(frame, &mut scan_ops) {
+            break;
+        }
         let terms = km.linear_terms(r);
-        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        // `any` plus the flagging loop: two reads per term.
+        scan_ops = scan_ops.saturating_add(terms.len().max(1).saturating_mul(2));
         let has_cont = terms.iter().any(|t| {
             t.coeff != 0
                 && cols
@@ -2145,8 +2230,11 @@ fn collect_mixed_int_columns(
         }
     }
     for (ind_slot, ind) in km.indicators().iter().enumerate() {
+        if charge_scan_backlog(frame, &mut scan_ops) {
+            break;
+        }
         let terms = km.indicator_terms(ind_slot);
-        scan_ops = scan_ops.saturating_add(terms.len().max(1));
+        scan_ops = scan_ops.saturating_add(terms.len().max(1).saturating_mul(2));
         let has_cont = terms.iter().any(|t| {
             t.coeff != 0
                 && cols
@@ -2178,10 +2266,7 @@ fn collect_mixed_int_columns(
             }
         }
     }
-    frame.record(
-        clock::CounterFamily::Scan,
-        u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
-    );
+    charge_dense_scan(frame, scan_ops);
 
     let mut out: Vec<usize> = in_mixed
         .iter()
@@ -2444,6 +2529,8 @@ fn collect_eq_zeros(
     let mut entries: Vec<(usize, i64)> = Vec::new();
     let mut rows: Vec<(usize, usize, usize)> = Vec::new();
     let cols = km.columns();
+    // Range/violation test on every linear row, including the rows skipped below.
+    charge_dense_scan(frame, km.num_linear());
 
     for (r, row) in km.linear_rows().iter().enumerate() {
         if frame.is_expired() {
@@ -2689,21 +2776,23 @@ fn run_walk_sat_pass_with_completion(
         frame.clock_mut().worker(),
     );
 
+    // Dense pass-local setup: linear weight table, cutoff activity, seed copy, two stamp sets,
+    // hub penalty table, and the hub scan below.
+    charge_dense_scan(
+        &mut frame,
+        km.num_linear().saturating_add(ncols.saturating_mul(6)),
+    );
+
     let mut best_feasible: Option<Vec<i64>> = None;
-    let mut best_feasible_obj = evaluate_i64_obj(ctx.obj_coeffs, &state.vals);
     if in_loop_completion.is_none() && state.total_violated() == 0 {
-        best_feasible = Some(state.vals.clone());
-        state.polish_feasible_objective(cancel, &mut frame);
-        if state.total_violated() == 0 {
-            best_feasible_obj = evaluate_i64_obj(ctx.obj_coeffs, &state.vals);
-            best_feasible = Some(state.vals.clone());
-        }
+        best_feasible =
+            Some(state.polished_feasible_copy(ctx.cfg.max_eq_two_opt_pairs, cancel, &mut frame));
     }
 
     let mut tried_int_hashes: BTreeSet<u64> = BTreeSet::new();
     let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
     let mut best_viols = state.total_violated();
-    let mut reference_penalty = state.weighted_penalty();
+    let mut reference_penalty = state.weighted_penalty(&mut frame);
     let mut last_progress_sub_ticks = frame.elapsed_sub_ticks();
     let mut last_viols_improve_sub_ticks = last_progress_sub_ticks;
     let mut last_restart_sub_ticks = last_progress_sub_ticks;
@@ -2718,7 +2807,7 @@ fn run_walk_sat_pass_with_completion(
         .saturating_mul(32);
 
     for iter in 0..max_iters {
-        if best_feasible.is_some() && matches!(ctx.cfg.mode, WalkSatMode::Feasibility) {
+        if best_feasible.is_some() {
             break;
         }
         let cur_viols = state.total_violated();
@@ -2730,6 +2819,7 @@ fn run_walk_sat_pass_with_completion(
                 if state.total_violated() == 0
                     && verify::pure_integer_rows_satisfied(km, &state.vals, frame.clock_mut())
                 {
+                    charge_dense_scan(&mut frame, ncols);
                     let skel_hash = verify::hash_int_columns(km, &state.vals);
                     if !tried_int_hashes.contains(&skel_hash) {
                         if frame.is_expired() {
@@ -2788,21 +2878,14 @@ fn run_walk_sat_pass_with_completion(
                     continue;
                 }
             } else {
-                let cur_obj = evaluate_i64_obj(ctx.obj_coeffs, &state.vals);
-                if best_feasible.is_none() || cur_obj < best_feasible_obj {
-                    best_feasible_obj = cur_obj;
-                    best_feasible = Some(state.vals.clone());
-                }
-                if matches!(ctx.cfg.mode, WalkSatMode::Feasibility) {
-                    state.polish_feasible_objective(cancel, &mut frame);
-                    if state.total_violated() == 0 {
-                        let pol_obj = evaluate_i64_obj(ctx.obj_coeffs, &state.vals);
-                        if pol_obj < best_feasible_obj {
-                            best_feasible = Some(state.vals.clone());
-                        }
-                    }
-                    break;
-                }
+                // Every row (and the objective cutoff, if any) holds: no column has a positive
+                // jump score, so further iterations cannot move. Polish and stop in both modes.
+                best_feasible = Some(state.polished_feasible_copy(
+                    ctx.cfg.max_eq_two_opt_pairs,
+                    cancel,
+                    &mut frame,
+                ));
+                break;
             }
         }
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -2813,7 +2896,7 @@ fn run_walk_sat_pass_with_completion(
             last_viols_improve_sub_ticks = frame.elapsed_sub_ticks();
             last_progress_sub_ticks = last_viols_improve_sub_ticks;
         } else if iter.is_multiple_of(64) {
-            let new_p = state.weighted_penalty();
+            let new_p = state.weighted_penalty(&mut frame);
             if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
                 reference_penalty = new_p;
                 last_progress_sub_ticks = frame.elapsed_sub_ticks();
@@ -2926,6 +3009,7 @@ fn run_walk_sat_pass_with_completion(
 
     if in_loop_completion.is_none() {
         if state.total_violated() == 0 && best_feasible.is_none() {
+            charge_dense_scan(&mut frame, ncols);
             best_feasible = Some(state.vals.clone());
         }
         if let Some(feasible) = best_feasible {
@@ -2951,9 +3035,16 @@ fn run_walk_sat_pass_with_completion(
     if (all_sat && (!search_expired || can_complete_after_search))
         || (ready_continuous && verify::pure_integer_rows_satisfied(km, &fallback, clock))
     {
-        if in_loop_completion.is_some()
-            && tried_int_hashes.contains(&verify::hash_int_columns(km, &fallback))
-        {
+        let already_tried = if in_loop_completion.is_some() {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(u64::MAX),
+            );
+            tried_int_hashes.contains(&verify::hash_int_columns(km, &fallback))
+        } else {
+            false
+        };
+        if already_tried {
             Ok(WalkPassOutcome::None)
         } else {
             Ok(WalkPassOutcome::Skeleton(fallback))
@@ -3518,6 +3609,8 @@ fn run_breakout_repair_with_rows(
     let obj_coeffs = target.obj_coeffs;
     let cap_sub_ticks = target.cap_sub_ticks;
     let cancel = target.cancel;
+    // Weight table and initial best-point copy.
+    charge_dense_scan(frame, km.num_linear().saturating_add(values.len()));
     let mut lin_weights = vec![1_u64; km.num_linear()];
     let mut best_viols = inc.total_violated();
     let mut best_values = values.to_vec();
@@ -3646,7 +3739,7 @@ fn run_breakout_repair_with_rows(
                 }
                 any_movable_candidate = true;
                 let dv = inc.delta_weighted_violation(km, col, cur, cand_val, &lin_weights);
-                frame.record(clock::CounterFamily::Polish, 1);
+                frame.record(clock::CounterFamily::Polish, column_touches(km, col));
                 if dv < 0 {
                     if let Some(cell) = values.get_mut(col) {
                         *cell = cand_val;
@@ -3656,6 +3749,7 @@ fn run_breakout_repair_with_rows(
                     let new_viols = inc.total_violated();
                     if new_viols < best_viols {
                         best_viols = new_viols;
+                        charge_dense_scan(frame, values.len());
                         best_values = values.to_vec();
                     }
                 }
@@ -3683,7 +3777,7 @@ fn run_breakout_repair_with_rows(
                     let cur = values.get(lit_col).copied().unwrap_or(blo);
                     let flip = if cur == blo { bhi } else { blo };
                     let dv = inc.delta_weighted_violation(km, lit_col, cur, flip, &lin_weights);
-                    frame.record(clock::CounterFamily::Polish, 1);
+                    frame.record(clock::CounterFamily::Polish, column_touches(km, lit_col));
                     if dv < 0 {
                         if let Some(cell) = values.get_mut(lit_col) {
                             *cell = flip;
@@ -3693,6 +3787,7 @@ fn run_breakout_repair_with_rows(
                         let new_viols = inc.total_violated();
                         if new_viols < best_viols {
                             best_viols = new_viols;
+                            charge_dense_scan(frame, values.len());
                             best_values = values.to_vec();
                         }
                     }
@@ -3735,7 +3830,7 @@ fn run_breakout_repair_with_rows(
                     }
                     any_movable_candidate = true;
                     let dv = inc.delta_weighted_violation(km, col, cur, cand_val, &lin_weights);
-                    frame.record(clock::CounterFamily::Polish, 1);
+                    frame.record(clock::CounterFamily::Polish, column_touches(km, col));
                     if dv < 0 {
                         if let Some(cell) = values.get_mut(col) {
                             *cell = cand_val;
@@ -3745,6 +3840,7 @@ fn run_breakout_repair_with_rows(
                         let new_viols = inc.total_violated();
                         if new_viols < best_viols {
                             best_viols = new_viols;
+                            charge_dense_scan(frame, values.len());
                             best_values = values.to_vec();
                         }
                         break;
@@ -3787,7 +3883,7 @@ fn run_breakout_repair_with_rows(
                 let cur = values.get(col).copied().unwrap_or(blo);
                 let flip = if cur == blo { bhi } else { blo };
                 let dv = inc.delta_weighted_violation(km, col, cur, flip, &lin_weights);
-                frame.record(clock::CounterFamily::Polish, 1);
+                frame.record(clock::CounterFamily::Polish, column_touches(km, col));
                 if dv < 0 {
                     if let Some(cell) = values.get_mut(col) {
                         *cell = flip;
@@ -3797,6 +3893,7 @@ fn run_breakout_repair_with_rows(
                     let new_viols = inc.total_violated();
                     if new_viols < best_viols {
                         best_viols = new_viols;
+                        charge_dense_scan(frame, values.len());
                         best_values = values.to_vec();
                     }
                 }
@@ -3838,6 +3935,7 @@ fn run_breakout_repair_with_rows(
                 frame.record(clock::CounterFamily::Scan, scan_ops);
             }
             if need_halve {
+                charge_dense_scan(frame, lin_weights.len());
                 for w in &mut lin_weights {
                     *w = (*w / 2).max(1);
                 }
@@ -4260,9 +4358,60 @@ fn implied_partner_target(
 fn evaluate_i64_obj(obj_coeffs: &[i64], vals: &[i64]) -> i128 {
     obj_coeffs
         .iter()
-        .enumerate()
-        .map(|(i, &c)| i128::from(c).saturating_mul(i128::from(vals.get(i).copied().unwrap_or(0))))
-        .sum()
+        .zip(vals.iter().copied().chain(std::iter::repeat(0)))
+        .fold(0_i128, |acc, (&c, v)| {
+            acc.saturating_add(i128::from(c).saturating_mul(i128::from(v)))
+        })
+}
+
+/// Charges one dense pass over `len` contiguous entries (allocation, copy, or linear scan) at
+/// the walk's dense-scan rate of one [`clock::CounterFamily::Scan`] operation per 8 entries.
+fn charge_dense_scan(frame: &mut clock::ClockFrame<'_>, len: usize) {
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX),
+    );
+}
+
+/// Charges every whole dense-scan operation accumulated in `backlog` (one per 8 entries, the
+/// rate of [`charge_dense_scan`]), keeps the sub-operation remainder, and reports whether the
+/// frame has expired so a row-by-row scan can stop smoothly with the work already done.
+fn charge_scan_backlog(frame: &mut clock::ClockFrame<'_>, backlog: &mut usize) -> bool {
+    let whole = *backlog / 8;
+    if whole > 0 {
+        frame.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(whole).unwrap_or(u64::MAX),
+        );
+        *backlog %= 8;
+    }
+    frame.is_expired()
+}
+
+/// Evaluates the dense integer objective `obj_coeffs . vals` and charges the `O(ncols)` pass.
+fn evaluate_i64_obj_charged(
+    obj_coeffs: &[i64],
+    vals: &[i64],
+    frame: &mut clock::ClockFrame<'_>,
+) -> i128 {
+    charge_dense_scan(frame, obj_coeffs.len());
+    evaluate_i64_obj(obj_coeffs, vals)
+}
+
+/// Number of linear, indicator, and cardinality incidences of `col`: the exact entry count
+/// touched by one `IncrementalRows::delta_weighted_violation` or `update_column` call.
+fn column_touches(km: &model::Model, col: usize) -> u64 {
+    let Some(spec) = km.columns().get(col) else {
+        return 1;
+    };
+    let touches = km
+        .col_linear_entries(spec.id)
+        .len()
+        .saturating_add(km.literal_indicator_slots(spec.id).len())
+        .saturating_add(km.col_indicator_payload_entries(spec.id).len())
+        .saturating_add(km.col_cardinality_slots(spec.id).len())
+        .max(1);
+    u64::try_from(touches).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -4400,7 +4549,10 @@ mod tests {
                     upper: domain::Endpoint::Finite(7),
                     integrality: problem::column::Integrality::Integer,
                 };
-                let (got_shift, got_score) = super::compute_best_jump(&view, 0, x_cur, &cbox);
+                let (got_shift, got_score, got_work) =
+                    super::compute_best_jump(&view, 0, x_cur, &cbox);
+                // Four incidences priced by the sorted sweep: `3 * deg + 1`.
+                assert_eq!(got_work, 13, "x={x_cur}, y={y_cur}");
                 let mut expected: Option<(i128, i128)> = None;
                 for x_cand in -5_i64..=7_i64 {
                     if x_cand == x_cur {
@@ -5237,6 +5389,229 @@ mod tests {
                 "overflowed linear_activity==None breakout must exit cleanly without spinning (spent {})",
                 clk.spent_sub_ticks()
             );
+        }
+    }
+
+    #[test]
+    fn dense_scan_charge_is_one_scan_op_per_eight_entries_across_lengths() {
+        for &(len, expected) in &[
+            (0_usize, 1_u64),
+            (1, 1),
+            (7, 1),
+            (8, 1),
+            (9, 2),
+            (1_000, 125),
+            (65_537, 8_193),
+        ] {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+            super::charge_dense_scan(&mut frame, len);
+            let _ = frame.finish();
+            assert_eq!(
+                clk.family_count(clock::CounterFamily::Scan),
+                expected,
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_backlog_charges_whole_ops_and_carries_remainder_across_lengths() {
+        for &(len, whole, rem) in &[
+            (0_usize, 0_u64, 0_usize),
+            (7, 0, 7),
+            (8, 1, 0),
+            (9, 1, 1),
+            (1_023, 127, 7),
+            (65_537, 8_192, 1),
+        ] {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+            let mut backlog = len;
+            let expired = super::charge_scan_backlog(&mut frame, &mut backlog);
+            let _ = frame.finish();
+            assert!(!expired, "len={len}");
+            assert_eq!(backlog, rem, "len={len}");
+            assert_eq!(
+                clk.family_count(clock::CounterFamily::Scan),
+                whole,
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn reland_work_scales_with_column_incidences_and_cutoff_term() {
+        for &k in &[1_usize, 2, 3, 8] {
+            let mut b = problem::builder::Builder::new();
+            let x = b.add_integer(0_i64, 10_i64).expect("x");
+            let ys: Vec<_> = (0..k).map(|_| b.add_binary().expect("y")).collect();
+            for &y in &ys {
+                b.add_linear(
+                    [(x, 1_i64), (y, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("row");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                [(x, 1_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let ncols = k + 1;
+            let mut boxes = vec![
+                crate::kernel::trail::ColBox {
+                    lower: domain::Endpoint::Finite(0),
+                    upper: domain::Endpoint::Finite(1),
+                    integrality: problem::column::Integrality::Integer,
+                };
+                ncols
+            ];
+            if let Some(bx) = boxes.first_mut() {
+                bx.upper = domain::Endpoint::Finite(10);
+            }
+            let mut obj = vec![0_i64; ncols];
+            if let Some(o) = obj.first_mut() {
+                *o = 1;
+            }
+            let vals = vec![0_i64; ncols];
+            let weights = vec![1_u64; k];
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+            let inc = super::WalkRows::from_mode(
+                &km,
+                &vals,
+                super::WalkRowMode::WidenedContinuous,
+                &mut frame,
+            )
+            .expect("inc");
+            let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
+            let k_u64 = u64::try_from(k).expect("k");
+            let x_box = boxes.first().copied().expect("x box");
+            let y_box = boxes.get(1).copied().expect("y box");
+
+            let plain = super::ScoreView {
+                km: &km,
+                inc: &inc,
+                lin_weights: &weights,
+                obj_coeffs: &obj,
+                cutoff: None,
+            };
+            assert_eq!(scores.reland(&plain, 0, 0, &x_box), 3 * k_u64 + 1, "k={k}");
+            assert_eq!(scores.reland(&plain, 1, 0, &y_box), 4, "k={k}");
+
+            let with_cutoff = super::ScoreView {
+                km: &km,
+                inc: &inc,
+                lin_weights: &weights,
+                obj_coeffs: &obj,
+                cutoff: Some(super::CutoffRow::new(5, &obj, &vals)),
+            };
+            // The objective cutoff adds one priced incidence only to columns with nonzero cost.
+            assert_eq!(
+                scores.reland(&with_cutoff, 0, 0, &x_box),
+                3 * (k_u64 + 1) + 1,
+                "k={k}"
+            );
+            assert_eq!(scores.reland(&with_cutoff, 1, 0, &y_box), 4, "k={k}");
+            let _ = frame.finish();
+        }
+    }
+
+    #[test]
+    fn cutoff_pass_stops_at_first_feasible_point_with_linear_charged_work_across_scales() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for &n in &[64_usize, 256, 1_024] {
+            let mut b = problem::builder::Builder::new();
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for pair in xs.chunks_exact(2) {
+                b.add_linear(
+                    pair.iter().map(|&c| (c, 1_i64)),
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("pair cover");
+            }
+            let first = xs.first().copied().expect("x0");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                [(first, 1_i64)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let boxes = vec![
+                crate::kernel::trail::ColBox {
+                    lower: domain::Endpoint::Finite(0),
+                    upper: domain::Endpoint::Finite(1),
+                    integrality: problem::column::Integrality::Integer,
+                };
+                n
+            ];
+            let mut obj = vec![0_i64; n];
+            if let Some(o) = obj.first_mut() {
+                *o = 1;
+            }
+
+            // Pass cap and idle limit far above the real work, so only the pass's own
+            // termination rule (stop once every row and the cutoff hold) can end it early.
+            let huge = wu(1_u64 << 30);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut f = clk.push_frame_sub_ticks(huge);
+            let st = structure::Structure::extract_from_model(&km, f.clock_mut());
+            let ctx = super::WalkPassContext {
+                km: &km,
+                st: &st,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                cfg: super::WalkSatConfig {
+                    mode: super::WalkSatMode::Cutoff {
+                        target_objective: 1,
+                    },
+                    ..Default::default()
+                },
+                row_mode: super::WalkRowMode::WidenedContinuous,
+                pass_cap_sub_ticks: huge,
+                idle_limit_sub_ticks: huge,
+                has_completion_reserve: false,
+                rng_salt: 0,
+            };
+            let before = f.elapsed_sub_ticks();
+            let vals = run_walk_sat_pass(&ctx, vec![0_i64; n], None, f.clock_mut())
+                .expect("pair covers with a loose cutoff must be repaired");
+            let spent = f.elapsed_sub_ticks().saturating_sub(before);
+            let _ = f.finish();
+
+            assert_eq!(vals.len(), n);
+            for pair in vals.chunks_exact(2) {
+                assert!(pair.iter().sum::<i64>() >= 1, "n={n}: uncovered pair");
+            }
+            assert!(
+                super::evaluate_i64_obj(&obj, &vals) <= 1,
+                "n={n}: cutoff violated"
+            );
+            // Repairing n/2 two-column rows costs O(n) priced operations. Continuing to iterate
+            // after the point is feasible would add at least one priced op (80 sub-ticks) per
+            // idle iteration over `192 * n` iterations, i.e. more than 15 work units per column.
+            let n_u64 = u64::try_from(n).expect("n");
+            assert!(spent > 0, "n={n}");
+            assert!(
+                spent <= wu(4).saturating_mul(n_u64),
+                "n={n}: pass charged {spent} sub-ticks, expected O(n) work"
+            );
+            assert!(spent < huge, "n={n}");
         }
     }
 }
