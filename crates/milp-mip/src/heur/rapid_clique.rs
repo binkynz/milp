@@ -107,9 +107,16 @@ struct ClauseTracker {
     col_to_clauses: Vec<Vec<(usize, i64)>>,
     col_total_deg: Vec<usize>,
     col_couple_deg: Vec<usize>,
+    col_span_score: Vec<usize>,
+    col_guard_hub: Vec<Option<(i64, usize, i64)>>,
+    hub_enable_val: Vec<Option<i64>>,
+    hub_cover_clauses: Vec<Vec<usize>>,
+    hub_cover_count: Vec<usize>,
+    hub_undo_log: Vec<usize>,
     nogoods: Vec<Clause>,
     col_to_nogoods: Vec<Vec<(usize, i64)>>,
     open_heap: BinaryHeap<Reverse<HeapKey>>,
+    covered_heap: BinaryHeap<Reverse<HeapKey>>,
     lit_state: Vec<Option<i64>>,
     lit_undo: Vec<usize>,
     undo_log: Vec<UndoEntry>,
@@ -254,6 +261,18 @@ impl ClauseTracker {
 
         let col_total_deg: Vec<usize> = col_to_clauses.iter().map(Vec::len).collect();
         let mut col_couple_deg = col_total_deg.clone();
+        let mut direct_span = vec![0_usize; ncols];
+        for cl in &clauses {
+            if cl.min_true > 0 {
+                let row_wt = 1_000_usize.checked_div(cl.lits.len().max(1)).unwrap_or(1);
+                for &lit in &cl.lits {
+                    if let Some(slot) = direct_span.get_mut(lit.col) {
+                        *slot = slot.saturating_add(row_wt);
+                    }
+                }
+            }
+        }
+        let mut col_span_score = direct_span.clone();
         for cl in &clauses {
             if cl.lits.len() == 2
                 && let (Some(a), Some(b)) = (cl.lits.first(), cl.lits.get(1))
@@ -266,15 +285,101 @@ impl ClauseTracker {
                 if let Some(slot) = col_couple_deg.get_mut(b.col) {
                     *slot = slot.saturating_add(da);
                 }
+                let sa = direct_span.get(a.col).copied().unwrap_or(0);
+                let sb = direct_span.get(b.col).copied().unwrap_or(0);
+                if let Some(slot) = col_span_score.get_mut(a.col) {
+                    *slot = slot.saturating_add(sb);
+                }
+                if let Some(slot) = col_span_score.get_mut(b.col) {
+                    *slot = slot.saturating_add(sa);
+                }
             }
         }
+
+        let mut col_guard_hub: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
+        let mut col_guard_best_deg = vec![0_usize; ncols];
+        for cl in &clauses {
+            if cl.lits.len() == 2
+                && cl.min_true == 0
+                && cl.max_true == 1
+                && let (Some(&a), Some(&b)) = (cl.lits.first(), cl.lits.get(1))
+            {
+                let deg_a = col_total_deg.get(a.col).copied().unwrap_or(0);
+                let deg_b = col_total_deg.get(b.col).copied().unwrap_or(0);
+                let cdeg_a = col_couple_deg.get(a.col).copied().unwrap_or(0);
+                let cdeg_b = col_couple_deg.get(b.col).copied().unwrap_or(0);
+                if deg_b > deg_a
+                    && cdeg_b > col_guard_best_deg.get(a.col).copied().unwrap_or(0)
+                    && let Some(best_deg) = col_guard_best_deg.get_mut(a.col)
+                    && let Some(slot) = col_guard_hub.get_mut(a.col)
+                {
+                    *best_deg = cdeg_b;
+                    *slot = Some((a.true_val, b.col, 1 - b.true_val));
+                }
+                if deg_a > deg_b
+                    && cdeg_a > col_guard_best_deg.get(b.col).copied().unwrap_or(0)
+                    && let Some(best_deg) = col_guard_best_deg.get_mut(b.col)
+                    && let Some(slot) = col_guard_hub.get_mut(b.col)
+                {
+                    *best_deg = cdeg_a;
+                    *slot = Some((b.true_val, a.col, 1 - a.true_val));
+                }
+            }
+        }
+
+        let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
+        let mut hub_cover_clauses: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+        for (col, guard_opt) in col_guard_hub.iter().enumerate() {
+            let Some((trig_val, hub_col, hub_req_val)) = *guard_opt else {
+                continue;
+            };
+            let existing = hub_enable_val.get(hub_col).copied().flatten();
+            if existing.is_some_and(|v| v != hub_req_val) {
+                continue;
+            }
+            if existing.is_none()
+                && let Some(slot) = hub_enable_val.get_mut(hub_col)
+            {
+                *slot = Some(hub_req_val);
+            }
+            if let Some(incidents) = col_to_clauses.get(col)
+                && let Some(target_list) = hub_cover_clauses.get_mut(hub_col)
+            {
+                for &(cid, lit_tv) in incidents {
+                    if lit_tv == trig_val && clauses.get(cid).is_some_and(|c| c.min_true > 0) {
+                        target_list.push(cid);
+                    }
+                }
+            }
+        }
+        for (u, list) in hub_cover_clauses.iter_mut().enumerate() {
+            if list.is_empty() {
+                if let Some(ev) = hub_enable_val.get_mut(u) {
+                    *ev = None;
+                }
+                continue;
+            }
+            frame.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(list.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            list.sort_unstable();
+            list.dedup();
+        }
+
         let clause_tie_inv: Vec<usize> = clauses
             .iter()
             .map(|cl| {
                 let sum_deg: usize = cl
                     .lits
                     .iter()
-                    .map(|l| col_couple_deg.get(l.col).copied().unwrap_or(0))
+                    .map(|l| {
+                        col_span_score
+                            .get(l.col)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(col_couple_deg.get(l.col).copied().unwrap_or(0))
+                    })
                     .fold(0_usize, usize::saturating_add);
                 usize::MAX.saturating_sub(sum_deg)
             })
@@ -288,15 +393,23 @@ impl ClauseTracker {
             }
         }
 
+        let num_clauses = clauses.len();
         Some(Self {
             clauses,
             clause_tie_inv,
             col_to_clauses,
             col_total_deg,
             col_couple_deg,
+            col_span_score,
+            col_guard_hub,
+            hub_enable_val,
+            hub_cover_clauses,
+            hub_cover_count: vec![0; num_clauses],
+            hub_undo_log: Vec::new(),
             nogoods: Vec::new(),
             col_to_nogoods: vec![Vec::new(); ncols],
             open_heap,
+            covered_heap: BinaryHeap::new(),
             lit_state: vec![None; ncols],
             lit_undo: Vec::new(),
             undo_log: Vec::new(),
@@ -304,12 +417,29 @@ impl ClauseTracker {
         })
     }
 
-    fn undo_mark(&self) -> (usize, usize) {
-        (self.undo_log.len(), self.lit_undo.len())
+    fn undo_mark(&self) -> (usize, usize, usize) {
+        (
+            self.undo_log.len(),
+            self.lit_undo.len(),
+            self.hub_undo_log.len(),
+        )
     }
 
-    fn rollback_to_undo(&mut self, mark: (usize, usize), trail_len: usize) {
-        let (clause_mark, lit_mark) = mark;
+    fn rollback_to_undo(&mut self, mark: (usize, usize, usize), trail_len: usize) {
+        let (clause_mark, lit_mark, hub_mark) = mark;
+        let had_hub_rollback = self.hub_undo_log.len() > hub_mark;
+        while self.hub_undo_log.len() > hub_mark {
+            if let Some(cid) = self.hub_undo_log.pop()
+                && let Some(cnt) = self.hub_cover_count.get_mut(cid)
+            {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
+        if had_hub_rollback {
+            for item in self.covered_heap.drain() {
+                self.open_heap.push(item);
+            }
+        }
         while self.undo_log.len() > clause_mark {
             if let Some(entry) = self.undo_log.pop()
                 && let Some(cl) = self.clauses.get_mut(entry.clause_idx)
@@ -366,6 +496,7 @@ impl ClauseTracker {
             ng.open_count = ng.lits.len();
         }
         self.open_heap.clear();
+        self.covered_heap.clear();
         for (cid, cl) in self.clauses.iter().enumerate() {
             if cl.needs_branch() {
                 let tie = self.clause_tie_inv.get(cid).copied().unwrap_or(usize::MAX);
@@ -373,6 +504,8 @@ impl ClauseTracker {
             }
         }
         self.undo_log.clear();
+        self.hub_cover_count.fill(0);
+        self.hub_undo_log.clear();
         self.synced_entries = 0;
 
         for (col, spec) in trail_state.boxes().iter().enumerate() {
@@ -385,6 +518,191 @@ impl ClauseTracker {
         self.synced_entries = trail_state.entries().len();
     }
 
+    fn assign_and_propagate(
+        &mut self,
+        km: &model::Model,
+        col: usize,
+        val: i64,
+        cur_trail: &mut trail::Trail,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
+        let mut queue: Vec<(usize, i64)> = vec![(col, val)];
+        let mut touched_cids: Vec<usize> = Vec::new();
+        let mut ops = 0_usize;
+
+        while let Some((c, v)) = queue.pop() {
+            if frame.is_expired() {
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                return false;
+            }
+            if let Some(prev) = self.lit_state.get(c).copied().flatten() {
+                if prev == v {
+                    continue;
+                }
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                return false;
+            }
+            let Some(col_spec) = km.columns().get(c) else {
+                continue;
+            };
+            let side = if v == 1 {
+                domain::Side::Lower
+            } else {
+                domain::Side::Upper
+            };
+            let lit = trail::Literal {
+                column: col_spec.id,
+                side,
+                value: v,
+            };
+            if cur_trail.push_decision(lit) == Ok(trail::TightenOutcome::Conflict) {
+                frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                );
+                return false;
+            }
+            if let Some(slot) = self.lit_state.get_mut(c) {
+                *slot = Some(v);
+                self.lit_undo.push(c);
+            }
+            if self.hub_enable_val.get(c).copied().flatten() == Some(v)
+                && let Some(cover_cids) = self.hub_cover_clauses.get(c)
+            {
+                ops = ops.saturating_add(cover_cids.len());
+                for &cid2 in cover_cids {
+                    if let Some(cnt) = self.hub_cover_count.get_mut(cid2) {
+                        *cnt = cnt.saturating_add(1);
+                        self.hub_undo_log.push(cid2);
+                    }
+                }
+            }
+
+            let incidents = self.col_to_clauses.get(c).map_or(&[][..], Vec::as_slice);
+            ops = ops.saturating_add(incidents.len().max(1));
+            for &(cid, true_val) in incidents {
+                let Some(cl) = self.clauses.get_mut(cid) else {
+                    continue;
+                };
+                self.undo_log.push(UndoEntry {
+                    clause_idx: cid,
+                    prev_true: cl.true_count,
+                    prev_false: cl.false_count,
+                    prev_open: cl.open_count,
+                });
+                cl.open_count = cl.open_count.saturating_sub(1);
+                if v == true_val {
+                    cl.true_count = cl.true_count.saturating_add(1);
+                } else {
+                    cl.false_count = cl.false_count.saturating_add(1);
+                }
+                if cl.is_conflict() {
+                    frame.record(
+                        clock::CounterFamily::Polish,
+                        u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                    );
+                    return false;
+                }
+                if cl.open_count > 0 && cl.true_count == cl.max_true {
+                    ops = ops.saturating_add(cl.lits.len());
+                    for &other_lit in &cl.lits {
+                        if self
+                            .lit_state
+                            .get(other_lit.col)
+                            .copied()
+                            .flatten()
+                            .is_none()
+                        {
+                            queue
+                                .push((other_lit.col, if other_lit.true_val == 1 { 0 } else { 1 }));
+                        }
+                    }
+                } else if cl.open_count > 0
+                    && cl.true_count.saturating_add(cl.open_count) == cl.min_true
+                {
+                    ops = ops.saturating_add(cl.lits.len());
+                    for &other_lit in &cl.lits {
+                        if self
+                            .lit_state
+                            .get(other_lit.col)
+                            .copied()
+                            .flatten()
+                            .is_none()
+                        {
+                            queue.push((other_lit.col, other_lit.true_val));
+                        }
+                    }
+                } else if cl.needs_branch() {
+                    touched_cids.push(cid);
+                }
+            }
+
+            if let Some(ng_list) = self.col_to_nogoods.get(c) {
+                ops = ops.saturating_add(ng_list.len());
+                for &(nid, true_val) in ng_list {
+                    if let Some(ng) = self.nogoods.get_mut(nid) {
+                        ng.open_count = ng.open_count.saturating_sub(1);
+                        if v == true_val {
+                            ng.true_count = ng.true_count.saturating_add(1);
+                        } else {
+                            ng.false_count = ng.false_count.saturating_add(1);
+                        }
+                        if ng.is_conflict() {
+                            frame.record(
+                                clock::CounterFamily::Polish,
+                                u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+                            );
+                            return false;
+                        }
+                        if ng.true_count == 0 && ng.open_count == 1 {
+                            for &other_lit in &ng.lits {
+                                if self
+                                    .lit_state
+                                    .get(other_lit.col)
+                                    .copied()
+                                    .flatten()
+                                    .is_none()
+                                {
+                                    queue.push((other_lit.col, other_lit.true_val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        touched_cids.sort_unstable();
+        touched_cids.dedup();
+        for cid in touched_cids {
+            if let Some(cl) = self.clauses.get(cid)
+                && cl.needs_branch()
+            {
+                let tie = self.clause_tie_inv.get(cid).copied().unwrap_or(usize::MAX);
+                let item = Reverse((cl.heap_priority(), tie, cid));
+                if cl.min_true > 0 && self.hub_cover_count.get(cid).copied().unwrap_or(0) > 0 {
+                    self.covered_heap.push(item);
+                } else {
+                    self.open_heap.push(item);
+                }
+            }
+        }
+
+        self.synced_entries = cur_trail.entries().len();
+        frame.record(
+            clock::CounterFamily::Polish,
+            u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+
+        true
+    }
+
     fn assign_col(&mut self, col: usize, val: i64) -> bool {
         if let Some(prev) = self.lit_state.get(col).copied().flatten() {
             return prev == val;
@@ -392,6 +710,16 @@ impl ClauseTracker {
         if let Some(slot) = self.lit_state.get_mut(col) {
             *slot = Some(val);
             self.lit_undo.push(col);
+        }
+        if self.hub_enable_val.get(col).copied().flatten() == Some(val)
+            && let Some(cover_cids) = self.hub_cover_clauses.get(col)
+        {
+            for &cid2 in cover_cids {
+                if let Some(cnt) = self.hub_cover_count.get_mut(cid2) {
+                    *cnt = cnt.saturating_add(1);
+                    self.hub_undo_log.push(cid2);
+                }
+            }
         }
 
         let incidents = self.col_to_clauses.get(col).map_or(&[][..], Vec::as_slice);
@@ -486,6 +814,21 @@ impl ClauseTracker {
         });
     }
 
+    fn uncovered_hub_span(&self, hub_col: usize) -> usize {
+        let Some(cover_cids) = self.hub_cover_clauses.get(hub_col) else {
+            return 0;
+        };
+        cover_cids
+            .iter()
+            .filter(|&&cid| {
+                self.clauses
+                    .get(cid)
+                    .is_some_and(|cl| cl.true_count < cl.min_true)
+                    && self.hub_cover_count.get(cid).copied().unwrap_or(0) == 0
+            })
+            .count()
+    }
+
     fn find_unit_nogood(&self) -> Option<(usize, i64)> {
         for ng in &self.nogoods {
             if ng.true_count == 0 && ng.open_count == 1 {
@@ -561,23 +904,56 @@ impl ClauseTracker {
     }
 
     fn next_open_clause(&mut self, frame: &mut clock::ClockFrame<'_>) -> Option<usize> {
-        while let Some(Reverse((expected_prio, _, cid))) = self.open_heap.pop() {
+        let mut chosen = None;
+        let mut pops = 0_usize;
+        while let Some(Reverse((expected_prio, tie, cid))) = self.open_heap.pop() {
             if frame.is_expired() {
-                return None;
+                break;
             }
-            frame.record(clock::CounterFamily::Polish, 1);
+            pops = pops.saturating_add(1);
             let Some(cl) = self.clauses.get(cid) else {
                 continue;
             };
             if cl.open_count == 0 || cl.heap_priority() != expected_prio {
                 continue;
             }
-            if cl.needs_branch() {
-                return Some(cid);
+            if !cl.needs_branch() {
+                continue;
+            }
+            if expected_prio.0 > 0
+                && cl.min_true > 0
+                && self.hub_cover_count.get(cid).copied().unwrap_or(0) > 0
+            {
+                self.covered_heap.push(Reverse((expected_prio, tie, cid)));
+                continue;
+            }
+            chosen = Some(cid);
+            break;
+        }
+        if chosen.is_none() {
+            while let Some(Reverse((expected_prio, _, cid))) = self.covered_heap.pop() {
+                if frame.is_expired() {
+                    break;
+                }
+                pops = pops.saturating_add(1);
+                let Some(cl) = self.clauses.get(cid) else {
+                    continue;
+                };
+                if cl.open_count == 0 || cl.heap_priority() != expected_prio || !cl.needs_branch() {
+                    continue;
+                }
+                chosen = Some(cid);
+                break;
             }
         }
+        if pops > 0 {
+            frame.record(
+                clock::CounterFamily::Polish,
+                u64::try_from(pops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
 
-        None
+        chosen
     }
 }
 
@@ -714,79 +1090,64 @@ pub fn run_rapid_clique(
         tracker.reset_states_from_trail(&cur_trail);
 
         let mut best_partial: Option<(usize, Vec<trail::ColBox>)> = None;
+        let mut leaf_cand: Option<heur::PrimalCandidate> = None;
         let dfs_cap_sub = u64::try_from(km.total_nnz().max(1))
             .unwrap_or(1)
             .saturating_mul(4_096)
             .max(4_194_304);
+        let per_pass_cap_sub = if passes > 1 {
+            (dfs_cap_sub / u64::try_from(passes).unwrap_or(1)).max(2_097_152)
+        } else {
+            dfs_cap_sub
+        };
         let mut state = DfsState {
             tracker: &mut tracker,
             cur_trail: &mut cur_trail,
             prop: &mut prop,
             backtracks_left: cfg.max_backtracks.max(1),
             best_partial: &mut best_partial,
+            leaf_cand: &mut leaf_cand,
         };
         let dfs_ctx = DfsContext {
             km,
             st,
             level_id,
             obj_coeffs: &obj_coeffs,
+            slot,
             restart,
             cancel,
         };
         let solved = {
-            let mut dfs_frame = clock.push_frame_sub_ticks(dfs_cap_sub);
+            let mut dfs_frame = clock.push_frame_sub_ticks(per_pass_cap_sub);
             let ok = dfs_clauses(&dfs_ctx, &mut state, dfs_frame.clock_mut());
             let _ = dfs_frame.finish();
             ok
         };
 
-        let eval_boxes = if solved {
-            cur_trail.boxes().to_vec()
-        } else if let Some((_, partial_boxes)) = best_partial {
-            partial_boxes
+        let cand_opt = if let Some(cand) = leaf_cand {
+            Some(cand)
         } else {
-            continue;
-        };
-
-        let mut vals = vec![0_i64; ncols];
-        for (idx, spec) in km.columns().iter().enumerate() {
-            let Some(cbox) = eval_boxes.get(idx) else {
+            let eval_boxes = if solved {
+                cur_trail.boxes().to_vec()
+            } else if let Some((_, partial_boxes)) = best_partial {
+                partial_boxes
+            } else {
                 continue;
             };
-            let obj_c = obj_coeffs.get(idx).copied().unwrap_or(0);
-            if let Some(target) = vals.get_mut(idx) {
-                *target = verify::initial_integer_seed_in_box(cbox, obj_c, st.locks.get(spec.id));
-            }
-        }
 
-        if !solved && !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(cancel) {
-            let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-            if let Some(mut inc) =
-                row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
-                && !inc.is_all_satisfied()
-            {
-                let _ = interval_sweep::sweep_in_place(
-                    km,
-                    &eval_boxes,
-                    &mut vals,
-                    &mut inc,
-                    &obj_coeffs,
-                    2,
-                    &mut frame,
-                );
-            }
-            let _ = frame.finish();
-        }
+            let (vals, _) = seed_and_sweep_boxes(km, st, &eval_boxes, &obj_coeffs, cancel, clock);
+            verify::complete_and_verify_i64(
+                km,
+                &vals,
+                lp_policy,
+                heur::CandidateSource::Rounding,
+                slot,
+                cancel,
+                clock,
+            )?
+        };
 
-        if let Some(cand) = verify::complete_and_verify_i64(
-            km,
-            &vals,
-            lp_policy,
-            heur::CandidateSource::Rounding,
-            slot,
-            cancel,
-            clock,
-        )? {
+        if let Some(cand) = cand_opt {
             let better = best
                 .as_ref()
                 .is_none_or(|prev| cand.objective < prev.objective);
@@ -802,11 +1163,51 @@ pub fn run_rapid_clique(
     Ok(best)
 }
 
+fn seed_and_sweep_boxes(
+    km: &model::Model,
+    st: &structure::Structure,
+    boxes: &[trail::ColBox],
+    obj_coeffs: &[i64],
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> (Vec<i64>, bool) {
+    let ncols = km.num_cols();
+    let mut vals = vec![0_i64; ncols];
+    for (idx, spec) in km.columns().iter().enumerate() {
+        let Some(cbox) = boxes.get(idx) else {
+            continue;
+        };
+        let obj_c = obj_coeffs.get(idx).copied().unwrap_or(0);
+        if let Some(target) = vals.get_mut(idx) {
+            *target = verify::initial_integer_seed_in_box(cbox, obj_c, st.locks.get(spec.id));
+        }
+    }
+
+    let mut all_linear_sat = false;
+    if !clock.is_frame_expired() && !clock::CancelToken::any_cancelled(cancel) {
+        let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+        if let Some(mut inc) =
+            row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
+        {
+            if !inc.is_all_satisfied() {
+                let _ = interval_sweep::sweep_in_place(
+                    km, boxes, &mut vals, &mut inc, obj_coeffs, 2, &mut frame,
+                );
+            }
+            all_linear_sat = inc.is_all_satisfied();
+        }
+        let _ = frame.finish();
+    }
+
+    (vals, all_linear_sat)
+}
+
 struct DfsContext<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
     level_id: problem::objective::LevelId,
     obj_coeffs: &'a [i64],
+    slot: policy::HeuristicSlot,
     restart: usize,
     cancel: Option<&'a clock::CancelToken>,
 }
@@ -817,11 +1218,12 @@ struct DfsState<'a> {
     prop: &'a mut propagation::Propagation,
     backtracks_left: usize,
     best_partial: &'a mut Option<(usize, Vec<trail::ColBox>)>,
+    leaf_cand: &'a mut Option<heur::PrimalCandidate>,
 }
 
 struct DfsFrame {
     trail_mark: trail::TrailMark,
-    undo_mark: (usize, usize),
+    undo_mark: (usize, usize, usize),
     prop_mark: usize,
     decision: (usize, i64),
     alt: Option<(usize, i64)>,
@@ -830,11 +1232,16 @@ struct DfsFrame {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct BranchLitKey {
     cost_score: i64,
+    needs_new_hub: u8,
+    uncovered_span_inv: usize,
     packing_pressure: usize,
+    span_score_inv: usize,
     couple_deg_inv: usize,
     total_deg_inv: usize,
+    tie_col: usize,
     col: usize,
     true_val: i64,
+    redirect_hub: Option<(usize, i64)>,
 }
 
 fn try_push_branch(
@@ -843,29 +1250,17 @@ fn try_push_branch(
     col_idx: usize,
     val: i64,
     clock: &mut clock::DetClock,
-) -> Option<(trail::TrailMark, (usize, usize), usize)> {
-    let col_spec = ctx.km.columns().get(col_idx)?;
+) -> Option<(trail::TrailMark, (usize, usize, usize), usize)> {
+    let _ = ctx.km.columns().get(col_idx)?;
     let trail_mark = state.cur_trail.mark();
     let undo_mark = state.tracker.undo_mark();
     let prop_mark = state.prop.mark();
-    let side = if val == 1 {
-        domain::Side::Lower
-    } else {
-        domain::Side::Upper
-    };
-    let lit = trail::Literal {
-        column: col_spec.id,
-        side,
-        value: val,
-    };
-    if state.cur_trail.push_decision(lit) != Ok(trail::TightenOutcome::Conflict)
-        && matches!(
-            state
-                .prop
-                .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
-            propagation::PropagateOutcome::Consistent { .. }
-        )
-    {
+    let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+    let ok = state
+        .tracker
+        .assign_and_propagate(ctx.km, col_idx, val, state.cur_trail, &mut frame);
+    let _ = frame.finish();
+    if ok {
         return Some((trail_mark, undo_mark, prop_mark));
     }
 
@@ -882,7 +1277,7 @@ fn try_push_branch(
 fn rollback_frame(
     state: &mut DfsState<'_>,
     trail_mark: trail::TrailMark,
-    undo_mark: (usize, usize),
+    undo_mark: (usize, usize, usize),
     prop_mark: usize,
 ) {
     state.cur_trail.rollback_to(trail_mark);
@@ -915,7 +1310,7 @@ fn dfs_clauses(
         }
 
         let mut descend_pushed = false;
-        let (synced, unit_nogood, next_cid) = {
+        let (mut synced, unit_nogood, next_cid) = {
             let mut frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
             let synced = state.tracker.sync_from_trail(state.cur_trail, &mut frame);
             let unit_ng = if synced {
@@ -932,7 +1327,45 @@ fn dfs_clauses(
             (synced, unit_ng, cid)
         };
         if synced && unit_nogood.is_none() && next_cid.is_none() {
-            return true;
+            if !verify::has_continuous_columns(ctx.km) {
+                let (vals, all_linear_sat) = seed_and_sweep_boxes(
+                    ctx.km,
+                    ctx.st,
+                    state.cur_trail.boxes(),
+                    ctx.obj_coeffs,
+                    ctx.cancel,
+                    clock,
+                );
+                if all_linear_sat
+                    && let Ok(Some(cand)) = verify::verify_integer_values(
+                        ctx.km,
+                        &vals,
+                        heur::CandidateSource::Rounding,
+                        ctx.slot,
+                        clock,
+                    )
+                {
+                    *state.leaf_cand = Some(cand);
+                    return true;
+                }
+            }
+            let leaf_tmark = state.cur_trail.mark();
+            let leaf_pmark = state.prop.mark();
+            let leaf_umark = state.tracker.undo_mark();
+            if matches!(
+                state
+                    .prop
+                    .propagate(state.cur_trail, ctx.st, ctx.level_id, None, clock),
+                propagation::PropagateOutcome::Consistent { .. }
+            ) {
+                return true;
+            }
+            state.cur_trail.rollback_to(leaf_tmark);
+            state.prop.rollback_to(leaf_pmark, state.cur_trail);
+            state
+                .tracker
+                .rollback_to_undo(leaf_umark, state.cur_trail.entries().len());
+            synced = false;
         }
 
         if let Some((u_col, u_val)) = unit_nogood {
@@ -1004,17 +1437,104 @@ fn dfs_clauses(
                         .get(lit.col)
                         .copied()
                         .unwrap_or(0);
+                    let mut span_score = state
+                        .tracker
+                        .col_span_score
+                        .get(lit.col)
+                        .copied()
+                        .unwrap_or(0);
+
+                    let mut needs_new_hub = 0_u8;
+                    let mut redirect_hub = None;
+                    if !at_max
+                        && let Some(&(trig_val, hub_col, hub_req_val)) = state
+                            .tracker
+                            .col_guard_hub
+                            .get(lit.col)
+                            .and_then(Option::as_ref)
+                        && trig_val == lit.true_val
+                        && let Some(hub_spec) = ctx.km.columns().get(hub_col)
+                        && let Some(hub_box) = state.cur_trail.box_of(hub_spec.id)
+                        && let (Some(h_lo), Some(h_hi)) =
+                            (hub_box.lower.finite(), hub_box.upper.finite())
+                    {
+                        span_score = span_score.max(
+                            state
+                                .tracker
+                                .col_span_score
+                                .get(hub_col)
+                                .copied()
+                                .unwrap_or(0),
+                        );
+                        if h_lo < h_hi
+                            && verify::in_endpoint_box_i64(
+                                hub_box.lower,
+                                hub_box.upper,
+                                hub_req_val,
+                            )
+                        {
+                            needs_new_hub = 1;
+                            redirect_hub = Some((hub_col, hub_req_val));
+                        }
+                    }
+
+                    let tie_col = if ctx.restart.is_multiple_of(2) {
+                        lit.col
+                    } else {
+                        usize::MAX.saturating_sub(lit.col)
+                    };
 
                     Some(BranchLitKey {
                         cost_score,
+                        needs_new_hub,
+                        uncovered_span_inv: usize::MAX,
                         packing_pressure,
+                        span_score_inv: usize::MAX.saturating_sub(span_score),
                         couple_deg_inv: usize::MAX.saturating_sub(couple_deg),
                         total_deg_inv: usize::MAX.saturating_sub(total_deg),
+                        tie_col,
                         col: lit.col,
                         true_val: lit.true_val,
+                        redirect_hub,
                     })
                 })
                 .collect();
+            if below_min && !branch_lits.is_empty() {
+                let min_new_hub_cost = branch_lits
+                    .iter()
+                    .filter(|k| k.needs_new_hub == 1)
+                    .map(|k| k.cost_score)
+                    .min();
+                let active_beats_new_hub = min_new_hub_cost.is_some_and(|min_c| {
+                    branch_lits
+                        .iter()
+                        .any(|k| k.needs_new_hub == 0 && k.cost_score <= min_c)
+                });
+                if !active_beats_new_hub {
+                    let mut hub_cache: Vec<(usize, usize)> = Vec::new();
+                    for k in &mut branch_lits {
+                        if k.needs_new_hub == 1
+                            && let Some((hub_col, _)) = k.redirect_hub
+                        {
+                            let span = match hub_cache.iter().find(|&&(h, _)| h == hub_col) {
+                                Some(&(_, cached)) => cached,
+                                None => {
+                                    let cov_len = state
+                                        .tracker
+                                        .hub_cover_clauses
+                                        .get(hub_col)
+                                        .map_or(0, Vec::len);
+                                    branch_ops = branch_ops.saturating_add(cov_len);
+                                    let s = state.tracker.uncovered_hub_span(hub_col);
+                                    hub_cache.push((hub_col, s));
+                                    s
+                                }
+                            };
+                            k.uncovered_span_inv = usize::MAX.saturating_sub(span);
+                        }
+                    }
+                }
+            }
             clock.record(
                 clock::CounterFamily::Polish,
                 u64::try_from(branch_ops.div_ceil(8).max(1)).unwrap_or(1),
@@ -1034,21 +1554,40 @@ fn dfs_clauses(
                         .map(|k| (k.col, if k.true_val == 1 { 0 } else { 1 }));
                     (only_false, None)
                 } else if below_min {
-                    let f = branch_lits.first().copied().map(|k| (k.col, k.true_val));
-                    let s = f.map(|(col, true_val)| (col, if true_val == 1 { 0 } else { 1 }));
-                    (f, s)
+                    let best_lit = branch_lits.first().copied();
+                    match best_lit.and_then(|k| k.redirect_hub) {
+                        Some((hub_col, hub_req_val)) => (
+                            Some((hub_col, hub_req_val)),
+                            Some((hub_col, if hub_req_val == 1 { 0 } else { 1 })),
+                        ),
+                        None => {
+                            let f = best_lit.map(|k| (k.col, k.true_val));
+                            let s =
+                                f.map(|(col, true_val)| (col, if true_val == 1 { 0 } else { 1 }));
+                            (f, s)
+                        }
+                    }
                 } else {
                     let best_lit = branch_lits.first().copied();
                     let prefer_true = best_lit.is_some_and(|k| k.cost_score < 0);
-                    let f = best_lit.map(|k| {
-                        let fv = if k.true_val == 1 { 0 } else { 1 };
-                        (k.col, if prefer_true { k.true_val } else { fv })
-                    });
-                    let s = best_lit.map(|k| {
-                        let fv = if k.true_val == 1 { 0 } else { 1 };
-                        (k.col, if prefer_true { fv } else { k.true_val })
-                    });
-                    (f, s)
+                    if prefer_true
+                        && let Some(Some((hub_col, hub_req_val))) = best_lit.map(|k| k.redirect_hub)
+                    {
+                        (
+                            Some((hub_col, hub_req_val)),
+                            Some((hub_col, if hub_req_val == 1 { 0 } else { 1 })),
+                        )
+                    } else {
+                        let f = best_lit.map(|k| {
+                            let fv = if k.true_val == 1 { 0 } else { 1 };
+                            (k.col, if prefer_true { k.true_val } else { fv })
+                        });
+                        let s = best_lit.map(|k| {
+                            let fv = if k.true_val == 1 { 0 } else { 1 };
+                            (k.col, if prefer_true { fv } else { k.true_val })
+                        });
+                        (f, s)
+                    }
                 };
 
                 let candidates = [first, second];

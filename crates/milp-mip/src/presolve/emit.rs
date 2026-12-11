@@ -666,3 +666,53 @@ pub(super) fn remap_keys(
 
     problem::metadata::Keys::new(col_keys, con_keys)
 }
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{clock, domain, problem, space};
+
+    use crate::policy;
+    use crate::presolve::{self, record};
+
+    #[test]
+    fn emitted_structure_populates_vubs_on_reduced_model() {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut b = problem::builder::Builder::new();
+        let y = b.add_binary().unwrap();
+        let z = b.add_binary().unwrap();
+        let x = b.add_continuous(0, 500).unwrap();
+        let w = b.add_integer(0, 100).unwrap();
+        // Force z = 1 so presolve runs and reduces z while keeping x - 300*y <= 0 intact.
+        b.add_linear_domain(vec![(z, 1)], domain::Range::Equal(1), tag(0))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (y, -300)], domain::Range::AtMost(0), tag(1))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (w, 1)], domain::Range::AtLeast(50), tag(2))
+            .unwrap();
+        b.add_linear_domain(vec![(x, 1), (w, 2)], domain::Range::AtMost(400), tag(3))
+            .unwrap();
+        b.objective(vec![(x, 1), (y, 10), (w, 2), (z, 5)]).unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let out = presolve::Presolve::run(
+            &prob,
+            policy::PresolvePolicy::default(),
+            space::Acceptance::Every,
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
+        let record::Outcome::Reduced(red) = out else {
+            panic!("expected Reduced");
+        };
+        let red_x = match red.postsolve.column_fates().and_then(|f| f.get(x.slot())) {
+            Some(crate::presolve::postsolve::Fate::Kept(id)) => *id,
+            other => panic!("expected kept x, got {other:?}"),
+        };
+        let vubs = red.structure.vubs.entries_of(red_x);
+        assert_eq!(vubs.len(), 1);
+        assert_eq!(vubs.first().map(|v| (v.factor, v.offset)), Some((300, 0)));
+    }
+}

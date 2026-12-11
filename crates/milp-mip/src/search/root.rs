@@ -96,6 +96,16 @@ pub(crate) enum RootStageOutcome {
     ReadyForTree(Box<RootReadyState>),
 }
 
+/// Controls whether Stage 3 (`RootCuts`) executes immediately or checkpoints for the next slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RootCutSchedule {
+    /// Run Stage 3 cutting planes during this [`run_root_stage`] call.
+    #[default]
+    RunInStage3,
+    /// Checkpoint at [`RootResumePoint::RootCuts`] after Stage 2 when caller cuts are enabled.
+    DeferToNextSlice,
+}
+
 /// Bundled immutable arguments invoking [`run_root_stage`].
 pub(crate) struct RootStageRequest<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
@@ -107,6 +117,7 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) resume: Option<Box<SuspendedRootStage>>,
     pub(crate) prior_root_lp_sub_ticks: u64,
+    pub(crate) cut_schedule: RootCutSchedule,
 }
 
 /// Mutable search targets updated during [`run_root_stage`].
@@ -190,586 +201,8 @@ pub(crate) fn run_root_stage(
         root_heur_spent,
         mut suite_driver,
         warm_heur_basis,
-    ) = if let Some(RootResumePoint::Stage4 {
-        before_lp_fixings,
-        lowered,
-        final_root_node,
-        final_primals,
-        root_basis,
-        root_lb,
-        root_rc_raw,
-        should_restart_root,
-        zero_root_flags,
-        root_heur_spent,
-    }) = resume_point.take()
-    {
-        let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
-        sd.set_lowered_model(Some(Arc::clone(&lowered)));
-        let warm_b = root_basis.clone();
-        sd.set_warm_basis(warm_b.clone());
-        if let Some(ref inc) = best_incumbent
-            && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-        {
-            sd.pool.insert(km, crushed);
-        }
-        (
-            before_lp_fixings,
-            lowered,
-            *final_root_node,
-            final_primals,
-            root_basis,
-            root_lb,
-            root_rc_raw,
-            should_restart_root,
-            zero_root_flags,
-            root_heur_spent,
-            sd,
-            warm_b,
-        )
-    } else {
-        let mut root_heur_spent = 0_u64;
-        let mut node_allocator = store::NodeAllocator::new(0, 1);
-
-        let (
-            before_lp_fixings,
-            lowered,
-            mut primary_lp,
-            mut root_trail,
-            lp_primals,
-            steering_primals,
-            mut root_basis,
-            mut root_lb,
-            mut root_rc_raw,
-            should_restart_root,
-            root_node,
-            suite_driver,
-        ) = if let Some(RootResumePoint::RootCuts {
-            before_lp_fixings,
-            lowered,
-            lp_primals,
-            steering_primals,
-            root_basis,
-            root_lb,
-            root_rc_raw,
-            should_restart_root,
-            root_heur_spent: prior_heur_spent,
-        }) = resume_point.take()
-        {
-            root_heur_spent = prior_heur_spent;
-            let mut root_trail = trail::BranchTrail::from_model(km, ctx.objective.base_validity);
-            apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
-
-            let mut primary_lp =
-                session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
-            if ctx.objective.active_slot > 0 {
-                primary_lp.activate_objective(ctx.objective.active_slot)?;
-            }
-            if let Some(ref bas) = root_basis {
-                let _ = primary_lp.load_basis_or_adapt(bas);
-            } else if let Some(bas) = warm_basis {
-                let _ = primary_lp.load_basis_or_adapt(bas);
-            }
-
-            let root_node_id = space::node::NodeId::new(0, 0);
-            let mut root_node = store::StoredNode::root(root_node_id, 0);
-            root_node.bound.lower = root_lb.clone();
-            root_node.payload.basis = root_basis.clone();
-
-            let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
-            sd.set_lowered_model(Some(Arc::clone(&lowered)));
-            sd.set_warm_basis(root_basis.clone());
-            if let Some(ref inc) = best_incumbent
-                && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-            {
-                sd.pool.insert(km, crushed);
-            }
-
-            (
-                before_lp_fixings,
-                lowered,
-                primary_lp,
-                root_trail,
-                lp_primals,
-                steering_primals,
-                root_basis,
-                root_lb,
-                root_rc_raw,
-                should_restart_root,
-                root_node,
-                sd,
-            )
-        } else {
-            let (before_lp_fixings, resumed_lowered, resumed_basis, resumed_lb) =
-                if let Some(RootResumePoint::ParRoot {
-                    before_lp_fixings,
-                    lowered,
-                    root_basis,
-                    root_lb,
-                }) = resume_point.take()
-                {
-                    (before_lp_fixings, lowered, root_basis, root_lb)
-                } else {
-                    let remaining_cap = search::remaining_work_sub_ticks(mip_policy, global_clock);
-                    let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
-                    // Stage 1: BeforeLpGate (fast propagation + bounded ring race, skipped when incumbent carried).
-                    let gate_decision = before_lp::BeforeLpGate::decide(
-                        &mip_policy.search.before_lp_gate,
-                        km,
-                        best_incumbent.is_some(),
-                        execution.workers().get() as usize,
-                        remaining_cap,
-                    );
-                    if !matches!(gate_decision, before_lp::GateDecision::Skip) {
-                        observer.on_event(&search::SearchEvent::StageEntered {
-                            stage: search::DriverStage::BeforeLpGate,
-                            level: active_level,
-                        });
-                        let gate_out = before_lp::BeforeLpGate::execute(
-                            before_lp::BeforeLpExecRequest {
-                                ctx,
-                                mip_policy,
-                                execution,
-                                decision: gate_decision,
-                                cancel,
-                            },
-                            global_clock,
-                        )?;
-                        global_metrics.merge_delta(&gate_out.delta);
-                        heur_ledger.merge_barrier_delta(&gate_out.suite_ledger);
-                        blf = gate_out.implied_fixings;
-                        if gate_out.proved_infeasible {
-                            return Ok(RootStageOutcome::Infeasible);
-                        }
-                        if let Some(inc) = gate_out.best_candidate {
-                            let replace = best_incumbent
-                                .as_ref()
-                                .is_none_or(|old| inc.point.objective < old.point.objective);
-                            if replace {
-                                observer.on_event(&search::SearchEvent::IncumbentAccepted {
-                                    level: active_level,
-                                    objective: inc.point.objective.clone(),
-                                    source: inc.point.source,
-                                });
-                                best_incumbent = Some(inc);
-                            }
-                        }
-                    }
-
-                    if let clock::CheckOutcome::Stop(reason) =
-                        search::check_budget(mip_policy, global_clock, cancel)
-                    {
-                        let suspended = Some(Box::new(SuspendedRootStage {
-                            point: RootResumePoint::ParRoot {
-                                before_lp_fixings: blf,
-                                lowered: None,
-                                root_basis: None,
-                                root_lb: None,
-                            },
-                            incumbent: best_incumbent.clone(),
-                        }));
-                        return Ok(RootStageOutcome::Stopped {
-                            reason,
-                            best_dual_bound: None,
-                            incumbent: best_incumbent,
-                            root_reduced_costs: None,
-                            suspended,
-                        });
-                    }
-                    (blf, None, None, None)
-                };
-
-            // Stage 2: Build Root LP session + run ParRoot portfolio.
-            observer.on_event(&search::SearchEvent::StageEntered {
-                stage: search::DriverStage::ParRoot,
-                level: active_level,
-            });
-            let mut root_delta = metrics::MetricsDelta::new();
-            let mut root_trail = trail::BranchTrail::from_model(km, ctx.objective.base_validity);
-            apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
-
-            let lowered = match resumed_lowered {
-                Some(low) => low,
-                None => Arc::new(direct::lower_kernel_model(km)?),
-            };
-            let mut primary_lp =
-                session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
-            if ctx.objective.active_slot > 0 {
-                primary_lp.activate_objective(ctx.objective.active_slot)?;
-            }
-            if let Some(ref bas) = resumed_basis {
-                let _ = primary_lp.load_basis_or_adapt(bas);
-            } else if let Some(bas) = warm_basis {
-                let _ = primary_lp.load_basis_or_adapt(bas);
-            }
-
-            let par_out = par_root::run_par_root(
-                par_root::ParRootRequest {
-                    ctx,
-                    mip_policy,
-                    execution,
-                    carried_incumbent: best_incumbent.clone(),
-                    cancel,
-                },
-                par_root::ParRootTargets {
-                    primary_lp: &mut primary_lp,
-                    cut_pool,
-                    fixings,
-                    global_clock,
-                    det_clock: &mut main_clk,
-                    delta: &mut root_delta,
-                    ledger: heur_ledger,
-                },
-            )?;
-
-            let clk_delta = main_clk.take_delta();
-            global_clock.merge_deltas([clk_delta]);
-            global_metrics.merge_delta(&root_delta);
-
-            let (
-                lp_primals,
-                steering_primals,
-                root_basis,
-                root_lb,
-                root_rc_raw,
-                should_restart_root,
-            ) = match par_out {
-                par_root::ParRootOutcome::Infeasible => return Ok(RootStageOutcome::Infeasible),
-                par_root::ParRootOutcome::Unbounded { ray } => {
-                    return Ok(RootStageOutcome::Unbounded { ray });
-                }
-                par_root::ParRootOutcome::Stopped {
-                    reason,
-                    best_dual_bound,
-                    incumbent,
-                } => {
-                    let merged_inc = merge_best_incumbent(best_incumbent, incumbent);
-                    let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
-                    let partial_basis =
-                        primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
-                    let suspended = Some(Box::new(SuspendedRootStage {
-                        point: RootResumePoint::ParRoot {
-                            before_lp_fixings,
-                            lowered: Some(lowered),
-                            root_basis: Some(partial_basis),
-                            root_lb: merged_lb.clone(),
-                        },
-                        incumbent: merged_inc.clone(),
-                    }));
-                    return Ok(RootStageOutcome::Stopped {
-                        reason,
-                        best_dual_bound: merged_lb,
-                        incumbent: merged_inc,
-                        root_reduced_costs: None,
-                        suspended,
-                    });
-                }
-                par_root::ParRootOutcome::ContinueToCuts(cont) => {
-                    best_incumbent = merge_best_incumbent(best_incumbent, cont.incumbent);
-                    let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
-                    (
-                        cont.primals,
-                        cont.steering_primals,
-                        cont.basis,
-                        merged_lb,
-                        cont.reduced_costs,
-                        cont.should_restart_root,
-                    )
-                }
-            };
-
-            let root_node_id = space::node::NodeId::new(0, 0);
-            let mut root_node = store::StoredNode::root(root_node_id, 0);
-            root_node.bound.lower = root_lb.clone();
-            root_node.payload.basis = root_basis.clone();
-
-            let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
-            let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
-            let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
-            let held_rats: Vec<number::Rational> = Vec::new();
-
-            if let Some(ref prims) = lp_primals {
-                let fracs = eval::collect_fractional_candidates(
-                    prob,
-                    &root_trail,
-                    prims,
-                    &empty_f64,
-                    &empty_u64,
-                );
-                if fracs.is_empty() {
-                    let int_req = eval::IntegralNodeRequest {
-                        ctx,
-                        node: &root_node,
-                        lp_policy: mip_policy.lp_bridge,
-                        incumbent_bound: best_incumbent.as_ref().map(|i| &i.point.objective),
-                        incumbent_rank: None,
-                        held_limits: &held_rats,
-                        node_lower: root_lb.as_ref(),
-                        objective_approx: 0.0,
-                        cancel: cancel_atomic,
-                    };
-                    if let eval::IntegralNodeDisposition::Accepted { incumbent, .. } =
-                        eval::evaluate_integral_node(
-                            int_req,
-                            prims,
-                            &root_trail,
-                            &mut primary_lp,
-                            Some(cut_pool),
-                            &mut node_allocator,
-                            &mut main_clk,
-                        )?
-                    {
-                        let d = main_clk.take_delta();
-                        global_clock.merge_deltas([d]);
-                        if let Some(inc) = node_tasks::incumbent_from_eval_candidate(
-                            ctx,
-                            &incumbent.candidate,
-                            heur::CandidateSource::Rounding,
-                            policy::HeuristicSlot::GLOBAL,
-                            0,
-                            global_clock.level_sub_ticks(),
-                        ) {
-                            let obj_rat = inc.point.objective.clone();
-                            observer.on_event(&search::SearchEvent::IncumbentAccepted {
-                                level: active_level,
-                                objective: obj_rat,
-                                source: inc.point.source,
-                            });
-                            best_incumbent = merge_best_incumbent(best_incumbent, Some(inc));
-                            if let Some(ref inc_fin) = best_incumbent
-                                && root_lb
-                                    .as_ref()
-                                    .is_some_and(|lb| *lb >= inc_fin.point.objective)
-                            {
-                                return Ok(RootStageOutcome::Optimal {
-                                    dual_bound: inc_fin.point.objective.clone(),
-                                    incumbent: inc_fin.clone(),
-                                    root_reduced_costs: build_safe_reduced_cost_table(
-                                        ctx,
-                                        root_rc_raw.as_ref(),
-                                        fixings,
-                                        &before_lp_fixings,
-                                    ),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
-            suite_driver.set_lowered_model(Some(Arc::clone(&lowered)));
-            suite_driver.set_warm_basis(root_basis.clone());
-            if let Some(ref inc) = best_incumbent
-                && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
-            {
-                suite_driver.pool.insert(km, crushed);
-            }
-
-            // Fast LP-guided pre-cut check so tight-budget solves get an initial incumbent before
-            // root cut loops consume the budget (also re-runs when a carried/pre-LP incumbent is weak).
-            if mip_policy.heur.enabled.is_on()
-                && (best_incumbent.is_none()
-                    || is_wide_gap(root_lb.as_ref(), best_incumbent.as_ref()))
-                && let Some(prims) = lp_primals.as_deref().or(steering_primals.as_deref())
-                && !matches!(
-                    search::check_budget(mip_policy, global_clock, cancel),
-                    clock::CheckOutcome::Stop(_)
-                )
-            {
-                let root_lp_sub = prior_root_lp_sub_ticks
-                    .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
-                let pre_cut_cap = pre_cut_heur_cap_sub(root_lp_sub, root_stage_cap_sub);
-                let fast_rules: &[heur::ledger::RuleFamily] = if best_incumbent.is_none() {
-                    &[
-                        heur::ledger::RuleFamily::Rounding,
-                        heur::ledger::RuleFamily::LockFixing,
-                        heur::ledger::RuleFamily::Shift,
-                    ]
-                } else {
-                    &[
-                        heur::ledger::RuleFamily::Rounding,
-                        heur::ledger::RuleFamily::Shift,
-                    ]
-                };
-                let relaxed_pre = space::Relaxed::new(prims.to_vec());
-                let pre_gap = classify_heur_gap(root_lb.as_ref(), best_incumbent.as_ref());
-                let (_, spent) = run_root_heur_pass(
-                    &RootHeurPassContext {
-                        ctx,
-                        mip_policy,
-                        km,
-                        st,
-                        relaxation: Some(&relaxed_pre),
-                        gap: pre_gap,
-                        pass_cap: pre_cut_cap,
-                        selected_rules: fast_rules,
-                        cancel,
-                    },
-                    (
-                        &mut suite_driver,
-                        &mut best_incumbent,
-                        &mut root_node.bound.lower,
-                    ),
-                    (global_clock, global_metrics, &mut main_clk),
-                )?;
-                root_heur_spent = root_heur_spent.saturating_add(spent);
-                if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
-                    && *lb >= inc.point.objective
-                    && !has_frac_lazy
-                {
-                    heur_ledger.merge_barrier_delta(&suite_driver.ledger);
-                    return Ok(RootStageOutcome::Optimal {
-                        dual_bound: inc.point.objective.clone(),
-                        incumbent: inc.clone(),
-                        root_reduced_costs: build_safe_reduced_cost_table(
-                            ctx,
-                            root_rc_raw.as_ref(),
-                            fixings,
-                            &before_lp_fixings,
-                        ),
-                    });
-                }
-            }
-
-            (
-                before_lp_fixings,
-                lowered,
-                primary_lp,
-                root_trail,
-                lp_primals,
-                steering_primals,
-                root_basis,
-                root_lb,
-                root_rc_raw,
-                should_restart_root,
-                root_node,
-                suite_driver,
-            )
-        };
-
-        let warm_heur_basis = root_basis.clone();
-        // Stage 3: Coordinated Root Cutting Planes.
-        let mut cut_delta = metrics::MetricsDelta::new();
-        let cuts_out = root_cuts::run_root_cut_loop(
-            root_cuts::RootCutLoopRequest {
-                ctx,
-                mip_policy,
-                initial_node: root_node,
-                initial_primals: lp_primals.clone(),
-                initial_incumbent: best_incumbent.as_ref(),
-                is_restart,
-                cancel,
-            },
-            root_cuts::RootCutLoopTargets {
-                lp: &mut primary_lp,
-                root_trail: &mut root_trail,
-                cut_pool,
-                fixings,
-                global_clock,
-                det_clock: &mut main_clk,
-                delta: &mut cut_delta,
-                node_allocator: &mut node_allocator,
-            },
-        )?;
-        let post_cut_clk = main_clk.take_delta();
-        global_clock.merge_deltas([post_cut_clk]);
-        global_metrics.merge_delta(&cut_delta);
-
-        let (final_root_node, final_primals, zero_root_flags) = match cuts_out {
-            root_cuts::RootCutLoopOutcome::Infeasible => return Ok(RootStageOutcome::Infeasible),
-            root_cuts::RootCutLoopOutcome::Optimal {
-                incumbent,
-                dual_bound,
-                reduced_costs,
-            } => {
-                if let Some(rc_box) = reduced_costs {
-                    root_rc_raw = Some(*rc_box);
-                }
-                observer.on_event(&search::SearchEvent::IncumbentAccepted {
-                    level: active_level,
-                    objective: incumbent.point.objective.clone(),
-                    source: incumbent.point.source,
-                });
-                return Ok(RootStageOutcome::Optimal {
-                    incumbent,
-                    dual_bound,
-                    root_reduced_costs: build_safe_reduced_cost_table(
-                        ctx,
-                        root_rc_raw.as_ref(),
-                        fixings,
-                        &before_lp_fixings,
-                    ),
-                });
-            }
-            root_cuts::RootCutLoopOutcome::Stopped {
-                reason,
-                best_dual_bound,
-            } => {
-                let merged_lb = merge_best_bound(root_lb, best_dual_bound);
-                let cut_basis =
-                    primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
-                let updated_primals = primary_lp.primal_iterate().or(lp_primals);
-                if let Some(rc) = primary_lp.take_reduced_costs() {
-                    root_rc_raw = Some(rc);
-                }
-                let rc_table = build_safe_reduced_cost_table(
-                    ctx,
-                    root_rc_raw.as_ref(),
-                    fixings,
-                    &before_lp_fixings,
-                );
-                heur_ledger.merge_barrier_delta(&suite_driver.ledger);
-                let suspended = Some(Box::new(SuspendedRootStage {
-                    point: RootResumePoint::RootCuts {
-                        before_lp_fixings,
-                        lowered,
-                        lp_primals: updated_primals,
-                        steering_primals,
-                        root_basis: Some(cut_basis),
-                        root_lb: merged_lb.clone(),
-                        root_rc_raw,
-                        should_restart_root,
-                        root_heur_spent,
-                    },
-                    incumbent: best_incumbent.clone(),
-                }));
-                return Ok(RootStageOutcome::Stopped {
-                    reason,
-                    best_dual_bound: merged_lb,
-                    incumbent: best_incumbent,
-                    root_reduced_costs: rc_table,
-                    suspended,
-                });
-            }
-            root_cuts::RootCutLoopOutcome::ReadyForBranch(branch_ready) => {
-                if branch_ready.reduced_costs.is_some() {
-                    root_rc_raw = branch_ready.reduced_costs;
-                }
-                let zero_flags = branch_ready.zero_root_flags_on_branch_entry;
-                if branch_ready.cuts_applied > 0 {
-                    let cut_metric = metrics::MetricsDelta {
-                        cuts_applied: branch_ready.cuts_applied as u64,
-                        ..metrics::MetricsDelta::new()
-                    };
-                    global_metrics.merge_delta(&cut_metric);
-                }
-                if let Some(ref b) = branch_ready.root_node.bound.lower
-                    && root_lb.as_ref().is_none_or(|old| *b > *old)
-                {
-                    root_lb = Some(b.clone());
-                }
-                if branch_ready.basis.is_some() {
-                    root_basis = branch_ready.basis;
-                }
-                (
-                    branch_ready.root_node,
-                    branch_ready.primals.or(lp_primals).or(steering_primals),
-                    zero_flags,
-                )
-            }
-        };
-
-        (
+    ) = match resume_point.take() {
+        Some(RootResumePoint::Stage4 {
             before_lp_fixings,
             lowered,
             final_root_node,
@@ -780,9 +213,646 @@ pub(crate) fn run_root_stage(
             should_restart_root,
             zero_root_flags,
             root_heur_spent,
-            suite_driver,
-            warm_heur_basis,
-        )
+        }) => {
+            let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+            sd.set_lowered_model(Some(Arc::clone(&lowered)));
+            let warm_b = root_basis.clone();
+            sd.set_warm_basis(warm_b.clone());
+            if let Some(ref inc) = best_incumbent
+                && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
+            {
+                sd.pool.insert(km, crushed);
+            }
+            (
+                before_lp_fixings,
+                lowered,
+                *final_root_node,
+                final_primals,
+                root_basis,
+                root_lb,
+                root_rc_raw,
+                should_restart_root,
+                zero_root_flags,
+                root_heur_spent,
+                sd,
+                warm_b,
+            )
+        }
+        other_resume => {
+            let mut root_heur_spent = 0_u64;
+            let mut node_allocator = store::NodeAllocator::new(0, 1);
+
+            let (
+                before_lp_fixings,
+                lowered,
+                mut primary_lp,
+                mut root_trail,
+                lp_primals,
+                steering_primals,
+                mut root_basis,
+                mut root_lb,
+                mut root_rc_raw,
+                should_restart_root,
+                root_node,
+                suite_driver,
+            ) = match other_resume {
+                Some(RootResumePoint::RootCuts {
+                    before_lp_fixings,
+                    lowered,
+                    lp_primals,
+                    steering_primals,
+                    root_basis,
+                    root_lb,
+                    root_rc_raw,
+                    should_restart_root,
+                    root_heur_spent: prior_heur_spent,
+                }) => {
+                    root_heur_spent = prior_heur_spent;
+                    let mut root_trail =
+                        trail::BranchTrail::from_model(km, ctx.objective.base_validity);
+                    apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
+
+                    let mut primary_lp = session::LpSession::from_lowered(
+                        Arc::clone(&lowered),
+                        mip_policy.lp_bridge,
+                    );
+                    if ctx.objective.active_slot > 0 {
+                        primary_lp.activate_objective(ctx.objective.active_slot)?;
+                    }
+                    if let Some(ref bas) = root_basis {
+                        let _ = primary_lp.load_basis_or_adapt(bas);
+                    } else if let Some(bas) = warm_basis {
+                        let _ = primary_lp.load_basis_or_adapt(bas);
+                    }
+
+                    let root_node_id = space::node::NodeId::new(0, 0);
+                    let mut root_node = store::StoredNode::root(root_node_id, 0);
+                    root_node.bound.lower = root_lb.clone();
+                    root_node.payload.basis = root_basis.clone();
+
+                    let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+                    sd.set_lowered_model(Some(Arc::clone(&lowered)));
+                    sd.set_warm_basis(root_basis.clone());
+                    if let Some(ref inc) = best_incumbent
+                        && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
+                    {
+                        sd.pool.insert(km, crushed);
+                    }
+
+                    (
+                        before_lp_fixings,
+                        lowered,
+                        primary_lp,
+                        root_trail,
+                        lp_primals,
+                        steering_primals,
+                        root_basis,
+                        root_lb,
+                        root_rc_raw,
+                        should_restart_root,
+                        root_node,
+                        sd,
+                    )
+                }
+                par_or_fresh => {
+                    let (before_lp_fixings, resumed_lowered, resumed_basis, resumed_lb) =
+                        match par_or_fresh {
+                            Some(RootResumePoint::ParRoot {
+                                before_lp_fixings,
+                                lowered,
+                                root_basis,
+                                root_lb,
+                            }) => (before_lp_fixings, lowered, root_basis, root_lb),
+                            _ => {
+                                let remaining_cap =
+                                    search::remaining_work_sub_ticks(mip_policy, global_clock);
+                                let mut blf: Vec<(problem::column::Id, bool, i64)> = Vec::new();
+                                // Stage 1: BeforeLpGate (fast propagation + bounded ring race, skipped when incumbent carried).
+                                let gate_decision = before_lp::BeforeLpGate::decide(
+                                    &mip_policy.search.before_lp_gate,
+                                    km,
+                                    best_incumbent.is_some(),
+                                    execution.workers().get() as usize,
+                                    remaining_cap,
+                                );
+                                if !matches!(gate_decision, before_lp::GateDecision::Skip) {
+                                    observer.on_event(&search::SearchEvent::StageEntered {
+                                        stage: search::DriverStage::BeforeLpGate,
+                                        level: active_level,
+                                    });
+                                    let gate_out = before_lp::BeforeLpGate::execute(
+                                        before_lp::BeforeLpExecRequest {
+                                            ctx,
+                                            mip_policy,
+                                            execution,
+                                            decision: gate_decision,
+                                            cancel,
+                                        },
+                                        global_clock,
+                                    )?;
+                                    global_metrics.merge_delta(&gate_out.delta);
+                                    heur_ledger.merge_barrier_delta(&gate_out.suite_ledger);
+                                    blf = gate_out.implied_fixings;
+                                    if gate_out.proved_infeasible {
+                                        return Ok(RootStageOutcome::Infeasible);
+                                    }
+                                    if let Some(inc) = gate_out.best_candidate {
+                                        let replace = best_incumbent.as_ref().is_none_or(|old| {
+                                            inc.point.objective < old.point.objective
+                                        });
+                                        if replace {
+                                            observer.on_event(
+                                                &search::SearchEvent::IncumbentAccepted {
+                                                    level: active_level,
+                                                    objective: inc.point.objective.clone(),
+                                                    source: inc.point.source,
+                                                },
+                                            );
+                                            best_incumbent = Some(inc);
+                                        }
+                                    }
+                                }
+
+                                if let clock::CheckOutcome::Stop(reason) =
+                                    search::check_budget(mip_policy, global_clock, cancel)
+                                {
+                                    let suspended = Some(Box::new(SuspendedRootStage {
+                                        point: RootResumePoint::ParRoot {
+                                            before_lp_fixings: blf,
+                                            lowered: None,
+                                            root_basis: None,
+                                            root_lb: None,
+                                        },
+                                        incumbent: best_incumbent.clone(),
+                                    }));
+                                    return Ok(RootStageOutcome::Stopped {
+                                        reason,
+                                        best_dual_bound: None,
+                                        incumbent: best_incumbent,
+                                        root_reduced_costs: None,
+                                        suspended,
+                                    });
+                                }
+                                (blf, None, None, None)
+                            }
+                        };
+
+                    // Stage 2: Build Root LP session + run ParRoot portfolio.
+                    observer.on_event(&search::SearchEvent::StageEntered {
+                        stage: search::DriverStage::ParRoot,
+                        level: active_level,
+                    });
+                    let mut root_delta = metrics::MetricsDelta::new();
+                    let mut root_trail =
+                        trail::BranchTrail::from_model(km, ctx.objective.base_validity);
+                    apply_before_lp_fixings_to_trail(&mut root_trail, &before_lp_fixings);
+
+                    let lowered = match resumed_lowered {
+                        Some(low) => low,
+                        None => Arc::new(direct::lower_kernel_model(km)?),
+                    };
+                    let mut primary_lp = session::LpSession::from_lowered(
+                        Arc::clone(&lowered),
+                        mip_policy.lp_bridge,
+                    );
+                    if ctx.objective.active_slot > 0 {
+                        primary_lp.activate_objective(ctx.objective.active_slot)?;
+                    }
+                    if let Some(ref bas) = resumed_basis {
+                        let _ = primary_lp.load_basis_or_adapt(bas);
+                    } else if let Some(bas) = warm_basis {
+                        let _ = primary_lp.load_basis_or_adapt(bas);
+                    }
+
+                    let par_out = par_root::run_par_root(
+                        par_root::ParRootRequest {
+                            ctx,
+                            mip_policy,
+                            execution,
+                            carried_incumbent: best_incumbent.clone(),
+                            cancel,
+                        },
+                        par_root::ParRootTargets {
+                            primary_lp: &mut primary_lp,
+                            cut_pool,
+                            fixings,
+                            global_clock,
+                            det_clock: &mut main_clk,
+                            delta: &mut root_delta,
+                            ledger: heur_ledger,
+                        },
+                    )?;
+
+                    let clk_delta = main_clk.take_delta();
+                    global_clock.merge_deltas([clk_delta]);
+                    global_metrics.merge_delta(&root_delta);
+
+                    let (
+                        lp_primals,
+                        steering_primals,
+                        root_basis,
+                        root_lb,
+                        root_rc_raw,
+                        should_restart_root,
+                    ) = match par_out {
+                        par_root::ParRootOutcome::Infeasible => {
+                            return Ok(RootStageOutcome::Infeasible);
+                        }
+                        par_root::ParRootOutcome::Unbounded { ray } => {
+                            return Ok(RootStageOutcome::Unbounded { ray });
+                        }
+                        par_root::ParRootOutcome::Stopped {
+                            reason,
+                            best_dual_bound,
+                            incumbent,
+                        } => {
+                            let merged_inc = merge_best_incumbent(best_incumbent, incumbent);
+                            let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
+                            let partial_basis = primary_lp
+                                .capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
+                            let suspended = Some(Box::new(SuspendedRootStage {
+                                point: RootResumePoint::ParRoot {
+                                    before_lp_fixings,
+                                    lowered: Some(lowered),
+                                    root_basis: Some(partial_basis),
+                                    root_lb: merged_lb.clone(),
+                                },
+                                incumbent: merged_inc.clone(),
+                            }));
+                            return Ok(RootStageOutcome::Stopped {
+                                reason,
+                                best_dual_bound: merged_lb,
+                                incumbent: merged_inc,
+                                root_reduced_costs: None,
+                                suspended,
+                            });
+                        }
+                        par_root::ParRootOutcome::ContinueToCuts(cont) => {
+                            best_incumbent = merge_best_incumbent(best_incumbent, cont.incumbent);
+                            let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
+                            (
+                                cont.primals,
+                                cont.steering_primals,
+                                cont.basis,
+                                merged_lb,
+                                cont.reduced_costs,
+                                cont.should_restart_root,
+                            )
+                        }
+                    };
+
+                    let root_node_id = space::node::NodeId::new(0, 0);
+                    let mut root_node = store::StoredNode::root(root_node_id, 0);
+                    root_node.bound.lower = root_lb.clone();
+                    root_node.payload.basis = root_basis.clone();
+
+                    let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
+                    let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
+                    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+                    let held_rats: Vec<number::Rational> = Vec::new();
+
+                    if let Some(ref prims) = lp_primals {
+                        let fracs = eval::collect_fractional_candidates(
+                            prob,
+                            &root_trail,
+                            prims,
+                            &empty_f64,
+                            &empty_u64,
+                        );
+                        if fracs.is_empty() {
+                            let int_req = eval::IntegralNodeRequest {
+                                ctx,
+                                node: &root_node,
+                                lp_policy: mip_policy.lp_bridge,
+                                incumbent_bound: best_incumbent
+                                    .as_ref()
+                                    .map(|i| &i.point.objective),
+                                incumbent_rank: None,
+                                held_limits: &held_rats,
+                                node_lower: root_lb.as_ref(),
+                                objective_approx: 0.0,
+                                cancel: cancel_atomic,
+                            };
+                            if let eval::IntegralNodeDisposition::Accepted { incumbent, .. } =
+                                eval::evaluate_integral_node(
+                                    int_req,
+                                    prims,
+                                    &root_trail,
+                                    &mut primary_lp,
+                                    Some(cut_pool),
+                                    &mut node_allocator,
+                                    &mut main_clk,
+                                )?
+                            {
+                                let d = main_clk.take_delta();
+                                global_clock.merge_deltas([d]);
+                                if let Some(inc) = node_tasks::incumbent_from_eval_candidate(
+                                    ctx,
+                                    &incumbent.candidate,
+                                    heur::CandidateSource::Rounding,
+                                    policy::HeuristicSlot::GLOBAL,
+                                    0,
+                                    global_clock.level_sub_ticks(),
+                                ) {
+                                    let obj_rat = inc.point.objective.clone();
+                                    observer.on_event(&search::SearchEvent::IncumbentAccepted {
+                                        level: active_level,
+                                        objective: obj_rat,
+                                        source: inc.point.source,
+                                    });
+                                    best_incumbent =
+                                        merge_best_incumbent(best_incumbent, Some(inc));
+                                    if let Some(ref inc_fin) = best_incumbent
+                                        && root_lb
+                                            .as_ref()
+                                            .is_some_and(|lb| *lb >= inc_fin.point.objective)
+                                    {
+                                        return Ok(RootStageOutcome::Optimal {
+                                            dual_bound: inc_fin.point.objective.clone(),
+                                            incumbent: inc_fin.clone(),
+                                            root_reduced_costs: build_safe_reduced_cost_table(
+                                                ctx,
+                                                root_rc_raw.as_ref(),
+                                                fixings,
+                                                &before_lp_fixings,
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut suite_driver =
+                        suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+                    suite_driver.set_lowered_model(Some(Arc::clone(&lowered)));
+                    suite_driver.set_warm_basis(root_basis.clone());
+                    suite_driver
+                        .set_root_point(lp_primals.clone().or_else(|| steering_primals.clone()));
+                    if let Some(ref inc) = best_incumbent
+                        && let Some(crushed) = super::commit::crush_incumbent_for_pool(ctx, inc)
+                    {
+                        suite_driver.pool.insert(km, crushed);
+                    }
+
+                    // Fast LP-guided pre-cut check so tight-budget solves get an initial incumbent before
+                    // root cut loops consume the budget (also re-runs when a carried/pre-LP incumbent is weak).
+                    if mip_policy.heur.enabled.is_on()
+                        && (best_incumbent.is_none()
+                            || is_wide_gap(root_lb.as_ref(), best_incumbent.as_ref()))
+                        && let Some(prims) = lp_primals.as_deref().or(steering_primals.as_deref())
+                        && !matches!(
+                            search::check_budget(mip_policy, global_clock, cancel),
+                            clock::CheckOutcome::Stop(_)
+                        )
+                    {
+                        let root_lp_sub = prior_root_lp_sub_ticks
+                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+                        let pre_cut_cap = pre_cut_heur_cap_sub(root_lp_sub, root_stage_cap_sub);
+                        let fast_rules: &[heur::ledger::RuleFamily] = if best_incumbent.is_none() {
+                            &[
+                                heur::ledger::RuleFamily::Rounding,
+                                heur::ledger::RuleFamily::LockFixing,
+                                heur::ledger::RuleFamily::Shift,
+                            ]
+                        } else {
+                            &[
+                                heur::ledger::RuleFamily::Rounding,
+                                heur::ledger::RuleFamily::Shift,
+                            ]
+                        };
+                        let relaxed_pre = space::Relaxed::new(prims.to_vec());
+                        let pre_gap = classify_heur_gap(root_lb.as_ref(), best_incumbent.as_ref());
+                        let (_, spent) = run_root_heur_pass(
+                            &RootHeurPassContext {
+                                ctx,
+                                mip_policy,
+                                km,
+                                st,
+                                relaxation: Some(&relaxed_pre),
+                                gap: pre_gap,
+                                pass_cap: pre_cut_cap,
+                                selected_rules: fast_rules,
+                                cancel,
+                            },
+                            (
+                                &mut suite_driver,
+                                &mut best_incumbent,
+                                &mut root_node.bound.lower,
+                            ),
+                            (global_clock, global_metrics, &mut main_clk),
+                        )?;
+                        root_heur_spent = root_heur_spent.saturating_add(spent);
+                        if let (Some(lb), Some(inc)) = (&root_lb, &best_incumbent)
+                            && *lb >= inc.point.objective
+                            && !has_frac_lazy
+                        {
+                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                            return Ok(RootStageOutcome::Optimal {
+                                dual_bound: inc.point.objective.clone(),
+                                incumbent: inc.clone(),
+                                root_reduced_costs: build_safe_reduced_cost_table(
+                                    ctx,
+                                    root_rc_raw.as_ref(),
+                                    fixings,
+                                    &before_lp_fixings,
+                                ),
+                            });
+                        }
+                    }
+
+                    if req_in.cut_schedule == RootCutSchedule::DeferToNextSlice {
+                        heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                        let rc_table = build_safe_reduced_cost_table(
+                            ctx,
+                            root_rc_raw.as_ref(),
+                            fixings,
+                            &before_lp_fixings,
+                        );
+                        let suspended = Some(Box::new(SuspendedRootStage {
+                            point: RootResumePoint::RootCuts {
+                                before_lp_fixings,
+                                lowered,
+                                lp_primals,
+                                steering_primals,
+                                root_basis,
+                                root_lb: root_lb.clone(),
+                                root_rc_raw,
+                                should_restart_root,
+                                root_heur_spent,
+                            },
+                            incumbent: best_incumbent.clone(),
+                        }));
+                        return Ok(RootStageOutcome::Stopped {
+                            reason: clock::StopReason::WorkLimit,
+                            best_dual_bound: root_lb,
+                            incumbent: best_incumbent,
+                            root_reduced_costs: rc_table,
+                            suspended,
+                        });
+                    }
+
+                    (
+                        before_lp_fixings,
+                        lowered,
+                        primary_lp,
+                        root_trail,
+                        lp_primals,
+                        steering_primals,
+                        root_basis,
+                        root_lb,
+                        root_rc_raw,
+                        should_restart_root,
+                        root_node,
+                        suite_driver,
+                    )
+                }
+            };
+
+            let warm_heur_basis = root_basis.clone();
+            // Stage 3: Coordinated Root Cutting Planes.
+            let mut cut_delta = metrics::MetricsDelta::new();
+            let initial_cut_primals = if primary_lp.tableau(prob).is_some() {
+                lp_primals.clone()
+            } else {
+                None
+            };
+            let cuts_out = root_cuts::run_root_cut_loop(
+                root_cuts::RootCutLoopRequest {
+                    ctx,
+                    mip_policy,
+                    initial_node: root_node,
+                    initial_primals: initial_cut_primals,
+                    initial_incumbent: best_incumbent.as_ref(),
+                    is_restart,
+                    cancel,
+                },
+                root_cuts::RootCutLoopTargets {
+                    lp: &mut primary_lp,
+                    root_trail: &mut root_trail,
+                    cut_pool,
+                    fixings,
+                    global_clock,
+                    det_clock: &mut main_clk,
+                    delta: &mut cut_delta,
+                    node_allocator: &mut node_allocator,
+                },
+            )?;
+            let post_cut_clk = main_clk.take_delta();
+            global_clock.merge_deltas([post_cut_clk]);
+            global_metrics.merge_delta(&cut_delta);
+
+            let (final_root_node, final_primals, zero_root_flags) = match cuts_out {
+                root_cuts::RootCutLoopOutcome::Infeasible => {
+                    return Ok(RootStageOutcome::Infeasible);
+                }
+                root_cuts::RootCutLoopOutcome::Optimal {
+                    incumbent,
+                    dual_bound,
+                    reduced_costs,
+                } => {
+                    if let Some(rc_box) = reduced_costs {
+                        root_rc_raw = Some(*rc_box);
+                    }
+                    observer.on_event(&search::SearchEvent::IncumbentAccepted {
+                        level: active_level,
+                        objective: incumbent.point.objective.clone(),
+                        source: incumbent.point.source,
+                    });
+                    return Ok(RootStageOutcome::Optimal {
+                        incumbent,
+                        dual_bound,
+                        root_reduced_costs: build_safe_reduced_cost_table(
+                            ctx,
+                            root_rc_raw.as_ref(),
+                            fixings,
+                            &before_lp_fixings,
+                        ),
+                    });
+                }
+                root_cuts::RootCutLoopOutcome::Stopped {
+                    reason,
+                    best_dual_bound,
+                } => {
+                    let merged_lb = merge_best_bound(root_lb, best_dual_bound);
+                    let cut_basis =
+                        primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
+                    let updated_primals = primary_lp.primal_iterate().or(lp_primals);
+                    if let Some(rc) = primary_lp.take_reduced_costs() {
+                        root_rc_raw = Some(rc);
+                    }
+                    let rc_table = build_safe_reduced_cost_table(
+                        ctx,
+                        root_rc_raw.as_ref(),
+                        fixings,
+                        &before_lp_fixings,
+                    );
+                    heur_ledger.merge_barrier_delta(&suite_driver.ledger);
+                    let suspended = Some(Box::new(SuspendedRootStage {
+                        point: RootResumePoint::RootCuts {
+                            before_lp_fixings,
+                            lowered,
+                            lp_primals: updated_primals,
+                            steering_primals,
+                            root_basis: Some(cut_basis),
+                            root_lb: merged_lb.clone(),
+                            root_rc_raw,
+                            should_restart_root,
+                            root_heur_spent,
+                        },
+                        incumbent: best_incumbent.clone(),
+                    }));
+                    return Ok(RootStageOutcome::Stopped {
+                        reason,
+                        best_dual_bound: merged_lb,
+                        incumbent: best_incumbent,
+                        root_reduced_costs: rc_table,
+                        suspended,
+                    });
+                }
+                root_cuts::RootCutLoopOutcome::ReadyForBranch(branch_ready) => {
+                    if branch_ready.reduced_costs.is_some() {
+                        root_rc_raw = branch_ready.reduced_costs;
+                    }
+                    let zero_flags = branch_ready.zero_root_flags_on_branch_entry;
+                    if branch_ready.cuts_applied > 0 {
+                        let cut_metric = metrics::MetricsDelta {
+                            cuts_applied: branch_ready.cuts_applied as u64,
+                            ..metrics::MetricsDelta::new()
+                        };
+                        global_metrics.merge_delta(&cut_metric);
+                    }
+                    if let Some(ref b) = branch_ready.root_node.bound.lower
+                        && root_lb.as_ref().is_none_or(|old| *b > *old)
+                    {
+                        root_lb = Some(b.clone());
+                    }
+                    if branch_ready.basis.is_some() {
+                        root_basis = branch_ready.basis;
+                    }
+                    (
+                        branch_ready.root_node,
+                        branch_ready.primals.or(lp_primals).or(steering_primals),
+                        zero_flags,
+                    )
+                }
+            };
+
+            (
+                before_lp_fixings,
+                lowered,
+                final_root_node,
+                final_primals,
+                root_basis,
+                root_lb,
+                root_rc_raw,
+                should_restart_root,
+                zero_root_flags,
+                root_heur_spent,
+                suite_driver,
+                warm_heur_basis,
+            )
+        }
     };
 
     let relaxed_opt = final_primals
@@ -1510,5 +1580,305 @@ mod tests {
             root_heur_sub <= policy::DetBudget::from_ticks(2).sub_ticks(),
             "root_heur_sub {root_heur_sub} exceeded bounded root_init cap"
         );
+    }
+
+    fn build_cond_card_cover_level0_problem(
+        items: usize,
+        groups: usize,
+        k_cap: usize,
+        perm_idx: u64,
+    ) -> milp_core::problem::Problem {
+        let mut rng = clock::DeterministicRng::new(
+            0x636f_6e64_6361_7264_u64 ^ (items as u64),
+            0,
+            0,
+            clock::WorkerId::MAIN,
+        );
+        let mut group_order: Vec<usize> = (0..groups).collect();
+        for i in (1..group_order.len()).rev() {
+            let j =
+                usize::try_from(rng.next_bounded(u64::try_from(i + 1).unwrap_or(1))).unwrap_or(0);
+            group_order.swap(i, j);
+        }
+        let mut planted_slot = vec![None; groups];
+        for (slot, &g) in group_order.iter().take(k_cap).enumerate() {
+            if let Some(dst) = planted_slot.get_mut(g) {
+                *dst = Some(slot);
+            }
+        }
+
+        let miss_lo = (items * 10 / 100).max(2);
+        let miss_hi = (items * 15 / 100).max(miss_lo);
+        let mut group_covers: Vec<Vec<usize>> = Vec::with_capacity(groups);
+        for slot_opt in planted_slot {
+            let span = miss_hi.saturating_sub(miss_lo).saturating_add(1);
+            let miss_count = miss_lo
+                + usize::try_from(rng.next_bounded(u64::try_from(span).unwrap_or(1))).unwrap_or(0);
+            let mut missed = vec![false; items];
+            let mut missed_cnt = 0_usize;
+            let mut candidates: Vec<usize> = match slot_opt {
+                Some(slot) => {
+                    if k_cap == 3 {
+                        for other_slot in 0..k_cap {
+                            if other_slot != slot
+                                && let Some(flag) = missed.get_mut(other_slot)
+                                && !*flag
+                            {
+                                *flag = true;
+                                missed_cnt = missed_cnt.saturating_add(1);
+                            }
+                        }
+                    }
+                    (0..items)
+                        .filter(|&p| p % k_cap != slot && !missed.get(p).copied().unwrap_or(false))
+                        .collect()
+                }
+                None => (0..items).collect(),
+            };
+            for i in (1..candidates.len()).rev() {
+                let j = usize::try_from(rng.next_bounded(u64::try_from(i + 1).unwrap_or(1)))
+                    .unwrap_or(0);
+                candidates.swap(i, j);
+            }
+            for p in candidates {
+                if missed_cnt >= miss_count {
+                    break;
+                }
+                if let Some(flag) = missed.get_mut(p)
+                    && !*flag
+                {
+                    *flag = true;
+                    missed_cnt = missed_cnt.saturating_add(1);
+                }
+            }
+            let covered: Vec<usize> = (0..items)
+                .filter(|&p| !missed.get(p).copied().unwrap_or(false))
+                .collect();
+            group_covers.push(covered);
+        }
+
+        let mut x_specs = Vec::new();
+        for (g, cov) in group_covers.iter().enumerate() {
+            for &p in cov {
+                x_specs.push((g, p));
+            }
+        }
+        let n_base = groups + 4;
+        let total = n_base + x_specs.len();
+        let mut col_order: Vec<usize> = (0..total).collect();
+        if perm_idx > 0 {
+            let mut p_rng = clock::DeterministicRng::new(
+                0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(perm_idx) ^ (items as u64),
+                0,
+                0,
+                clock::WorkerId::MAIN,
+            );
+            for i in (1..col_order.len()).rev() {
+                let j = usize::try_from(p_rng.next_bounded(u64::try_from(i + 1).unwrap_or(1)))
+                    .unwrap_or(0);
+                col_order.swap(i, j);
+            }
+        }
+
+        let mut mb = builder::Builder::new();
+        let mut log_to_col = vec![milp_core::problem::column::Id::new(0); total];
+        for &log_idx in &col_order {
+            let cid = if log_idx == groups + 2 {
+                mb.add_integer(0, i64::try_from(groups.saturating_sub(1)).unwrap_or(1))
+                    .unwrap()
+            } else if log_idx == groups + 3 {
+                mb.add_integer(0, i64::try_from(items.saturating_mul(24)).unwrap_or(100))
+                    .unwrap()
+            } else {
+                mb.add_binary().unwrap()
+            };
+            if let Some(slot) = log_to_col.get_mut(log_idx) {
+                *slot = cid;
+            }
+        }
+
+        let u_cols: Vec<_> = (0..groups)
+            .filter_map(|g| log_to_col.get(g).copied())
+            .collect();
+        let v_col = log_to_col.get(groups).copied().unwrap();
+        let v_off_col = log_to_col.get(groups + 1).copied().unwrap();
+        let excess_col = log_to_col.get(groups + 2).copied().unwrap();
+        let t_max_col = log_to_col.get(groups + 3).copied().unwrap();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let origin = milp_core::problem::constraint::Origin::Model(tag);
+
+        let mut rows: Vec<(Vec<(milp_core::problem::column::Id, i64)>, domain::Range)> = Vec::new();
+        rows.push((vec![(v_col, 1), (v_off_col, 1)], domain::Range::Equal(1)));
+        let mut excess_terms: Vec<_> = u_cols.iter().map(|&u| (u, 1)).collect();
+        excess_terms.push((excess_col, -1));
+        rows.push((excess_terms, domain::Range::AtMost(1)));
+        rows.push((
+            u_cols.iter().map(|&u| (u, 1)).collect(),
+            domain::Range::AtMost(i64::try_from(k_cap).unwrap_or(2)),
+        ));
+
+        let mut item_rows: Vec<Vec<(milp_core::problem::column::Id, i64)>> =
+            vec![Vec::new(); items];
+        let mut epi_rows: Vec<Vec<(milp_core::problem::column::Id, i64)>> =
+            vec![vec![(t_max_col, -1)]; groups];
+        for (x_idx, &(g, p)) in x_specs.iter().enumerate() {
+            let x_col = log_to_col.get(n_base + x_idx).copied().unwrap();
+            let u_g = u_cols.get(g).copied().unwrap();
+            rows.push((vec![(x_col, 1), (u_g, -1)], domain::Range::AtMost(0)));
+            if let Some(ir) = item_rows.get_mut(p) {
+                ir.push((x_col, 1));
+            }
+            if let Some(er) = epi_rows.get_mut(g) {
+                let dur = i64::try_from(((g * 7 + p * 11) % 21) + 4).unwrap_or(5);
+                er.push((x_col, dur));
+            }
+        }
+        for er in epi_rows {
+            rows.push((er, domain::Range::AtMost(0)));
+        }
+        for ir in item_rows {
+            rows.push((ir, domain::Range::Equal(1)));
+        }
+
+        if perm_idx > 0 {
+            let mut r_rng = clock::DeterministicRng::new(
+                0x517c_c1b7_2722_0a95_u64.wrapping_mul(perm_idx) ^ (groups as u64),
+                0,
+                0,
+                clock::WorkerId::MAIN,
+            );
+            for i in (1..rows.len()).rev() {
+                let j = usize::try_from(r_rng.next_bounded(u64::try_from(i + 1).unwrap_or(1)))
+                    .unwrap_or(0);
+                rows.swap(i, j);
+            }
+        }
+
+        for (terms, range) in rows {
+            mb.add_linear_domain(terms, range, origin).unwrap();
+        }
+        mb.add_indicator(
+            v_off_col,
+            milp_core::problem::constraint::ActiveOn::One,
+            milp_core::problem::constraint::IndicatorMode::If,
+            vec![(excess_col, 1)],
+            milp_core::problem::scalar::LinearRange::le(0),
+            origin,
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(v_col, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        mb.build().unwrap()
+    }
+
+    #[test]
+    fn before_lp_gate_finds_cond_card_cover_feasibility_across_permutations() {
+        let mip_policy = policy::MipPolicy::default();
+        for &(items, groups, k_cap) in &[(60_usize, 25_usize, 2_usize), (100, 30, 3)] {
+            for perm_idx in [0_u64, 1, 2] {
+                let prob = build_cond_card_cover_level0_problem(items, groups, k_cap, perm_idx);
+                let mut pre_clk = clock::DetClock::new(
+                    clock::WorkerId::MAIN,
+                    mip_policy.execution.family_weights(),
+                );
+                let mut g_clk = clock::GlobalClock::new(mip_policy.execution.family_weights());
+                let (pre_out, _) = crate::search::restart::run_bounded_presolve(
+                    &prob,
+                    mip_policy.presolve,
+                    milp_core::space::Acceptance::Every,
+                    &mip_policy,
+                    (&mut g_clk, &mut pre_clk),
+                    None,
+                )
+                .expect("presolve ok");
+                let prob_arc = std::sync::Arc::new(prob);
+                let ctx = match pre_out {
+                    crate::presolve::record::Outcome::Reduced(red) => std::sync::Arc::new(
+                        crate::search::restart::build_level_ctx(
+                            std::sync::Arc::new(red.problem),
+                            prob_arc,
+                            red.postsolve,
+                            red.structure,
+                            0,
+                        )
+                        .expect("ctx"),
+                    ),
+                    crate::presolve::record::Outcome::Unchanged {
+                        postsolve,
+                        structure,
+                        ..
+                    } => std::sync::Arc::new(
+                        crate::search::restart::build_level_ctx(
+                            std::sync::Arc::clone(&prob_arc),
+                            prob_arc,
+                            *postsolve,
+                            *structure,
+                            0,
+                        )
+                        .expect("ctx"),
+                    ),
+                    other => panic!("unexpected presolve outcome: {other:?}"),
+                };
+
+                let gate_decision = super::before_lp::BeforeLpGate::decide(
+                    &mip_policy.search.before_lp_gate,
+                    &ctx.problems.kernel_model,
+                    false,
+                    1,
+                    None,
+                );
+                let gate_out = super::before_lp::BeforeLpGate::execute(
+                    super::before_lp::BeforeLpExecRequest {
+                        ctx: &ctx,
+                        mip_policy: &mip_policy,
+                        execution: &exec::Execution::Inline,
+                        decision: gate_decision,
+                        cancel: None,
+                    },
+                    &mut g_clk,
+                )
+                .expect("gate ok");
+                assert!(
+                    gate_out.best_candidate.is_some(),
+                    "BeforeLpGate (Inline) missed feasibility on ({items}x{groups}, K={k_cap}, perm={perm_idx})"
+                );
+
+                let pool_cfg =
+                    exec::ThreadPoolConfig::new(exec::WorkerCount::new(4).expect("4 workers"));
+                let pool = exec::ThreadPool::new(pool_cfg).expect("pool");
+                let pool_exec = exec::Execution::Pool {
+                    pool,
+                    workers: exec::WorkerCount::new(4).expect("4 workers"),
+                };
+                let mut g_clk_pool = clock::GlobalClock::new(mip_policy.execution.family_weights());
+                let gate_dec_pool = super::before_lp::BeforeLpGate::decide(
+                    &mip_policy.search.before_lp_gate,
+                    &ctx.problems.kernel_model,
+                    false,
+                    4,
+                    None,
+                );
+                let gate_out_pool = super::before_lp::BeforeLpGate::execute(
+                    super::before_lp::BeforeLpExecRequest {
+                        ctx: &ctx,
+                        mip_policy: &mip_policy,
+                        execution: &pool_exec,
+                        decision: gate_dec_pool,
+                        cancel: None,
+                    },
+                    &mut g_clk_pool,
+                )
+                .expect("pool gate ok");
+                assert!(
+                    gate_out_pool.best_candidate.is_some(),
+                    "BeforeLpGate (Pool 4w) missed feasibility on ({items}x{groups}, K={k_cap}, perm={perm_idx})"
+                );
+            }
+        }
     }
 }

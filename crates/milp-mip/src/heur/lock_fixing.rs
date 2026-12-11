@@ -98,6 +98,7 @@ struct OrderMetrics {
     row_deg: Vec<u64>,
     coupling_deg: Vec<u64>,
     slack_score: Vec<u64>,
+    span_score: Vec<u64>,
     pull: Vec<i128>,
     has_nonzero_int_cost: bool,
 }
@@ -215,9 +216,10 @@ pub fn run_lock_fixing(
 
     let mut prop = base_prop;
     let base_prop_mark = prop.mark();
+    let mut guard_tracker = GuardCoverTracker::build(km, clock);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let per_order_cap = nnz_u64.saturating_mul(4_096).clamp(2_097_152, 67_108_864);
+    let per_order_cap = nnz_u64.saturating_mul(2_048).clamp(1_048_576, 33_554_432);
 
     for cfg in ORDER_CONFIGS {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -227,13 +229,20 @@ pub fn run_lock_fixing(
             continue;
         }
 
-        let ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order);
+        let mut ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order);
         if ranked.is_empty() {
             continue;
+        }
+        let mut pos_of_col = vec![usize::MAX; ncols];
+        for (idx, &c) in ranked.iter().enumerate() {
+            if let Some(slot) = pos_of_col.get_mut(c) {
+                *slot = idx;
+            }
         }
 
         prop.rollback_to(base_prop_mark, &base_trail);
         let mut cur_trail = base_trail.clone();
+        guard_tracker.reset_and_sync(&cur_trail);
         let prop_budget_sub_ticks = per_order_cap.max(
             u64::try_from(ranked.len().clamp(512, 4_096))
                 .unwrap_or(512)
@@ -264,6 +273,28 @@ pub fn run_lock_fixing(
                     deepest_boxes = cur_trail.boxes().to_vec();
                 }
 
+                guard_tracker.sync_from_trail(&cur_trail);
+                let mut forced_enable_val: Option<i64> = None;
+                if let Some(&cur_c) = ranked.get(pos)
+                    && guard_tracker.is_hub(cur_c)
+                    && guard_tracker.uncovered_rows > 0
+                    && let Some((best_pos, enable_val)) =
+                        guard_tracker.pick_best_guard(&pos_of_col, pos, &cur_trail, km, o_clk)
+                {
+                    if best_pos != pos
+                        && let (Some(&c_a), Some(&c_b)) = (ranked.get(pos), ranked.get(best_pos))
+                    {
+                        ranked.swap(pos, best_pos);
+                        if let Some(pa) = pos_of_col.get_mut(c_a) {
+                            *pa = best_pos;
+                        }
+                        if let Some(pb) = pos_of_col.get_mut(c_b) {
+                            *pb = pos;
+                        }
+                    }
+                    forced_enable_val = Some(enable_val);
+                }
+
                 let Some(&col) = ranked.get(pos) else {
                     break;
                 };
@@ -287,8 +318,19 @@ pub fn run_lock_fixing(
                 let locks = st.locks.get(spec.id);
                 let obj_c = metrics.obj_coeffs.get(col).copied().unwrap_or(0);
                 let pull_v = metrics.pull.get(col).copied().unwrap_or(0);
-                let (side, val, extra_lit, can_complement) =
-                    choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref);
+                let (side, val, extra_lit, can_complement) = if let Some(ev) = forced_enable_val
+                    && obj_c == 0
+                    && verify::in_endpoint_box_i64(cbox.lower, cbox.upper, ev)
+                {
+                    let s = if ev == hi {
+                        domain::Side::Lower
+                    } else {
+                        domain::Side::Upper
+                    };
+                    (s, ev, None, true)
+                } else {
+                    choose_decision(&cbox, spec.id, obj_c, locks, pull_v, cfg.pref)
+                };
 
                 let trail_mark = cur_trail.mark();
                 let prop_mark = prop.mark();
@@ -486,6 +528,8 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
     let mut row_deg = vec![0_u64; ncols];
     let mut coupling_deg = vec![0_u64; ncols];
     let mut slack_score = vec![0_u64; ncols];
+    let mut direct_cover_wt = vec![0_u64; ncols];
+    let mut span_score = vec![0_u64; ncols];
     let mut pull = vec![0_i128; ncols];
 
     clock.record(
@@ -545,6 +589,11 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
             {
                 *pcell = pcell.saturating_add(dir.saturating_mul(i128::from(term.coeff)));
             }
+            if lo_r.is_some_and(|l| l > 0)
+                && let Some(dcell) = direct_cover_wt.get_mut(slot_idx)
+            {
+                *dcell = dcell.saturating_add(slack_wt);
+            }
         }
         if terms.len() == 2
             && let (Some(t0), Some(t1)) = (terms.first(), terms.get(1))
@@ -558,6 +607,24 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
             }
             if let Some(c1) = coupling_deg.get_mut(s1) {
                 *c1 = c1.saturating_add(d0.max(1));
+            }
+        }
+    }
+
+    for (r_slot, _) in km.linear_rows().iter().enumerate() {
+        let terms = km.linear_terms(r_slot);
+        if terms.len() == 2
+            && let (Some(t0), Some(t1)) = (terms.first(), terms.get(1))
+        {
+            let s0 = t0.column.slot();
+            let s1 = t1.column.slot();
+            let w0 = direct_cover_wt.get(s0).copied().unwrap_or(0);
+            let w1 = direct_cover_wt.get(s1).copied().unwrap_or(0);
+            if let Some(sp0) = span_score.get_mut(s0) {
+                *sp0 = sp0.saturating_add(w1);
+            }
+            if let Some(sp1) = span_score.get_mut(s1) {
+                *sp1 = sp1.saturating_add(w0);
             }
         }
     }
@@ -612,6 +679,7 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
         row_deg,
         coupling_deg,
         slack_score,
+        span_score,
         pull,
         has_nonzero_int_cost,
     }
@@ -620,6 +688,7 @@ fn compute_order_metrics(km: &model::Model, clock: &mut clock::DetClock) -> Orde
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RankKey {
     primary_inv: u64,
+    span_inv: u64,
     coupling_inv: u64,
     slack_inv: u64,
     row_deg_inv: u64,
@@ -650,6 +719,7 @@ fn rank_free_integers(
             let total_locks = u64::from(locks.down).saturating_add(u64::from(locks.up));
             let coupling = metrics.coupling_deg.get(c).copied().unwrap_or(0);
             let slack = metrics.slack_score.get(c).copied().unwrap_or(0);
+            let span = metrics.span_score.get(c).copied().unwrap_or(0);
             let rdeg = metrics.row_deg.get(c).copied().unwrap_or(0);
             let udeg = metrics.unweighted_deg.get(c).copied().unwrap_or(0);
             let pull_abs = metrics.pull.get(c).copied().unwrap_or(0).unsigned_abs();
@@ -673,6 +743,7 @@ fn rank_free_integers(
 
             RankKey {
                 primary_inv: u64::MAX.saturating_sub(primary),
+                span_inv: u64::MAX.saturating_sub(span),
                 coupling_inv: u64::MAX.saturating_sub(coupling),
                 slack_inv: u64::MAX.saturating_sub(slack),
                 row_deg_inv: u64::MAX.saturating_sub(rdeg),
@@ -819,6 +890,338 @@ fn try_push_and_propagate(
         propagation::PropagateOutcome::Conflict { .. } => PushOutcome::Conflict,
         propagation::PropagateOutcome::BudgetExpired { .. } => PushOutcome::BudgetExpired,
     }
+}
+
+struct GuardCoverTracker {
+    hub_enable_val: Vec<Option<i64>>,
+    hub_rows: Vec<Vec<usize>>,
+    hub_cols: Vec<usize>,
+    row_covered: Vec<usize>,
+    hub_active: Vec<bool>,
+    uncovered_rows: usize,
+    undo_log: Vec<(usize, usize)>,
+    hub_undo: Vec<(usize, usize)>,
+    base_entries_len: usize,
+    synced_entries: usize,
+}
+
+impl GuardCoverTracker {
+    fn build(km: &model::Model, clock: &mut clock::DetClock) -> Self {
+        let ncols = km.num_cols();
+        let cols = km.columns();
+        let mut degs = vec![0_usize; ncols];
+        for (c, spec) in cols.iter().enumerate() {
+            if let Some(d) = degs.get_mut(c) {
+                *d = km.col_linear_entries(spec.id).len();
+            }
+        }
+
+        let mut col_guard: Vec<Option<(i64, usize, i64)>> = vec![None; ncols];
+        let mut best_hub_deg = vec![0_usize; ncols];
+        let mut scan_ops = ncols;
+
+        for (r_slot, row) in km.linear_rows().iter().enumerate() {
+            let terms = km.linear_terms(r_slot);
+            if terms.len() != 2 {
+                continue;
+            }
+            scan_ops = scan_ops.saturating_add(2);
+            if let Some((x_col, x_en, u_col, u_en)) =
+                extract_binary_vub_guard(cols, terms, row.range, &degs)
+            {
+                let u_deg = degs.get(u_col).copied().unwrap_or(0);
+                if u_deg > best_hub_deg.get(x_col).copied().unwrap_or(0)
+                    && let Some(bd) = best_hub_deg.get_mut(x_col)
+                    && let Some(slot) = col_guard.get_mut(x_col)
+                {
+                    *bd = u_deg;
+                    *slot = Some((x_en, u_col, u_en));
+                }
+            }
+        }
+
+        let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
+        let mut hub_rows: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+        let mut num_tracked = 0_usize;
+
+        for (r_slot, row) in km.linear_rows().iter().enumerate() {
+            let (lo_r, _) = row.range.bounds();
+            if !lo_r.is_some_and(|l| l > 0) {
+                continue;
+            }
+            let terms = km.linear_terms(r_slot);
+            scan_ops = scan_ops.saturating_add(terms.len());
+            let mut tracked_idx: Option<usize> = None;
+            for term in terms {
+                let x_col = term.column.slot();
+                let Some((x_en, u_col, u_en)) = col_guard.get(x_col).copied().flatten() else {
+                    continue;
+                };
+                let pushes_up = (term.coeff > 0 && x_en == 1) || (term.coeff < 0 && x_en == 0);
+                if !pushes_up {
+                    continue;
+                }
+                let existing = hub_enable_val.get(u_col).copied().flatten();
+                if existing.is_some_and(|v| v != u_en) {
+                    continue;
+                }
+                if existing.is_none()
+                    && let Some(slot) = hub_enable_val.get_mut(u_col)
+                {
+                    *slot = Some(u_en);
+                }
+                let tr = *tracked_idx.get_or_insert_with(|| {
+                    let id = num_tracked;
+                    num_tracked = num_tracked.saturating_add(1);
+                    id
+                });
+                if let Some(list) = hub_rows.get_mut(u_col) {
+                    list.push(tr);
+                }
+            }
+        }
+
+        let mut hub_cols = Vec::new();
+        for (u, list) in hub_rows.iter_mut().enumerate() {
+            list.sort_unstable();
+            list.dedup();
+            if list.len() < 2 {
+                list.clear();
+                if let Some(ev) = hub_enable_val.get_mut(u) {
+                    *ev = None;
+                }
+            } else {
+                hub_cols.push(u);
+                scan_ops = scan_ops.saturating_add(list.len());
+            }
+        }
+
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(scan_ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+
+        Self {
+            hub_enable_val,
+            hub_rows,
+            hub_cols,
+            row_covered: vec![0; num_tracked],
+            hub_active: vec![false; ncols],
+            uncovered_rows: num_tracked,
+            undo_log: Vec::new(),
+            hub_undo: Vec::new(),
+            base_entries_len: 0,
+            synced_entries: 0,
+        }
+    }
+
+    fn is_hub(&self, col: usize) -> bool {
+        self.hub_enable_val.get(col).copied().flatten().is_some()
+    }
+
+    fn reset_and_sync(&mut self, base_trail: &trail::Trail) {
+        self.row_covered.fill(0);
+        self.hub_active.fill(false);
+        self.uncovered_rows = self.row_covered.len();
+        self.undo_log.clear();
+        self.hub_undo.clear();
+        self.base_entries_len = base_trail.entries().len();
+        self.synced_entries = self.base_entries_len;
+
+        for &u in &self.hub_cols {
+            let Some(ev) = self.hub_enable_val.get(u).copied().flatten() else {
+                continue;
+            };
+            let fixed_en = base_trail
+                .boxes()
+                .get(u)
+                .copied()
+                .and_then(trail::ColBox::fixed_value)
+                == Some(ev);
+            if fixed_en {
+                if let Some(ha) = self.hub_active.get_mut(u) {
+                    *ha = true;
+                }
+                if let Some(rows) = self.hub_rows.get(u) {
+                    for &tr in rows {
+                        if let Some(cnt) = self.row_covered.get_mut(tr) {
+                            if *cnt == 0 {
+                                self.uncovered_rows = self.uncovered_rows.saturating_sub(1);
+                            }
+                            *cnt = cnt.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_from_trail(&mut self, cur_trail: &trail::Trail) {
+        if self.hub_cols.is_empty() {
+            return;
+        }
+        let entries = cur_trail.entries();
+        if entries.len() < self.synced_entries {
+            let target = entries.len().max(self.base_entries_len);
+            while let Some(&(e_idx, tr)) = self.undo_log.last() {
+                if e_idx < target {
+                    break;
+                }
+                self.undo_log.pop();
+                if let Some(cnt) = self.row_covered.get_mut(tr) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.uncovered_rows = self.uncovered_rows.saturating_add(1);
+                    }
+                }
+            }
+            while let Some(&(e_idx, u)) = self.hub_undo.last() {
+                if e_idx < target {
+                    break;
+                }
+                self.hub_undo.pop();
+                if let Some(ha) = self.hub_active.get_mut(u) {
+                    *ha = false;
+                }
+            }
+            self.synced_entries = target;
+        }
+
+        for e_idx in self.synced_entries..entries.len() {
+            let Some(entry) = entries.get(e_idx) else {
+                continue;
+            };
+            let u = entry.column.slot();
+            let Some(ev) = self.hub_enable_val.get(u).copied().flatten() else {
+                continue;
+            };
+            if self.hub_active.get(u).copied().unwrap_or(false) {
+                continue;
+            }
+            let is_enabled =
+                cur_trail.box_of(entry.column).and_then(|b| b.fixed_value()) == Some(ev);
+            if is_enabled {
+                if let Some(ha) = self.hub_active.get_mut(u) {
+                    *ha = true;
+                }
+                self.hub_undo.push((e_idx, u));
+                if let Some(rows) = self.hub_rows.get(u) {
+                    for &tr in rows {
+                        if let Some(cnt) = self.row_covered.get_mut(tr) {
+                            if *cnt == 0 {
+                                self.uncovered_rows = self.uncovered_rows.saturating_sub(1);
+                            }
+                            *cnt = cnt.saturating_add(1);
+                            self.undo_log.push((e_idx, tr));
+                        }
+                    }
+                }
+            }
+        }
+        self.synced_entries = entries.len();
+    }
+
+    fn pick_best_guard(
+        &self,
+        pos_of_col: &[usize],
+        min_pos: usize,
+        cur_trail: &trail::Trail,
+        km: &model::Model,
+        clock: &mut clock::DetClock,
+    ) -> Option<(usize, i64)> {
+        if self.uncovered_rows == 0 || self.hub_cols.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, usize, i64)> = None;
+        let mut ops = 0_usize;
+
+        for &u in &self.hub_cols {
+            let Some(&u_pos) = pos_of_col.get(u) else {
+                continue;
+            };
+            if u_pos < min_pos {
+                continue;
+            }
+            let Some(ev) = self.hub_enable_val.get(u).copied().flatten() else {
+                continue;
+            };
+            let Some(spec) = km.columns().get(u) else {
+                continue;
+            };
+            let Some(cbox) = cur_trail.box_of(spec.id) else {
+                continue;
+            };
+            let (lo, hi) = verify::box_bounds_i64(&cbox);
+            if lo >= hi || !verify::in_endpoint_box_i64(cbox.lower, cbox.upper, ev) {
+                continue;
+            }
+            let rows = self.hub_rows.get(u).map_or(&[][..], Vec::as_slice);
+            ops = ops.saturating_add(rows.len());
+            let cov = rows
+                .iter()
+                .filter(|&&tr| self.row_covered.get(tr).copied().unwrap_or(1) == 0)
+                .count();
+            if cov > 0
+                && best.is_none_or(|(best_cov, best_pos, _)| {
+                    cov > best_cov || (cov == best_cov && u_pos < best_pos)
+                })
+            {
+                best = Some((cov, u_pos, ev));
+            }
+        }
+        clock.record(
+            clock::CounterFamily::Polish,
+            u64::try_from(ops.div_ceil(16).max(1)).unwrap_or(1),
+        );
+
+        best.map(|(_, pos, ev)| (pos, ev))
+    }
+}
+
+fn extract_binary_vub_guard(
+    cols: &[model::ColumnSpec],
+    terms: &[model::CsrTerm],
+    range: domain::Range,
+    degs: &[usize],
+) -> Option<(usize, i64, usize, i64)> {
+    let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
+        return None;
+    };
+    let c0 = t0.column.slot();
+    let c1 = t1.column.slot();
+    if c0 == c1
+        || !cols.get(c0).is_some_and(|s| s.binary)
+        || !cols.get(c1).is_some_and(|s| s.binary)
+    {
+        return None;
+    }
+    let (lo, hi) = range.bounds();
+    let in_range =
+        |v: i128| lo.is_none_or(|l| v >= i128::from(l)) && hi.is_none_or(|h| v <= i128::from(h));
+
+    let d0 = degs.get(c0).copied().unwrap_or(0);
+    let d1 = degs.get(c1).copied().unwrap_or(0);
+    let (x_col, ax, u_col, au) = if d1 > d0 {
+        (c0, i128::from(t0.coeff), c1, i128::from(t1.coeff))
+    } else if d0 > d1 {
+        (c1, i128::from(t1.coeff), c0, i128::from(t0.coeff))
+    } else {
+        return None;
+    };
+
+    for u_off in [0_i64, 1_i64] {
+        let u_on = 1 - u_off;
+        let off_v0 = in_range(au * i128::from(u_off));
+        let off_v1 = in_range(ax + au * i128::from(u_off));
+        let on_v0 = in_range(au * i128::from(u_on));
+        let on_v1 = in_range(ax + au * i128::from(u_on));
+        if on_v0 && on_v1 && off_v0 != off_v1 {
+            let x_enable = if off_v0 { 1 } else { 0 };
+            return Some((x_col, x_enable, u_col, u_on));
+        }
+    }
+
+    None
 }
 
 fn seed_vals_from_boxes(

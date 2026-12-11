@@ -462,6 +462,30 @@ impl RowMath {
         }
     }
 
+    /// Exact integer rounding of `numerator / denominator` for `side` under column `kind`.
+    ///
+    /// Integer columns apply tight inner rounding (`floor` for upper, `ceil` for lower);
+    /// continuous columns apply conservative outer rounding (`ceil` for upper, `floor` for lower)
+    /// so every feasible fractional assignment remains inside the integer domain box.
+    #[must_use]
+    pub fn round_implied_div(
+        numerator: i128,
+        denominator: i128,
+        kind: problem::column::Integrality,
+        side: domain::Side,
+    ) -> Option<i128> {
+        match (kind, side) {
+            (problem::column::Integrality::Integer, domain::Side::Upper)
+            | (problem::column::Integrality::Continuous, domain::Side::Lower) => {
+                Self::floor_div(numerator, denominator)
+            }
+            (problem::column::Integrality::Integer, domain::Side::Lower)
+            | (problem::column::Integrality::Continuous, domain::Side::Upper) => {
+                Self::ceil_div(numerator, denominator)
+            }
+        }
+    }
+
     /// Derives exact implied column bounds over a row given its current `span`.
     pub fn collect_implied_bounds(
         terms: &[(u32, i64)],
@@ -489,7 +513,6 @@ impl RowMath {
                 continue;
             }
             let coeff = i128::from(a);
-            let is_int = matches!(kind, problem::column::Integrality::Integer);
 
             // Upper side constraint a^T x <= U:
             if let Some(u) = upper {
@@ -506,10 +529,10 @@ impl RowMath {
                         diff
                     };
                     if let Some(rem) = u.checked_sub(min_rest)
-                        && let Some(raw_ub) = Self::floor_div(rem, coeff)
                         && let Some(clamped) = clamp_implied_endpoint(
-                            raw_ub,
-                            is_int,
+                            rem,
+                            coeff,
+                            kind,
                             domain::Side::Upper,
                             bounds,
                             open,
@@ -536,10 +559,10 @@ impl RowMath {
                         diff
                     };
                     if let Some(rem) = u.checked_sub(min_rest)
-                        && let Some(raw_lb) = Self::ceil_div(rem, coeff)
                         && let Some(clamped) = clamp_implied_endpoint(
-                            raw_lb,
-                            is_int,
+                            rem,
+                            coeff,
+                            kind,
                             domain::Side::Lower,
                             bounds,
                             open,
@@ -569,10 +592,10 @@ impl RowMath {
                         diff
                     };
                     if let Some(rem) = l.checked_sub(max_rest)
-                        && let Some(raw_lb) = Self::ceil_div(rem, coeff)
                         && let Some(clamped) = clamp_implied_endpoint(
-                            raw_lb,
-                            is_int,
+                            rem,
+                            coeff,
+                            kind,
                             domain::Side::Lower,
                             bounds,
                             open,
@@ -598,10 +621,10 @@ impl RowMath {
                         diff
                     };
                     if let Some(rem) = l.checked_sub(max_rest)
-                        && let Some(raw_ub) = Self::floor_div(rem, coeff)
                         && let Some(clamped) = clamp_implied_endpoint(
-                            raw_ub,
-                            is_int,
+                            rem,
+                            coeff,
+                            kind,
                             domain::Side::Upper,
                             bounds,
                             open,
@@ -722,38 +745,21 @@ impl RowMath {
 }
 
 fn clamp_implied_endpoint(
-    raw: i128,
-    is_int: bool,
+    rem: i128,
+    coeff: i128,
+    kind: problem::column::Integrality,
     side: domain::Side,
     cur: domain::Bounds,
     open: Open,
 ) -> Option<i64> {
-    if !is_int {
-        // Fractional continuous bound propagation using exact integers requires integrality or exactness.
-        // Integer floor/ceil derived above IS valid when row activity bound is integral AND continuous:
-        // Wait: floor_div is ONLY sound upper bound when RHS / coeff for continuous if integer OR exact floor?
-        // Continuous `2x <= 5` allows `x = 2.5`; integer `floor_div(5, 2) = 2` is TOO TIGHT for continuous!
-        return None;
-    }
+    let raw = RowMath::round_implied_div(rem, coeff, kind, side)?;
     let val = i64::try_from(raw).ok()?;
     if !domain::Bounds::admits(i128::from(val)) {
         return None;
     }
     match side {
-        domain::Side::Lower => {
-            if open.lower_open || val > cur.lower() {
-                Some(val)
-            } else {
-                None
-            }
-        }
-        domain::Side::Upper => {
-            if open.upper_open || val < cur.upper() {
-                Some(val)
-            } else {
-                None
-            }
-        }
+        domain::Side::Lower => (open.lower_open || val > cur.lower()).then_some(val),
+        domain::Side::Upper => (open.upper_open || val < cur.upper()).then_some(val),
     }
 }
 
@@ -762,4 +768,144 @@ fn clamp_implied_endpoint(
 pub fn side_fits(value: i128) -> bool {
     i64::try_from(value)
         .is_ok_and(|side| side.unsigned_abs() <= domain::Bounds::LIMIT.unsigned_abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::{domain, problem};
+
+    use crate::presolve::math;
+
+    #[test]
+    fn outer_vs_inner_rounding_respects_integrality_and_sign() {
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                5,
+                2,
+                problem::column::Integrality::Integer,
+                domain::Side::Upper
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                5,
+                2,
+                problem::column::Integrality::Continuous,
+                domain::Side::Upper
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                5,
+                2,
+                problem::column::Integrality::Integer,
+                domain::Side::Lower
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                5,
+                2,
+                problem::column::Integrality::Continuous,
+                domain::Side::Lower
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                -3,
+                -2,
+                problem::column::Integrality::Continuous,
+                domain::Side::Lower
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            math::RowMath::round_implied_div(
+                -3,
+                -2,
+                problem::column::Integrality::Continuous,
+                domain::Side::Upper
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn collect_implied_bounds_tightens_continuous_outer_and_binary_vub() {
+        let boxes = vec![
+            domain::Bounds::new(0, 100).unwrap(),
+            domain::Bounds::new(0, 10).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+        ];
+        let opens = vec![math::Open::default(); 3];
+        let kinds = vec![
+            problem::column::Integrality::Continuous,
+            problem::column::Integrality::Integer,
+            problem::column::Integrality::Integer,
+        ];
+        let cols = math::ColumnDomains {
+            boxes: &boxes,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        let mut out = Vec::new();
+
+        // 2*x0 + x1 >= 3 with x1 <= 1 => 2*x0 >= 2 (if x1=1) -> x0 >= 1;
+        // 2*x0 <= 3 (if x1=0 and upper=3) -> x0 <= ceil(3/2) = 2 (preserves x0 = 1.5).
+        let terms_a = vec![(0_u32, 2_i64), (1_u32, 1_i64)];
+        let boxes_tight_x1 = vec![
+            domain::Bounds::new(0, 100).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+        ];
+        let cols_a = math::ColumnDomains {
+            boxes: &boxes_tight_x1,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        let span_a = math::Span::over(&terms_a, &boxes_tight_x1, &opens).unwrap();
+        math::RowMath::collect_implied_bounds(&terms_a, Some(3), Some(3), span_a, cols_a, &mut out);
+        assert!(out.contains(&math::ImpliedBound {
+            col: 0,
+            side: domain::Side::Lower,
+            value: 1,
+        }));
+        assert!(out.contains(&math::ImpliedBound {
+            col: 0,
+            side: domain::Side::Upper,
+            value: 2,
+        }));
+
+        // Once continuous x0 has lower >= 1, VUB row `x0 - 3049*y <= 0` forces y >= 1.
+        let boxes_vub = vec![
+            domain::Bounds::new(1, 100).unwrap(),
+            domain::Bounds::new(0, 10).unwrap(),
+            domain::Bounds::new(0, 1).unwrap(),
+        ];
+        let cols_vub = math::ColumnDomains {
+            boxes: &boxes_vub,
+            opens: &opens,
+            kinds: &kinds,
+        };
+        let vub_terms = vec![(0_u32, 1_i64), (2_u32, -3049_i64)];
+        let span_vub = math::Span::over(&vub_terms, &boxes_vub, &opens).unwrap();
+        math::RowMath::collect_implied_bounds(
+            &vub_terms,
+            None,
+            Some(0),
+            span_vub,
+            cols_vub,
+            &mut out,
+        );
+        assert!(out.contains(&math::ImpliedBound {
+            col: 2,
+            side: domain::Side::Lower,
+            value: 1,
+        }));
+        let _ = cols;
+    }
 }

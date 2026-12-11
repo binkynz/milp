@@ -249,33 +249,40 @@ fn select_due_tree_slot(
         (Some(_), None) => (heur::GapStatus::Wide, false),
     };
 
-    let tree_heur_sub = metrics
-        .phase_sub_ticks(metrics::Phase::TreeHeuristics)
-        .saturating_add(metrics.phase_sub_ticks(metrics::Phase::SubMip));
-    let lp_ref = metrics
-        .phase_sub_ticks(metrics::Phase::NodeLp)
-        .saturating_add(metrics.phase_sub_ticks(metrics::Phase::RootLp))
-        .max(clock::DetClock::work_units_to_sub_ticks(65_536));
-    let max_tree_heur = match gap {
+    let tree_heur_sub = metrics.phase_sub_ticks(metrics::Phase::TreeHeuristics);
+    let sub_mip_sub = metrics.phase_sub_ticks(metrics::Phase::SubMip);
+    let node_lp_sub = metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let root_lp_sub = metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let lp_ref = node_lp_sub.saturating_add(
+        root_lp_sub.min(node_lp_sub.max(clock::DetClock::work_units_to_sub_ticks(16_384))),
+    );
+    let (max_std_heur, max_lns_heur) = match gap {
         heur::GapStatus::ClosedOrOverSatisfied => return None,
-        heur::GapStatus::NoIncumbent => {
-            (lp_ref / 2).saturating_add(clock::DetClock::work_units_to_sub_ticks(131_072))
-        }
-        heur::GapStatus::Wide => {
-            (lp_ref / 4).saturating_add(clock::DetClock::work_units_to_sub_ticks(65_536))
-        }
-        heur::GapStatus::Nominal if tight_gap => {
-            (lp_ref / 16).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384))
-        }
-        heur::GapStatus::Nominal => {
-            (lp_ref / 8).saturating_add(clock::DetClock::work_units_to_sub_ticks(32_768))
-        }
+        heur::GapStatus::NoIncumbent => (
+            (lp_ref / 5).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384)),
+            (lp_ref / 6).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384)),
+        ),
+        heur::GapStatus::Wide => (
+            (lp_ref / 8).saturating_add(clock::DetClock::work_units_to_sub_ticks(8_192)),
+            (lp_ref / 8).saturating_add(clock::DetClock::work_units_to_sub_ticks(8_192)),
+        ),
+        heur::GapStatus::Nominal if tight_gap => (
+            (lp_ref / 16).saturating_add(clock::DetClock::work_units_to_sub_ticks(4_096)),
+            (lp_ref / 16).saturating_add(clock::DetClock::work_units_to_sub_ticks(4_096)),
+        ),
+        heur::GapStatus::Nominal => (
+            (lp_ref / 12).saturating_add(clock::DetClock::work_units_to_sub_ticks(8_192)),
+            (lp_ref / 10).saturating_add(clock::DetClock::work_units_to_sub_ticks(8_192)),
+        ),
     };
-    if tree_heur_sub > max_tree_heur {
+    let allow_std = tree_heur_sub <= max_std_heur;
+    let allow_lns = sub_mip_sub <= max_lns_heur;
+    if !allow_std && !allow_lns {
         return None;
     }
 
-    let ring = if best_incumbent.is_some() {
+    let has_incumbent = best_incumbent.is_some();
+    let ring = if has_incumbent {
         INC_RULES
     } else {
         NO_INC_RULES
@@ -286,17 +293,27 @@ fn select_due_tree_slot(
             continue;
         };
         let slot = rule.slot();
+        let lns_class = h_ledger::slot_lns_class(slot);
+        let phase_allowed = match lns_class {
+            heur::LnsClass::Lns => allow_lns,
+            heur::LnsClass::Standard => allow_std,
+        };
+        if !phase_allowed
+            || !ledger.is_tree_slot_due(slot, node_lp_sub, has_incumbent, &heur_pol.ledger)
+        {
+            continue;
+        }
         let allowance = ledger.compute_allowance(
             heur::AllowanceRequest {
                 slot,
                 stage: heur::ExecutionStage::Tree,
                 gap,
                 total_node_work_sub_ticks: metrics.total_phase_sub_ticks(),
-                cumulative_lp_work_sub_ticks: metrics.phase_sub_ticks(metrics::Phase::NodeLp),
+                cumulative_lp_work_sub_ticks: node_lp_sub,
                 tree_nodes_explored: metrics.nodes_processed(),
                 integer_density_per_mille: policy::PerMille::default(),
                 dual_stagnated: heur::DualStagnationState::Nominal,
-                lns_class: h_ledger::slot_lns_class(slot),
+                lns_class,
             },
             heur_pol,
         );
@@ -306,4 +323,123 @@ fn select_due_tree_slot(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+    use milp_core::space::node as space_node;
+    use milp_exact::number;
+
+    use crate::branch::store;
+    use crate::heur;
+    use crate::heur::ledger as h_ledger;
+    use crate::kernel::metrics;
+    use crate::policy;
+    use crate::search;
+
+    #[test]
+    fn plan_epoch_gates_tree_heuristics_by_lp_interval_and_decouples_submip() {
+        let mip_policy = policy::MipPolicy::default();
+        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+        let mut paused = Vec::new();
+        let mut ledger = heur::HeuristicLedger::new();
+        let mut m = metrics::Metrics::new();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+
+        // With 0 NodeLp work, no tree heuristic is due even on epoch > 0.
+        let plan_zero = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 1,
+            num_workers: 1,
+            frontier: &mut frontier,
+            paused_tasks: &mut paused,
+            best_incumbent: None,
+            best_dual_bound: None,
+            search_metrics: &m,
+            heur_ledger: &ledger,
+            mip_policy: &mip_policy,
+        });
+        assert!(
+            plan_zero
+                .assignments
+                .first()
+                .expect("worker assignment")
+                .tree_heur
+                .is_none()
+        );
+
+        // Saturate TreeHeuristics while leaving SubMip below cap and advancing NodeLp past Rins gate.
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        m.record_phase(metrics::Phase::NodeLp, wu(16_384));
+        m.record_phase(metrics::Phase::TreeHeuristics, wu(100_000));
+        let inc = search::IncumbentRecord {
+            point: heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::from(200_i128),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            found_at_node: 0,
+            found_work_sub_ticks: 0,
+            rank_objectives: Vec::new(),
+        };
+        let lb = number::Rational::from(100_i128);
+        let plan_lns = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 2,
+            num_workers: 1,
+            frontier: &mut frontier,
+            paused_tasks: &mut paused,
+            best_incumbent: Some(&inc),
+            best_dual_bound: Some(&lb),
+            search_metrics: &m,
+            heur_ledger: &ledger,
+            mip_policy: &mip_policy,
+        });
+        let picked = plan_lns
+            .assignments
+            .first()
+            .expect("worker assignment")
+            .tree_heur
+            .expect("SubMip slot must not be starved by TreeHeuristics");
+        assert_eq!(h_ledger::slot_lns_class(picked), heur::LnsClass::Lns);
+
+        // Once all LNS slots in INC_RULES miss at 16,384 WU, they enter cooldown and are skipped
+        // until NodeLp advances by their 2x cooldown (65,536 WU -> 81,920 WU).
+        for rule in [
+            h_ledger::RuleFamily::Rins,
+            h_ledger::RuleFamily::Crossover,
+            h_ledger::RuleFamily::Dins,
+            h_ledger::RuleFamily::LocalBranching,
+        ] {
+            let s = rule.slot();
+            ledger.record(heur::LedgerDelta::new(
+                s,
+                wu(512),
+                heur::SlotOutcome::NoSolution,
+                0,
+            ));
+            ledger.record_tree_lp_checkpoint(s, wu(16_384));
+        }
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        let plan_cooled = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 3,
+            num_workers: 1,
+            frontier: &mut frontier,
+            paused_tasks: &mut paused,
+            best_incumbent: Some(&inc),
+            best_dual_bound: Some(&lb),
+            search_metrics: &m,
+            heur_ledger: &ledger,
+            mip_policy: &mip_policy,
+        });
+        assert!(
+            plan_cooled
+                .assignments
+                .first()
+                .expect("worker assignment")
+                .tree_heur
+                .is_none()
+        );
+    }
 }

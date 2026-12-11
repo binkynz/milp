@@ -161,7 +161,7 @@ pub(crate) fn run_rens_with_context(
 
     let mut fixed = Vec::new();
     let mut tightened_bounds = Vec::new();
-    let mut free_ints = count_unfixed_integers(km, &trial_trail);
+    let mut unfixed_tracker = UnfixedIntTracker::new(km, &trial_trail);
     let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
         .unwrap_or(0)
         .min(MAX_SOFT_FIXING_RATIO_PER_MILLE);
@@ -185,18 +185,20 @@ pub(crate) fn run_rens_with_context(
         if prop_ctx.clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             return Ok(submip::SubMipOutcome::default());
         }
-        if free_ints <= 1 {
+        if unfixed_tracker.free_ints() <= 1 {
             break;
         }
+        let prev_entries = prop_ctx.trial_trail.entries().len();
         if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, val) {
             if committed {
                 fixed.push((col_id, val));
             }
-            free_ints = count_unfixed_integers(km, prop_ctx.trial_trail);
+            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
         }
     }
+    let hard_fixed_len = fixed.len();
 
-    if free_ints > 1 && fixed.len() < target && *prop_ctx.prop_active {
+    if unfixed_tracker.free_ints() > 1 && fixed.len() < target && *prop_ctx.prop_active {
         frac_cands.sort_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then_with(|| b.1.cmp(&a.1))
@@ -205,18 +207,19 @@ pub(crate) fn run_rens_with_context(
         for &(diff, _, col_id, rounded_val, _, _) in &frac_cands {
             if diff > MAX_COMPATIBLE_ROUND_DIFF
                 || fixed.len() >= target
-                || free_ints <= 1
+                || unfixed_tracker.free_ints() <= 1
                 || !*prop_ctx.prop_active
                 || prop_ctx.clock.is_frame_expired()
                 || clock::CancelToken::any_cancelled(cancel)
             {
                 break;
             }
+            let prev_entries = prop_ctx.trial_trail.entries().len();
             if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, rounded_val) {
                 if committed {
                     fixed.push((col_id, rounded_val));
                 }
-                free_ints = count_unfixed_integers(km, prop_ctx.trial_trail);
+                unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
             }
         }
     }
@@ -231,7 +234,7 @@ pub(crate) fn run_rens_with_context(
         if cbox.fixed_value().is_some() {
             continue;
         }
-        if fl == ce && free_ints <= 1 {
+        if fl == ce && unfixed_tracker.free_ints() <= 1 {
             continue;
         }
         let tighten_lo = cbox.lower.finite().is_none_or(|lo| fl > lo);
@@ -239,6 +242,7 @@ pub(crate) fn run_rens_with_context(
         if !tighten_lo && !tighten_hi {
             continue;
         }
+        let prev_entries = prop_ctx.trial_trail.entries().len();
         if try_commit_interval(&mut prop_ctx, col_id, fl, ce, tighten_lo, tighten_hi) {
             if tighten_lo {
                 tightened_bounds.push((col_id, domain::Side::Lower, fl));
@@ -246,11 +250,11 @@ pub(crate) fn run_rens_with_context(
             if tighten_hi {
                 tightened_bounds.push((col_id, domain::Side::Upper, ce));
             }
-            free_ints = count_unfixed_integers(km, prop_ctx.trial_trail);
+            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
         }
     }
 
-    if free_ints == 0 {
+    if unfixed_tracker.free_ints() == 0 {
         let vals: Vec<i64> = km
             .columns()
             .iter()
@@ -272,6 +276,7 @@ pub(crate) fn run_rens_with_context(
         return Ok(submip::SubMipOutcome {
             candidate: cand,
             lp_solves: 0,
+            presolve_infeasible: false,
         });
     }
 
@@ -279,7 +284,7 @@ pub(crate) fn run_rens_with_context(
         return Ok(submip::SubMipOutcome::default());
     }
 
-    let spec = submip::SubMipSpec {
+    let mut spec = submip::SubMipSpec {
         fixed_integers: fixed,
         tightened_bounds,
         extra_rows: Vec::new(),
@@ -289,7 +294,7 @@ pub(crate) fn run_rens_with_context(
         slot: ledger::RuleFamily::Rens.slot(),
     };
 
-    submip::run_submip_detailed(
+    let out = submip::run_submip_detailed(
         km,
         &spec,
         ctx.warm_basis,
@@ -297,7 +302,36 @@ pub(crate) fn run_rens_with_context(
         lp_policy,
         cancel,
         clock,
-    )
+    )?;
+
+    if out.candidate.is_none()
+        && out.presolve_infeasible
+        && !clock.is_frame_expired()
+        && !clock::CancelToken::any_cancelled(cancel)
+    {
+        let relaxed = if spec.fixed_integers.len() > hard_fixed_len {
+            spec.fixed_integers.truncate(hard_fixed_len);
+            !spec.fixed_integers.is_empty() || !spec.tightened_bounds.is_empty()
+        } else if spec.fixed_integers.len() > 1 {
+            spec.fixed_integers.truncate(spec.fixed_integers.len() / 2);
+            true
+        } else {
+            false
+        };
+        if relaxed {
+            return submip::run_submip_detailed(
+                km,
+                &spec,
+                ctx.warm_basis,
+                heur_policy,
+                lp_policy,
+                cancel,
+                clock,
+            );
+        }
+    }
+
+    Ok(out)
 }
 
 /// Runs Relaxation-Induced Neighborhood Search (`RINS`), incrementally propagating
@@ -424,7 +458,7 @@ pub(crate) fn run_rins_with_context(
     };
 
     let mut fixed = Vec::new();
-    let mut free_ints = count_unfixed_integers(km, &trial_trail);
+    let mut unfixed_tracker = UnfixedIntTracker::new(km, &trial_trail);
     let target_pm = usize::try_from(heur_policy.submip.min_fixing_ratio_per_mille.get())
         .unwrap_or(0)
         .min(MAX_SOFT_FIXING_RATIO_PER_MILLE);
@@ -447,39 +481,41 @@ pub(crate) fn run_rins_with_context(
         if prop_ctx.clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             return Ok(submip::SubMipOutcome::default());
         }
-        if free_ints <= 1 {
+        if unfixed_tracker.free_ints() <= 1 {
             break;
         }
+        let prev_entries = prop_ctx.trial_trail.entries().len();
         if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, inc_val) {
             if committed {
                 fixed.push((col_id, inc_val));
             }
-            free_ints = count_unfixed_integers(km, prop_ctx.trial_trail);
+            unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
         }
     }
 
-    if free_ints > 1 && fixed.len() < target && *prop_ctx.prop_active {
+    if unfixed_tracker.free_ints() > 1 && fixed.len() < target && *prop_ctx.prop_active {
         soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (diff, col_id, inc_val) in soft_pool {
             if diff > MAX_COMPATIBLE_ROUND_DIFF
                 || fixed.len() >= target
-                || free_ints <= 1
+                || unfixed_tracker.free_ints() <= 1
                 || !*prop_ctx.prop_active
                 || prop_ctx.clock.is_frame_expired()
                 || clock::CancelToken::any_cancelled(cancel)
             {
                 break;
             }
+            let prev_entries = prop_ctx.trial_trail.entries().len();
             if let Some(committed) = try_commit_fixing(&mut prop_ctx, col_id, inc_val) {
                 if committed {
                     fixed.push((col_id, inc_val));
                 }
-                free_ints = count_unfixed_integers(km, prop_ctx.trial_trail);
+                unfixed_tracker.advance(km, prop_ctx.trial_trail, prev_entries);
             }
         }
     }
 
-    if fixed.is_empty() || free_ints <= 1 {
+    if fixed.is_empty() || unfixed_tracker.free_ints() <= 1 {
         return Ok(submip::SubMipOutcome::default());
     }
 
@@ -908,16 +944,60 @@ struct TrialPropCtx<'a> {
     clock: &'a mut clock::DetClock,
 }
 
-fn count_unfixed_integers(km: &model::Model, trail_state: &trail::Trail) -> usize {
-    km.columns()
-        .iter()
-        .filter(|spec| {
-            spec.integrality == problem::column::Integrality::Integer
+struct UnfixedIntTracker {
+    fixed_flags: Vec<bool>,
+    free_ints: usize,
+}
+
+impl UnfixedIntTracker {
+    fn new(km: &model::Model, trail_state: &trail::Trail) -> Self {
+        let mut fixed_flags = vec![true; km.num_cols()];
+        let mut free_ints = 0_usize;
+        for (slot, spec) in km.columns().iter().enumerate() {
+            if spec.integrality == problem::column::Integrality::Integer
                 && trail_state
                     .box_of(spec.id)
                     .is_some_and(|b| b.fixed_value().is_none())
-        })
-        .count()
+            {
+                if let Some(flag) = fixed_flags.get_mut(slot) {
+                    *flag = false;
+                }
+                free_ints = free_ints.saturating_add(1);
+            }
+        }
+
+        Self {
+            fixed_flags,
+            free_ints,
+        }
+    }
+
+    const fn free_ints(&self) -> usize {
+        self.free_ints
+    }
+
+    fn advance(&mut self, km: &model::Model, trail_state: &trail::Trail, prev_entries: usize) {
+        let entries = trail_state.entries();
+        let start = prev_entries.min(entries.len());
+        for entry in entries.get(start..).unwrap_or(&[]) {
+            let slot = entry.column.slot();
+            if self.fixed_flags.get(slot).copied().unwrap_or(true) {
+                continue;
+            }
+            if km
+                .columns()
+                .get(slot)
+                .is_some_and(|s| s.integrality == problem::column::Integrality::Integer)
+                && trail_state
+                    .box_of(entry.column)
+                    .is_some_and(|b| b.fixed_value().is_some())
+                && let Some(flag) = self.fixed_flags.get_mut(slot)
+            {
+                *flag = true;
+                self.free_ints = self.free_ints.saturating_sub(1);
+            }
+        }
+    }
 }
 
 fn try_commit_fixing(
@@ -950,17 +1030,13 @@ fn try_commit_fixing(
     }
 
     if !*ctx.prop_active {
-        ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
-        return None;
+        return Some(true);
     }
 
     let rem = ctx.prop_budget.saturating_sub(*ctx.prop_spent);
     if rem == 0 {
         *ctx.prop_active = false;
-        ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
-        return None;
+        return Some(true);
     }
 
     let mut pframe = ctx.clock.push_frame_sub_ticks(rem);
@@ -984,7 +1060,19 @@ fn try_commit_fixing(
             *ctx.prop_active = false;
             ctx.trial_trail.rollback_to(trail_mark);
             ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
-            None
+            if ctx
+                .trial_trail
+                .push_decision(trail::Literal::lower(col_id, val))
+                == Ok(trail::TightenOutcome::Conflict)
+                || ctx.trial_trail.propagate(
+                    trail::Literal::upper(col_id, val),
+                    trail::TrailReason::Decision,
+                ) == Ok(trail::TightenOutcome::Conflict)
+            {
+                ctx.trial_trail.rollback_to(trail_mark);
+                return None;
+            }
+            Some(true)
         }
     }
 }
@@ -1121,11 +1209,7 @@ fn build_strict_cutoff_rows(
 
     let eps = if level0.grid.is_some() { 1.0 } else { 1e-4 };
     let cutoff_i64 = if let Some(int_v) = shifted_obj.as_i128() {
-        let step = if level0.grid.is_some() {
-            1_i128
-        } else {
-            0_i128
-        };
+        let step = 1_i128;
         let Ok(c) = i64::try_from(int_v.saturating_sub(step)) else {
             return Vec::new();
         };
@@ -1313,5 +1397,149 @@ mod tests {
                 "RINS must propagate incrementally and improve n={n}"
             );
         }
+    }
+
+    #[test]
+    fn strict_cutoff_rows_step_one_even_when_objective_grid_is_none() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let cont = b.add_continuous(0_i64, 5_i64).expect("cont");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        // Include continuous variable in objective so problem builder leaves `level0.grid == None`,
+        // while all level coefficients and offset are still exact integers.
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 3_i64), (x1, 5_i64), (cont, 2_i64)],
+            4_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        assert!(km.levels().first().is_some_and(|l| l.grid.is_none()));
+
+        // Incumbent [0, 1, 0] has objective 4 + 5 = 9 (shifted = 5).
+        // Strict cutoff row must enforce 3*x0 + 5*x1 + 2*cont <= 4 (step = 1).
+        let inc_obj = number::Rational::from(9_i64);
+        let rows = super::build_strict_cutoff_rows(&km, &inc_obj);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.first().map(|r| r.range),
+            Some(milp_core::domain::Range::AtMost(4))
+        );
+    }
+
+    #[test]
+    fn try_commit_fixing_continues_without_propagation_when_budget_expired() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let km_arc = std::sync::Arc::new(km.clone());
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+        let mut prop = crate::kernel::propagation::Propagation::new(km_arc);
+        let mut trial_trail = crate::kernel::trail::Trail::from_model(&km);
+        let mut prop_active = false;
+        let mut prop_spent = 0_u64;
+        let mut ctx = super::TrialPropCtx {
+            trial_trail: &mut trial_trail,
+            prop: &mut prop,
+            st: &st,
+            level_id: problem::objective::LevelId::new(0),
+            prop_active: &mut prop_active,
+            prop_budget: 0,
+            prop_spent: &mut prop_spent,
+            clock: &mut clk,
+        };
+
+        let committed = super::try_commit_fixing(&mut ctx, x0, 1);
+        assert_eq!(committed, Some(true));
+        assert_eq!(
+            ctx.trial_trail.box_of(x0).and_then(|bx| bx.fixed_value()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn rens_relaxes_and_retries_when_soft_fixings_cause_presolve_infeasibility() {
+        // Construct a coupled 6-variable model where LP relaxation has two integral variables
+        // (x4=0, x5=0) and four variables at 0.8 (diff = 0.2 <= 0.25). Coupled parity/implication
+        // constraints make soft-fixing x0=1, x1=1 infeasible only after presolve, while dropping
+        // the soft fixings yields a feasible sub-MIP!
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        let x3 = b.add_binary().expect("x3");
+        let y = b.add_integer(0, 10).expect("y");
+        // x0 + x1 <= 1 via 2-step link: y >= 2*x0 + 2*x1, y <= 2 + 10*x2, x2 == 0 -> x0 + x1 <= 1
+        // Yet individual propagation before presolve doesn't tighten x1 when x0=1 if we use y + x3!
+        b.add_linear(
+            [(y, 1_i64), (x0, -3_i64), (x1, -3_i64)],
+            problem::scalar::LinearRange::ge(0_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("lb");
+        b.add_linear(
+            [(y, 1_i64), (x2, -10_i64)],
+            problem::scalar::LinearRange::le(3_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(1)),
+        )
+        .expect("ub");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64), (x3, 1_i64)],
+            problem::scalar::LinearRange::ge(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(2)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [
+                (x0, 1_i64),
+                (x1, 2_i64),
+                (x2, 10_i64),
+                (x3, 3_i64),
+                (y, 1_i64),
+            ],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut heur_pol = policy::HeurPolicy::default();
+        heur_pol.submip.min_fixing_ratio_per_mille = policy::PerMille::const_clamped(250);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        // x2 = 0.0 (integral), x0 = 0.8, x1 = 0.8, x3 = 0.2, y = 2.0 (integral)
+        let rel = space::Relaxed::new(vec![0.8, 0.8, 0.0, 0.2, 2.0]);
+        let res = super::run_rens(&km, &rel, &heur_pol, &lp_pol, None, &mut clk).expect("rens ok");
+        assert!(res.is_some());
     }
 }

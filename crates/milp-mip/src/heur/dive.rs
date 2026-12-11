@@ -11,6 +11,7 @@
 //! Diploma thesis, TU Berlin, and Hendel (2022), *Adaptive Large Neighborhood
 //! Search for Mixed Integer Programming*, Mathematical Programming Computation.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use milp_core::{clock, domain, problem, space};
@@ -18,7 +19,7 @@ use milp_core::{clock, domain, problem, space};
 use crate::heur::{interval_sweep, ledger, row_eval, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
-use crate::{heur, policy};
+use crate::{branch, heur, policy};
 
 /// Tuning parameters controlling [`run_dive`] depth, backtracks, and tail repair.
 #[non_exhaustive]
@@ -26,7 +27,8 @@ use crate::{heur, policy};
 pub struct DiveConfig {
     /// Maximum backtracking flips allowed per dive arm invocation.
     pub max_backtracks: usize,
-    /// Step size dividing `col_count` into multi-fix dive rounds when huge.
+    /// Optional explicit cap on variables fixed per dive round (`0` scales linearly
+    /// with unfixed fractional count).
     pub fix_batch_cap: usize,
 }
 
@@ -34,8 +36,46 @@ impl Default for DiveConfig {
     fn default() -> Self {
         Self {
             max_backtracks: 3,
-            fix_batch_cap: 1,
+            fix_batch_cap: 0,
         }
+    }
+}
+
+/// Optional root LP reference and pseudocost snapshot passed to [`run_dive_with_hints`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiveHints<'a> {
+    /// Optional root LP relaxation coordinates used to orient `DiveArm::Linesearch`.
+    pub root_point: Option<&'a [f64]>,
+    /// Optional shared branching pseudocost table snapshot seeding initial dive pseudocosts.
+    pub pseudocosts: Option<&'a branch::PseudocostTable>,
+}
+
+impl<'a> DiveHints<'a> {
+    /// Creates empty dive hints.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            root_point: None,
+            pseudocosts: None,
+        }
+    }
+
+    /// Attaches a root LP reference vector for `DiveArm::Linesearch`.
+    #[must_use]
+    pub const fn with_root_point(mut self, root_point: Option<&'a [f64]>) -> Self {
+        self.root_point = root_point;
+        self
+    }
+
+    /// Attaches a [`branch::PseudocostTable`] snapshot for initial dive pseudocosts.
+    #[must_use]
+    pub const fn with_pseudocosts(
+        mut self,
+        pseudocosts: Option<&'a branch::PseudocostTable>,
+    ) -> Self {
+        self.pseudocosts = pseudocosts;
+        self
     }
 }
 
@@ -67,6 +107,20 @@ pub fn run_dive(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
     req: DiveRequest<'_>,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    run_dive_with_hints(km, st_opt, req, DiveHints::default(), cancel, clock)
+}
+
+/// Runs a single LP-guided dive under `req.arm` with optional `root_point` and
+/// [`branch::PseudocostTable`] hints, bounded smoothly by `req.heur_policy` and
+/// `clock`'s active frame budget.
+pub fn run_dive_with_hints(
+    km: &model::Model,
+    st_opt: Option<&structure::Structure>,
+    req: DiveRequest<'_>,
+    hints: DiveHints<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -154,45 +208,80 @@ pub fn run_dive(
     let mut synced_lp_len = 0_usize;
     verify::sync_trail_into_lp(&cur_trail, &mut synced_lp_len, &mut lp)?;
 
-    let mut cur_primal = if let Some(rel) = relaxation {
-        km.columns()
+    let (mut cur_primal, mut cur_obj) = if let Some(rel) = relaxation {
+        let primal: Vec<f64> = km
+            .columns()
             .iter()
             .map(|spec| rel.value(spec.id).unwrap_or(0.0))
-            .collect()
+            .collect();
+        let obj = obj_dot(&obj_coeffs, &primal);
+        (primal, obj)
     } else {
         match lp.solve(
             req_template,
             cancel.map(clock::CancelToken::as_atomic),
             clock,
         )? {
-            session::LpOutcome::Optimal { primal, .. } => primal,
+            session::LpOutcome::Optimal {
+                objective_approx,
+                primal,
+                ..
+            } => {
+                let obj = if objective_approx.is_finite() {
+                    objective_approx
+                } else {
+                    obj_dot(&obj_coeffs, &primal)
+                };
+                (primal, obj)
+            }
             _ => return Ok(None),
         }
     };
 
-    let mut up_pseudocosts = vec![1.0_f64; ncols];
-    let mut down_pseudocosts = vec![1.0_f64; ncols];
-    let max_depth = usize::try_from(heur_policy.dive_and_pump.dive_max_depth.get()).unwrap_or(64);
-    let mut backtracks_left = cfg.max_backtracks;
+    let initial_primal = cur_primal.clone();
+    let (mut up_pseudocosts, mut down_pseudocosts) = seed_dive_pseudocosts(km, hints.pseudocosts);
+    let has_seeded_pseudocosts = hints.pseudocosts.is_some();
+    let max_depth = usize::try_from(heur_policy.dive_and_pump.dive_max_depth.get())
+        .unwrap_or(64)
+        .max(1);
+    let depth_target = max_depth;
+    let linear_batch_bound = (ncols / 4).max(1);
+    let explicit_batch_cap = if cfg.fix_batch_cap > 0 {
+        cfg.fix_batch_cap.min(linear_batch_bound).max(1)
+    } else {
+        linear_batch_bound
+    };
+    let mut batch_cap = explicit_batch_cap;
+    let mut backtracks_left = if incumbent_f64.is_none() {
+        cfg.max_backtracks.max(8)
+    } else {
+        cfg.max_backtracks
+    };
     let mut best_cand: Option<heur::PrimalCandidate> = None;
 
-    for _depth in 0..max_depth.max(1) {
+    for depth in 0..max_depth {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
 
+        let ray_ref = hints
+            .root_point
+            .or_else(|| (depth > 0).then_some(initial_primal.as_slice()));
         let score_ctx = BranchScoreInput {
             km,
             st,
             arm,
             cur_trail: &cur_trail,
             primal: &cur_primal,
+            root_point: ray_ref,
             incumbent: incumbent_f64,
             obj_coeffs: &obj_coeffs,
             up_pc: &up_pseudocosts,
             down_pc: &down_pseudocosts,
+            has_seeded_pseudocosts,
         };
-        let Some((col, primary_val, alt_val)) = select_branch_column(&score_ctx, clock) else {
+        let mut choices = collect_branch_candidates(&score_ctx, clock);
+        if choices.is_empty() {
             let tail_ctx = TailCompleteInput {
                 km,
                 cur_trail: &cur_trail,
@@ -206,42 +295,51 @@ pub fn run_dive(
                 best_cand = Some(cand);
             }
             break;
-        };
+        }
 
-        let Some(spec) = km.columns().get(col) else {
-            break;
-        };
-        let prev_x = cur_primal.get(col).copied().unwrap_or(0.0);
-        let obj_c = obj_coeffs.get(col).copied().unwrap_or(0.0);
+        let frac_count = choices.len();
+        let scaled_batch = (frac_count / depth_target).max(1);
+        let mut cur_batch = scaled_batch.min(batch_cap).min(frac_count).max(1);
+        order_top_choices(&mut choices, cur_batch);
 
         let mut step_ok = false;
-        let candidates = [(primary_val, true), (alt_val, false)];
-        for (try_idx, &(branch_val, _is_primary)) in candidates.iter().enumerate() {
-            if try_idx > 0 {
-                if backtracks_left == 0 || clock.is_frame_expired() {
-                    break;
-                }
-                backtracks_left = backtracks_left.saturating_sub(1);
+        loop {
+            if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+                break;
             }
 
             let lp_mark = lp.mark();
             let t_mark = cur_trail.mark();
             let prev_synced = synced_lp_len;
 
-            let (lo_side, hi_side) = (
-                cur_trail.push_decision(trail::Literal {
-                    column: spec.id,
-                    side: domain::Side::Lower,
-                    value: branch_val,
-                }),
-                cur_trail.push_decision(trail::Literal {
-                    column: spec.id,
-                    side: domain::Side::Upper,
-                    value: branch_val,
-                }),
-            );
-            let push_ok = lo_side != Ok(trail::TightenOutcome::Conflict)
-                && hi_side != Ok(trail::TightenOutcome::Conflict);
+            let mut push_ok = true;
+            let mut batch_prev = Vec::with_capacity(cur_batch);
+            for choice in choices.iter().take(cur_batch) {
+                let Some(spec) = km.columns().get(choice.col) else {
+                    push_ok = false;
+                    break;
+                };
+                let (lo_side, hi_side) = (
+                    cur_trail.push_decision(trail::Literal {
+                        column: spec.id,
+                        side: domain::Side::Lower,
+                        value: choice.primary,
+                    }),
+                    cur_trail.push_decision(trail::Literal {
+                        column: spec.id,
+                        side: domain::Side::Upper,
+                        value: choice.primary,
+                    }),
+                );
+                if lo_side == Ok(trail::TightenOutcome::Conflict)
+                    || hi_side == Ok(trail::TightenOutcome::Conflict)
+                {
+                    push_ok = false;
+                    break;
+                }
+                let prev_x = cur_primal.get(choice.col).copied().unwrap_or(0.0);
+                batch_prev.push((choice.col, choice.primary, prev_x));
+            }
 
             if push_ok
                 && matches!(
@@ -250,38 +348,130 @@ pub fn run_dive(
                 )
             {
                 verify::sync_trail_into_lp(&cur_trail, &mut synced_lp_len, &mut lp)?;
-                match lp.solve(
+                if let session::LpOutcome::Optimal {
+                    objective_approx,
+                    primal,
+                    ..
+                } = lp.solve(
                     req_template,
                     cancel.map(clock::CancelToken::as_atomic),
                     clock,
                 )? {
-                    session::LpOutcome::Optimal { primal, .. } => {
-                        let frac = ((branch_val as f64) - prev_x).abs().max(1e-3);
-                        let est_deg = obj_c.abs() / frac;
-                        if branch_val as f64 >= prev_x {
-                            if let Some(up) = up_pseudocosts.get_mut(col) {
-                                *up = (*up) * 0.5 + est_deg * 0.5;
-                            }
-                        } else if let Some(dn) = down_pseudocosts.get_mut(col) {
-                            *dn = (*dn) * 0.5 + est_deg * 0.5;
-                        }
-                        cur_primal = primal;
-                        step_ok = true;
-                        break;
+                    let next_obj = if objective_approx.is_finite() {
+                        objective_approx
+                    } else {
+                        obj_dot(&obj_coeffs, &primal)
+                    };
+                    let delta_obj = (next_obj - cur_obj).max(0.0);
+                    let per_var_gain = delta_obj / (batch_prev.len().max(1) as f64);
+                    for &(col, branch_val, prev_x) in &batch_prev {
+                        update_dive_pseudocost(
+                            col,
+                            branch_val,
+                            prev_x,
+                            per_var_gain,
+                            &mut up_pseudocosts,
+                            &mut down_pseudocosts,
+                        );
                     }
-                    _ => {
-                        cur_trail.rollback_to(t_mark);
-                        prop.sync_from_trail(&cur_trail);
-                        lp.undo(lp_mark)?;
-                        synced_lp_len = prev_synced.min(cur_trail.entries().len());
+                    cur_obj = next_obj;
+                    cur_primal = primal;
+                    if cur_batch == batch_cap && batch_cap < explicit_batch_cap {
+                        batch_cap = batch_cap.saturating_add(1).min(explicit_batch_cap);
                     }
+                    step_ok = true;
+                    break;
                 }
-            } else {
-                cur_trail.rollback_to(t_mark);
-                prop.sync_from_trail(&cur_trail);
-                lp.undo(lp_mark)?;
-                synced_lp_len = prev_synced.min(cur_trail.entries().len());
             }
+
+            cur_trail.rollback_to(t_mark);
+            prop.sync_from_trail(&cur_trail);
+            lp.undo(lp_mark)?;
+            synced_lp_len = prev_synced.min(cur_trail.entries().len());
+
+            if cur_batch > 1 {
+                cur_batch = (cur_batch / 2).max(1);
+                batch_cap = batch_cap.min(cur_batch);
+                continue;
+            }
+
+            // Single-variable primary branch failed: spend a backtrack on alternate value if budget allows.
+            if backtracks_left == 0 || clock.is_frame_expired() {
+                break;
+            }
+            let Some(top) = choices.first().copied() else {
+                break;
+            };
+            if top.alt == top.primary {
+                break;
+            }
+            let Some(spec) = km.columns().get(top.col) else {
+                break;
+            };
+            backtracks_left = backtracks_left.saturating_sub(1);
+
+            let alt_lp_mark = lp.mark();
+            let alt_t_mark = cur_trail.mark();
+            let alt_prev_synced = synced_lp_len;
+            let prev_x = cur_primal.get(top.col).copied().unwrap_or(0.0);
+
+            let (lo_side, hi_side) = (
+                cur_trail.push_decision(trail::Literal {
+                    column: spec.id,
+                    side: domain::Side::Lower,
+                    value: top.alt,
+                }),
+                cur_trail.push_decision(trail::Literal {
+                    column: spec.id,
+                    side: domain::Side::Upper,
+                    value: top.alt,
+                }),
+            );
+            let alt_push_ok = lo_side != Ok(trail::TightenOutcome::Conflict)
+                && hi_side != Ok(trail::TightenOutcome::Conflict);
+
+            if alt_push_ok
+                && matches!(
+                    prop.propagate(&mut cur_trail, st, level_id, None, clock),
+                    propagation::PropagateOutcome::Consistent { .. }
+                )
+            {
+                verify::sync_trail_into_lp(&cur_trail, &mut synced_lp_len, &mut lp)?;
+                if let session::LpOutcome::Optimal {
+                    objective_approx,
+                    primal,
+                    ..
+                } = lp.solve(
+                    req_template,
+                    cancel.map(clock::CancelToken::as_atomic),
+                    clock,
+                )? {
+                    let next_obj = if objective_approx.is_finite() {
+                        objective_approx
+                    } else {
+                        obj_dot(&obj_coeffs, &primal)
+                    };
+                    let delta_obj = (next_obj - cur_obj).max(0.0);
+                    update_dive_pseudocost(
+                        top.col,
+                        top.alt,
+                        prev_x,
+                        delta_obj,
+                        &mut up_pseudocosts,
+                        &mut down_pseudocosts,
+                    );
+                    cur_obj = next_obj;
+                    cur_primal = primal;
+                    step_ok = true;
+                    break;
+                }
+            }
+
+            cur_trail.rollback_to(alt_t_mark);
+            prop.sync_from_trail(&cur_trail);
+            lp.undo(alt_lp_mark)?;
+            synced_lp_len = alt_prev_synced.min(cur_trail.entries().len());
+            break;
         }
 
         if !step_ok {
@@ -307,23 +497,127 @@ pub fn run_dive(
     Ok(best_cand)
 }
 
+fn obj_dot(obj_coeffs: &[f64], primal: &[f64]) -> f64 {
+    obj_coeffs
+        .iter()
+        .zip(primal.iter())
+        .map(|(&c, &x)| if x.is_finite() { c * x } else { 0.0 })
+        .sum()
+}
+
+fn seed_dive_pseudocosts(
+    km: &model::Model,
+    table: Option<&branch::PseudocostTable>,
+) -> (Vec<f64>, Vec<f64>) {
+    const PPM_SCALE: f64 = 1_000_000.0;
+    let ncols = km.num_cols();
+    let mut up_pc = vec![1.0_f64; ncols];
+    let mut down_pc = vec![1.0_f64; ncols];
+
+    let Some(pc_table) = table else {
+        return (up_pc, down_pc);
+    };
+
+    for (c, spec) in km.columns().iter().enumerate() {
+        let Some(entry) = pc_table.entry(spec.id) else {
+            continue;
+        };
+        let up_v = if entry.up_obs > 0 {
+            (entry.up_ema_ppm as f64) / PPM_SCALE
+        } else if entry.down_obs > 0 {
+            (entry.down_ema_ppm as f64) / PPM_SCALE
+        } else {
+            1.0
+        };
+        let dn_v = if entry.down_obs > 0 {
+            (entry.down_ema_ppm as f64) / PPM_SCALE
+        } else if entry.up_obs > 0 {
+            (entry.up_ema_ppm as f64) / PPM_SCALE
+        } else {
+            1.0
+        };
+        if let Some(slot) = up_pc.get_mut(c) {
+            *slot = up_v;
+        }
+        if let Some(slot) = down_pc.get_mut(c) {
+            *slot = dn_v;
+        }
+    }
+
+    (up_pc, down_pc)
+}
+
+fn update_dive_pseudocost(
+    col: usize,
+    branch_val: i64,
+    prev_x: f64,
+    obj_gain: f64,
+    up_pseudocosts: &mut [f64],
+    down_pseudocosts: &mut [f64],
+) {
+    let frac = ((branch_val as f64) - prev_x).abs().max(1e-3);
+    let est_deg = obj_gain.max(0.0) / frac;
+    if (branch_val as f64) >= prev_x {
+        if let Some(up) = up_pseudocosts.get_mut(col) {
+            *up = (*up) * 0.5 + est_deg * 0.5;
+        }
+    } else if let Some(dn) = down_pseudocosts.get_mut(col) {
+        *dn = (*dn) * 0.5 + est_deg * 0.5;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BranchChoice {
+    score: f64,
+    col: usize,
+    primary: i64,
+    alt: i64,
+}
+
+fn cmp_branch_choice(a: &BranchChoice, b: &BranchChoice) -> Ordering {
+    a.score.total_cmp(&b.score).then_with(|| a.col.cmp(&b.col))
+}
+
+fn order_top_choices(choices: &mut [BranchChoice], count: usize) {
+    let take_n = count.min(choices.len());
+    if take_n <= 1 {
+        if let Some((min_idx, _)) = choices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| cmp_branch_choice(a, b))
+            && min_idx != 0
+        {
+            choices.swap(0, min_idx);
+        }
+        return;
+    }
+    if take_n < choices.len() {
+        choices.select_nth_unstable_by(take_n - 1, cmp_branch_choice);
+    }
+    if let Some(prefix) = choices.get_mut(..take_n) {
+        prefix.sort_by(cmp_branch_choice);
+    }
+}
+
 struct BranchScoreInput<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
     arm: ledger::DiveArm,
     cur_trail: &'a trail::Trail,
     primal: &'a [f64],
+    root_point: Option<&'a [f64]>,
     incumbent: Option<&'a [f64]>,
     obj_coeffs: &'a [f64],
     up_pc: &'a [f64],
     down_pc: &'a [f64],
+    has_seeded_pseudocosts: bool,
 }
 
-fn select_branch_column(
+fn collect_branch_candidates(
     inp: &BranchScoreInput<'_>,
     clock: &mut clock::DetClock,
-) -> Option<(usize, i64, i64)> {
-    let mut best: Option<(f64, usize, i64, i64)> = None;
+) -> Vec<BranchChoice> {
+    let mut choices = Vec::new();
 
     for (c, spec) in inp.km.columns().iter().enumerate() {
         if spec.integrality != problem::column::Integrality::Integer {
@@ -331,7 +625,9 @@ fn select_branch_column(
         }
         clock.record(clock::CounterFamily::Polish, 1);
         let x = inp.primal.get(c).copied().unwrap_or(0.0);
-        let cbox = inp.cur_trail.box_of(spec.id)?;
+        let Some(cbox) = inp.cur_trail.box_of(spec.id) else {
+            continue;
+        };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
         if lo >= hi {
             continue;
@@ -349,9 +645,10 @@ fn select_branch_column(
         let deg = inp.km.col_linear_entries(spec.id).len().max(1) as f64;
         let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
         let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
+        let closer_up = x - (fl as f64) > 0.5;
 
         let (score, prefer_up) = match inp.arm {
-            ledger::DiveArm::Fractional => (frac, x - (fl as f64) > 0.5),
+            ledger::DiveArm::Fractional => (frac, closer_up),
             ledger::DiveArm::Coefficient => {
                 let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
                 let s = (obj_c.abs() + 1.0) * lock_w * frac;
@@ -365,21 +662,36 @@ fn select_branch_column(
                 (s, locks.up < locks.down)
             }
             ledger::DiveArm::Linesearch => {
-                let inc_x = inp
-                    .incumbent
-                    .and_then(|inc| inc.get(c).copied())
-                    .unwrap_or(nearest as f64);
-                let ray = (x - inc_x).abs();
-                let s = frac / ray.max(0.05);
-                (s, inc_x >= x)
+                if let Some(r_val) = inp.root_point.and_then(|rp| rp.get(c).copied()) {
+                    let diff = x - r_val;
+                    if diff > 1e-6 {
+                        (up_frac / diff, true)
+                    } else if diff < -1e-6 {
+                        (down_frac / (-diff), false)
+                    } else {
+                        // Prefer variables actively moving along the root-to-LP ray first,
+                        // falling back seamlessly to fractionality when no coordinate moved.
+                        (1e9 + frac, closer_up)
+                    }
+                } else if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied())
+                    && (x - inc_x).abs() > 1e-6
+                {
+                    let ray = (x - inc_x).abs();
+                    (frac / ray.max(0.05), inc_x >= x)
+                } else {
+                    (frac, closer_up)
+                }
             }
             ledger::DiveArm::Guided => {
-                let inc_x = inp
-                    .incumbent
-                    .and_then(|inc| inc.get(c).copied())
-                    .unwrap_or(nearest as f64);
-                let s = (x - inc_x).abs();
-                (s, inc_x >= x)
+                if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied()) {
+                    ((x - inc_x).abs(), inc_x >= x)
+                } else if inp.has_seeded_pseudocosts {
+                    let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
+                    let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
+                    (du.min(dd), du < dd)
+                } else {
+                    (frac, closer_up)
+                }
             }
             ledger::DiveArm::BasisRoom => {
                 let span = (hi - lo).max(1) as f64;
@@ -408,12 +720,15 @@ fn select_branch_column(
         let (primary, alt) = if prefer_up { (ce, fl) } else { (fl, ce) };
         let primary_clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, primary);
         let alt_clamped = verify::clamp_i64_to_box(cbox.lower, cbox.upper, alt);
-        if best.is_none_or(|(bs, _, _, _)| score.total_cmp(&bs).is_lt()) {
-            best = Some((score, c, primary_clamped, alt_clamped));
-        }
+        choices.push(BranchChoice {
+            score,
+            col: c,
+            primary: primary_clamped,
+            alt: alt_clamped,
+        });
     }
 
-    best.map(|(_, c, p, a)| (c, p, a))
+    choices
 }
 
 struct TailCompleteInput<'a> {
@@ -483,8 +798,8 @@ mod tests {
     use milp_core::{clock, problem};
 
     use crate::heur::ledger;
-    use crate::kernel::model;
-    use crate::policy;
+    use crate::kernel::{model, structure, trail};
+    use crate::{branch, policy};
 
     #[test]
     fn all_eight_dive_arms_execute_cleanly_on_mixed_knapsack() {
@@ -547,5 +862,178 @@ mod tests {
             }
         }
         assert!(solved_any);
+    }
+
+    #[test]
+    fn dive_hints_seed_pseudocosts_and_orient_linesearch_ray() {
+        let mut b = problem::builder::Builder::new();
+        let x0 = b.add_binary().expect("x0");
+        let x1 = b.add_binary().expect("x1");
+        let x2 = b.add_binary().expect("x2");
+        b.add_linear(
+            [(x0, 1_i64), (x1, 1_i64), (x2, 1_i64)],
+            problem::scalar::LinearRange::ge(2_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x0, 1_i64), (x1, 5_i64), (x2, 9_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let cur_trail = trail::Trail::from_model(&km);
+
+        let mut pc_table = branch::PseudocostTable::new(1);
+        let scoring = policy::BranchScoringPolicy::default();
+        pc_table.record_observation(x0, branch::BranchDirection::Up, 2_000_000, 100, scoring);
+        pc_table.record_observation(x0, branch::BranchDirection::Down, 500_000, 100, scoring);
+        pc_table.record_observation(x1, branch::BranchDirection::Up, 4_000_000, 100, scoring);
+
+        let (up_pc, down_pc) = super::seed_dive_pseudocosts(&km, Some(&pc_table));
+        assert!((up_pc.first().copied().unwrap_or(0.0) - 2.0).abs() <= 1e-9);
+        assert!((down_pc.first().copied().unwrap_or(0.0) - 0.5).abs() <= 1e-9);
+        assert!((up_pc.get(1).copied().unwrap_or(0.0) - 4.0).abs() <= 1e-9);
+        // Unobserved x2 keeps unit prior.
+        assert!((up_pc.get(2).copied().unwrap_or(0.0) - 1.0).abs() <= 1e-9);
+
+        // Without incumbent or root_point, Linesearch falls back to fractionality (not constant 1.0).
+        let primal = [0.4, 0.1, 0.3];
+        let obj_coeffs = [1.0, 5.0, 9.0];
+        let mut no_ray_choices = super::collect_branch_candidates(
+            &super::BranchScoreInput {
+                km: &km,
+                st: &st,
+                arm: ledger::DiveArm::Linesearch,
+                cur_trail: &cur_trail,
+                primal: &primal,
+                root_point: None,
+                incumbent: None,
+                obj_coeffs: &obj_coeffs,
+                up_pc: &up_pc,
+                down_pc: &down_pc,
+                has_seeded_pseudocosts: true,
+            },
+            &mut clk,
+        );
+        super::order_top_choices(&mut no_ray_choices, 1);
+        assert_eq!(no_ray_choices.first().map(|c| c.col), Some(1));
+
+        // With root_point moving x0 up (0.1 -> 0.8), x0 has smaller ray step than x2 (0.25 -> 0.3).
+        let root_p = [0.1, 0.1, 0.25];
+        let primal_ray = [0.8, 0.1, 0.3];
+        let mut ray_choices = super::collect_branch_candidates(
+            &super::BranchScoreInput {
+                km: &km,
+                st: &st,
+                arm: ledger::DiveArm::Linesearch,
+                cur_trail: &cur_trail,
+                primal: &primal_ray,
+                root_point: Some(&root_p),
+                incumbent: None,
+                obj_coeffs: &obj_coeffs,
+                up_pc: &up_pc,
+                down_pc: &down_pc,
+                has_seeded_pseudocosts: true,
+            },
+            &mut clk,
+        );
+        super::order_top_choices(&mut ray_choices, 1);
+        assert_eq!(
+            ray_choices.first().map(|c| (c.col, c.primary)),
+            Some((0, 1))
+        );
+
+        // Verify run_dive_with_hints solves cleanly with both hints attached.
+        let heur_pol = policy::HeurPolicy::default();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(500_000));
+        let res = super::run_dive_with_hints(
+            &km,
+            Some(&st),
+            super::DiveRequest {
+                arm: ledger::DiveArm::Linesearch,
+                relaxation: None,
+                incumbent_f64: None,
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+                warm_basis: None,
+                lowered: None,
+                cfg: super::DiveConfig::default(),
+            },
+            super::DiveHints::new()
+                .with_root_point(Some(&root_p))
+                .with_pseudocosts(Some(&pc_table)),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(res.is_some());
+    }
+
+    #[test]
+    fn dive_batch_scaling_solves_large_fractional_model_within_depth_cap() {
+        let n = 160_usize;
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+        for pair in vars.chunks_exact(2) {
+            if let (Some(&x0), Some(&x1)) = (pair.first(), pair.get(1)) {
+                b.add_linear(
+                    [(x0, 1_i64), (x1, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("pair");
+            }
+        }
+        let obj: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i64::try_from((i % 3) + 1).unwrap_or(1)))
+            .collect();
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut heur_pol = policy::HeurPolicy::default();
+        heur_pol.dive_and_pump.dive_max_depth = policy::PositiveCount::const_new(16);
+        let lp_pol = policy::LpBridgePolicy::default();
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+        let rel = milp_core::space::Relaxed::new(vec![0.5; n]);
+        let res = super::run_dive(
+            &km,
+            None,
+            super::DiveRequest {
+                arm: ledger::DiveArm::Fractional,
+                relaxation: Some(&rel),
+                incumbent_f64: None,
+                heur_policy: &heur_pol,
+                lp_policy: &lp_pol,
+                warm_basis: None,
+                lowered: None,
+                cfg: super::DiveConfig::default(),
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(res.is_some());
     }
 }

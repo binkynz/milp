@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 
+use milp_core::clock;
 use milp_exact::number;
 
 use crate::kernel::model;
@@ -444,6 +445,111 @@ pub fn compute_stage_allowance(
     (capped >> shift).max(u64::from(stat.calls == 0))
 }
 
+const TREE_COOLDOWN_SHALLOW_WU: u64 = 8_192;
+const TREE_COOLDOWN_MEDIUM_WU: u64 = 16_384;
+const TREE_COOLDOWN_HEAVY_WU: u64 = 32_768;
+const MAX_COOLDOWN_SHIFT: u32 = 16;
+
+/// Returns the baseline LP-work cooldown interval (in deterministic sub-ticks) between tree
+/// heuristic attempts for `slot`.
+#[must_use]
+pub fn base_tree_cooldown_sub_ticks(slot: policy::HeuristicSlot, has_incumbent: bool) -> u64 {
+    let wu = match rule_for_slot(slot) {
+        Some(RuleFamily::Rounding) => TREE_COOLDOWN_SHALLOW_WU,
+        Some(RuleFamily::Dive(_)) => {
+            if has_incumbent {
+                TREE_COOLDOWN_MEDIUM_WU
+            } else {
+                TREE_COOLDOWN_SHALLOW_WU
+            }
+        }
+        Some(
+            RuleFamily::LockFixing
+            | RuleFamily::FeasibilityJump
+            | RuleFamily::FeasibilityPump
+            | RuleFamily::Rens,
+        ) => TREE_COOLDOWN_MEDIUM_WU,
+        Some(
+            RuleFamily::CutoffJump
+            | RuleFamily::Shift
+            | RuleFamily::DepGraph
+            | RuleFamily::RapidClique
+            | RuleFamily::IntervalSweep
+            | RuleFamily::SetCover
+            | RuleFamily::Rins
+            | RuleFamily::Crossover
+            | RuleFamily::Dins
+            | RuleFamily::LocalBranching
+            | RuleFamily::Proximity
+            | RuleFamily::Polish,
+        )
+        | None => TREE_COOLDOWN_HEAVY_WU,
+    };
+
+    clock::DetClock::work_units_to_sub_ticks(wu)
+}
+
+impl super::HeuristicLedger {
+    /// Returns the cumulative `NodeLp` work (in sub-ticks) recorded at the most recent tree
+    /// attempt for `slot`.
+    #[must_use]
+    pub fn tree_lp_checkpoint(&self, slot: policy::HeuristicSlot) -> u64 {
+        self.slots
+            .get(slot.index())
+            .map_or(0, |s| s.best_improvement_ppm)
+    }
+
+    /// Records the cumulative `NodeLp` work (in sub-ticks) at the latest tree attempt for `slot`
+    /// without altering global aggregate counters.
+    pub fn record_tree_lp_checkpoint(&mut self, slot: policy::HeuristicSlot, lp_sub: u64) {
+        if slot == policy::HeuristicSlot::GLOBAL {
+            return;
+        }
+        if let Some(entry) = self.slots.get_mut(slot.index()) {
+            entry.best_improvement_ppm = entry.best_improvement_ppm.max(lp_sub);
+        }
+    }
+
+    /// Computes the deterministic LP-work cooldown (in sub-ticks) for `slot`, doubling per
+    /// consecutive miss up to `cfg.miss_backoff_max_shift` and resetting when a hit clears misses.
+    #[must_use]
+    pub fn tree_cooldown_sub_ticks(
+        &self,
+        slot: policy::HeuristicSlot,
+        has_incumbent: bool,
+        cfg: &policy::LedgerPolicy,
+    ) -> u64 {
+        let base = base_tree_cooldown_sub_ticks(slot, has_incumbent);
+        let stat = self.slot(slot);
+        let shift = stat
+            .consecutive_misses
+            .min(u32::from(cfg.miss_backoff_max_shift.get()))
+            .min(MAX_COOLDOWN_SHIFT);
+
+        base.checked_shl(shift).unwrap_or(u64::MAX)
+    }
+
+    /// Returns `true` when cumulative `NodeLp` work `lp_sub` has advanced past `slot`'s
+    /// exponential LP-interval cooldown since its last attempt.
+    #[must_use]
+    pub fn is_tree_slot_due(
+        &self,
+        slot: policy::HeuristicSlot,
+        lp_sub: u64,
+        has_incumbent: bool,
+        cfg: &policy::LedgerPolicy,
+    ) -> bool {
+        let stat = self.slot(slot);
+        let cooldown_sub = self.tree_cooldown_sub_ticks(slot, has_incumbent, cfg);
+        if stat.calls == 0 {
+            return lp_sub >= cooldown_sub / 4;
+        }
+        let last_lp_sub = self.tree_lp_checkpoint(slot);
+
+        lp_sub.saturating_sub(last_lp_sub) >= cooldown_sub
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ArmObservation {
     reward_ppm: u64,
@@ -848,5 +954,71 @@ mod tests {
             allowance >= heur_pol.ledger.first_call_min_surplus.sub_ticks(),
             "LNS bailout without LP must not slash allowance: got {allowance}"
         );
+    }
+
+    #[test]
+    fn tree_lp_interval_cooldown_backs_off_exponentially_and_resets_on_hit() {
+        let mut ledger = heur::HeuristicLedger::new();
+        let cfg = policy::LedgerPolicy::default();
+        let slot = super::RuleFamily::Rounding.slot();
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+
+        // First call gates until lp_sub >= base / 4 (2,048 WU for Rounding).
+        assert!(!ledger.is_tree_slot_due(slot, wu(1_000), false, &cfg));
+        assert!(ledger.is_tree_slot_due(slot, wu(2_048), false, &cfg));
+
+        // Miss #1 at 2,048 WU -> cooldown doubles from 8,192 WU to 16,384 WU.
+        ledger.record(heur::LedgerDelta::new(
+            slot,
+            wu(256),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        ledger.record_tree_lp_checkpoint(slot, wu(2_048));
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(slot, false, &cfg),
+            wu(16_384)
+        );
+        assert!(!ledger.is_tree_slot_due(slot, wu(18_431), false, &cfg));
+        assert!(ledger.is_tree_slot_due(slot, wu(18_432), false, &cfg));
+
+        // Miss #2 at 18,432 WU -> cooldown doubles again to 32,768 WU.
+        ledger.record(heur::LedgerDelta::new(
+            slot,
+            wu(256),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        ledger.record_tree_lp_checkpoint(slot, wu(18_432));
+        assert_eq!(
+            ledger.tree_cooldown_sub_ticks(slot, false, &cfg),
+            wu(32_768)
+        );
+        assert!(!ledger.is_tree_slot_due(slot, wu(51_199), false, &cfg));
+        assert!(ledger.is_tree_slot_due(slot, wu(51_200), false, &cfg));
+
+        // Hit resets consecutive misses and restores base cooldown (8,192 WU).
+        ledger.record(heur::LedgerDelta::new(
+            slot,
+            wu(256),
+            heur::SlotOutcome::FoundSolution,
+            0,
+        ));
+        ledger.record_tree_lp_checkpoint(slot, wu(51_200));
+        assert_eq!(ledger.tree_cooldown_sub_ticks(slot, false, &cfg), wu(8_192));
+        assert!(!ledger.is_tree_slot_due(slot, wu(59_391), false, &cfg));
+        assert!(ledger.is_tree_slot_due(slot, wu(59_392), false, &cfg));
+
+        // Barrier merge preserves the maximum LP checkpoint across workers.
+        let mut peer = heur::HeuristicLedger::new();
+        peer.record(heur::LedgerDelta::new(
+            slot,
+            wu(128),
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        peer.record_tree_lp_checkpoint(slot, wu(64_000));
+        ledger.merge_barrier_delta(&peer);
+        assert_eq!(ledger.tree_lp_checkpoint(slot), wu(64_000));
     }
 }

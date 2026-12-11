@@ -3,7 +3,7 @@
 //! [`PendingWorkerOutput::learned_clauses`], LP relaxation, separation, candidate evaluation,
 //! and child node branching.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -16,12 +16,18 @@ use crate::branch::{
     self, eval, explain, learn, pseudocost, reduced_costs, select, spawn, state, store, trail,
 };
 use crate::cuts::{cut, pool, scheduler};
-use crate::kernel::{conflict, metrics, model, propagation};
+use crate::kernel::{conflict, metrics, model, propagation, structure, trail as kernel_trail};
 use crate::lp_bridge::{direct, session};
 use crate::policy;
 use crate::symmetry::propagate as sym_prop;
 
 const MAX_FORCED_RESOLVE_PASSES: usize = 4;
+const MAX_SPAWNED_LP_CACHE: usize = 16_384;
+const INFER_DYNAMIC_BUMP_PPM: u64 = 25_000;
+const INFER_STRUCT_LINK_PPM: u64 = 10_000;
+const INFER_DYNAMIC_CAP_PPM: u64 = 500_000;
+const INFER_STRUCT_CAP_PPM: u64 = 500_000;
+const INFER_TOTAL_CAP_PPM: u64 = 1_000_000;
 
 /// Worker count topology governing slice budgeting and cut aggressiveness during node execution.
 #[non_exhaustive]
@@ -68,6 +74,8 @@ pub struct WorkerPolicies {
     pub branch_selector: select::ReliabilitySelector,
     /// Worker-local conflict activity scores updated from resolved 1-UIP bumps.
     pub conflict_scores: BTreeMap<milp_core::problem::column::Id, f64>,
+    /// Worker-local propagation/implication inference counts per column.
+    pub inference_scores: BTreeMap<milp_core::problem::column::Id, u64>,
 }
 
 /// Buffered worker-local discoveries queued for epoch-barrier synchronization (`learned_clauses`,
@@ -119,6 +127,36 @@ pub struct WorkerState {
     /// Epoch-scoped outputs queued for delta synchronization (`pending.learned_clauses`, etc.).
     pub pending: PendingWorkerOutput,
     active_path: ActivePathCache,
+    spawned_lp_values: SpawnedLpCache,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpawnedLpCache {
+    entries: BTreeMap<space_node::NodeId, (column::Id, f64)>,
+    order: VecDeque<space_node::NodeId>,
+}
+
+impl SpawnedLpCache {
+    fn record(&mut self, node_id: space_node::NodeId, col: column::Id, lp_value: f64) {
+        if let Some(slot) = self.entries.get_mut(&node_id) {
+            *slot = (col, lp_value);
+            return;
+        }
+        while self.entries.len() >= MAX_SPAWNED_LP_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(node_id, (col, lp_value));
+        self.order.push_back(node_id);
+    }
+
+    fn take(&mut self, node_id: space_node::NodeId, expected_col: column::Id) -> Option<f64> {
+        let (col, val) = self.entries.remove(&node_id)?;
+
+        (col == expected_col && val.is_finite()).then_some(val)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -343,12 +381,14 @@ impl WorkerState {
                 cut_scheduler: scheduler::CutSchedulerState::new(mip.cuts.strategy),
                 branch_selector: select::ReliabilitySelector::new(seed),
                 conflict_scores: BTreeMap::new(),
+                inference_scores: BTreeMap::new(),
             },
             pending: PendingWorkerOutput::default(),
             active_path: ActivePathCache::new(
                 Arc::clone(&ctx.problems.kernel_model),
                 root_trail_mark,
             ),
+            spawned_lp_values: SpawnedLpCache::default(),
         })
     }
 
@@ -542,6 +582,7 @@ fn run_node_step_inner(
         }
     }
 
+    let trail_len_before_prop = worker.relaxation.trail.kernel().len();
     let propagated_ok = {
         let mut prop_st = build_propagate_state(
             spec,
@@ -568,6 +609,12 @@ fn run_node_step_inner(
             last_primals: None,
         });
     }
+    record_trail_inference_bumps(
+        &worker.relaxation.trail,
+        trail_len_before_prop,
+        &mut worker.policies.inference_scores,
+        &mut worker.pending.pseudocosts,
+    );
 
     let mut cached_checkpoint = (!worker.relaxation.propagator.has_pending_work()).then(|| {
         (
@@ -669,6 +716,9 @@ fn run_node_step_inner(
                 primal,
                 ..
             } => {
+                if pass == 0 {
+                    record_child_lp_pseudocost(node, objective_approx, worker);
+                }
                 let node_lb = safe_bound
                     .map(|sb| spec.ctx.objective.bound_from_safe(sb.value()))
                     .max(node.bound.lower.clone());
@@ -698,6 +748,7 @@ fn run_node_step_inner(
                         break;
                     }
                     OptimalDisposition::ResolveAgain => {
+                        let trail_len_before = worker.relaxation.trail.kernel().len();
                         let mut prop_st = build_propagate_state(
                             spec,
                             node,
@@ -713,6 +764,12 @@ fn run_node_step_inner(
                             kind = NodeStepKind::ClosedInfeasible;
                             break;
                         }
+                        record_trail_inference_bumps(
+                            &worker.relaxation.trail,
+                            trail_len_before,
+                            &mut worker.policies.inference_scores,
+                            &mut worker.pending.pseudocosts,
+                        );
                         cached_checkpoint = (!worker.relaxation.propagator.has_pending_work())
                             .then(|| {
                                 (
@@ -804,7 +861,14 @@ fn handle_optimal_node(
         *worker.policies.conflict_scores.entry(col).or_insert(0.0) += bump;
     }
     worker.pending.conflict_bumps_synced = worker.pending.pseudocosts.conflict_bumps.len();
-    let inference_gains = BTreeMap::new();
+    let inference_gains = build_inference_gains(
+        &spec.ctx.problems.problem,
+        &spec.ctx.problems.kernel_model,
+        &spec.ctx.problems.structure,
+        &worker.relaxation.trail,
+        primals,
+        &worker.policies.inference_scores,
+    );
     let cands = eval::collect_fractional_candidates(
         &spec.ctx.problems.problem,
         &worker.relaxation.trail,
@@ -937,6 +1001,9 @@ fn handle_optimal_node(
                     trail::PendingBoundDelta::new(f.col, f.side, f.bound, trail::BoxOrigin::Exact)
                         .with_depth(node.tree.depth),
                 );
+                let score = worker.policies.inference_scores.entry(f.col).or_insert(0);
+                *score = score.saturating_add(1);
+                worker.pending.pseudocosts.inference_bumps.push((f.col, 1));
             }
             worker.pending.metrics.tightenings = worker
                 .pending
@@ -948,6 +1015,7 @@ fn handle_optimal_node(
         select::LpSelectOutcome::Branch(step) => {
             let parent_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
             let cand_ref = cands.iter().find(|c| c.col == step.selected_col);
+            let branch_lp_value = cand_ref.map_or(0.5, |c| c.lp_value);
             let plunge_dir =
                 spawn::choose_plunge_direction(cand_ref, worker.policies.branch_selector.table());
             let [first, second] = spawn::spawn_branch_children(
@@ -963,6 +1031,12 @@ fn handle_optimal_node(
                 &mut worker.runtime.node_allocator,
                 &mut worker.runtime.clock,
             );
+            worker
+                .spawned_lp_values
+                .record(first.id, step.selected_col, branch_lp_value);
+            worker
+                .spawned_lp_values
+                .record(second.id, step.selected_col, branch_lp_value);
             Ok(OptimalDisposition::Finished(Box::new(
                 NodeStepKind::Branched {
                     step,
@@ -997,6 +1071,133 @@ fn build_paused_step_kind(
         ),
         updated_node: updated,
     }
+}
+
+fn record_child_lp_pseudocost(node: &store::StoredNode, child_obj: f64, worker: &mut WorkerState) {
+    if node.tree.depth == 0 {
+        return;
+    }
+    let Some(branch_col) = node.tree.last_branch_col else {
+        return;
+    };
+    let Some(parent_obj) = node.bound.parent_lp_obj else {
+        return;
+    };
+    let Some(last_delta) = node.payload.deltas.last() else {
+        return;
+    };
+    if last_delta.column != branch_col || last_delta.depth.is_some_and(|d| d != node.tree.depth) {
+        return;
+    }
+    let dir = match last_delta.side {
+        domain::Side::Upper => branch::BranchDirection::Down,
+        domain::Side::Lower => branch::BranchDirection::Up,
+    };
+    let lp_value = worker
+        .spawned_lp_values
+        .take(node.id, branch_col)
+        .unwrap_or(0.5);
+    let unit_gain_ppm = pseudocost::compute_unit_gain_ppm(lp_value, parent_obj, child_obj, dir);
+    let scoring = worker.policies.mip.branch.scoring;
+    worker
+        .policies
+        .branch_selector
+        .table_mut()
+        .record_observation(branch_col, dir, unit_gain_ppm, 0, scoring);
+    worker
+        .pending
+        .pseudocosts
+        .observations
+        .push(pseudocost::PseudocostObservation {
+            col: branch_col,
+            dir,
+            unit_gain_ppm,
+            probe_work_sub_ticks: 0,
+        });
+}
+
+fn record_trail_inference_bumps(
+    branch_trail: &trail::BranchTrail,
+    start_entry_idx: usize,
+    inference_scores: &mut BTreeMap<column::Id, u64>,
+    pending: &mut pseudocost::PendingPseudocostUpdates,
+) {
+    let Some(entries) = branch_trail.kernel().entries().get(start_entry_idx..) else {
+        return;
+    };
+    for entry in entries {
+        match entry.reason {
+            kernel_trail::TrailReason::Implication { trigger } => {
+                let trig_score = inference_scores.entry(trigger).or_insert(0);
+                *trig_score = trig_score.saturating_add(1);
+                pending.inference_bumps.push((trigger, 1));
+                let col_score = inference_scores.entry(entry.column).or_insert(0);
+                *col_score = col_score.saturating_add(1);
+                pending.inference_bumps.push((entry.column, 1));
+            }
+            kernel_trail::TrailReason::Constraint { .. }
+            | kernel_trail::TrailReason::Clause { .. } => {
+                let col_score = inference_scores.entry(entry.column).or_insert(0);
+                *col_score = col_score.saturating_add(1);
+                pending.inference_bumps.push((entry.column, 1));
+            }
+            kernel_trail::TrailReason::Root
+            | kernel_trail::TrailReason::Decision
+            | kernel_trail::TrailReason::ObjectiveCutoff { .. } => {}
+        }
+    }
+}
+
+fn build_inference_gains(
+    prob: &milp_core::problem::Problem,
+    km: &model::Model,
+    st: &structure::Structure,
+    branch_trail: &trail::BranchTrail,
+    primals: &[f64],
+    inference_scores: &BTreeMap<column::Id, u64>,
+) -> BTreeMap<column::Id, u64> {
+    let mut gains = BTreeMap::new();
+    for (col_id, col_def) in prob.columns().iter() {
+        if col_def.integrality() != column::Integrality::Integer {
+            continue;
+        }
+        let Some(bounds) = branch_trail.bounds(col_id) else {
+            continue;
+        };
+        if bounds.is_fixed() {
+            continue;
+        }
+        let Some(&lp_val) = primals.get(col_id.slot()) else {
+            continue;
+        };
+        if !lp_val.is_finite() {
+            continue;
+        }
+        let frac = (lp_val - lp_val.round()).abs();
+        if frac <= branch::INTEGRALITY_EPS {
+            continue;
+        }
+        let dyn_count = inference_scores.get(&col_id).copied().unwrap_or(0);
+        let dyn_ppm = dyn_count
+            .saturating_mul(INFER_DYNAMIC_BUMP_PPM)
+            .min(INFER_DYNAMIC_CAP_PPM);
+        let struct_links = st
+            .implications
+            .edges_of(col_id)
+            .len()
+            .saturating_add(st.cliques.cliques_of(col_id).len())
+            .saturating_add(km.literal_indicator_slots(col_id).len());
+        let struct_ppm = u64::try_from(struct_links)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(INFER_STRUCT_LINK_PPM)
+            .min(INFER_STRUCT_CAP_PPM);
+        let total = dyn_ppm.saturating_add(struct_ppm).min(INFER_TOTAL_CAP_PPM);
+        if total > 0 {
+            gains.insert(col_id, total);
+        }
+    }
+
+    gains
 }
 
 #[cfg(test)]
@@ -1481,5 +1682,104 @@ mod tests {
             "expected SB throttled by pending metrics, spent {}",
             sb_after.saturating_sub(sb_before)
         );
+    }
+
+    #[test]
+    fn worker_records_child_lp_pseudocost_observation_and_inference_gains() {
+        let mut mb = builder::Builder::new();
+        let x0 = mb.add_binary().unwrap();
+        let x1 = mb.add_binary().unwrap();
+        let x2 = mb.add_binary().unwrap();
+        // 2 x0 + 2 x1 + 2 x2 >= 3 and x0 + x1 <= 1 -> root LP has fractionality; branching on x0
+        // gives child LP objective increase recorded via parent_lp_obj.
+        mb.add_linear_domain(
+            vec![(x0, 2), (x1, 2), (x2, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 1)],
+            domain::Range::AtMost(1),
+            constraint::Origin::Model(constraint::Tag::new(1)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 2), (x1, 4), (x2, 6)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mut mip = policy::MipPolicy::default();
+        mip.branch.probe.max_pivots = policy::PositiveCount::const_new(4);
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 7, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut cpool = pool::CutPool::with_capacity(64);
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let root_res = {
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut clauses),
+                cut_pool: Some(&mut cpool),
+                cancel: None,
+            };
+            worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap()
+        };
+        let worker::NodeStepKind::Branched { step, children } = root_res.kind else {
+            panic!("expected root to branch");
+        };
+        let branch_col = step.selected_col;
+        let _ = w.flush_epoch_output();
+
+        // Execute child node with known parent_lp_obj; settling Optimal must push a real
+        // PseudocostObservation for branch_col into pending.pseudocosts.observations.
+        let mut child = children.into_iter().next().expect("child");
+        assert!(child.bound.parent_lp_obj.is_some());
+        child.bound.parent_lp_obj = Some(0.0);
+        let _child_res = {
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut clauses),
+                cut_pool: Some(&mut cpool),
+                cancel: None,
+            };
+            worker::run_node_step(&spec, &mut child, &mut w, &mut tables).unwrap()
+        };
+        let delta = w.flush_epoch_output();
+        assert!(
+            delta
+                .pseudocosts
+                .observations
+                .iter()
+                .any(|o| o.col == branch_col && o.probe_work_sub_ticks == 0 && o.unit_gain_ppm > 0),
+            "expected child LP pseudocost observation for {branch_col:?}, got {:?}",
+            delta.pseudocosts.observations
+        );
+
+        // Inference gains must populate from clique/implication structure + dynamic trail bumps.
+        w.policies.inference_scores.insert(x0, 2);
+        let gains = super::build_inference_gains(
+            &ctx.problems.problem,
+            &ctx.problems.kernel_model,
+            &ctx.problems.structure,
+            &w.relaxation.trail,
+            &[0.5, 0.5, 0.5],
+            &w.policies.inference_scores,
+        );
+        assert!(gains.get(&x0).copied().unwrap_or(0) >= 50_000);
     }
 }

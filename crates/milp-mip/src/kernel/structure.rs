@@ -454,6 +454,9 @@ impl Structure {
                     validity: root_validity,
                 });
             }
+            if let Some(vub) = try_extract_vub(terms, row.range, cols, root_validity) {
+                out.vubs.insert(vub);
+            }
         }
 
         // Indicator constraints lock both control literal and every payload term
@@ -619,6 +622,63 @@ fn try_extract_unit_clique(
     Some((sense, members))
 }
 
+fn try_extract_vub(
+    terms: &[model::CsrTerm],
+    range: milp_core::domain::Range,
+    cols: &[model::ColumnSpec],
+    validity: validity::Validity,
+) -> Option<VubEntry> {
+    if terms.len() != 2 {
+        return None;
+    }
+    let (Some(t0), Some(t1)) = (terms.first(), terms.get(1)) else {
+        return None;
+    };
+    if t0.column == t1.column || t0.coeff == 0 || t1.coeff == 0 {
+        return None;
+    }
+    let b0 = cols.get(t0.column.slot()).is_some_and(|c| c.binary);
+    let b1 = cols.get(t1.column.slot()).is_some_and(|c| c.binary);
+    if b0 == b1 {
+        return None;
+    }
+    let ((bin_id, a_bin), (var_id, a_var)) = if b0 {
+        (
+            (t0.column, i128::from(t0.coeff)),
+            (t1.column, i128::from(t1.coeff)),
+        )
+    } else {
+        (
+            (t1.column, i128::from(t1.coeff)),
+            (t0.column, i128::from(t0.coeff)),
+        )
+    };
+    let (lo, hi) = range.bounds();
+    let upper_rhs = if a_var > 0 {
+        hi.map(i128::from)
+    } else if a_var < 0 {
+        lo.map(i128::from)
+    } else {
+        None
+    }?;
+    if upper_rhs % a_var != 0 || a_bin % a_var != 0 {
+        return None;
+    }
+    let factor = a_bin.checked_neg()?.checked_div(a_var)?;
+    let offset = upper_rhs.checked_div(a_var)?;
+    if factor == 0 {
+        return None;
+    }
+
+    Some(VubEntry {
+        variable: var_id,
+        binary: bin_id,
+        factor,
+        offset,
+        validity,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use milp_core::clock;
@@ -674,5 +734,69 @@ mod tests {
         );
         // Unit indicator payload `b0 == 1 => y >= 2` registers an implication edge.
         assert_eq!(st.implications.edges().len(), 1);
+    }
+
+    #[test]
+    fn extract_populates_vubs_from_two_var_binary_coupled_rows() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        let mut mb = builder::Builder::new();
+        let y0 = mb.add_binary().unwrap();
+        let y1 = mb.add_binary().unwrap();
+        let x0 = mb.add_continuous(0, 1000).unwrap();
+        let x1 = mb.add_continuous(0, 1000).unwrap();
+        let x2 = mb.add_integer(0, 50).unwrap();
+
+        // x0 - 250*y0 <= 0  =>  x0 <= 250*y0 + 0
+        mb.add_linear_domain(vec![(x0, 1), (y0, -250)], domain::Range::AtMost(0), tag(0))
+            .unwrap();
+        // -2*x1 + 100*y1 >= -40  =>  x1 <= 50*y1 + 20
+        mb.add_linear_domain(
+            vec![(x1, -2), (y1, 100)],
+            domain::Range::AtLeast(-40),
+            tag(1),
+        )
+        .unwrap();
+        // x2 + 20*y0 <= 20  =>  x2 <= -20*y0 + 20
+        mb.add_linear_domain(vec![(x2, 1), (y0, 20)], domain::Range::AtMost(20), tag(2))
+            .unwrap();
+        // Pure binary clique y0 + y1 <= 1 must NOT pollute Structure::vubs.
+        mb.add_linear_domain(vec![(y0, 1), (y1, 1)], domain::Range::AtMost(1), tag(3))
+            .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(y0, 1), (y1, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+
+        let prob = mb.build().unwrap();
+        let km = model::Model::from_problem(&prob).unwrap();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+
+        assert!(st.vubs.entries_of(y0).is_empty());
+        assert!(st.vubs.entries_of(y1).is_empty());
+
+        let e0 = st.vubs.entries_of(x0);
+        assert_eq!(e0.len(), 1);
+        assert_eq!(
+            e0.first().map(|v| (v.binary, v.factor, v.offset)),
+            Some((y0, 250, 0))
+        );
+
+        let e1 = st.vubs.entries_of(x1);
+        assert_eq!(e1.len(), 1);
+        assert_eq!(
+            e1.first().map(|v| (v.binary, v.factor, v.offset)),
+            Some((y1, 50, 20))
+        );
+
+        let e2 = st.vubs.entries_of(x2);
+        assert_eq!(e2.len(), 1);
+        assert_eq!(
+            e2.first().map(|v| (v.binary, v.factor, v.offset)),
+            Some((y0, -20, 20))
+        );
     }
 }
