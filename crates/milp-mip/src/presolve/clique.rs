@@ -1697,6 +1697,54 @@ struct CliqueRowGroup {
     terms: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)>,
 }
 
+/// Per-column clique membership lists `(clique index, member polarity)` in ascending clique order.
+type ColumnCliqueIndex = Vec<Vec<(usize, kernel::structure::BinaryPolarity)>>;
+
+/// Whether [`index_clique_columns`] registered at least one in-range clique member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnIndexCoverage {
+    /// No clique member maps to a working column.
+    Empty,
+    /// At least one working column carries a clique membership.
+    Indexed,
+}
+
+/// Indexes each binary column to all cliques containing it (with its polarity in that clique).
+///
+/// `cliques` is ordered largest-first, so smaller clique indices break ties toward larger cliques.
+/// The `O(total members)` build is charged to `clock`; cancellation or frame expiry returns
+/// `None` before any row tightening starts.
+fn index_clique_columns(
+    num_cols: usize,
+    cliques: &kernel::structure::CliqueTable,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<(ColumnCliqueIndex, ColumnIndexCoverage)> {
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(num_cols.div_ceil(8)).unwrap_or(u64::MAX),
+    );
+    let mut col_cliques: ColumnCliqueIndex = vec![Vec::new(); num_cols];
+    let mut coverage = ColumnIndexCoverage::Empty;
+    for (c_idx, rec) in cliques.records().iter().enumerate() {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return None;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(rec.members.len().div_ceil(8)).unwrap_or(u64::MAX),
+        );
+        for m in &rec.members {
+            if let Some(entries) = col_cliques.get_mut(m.column.slot()) {
+                entries.push((c_idx, m.polarity));
+                coverage = ColumnIndexCoverage::Indexed;
+            }
+        }
+    }
+
+    Some((col_cliques, coverage))
+}
+
 fn tighten_with_cliques(
     ws: &mut working::Working,
     cliques: &kernel::structure::CliqueTable,
@@ -1707,25 +1755,11 @@ fn tighten_with_cliques(
     if cliques.records().is_empty() {
         return Ok(false);
     }
-    // Index each binary column to all cliques containing it (with its polarity in that clique).
-    // `cliques` is ordered largest-first, so smaller `c_idx` breaks ties toward larger cliques.
-    let mut col_cliques: Vec<Vec<(usize, kernel::structure::BinaryPolarity)>> =
-        vec![Vec::new(); ws.boxes.len()];
-    let mut any_indexed = false;
-    for (c_idx, rec) in cliques.records().iter().enumerate() {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
-            return Ok(false);
-        }
-        for m in &rec.members {
-            if let Some(entries) = col_cliques.get_mut(m.column.slot()) {
-                entries.push((c_idx, m.polarity));
-                any_indexed = true;
-            }
-        }
-    }
-    if !any_indexed {
+    let Some((col_cliques, ColumnIndexCoverage::Indexed)) =
+        index_clique_columns(ws.boxes.len(), cliques, cancel, clock)
+    else {
         return Ok(false);
-    }
+    };
 
     let mut progress = false;
     for r_idx in 0..ws.rows.len() {
@@ -1743,9 +1777,15 @@ fn tighten_with_cliques(
             u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(1),
         );
 
-        let Some(groups) =
-            assign_row_clique_groups(ws, row.orig_id, &row.terms, &col_cliques, cliques, clock)
-        else {
+        let Some(groups) = assign_row_clique_groups(
+            ws,
+            row.orig_id,
+            &row.terms,
+            &col_cliques,
+            cliques,
+            cancel,
+            clock,
+        ) else {
             continue;
         };
         if groups.is_empty() {
@@ -2099,9 +2139,19 @@ fn tighten_row_coefficients(
         {
             break;
         }
-        let Some(mut groups) =
-            assign_row_clique_groups(ws, row.orig_id, &row.terms, col_cliques, cliques, clock)
-        else {
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(row.terms.len().div_ceil(8)).unwrap_or(u64::MAX),
+        );
+        let Some(mut groups) = assign_row_clique_groups(
+            ws,
+            row.orig_id,
+            &row.terms,
+            col_cliques,
+            cliques,
+            cancel,
+            clock,
+        ) else {
             break;
         };
         if groups.is_empty() {
@@ -2152,7 +2202,19 @@ fn tighten_row_coefficients(
             let Some(&bounds) = ws.boxes.get(slot as usize) else {
                 continue;
             };
-            clock.record(clock::CounterFamily::Detection, 1);
+            // Slack evaluation and the incremental group refresh each scan the term's group once.
+            let group_len = term_group
+                .get(pos)
+                .copied()
+                .flatten()
+                .and_then(|g_idx| groups.get(g_idx))
+                .map_or(0, |grp| grp.terms.len());
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(group_len.div_ceil(4))
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+            );
 
             let span_anchor = if upper_side {
                 clique_most
@@ -2219,29 +2281,44 @@ fn tighten_row_coefficients(
     any_changed
 }
 
+/// Partitions a row's binary terms into disjoint clique groups by greedy hit-count priority.
+///
+/// Every clique membership of every binary term is gathered once as a
+/// `(clique, term, polarity)` hit and stably sorted by `(clique, term)`, so each clique's row hits
+/// form one contiguous run. Runs with at least two hits are visited by descending hit count (ties
+/// toward the smaller clique index, i.e. the larger clique), and each run claims its terms that
+/// are still unassigned, using the polarity of the column's first membership entry for that
+/// clique. The whole partition costs `O(H log H)` for `H` row-local clique memberships, all of
+/// it charged to `clock`; cancellation or frame expiry returns `None` so callers skip only this
+/// row while keeping every row already processed.
 fn assign_row_clique_groups(
     ws: &working::Working,
     row_orig_id: Option<problem::constraint::Id>,
     terms: &[(u32, i64)],
     col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
     cliques: &kernel::structure::CliqueTable,
+    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<CliqueRowGroup>> {
-    let mut hits: BTreeMap<usize, usize> = BTreeMap::new();
-    for &(slot, a) in terms {
+    let mut hits: Vec<(usize, usize, kernel::structure::BinaryPolarity)> = Vec::new();
+    for (t_idx, &(slot, a)) in terms.iter().enumerate() {
         if a == 0 || !ws.is_binary(slot) {
             continue;
         }
         let Some(entries) = col_cliques.get(slot as usize) else {
             continue;
         };
-        if !entries.is_empty() {
-            clock.record(
-                clock::CounterFamily::Detection,
-                u64::try_from(entries.len().div_ceil(8)).unwrap_or(1),
-            );
+        if entries.is_empty() {
+            continue;
         }
-        for &(c_idx, _) in entries {
+        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+            return None;
+        }
+        clock.record(
+            clock::CounterFamily::Detection,
+            u64::try_from(entries.len().div_ceil(8)).unwrap_or(u64::MAX),
+        );
+        for &(c_idx, pol) in entries {
             if let Some(id) = row_orig_id
                 && cliques
                     .records()
@@ -2250,35 +2327,73 @@ fn assign_row_clique_groups(
             {
                 continue;
             }
-            let count = hits.entry(c_idx).or_insert(0);
-            *count = count.saturating_add(1);
+            hits.push((c_idx, t_idx, pol));
         }
     }
-    let mut multi_cliques: Vec<(usize, usize)> =
-        hits.into_iter().filter(|&(_, count)| count >= 2).collect();
-    if multi_cliques.is_empty() {
+    if hits.len() < 2 {
         return Some(Vec::new());
     }
-    // Larger hit count first; tie-break by smaller `c_idx` (larger clique).
-    multi_cliques.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // Price the sort, run segmentation, run ordering, and claiming pass: `H (1 + log2 H) / 8`.
+    let log_hits = u64::from(usize::BITS.saturating_sub(hits.len().leading_zeros()));
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(hits.len().div_ceil(8))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(log_hits.saturating_add(1)),
+    );
+    // Stable sort: equal `(clique, term)` keys keep column-entry order, so the first entry wins.
+    hits.sort_by_key(|&(c_idx, t_idx, _)| (c_idx, t_idx));
+
+    // One `(start, end)` run per clique hit at least twice by this row.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0_usize;
+    while let Some(&(c_idx, _, _)) = hits.get(start) {
+        let len = hits
+            .get(start..)
+            .map_or(0, |tail| {
+                tail.iter().take_while(|hit| hit.0 == c_idx).count()
+            })
+            .max(1);
+        let end = start.saturating_add(len);
+        if len >= 2 {
+            runs.push((start, end));
+        }
+        start = end;
+    }
+    if runs.is_empty() {
+        return Some(Vec::new());
+    }
+    // Larger hit count first; runs start in ascending clique order, so ties break toward the
+    // smaller clique index (larger clique).
+    runs.sort_by_key(|&(run_start, run_end)| {
+        (Reverse(run_end.saturating_sub(run_start)), run_start)
+    });
 
     let mut term_assigned = vec![false; terms.len()];
     let mut groups: Vec<CliqueRowGroup> = Vec::new();
-    for (c_idx, _) in multi_cliques {
+    for (run_start, run_end) in runs {
+        let Some(run) = hits.get(run_start..run_end) else {
+            continue;
+        };
+        let Some(&(c_idx, _, _)) = run.first() else {
+            continue;
+        };
         let Some(rec) = cliques.records().get(c_idx) else {
             continue;
         };
         let mut selected: Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)> = Vec::new();
         let mut const_offset = 0_i128;
+        let mut prev_term: Option<usize> = None;
 
-        for (t_idx, &(slot, a)) in terms.iter().enumerate() {
-            if term_assigned.get(t_idx).copied().unwrap_or(true) || a == 0 || !ws.is_binary(slot) {
+        for &(_, t_idx, pol) in run {
+            if prev_term == Some(t_idx) {
                 continue;
             }
-            let Some(entries) = col_cliques.get(slot as usize) else {
+            prev_term = Some(t_idx);
+            if term_assigned.get(t_idx).copied().unwrap_or(true) {
                 continue;
-            };
-            let Some(&(_, pol)) = entries.iter().find(|&&(ci, _)| ci == c_idx) else {
+            }
+            let Some(&(slot, a)) = terms.get(t_idx) else {
                 continue;
             };
             let a_w = i128::from(a);
@@ -2658,11 +2773,14 @@ const fn negated_literal(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use milp_core::{clock, domain, problem, space};
 
     use super::super::clique;
     use super::super::record;
     use super::super::working;
+    use crate::kernel;
 
     fn test_clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
@@ -3055,5 +3173,311 @@ mod tests {
             .find(|r| r.live && r.terms.len() == 8)
             .expect("8-term row remains live");
         assert_eq!(tightened_row.upper, Some(10));
+    }
+
+    /// Comparable projection of one `CliqueRowGroup`.
+    type GroupView = (
+        usize,
+        bool,
+        i128,
+        i128,
+        i128,
+        Vec<(usize, u32, kernel::structure::BinaryPolarity, i128)>,
+    );
+
+    fn group_views(groups: &[clique::CliqueRowGroup]) -> Vec<GroupView> {
+        groups
+            .iter()
+            .map(|g| {
+                (
+                    g.c_idx,
+                    g.all_members_present,
+                    g.const_offset,
+                    g.min_contrib,
+                    g.max_contrib,
+                    g.terms.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Direct rescanning oracle for the row clique partition: count hits per clique, visit
+    /// cliques hit at least twice by descending count then ascending index, and let each claim
+    /// its still-unassigned terms with the polarity of the column's first entry for it.
+    fn reference_group_views(
+        ws: &working::Working,
+        row_orig_id: Option<problem::constraint::Id>,
+        terms: &[(u32, i64)],
+        col_cliques: &[Vec<(usize, kernel::structure::BinaryPolarity)>],
+        cliques: &kernel::structure::CliqueTable,
+    ) -> Vec<GroupView> {
+        let excluded = |c_idx: usize| {
+            row_orig_id.is_some()
+                && cliques
+                    .records()
+                    .get(c_idx)
+                    .is_some_and(|rec| rec.support == row_orig_id)
+        };
+        let mut hit_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for &(slot, a) in terms {
+            if a == 0 || !ws.is_binary(slot) {
+                continue;
+            }
+            for &(c_idx, _) in col_cliques.get(slot as usize).unwrap() {
+                if !excluded(c_idx) {
+                    *hit_counts.entry(c_idx).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut multi: Vec<(usize, usize)> = hit_counts
+            .into_iter()
+            .filter(|&(_, count)| count >= 2)
+            .collect();
+        multi.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+
+        let mut assigned = vec![false; terms.len()];
+        let mut out = Vec::new();
+        for (c_idx, _) in multi {
+            let rec = cliques.records().get(c_idx).unwrap();
+            let mut selected = Vec::new();
+            let mut const_offset = 0_i128;
+            for (t_idx, &(slot, a)) in terms.iter().enumerate() {
+                if *assigned.get(t_idx).unwrap() || a == 0 || !ws.is_binary(slot) {
+                    continue;
+                }
+                let entries = col_cliques.get(slot as usize).unwrap();
+                let Some(&(_, pol)) = entries.iter().find(|e| e.0 == c_idx) else {
+                    continue;
+                };
+                let w = i128::from(a);
+                let (offset, lit_w) = match pol {
+                    kernel::structure::BinaryPolarity::One => (0, w),
+                    kernel::structure::BinaryPolarity::Zero => (w, -w),
+                };
+                const_offset += offset;
+                selected.push((t_idx, slot, pol, lit_w));
+            }
+            if selected.len() < 2 {
+                continue;
+            }
+            for s in &selected {
+                *assigned.get_mut(s.0).unwrap() = true;
+            }
+            let all_present = selected.len() == rec.members.len()
+                && matches!(rec.sense, kernel::structure::CliqueSense::ExactlyOne);
+            let lo = selected.iter().map(|s| s.3).min().unwrap();
+            let hi = selected.iter().map(|s| s.3).max().unwrap();
+            let (min_lit, max_lit) = if all_present {
+                (lo, hi)
+            } else {
+                (lo.min(0), hi.max(0))
+            };
+            out.push((
+                c_idx,
+                all_present,
+                const_offset,
+                const_offset + min_lit,
+                const_offset + max_lit,
+                selected,
+            ));
+        }
+        out
+    }
+
+    /// Builds `n` binaries with precedence rows `x_i - x_{i+k} <= 0` for `k = 1..=stride`, one
+    /// dense knapsack row over every column, and the matching clique table: mixed-polarity pair
+    /// cliques `{x_i = 1, x_{i+k} = 0}`, one `ExactlyOne` triple on the first three columns, and
+    /// one pair clique supported by the knapsack row itself (which the row must ignore).
+    fn precedence_knapsack_fixture(
+        n: usize,
+        stride: usize,
+    ) -> (
+        working::Working,
+        usize,
+        kernel::structure::CliqueTable,
+        clock::DetClock,
+    ) {
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+        for (i, &xi) in xs.iter().enumerate() {
+            for &xj in xs.iter().skip(i + 1).take(stride) {
+                b.add_linear_domain(vec![(xi, 1), (xj, -1)], domain::Range::AtMost(0), tag)
+                    .unwrap();
+            }
+        }
+        let knapsack: Vec<_> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| (x, i64::try_from(i % 7).unwrap() + 2))
+            .collect();
+        b.add_linear_domain(
+            knapsack,
+            domain::Range::AtMost(i64::try_from(n).unwrap()),
+            tag,
+        )
+        .unwrap();
+        b.objective(vec![(xs.first().copied().unwrap(), 1)])
+            .unwrap();
+        let prob = b.build().unwrap();
+
+        let mut clk = test_clock();
+        let ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+        let row_idx = ws.rows.iter().position(|r| r.terms.len() == n).unwrap();
+        let row_id = ws.rows.get(row_idx).unwrap().orig_id;
+
+        let lit = |x: problem::column::Id, pol: kernel::structure::BinaryPolarity| {
+            kernel::structure::BinaryLiteral::new(x, pol)
+        };
+        let record = |members: Vec<kernel::structure::BinaryLiteral>,
+                      sense: kernel::structure::CliqueSense,
+                      support: Option<problem::constraint::Id>| {
+            kernel::structure::CliqueRecord {
+                members,
+                sense,
+                support,
+                validity: kernel::structure::global_validity(),
+            }
+        };
+        let one = kernel::structure::BinaryPolarity::One;
+        let zero = kernel::structure::BinaryPolarity::Zero;
+        let mut table = kernel::structure::CliqueTable::new();
+        table.insert(record(
+            xs.iter().take(3).map(|&x| lit(x, one)).collect(),
+            kernel::structure::CliqueSense::ExactlyOne,
+            None,
+        ));
+        table.insert(record(
+            xs.iter().skip(3).take(2).map(|&x| lit(x, one)).collect(),
+            kernel::structure::CliqueSense::AtMostOne,
+            row_id,
+        ));
+        for (i, &xi) in xs.iter().enumerate() {
+            for &xj in xs.iter().skip(i + 1).take(stride) {
+                table.insert(record(
+                    vec![lit(xi, one), lit(xj, zero)],
+                    kernel::structure::CliqueSense::AtMostOne,
+                    None,
+                ));
+            }
+        }
+        (ws, row_idx, table, clk)
+    }
+
+    #[test]
+    fn row_clique_partition_matches_rescanning_oracle_and_charges_near_linear_work() {
+        for stride in 1..=3_usize {
+            // `(charged sub-ticks, row length)` per rung, compared by exact cross-multiplication.
+            let mut rung_work: Vec<(u128, u128)> = Vec::new();
+            let mut prev_work = 0_u64;
+            for n in [100_usize, 1_000, 10_000] {
+                let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(n, stride);
+                let (col_cliques, coverage) =
+                    clique::index_clique_columns(ws.boxes.len(), &table, None, &mut clk).unwrap();
+                assert_eq!(coverage, clique::ColumnIndexCoverage::Indexed);
+                let row = ws.rows.get(row_idx).unwrap();
+                assert!(
+                    row.orig_id.is_some(),
+                    "self-support exclusion needs a row id"
+                );
+
+                let before = clk.spent_sub_ticks();
+                let groups = clique::assign_row_clique_groups(
+                    &ws,
+                    row.orig_id,
+                    &row.terms,
+                    &col_cliques,
+                    &table,
+                    None,
+                    &mut clk,
+                )
+                .unwrap();
+                let work = clk.spent_sub_ticks().saturating_sub(before);
+
+                // Disjoint groups of at least two terms that never use the row's own clique.
+                let mut seen = vec![false; row.terms.len()];
+                for grp in &groups {
+                    assert!(grp.terms.len() >= 2);
+                    assert_ne!(grp.c_idx, 1, "self-supported clique must be ignored");
+                    for &(t_idx, _, _, _) in &grp.terms {
+                        let slot = seen.get_mut(t_idx).unwrap();
+                        assert!(!*slot);
+                        *slot = true;
+                    }
+                }
+                assert!(groups.iter().any(|g| g.c_idx == 0 && g.all_members_present));
+                // The oracle is `O(cliques * terms)`; check it on the sizes where that is cheap.
+                if n <= 1_000 {
+                    assert_eq!(
+                        group_views(&groups),
+                        reference_group_views(&ws, row.orig_id, &row.terms, &col_cliques, &table)
+                    );
+                }
+
+                assert!(work > prev_work, "charged work must grow with the row");
+                prev_work = work;
+                rung_work.push((u128::from(work), u128::try_from(n).unwrap()));
+            }
+            // Per-term work `w_i / n_i` may grow by at most 3x between any two rungs.
+            for &(w_hi, n_hi) in &rung_work {
+                for &(w_lo, n_lo) in &rung_work {
+                    assert!(
+                        w_hi * n_lo <= 3 * w_lo * n_hi,
+                        "per-term work must stay near-linear across the ladder: {rung_work:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn row_clique_partition_and_index_stop_smoothly_on_expiry_or_cancellation() {
+        let (ws, row_idx, table, mut clk) = precedence_knapsack_fixture(200, 2);
+        let row = ws.rows.get(row_idx).unwrap();
+        let (col_cliques, _) =
+            clique::index_clique_columns(ws.boxes.len(), &table, None, &mut clk).unwrap();
+
+        // An exhausted frame skips the row instead of partitioning it.
+        {
+            let mut frame = clk.push_frame_sub_ticks(0);
+            let expired = frame.clock_mut();
+            assert!(clique::index_clique_columns(ws.boxes.len(), &table, None, expired).is_none());
+            assert!(
+                clique::assign_row_clique_groups(
+                    &ws,
+                    row.orig_id,
+                    &row.terms,
+                    &col_cliques,
+                    &table,
+                    None,
+                    expired,
+                )
+                .is_none()
+            );
+        }
+
+        let cancel = clock::CancelToken::new();
+        cancel.cancel();
+        assert!(
+            clique::index_clique_columns(ws.boxes.len(), &table, Some(&cancel), &mut clk).is_none()
+        );
+        assert!(
+            clique::assign_row_clique_groups(
+                &ws,
+                row.orig_id,
+                &row.terms,
+                &col_cliques,
+                &table,
+                Some(&cancel),
+                &mut clk,
+            )
+            .is_none()
+        );
+
+        // A table whose members lie outside the working columns indexes nothing.
+        let (empty_cols, coverage) =
+            clique::index_clique_columns(0, &table, None, &mut clk).unwrap();
+        assert!(empty_cols.is_empty());
+        assert_eq!(coverage, clique::ColumnIndexCoverage::Empty);
     }
 }

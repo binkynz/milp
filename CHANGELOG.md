@@ -50,6 +50,15 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 - **Lean `milp-cli`:** Updated the `milp` binary (`solve`, `check`, `verify`) directly onto the
   v3 `milp` facade API.
 
+### Fixed
+
+- **Honest work metering in walk-based repair and clique presolve (`milp-mip`):** the walk-based
+  repair heuristic now stops at its first feasible point (after a metered objective polish and
+  equality two-opt descent) instead of spinning with a dense objective re-evaluation per lap, and
+  charges every scan, re-landing, delta evaluation and setup loop to `DetClock` in proportion to the
+  entries it touches. Row clique grouping in presolve is now a sorted-run partition with near-linear,
+  metered work instead of a per-row rescan, and stops smoothly on frame expiry.
+
 ### Removed
 
 - Consolidated and retired legacy transitional crates (`milp-lp`, `milp-presolve`, `milp-cuts`,
