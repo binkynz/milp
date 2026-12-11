@@ -146,7 +146,7 @@ pub fn run(
 
     // Build directed binary implication graph (`lit -> target`) with an O(|C|) prefix/suffix
     // gadget for cliques of size >= 3, avoiding O(|C|^2) pairwise edge expansion.
-    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut adj: Vec<(u32, u32)> = Vec::new();
     let mut seen_imps: BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)> = BTreeSet::new();
     let lit_count = ws.boxes.len().saturating_mul(2);
     let mut next_aux_node = u32::try_from(lit_count).unwrap_or(u32::MAX);
@@ -165,8 +165,8 @@ pub fn run(
             clock.record(clock::CounterFamily::Detection, 1);
             let trig_a = literal_node_id(lit_a);
             let trig_b = literal_node_id(lit_b);
-            adj.entry(trig_a).or_default().push(trig_b ^ 1);
-            adj.entry(trig_b).or_default().push(trig_a ^ 1);
+            adj.push((trig_a, trig_b ^ 1));
+            adj.push((trig_b, trig_a ^ 1));
             push_unique_implication(
                 &mut implications,
                 &mut seen_imps,
@@ -188,8 +188,8 @@ pub fn run(
                 },
             );
             if matches!(sense, kernel::structure::CliqueSense::ExactlyOne) {
-                adj.entry(trig_a ^ 1).or_default().push(trig_b);
-                adj.entry(trig_b ^ 1).or_default().push(trig_a);
+                adj.push((trig_a ^ 1, trig_b));
+                adj.push((trig_b ^ 1, trig_a));
                 push_unique_implication(
                     &mut implications,
                     &mut seen_imps,
@@ -243,17 +243,17 @@ pub fn run(
             let neg_i = node_i ^ 1;
             let p_i = p_base.saturating_add(i_u32);
             let s_i = s_base.saturating_add(i_u32);
-            adj.entry(p_i).or_default().push(neg_i);
-            adj.entry(s_i).or_default().push(neg_i);
+            adj.push((p_i, neg_i));
+            adj.push((s_i, neg_i));
             if i_u32 > 0 {
                 let p_prev = p_base.saturating_add(i_u32.saturating_sub(1));
-                adj.entry(p_i).or_default().push(p_prev);
-                adj.entry(node_i).or_default().push(p_prev);
+                adj.push((p_i, p_prev));
+                adj.push((node_i, p_prev));
             }
             if i_u32.saturating_add(1) < deg_u32 {
                 let s_next = s_base.saturating_add(i_u32.saturating_add(1));
-                adj.entry(s_i).or_default().push(s_next);
-                adj.entry(node_i).or_default().push(s_next);
+                adj.push((s_i, s_next));
+                adj.push((node_i, s_next));
             }
         }
     }
@@ -297,8 +297,8 @@ pub fn run(
                     let one_ok = i128::from(a) >= lo && i128::from(a) <= hi;
                     if zero_ok && !one_ok {
                         let dst = target.saturating_mul(2) | 1;
-                        adj.entry(trig).or_default().push(dst);
-                        adj.entry(dst ^ 1).or_default().push(trig ^ 1);
+                        adj.push((trig, dst));
+                        adj.push((dst ^ 1, trig ^ 1));
                         push_unique_implication(
                             &mut implications,
                             &mut seen_imps,
@@ -314,8 +314,8 @@ pub fn run(
                         );
                     } else if one_ok && !zero_ok {
                         let dst = target.saturating_mul(2);
-                        adj.entry(trig).or_default().push(dst);
-                        adj.entry(dst ^ 1).or_default().push(trig ^ 1);
+                        adj.push((trig, dst));
+                        adj.push((dst ^ 1, trig ^ 1));
                         push_unique_implication(
                             &mut implications,
                             &mut seen_imps,
@@ -349,16 +349,13 @@ pub fn run(
         }
     }
 
-    for list in adj.values_mut() {
-        list.sort_unstable();
-        list.dedup();
-    }
+    let graph = ImplicationGraph::from_edges(adj);
 
     // Run Tarjan SCC over `0..lit_count`: check `comp[x] == comp[!x]` (contradiction) and
     // contract equivalent literals `(target = source)` / `(target = 1 - source)` without losing
     // partial work discovered prior to any budget expiration!
     let mut modified = subsumption_modified
-        | harvest_tarjan_equivalences(ws, lit_count, &adj, acceptance, cancel, clock)?;
+        | harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)?;
 
     // Also run clique-partitioned activity check on linear rows for extra bound tightening!
     if !clock::CancelToken::any_cancelled(cancel) && !clock.is_frame_expired() {
@@ -645,7 +642,7 @@ fn push_unique_implication(
 }
 
 struct LinearImplicationCtx<'a> {
-    adj: &'a mut BTreeMap<u32, Vec<u32>>,
+    adj: &'a mut Vec<(u32, u32)>,
     implications: &'a mut kernel::structure::ImplicationTable,
     seen_imps: &'a mut BTreeSet<(u32, domain::Side, i64, u32, domain::Side, i64)>,
     root_val: milp_core::space::validity::Validity,
@@ -707,11 +704,11 @@ fn populate_two_var_linear_implications(
                     };
                     if !ok0 && !ok1 {
                         // Self-forcing: `src == v_src` is infeasible -> `src == v_src => src == 1 - v_src`.
-                        ctx.adj.entry(trig_node).or_default().push(trig_node ^ 1);
+                        ctx.adj.push((trig_node, trig_node ^ 1));
                     } else if !ok0 && ok1 {
                         let dst_node = dst.saturating_mul(2);
-                        ctx.adj.entry(trig_node).or_default().push(dst_node);
-                        ctx.adj.entry(dst_node ^ 1).or_default().push(trig_node ^ 1);
+                        ctx.adj.push((trig_node, dst_node));
+                        ctx.adj.push((dst_node ^ 1, trig_node ^ 1));
                         push_unique_implication(
                             ctx.implications,
                             ctx.seen_imps,
@@ -727,8 +724,8 @@ fn populate_two_var_linear_implications(
                         );
                     } else if ok0 && !ok1 {
                         let dst_node = dst.saturating_mul(2) | 1;
-                        ctx.adj.entry(trig_node).or_default().push(dst_node);
-                        ctx.adj.entry(dst_node ^ 1).or_default().push(trig_node ^ 1);
+                        ctx.adj.push((trig_node, dst_node));
+                        ctx.adj.push((dst_node ^ 1, trig_node ^ 1));
                         push_unique_implication(
                             ctx.implications,
                             ctx.seen_imps,
@@ -1373,7 +1370,7 @@ pub(crate) fn harvest_implication_scc(
     }
 
     let root_val = kernel::structure::global_validity();
-    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut adj: Vec<(u32, u32)> = Vec::new();
     for edge in implications.edges() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
@@ -1391,37 +1388,107 @@ pub(crate) fn harvest_implication_scc(
             continue;
         }
         clock.record(clock::CounterFamily::Detection, 1);
-        adj.entry(u).or_default().push(v);
-        adj.entry(v ^ 1).or_default().push(u ^ 1);
+        adj.push((u, v));
+        adj.push((v ^ 1, u ^ 1));
     }
     if adj.is_empty() {
         return Ok(false);
     }
-    for list in adj.values_mut() {
-        list.sort_unstable();
-        list.dedup();
+    let graph = ImplicationGraph::from_edges(adj);
+
+    harvest_tarjan_equivalences(ws, lit_count, &graph, acceptance, cancel, clock)
+}
+
+/// Directed implication graph in compressed sparse-row form.
+///
+/// Built once from a `(source, target)` edge list that is sorted and deduplicated, so every
+/// neighbour slice is strictly increasing and `sources` lists the nodes
+/// with outgoing edges in ascending order. Lookups are `O(1)` slice accesses instead of
+/// ordered-map searches.
+struct ImplicationGraph {
+    /// `offsets[u]..offsets[u + 1]` indexes the targets of node `u`; length `node_bound + 1`.
+    offsets: Vec<usize>,
+    /// Concatenated strictly increasing target lists.
+    targets: Vec<u32>,
+    /// Nodes with at least one outgoing edge, ascending.
+    sources: Vec<u32>,
+    /// One past the largest node referenced as a source or a target (`0` when empty).
+    node_bound: usize,
+}
+
+impl ImplicationGraph {
+    fn from_edges(mut edges: Vec<(u32, u32)>) -> Self {
+        edges.sort_unstable();
+        edges.dedup();
+        let node_bound = edges
+            .iter()
+            .map(|&(u, v)| u.max(v))
+            .max()
+            .map_or(0, |m| (m as usize).saturating_add(1));
+        let mut offsets = vec![0_usize; node_bound.saturating_add(1)];
+        let mut sources: Vec<u32> = Vec::new();
+        for &(u, _) in &edges {
+            if let Some(count) = offsets.get_mut((u as usize).saturating_add(1)) {
+                *count = count.saturating_add(1);
+            }
+            if sources.last() != Some(&u) {
+                sources.push(u);
+            }
+        }
+        let mut running = 0_usize;
+        for slot in &mut offsets {
+            running = running.saturating_add(*slot);
+            *slot = running;
+        }
+        let targets = edges.into_iter().map(|(_, v)| v).collect();
+        Self {
+            offsets,
+            targets,
+            sources,
+            node_bound,
+        }
     }
 
-    harvest_tarjan_equivalences(ws, lit_count, &adj, acceptance, cancel, clock)
+    fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    fn node_bound(&self) -> usize {
+        self.node_bound
+    }
+
+    fn sources(&self) -> &[u32] {
+        &self.sources
+    }
+
+    fn neighbors(&self, u: u32) -> &[u32] {
+        let idx = u as usize;
+        match (
+            self.offsets.get(idx),
+            self.offsets.get(idx.saturating_add(1)),
+        ) {
+            (Some(&start), Some(&end)) => self.targets.get(start..end).unwrap_or(&[]),
+            _ => &[],
+        }
+    }
+
+    fn has_edge(&self, u: u32, v: u32) -> bool {
+        self.neighbors(u).binary_search(&v).is_ok()
+    }
 }
 
 fn harvest_tarjan_equivalences(
     ws: &mut working::Working,
     lit_count: usize,
-    adj: &BTreeMap<u32, Vec<u32>>,
+    graph: &ImplicationGraph,
     acceptance: space::Acceptance,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
-    if adj.is_empty() || lit_count < 2 {
+    if graph.is_empty() || lit_count < 2 {
         return Ok(false);
     }
-    let max_adj_node = adj
-        .iter()
-        .flat_map(|(&u, nbrs)| core::iter::once(u).chain(nbrs.iter().copied()))
-        .max()
-        .map_or(0, |m| (m as usize).saturating_add(1));
-    let total_nodes = lit_count.max(max_adj_node);
+    let total_nodes = lit_count.max(graph.node_bound());
 
     let mut index = vec![u32::MAX; total_nodes];
     let mut lowlink = vec![u32::MAX; total_nodes];
@@ -1431,9 +1498,8 @@ fn harvest_tarjan_equivalences(
     let mut cur_index = 0_u32;
     let mut num_comps = 0_u32;
 
-    // Iterative Tarjan DFS over active nodes referenced in `adj` so deep graphs never overflow stack.
-    let mut active_nodes: Vec<u32> = adj.keys().copied().collect();
-    active_nodes.sort_unstable();
+    // Iterative Tarjan DFS over nodes with outgoing edges (ascending) so deep graphs never overflow stack.
+    let active_nodes = graph.sources();
 
     struct Frame {
         node: u32,
@@ -1443,7 +1509,7 @@ fn harvest_tarjan_equivalences(
     let mut edge_visits = 0_u64;
     let mut dfs_aborted = false;
 
-    for start in active_nodes {
+    for start in active_nodes.iter().copied() {
         if dfs_aborted || clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
             break;
         }
@@ -1476,7 +1542,7 @@ fn harvest_tarjan_equivalences(
                 }
             }
             let u = top.node;
-            let nbrs = adj.get(&u).map_or(&[][..], Vec::as_slice);
+            let nbrs = graph.neighbors(u);
             if let Some(&v) = nbrs.get(top.next_edge) {
                 top.next_edge = top.next_edge.saturating_add(1);
                 let v_idx = v as usize;
@@ -1570,7 +1636,7 @@ fn harvest_tarjan_equivalences(
         let Ok(col_u32) = u32::try_from(col) else {
             continue;
         };
-        if adj.get(&pos_u32).is_some_and(|n| n.contains(&neg_u32)) {
+        if graph.has_edge(pos_u32, neg_u32) {
             match ws.fix_column(col_u32, 0, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
                     return Err(ws.contradiction.clone().unwrap_or(
@@ -1583,7 +1649,7 @@ fn harvest_tarjan_equivalences(
                 working::BoundUpdate::Updated => progress = true,
                 working::BoundUpdate::Unchanged => {}
             }
-        } else if adj.get(&neg_u32).is_some_and(|n| n.contains(&pos_u32)) {
+        } else if graph.has_edge(neg_u32, pos_u32) {
             match ws.fix_column(col_u32, 1, record::Fixing::Implication, None) {
                 working::BoundUpdate::Infeasible => {
                     return Err(ws.contradiction.clone().unwrap_or(
@@ -3479,5 +3545,63 @@ mod tests {
             clique::index_clique_columns(0, &table, None, &mut clk).unwrap();
         assert!(empty_cols.is_empty());
         assert_eq!(coverage, clique::ColumnIndexCoverage::Empty);
+    }
+
+    #[test]
+    fn implication_graph_matches_ordered_map_adjacency_across_scaling_ladder() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u32| -> u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((state >> 33) % u64::from(bound)).unwrap()
+        };
+        for k in 1_u32..=3 {
+            for (nodes, edge_count) in [(4_u32, 6_usize), (40, 150), (400, 2_000)] {
+                let nodes = nodes.saturating_mul(k);
+                let edge_count = edge_count.saturating_mul(usize::try_from(k).unwrap());
+                let mut edges = Vec::new();
+                for _ in 0..edge_count {
+                    edges.push((next(nodes), next(nodes)));
+                }
+                // Duplicates and self-loops must collapse exactly as the ordered-map form does.
+                if let Some(&first) = edges.first() {
+                    edges.push(first);
+                    edges.push((first.0, first.0));
+                }
+
+                let mut reference: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                for &(u, v) in &edges {
+                    reference.entry(u).or_default().push(v);
+                }
+                for list in reference.values_mut() {
+                    list.sort_unstable();
+                    list.dedup();
+                }
+                let ref_bound = reference
+                    .iter()
+                    .flat_map(|(&u, nbrs)| core::iter::once(u).chain(nbrs.iter().copied()))
+                    .max()
+                    .map_or(0, |m| usize::try_from(m).unwrap() + 1);
+
+                let graph = clique::ImplicationGraph::from_edges(edges);
+                assert_eq!(graph.is_empty(), reference.is_empty());
+                assert_eq!(graph.node_bound(), ref_bound);
+                let ref_sources: Vec<u32> = reference.keys().copied().collect();
+                assert_eq!(graph.sources(), ref_sources.as_slice());
+                for u in 0..nodes.saturating_add(2) {
+                    let expected = reference.get(&u).map_or(&[][..], Vec::as_slice);
+                    assert_eq!(graph.neighbors(u), expected);
+                    for v in 0..nodes.saturating_add(2) {
+                        assert_eq!(graph.has_edge(u, v), expected.contains(&v));
+                    }
+                }
+            }
+        }
+        let empty = clique::ImplicationGraph::from_edges(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.node_bound(), 0);
+        assert!(empty.sources().is_empty());
+        assert!(empty.neighbors(0).is_empty());
     }
 }

@@ -1,5 +1,12 @@
 //! Reversible integer/continuous column domain trail, literals, and `O(1)`
 //! premise metadata for propagation and conflict resolution.
+//!
+//! Every recorded tightening carries a back-link to the previous tightening of
+//! the same `(column, side)`, and each side keeps the index of its newest
+//! tightening. Because a side only ever tightens strictly along the trail, the
+//! chain is monotone, so depth queries such as [`Trail::falsified_depth`] and
+//! [`Trail::premise_depth`] walk back from the head over the satisfying suffix
+//! only, instead of scanning the whole trail.
 
 use std::collections::BTreeMap;
 
@@ -316,6 +323,7 @@ struct SideMeta {
     reason: TrailReason,
     previous_depth: u32,
     previous_reason: TrailReason,
+    head: Option<usize>,
 }
 
 impl Default for SideMeta {
@@ -325,6 +333,7 @@ impl Default for SideMeta {
             reason: TrailReason::Root,
             previous_depth: 0,
             previous_reason: TrailReason::Root,
+            head: None,
         }
     }
 }
@@ -335,12 +344,42 @@ struct ColMeta {
     upper: SideMeta,
 }
 
+impl ColMeta {
+    const fn side(&self, side: domain::Side) -> &SideMeta {
+        match side {
+            domain::Side::Lower => &self.lower,
+            domain::Side::Upper => &self.upper,
+        }
+    }
+
+    const fn side_mut(&mut self, side: domain::Side) -> &mut SideMeta {
+        match side {
+            domain::Side::Lower => &mut self.lower,
+            domain::Side::Upper => &mut self.upper,
+        }
+    }
+}
+
+/// Earliest tightening on a `(column, side)` chain satisfying a monotone predicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainHit {
+    /// The side was never tightened on the active trail.
+    Empty,
+    /// The endpoint before the first tightening already satisfied the predicate.
+    BeforeFirst,
+    /// The earliest satisfying tightening was recorded at this decision depth.
+    At(u32),
+    /// No tightening on the chain satisfies the predicate.
+    Never,
+}
+
 /// Reversible column bound trail with `O(1)` decision-depth and reason queries.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trail {
     boxes: Vec<ColBox>,
     entries: Vec<TrailEntry>,
+    links: Vec<Option<usize>>,
     meta_history: Vec<(usize, domain::Side, u32, TrailReason)>,
     meta: Vec<ColMeta>,
     decision_marks: Vec<TrailMark>,
@@ -362,6 +401,7 @@ impl Trail {
         Self {
             boxes,
             entries: Vec::new(),
+            links: Vec::new(),
             meta_history: Vec::new(),
             meta: vec![ColMeta::default(); n],
             decision_marks: Vec::new(),
@@ -450,23 +490,25 @@ impl Trail {
                 if let Some(cell) = self.boxes.get_mut(slot) {
                     *cell = next;
                 }
-                let (prev_depth, prev_reason) = if let Some(cm) = self.meta.get_mut(slot) {
-                    let sm = match literal.side {
-                        domain::Side::Lower => &mut cm.lower,
-                        domain::Side::Upper => &mut cm.upper,
-                    };
+                let entry_idx = self.entries.len();
+                let (prev_depth, prev_reason, prev_head) = if let Some(cm) = self.meta.get_mut(slot)
+                {
+                    let sm = cm.side_mut(literal.side);
                     let old_d = sm.depth;
                     let old_r = sm.reason;
+                    let old_head = sm.head;
                     sm.previous_depth = old_d;
                     sm.previous_reason = old_r;
                     sm.depth = self.depth;
                     sm.reason = reason;
-                    (old_d, old_r)
+                    sm.head = Some(entry_idx);
+                    (old_d, old_r, old_head)
                 } else {
-                    (0, TrailReason::Root)
+                    (0, TrailReason::Root, None)
                 };
                 self.meta_history
                     .push((slot, literal.side, prev_depth, prev_reason));
+                self.links.push(prev_head);
                 self.entries.push(TrailEntry {
                     column: literal.column,
                     side: literal.side,
@@ -494,15 +536,15 @@ impl Trail {
                     domain::Side::Upper => cbox.upper = entry.previous,
                 }
             }
-            if let Some((_, _, old_depth, old_reason)) = self.meta_history.pop()
-                && let Some(cm) = self.meta.get_mut(slot)
-            {
-                let sm = match entry.side {
-                    domain::Side::Lower => &mut cm.lower,
-                    domain::Side::Upper => &mut cm.upper,
-                };
-                sm.depth = old_depth;
-                sm.reason = old_reason;
+            let restored = self.meta_history.pop();
+            let link = self.links.pop().flatten();
+            if let Some(cm) = self.meta.get_mut(slot) {
+                let sm = cm.side_mut(entry.side);
+                if let Some((_, _, old_depth, old_reason)) = restored {
+                    sm.depth = old_depth;
+                    sm.reason = old_reason;
+                }
+                sm.head = link;
             }
         }
         while self
@@ -529,82 +571,79 @@ impl Trail {
         let Some(cm) = self.meta.get(column.slot()) else {
             return 0;
         };
-        let side_depth = match side {
-            domain::Side::Lower => cm.lower.depth,
-            domain::Side::Upper => cm.upper.depth,
-        };
-        if side_depth == 0 {
+        let sm = cm.side(side);
+        if sm.depth == 0 {
             return 0;
         }
         let satisfied_by_value = |v: i64| match side {
             domain::Side::Lower => v >= threshold,
             domain::Side::Upper => v <= threshold,
         };
-        let satisfied_by_ep = |ep: domain::Endpoint| ep.finite().is_some_and(satisfied_by_value);
 
-        let mut matching = self
-            .entries
-            .iter()
-            .filter(|e| e.column == column && e.side == side);
-        let Some(first) = matching.next() else {
-            return side_depth;
-        };
-        if satisfied_by_ep(first.previous) {
-            return 0;
+        match self.earliest_on_chain(sm.head, satisfied_by_value) {
+            ChainHit::BeforeFirst => 0,
+            ChainHit::At(depth) => depth,
+            ChainHit::Empty | ChainHit::Never => sm.depth,
         }
-        if satisfied_by_value(first.applied) {
-            return first.depth;
-        }
-        for entry in matching {
-            if satisfied_by_value(entry.applied) {
-                return entry.depth;
-            }
-        }
-
-        side_depth
     }
 
     /// Decision depth at which the active trail box first strictly falsified `lit`
     /// (`upper < value` for `Lower`, `lower > value` for `Upper`).
     #[must_use]
     pub fn falsified_depth(&self, lit: Literal) -> u32 {
-        let opp_side = lit.side.other();
         let Some(cm) = self.meta.get(lit.column.slot()) else {
             return 0;
         };
-        let side_depth = match opp_side {
-            domain::Side::Lower => cm.lower.depth,
-            domain::Side::Upper => cm.upper.depth,
-        };
-        if side_depth == 0 {
+        let sm = cm.side(lit.side.other());
+        if sm.depth == 0 {
             return 0;
         }
         let falsified_by_value = |v: i64| match lit.side {
             domain::Side::Lower => v < lit.value,
             domain::Side::Upper => v > lit.value,
         };
-        let falsified_by_ep = |ep: domain::Endpoint| ep.finite().is_some_and(falsified_by_value);
 
-        let mut matching = self
-            .entries
-            .iter()
-            .filter(|e| e.column == lit.column && e.side == opp_side);
-        let Some(first) = matching.next() else {
-            return side_depth;
+        match self.earliest_on_chain(sm.head, falsified_by_value) {
+            ChainHit::BeforeFirst => 0,
+            ChainHit::At(depth) => depth,
+            ChainHit::Empty | ChainHit::Never => sm.depth,
+        }
+    }
+
+    /// Finds the earliest tightening on the chain ending at `head` whose applied
+    /// value satisfies `holds`, which must be monotone along the chain (once a
+    /// tightening satisfies it, every later tightening of that side does too).
+    ///
+    /// Each side tightens strictly, so the satisfying tightenings form a suffix
+    /// of the chain: the walk visits only that suffix plus one boundary entry.
+    fn earliest_on_chain<F>(&self, head: Option<usize>, holds: F) -> ChainHit
+    where
+        F: Fn(i64) -> bool,
+    {
+        let Some(mut idx) = head else {
+            return ChainHit::Empty;
         };
-        if falsified_by_ep(first.previous) {
-            return 0;
+        let Some(mut entry) = self.entries.get(idx) else {
+            return ChainHit::Empty;
+        };
+        if !holds(entry.applied) {
+            return ChainHit::Never;
         }
-        if falsified_by_value(first.applied) {
-            return first.depth;
-        }
-        for entry in matching {
-            if falsified_by_value(entry.applied) {
-                return entry.depth;
+        loop {
+            let Some(prev_idx) = self.links.get(idx).copied().flatten() else {
+                if entry.previous.finite().is_some_and(&holds) {
+                    return ChainHit::BeforeFirst;
+                }
+                return ChainHit::At(entry.depth);
+            };
+            match self.entries.get(prev_idx) {
+                Some(prev) if holds(prev.applied) => {
+                    idx = prev_idx;
+                    entry = prev;
+                }
+                _ => return ChainHit::At(entry.depth),
             }
         }
-
-        side_depth
     }
 
     /// Current explaining [`TrailReason`] for `(column, side)`.
@@ -613,10 +652,7 @@ impl Trail {
         let Some(cm) = self.meta.get(column.slot()) else {
             return TrailReason::Root;
         };
-        match side {
-            domain::Side::Lower => cm.lower.reason,
-            domain::Side::Upper => cm.upper.reason,
-        }
+        cm.side(side).reason
     }
 }
 
@@ -644,7 +680,7 @@ pub fn normalize_disjunction(lits: &[Literal]) -> Vec<Literal> {
 #[cfg(test)]
 mod tests {
     use milp_core::domain;
-    use milp_core::problem::{builder, objective};
+    use milp_core::problem::{builder, column, objective};
 
     use crate::kernel::{model, trail};
 
@@ -705,6 +741,151 @@ mod tests {
         assert!(tr.is_empty());
         assert_eq!(tr.box_of(x0).unwrap().lower, domain::Endpoint::Finite(0));
         assert_eq!(tr.box_of(x1).unwrap().upper, domain::Endpoint::Finite(10));
+    }
+
+    fn reference_side_depth(tr: &trail::Trail, column: column::Id, side: domain::Side) -> u32 {
+        tr.meta
+            .get(column.slot())
+            .map_or(0, |cm| cm.side(side).depth)
+    }
+
+    fn reference_earliest<F>(
+        tr: &trail::Trail,
+        column: column::Id,
+        side: domain::Side,
+        holds: F,
+    ) -> u32
+    where
+        F: Fn(i64) -> bool,
+    {
+        let side_depth = reference_side_depth(tr, column, side);
+        if side_depth == 0 {
+            return 0;
+        }
+        let mut matching = tr
+            .entries()
+            .iter()
+            .filter(|e| e.column == column && e.side == side);
+        let Some(first) = matching.next() else {
+            return side_depth;
+        };
+        if first.previous.finite().is_some_and(&holds) {
+            return 0;
+        }
+        if holds(first.applied) {
+            return first.depth;
+        }
+        for entry in matching {
+            if holds(entry.applied) {
+                return entry.depth;
+            }
+        }
+
+        side_depth
+    }
+
+    fn reference_falsified_depth(tr: &trail::Trail, lit: trail::Literal) -> u32 {
+        reference_earliest(tr, lit.column, lit.side.other(), |v| match lit.side {
+            domain::Side::Lower => v < lit.value,
+            domain::Side::Upper => v > lit.value,
+        })
+    }
+
+    fn reference_premise_depth(
+        tr: &trail::Trail,
+        column: column::Id,
+        side: domain::Side,
+        threshold: i64,
+    ) -> u32 {
+        reference_earliest(tr, column, side, |v| match side {
+            domain::Side::Lower => v >= threshold,
+            domain::Side::Upper => v <= threshold,
+        })
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn draw(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound.max(1)
+        }
+    }
+
+    fn assert_chain_queries_match_reference(tr: &trail::Trail, cols: &[column::Id]) {
+        for &col in cols {
+            for side in [domain::Side::Lower, domain::Side::Upper] {
+                for value in -2_i64..=12 {
+                    let lit = trail::Literal::new(col, side, value);
+                    assert_eq!(tr.falsified_depth(lit), reference_falsified_depth(tr, lit));
+                    assert_eq!(
+                        tr.premise_depth(col, side, value),
+                        reference_premise_depth(tr, col, side, value)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chain_depth_queries_match_full_trail_scan_across_ladder() {
+        for num_cols in 1_usize..=3 {
+            for seed in 1_u64..=4 {
+                let mut mb = builder::Builder::new();
+                let mut cols = Vec::new();
+                for _ in 0..num_cols {
+                    cols.push(mb.add_integer(0, 10).unwrap());
+                }
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(*cols.first().unwrap(), 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+                let prob = mb.build().unwrap();
+                let km = model::Model::from_problem(&prob).unwrap();
+                let mut tr = trail::Trail::from_model(&km);
+                let mut rng = Lcg(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut marks = vec![tr.mark()];
+                let steps = 40_usize.saturating_mul(num_cols);
+                for _ in 0..steps {
+                    let col_idx =
+                        usize::try_from(rng.draw(u64::try_from(num_cols).unwrap())).unwrap();
+                    let col = *cols.get(col_idx).unwrap();
+                    let side = if rng.draw(2) == 0 {
+                        domain::Side::Lower
+                    } else {
+                        domain::Side::Upper
+                    };
+                    let value = i64::try_from(rng.draw(11)).unwrap();
+                    let lit = trail::Literal::new(col, side, value);
+                    match rng.draw(6) {
+                        0 => {
+                            marks.push(tr.mark());
+                            let _ = tr.push_decision(lit).unwrap();
+                        }
+                        1 => {
+                            let keep =
+                                usize::try_from(rng.draw(u64::try_from(marks.len()).unwrap()))
+                                    .unwrap();
+                            marks.truncate(keep.saturating_add(1));
+                            let mark = *marks.last().unwrap();
+                            tr.rollback_to(mark);
+                        }
+                        _ => {
+                            let _ = tr
+                                .propagate(lit, trail::TrailReason::Implication { trigger: col })
+                                .unwrap();
+                        }
+                    }
+                    assert_chain_queries_match_reference(&tr, &cols);
+                }
+            }
+        }
     }
 
     #[test]

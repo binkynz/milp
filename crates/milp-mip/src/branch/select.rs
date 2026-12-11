@@ -522,16 +522,19 @@ impl ReliabilitySelector {
 
         let still_open = |col| trail.bounds(col).is_some_and(|b| !b.is_fixed());
         let global_priors = self.table.global_directional_means_ppm();
+        let mut probe_cursor = FirstIndexCursor::new(probed_scores.iter().map(|(pc, _)| pc.col));
         let best = eligible
             .iter()
             .copied()
             .filter(|c| still_open(c.col))
             .map(|c| {
-                if let Some((_, po)) = probed_scores.iter().find(|(pc, _)| pc.col == c.col) {
+                let probe_idx = probe_cursor.seek(c.col);
+                if let Some((_, po)) = probe_idx.and_then(|i| probed_scores.get(i)) {
                     (
                         c,
                         po.combined_score,
                         branch::BranchScoreOrigin::StrongBranchProbe,
+                        probe_idx,
                     )
                 } else {
                     let (score, origin) = pseudocost::score_candidate(
@@ -541,12 +544,12 @@ impl ReliabilitySelector {
                         Some(&self.steering),
                         &input.policy.scoring,
                     );
-                    (c, score, origin)
+                    (c, score, origin, None)
                 }
             })
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.col.cmp(&a.0.col)));
 
-        let Some((selected, score_f64, score_origin)) = best else {
+        let Some((selected, score_f64, score_origin, selected_probe)) = best else {
             return Ok(LpSelectOutcome::TightenedResolve(extra_fixings));
         };
         let score_ppm = pseudocost::float_to_clamped_ppm(score_f64);
@@ -561,7 +564,7 @@ impl ReliabilitySelector {
         );
 
         let (down_est, up_est) =
-            if let Some((_, po)) = probed_scores.iter().find(|(c, _)| c.col == selected.col) {
+            if let Some((_, po)) = selected_probe.and_then(|i| probed_scores.get(i)) {
                 (
                     probe_arm_estimate(&po.down, lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
                     probe_arm_estimate(&po.up, lp_ctx.objective.as_ref(), lp_ctx.obj_offset),
@@ -781,6 +784,39 @@ struct SbBudget {
     work_cap: u64,
 }
 
+/// Merge cursor answering "first position of `key` in an insertion-ordered key list" for a
+/// sequence of non-decreasing query keys, in `O(P log P)` setup plus `O(P + Q)` total queries
+/// instead of `O(P)` per query from a linear `find`.
+///
+/// Positions are stably sorted by key, so among equal keys the earliest inserted position is
+/// returned, which is exactly the element a front-to-back `find` would yield.
+struct FirstIndexCursor<K> {
+    order: Vec<(K, usize)>,
+    pos: usize,
+}
+
+impl<K: Ord + Copy> FirstIndexCursor<K> {
+    fn new(keys: impl Iterator<Item = K>) -> Self {
+        let mut order: Vec<(K, usize)> = keys.enumerate().map(|(idx, key)| (key, idx)).collect();
+        order.sort_by_key(|&(key, _)| key);
+        Self { order, pos: 0 }
+    }
+
+    /// Returns the first inserted position whose key equals `key`; successive calls must pass
+    /// non-decreasing keys.
+    fn seek(&mut self, key: K) -> Option<usize> {
+        while let Some(&(k, _)) = self.order.get(self.pos) {
+            if k >= key {
+                break;
+            }
+            self.pos = self.pos.saturating_add(1);
+        }
+        self.order
+            .get(self.pos)
+            .and_then(|&(k, idx)| (k == key).then_some(idx))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SbBudgetContext {
     resolve_pass: usize,
@@ -986,6 +1022,22 @@ mod tests {
 
     use crate::branch::{self, BranchSelector as _, probe, select, state};
     use crate::policy;
+
+    #[test]
+    fn first_index_cursor_matches_linear_find_across_ladder() {
+        for k in 1..=3_u32 {
+            // Insertion-ordered keys with duplicates and gaps, queried by a sorted superset.
+            let keys: Vec<u32> = (0..4 * k).map(|i| (i * 7 + k) % (3 * k)).collect();
+            let mut queries: Vec<u32> = (0..4 * k).collect();
+            queries.extend(keys.iter().copied());
+            queries.sort_unstable();
+            let mut cursor = select::FirstIndexCursor::new(keys.iter().copied());
+            for q in queries {
+                let naive = keys.iter().position(|&key| key == q);
+                assert_eq!(cursor.seek(q), naive, "k={k} q={q}");
+            }
+        }
+    }
 
     #[test]
     fn reliability_selector_respects_priority_and_deterministic_tiebreak() {

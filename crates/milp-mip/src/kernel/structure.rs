@@ -102,12 +102,24 @@ pub struct CliqueRecord {
 }
 
 /// Bipartite index mapping columns to binary cliques.
+///
+/// The column side is a dense table indexed by column slot and grown on demand, so
+/// [`CliqueTable::cliques_of`] is a constant-time lookup. The index is a pure function of
+/// the stored records, so equality compares records only.
 #[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct CliqueTable {
     records: Vec<CliqueRecord>,
-    by_col: BTreeMap<column::Id, Vec<usize>>,
+    by_col: Vec<Vec<usize>>,
 }
+
+impl PartialEq for CliqueTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.records == other.records
+    }
+}
+
+impl Eq for CliqueTable {}
 
 impl CliqueTable {
     /// Creates an empty [`CliqueTable`].
@@ -122,10 +134,7 @@ impl CliqueTable {
         record.members.dedup();
         let idx = self.records.len();
         for member in &record.members {
-            let list = self.by_col.entry(member.column).or_default();
-            if list.last().copied() != Some(idx) {
-                list.push(idx);
-            }
+            link_column(&mut self.by_col, member.column, idx);
         }
         self.records.push(record);
 
@@ -141,7 +150,7 @@ impl CliqueTable {
     /// Clique indices incident to `col`.
     #[must_use]
     pub fn cliques_of(&self, col: column::Id) -> &[usize] {
-        self.by_col.get(&col).map_or(&[], Vec::as_slice)
+        self.by_col.get(col.slot()).map_or(&[], Vec::as_slice)
     }
 
     /// Retains cliques satisfying `pred` and rebuilds bipartite column links.
@@ -153,12 +162,24 @@ impl CliqueTable {
         self.by_col.clear();
         for (idx, rec) in self.records.iter().enumerate() {
             for member in &rec.members {
-                let list = self.by_col.entry(member.column).or_default();
-                if list.last().copied() != Some(idx) {
-                    list.push(idx);
-                }
+                link_column(&mut self.by_col, member.column, idx);
             }
         }
+    }
+}
+
+/// Appends clique `idx` to the dense incidence list of `col`, growing the table on demand.
+fn link_column(by_col: &mut Vec<Vec<usize>>, col: column::Id, idx: usize) {
+    let slot = col.slot();
+    if slot >= by_col.len()
+        && let Some(len) = slot.checked_add(1)
+    {
+        by_col.resize_with(len, Vec::new);
+    }
+    if let Some(list) = by_col.get_mut(slot)
+        && list.last().copied() != Some(idx)
+    {
+        list.push(idx);
     }
 }
 
@@ -939,6 +960,7 @@ fn extract_structure_gubs(
     let mut bin_terms: Vec<model::CsrTerm> = Vec::new();
     let mut non_bin: Vec<model::CsrTerm> = Vec::new();
     let mut sorted_cols: Vec<column::Id> = Vec::new();
+    let mut gub_scratch = WeightedGubScratch::default();
 
     for (slot, row) in km.linear_rows().iter().enumerate() {
         if clock.is_frame_expired() {
@@ -1004,62 +1026,8 @@ fn extract_structure_gubs(
             if !is_weighted_or_eq {
                 continue;
             }
-            // Prioritize larger-coefficient binary targets first so anytime DetClock truncation
-            // preserves epigraph/aggregate targets over smaller sub-terms.
-            let mut target_order: Vec<(usize, u64, column::Id)> = bin_terms
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (i, t.coeff.unsigned_abs(), t.column))
-                .collect();
-            target_order.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
-            let mut rest: Vec<model::CsrTerm> =
-                Vec::with_capacity(bin_terms.len().saturating_sub(1));
-            let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
-            for &(skip_idx, _, _) in &target_order {
-                if clock.is_frame_expired() {
-                    break;
-                }
-                let Some(&t) = bin_terms.get(skip_idx) else {
-                    continue;
-                };
-                clock.record(
-                    clock::CounterFamily::Detection,
-                    u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1),
-                );
-                rest.clear();
-                for (i, &other) in bin_terms.iter().enumerate() {
-                    if i != skip_idx {
-                        rest.push(other);
-                    }
-                }
-                if let Some(c_idx) = find_covering_clique(
-                    row.id,
-                    t.column,
-                    &rest,
-                    &out.cliques,
-                    &mut sorted_cols,
-                    clock,
-                ) && let Some(rec) = out.cliques.records().get(c_idx)
-                {
-                    let key = (
-                        rec.sense == CliqueSense::ExactlyOne,
-                        rec.members.len() == rest.len(),
-                        usize::MAX.saturating_sub(rec.members.len()),
-                        t.coeff.unsigned_abs(),
-                        t.column,
-                        c_idx,
-                    );
-                    let better = best.is_none_or(|b| {
-                        (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
-                            || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3)
-                                && (key.5, key.4) < (b.5, b.4))
-                    });
-                    if better {
-                        best = Some(key);
-                    }
-                }
-            }
-            if let Some((_, _, _, _, target, c_idx)) = best
+            if let Some((target, c_idx)) =
+                find_weighted_gub(row.id, &bin_terms, &out.cliques, &mut gub_scratch, clock)
                 && seen_gubs.insert((target, c_idx))
             {
                 out.gubs.insert(GubLink {
@@ -1071,6 +1039,225 @@ fn extract_structure_gubs(
             }
         }
     }
+}
+
+/// Reusable per-row buffers for [`find_weighted_gub`].
+#[derive(Default)]
+struct WeightedGubScratch {
+    /// Clique degree of each binary term, in row order.
+    degrees: Vec<usize>,
+    /// Binary terms as `(column, term index)` sorted by column; built lazily per row.
+    sorted_terms: Vec<(column::Id, usize)>,
+    /// Per-clique verdict from [`sole_uncovered_term`], memoized for the current row.
+    sole_uncovered: BTreeMap<usize, Option<usize>>,
+    /// Target visit order: `(term index, |coeff|, column)`.
+    target_order: Vec<(usize, u64, column::Id)>,
+}
+
+/// Selects the best `(target, clique)` GUB link for a weighted or equality row whose
+/// terms are all binary.
+///
+/// Every binary term is tried as the target; the remaining terms must be covered by a
+/// clique not supported by this row. Two row-level facts make this a single pass per
+/// row instead of one scan per target: the rarest column among the remaining terms is
+/// the row's first rarest column unless that column is the target itself (then it is
+/// the row's second rarest), and a clique covers the remaining terms of exactly one
+/// target, namely the only term whose column it misses, which is computed once per
+/// clique by a sorted merge against the clique's canonically ordered members.
+fn find_weighted_gub(
+    row_id: constraint::Id,
+    bin_terms: &[model::CsrTerm],
+    cliques: &CliqueTable,
+    scratch: &mut WeightedGubScratch,
+    clock: &mut clock::DetClock,
+) -> Option<(column::Id, usize)> {
+    let row_ops = u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1);
+    let rest_len = bin_terms.len().saturating_sub(1);
+    let rest_ops = u64::try_from(rest_len.div_ceil(8).max(1)).unwrap_or(1);
+
+    scratch.degrees.clear();
+    scratch
+        .degrees
+        .extend(bin_terms.iter().map(|t| cliques.cliques_of(t.column).len()));
+    scratch.sorted_terms.clear();
+    scratch.sole_uncovered.clear();
+
+    let mut zero_count = 0_usize;
+    let mut first_zero: Option<usize> = None;
+    let mut rarest: Option<(usize, usize)> = None;
+    for (i, &cnt) in scratch.degrees.iter().enumerate() {
+        if cnt == 0 {
+            zero_count = zero_count.saturating_add(1);
+            if first_zero.is_none() {
+                first_zero = Some(i);
+            }
+        }
+        if rarest.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
+            rarest = Some((i, cnt));
+        }
+    }
+    let rarest_idx = rarest.map(|(i, _)| i);
+    let mut runner_up: Option<(usize, usize)> = None;
+    for (i, &cnt) in scratch.degrees.iter().enumerate() {
+        if Some(i) == rarest_idx {
+            continue;
+        }
+        if runner_up.is_none_or(|(_, best_cnt)| cnt < best_cnt) {
+            runner_up = Some((i, cnt));
+        }
+    }
+    let runner_up_idx = runner_up.map(|(i, _)| i);
+
+    // Prioritize larger-coefficient binary targets first so anytime DetClock truncation
+    // preserves epigraph/aggregate targets over smaller sub-terms.
+    scratch.target_order.clear();
+    scratch.target_order.extend(
+        bin_terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.coeff.unsigned_abs(), t.column)),
+    );
+    scratch
+        .target_order
+        .sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
+
+    let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
+    for &(skip_idx, _, _) in &scratch.target_order {
+        if clock.is_frame_expired() {
+            break;
+        }
+        let Some(&t) = bin_terms.get(skip_idx) else {
+            continue;
+        };
+        clock.record(clock::CounterFamily::Detection, row_ops);
+        if rest_len < 2 || clock.is_frame_expired() {
+            continue;
+        }
+        clock.record(clock::CounterFamily::Detection, rest_ops);
+        if zero_count > 1 || (zero_count == 1 && first_zero != Some(skip_idx)) {
+            continue;
+        }
+        let pivot_idx = if rarest_idx == Some(skip_idx) {
+            runner_up_idx
+        } else {
+            rarest_idx
+        };
+        let Some(pivot) = pivot_idx.and_then(|i| bin_terms.get(i)) else {
+            continue;
+        };
+
+        let mut inner: Option<(bool, bool, usize, bool, usize)> = None;
+        for &c_idx in cliques.cliques_of(pivot.column) {
+            if clock.is_frame_expired() {
+                break;
+            }
+            let Some(rec) = cliques.records().get(c_idx) else {
+                continue;
+            };
+            if rec.support == Some(row_id) || rec.members.len() < rest_len {
+                clock.record(clock::CounterFamily::Detection, 1);
+                continue;
+            }
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(
+                    rec.members
+                        .len()
+                        .saturating_add(rest_len)
+                        .div_ceil(8)
+                        .max(1),
+                )
+                .unwrap_or(1),
+            );
+            let verdict = if let Some(&v) = scratch.sole_uncovered.get(&c_idx) {
+                v
+            } else {
+                if scratch.sorted_terms.is_empty() {
+                    scratch.sorted_terms.extend(
+                        bin_terms
+                            .iter()
+                            .enumerate()
+                            .map(|(i, term)| (term.column, i)),
+                    );
+                    scratch.sorted_terms.sort_unstable();
+                }
+                let v = sole_uncovered_term(rec, &scratch.sorted_terms);
+                scratch.sole_uncovered.insert(c_idx, v);
+                v
+            };
+            if verdict != Some(skip_idx) {
+                continue;
+            }
+            let key = (
+                rec.sense == CliqueSense::ExactlyOne,
+                rec.members.len() == rest_len,
+                usize::MAX.saturating_sub(rec.members.len()),
+                rec.support.is_some(),
+                c_idx,
+            );
+            let better = inner.is_none_or(|b| {
+                (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                    || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3) && key.4 < b.4)
+            });
+            if better {
+                inner = Some(key);
+            }
+        }
+
+        if let Some((_, _, _, _, c_idx)) = inner
+            && let Some(rec) = cliques.records().get(c_idx)
+        {
+            let key = (
+                rec.sense == CliqueSense::ExactlyOne,
+                rec.members.len() == rest_len,
+                usize::MAX.saturating_sub(rec.members.len()),
+                t.coeff.unsigned_abs(),
+                t.column,
+                c_idx,
+            );
+            let better = best.is_none_or(|b| {
+                (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                    || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3)
+                        && (key.5, key.4) < (b.5, b.4))
+            });
+            if better {
+                best = Some(key);
+            }
+        }
+    }
+
+    best.map(|(_, _, _, _, target, c_idx)| (target, c_idx))
+}
+
+/// Returns the index of the only term in `sorted_terms` whose column `rec` misses, or
+/// `None` when `rec` repeats a column (both polarities of one variable) or misses zero
+/// or several terms.
+///
+/// `sorted_terms` is `(column, term index)` sorted by column, and `rec.members` is in
+/// canonical sorted order (columns non-decreasing), so a single merge decides coverage.
+fn sole_uncovered_term(rec: &CliqueRecord, sorted_terms: &[(column::Id, usize)]) -> Option<usize> {
+    if rec
+        .members
+        .iter()
+        .zip(rec.members.iter().skip(1))
+        .any(|(a, b)| a.column == b.column)
+    {
+        return None;
+    }
+    let mut members = rec.members.iter().map(|m| m.column).peekable();
+    let mut sole: Option<usize> = None;
+    let mut uncovered = 0_usize;
+    for &(col, idx) in sorted_terms {
+        while members.next_if(|&m| m < col).is_some() {}
+        if members.peek() != Some(&col) {
+            uncovered = uncovered.saturating_add(1);
+            if uncovered > 1 {
+                return None;
+            }
+            sole = Some(idx);
+        }
+    }
+    sole
 }
 
 fn find_covering_clique(
@@ -1168,7 +1355,7 @@ fn find_covering_clique(
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, constraint, objective};
+    use milp_core::problem::{builder, column, constraint, objective};
 
     use crate::kernel::{model, structure, trail};
 
@@ -1509,5 +1696,258 @@ mod tests {
             extracted
         };
         assert!(st.locks.get(y_assign).down >= 1 && st.locks.get(y_assign).up >= 1);
+    }
+
+    /// Per-target reference search: rebuilds the remaining terms for every target and
+    /// scans for a covering clique from scratch.
+    fn reference_weighted_gub(
+        row_id: constraint::Id,
+        bin_terms: &[model::CsrTerm],
+        cliques: &structure::CliqueTable,
+        clock: &mut clock::DetClock,
+    ) -> Option<(column::Id, usize)> {
+        let mut target_order: Vec<(usize, u64, column::Id)> = bin_terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.coeff.unsigned_abs(), t.column))
+            .collect();
+        target_order.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
+        let mut sorted_cols: Vec<column::Id> = Vec::new();
+        let mut rest: Vec<model::CsrTerm> = Vec::new();
+        let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
+        for &(skip_idx, _, _) in &target_order {
+            if clock.is_frame_expired() {
+                break;
+            }
+            let Some(&t) = bin_terms.get(skip_idx) else {
+                continue;
+            };
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(bin_terms.len().div_ceil(8).max(1)).unwrap_or(1),
+            );
+            rest.clear();
+            for (i, &other) in bin_terms.iter().enumerate() {
+                if i != skip_idx {
+                    rest.push(other);
+                }
+            }
+            if let Some(c_idx) = structure::find_covering_clique(
+                row_id,
+                t.column,
+                &rest,
+                cliques,
+                &mut sorted_cols,
+                clock,
+            ) && let Some(rec) = cliques.records().get(c_idx)
+            {
+                let key = (
+                    rec.sense == structure::CliqueSense::ExactlyOne,
+                    rec.members.len() == rest.len(),
+                    usize::MAX.saturating_sub(rec.members.len()),
+                    t.coeff.unsigned_abs(),
+                    t.column,
+                    c_idx,
+                );
+                let better = best.is_none_or(|b| {
+                    (key.0, key.1, key.2, key.3) > (b.0, b.1, b.2, b.3)
+                        || ((key.0, key.1, key.2, key.3) == (b.0, b.1, b.2, b.3)
+                            && (key.5, key.4) < (b.5, b.4))
+                });
+                if better {
+                    best = Some(key);
+                }
+            }
+        }
+        best.map(|(_, _, _, _, target, c_idx)| (target, c_idx))
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, upper: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % upper.max(1)
+        }
+    }
+
+    fn lit(col: u32, one: bool) -> structure::BinaryLiteral {
+        let polarity = if one {
+            structure::BinaryPolarity::One
+        } else {
+            structure::BinaryPolarity::Zero
+        };
+        structure::BinaryLiteral::new(column::Id::new(col), polarity)
+    }
+
+    /// Random row plus clique table mixing the row's own clique, near-covers that miss
+    /// one term, full covers, duplicate-column cliques, and unrelated noise.
+    fn random_instance(
+        rng: &mut Lcg,
+        scale: u32,
+    ) -> (constraint::Id, Vec<model::CsrTerm>, structure::CliqueTable) {
+        let num_cols = 4_u32.saturating_mul(scale).saturating_add(4);
+        let row_id = constraint::Id::new(0);
+        let b = 3_u64.saturating_add(rng.below(u64::from(2 * scale + 3)));
+        let mut row_cols: Vec<u32> = Vec::new();
+        while u64::try_from(row_cols.len()).unwrap() < b {
+            let c = u32::try_from(rng.below(u64::from(num_cols))).unwrap();
+            if !row_cols.contains(&c) || rng.below(16) == 0 {
+                row_cols.push(c);
+            }
+        }
+        let bin_terms: Vec<model::CsrTerm> = row_cols
+            .iter()
+            .map(|&c| model::CsrTerm {
+                column: column::Id::new(c),
+                coeff: i64::try_from(rng.below(3)).unwrap() + 1,
+            })
+            .collect();
+        let mut table = structure::CliqueTable::new();
+        let n_cliques = 2_u64.saturating_add(rng.below(u64::from(6 * scale)));
+        for _ in 0..n_cliques {
+            let mut members: Vec<structure::BinaryLiteral> = Vec::new();
+            match rng.below(5) {
+                0 | 1 => {
+                    let drop = usize::try_from(rng.below(b)).unwrap();
+                    for (i, &c) in row_cols.iter().enumerate() {
+                        if i != drop {
+                            members.push(lit(c, true));
+                        }
+                    }
+                }
+                2 => {
+                    for &c in &row_cols {
+                        members.push(lit(c, true));
+                    }
+                }
+                _ => {}
+            }
+            for _ in 0..rng.below(4) {
+                let c = u32::try_from(rng.below(u64::from(num_cols))).unwrap();
+                members.push(lit(c, rng.below(4) != 0));
+            }
+            if members.is_empty() {
+                members.push(lit(0, true));
+            }
+            let sense = if rng.below(2) == 0 {
+                structure::CliqueSense::AtMostOne
+            } else {
+                structure::CliqueSense::ExactlyOne
+            };
+            let support = match rng.below(4) {
+                0 => Some(row_id),
+                1 => None,
+                _ => Some(constraint::Id::new(
+                    1 + u32::try_from(rng.below(5)).unwrap(),
+                )),
+            };
+            table.insert(structure::CliqueRecord {
+                members,
+                sense,
+                support,
+                validity: structure::global_validity(),
+            });
+        }
+        (row_id, bin_terms, table)
+    }
+
+    #[test]
+    fn weighted_gub_single_pass_matches_per_target_reference() {
+        let mut rng = Lcg(0x5eed);
+        let mut scratch = structure::WeightedGubScratch::default();
+        let mut found = 0_usize;
+        for scale in 1..=3_u32 {
+            for _ in 0..400 {
+                let (row_id, bin_terms, table) = random_instance(&mut rng, scale);
+                for cap_ops in [0_u64, 1, 2, 3, 5, 8, 13, 21, 34] {
+                    let weights = clock::FamilyWeights::uniform();
+                    let mut fast_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+                    let mut ref_clk = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+                    let (fast, reference) = if cap_ops == 0 {
+                        (
+                            structure::find_weighted_gub(
+                                row_id,
+                                &bin_terms,
+                                &table,
+                                &mut scratch,
+                                &mut fast_clk,
+                            ),
+                            reference_weighted_gub(row_id, &bin_terms, &table, &mut ref_clk),
+                        )
+                    } else {
+                        let cap = weights.charge_for(clock::CounterFamily::Detection, cap_ops);
+                        let fast = {
+                            let mut frame = fast_clk.push_frame_sub_ticks(cap);
+                            let out = structure::find_weighted_gub(
+                                row_id,
+                                &bin_terms,
+                                &table,
+                                &mut scratch,
+                                frame.clock_mut(),
+                            );
+                            let _ = frame.finish();
+                            out
+                        };
+                        let reference = {
+                            let mut frame = ref_clk.push_frame_sub_ticks(cap);
+                            let out = reference_weighted_gub(
+                                row_id,
+                                &bin_terms,
+                                &table,
+                                frame.clock_mut(),
+                            );
+                            let _ = frame.finish();
+                            out
+                        };
+                        (fast, reference)
+                    };
+                    assert_eq!(fast, reference, "scale={scale} cap={cap_ops}");
+                    assert_eq!(fast_clk.spent_sub_ticks(), ref_clk.spent_sub_ticks());
+                    assert_eq!(
+                        fast_clk.family_count(clock::CounterFamily::Detection),
+                        ref_clk.family_count(clock::CounterFamily::Detection)
+                    );
+                    if cap_ops == 0 && fast.is_some() {
+                        found += 1;
+                    }
+                }
+            }
+        }
+        assert!(found > 0);
+    }
+
+    #[test]
+    fn dense_clique_index_matches_records_after_retain() {
+        let mut table = structure::CliqueTable::new();
+        let keep = structure::global_validity();
+        for k in 1..=3_u32 {
+            table.insert(structure::CliqueRecord {
+                members: vec![lit(5 * k, true), lit(k, false), lit(7, true)],
+                sense: structure::CliqueSense::AtMostOne,
+                support: None,
+                validity: keep,
+            });
+        }
+        assert_eq!(table.cliques_of(column::Id::new(7)), &[0, 1, 2]);
+        assert_eq!(table.cliques_of(column::Id::new(15)), &[2]);
+        assert!(table.cliques_of(column::Id::new(99)).is_empty());
+        let mut seen = 0_usize;
+        table.retain_with(|_| {
+            seen += 1;
+            seen != 2
+        });
+        assert_eq!(table.cliques_of(column::Id::new(7)), &[0, 1]);
+        assert!(table.cliques_of(column::Id::new(10)).is_empty());
+        assert_eq!(table.cliques_of(column::Id::new(15)), &[1]);
+        let mut rebuilt = structure::CliqueTable::new();
+        for rec in table.records() {
+            rebuilt.insert(rec.clone());
+        }
+        assert_eq!(rebuilt, table);
+        assert_eq!(rebuilt.by_col, table.by_col);
     }
 }

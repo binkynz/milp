@@ -411,12 +411,17 @@ impl VarBoundsIndex {
             );
         }
 
-        let mut by_col: BTreeMap<column::Id, Vec<VarBoundLink>> = BTreeMap::new();
+        let mut grouped: Vec<(column::Id, Vec<VarBoundLink>)> = Vec::new();
         for ((col, _), link) in raw {
-            by_col.entry(col).or_default().push(link);
+            match grouped.last_mut() {
+                Some((last_col, links)) if *last_col == col => links.push(link),
+                _ => grouped.push((col, vec![link])),
+            }
         }
 
-        Some(Self { by_col })
+        Some(Self {
+            by_col: grouped.into_iter().collect(),
+        })
     }
 
     pub(super) fn links(&self, col: column::Id) -> &[VarBoundLink] {
@@ -837,5 +842,72 @@ mod tests {
         assert_eq!(idx.links(cont).len(), 320);
         // 320 cached VUBs metered at 1/8 = 40 WU; 320 premiseless VLBs cost 0 WU.
         assert_eq!(work, 40);
+    }
+
+    #[test]
+    fn flow_vub_links_hold_one_distinct_foreign_literal_each_across_ladder() {
+        let tag = |i| constraint::Origin::Model(constraint::Tag::new(i));
+        for k in 1..=3_usize {
+            let mut b = builder::Builder::new();
+            let cont = b.add_continuous(0, 1_000).unwrap();
+            let mut bins = Vec::new();
+            for i in 0..k {
+                let bin = b.add_binary().unwrap();
+                bins.push(bin);
+                let factor = i64::try_from(i).unwrap_or(0).saturating_add(1) * 10;
+                // Both a VUB and a VLB on the same (column, literal) pair must merge into one link.
+                b.add_linear_domain(
+                    vec![(cont, 1), (bin, -factor)],
+                    domain::Range::AtMost(0),
+                    tag(u32::try_from(2 * i).unwrap_or(0)),
+                )
+                .unwrap();
+                b.add_linear_domain(
+                    vec![(cont, 1), (bin, -1)],
+                    domain::Range::AtLeast(0),
+                    tag(u32::try_from(2 * i + 1).unwrap_or(0)),
+                )
+                .unwrap();
+            }
+            b.add_level(
+                objective::Sense::Minimize,
+                [(cont, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = b.build().unwrap();
+            let st = structure::Structure::new();
+            let col_sides = exact::read_col_bound_sides(&prob);
+            let row_sides = exact::read_row_bound_sides(&prob);
+            let bases = separate::collect_base_inequalities(&prob, &row_sides, prob.validity());
+            let point = vec![0.5_f64; prob.columns().len()];
+            let derived = separate::DerivedVubIndex::from_bases(
+                &prob,
+                &col_sides,
+                prob.validity(),
+                None,
+                &bases,
+            );
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &point),
+                separate::SeparationScope::root(prob.validity(), objective::LevelId::new(0)),
+            )
+            .with_derived_vubs(&derived);
+            let mut work = 0_u64;
+            let idx = flow_vub::VarBoundsIndex::build(&env, &bases, &mut work).unwrap();
+            assert_eq!(idx.links(cont).len(), k);
+            for col in std::iter::once(cont).chain(bins.iter().copied()) {
+                let links = idx.links(col);
+                assert!(links.iter().all(|l| l.literal.column != col));
+                assert!(
+                    links
+                        .iter()
+                        .zip(links.iter().skip(1))
+                        .all(|(a, b)| a.literal < b.literal)
+                );
+            }
+        }
     }
 }

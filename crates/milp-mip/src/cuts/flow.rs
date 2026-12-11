@@ -195,7 +195,7 @@ fn separate_base(
         return None;
     }
 
-    let mut best: Option<cut::Cut> = None;
+    let mut best: Option<(cut::Cut, f64)> = None;
     for seed in [CoverSeed::Fraction, CoverSeed::Violation] {
         let joint = separate_cover(env, &row, CoverMode::Joint, seed);
         let pure_inflow = if row.rhs > 0 && !row.outflows.is_empty() {
@@ -204,18 +204,17 @@ fn separate_base(
             None
         };
         for cand in [joint, pure_inflow].into_iter().flatten() {
-            let better = best.as_ref().is_none_or(|prev| {
-                cand.efficacy(env.relaxation.point)
-                    .total_cmp(&prev.efficacy(env.relaxation.point))
-                    == Ordering::Greater
-            });
+            let cand_eff = cand.efficacy(env.relaxation.point);
+            let better = best
+                .as_ref()
+                .is_none_or(|(_, prev_eff)| cand_eff.total_cmp(prev_eff) == Ordering::Greater);
             if better {
-                best = Some(cand);
+                best = Some((cand, cand_eff));
             }
         }
     }
 
-    best
+    best.map(|(found, _)| found)
 }
 
 fn separate_cover(

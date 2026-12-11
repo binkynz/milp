@@ -122,6 +122,8 @@ struct ClauseTracker {
     hub_undo_log: Vec<usize>,
     nogoods: Vec<Clause>,
     col_to_nogoods: Vec<Vec<(usize, i64)>>,
+    nogood_seen: Vec<u64>,
+    nogood_stamp: u64,
     open_heap: BinaryHeap<Reverse<HeapKey>>,
     covered_heap: BinaryHeap<Reverse<HeapKey>>,
     lit_state: Vec<Option<i64>>,
@@ -464,6 +466,8 @@ impl ClauseTracker {
             hub_undo_log: Vec::new(),
             nogoods: Vec::new(),
             col_to_nogoods: vec![Vec::new(); ncols],
+            nogood_seen: vec![0; ncols],
+            nogood_stamp: 0,
             open_heap,
             covered_heap: BinaryHeap::new(),
             lit_state: vec![None; ncols],
@@ -831,13 +835,25 @@ impl ClauseTracker {
         let mut true_count = 0_usize;
         let mut false_count = 0_usize;
         let mut open_count = 0_usize;
+        self.nogood_stamp = self.nogood_stamp.wrapping_add(1);
+        if self.nogood_stamp == 0 {
+            self.nogood_seen.fill(0);
+            self.nogood_stamp = 1;
+        }
+        let stamp = self.nogood_stamp;
 
         for &(col, bad_val) in forbidden {
             if col >= self.lit_state.len() || (bad_val != 0 && bad_val != 1) {
                 return;
             }
-            if lits.iter().any(|l: &ClauseLit| l.col == col) {
-                continue;
+            match self.nogood_seen.get_mut(col) {
+                Some(seen) if *seen == stamp => continue,
+                Some(seen) => *seen = stamp,
+                None => {
+                    if lits.iter().any(|l: &ClauseLit| l.col == col) {
+                        continue;
+                    }
+                }
             }
             let true_val = 1 - bad_val;
             lits.push(ClauseLit { col, true_val });
@@ -1177,7 +1193,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         prop.rollback_to(base_prop_mark, &cur_trail);
         tracker.reset_states_from_trail(&cur_trail);
 
-        let mut best_partial: Option<(usize, Vec<trail::ColBox>)> = None;
+        let mut best_partial: Option<PartialSnapshot> = None;
         let mut leaf_cand: Option<heur::PrimalCandidate> = None;
         let dfs_cap_sub = u64::try_from(km.total_nnz().max(1))
             .unwrap_or(1)
@@ -1218,8 +1234,8 @@ pub(crate) fn run_rapid_clique_in_suite(
         } else {
             let eval_boxes = if solved {
                 cur_trail.boxes().to_vec()
-            } else if let Some((_, partial_boxes)) = best_partial {
-                partial_boxes
+            } else if let Some(snap) = best_partial {
+                snap.boxes
             } else {
                 continue;
             };
@@ -1314,8 +1330,50 @@ struct DfsState<'a> {
     cur_trail: &'a mut trail::Trail,
     prop: &'a mut propagation::Propagation,
     backtracks_left: usize,
-    best_partial: &'a mut Option<(usize, Vec<trail::ColBox>)>,
+    best_partial: &'a mut Option<PartialSnapshot>,
     leaf_cand: &'a mut Option<heur::PrimalCandidate>,
+}
+
+/// Deepest partial assignment seen by the DFS, kept in sync with the trail by
+/// rewriting only the columns that some trail entry has touched.
+///
+/// A trail column without any entry on the stack always carries its initial
+/// box, because every box change pushes an entry and rollback restores the
+/// recorded endpoints exactly. Two snapshots of the same trail can therefore
+/// differ only on columns named by an entry in either snapshot, which makes a
+/// refresh `O(entries)` instead of `O(ncols)`.
+struct PartialSnapshot {
+    fixed: usize,
+    boxes: Vec<trail::ColBox>,
+    touched: Vec<usize>,
+}
+
+impl PartialSnapshot {
+    fn capture(cur: &trail::Trail) -> Self {
+        Self {
+            fixed: cur.entries().len(),
+            boxes: cur.boxes().to_vec(),
+            touched: cur.entries().iter().map(|e| e.column.slot()).collect(),
+        }
+    }
+
+    fn refresh(&mut self, cur: &trail::Trail) {
+        let cur_boxes = cur.boxes();
+        for &slot in &self.touched {
+            if let (Some(dst), Some(src)) = (self.boxes.get_mut(slot), cur_boxes.get(slot)) {
+                *dst = *src;
+            }
+        }
+        self.touched.clear();
+        for entry in cur.entries() {
+            let slot = entry.column.slot();
+            if let (Some(dst), Some(src)) = (self.boxes.get_mut(slot), cur_boxes.get(slot)) {
+                *dst = *src;
+            }
+            self.touched.push(slot);
+        }
+        self.fixed = cur.entries().len();
+    }
 }
 
 struct DfsFrame {
@@ -1401,9 +1459,13 @@ fn dfs_clauses(
         if state
             .best_partial
             .as_ref()
-            .is_none_or(|(prev_cnt, _)| fixed_here > *prev_cnt)
+            .is_none_or(|snap| fixed_here > snap.fixed)
         {
-            *state.best_partial = Some((fixed_here, state.cur_trail.boxes().to_vec()));
+            if let Some(snap) = state.best_partial.as_mut() {
+                snap.refresh(state.cur_trail);
+            } else {
+                *state.best_partial = Some(PartialSnapshot::capture(state.cur_trail));
+            }
         }
 
         let mut descend_pushed = false;
@@ -1755,9 +1817,9 @@ fn dfs_clauses(
 
 #[cfg(test)]
 mod tests {
-    use milp_core::{clock, problem};
+    use milp_core::{clock, domain, problem};
 
-    use crate::kernel::model;
+    use crate::kernel::{model, trail};
     use crate::policy;
 
     fn build_sparse_partition_model(triples: usize) -> model::Model {
@@ -1797,6 +1859,120 @@ mod tests {
 
         let prob = b.build().expect("prob");
         model::Model::from_problem(&prob).expect("km")
+    }
+
+    fn lcg_next(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    fn naive_nogood_lits(forbidden: &[(usize, i64)]) -> Vec<(usize, i64)> {
+        let mut out: Vec<(usize, i64)> = Vec::new();
+        for &(col, bad_val) in forbidden {
+            if out.iter().any(|&(c, _)| c == col) {
+                continue;
+            }
+            out.push((col, 1 - bad_val));
+        }
+        out
+    }
+
+    #[test]
+    fn add_nogood_stamped_dedup_matches_first_occurrence_scan() {
+        for k in [1_usize, 2, 3] {
+            let km = build_sparse_partition_model(4 * k);
+            let ncols = km.num_cols();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut clk);
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
+            let mut tracker = super::ClauseTracker::build(&km, &st, &mut frame).expect("tracker");
+            let mut rng = 0x5eed_u64.wrapping_add(u64::try_from(k).unwrap_or(0));
+            for round in 0..(20 * k) {
+                let len = 1 + usize::try_from(lcg_next(&mut rng) % 12).unwrap_or(0);
+                let span = u64::try_from(ncols.min(2 + round % 5)).unwrap_or(1).max(1);
+                let forbidden: Vec<(usize, i64)> = (0..len)
+                    .map(|_| {
+                        let col = usize::try_from(lcg_next(&mut rng) % span).unwrap_or(0);
+                        let val = i64::try_from(lcg_next(&mut rng) % 2).unwrap_or(0);
+                        (col, val)
+                    })
+                    .collect();
+                let before = tracker.nogoods.len();
+                tracker.add_nogood(&forbidden, &mut frame);
+                assert_eq!(tracker.nogoods.len(), before + 1);
+                let got: Vec<(usize, i64)> = tracker
+                    .nogoods
+                    .last()
+                    .expect("nogood")
+                    .lits
+                    .iter()
+                    .map(|l| (l.col, l.true_val))
+                    .collect();
+                assert_eq!(got, naive_nogood_lits(&forbidden), "k={k} round={round}");
+            }
+            let before = tracker.nogoods.len();
+            tracker.add_nogood(&[(0, 1), (ncols, 0)], &mut frame);
+            assert_eq!(tracker.nogoods.len(), before);
+            tracker.add_nogood(&[(0, 0), (1, 1)], &mut frame);
+            let got: Vec<(usize, i64)> = tracker
+                .nogoods
+                .last()
+                .expect("nogood")
+                .lits
+                .iter()
+                .map(|l| (l.col, l.true_val))
+                .collect();
+            assert_eq!(got, vec![(0, 1), (1, 0)]);
+            let _ = frame.finish();
+        }
+    }
+
+    #[test]
+    fn partial_snapshot_refresh_matches_full_copy_across_dive_ladder() {
+        for k in [1_usize, 2, 3] {
+            let km = build_sparse_partition_model(8 * k);
+            let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
+            let mut cur = trail::Trail::from_model(&km);
+            let mut snap = super::PartialSnapshot::capture(&cur);
+            assert_eq!(snap.boxes.as_slice(), cur.boxes());
+            let mut marks: Vec<trail::TrailMark> = Vec::new();
+            let mut rng = 0x00c0_ffee_u64.wrapping_add(u64::try_from(k).unwrap_or(0));
+            for step in 0..(60 * k) {
+                let roll = lcg_next(&mut rng) % 4;
+                if roll == 0 && !marks.is_empty() {
+                    let depth = usize::try_from(lcg_next(&mut rng)).unwrap_or(0) % marks.len();
+                    marks.truncate(depth + 1);
+                    if let Some(mark) = marks.pop() {
+                        cur.rollback_to(mark);
+                    }
+                } else {
+                    let pick = usize::try_from(lcg_next(&mut rng)).unwrap_or(0) % ids.len();
+                    let Some(&column) = ids.get(pick) else {
+                        continue;
+                    };
+                    let mark = cur.mark();
+                    let lit = if lcg_next(&mut rng).is_multiple_of(2) {
+                        trail::Literal::new(column, domain::Side::Lower, 1)
+                    } else {
+                        trail::Literal::new(column, domain::Side::Upper, 0)
+                    };
+                    if cur.push_decision(lit) == Ok(trail::TightenOutcome::Tightened) {
+                        marks.push(mark);
+                    } else {
+                        cur.rollback_to(mark);
+                    }
+                }
+                let fixed_here = cur.entries().len();
+                if fixed_here > snap.fixed || step % 7 == 0 {
+                    snap.refresh(&cur);
+                    assert_eq!(snap.fixed, fixed_here);
+                    assert_eq!(snap.boxes.as_slice(), cur.boxes(), "k={k} step={step}");
+                }
+            }
+        }
     }
 
     #[test]

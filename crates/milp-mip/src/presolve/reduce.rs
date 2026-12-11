@@ -309,6 +309,7 @@ pub fn substitute_equalities(
         return Ok(false);
     }
     let mut progress = false;
+    let mut degrees = LiveDegreeMemo::new(ws.boxes.len());
 
     for r_idx in 0..ws.rows.len() {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -335,9 +336,11 @@ pub fn substitute_equalities(
             u64::try_from(row.terms.len()).unwrap_or(u64::MAX),
         );
 
-        let Some(choice) = select_pivot_candidate(ws, r_idx, &row.terms, lo, clock) else {
+        let Some(choice) = select_pivot_candidate(ws, r_idx, &row.terms, lo, &mut degrees, clock)
+        else {
             continue;
         };
+        degrees.invalidate();
         let applied = match choice {
             PivotChoice::Implied(formula) => apply_formula_substitution(
                 ws,
@@ -415,11 +418,70 @@ fn substitution_preserves_sparsity(row_len: usize, deg: usize, max_net_fill: i12
     added.saturating_sub(removed) <= max_net_fill
 }
 
+/// Live column degrees memoized across the candidate scans of one equality sweep.
+///
+/// Pivot selection reads the workspace immutably, so a column's live degree can only change
+/// when a substitution rewrites rows. Each rewrite advances `epoch`, which invalidates every
+/// cached degree in `O(1)`; between rewrites a column that is a candidate in many equality
+/// rows is counted once instead of once per row.
+struct LiveDegreeMemo {
+    epoch: u32,
+    stamps: Vec<u32>,
+    degrees: Vec<usize>,
+}
+
+impl LiveDegreeMemo {
+    fn new(num_cols: usize) -> Self {
+        Self {
+            epoch: 1,
+            stamps: vec![0; num_cols],
+            degrees: vec![0; num_cols],
+        }
+    }
+
+    fn invalidate(&mut self) {
+        if let Some(next) = self.epoch.checked_add(1) {
+            self.epoch = next;
+        } else {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    fn degree(&mut self, ws: &working::Working, idx: usize, slot: u32) -> usize {
+        if self.stamps.get(idx) == Some(&self.epoch)
+            && let Some(&deg) = self.degrees.get(idx)
+        {
+            return deg;
+        }
+        let deg = live_degree(ws, idx, slot);
+        if let (Some(stamp), Some(cached)) = (self.stamps.get_mut(idx), self.degrees.get_mut(idx)) {
+            *stamp = self.epoch;
+            *cached = deg;
+        }
+        deg
+    }
+}
+
+/// Counts the live rows on the incidence list of column `idx` holding a nonzero coefficient.
+fn live_degree(ws: &working::Working, idx: usize, slot: u32) -> usize {
+    ws.row_inc.get(idx).map_or(0, |v| {
+        v.iter()
+            .filter(|&&r| {
+                ws.rows
+                    .get(r)
+                    .is_some_and(|rw| rw.live && row_coeff(&rw.terms, slot) != 0)
+            })
+            .count()
+    })
+}
+
 fn select_pivot_candidate(
     ws: &working::Working,
     pivot_row_idx: usize,
     terms: &[(u32, i64)],
     rhs_eq: i128,
+    degrees: &mut LiveDegreeMemo,
     clock: &mut clock::DetClock,
 ) -> Option<PivotChoice> {
     let mut best_implied: Option<(bool, i64, usize, working::Formula)> = None;
@@ -451,15 +513,7 @@ fn select_pivot_candidate(
             clock::CounterFamily::Detection,
             u64::try_from(inc_len.div_ceil(8).max(1)).unwrap_or(1),
         );
-        let deg = ws.row_inc.get(idx).map_or(0, |v| {
-            v.iter()
-                .filter(|&&r| {
-                    ws.rows
-                        .get(r)
-                        .is_some_and(|rw| rw.live && row_coeff(&rw.terms, slot) != 0)
-                })
-                .count()
-        });
+        let deg = degrees.degree(ws, idx, slot);
         if deg == 0 {
             continue;
         }
@@ -1461,6 +1515,7 @@ pub fn merge_parallel_cols(
     let n = ws.boxes.len();
     type ColSignature = (bool, Vec<i128>, Vec<(usize, i64)>);
     let mut sig_groups: BTreeMap<ColSignature, Vec<u32>> = BTreeMap::new();
+    let live_by_col = live_row_coefficients_by_column(ws, n);
 
     for idx in 0..n {
         if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -1488,10 +1543,11 @@ pub fn merge_parallel_cols(
 
         let mut row_profile = Vec::new();
         if let Some(inc) = ws.row_inc.get(idx) {
+            let col_entries = live_by_col.get(idx).map_or(&[][..], Vec::as_slice);
             for &r_idx in inc {
                 if let Some(row) = ws.rows.get(r_idx)
-                    && row.live
-                    && let Some(&(_, coeff)) = row.terms.iter().find(|&&(s, _)| s == slot)
+                    && let Ok(pos) = col_entries.binary_search_by_key(&r_idx, |&(r, _)| r)
+                    && let Some(&(_, coeff)) = col_entries.get(pos)
                 {
                     if row.guard == working::Guard::Protected || row.shadow_of_indicator.is_some() {
                         row_profile.clear();
@@ -1591,6 +1647,33 @@ pub fn merge_parallel_cols(
     }
 
     Ok(progress)
+}
+
+/// Transposes the live linear rows into per-column `(row, coefficient)` lists in one
+/// `O(nnz)` sweep.
+///
+/// Rows are visited in ascending index order, so every list is sorted by row and a column's
+/// coefficient in a row is found by binary search. When a row repeats a column, only its
+/// first occurrence is kept, matching a front-to-back scan of the row terms.
+fn live_row_coefficients_by_column(
+    ws: &working::Working,
+    num_cols: usize,
+) -> Vec<Vec<(usize, i64)>> {
+    let mut by_col: Vec<Vec<(usize, i64)>> = vec![Vec::new(); num_cols];
+    for (r_idx, row) in ws.rows.iter().enumerate() {
+        if !row.live {
+            continue;
+        }
+        for &(slot, coeff) in &row.terms {
+            if let Ok(col) = usize::try_from(slot)
+                && let Some(list) = by_col.get_mut(col)
+                && list.last().map(|&(r, _)| r) != Some(r_idx)
+            {
+                list.push((r_idx, coeff));
+            }
+        }
+    }
+    by_col
 }
 
 /// Eliminates dominated columns (honoring [`space::Acceptance`], protected columns/rows,
@@ -3837,6 +3920,128 @@ mod tests {
                 ws.eliminated.get(slack.slot()).copied().unwrap_or(false),
                 "slack must be folded at def_len={def_len}"
             );
+        }
+    }
+
+    fn ladder_workspace(k: usize, seed: u64) -> working::Working {
+        let tag = |i| problem::constraint::Origin::Model(problem::constraint::Tag::new(i));
+        let mut state = seed;
+        let mut next = |bound: u64| -> u64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % bound
+        };
+        let num_cols = 6 * k;
+        let num_rows = 5 * k;
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..num_cols)
+            .map(|_| b.add_integer(0, 3).unwrap())
+            .collect();
+        for r in 0..num_rows {
+            let mut terms = Vec::new();
+            for &col in &cols {
+                if next(3) == 0 {
+                    let coeff = match next(4) {
+                        0 => -2,
+                        1 => -1,
+                        2 => 1,
+                        _ => 2,
+                    };
+                    terms.push((col, coeff));
+                }
+            }
+            if terms.is_empty() {
+                continue;
+            }
+            let range = if r % 2 == 0 {
+                domain::Range::Equal(1)
+            } else {
+                domain::Range::AtMost(4)
+            };
+            // Random sign patterns can make a row's range unreachable over the
+            // column boxes; such rows are simply left out of the ladder model.
+            if b.add_linear_domain(terms, range, tag(u32::try_from(r).unwrap()))
+                .is_err()
+            {
+                continue;
+            }
+        }
+        let prob = b.build().unwrap();
+        let mut clk = test_clock();
+        working::Working::from_problem(&prob, None, &mut clk).unwrap()
+    }
+
+    #[test]
+    fn transposed_live_coefficients_match_per_row_scan_across_ladder() {
+        for k in 1..=3_usize {
+            let mut ws = ladder_workspace(k, 0x5eed_u64.wrapping_add(u64::try_from(k).unwrap()));
+            if let Some(row) = ws.rows.get_mut(1) {
+                row.live = false;
+            }
+            let n = ws.boxes.len();
+            let by_col = reduce::live_row_coefficients_by_column(&ws, n);
+            assert_eq!(by_col.len(), n);
+            for idx in 0..n {
+                let slot = u32::try_from(idx).unwrap();
+                let inc = ws.row_inc.get(idx).cloned().unwrap_or_default();
+                let scanned: Vec<(usize, i64)> = inc
+                    .iter()
+                    .filter_map(|&r| {
+                        let row = ws.rows.get(r)?;
+                        if !row.live {
+                            return None;
+                        }
+                        row.terms
+                            .iter()
+                            .find(|&&(s, _)| s == slot)
+                            .map(|&(_, a)| (r, a))
+                    })
+                    .collect();
+                let entries = by_col.get(idx).unwrap();
+                let looked_up: Vec<(usize, i64)> = inc
+                    .iter()
+                    .filter_map(|&r| {
+                        let pos = entries.binary_search_by_key(&r, |&(row, _)| row).ok()?;
+                        entries.get(pos).copied()
+                    })
+                    .collect();
+                assert_eq!(scanned, looked_up, "k={k} col={idx}");
+                assert!(
+                    entries
+                        .windows(2)
+                        .all(|w| w.first().unwrap().0 < w.get(1).unwrap().0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_degree_memo_matches_direct_count_and_invalidates_on_rewrite() {
+        for k in 1..=3_usize {
+            let mut ws = ladder_workspace(k, 0xdec0_u64.wrapping_add(u64::try_from(k).unwrap()));
+            let n = ws.boxes.len();
+            let mut memo = reduce::LiveDegreeMemo::new(n);
+            for _ in 0..2 {
+                for idx in 0..n {
+                    let slot = u32::try_from(idx).unwrap();
+                    assert_eq!(
+                        memo.degree(&ws, idx, slot),
+                        reduce::live_degree(&ws, idx, slot)
+                    );
+                }
+            }
+            for row in ws.rows.iter_mut().step_by(2) {
+                row.live = false;
+            }
+            memo.invalidate();
+            for idx in 0..n {
+                let slot = u32::try_from(idx).unwrap();
+                assert_eq!(
+                    memo.degree(&ws, idx, slot),
+                    reduce::live_degree(&ws, idx, slot)
+                );
+            }
         }
     }
 }

@@ -44,24 +44,18 @@ pub fn explain_trail_bound(
     }
 
     match reason {
-        kernel_trail::TrailReason::Constraint { id } => {
-            if let Some((row_slot, _)) = km
-                .linear_rows()
-                .iter()
-                .enumerate()
-                .find(|(_, r)| r.id == id)
-            {
-                return explain_linear_terms(
-                    km,
-                    branch_trail,
-                    km.linear_terms(row_slot),
-                    derived_lit,
-                    None,
-                );
-            }
-            if let Some((ind_slot, ind)) =
-                km.indicators().iter().enumerate().find(|(_, i)| i.id == id)
-            {
+        kernel_trail::TrailReason::Constraint { id } => match km.constraint_slot(id) {
+            Some(model::ConstraintSlot::Linear(row_slot)) => explain_linear_terms(
+                km,
+                branch_trail,
+                km.linear_terms(row_slot),
+                derived_lit,
+                None,
+            ),
+            Some(model::ConstraintSlot::Indicator(ind_slot)) => {
+                let Some(ind) = km.indicators().get(ind_slot) else {
+                    return ExplainOutcome::Unexplainable;
+                };
                 if derived_lit.column == ind.literal {
                     return ExplainOutcome::Unexplainable;
                 }
@@ -69,25 +63,19 @@ pub fn explain_trail_bound(
                     constraint::ActiveOn::Zero => kernel_trail::Literal::lower(ind.literal, 1),
                     constraint::ActiveOn::One => kernel_trail::Literal::upper(ind.literal, 0),
                 };
-                return explain_linear_terms(
+                explain_linear_terms(
                     km,
                     branch_trail,
                     km.indicator_terms(ind_slot),
                     derived_lit,
                     Some(trigger_lit),
-                );
+                )
             }
-            if let Some((card_slot, _)) = km
-                .cardinalities()
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.id == id)
-            {
-                return explain_cardinality(km, branch_trail, card_slot, derived_lit);
+            Some(model::ConstraintSlot::Cardinality(card_slot)) => {
+                explain_cardinality(km, branch_trail, card_slot, derived_lit)
             }
-
-            ExplainOutcome::Unexplainable
-        }
+            None => ExplainOutcome::Unexplainable,
+        },
         kernel_trail::TrailReason::Implication { trigger } => {
             let Some(st) = st else {
                 return ExplainOutcome::Unexplainable;
