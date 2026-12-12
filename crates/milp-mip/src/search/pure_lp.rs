@@ -13,9 +13,9 @@ use milp_simplex::{session as simplex_session, solve as simplex_solve};
 use crate::branch::{candidate, reduced_costs, state};
 use crate::heur;
 use crate::kernel::metrics;
-use crate::lp_bridge::{basis, direct, session};
+use crate::lp_bridge::{basis, completion, direct, session};
 use crate::policy;
-use crate::search;
+use crate::search::{self, root_cuts};
 
 /// Internal result produced when attempting immediate exact LP dispatch on a problem.
 pub(crate) struct PureLpResult {
@@ -119,14 +119,16 @@ pub(crate) fn solve_pure_lp(
         ));
     }
 
-    let mut req = session::LpRequest::from_policy(&mip_policy.lp_bridge)
-        .with_reduced_costs(policy::Switch::On);
+    // The LP is the whole solve: bound it by the root-stage and global work budgets only, not by
+    // the per-node work or pivot caps.
+    let mut req = root_cuts::root_lp_request(
+        mip_policy,
+        problem.constraints().len(),
+        search::remaining_work_sub_ticks(mip_policy, global_clock),
+    );
+    req.pivots = policy::PositiveCount::const_new(u32::MAX);
     if req.bound_mode == policy::BoundEvalMode::SteeringOnly {
         req.bound_mode = policy::BoundEvalMode::Direct;
-    }
-    if let Some(rem) = search::remaining_work_sub_ticks(mip_policy, global_clock) {
-        let merged = rem.min(req.work.as_cap().sub_ticks()).max(1);
-        req.work = policy::DetBudget::from_sub_ticks(merged);
     }
 
     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
@@ -138,6 +140,13 @@ pub(crate) fn solve_pure_lp(
     global_metrics.record_phase(metrics::Phase::RootLp, lp_spent);
     global_metrics.record_node_lp(lp_spent);
 
+    // Exact verification of the LP result is charged against what the solve left of the budget.
+    let verify_work = root_cuts::root_lp_request(
+        mip_policy,
+        problem.constraints().len(),
+        search::remaining_work_sub_ticks(mip_policy, global_clock),
+    )
+    .work;
     let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
     let raw_rc = lp.take_reduced_costs();
 
@@ -193,8 +202,26 @@ pub(crate) fn solve_pure_lp(
                 });
             }
 
-            let rat_primals = verify_or_convert_primals(problem, &primal)?;
+            // The floating-point iterate is rarely exactly feasible, so verify the exact vertex of
+            // the optimal basis first and fall back to the iterate only if that fails.
             let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
+            let point = match completion::certify_lp_vertex_within(
+                &lp,
+                &bundle.kernel_model,
+                verify_work,
+                cancel_atomic,
+                &mut work_clock,
+            ) {
+                completion::CompletionStatus::OptimalExact { values } => {
+                    candidate::CandidatePoint::ReducedRational(values)
+                }
+                completion::CompletionStatus::Infeasible
+                | completion::CompletionStatus::Undecided => {
+                    candidate::CandidatePoint::OriginalRational(verify_or_convert_primals(
+                        problem, &primal,
+                    )?)
+                }
+            };
             let ctx = state::LevelContext::new(bundle, active_level.slot(), None);
             let eval_req = candidate::EvalRequest {
                 ctx: &ctx,
@@ -207,7 +234,7 @@ pub(crate) fn solve_pure_lp(
             };
             let check_res = candidate::CandidateEvaluator::evaluate(
                 eval_req,
-                candidate::CandidatePoint::OriginalRational(rat_primals),
+                point,
                 cancel_atomic,
                 &mut work_clock,
             );
@@ -216,7 +243,7 @@ pub(crate) fn solve_pure_lp(
 
             let Some(inc_state) = check_res.incumbent else {
                 let dual = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
-                let stop = stop_reason_after_work(mip_policy, global_clock, cancel);
+                let stop = unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(stopped_result(
                     active_level,
                     stop,
@@ -230,7 +257,20 @@ pub(crate) fn solve_pure_lp(
             let safe_rat = safe_bound
                 .map(|b| exact_bound_to_rational(problem, active_level, b))
                 .unwrap_or_else(|| exact_obj.clone());
-            let verified_dual_gap = safe_rat >= exact_obj || primal_dual_verified;
+            // A dyadic safe bound cannot reach a non-dyadic optimum, so close the remaining gap
+            // with the exact duals of the optimal basis.
+            let verified_dual_gap = safe_rat >= exact_obj
+                || primal_dual_verified
+                || lp
+                    .exact_dual_polish(
+                        &ctx.problems.kernel_model,
+                        verify_work,
+                        &mut work_clock,
+                        cancel_atomic,
+                    )
+                    .is_some_and(|raw| ctx.objective.snap_rational_to_lattice(&raw) >= exact_obj);
+            let polish_delta = work_clock.take_delta();
+            global_clock.merge_deltas([polish_delta]);
 
             let point_candidate = heur::PrimalCandidate {
                 values: inc_state.candidate.original_rational_values.clone(),
@@ -287,7 +327,7 @@ pub(crate) fn solve_pure_lp(
                 });
             }
 
-            let reason = stop_reason_after_work(mip_policy, global_clock, cancel);
+            let reason = unverified_stop_reason(mip_policy, global_clock, cancel);
             Ok(PureLpResult {
                 outcome: search::LevelOutcome {
                     level: active_level,
@@ -337,7 +377,8 @@ pub(crate) fn solve_pure_lp(
             let dual = bound.map(|b| exact_bound_to_rational(problem, active_level, b));
             let reason = match cause {
                 simplex_solve::Cause::Cancelled => clock::StopReason::Cancelled,
-                _ => clock::StopReason::WorkLimit,
+                simplex_solve::Cause::Budget => clock::StopReason::WorkLimit,
+                simplex_solve::Cause::Numerical(_) | _ => clock::StopReason::Fault,
             };
             Ok(stopped_result(
                 active_level,
@@ -409,7 +450,9 @@ pub(crate) fn detect_unbounded_ray(
     None
 }
 
-fn stop_reason_after_work(
+/// Stop reason for an optimal LP whose solution or bound did not verify exactly: the budget or
+/// cancellation that cut verification short, otherwise a verification fault.
+fn unverified_stop_reason(
     mip_policy: &policy::MipPolicy,
     global_clock: &clock::GlobalClock,
     cancel: Option<&clock::CancelToken>,
@@ -419,7 +462,7 @@ fn stop_reason_after_work(
     }
     match search::check_budget(mip_policy, global_clock, cancel) {
         clock::CheckOutcome::Stop(r) => r,
-        _ => clock::StopReason::WorkLimit,
+        _ => clock::StopReason::Fault,
     }
 }
 

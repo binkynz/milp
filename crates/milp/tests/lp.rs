@@ -345,3 +345,113 @@ fn lp_presolve_auto_matches_exact_direct_solve_and_handles_all_outcomes() {
     assert_eq!(sol_pre.primal(fixed), Some(&exact::Rational::from(2)));
     assert!(sol_pre.work_units() <= sol_dir.work_units() + 1);
 }
+
+/// Builds a feasible bounded LP `max c^T x` over `x in [0, 10]^cols` with `rows` packing rows of
+/// odd coefficients (so vertices are non-dyadic) plus `degenerate` zero-slack duplicate rows.
+fn generated_lp(cols: usize, rows: usize, degenerate: usize, seed: u64) -> model::BuiltModel {
+    let mut state = seed;
+    let mut next = |modulus: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        i64::try_from((state >> 33) % modulus).unwrap()
+    };
+    let mut m = model::Model::new();
+    let vars: Vec<model::Var> = (0..cols).map(|_| m.real_var(0.0..=10.0).unwrap()).collect();
+    let mut row_exprs = Vec::new();
+    for _ in 0..rows {
+        let mut expr = model::LinearExpr::zero();
+        for &v in &vars {
+            if next(3) != 0 {
+                expr += (2 * next(5) + 1) * v;
+            }
+        }
+        let rhs = 7 + next(97);
+        row_exprs.push((expr.clone(), rhs));
+        m.constrain(expr.le(rhs)).unwrap();
+    }
+    for (expr, rhs) in row_exprs.iter().take(degenerate) {
+        m.constrain((expr.clone() * 3).le(3 * rhs)).unwrap();
+        m.constrain(expr.clone().le(*rhs)).unwrap();
+    }
+    let mut obj = model::LinearExpr::zero();
+    for &v in &vars {
+        obj += (1 + next(13)) * v;
+    }
+    m.maximize(obj).unwrap();
+    m.build().unwrap()
+}
+
+#[test]
+fn pure_lps_through_the_mip_entry_point_match_the_lp_path() {
+    for (cols, rows, degenerate, seed) in [
+        (3, 2, 0, 1),
+        (8, 6, 2, 2),
+        (20, 15, 5, 3),
+        (40, 30, 10, 4),
+        (80, 60, 30, 5),
+    ] {
+        let built = generated_lp(cols, rows, degenerate, seed);
+        assert!(built.is_pure_lp());
+        let lp_sol = built.to_lp().unwrap().solve().unwrap();
+        assert_eq!(lp_sol.status(), lp::Status::Optimal);
+        let out = built.solve(&options::Options::default()).unwrap();
+        let label = format!("generated_lp_{cols}x{rows}");
+        let outcome::Outcome::Optimal(sol) = &out else {
+            panic!("{label}: expected Optimal, got {out:?}");
+        };
+        assert_eq!(Some(sol.objective()), lp_sol.objective(), "{label}");
+        support::assert_outcome_valid(&label, &built, &out);
+    }
+
+    let mut inf_m = model::Model::new();
+    let u = inf_m.real_var(0.0..=10.0).unwrap();
+    let v = inf_m.real_var(0.0..=10.0).unwrap();
+    inf_m
+        .constrain(milp::constraint!(3 * u + 7 * v <= 5))
+        .unwrap();
+    inf_m
+        .constrain(milp::constraint!(7 * u + 3 * v >= 41))
+        .unwrap();
+    inf_m.minimize(u + v).unwrap();
+    let out_inf = inf_m
+        .build()
+        .unwrap()
+        .solve(&options::Options::default())
+        .unwrap();
+    assert!(out_inf.is_infeasible(), "{out_inf:?}");
+
+    let mut unb_m = model::Model::new();
+    let r1 = unb_m.real_var(0.0..).unwrap();
+    let r2 = unb_m.real_var(0.0..).unwrap();
+    unb_m
+        .constrain(milp::constraint!(3 * r1 - 3 * r2 <= 5))
+        .unwrap();
+    unb_m.maximize(2 * r1 + r2).unwrap();
+    let built_unb = unb_m.build().unwrap();
+    let out_unb = built_unb.solve(&options::Options::default()).unwrap();
+    assert!(out_unb.is_unbounded(), "{out_unb:?}");
+    support::assert_outcome_valid("unbounded_odd_lp", &built_unb, &out_unb);
+
+    // An LP the simplex engine cannot settle reports the engine's own stop, as the LP path does,
+    // never an unlimited work budget as exhausted.
+    let mut hard_m = model::Model::new();
+    let h1 = hard_m.real_var(0.0..).unwrap();
+    let h2 = hard_m.real_var(0.0..).unwrap();
+    hard_m
+        .constrain(milp::constraint!(3 * h1 - 7 * h2 <= 5))
+        .unwrap();
+    hard_m.maximize(2 * h1 + 3 * h2).unwrap();
+    let built_hard = hard_m.build().unwrap();
+    let lp_hard = built_hard.to_lp().unwrap().solve().unwrap();
+    let out_hard = built_hard.solve(&options::Options::default()).unwrap();
+    if let Some(unknown) = out_hard.as_unknown() {
+        assert_eq!(
+            Some(unknown.reason()),
+            lp_hard.stop_reason(),
+            "{out_hard:?}"
+        );
+    } else {
+        assert!(out_hard.is_unbounded(), "{out_hard:?}");
+    }
+}

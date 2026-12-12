@@ -183,9 +183,20 @@ pub fn certify_lp_vertex(
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
+    certify_lp_vertex_within(lp, km, lp.policy().node_work_cap, cancel, clock)
+}
+
+/// [`certify_lp_vertex`] with the exact solve bounded by `work` instead of the policy
+/// `node_work_cap`, for callers whose LP is the whole solve rather than one node.
+pub(crate) fn certify_lp_vertex_within(
+    lp: &session::LpSession,
+    km: &model::Model,
+    work: policy::DetBudget,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> CompletionStatus {
     let factor_rate = u64::from(clock.weights().rate(clock::CounterFamily::Factorisation)).max(1);
-    let factor_limit =
-        linear::Limit::Steps((lp.policy().node_work_cap.sub_ticks() / factor_rate).max(1));
+    let factor_limit = linear::Limit::Steps((work.sub_ticks() / factor_rate).max(1));
     let Some(values) = lp.exact_primal_vertex(km, factor_limit, cancel, clock) else {
         return CompletionStatus::Undecided;
     };

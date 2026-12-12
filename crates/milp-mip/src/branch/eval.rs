@@ -554,7 +554,12 @@ pub(crate) fn polish_optimal_dual_bound(
         };
     }
     let before = clock.spent_sub_ticks();
-    let polished_raw = lp.exact_dual_polish(&req.ctx.problems.kernel_model, clock, req.cancel);
+    let polished_raw = lp.exact_dual_polish(
+        &req.ctx.problems.kernel_model,
+        lp.policy().node_work_cap,
+        clock,
+        req.cancel,
+    );
     let spent_sub_ticks = clock.spent_sub_ticks().saturating_sub(before);
     let polished_lb = polished_raw
         .as_ref()

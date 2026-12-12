@@ -1421,10 +1421,12 @@ impl LpSession {
     }
 
     /// Computes and certifies an exact rational dual lower bound from the current optimal LP basis
-    /// by solving `B^T y_N = c_B` via p-adic lifting with bounded sparse Markowitz fallback.
+    /// by solving `B^T y_N = c_B` via p-adic lifting with a sparse Markowitz fallback bounded by
+    /// `work`.
     pub(crate) fn exact_dual_polish(
         &mut self,
         km: &model::Model,
+        work: policy::DetBudget,
         clock: &mut clock::DetClock,
         cancel: Option<&AtomicBool>,
     ) -> Option<number::Rational> {
@@ -1677,11 +1679,7 @@ impl LpSession {
                     let cw_rate =
                         u64::from(clock.weights().rate(clock::CounterFamily::CorrectionWide))
                             .max(1);
-                    let rem_sub = self
-                        .policy
-                        .node_work_cap
-                        .sub_ticks()
-                        .saturating_sub(polish_spent);
+                    let rem_sub = work.sub_ticks().saturating_sub(polish_spent);
                     let step_cap = (rem_sub / cw_rate).max(1);
                     let res = linear::solve_i64_scaled(
                         k,
@@ -2317,7 +2315,9 @@ mod tests {
             other => panic!("expected Optimal LP, got {other:?}"),
         }
 
-        let polished = lp.exact_dual_polish(&km, &mut clk, None).unwrap();
+        let polished = lp
+            .exact_dual_polish(&km, lp.policy().node_work_cap, &mut clk, None)
+            .unwrap();
         assert_eq!(polished, number::Rational::from(-309_i128));
     }
 
