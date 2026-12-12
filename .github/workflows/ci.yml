@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       # Pinned: trybuild `.stderr` files hold this compiler's wording, and compile-fail tests run on it
       # (`TOOLCHAIN` in crates/milp-simplex/tests/compile_fail.rs). Bump both together.
       - uses: dtolnay/rust-toolchain@master
@@ -23,6 +25,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Repository hygiene
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           test ! -d docs || { echo "docs/ directory is forbidden; document modules with //! rustdoc"; exit 1; }
@@ -32,6 +38,10 @@ jobs:
           ! git ls-files | grep -Eq '\.(mps|mps\.gz)$' || { echo "tracked .mps/.mps.gz fixtures are forbidden"; exit 1; }
           diff -u README.md crates/milp/README.md
           python3 scripts/check_imports.py
+          python3 scripts/check_clean_room.py
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ] && [ -n "${GITHUB_HEAD_SHA:-}" ]; then
+            python3 scripts/check_clean_room.py --commits "${GITHUB_BASE_SHA}..${GITHUB_HEAD_SHA}"
+          fi
           bash -n scripts/ci.sh
           bash -n scripts/tla.sh
           shopt -s nullglob

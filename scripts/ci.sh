@@ -73,6 +73,15 @@ check_hygiene() {
   fi
   diff -u README.md crates/milp/README.md
   python3 scripts/check_imports.py
+  python3 scripts/check_clean_room.py
+  if [ -n "${CI_COMMIT_RANGE:-}" ]; then
+    python3 scripts/check_clean_room.py --commits "$CI_COMMIT_RANGE"
+  elif git show-ref --verify --quiet refs/heads/main; then
+    clean_base="$(git merge-base refs/heads/main HEAD)"
+    if [ "$clean_base" != "$(git rev-parse HEAD)" ]; then
+      python3 scripts/check_clean_room.py --commits "${clean_base}..HEAD"
+    fi
+  fi
   bash -n scripts/ci.sh
   bash -n scripts/tla.sh
 
