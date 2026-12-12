@@ -834,6 +834,17 @@ pub enum ProgressEvent {
         /// Cumulative deterministic work units spent when the incumbent was accepted.
         work_units: u64,
     },
+    /// Improved the dual bound of `level` outside an epoch commit (root LP, root cut rounds, root
+    /// proofs, root restarts). Bounds of a level strictly improve across this event and
+    /// [`ProgressEvent::EpochCommitted`].
+    DualBoundImproved {
+        /// Priority level the bound applies to.
+        level: model::LevelId,
+        /// Exact dual bound in original model coordinates.
+        dual_bound: exact::Rational,
+        /// Cumulative deterministic work units spent when the bound was established.
+        work_units: u64,
+    },
     /// Committed one parallel or sequential tree barrier epoch.
     EpochCommitted {
         /// Zero-based epoch ordinal.

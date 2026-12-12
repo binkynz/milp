@@ -84,6 +84,7 @@ fn non_terminal_prefix(events: &[outcome::ProgressEvent]) -> Vec<outcome::Progre
 fn work_stamp(ev: &outcome::ProgressEvent) -> Option<u64> {
     match ev {
         outcome::ProgressEvent::IncumbentAccepted { work_units, .. }
+        | outcome::ProgressEvent::DualBoundImproved { work_units, .. }
         | outcome::ProgressEvent::EpochCommitted { work_units, .. } => Some(*work_units),
         _ => None,
     }

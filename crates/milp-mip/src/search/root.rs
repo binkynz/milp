@@ -604,6 +604,13 @@ pub(crate) fn run_root_stage(
                         cancel_atomic,
                     );
                     global_metrics.merge_delta(&polish_delta);
+                    search::report_dual_bound(
+                        observer,
+                        active_level,
+                        root_lb.as_ref(),
+                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                        global_clock.cumulative_sub_ticks(),
+                    );
 
                     let root_node_id = space::node::NodeId::new(0, 0);
                     let mut root_node = store::StoredNode::root(root_node_id, 0);
@@ -880,6 +887,7 @@ pub(crate) fn run_root_stage(
                     det_clock: &mut main_clk,
                     delta: &mut cut_delta,
                     node_allocator: &mut node_allocator,
+                    observer: &mut *observer,
                 },
             )?;
             let post_cut_clk = main_clk.take_delta();
@@ -1005,6 +1013,13 @@ pub(crate) fn run_root_stage(
                         cancel.map(clock::CancelToken::as_atomic),
                     );
                     global_metrics.merge_delta(&polish_delta3);
+                    search::report_dual_bound(
+                        observer,
+                        active_level,
+                        root_lb.as_ref(),
+                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                        global_clock.cumulative_sub_ticks(),
+                    );
                     if let Some(ref b) = root_lb
                         && final_node.bound.lower.as_ref().is_none_or(|old| b > old)
                     {

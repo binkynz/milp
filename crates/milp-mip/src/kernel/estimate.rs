@@ -17,7 +17,9 @@
 //!
 //! Workers record closed weight per node step; the coordinator merges the per-worker deltas at
 //! each barrier in `WorkerId` order and credits frontier nodes it prunes, so every quantity is a
-//! pure function of the committed search. Estimates are telemetry: no search decision reads them.
+//! pure function of the committed search. A proof that ends the search with nodes still open prunes
+//! them all by bound, so their weight closes and final progress is exactly `1`. Estimates are
+//! telemetry: no search decision reads them.
 
 use std::collections::VecDeque;
 
@@ -158,6 +160,26 @@ impl TreeEstimator {
         };
 
         progress
+    }
+
+    /// Settles the tree of `generation` at a proof at `cumulative_sub_ticks`: the proof prunes the
+    /// `open` weight still queued, so it closes; a generation that recorded nothing closes its
+    /// root.
+    pub(crate) fn close_by_proof(
+        &mut self,
+        generation: u64,
+        cumulative_sub_ticks: u64,
+        open: u128,
+    ) -> TreeProgress {
+        self.begin_barrier(generation, cumulative_sub_ticks);
+        let settled = if self.closed == 0 && open == 0 {
+            node_weight(0)
+        } else {
+            open
+        };
+        self.closed = self.closed.saturating_add(settled);
+
+        self.end_barrier(cumulative_sub_ticks, 0)
     }
 
     /// Progress at the window start `half`, interpolated between the bracketing samples, or at
@@ -317,6 +339,36 @@ mod tests {
                 assert_eq!(*reference.get_or_insert(snap), snap);
             }
         }
+    }
+
+    #[test]
+    fn a_proof_closes_every_open_node_across_tree_sizes() {
+        for depth in [1_u32, 4, 10] {
+            // Stop a complete tree of `depth` half way, then prove: the open weight closes.
+            let (snaps, _) = run_tree(|d, _| d >= depth, 1);
+            let half = snaps.len() / 2;
+            let mut est = estimate::TreeEstimator::default();
+            est.begin_barrier(0, 0);
+            let partial = snaps.get(half).copied().unwrap_or_default();
+            est.merge_barrier_delta(estimate::ClosedWeight(partial.closed));
+            let before = est.end_barrier(10, partial.open);
+            let proven = est.close_by_proof(0, 11, partial.open);
+            assert!(
+                before.fraction() < 1.0 || partial.open == 0,
+                "depth {depth}"
+            );
+            assert_eq!(proven.closed, estimate::node_weight(0), "depth {depth}");
+            assert_eq!(proven.ppm(), 1_000_000);
+            assert_eq!(proven.remaining_work_sub_ticks(), Some(0));
+        }
+        // A restarted generation closed before any barrier settles its root.
+        let mut est = estimate::TreeEstimator::default();
+        est.begin_barrier(0, 0);
+        est.merge_barrier_delta(estimate::ClosedWeight(estimate::node_weight(2)));
+        let _ = est.end_barrier(5, estimate::node_weight(1));
+        let proven = est.close_by_proof(1, 9, 0);
+        assert_eq!(proven.closed, estimate::node_weight(0));
+        assert_eq!(proven.ppm(), 1_000_000);
     }
 
     #[test]

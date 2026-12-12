@@ -1022,6 +1022,14 @@ pub(crate) fn finalize_tree_search(
         search::SolveStatus::Infeasible
     };
 
+    if matches!(
+        final_status,
+        search::SolveStatus::Optimal | search::SolveStatus::Infeasible
+    ) {
+        global_metrics
+            .record_tree_progress(coord.close_tree_by_proof(global_clock.cumulative_sub_ticks()));
+    }
+
     let opt_witness = if final_status == search::SolveStatus::Optimal
         && let Some(ref inc) = polished_inc
     {

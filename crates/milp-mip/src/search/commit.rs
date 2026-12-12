@@ -146,6 +146,25 @@ impl CoordinatorState {
 
         slice
     }
+
+    /// Exact tree weight still open: frontier nodes plus paused worker tasks.
+    pub(crate) fn open_tree_weight(&self) -> u128 {
+        self.paused_tasks
+            .iter()
+            .map(|p| estimate::node_weight(p.node.tree.depth))
+            .fold(self.frontier.open_weight(), u128::saturating_add)
+    }
+
+    /// Closes the tree at a proof (optimality or infeasibility) at `cumulative_sub_ticks`: the
+    /// proof prunes every node still open by bound, so all open weight counts as closed.
+    pub(crate) fn close_tree_by_proof(
+        &mut self,
+        cumulative_sub_ticks: u64,
+    ) -> estimate::TreeProgress {
+        let open = self.open_tree_weight();
+        self.tree_estimate
+            .close_by_proof(self.generation, cumulative_sub_ticks, open)
+    }
 }
 
 /// Inserts a distinct entry into a canonically ordered incumbent pool without an arbitrary count cliff.
@@ -489,14 +508,10 @@ pub(crate) fn commit_barrier_epoch(
         fathomed.record_fathomed(open_before.saturating_sub(coord.frontier.open_weight()));
         coord.tree_estimate.merge_barrier_delta(fathomed);
     }
-    let open_weight = coord
-        .paused_tasks
-        .iter()
-        .map(|p| estimate::node_weight(p.node.tree.depth))
-        .fold(coord.frontier.open_weight(), u128::saturating_add);
-    let progress = coord
-        .tree_estimate
-        .end_barrier(targets.global_clock.cumulative_sub_ticks(), open_weight);
+    let progress = coord.tree_estimate.end_barrier(
+        targets.global_clock.cumulative_sub_ticks(),
+        coord.open_tree_weight(),
+    );
     targets.global_metrics.record_tree_progress(progress);
 
     let mut candidate_lb = coord.frontier.min_dual_bound();
@@ -1352,5 +1367,45 @@ mod tests {
             !coord.pseudocost_table.in_cooldown(),
             "improved >= zero_gain must clear SB cooldown"
         );
+    }
+
+    #[test]
+    fn a_proof_closes_open_frontier_weight_across_frontier_sizes() {
+        use crate::kernel::estimate;
+
+        for n in [1_u64, 4, 32] {
+            let mip = policy::MipPolicy::default();
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            // Open nodes at depths 1..=n: half the tree's weight and less stay open.
+            for i in 0..n {
+                let mut node = store::StoredNode::root(space::node::NodeId::new(0, i + 1), 0);
+                node.tree.depth = u32::try_from(i + 1).unwrap_or(u32::MAX);
+                node.bound.lower = Some(number::Rational::from(5_i64));
+                frontier.push(node);
+            }
+            let mut coord = super::CoordinatorState::new(super::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(4),
+                fixings: reduced_costs::GlobalFixingTable::new(),
+                incumbent: None,
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::from(5_i64)),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            // One barrier settled the rest of the root's weight.
+            let open = coord.open_tree_weight();
+            coord.tree_estimate.begin_barrier(0, 0);
+            let mut settled = estimate::ClosedWeight::default();
+            settled.record_fathomed(estimate::node_weight(0) - open);
+            coord.tree_estimate.merge_barrier_delta(settled);
+            let before = coord.tree_estimate.end_barrier(10, open);
+            assert!(before.ppm() < 1_000_000, "n={n}");
+
+            let proven = coord.close_tree_by_proof(20);
+            assert_eq!(proven.ppm(), 1_000_000, "n={n}");
+            assert_eq!(proven.remaining_work_sub_ticks(), Some(0), "n={n}");
+        }
     }
 }

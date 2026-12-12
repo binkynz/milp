@@ -3,7 +3,7 @@
 //! Tree progress telemetry: searched trees report a closed weight fraction and remaining-work
 //! estimate across a size ladder, and the reported values are deterministic.
 
-use milp::{model, options, outcome};
+use milp::{exact, model, options, outcome};
 
 /// Two-row multi-dimensional knapsack: `n` binaries, odd capacities and correlated values, so
 /// the relaxation stays fractional and the solve branches.
@@ -32,7 +32,6 @@ fn two_row_knapsack(n: usize) -> model::BuiltModel {
 fn searched_trees_report_progress_across_ladder() {
     let opts = options::Options::default();
     let mut searched = 0;
-    let mut closed = 0;
     for n in [10_usize, 20, 30, 40] {
         let built = two_row_knapsack(n);
         let out = built.solve(&opts).unwrap();
@@ -46,16 +45,13 @@ fn searched_trees_report_progress_across_ladder() {
         );
         assert!(stats.tree_progress_ppm <= 1_000_000, "n={n}");
         if stats.nodes > 1 {
+            // The optimality proof prunes every node still open, so the whole tree closes.
             searched += 1;
-            assert!(stats.tree_progress_ppm > 0, "n={n}: {stats:?}");
-            if stats.tree_progress_ppm == 1_000_000 {
-                closed += 1;
-                assert_eq!(stats.tree_remaining_work_units, Some(0), "n={n}");
-            }
+            assert_eq!(stats.tree_progress_ppm, 1_000_000, "n={n}: {stats:?}");
+            assert_eq!(stats.tree_remaining_work_units, Some(0), "n={n}");
         }
     }
     assert!(searched > 0, "ladder never branched");
-    assert!(closed > 0, "no searched tree closed its full weight");
 }
 
 #[test]
@@ -112,12 +108,158 @@ fn epoch_events_carry_the_tree_estimate_across_ladder() {
         };
         traced += 1;
         assert!(trace.0.iter().all(|&(_, ppm, _)| ppm <= 1_000_000), "n={n}");
-        assert_eq!(last_ppm, out.stats().tree_progress_ppm, "n={n}");
-        assert_eq!(
-            last_remaining,
-            out.stats().tree_remaining_work_units,
-            "n={n}"
-        );
+        // A proof after the last commit closes the open weight, so statistics end at one.
+        assert!(out.is_optimal(), "n={n}");
+        assert!(last_ppm <= out.stats().tree_progress_ppm, "n={n}");
+        assert_eq!(out.stats().tree_progress_ppm, 1_000_000, "n={n}");
+        assert_eq!(out.stats().tree_remaining_work_units, Some(0), "n={n}");
+        if last_ppm == 1_000_000 {
+            assert_eq!(last_remaining, Some(0), "n={n}");
+        }
     }
     assert!(traced > 0, "ladder never committed an epoch");
+}
+
+/// Dual bounds (`DualBoundImproved` and epoch commits) and incumbents of level 0, in order.
+#[derive(Default)]
+struct BoundTrace {
+    root_bounds: Vec<(u64, exact::Rational)>,
+    epoch_bounds: Vec<exact::Rational>,
+    incumbents: Vec<exact::Rational>,
+    first_epoch_at: Option<usize>,
+    stamps: Vec<u64>,
+}
+
+impl outcome::Observer for BoundTrace {
+    fn on_event(&mut self, event: &outcome::ProgressEvent) {
+        match event {
+            outcome::ProgressEvent::DualBoundImproved {
+                dual_bound,
+                work_units,
+                ..
+            } => {
+                self.root_bounds.push((*work_units, dual_bound.clone()));
+                self.stamps.push(*work_units);
+            }
+            outcome::ProgressEvent::EpochCommitted {
+                dual_bound,
+                work_units,
+                ..
+            } => {
+                self.first_epoch_at.get_or_insert(self.root_bounds.len());
+                self.epoch_bounds.extend(dual_bound.clone());
+                self.stamps.push(*work_units);
+            }
+            outcome::ProgressEvent::IncumbentAccepted {
+                objective,
+                work_units,
+                ..
+            } => {
+                self.incumbents.push(objective.clone());
+                self.stamps.push(*work_units);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks a maximization trace: every reported bound is valid (at least the optimum), root bounds
+/// strictly tighten, no root bound is weaker than an earlier epoch bound, and stamps never
+/// decrease.
+fn check_max_trace(trace: &BoundTrace, optimum: &exact::Rational, label: &str) {
+    assert!(
+        !trace.root_bounds.is_empty(),
+        "{label}: no root bound reported"
+    );
+    assert!(
+        trace.root_bounds.iter().all(|(_, b)| b >= optimum),
+        "{label}: invalid bound below the optimum {optimum}"
+    );
+    assert!(
+        trace
+            .root_bounds
+            .iter()
+            .zip(trace.root_bounds.iter().skip(1))
+            .all(|(a, b)| b.1 < a.1),
+        "{label}: root bounds not strictly tightening"
+    );
+    assert!(
+        trace
+            .stamps
+            .iter()
+            .zip(trace.stamps.iter().skip(1))
+            .all(|(a, b)| a <= b),
+        "{label}: stamps {:?}",
+        trace.stamps
+    );
+    if let (Some(at), Some(first_epoch)) = (trace.first_epoch_at, trace.epoch_bounds.first()) {
+        assert!(
+            at > 0,
+            "{label}: root bound arrived only after the first epoch"
+        );
+        assert!(
+            trace
+                .root_bounds
+                .iter()
+                .skip(at)
+                .all(|(_, b)| b < first_epoch)
+        );
+    }
+}
+
+#[test]
+fn root_dual_bounds_reach_observers_before_the_tree_across_ladder() {
+    let opts = options::Options::default();
+    for n in [10_usize, 20, 30, 40] {
+        let built = two_row_knapsack(n);
+        let mut trace = BoundTrace::default();
+        let out = built
+            .solve_with(&opts, &[], None, Some(&mut trace))
+            .unwrap();
+        let mut again = BoundTrace::default();
+        built
+            .solve_with(&opts, &[], None, Some(&mut again))
+            .unwrap();
+        assert_eq!(trace.root_bounds, again.root_bounds, "n={n}");
+        let optimum = out.objective().unwrap().clone();
+        check_max_trace(&trace, &optimum, &format!("n={n}"));
+    }
+}
+
+#[test]
+fn component_values_are_lifted_to_the_level_across_ladder() {
+    // `k` disjoint knapsacks: each component's bound covers only its own variables.
+    let opts = options::Options::default();
+    for k in [1_usize, 2, 3] {
+        let mut m = model::Model::new();
+        let mut terms: Vec<(model::Var, i64)> = Vec::new();
+        for c in 0..k {
+            let n = 12 + 4 * c;
+            let xs: Vec<model::Var> = (0..n).map(|_| m.bin_var().unwrap()).collect();
+            let row: model::LinearExpr = xs
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v, i64::try_from(4 + (i * 7) % 23).unwrap()))
+                .collect();
+            m.constrain(row.le(i64::try_from(5 * n + 1).unwrap()))
+                .unwrap();
+            for (i, &v) in xs.iter().enumerate() {
+                terms.push((v, i64::try_from(9 + (i * 5 + c) % 19).unwrap()));
+            }
+        }
+        m.maximize(terms.into_iter().collect::<model::LinearExpr>())
+            .unwrap();
+        let built = m.build().unwrap();
+        let mut trace = BoundTrace::default();
+        let out = built
+            .solve_with(&opts, &[], None, Some(&mut trace))
+            .unwrap();
+        assert!(out.is_optimal(), "k={k}");
+        let optimum = out.objective().unwrap().clone();
+        // Component values are lifted to the whole objective: every bound covers the optimum
+        // and the last incumbent reported is the optimum itself, not one component's share.
+        check_max_trace(&trace, &optimum, &format!("k={k}"));
+        assert!(trace.epoch_bounds.iter().all(|b| *b >= optimum), "k={k}");
+        assert_eq!(trace.incumbents.last(), Some(&optimum), "k={k}");
+    }
 }

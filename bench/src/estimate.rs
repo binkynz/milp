@@ -2,8 +2,9 @@
 //!
 //! Each `EpochCommitted` event carries the closed `2^-depth` tree weight and, once a progress rate
 //! is measured, the estimated remaining tree work `R`. At work `w` the implied total is `w + R`.
-//! When the tree closes (the last commit reports weight `1`), its true total `W*` is the work of
-//! that commit, and the error is the work-weighted mean of `|log2((w + R) / W*)|`, each prediction
+//! When the tree closes (the last commit, or the final statistics after a proof that prunes the
+//! open nodes, report weight `1`), its true total `W*` is the work of the last commit, and the
+//! error is the work-weighted mean of `|log2((w + R) / W*)|`, each prediction
 //! holding until the next commit. A perfect estimator scores `0`; a factor-two miss throughout
 //! scores `1`. Open trees have no ground truth and report no error. Single-objective runs only.
 
@@ -51,13 +52,13 @@ impl TreeRecorder {
             (!self.samples.is_empty()).then(|| f64::from(final_ppm) / f64::from(CLOSED_PPM));
         TreeEstimate {
             weight_final,
-            error: self.error(),
+            error: self.error(final_ppm),
         }
     }
 
-    fn error(&self) -> Option<f64> {
+    fn error(&self, final_ppm: u32) -> Option<f64> {
         let last = self.samples.last()?;
-        if last.ppm != CLOSED_PPM || last.work == 0 {
+        if (last.ppm != CLOSED_PPM && final_ppm != CLOSED_PPM) || last.work == 0 {
             return None;
         }
         let actual = last.work as f64;
@@ -176,6 +177,26 @@ mod tests {
         commit(&mut no_rate, 10, 500_000, None);
         commit(&mut no_rate, 20, 1_000_000, Some(0));
         assert_eq!(no_rate.finish(1_000_000).error, None);
+    }
+
+    #[test]
+    fn proof_closing_open_nodes_scores_against_the_last_commit_across_sizes() {
+        for epochs in [2_u64, 10, 100] {
+            let mut rec = estimate::TreeRecorder::new();
+            // Partial weights, each predicting the tree ends at the last commit, `100 * epochs`.
+            for i in 1..=epochs {
+                let ppm = u32::try_from(500_000 * i / epochs).unwrap_or(u32::MAX);
+                commit(&mut rec, 100 * i, ppm, Some(100 * (epochs - i)));
+            }
+            let open = rec.finish(500_000);
+            assert_eq!(open.error, None, "{epochs}");
+            let proven = rec.finish(1_000_000);
+            assert_eq!(proven.weight_final, Some(1.0));
+            assert!(
+                proven.error.is_some_and(|e| e < 1e-9),
+                "{epochs} {proven:?}"
+            );
+        }
     }
 
     #[test]

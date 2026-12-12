@@ -405,6 +405,29 @@ impl IncumbentRecord {
     }
 }
 
+/// Reports `bound`, capped at `incumbent`, as a [`SearchEvent::DualBoundImproved`] on `level`.
+/// Incumbent-based reductions make a restricted bound valid only below the incumbent.
+pub(crate) fn report_dual_bound(
+    observer: &mut dyn SearchObserver,
+    level: problem::objective::LevelId,
+    bound: Option<&number::Rational>,
+    incumbent: Option<&number::Rational>,
+    cumulative_sub_ticks: u64,
+) {
+    let Some(bound) = bound else {
+        return;
+    };
+    let capped = match incumbent {
+        Some(inc) if inc < bound => inc,
+        _ => bound,
+    };
+    observer.on_event(&SearchEvent::DualBoundImproved {
+        level,
+        bound: capped.clone(),
+        cumulative_sub_ticks,
+    });
+}
+
 /// Stores `rec` into `best`, extending the attribution lineage of the incumbent it replaces.
 pub(crate) fn adopt_incumbent(best: &mut Option<IncumbentRecord>, rec: IncumbentRecord) {
     let rec = rec.succeeding(best.as_ref());
@@ -515,6 +538,18 @@ pub enum SearchEvent {
         /// Heuristic or relaxation source identifier.
         source: heur::CandidateSource,
         /// Cumulative deterministic solve sub-ticks when the incumbent was accepted.
+        cumulative_sub_ticks: u64,
+    },
+    /// Root dual bound of `level` improved outside an epoch commit: after the root LP, each root
+    /// cut round, the cut loop, a root proof, or a root restart. Values are level values (blocks
+    /// are lifted by the rest of the level) and strictly increase per level across this event and
+    /// [`SearchEvent::EpochCommitted`].
+    DualBoundImproved {
+        /// Level the bound applies to.
+        level: problem::objective::LevelId,
+        /// Exact dual bound, never above the incumbent known when it was established.
+        bound: number::Rational,
+        /// Cumulative deterministic solve sub-ticks when the bound was established.
         cumulative_sub_ticks: u64,
     },
     /// Barrier epoch committed cleanly with monotonic dual bound and node counts.

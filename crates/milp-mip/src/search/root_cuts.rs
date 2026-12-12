@@ -60,6 +60,8 @@ pub(crate) struct RootCutLoopTargets<'a> {
     pub(crate) det_clock: &'a mut clock::DetClock,
     pub(crate) delta: &'a mut metrics::MetricsDelta,
     pub(crate) node_allocator: &'a mut store::NodeAllocator,
+    /// Receives the root bound after every round.
+    pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
 /// Frontier handoff payload returned inside [`RootCutLoopOutcome::ReadyForBranch`].
@@ -113,6 +115,7 @@ pub(crate) fn run_root_cut_loop(
     let det_clock = targets.det_clock;
     let delta = targets.delta;
     let node_allocator = targets.node_allocator;
+    let observer = targets.observer;
 
     let prob = &ctx.problems.problem;
     let orig_prob = &ctx.problems.original_problem;
@@ -202,9 +205,15 @@ pub(crate) fn run_root_cut_loop(
 
     while state.rounds_done < state.max_rounds {
         let round_idx = state.rounds_done;
-        if let clock::CheckOutcome::Stop(reason) =
-            flush_clock_and_check(det_clock, global_clock, mip_policy, cancel)
-        {
+        let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
+        search::report_dual_bound(
+            observer,
+            active_level,
+            state.root_node.bound.lower.as_ref(),
+            initial_incumbent.map(|i| &i.point.objective),
+            global_clock.cumulative_sub_ticks(),
+        );
+        if let clock::CheckOutcome::Stop(reason) = check {
             let best_dual_bound = state.root_node.bound.lower.clone();
             return Ok(RootCutLoopOutcome::Stopped {
                 reason,

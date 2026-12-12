@@ -1,5 +1,7 @@
 //! Top-level search driver implementation bridging validated policies to multi-level execution.
 
+use std::collections::BTreeMap;
+
 use milp_core::problem;
 use milp_exact::number;
 
@@ -35,8 +37,61 @@ pub(crate) fn run_solve_driver(
         &request.execution,
         &sanitized_starts,
         request.cancel,
-        observer,
+        &mut MonotoneDualBounds::new(observer),
     )
+}
+
+/// Observer adapter forwarding every event except a [`search::SearchEvent::DualBoundImproved`]
+/// that does not strictly raise the best bound reported for its level, by either that event or a
+/// [`search::SearchEvent::EpochCommitted`] of the level last entered. Restarted roots and later
+/// levels re-solve weaker relaxations, so raw root bounds are not monotone on their own.
+struct MonotoneDualBounds<'a> {
+    inner: &'a mut dyn search::SearchObserver,
+    active: Option<problem::objective::LevelId>,
+    best: BTreeMap<problem::objective::LevelId, number::Rational>,
+}
+
+impl<'a> MonotoneDualBounds<'a> {
+    fn new(inner: &'a mut dyn search::SearchObserver) -> Self {
+        Self {
+            inner,
+            active: None,
+            best: BTreeMap::new(),
+        }
+    }
+
+    /// Records `bound` for `level`; `false` when it does not improve the best one.
+    fn raise(&mut self, level: problem::objective::LevelId, bound: &number::Rational) -> bool {
+        if self.best.get(&level).is_some_and(|best| bound <= best) {
+            return false;
+        }
+        let _ = self.best.insert(level, bound.clone());
+
+        true
+    }
+}
+
+impl search::SearchObserver for MonotoneDualBounds<'_> {
+    fn on_event(&mut self, event: &search::SearchEvent) {
+        match event {
+            search::SearchEvent::StageEntered { level, .. } => self.active = Some(*level),
+            search::SearchEvent::DualBoundImproved { level, bound, .. } => {
+                if !self.raise(*level, bound) {
+                    return;
+                }
+            }
+            search::SearchEvent::EpochCommitted {
+                best_dual_bound: Some(bound),
+                ..
+            } => {
+                if let Some(level) = self.active {
+                    let _ = self.raise(level, bound);
+                }
+            }
+            _ => {}
+        }
+        self.inner.on_event(event);
+    }
 }
 
 fn clamp_binary_start(
@@ -422,6 +477,72 @@ mod tests {
                     .expect("phases within the clock");
                 assert_eq!(*pre_tree.get_or_insert(gap), gap, "n={n} workers={workers}");
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct Bounds(Vec<(u32, i64)>);
+
+    impl search::SearchObserver for Bounds {
+        fn on_event(&mut self, event: &search::SearchEvent) {
+            if let search::SearchEvent::DualBoundImproved { level, bound, .. } = event {
+                let v = (-2..=40_i64)
+                    .find(|v| number::Rational::from(*v) == *bound)
+                    .unwrap_or(i64::MIN);
+                self.0.push((level.get(), v));
+            }
+        }
+    }
+
+    #[test]
+    fn dual_bound_reports_are_strictly_increasing_per_level_across_rounds() {
+        for rounds in [1_i64, 3, 12] {
+            let mut inner = Bounds::default();
+            let mut filter = super::MonotoneDualBounds::new(&mut inner);
+            let (l0, l1) = (
+                problem::objective::LevelId::new(0),
+                problem::objective::LevelId::new(1),
+            );
+            let report = |f: &mut super::MonotoneDualBounds<'_>, level, v: i64| {
+                search::report_dual_bound(
+                    f,
+                    level,
+                    Some(&number::Rational::from(v)),
+                    Some(&number::Rational::from(40_i64)),
+                    0,
+                );
+            };
+            search::SearchObserver::on_event(
+                &mut filter,
+                &search::SearchEvent::StageEntered {
+                    stage: search::DriverStage::ParRoot,
+                    level: l0,
+                },
+            );
+            // Cut rounds: each strictly better, then a stalled round.
+            for r in 0..rounds {
+                report(&mut filter, l0, r);
+                report(&mut filter, l0, r);
+            }
+            // An epoch raises the level's bound; a weaker restarted root is then dropped.
+            search::SearchObserver::on_event(
+                &mut filter,
+                &search::SearchEvent::EpochCommitted {
+                    epoch: 1,
+                    nodes_explored: 1,
+                    best_dual_bound: Some(number::Rational::from(rounds + 5)),
+                    cumulative_sub_ticks: 0,
+                    tree_progress: crate::kernel::estimate::TreeProgress::default(),
+                },
+            );
+            report(&mut filter, l0, rounds + 2);
+            report(&mut filter, l0, rounds + 6);
+            // Another level keeps its own sequence, and a bound above the incumbent is capped.
+            report(&mut filter, l1, -2);
+            report(&mut filter, l1, 41);
+            let mut expected: Vec<(u32, i64)> = (0..rounds).map(|r| (0, r)).collect();
+            expected.extend([(0, rounds + 6), (1, -2), (1, 40)]);
+            assert_eq!(inner.0, expected, "rounds={rounds}");
         }
     }
 }

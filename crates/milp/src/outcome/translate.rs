@@ -64,6 +64,15 @@ pub(crate) fn translate_event(
                 work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
             })
         }
+        mip_search::SearchEvent::DualBoundImproved {
+            level,
+            bound,
+            cumulative_sub_ticks,
+        } => Some(outcome::ProgressEvent::DualBoundImproved {
+            level: model::LevelId::from_slot(level.get()),
+            dual_bound: unscale_objective(bound, level.slot(), senses, rescale),
+            work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
+        }),
         mip_search::SearchEvent::EpochCommitted {
             epoch,
             nodes_explored,

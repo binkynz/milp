@@ -776,6 +776,13 @@ pub(crate) fn solve_single_level_with_control(
                     dual_bound,
                     root_reduced_costs,
                 } => {
+                    search::report_dual_bound(
+                        observer,
+                        active_level,
+                        Some(&dual_bound),
+                        Some(&incumbent.point.objective),
+                        global_clock.cumulative_sub_ticks(),
+                    );
                     let final_inc = commit::maybe_run_polish(commit::PolishCallContext {
                         ctx: &ctx_arc,
                         mip_policy: &root_policy,
@@ -1250,7 +1257,7 @@ fn run_root_restart(
         global_clock: &mut *global_clock,
         global_metrics: &mut *global_metrics,
         heur_ledger,
-        observer,
+        observer: &mut *observer,
     };
     let outcome = match resume {
         None => restart::apply_root_restart(
@@ -1272,6 +1279,13 @@ fn run_root_restart(
             (Some(pending), cut_schedule),
         )?,
     };
+    search::report_dual_bound(
+        observer,
+        env.active_level,
+        tree.coord.best_dual_bound.as_ref(),
+        tree.coord.incumbent.as_ref().map(|i| &i.point.objective),
+        global_clock.cumulative_sub_ticks(),
+    );
     let restarted = match outcome {
         restart::RootRestartOutcome::Skipped | restart::RootRestartOutcome::Closed => {
             return Ok(RestartStep::Continue);

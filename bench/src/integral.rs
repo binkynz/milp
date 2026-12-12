@@ -6,8 +6,8 @@
 //! with the committed dual bound `d`; the primal integral pairs it with the published reference
 //! value. Both run over `[0, W]` with `W = max(budget, work used)` and are divided by `W`: the
 //! state at stop holds until `W`, except that a proof (optimal, infeasible, unbounded) sets the
-//! gap to `0` from the stop onward. Dual bounds arrive with epoch commits, so a root bound is
-//! credited at the first commit, or at stop when the tree never starts. Each `γ` is exact; only the area accumulates in `f64`,
+//! gap to `0` from the stop onward. Dual bounds arrive with root bound improvements (root LP, cut
+//! rounds, restarts) and epoch commits. Each `γ` is exact; only the area accumulates in `f64`,
 //! which is fine for a report that never steers the solver. Single-objective runs only.
 
 use num_rational::BigRational;
@@ -157,6 +157,14 @@ impl outcome::Observer for GapRecorder {
                 self.advance(*work_units);
                 self.set(Some(&objective.to_big()), None);
             }
+            outcome::ProgressEvent::DualBoundImproved {
+                level,
+                dual_bound,
+                work_units,
+            } if level.index() == 0 => {
+                self.advance(*work_units);
+                self.set(None, Some(&dual_bound.to_big()));
+            }
             outcome::ProgressEvent::EpochCommitted {
                 dual_bound,
                 work_units,
@@ -205,6 +213,17 @@ mod tests {
                 work_units: work,
                 tree_progress_ppm: 0,
                 tree_remaining_work_units: None,
+            },
+        );
+    }
+
+    fn root_bound(rec: &mut integral::GapRecorder, level: model::LevelId, bound: i64, work: u64) {
+        outcome::Observer::on_event(
+            rec,
+            &outcome::ProgressEvent::DualBoundImproved {
+                level,
+                dual_bound: exact::Rational::from(bound),
+                work_units: work,
             },
         );
     }
@@ -275,6 +294,43 @@ mod tests {
         let got = rec.finish(&open_end(100, 100));
         assert!((got.gap - 0.7).abs() < 1e-12, "{got:?}");
         assert_eq!(got.primal.map(|p| (p - 0.5).abs() < 1e-12), Some(true));
+    }
+
+    #[test]
+    fn root_bounds_count_before_any_epoch_across_budgets() {
+        // Incumbent 10 at 10 %, root bounds 5 then 8 at 20 % and 40 %, proof at 60 %, no epoch.
+        for budget in [10_u64, 1_000, 1_000_000] {
+            let at = |pct: u64| budget * pct / 100;
+            let mut rec = integral::GapRecorder::new(None);
+            inc(&mut rec, 10, at(10));
+            root_bound(&mut rec, first_level(), 5, at(20));
+            root_bound(&mut rec, first_level(), 8, at(40));
+            let ten = q(10);
+            let got = rec.finish(&integral::Terminal {
+                objective: Some(&ten),
+                bound: Some(&ten),
+                closure: integral::Closure::Proven,
+                work_used: at(60),
+                budget,
+            });
+            let expect = 0.2 + 0.2 * 0.5 + 0.2 * 0.2;
+            assert!((got.gap - expect).abs() < 1e-12, "{budget}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn root_bounds_of_later_levels_are_ignored() {
+        let mut m = model::Model::new();
+        let x = m.bin_var().unwrap();
+        let _ = m.minimize_held(x, model::HoldRule::Exact).unwrap();
+        let second = m
+            .add_level(model::Sense::Minimize, x, model::HoldRule::Exact)
+            .unwrap();
+        let mut rec = integral::GapRecorder::new(None);
+        inc(&mut rec, 10, 0);
+        root_bound(&mut rec, second, 10, 0);
+        let got = rec.finish(&open_end(100, 100));
+        assert!((got.gap - 1.0).abs() < 1e-12, "{got:?}");
     }
 
     #[test]

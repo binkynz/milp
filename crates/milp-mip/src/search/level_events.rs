@@ -6,10 +6,11 @@
 //! best incumbent value and dual bound per block and forwards an incumbent only once every block
 //! holds one, valued as the fixed-column offset plus the block sum, so each announced objective is
 //! one the parent outcome can justify. Repeats that do not strictly improve the announced value
-//! (a carried incumbent re-verified by a later slice) are dropped, and epoch dual bounds are
-//! forwarded combined the same way, or as unknown while any block still lacks one. Node counts and
-//! tree progress stay block-local. Work stamps never decrease across forwarded events. Each event
-//! costs `O(blocks)` exact additions; no search decision reads this state.
+//! (a carried incumbent re-verified by a later slice) are dropped. Root and epoch dual bounds are
+//! combined the same way; a root bound is withheld and an epoch bound reported as unknown while
+//! any block still lacks one. Node counts and tree progress stay block-local. Work stamps never
+//! decrease across forwarded events. Per-block values are kept with running sums, so each event
+//! costs `O(1)` exact additions; no search decision reads this state.
 
 use milp_core::problem;
 use milp_exact::number;
@@ -21,8 +22,8 @@ use crate::search;
 pub(crate) struct LevelEvents {
     level: problem::objective::LevelId,
     offset: number::Rational,
-    incumbents: Vec<Option<number::Rational>>,
-    bounds: Vec<Option<number::Rational>>,
+    incumbents: BlockSums,
+    bounds: BlockSums,
     announced: Option<number::Rational>,
     last_sub_ticks: u64,
 }
@@ -33,8 +34,8 @@ impl LevelEvents {
         Self {
             level,
             offset: number::Rational::from(offset),
-            incumbents: vec![None; blocks],
-            bounds: vec![None; blocks],
+            incumbents: BlockSums::new(blocks),
+            bounds: BlockSums::new(blocks),
             announced: None,
             last_sub_ticks: 0,
         }
@@ -56,7 +57,7 @@ impl LevelEvents {
     /// Folds a block slice's final dual bound in; root-settled blocks commit no epochs.
     pub(crate) fn record_bound(&mut self, block: usize, bound: Option<&number::Rational>) {
         if let Some(b) = bound {
-            raise(self.bounds.get_mut(block), b);
+            let _ = self.bounds.raise(block, b);
         }
     }
 
@@ -66,7 +67,7 @@ impl LevelEvents {
         observer: &mut dyn search::SearchObserver,
         cumulative_sub_ticks: u64,
     ) {
-        if self.incumbents.is_empty() {
+        if self.incumbents.blocks() == 0 {
             self.announce(
                 observer,
                 heur::CandidateSource::PreLpTrivial,
@@ -86,7 +87,7 @@ impl LevelEvents {
         source: heur::CandidateSource,
         cumulative_sub_ticks: u64,
     ) {
-        let Some(total) = combine(&self.offset, &self.incumbents) else {
+        let Some(total) = self.incumbents.total(&self.offset) else {
             return;
         };
         if self.announced.as_ref().is_some_and(|a| total >= *a) {
@@ -119,7 +120,7 @@ impl search::SearchObserver for BlockEvents<'_> {
                 cumulative_sub_ticks,
                 ..
             } => {
-                if lower(self.level.incumbents.get_mut(self.block), objective) {
+                if self.level.incumbents.lower(self.block, objective) {
                     self.level
                         .announce(self.observer, *source, *cumulative_sub_ticks);
                 }
@@ -132,16 +133,35 @@ impl search::SearchObserver for BlockEvents<'_> {
                 tree_progress,
             } => {
                 if let Some(b) = best_dual_bound {
-                    raise(self.level.bounds.get_mut(self.block), b);
+                    let _ = self.level.bounds.raise(self.block, b);
                 }
                 let stamp = self.level.stamp(*cumulative_sub_ticks);
                 self.observer
                     .on_event(&search::SearchEvent::EpochCommitted {
                         epoch: *epoch,
                         nodes_explored: *nodes_explored,
-                        best_dual_bound: combine(&self.level.offset, &self.level.bounds),
+                        best_dual_bound: self.level.bounds.total(&self.level.offset),
                         cumulative_sub_ticks: stamp,
                         tree_progress: *tree_progress,
+                    });
+            }
+            search::SearchEvent::DualBoundImproved {
+                bound,
+                cumulative_sub_ticks,
+                ..
+            } => {
+                if !self.level.bounds.raise(self.block, bound) {
+                    return;
+                }
+                let Some(total) = self.level.bounds.total(&self.level.offset) else {
+                    return;
+                };
+                let stamp = self.level.stamp(*cumulative_sub_ticks);
+                self.observer
+                    .on_event(&search::SearchEvent::DualBoundImproved {
+                        level: self.level.level,
+                        bound: total,
+                        cumulative_sub_ticks: stamp,
                     });
             }
             other => self.observer.on_event(other),
@@ -149,32 +169,64 @@ impl search::SearchObserver for BlockEvents<'_> {
     }
 }
 
-/// Lowers `slot` to `value`; returns whether it strictly improved.
-fn lower(slot: Option<&mut Option<number::Rational>>, value: &number::Rational) -> bool {
-    match slot {
-        Some(s) if s.as_ref().is_none_or(|old| value < old) => {
-            *s = Some(value.clone());
-            true
+/// Best value per block with their running sum and the count of blocks still without one, so the
+/// level total costs `O(1)`.
+struct BlockSums {
+    values: Vec<Option<number::Rational>>,
+    sum: number::Rational,
+    missing: usize,
+}
+
+impl BlockSums {
+    fn new(blocks: usize) -> Self {
+        Self {
+            values: vec![None; blocks],
+            sum: number::Rational::zero(),
+            missing: blocks,
         }
-        _ => false,
     }
-}
 
-fn raise(slot: Option<&mut Option<number::Rational>>, value: &number::Rational) {
-    if let Some(s) = slot
-        && s.as_ref().is_none_or(|old| value > old)
-    {
-        *s = Some(value.clone());
+    fn blocks(&self) -> usize {
+        self.values.len()
     }
-}
 
-/// Offset plus every block value, or `None` while any block lacks one.
-fn combine(
-    offset: &number::Rational,
-    vals: &[Option<number::Rational>],
-) -> Option<number::Rational> {
-    vals.iter()
-        .try_fold(offset.clone(), |acc, v| v.as_ref().map(|v| acc + v))
+    /// Lowers `block` to `value`; returns whether it strictly improved.
+    fn lower(&mut self, block: usize, value: &number::Rational) -> bool {
+        self.replace_if(block, value, |old| value < old)
+    }
+
+    /// Raises `block` to `value`; returns whether it strictly improved.
+    fn raise(&mut self, block: usize, value: &number::Rational) -> bool {
+        self.replace_if(block, value, |old| value > old)
+    }
+
+    fn replace_if(
+        &mut self,
+        block: usize,
+        value: &number::Rational,
+        better: impl Fn(&number::Rational) -> bool,
+    ) -> bool {
+        let Some(slot) = self.values.get_mut(block) else {
+            return false;
+        };
+        match slot.take() {
+            Some(old) if !better(&old) => {
+                *slot = Some(old);
+                return false;
+            }
+            Some(old) => self.sum = self.sum.clone() - &old,
+            None => self.missing = self.missing.saturating_sub(1),
+        }
+        self.sum = self.sum.clone() + value;
+        *slot = Some(value.clone());
+
+        true
+    }
+
+    /// `offset` plus every block value, or `None` while any block lacks one.
+    fn total(&self, offset: &number::Rational) -> Option<number::Rational> {
+        (self.missing == 0).then(|| offset.clone() + &self.sum)
+    }
 }
 
 #[cfg(test)]
@@ -296,5 +348,82 @@ mod tests {
         let mut with_block = level_events::LevelEvents::new(level(), 12, 1);
         with_block.settle_fixed(&mut rec, 13);
         assert_eq!(incumbents(&rec).len(), 1);
+    }
+
+    fn root_bound(bound: i64, ticks: u64) -> search::SearchEvent {
+        search::SearchEvent::DualBoundImproved {
+            level: level(),
+            bound: number::Rational::from(bound),
+            cumulative_sub_ticks: ticks,
+        }
+    }
+
+    fn root_bounds(rec: &Recorder) -> Vec<(number::Rational, u64)> {
+        rec.events
+            .iter()
+            .filter_map(|e| match e {
+                search::SearchEvent::DualBoundImproved {
+                    bound,
+                    cumulative_sub_ticks,
+                    ..
+                } => Some((bound.clone(), *cumulative_sub_ticks)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn root_bounds_lift_by_the_rest_of_the_level_across_a_block_ladder() {
+        for blocks in [1_usize, 2, 3, 8] {
+            let mut rec = Recorder::default();
+            let mut lvl = level_events::LevelEvents::new(level(), 4, blocks);
+            // Each block reports a root bound and a stalled repeat; only a complete level reports.
+            for b in 0..blocks {
+                let mut scope = lvl.scope(&mut rec, b);
+                search::SearchObserver::on_event(&mut scope, &root_bound(3, 20));
+                search::SearchObserver::on_event(&mut scope, &root_bound(3, 30));
+            }
+            let n = i64::try_from(blocks).unwrap_or(0);
+            assert_eq!(
+                root_bounds(&rec),
+                vec![(q(4 + 3 * n), 20)],
+                "blocks={blocks}"
+            );
+
+            // A later cut round on the first block tightens the level total; stamps never drop.
+            let mut scope = lvl.scope(&mut rec, 0);
+            search::SearchObserver::on_event(&mut scope, &root_bound(10, 5));
+            assert_eq!(
+                root_bounds(&rec).last(),
+                Some(&(q(4 + 3 * n + 7), 20)),
+                "blocks={blocks}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_sums_stay_exact_through_replacements_across_block_counts() {
+        for blocks in [1_usize, 2, 3, 8] {
+            let mut sums = level_events::BlockSums::new(blocks);
+            let offset = q(4);
+            let mut expected = 4;
+            for b in 0..blocks {
+                assert_eq!(sums.total(&offset), None, "blocks={blocks}");
+                let v = i64::try_from(b).unwrap_or(0) * 10 + 1;
+                assert!(sums.lower(b, &q(v)));
+                expected += v;
+            }
+            assert_eq!(sums.total(&offset), Some(q(expected)), "blocks={blocks}");
+            // A worse value is refused; a better one replaces the old one in the sum.
+            assert!(!sums.lower(0, &q(2)));
+            assert!(sums.lower(0, &q(-5)));
+            assert_eq!(
+                sums.total(&offset),
+                Some(q(expected - 6)),
+                "blocks={blocks}"
+            );
+            assert!(sums.raise(blocks - 1, &q(1000)));
+            assert!(!sums.raise(blocks - 1, &q(999)));
+        }
     }
 }
