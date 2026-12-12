@@ -361,3 +361,41 @@ fn per_level_overrides_enforce_work_node_and_unsettled_policies_strictly_per_lev
         outcome::LevelHold::DroppedUnsettled
     );
 }
+
+// Level 0's objective (coprime coefficients) spans an activity range past the 2^53 bound limit
+// by a growing factor over wide boxes; the levels still lower, and reach the single-level optimum
+// x = 6, y = 4 of level 0 (10k - 4), then y = 4.
+#[test]
+fn levels_whose_objective_activity_passes_the_bound_limit_lower_and_solve() {
+    let wide = 1_i64 << 40;
+    for scale in [1_i64 << 13, 1 << 20, 1 << 30] {
+        for integer in [false, true] {
+            let mut m = model::Model::new();
+            let x = if integer {
+                m.int_var(0..=wide).unwrap()
+            } else {
+                m.real_var(0..=wide).unwrap()
+            };
+            let y = m.real_var(0..=wide).unwrap();
+            m.constrain((x + y).le(10)).unwrap();
+            m.constrain((x - y).le(2)).unwrap();
+            m.maximize(scale * x + (scale - 1) * y).unwrap();
+            m.minimize(y).unwrap();
+            let built = m.build().unwrap();
+
+            let out = built.solve(&options::Options::default()).unwrap();
+            check::check_outcome(&built, &out).unwrap();
+            let outcome::Outcome::Optimal(opt) = out else {
+                panic!("scale {scale} integer {integer}: {out:?}");
+            };
+            assert_eq!(
+                opt.objectives(),
+                &[
+                    exact::Rational::from(10 * scale - 4),
+                    exact::Rational::from(4)
+                ],
+                "scale {scale} integer {integer}"
+            );
+        }
+    }
+}

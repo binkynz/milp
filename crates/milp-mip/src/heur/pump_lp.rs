@@ -470,7 +470,7 @@ fn build_interior_session(
     let empty_terms =
         simplex_model::term::Terms::new(std::iter::empty()).map_err(direct::DirectError::from)?;
     let (mut ob, _) = pb
-        .lp_objective(empty_terms)
+        .objective(empty_terms)
         .map_err(|rej| direct::DirectError::Builder { error: rej.error() })?;
 
     let mut base_rows = 0_usize;

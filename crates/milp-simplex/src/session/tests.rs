@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use milp_exact::value;
+
 use crate::model::{builder, column, fixture, row};
 use crate::policy;
 use crate::session;
@@ -61,6 +63,48 @@ pub(super) fn choose_three() -> session::Session {
         .unwrap();
 
     session::Session::new(Arc::new(builder.build()), policy::SimplexPolicy::default())
+}
+
+// Rows over wide boxes whose open sides pass the magnitude limit by a growing factor: those
+// sides steer at the limit, so the optimum x = 2, y = 1 still carries a safe bound of 4 (the
+// scales are powers of two, so the duals are dyadic).
+#[test]
+fn rows_whose_open_sides_pass_the_limit_solve_with_a_safe_bound() {
+    for scale in [1, 2, 1 << 20, 1 << 40] {
+        let mut builder = builder::Builder::new();
+        let x = builder
+            .column(fixture::bounds(0, column::Bounds::LIMIT))
+            .unwrap();
+        let y = builder
+            .column(fixture::bounds(0, column::Bounds::LIMIT))
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(x, scale), (y, scale)]),
+                row::Range::AtLeast(3 * scale),
+            )
+            .unwrap();
+        builder
+            .row(
+                fixture::terms([(x, scale), (y, -scale)]),
+                row::Range::AtMost(scale),
+            )
+            .unwrap();
+        let (builder, _) = builder.objective(fixture::terms([(x, 1), (y, 2)])).unwrap();
+        let mut engine =
+            session::Session::new(Arc::new(builder.build()), policy::SimplexPolicy::default());
+
+        let solve::Outcome::Optimal(view) = engine.solve(request(None)).unwrap() else {
+            panic!("scale {scale}");
+        };
+        assert_eq!(view.objective(), 4.0, "scale {scale}");
+        let safe = view.safe().unwrap().unwrap().value();
+        assert_eq!(
+            safe.compare(&value::Value::from_i128(4)),
+            Some(std::cmp::Ordering::Equal),
+            "scale {scale}"
+        );
+    }
 }
 
 #[test]
@@ -1655,10 +1699,11 @@ pub(super) mod cut {
         let (builder, _) = builder.objective(fixture::terms([(wide, 1)])).unwrap();
         let mut wide_engine =
             session::Session::new(Arc::new(builder.build()), policy::SimplexPolicy::default());
+        let past = column::Bounds::LIMIT + 1;
         assert_eq!(
-            wide_engine.append_row(fixture::terms([(wide, 2)]), row::Range::AtLeast(0)),
+            wide_engine.append_row(fixture::terms([(wide, 2)]), row::Range::AtLeast(past)),
             Err(cut::Error::RowNotRepresentable {
-                range: row::Range::AtLeast(0),
+                range: row::Range::AtLeast(past),
                 activity_lower: 0,
                 activity_upper: 2 * i128::from(column::Bounds::LIMIT),
             })

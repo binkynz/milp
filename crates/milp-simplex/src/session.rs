@@ -692,12 +692,9 @@ pub mod rowset {
                         activity_upper,
                     },
                     builder::Error::TooMany { quantity } => Error::TooMany { quantity },
-                    builder::Error::ObjectiveNotRepresentable { .. }
-                    | builder::Error::NoObjective => {
-                        Error::Invariant(super::super::InvariantError {
-                            at: "cut from builder",
-                        })
-                    }
+                    builder::Error::NoObjective => Error::Invariant(super::super::InvariantError {
+                        at: "cut from builder",
+                    }),
                 }
             }
         }

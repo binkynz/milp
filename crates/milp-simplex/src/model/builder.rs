@@ -43,49 +43,16 @@ impl Builder<Pending> {
 
     /// Registers the first minimization objective and transitions the builder to the ready state.
     ///
-    /// Fails with [`Rejected`] (returning the builder unchanged) if any column is unknown, the
-    /// objective activity range is not representable as a row, or the objective limit is
-    /// exceeded.
+    /// Fails with [`Rejected`] (returning the builder unchanged) if any column is unknown or the
+    /// objective limit is exceeded.
     pub fn objective(
         self,
         terms: term::Terms,
     ) -> Result<(Builder<Objectives>, objective::Id), Rejected> {
         match self.objective_line(&terms, 0) {
-            Ok((objective, line)) => Ok((
-                self.ready(line, Vec::new(), model::ObjectiveMode::MultiLevel),
-                objective,
-            )),
+            Ok((objective, line)) => Ok((self.ready(line, Vec::new()), objective)),
             Err(error) => Err(Rejected::new(self, error)),
         }
-    }
-
-    /// Registers a single-level LP minimization objective and transitions the builder to the ready
-    /// state without requiring its activity range to fit as a constraint row.
-    ///
-    /// Subsequent calls to [`Builder<Objectives>::objective`] on the returned builder fail with
-    /// [`Error::ObjectiveNotRepresentable`]. Fails with [`Rejected`] (returning the builder
-    /// unchanged) if any column is unknown or the objective limit is exceeded.
-    pub fn lp_objective(
-        self,
-        terms: term::Terms,
-    ) -> Result<(Builder<Objectives>, objective::Id), Rejected> {
-        let objective = match self.limits.objective(0) {
-            Ok(objective) => objective,
-            Err(error) => return Err(Rejected::new(self, error)),
-        };
-        let line = match self.columns.resolve(&terms) {
-            Ok(line) => line,
-            Err(error) => return Err(Rejected::new(self, error)),
-        };
-
-        Ok((
-            self.ready(
-                line.into_entries(),
-                Vec::new(),
-                model::ObjectiveMode::SingleLevel,
-            ),
-            objective,
-        ))
     }
 
     /// Registers one or more minimization objectives at once and transitions to the ready state.
@@ -108,24 +75,16 @@ impl Builder<Pending> {
 
         let mut lines = lines.into_iter();
         match lines.next() {
-            Some(first) => Ok((
-                self.ready(first, lines.collect(), model::ObjectiveMode::MultiLevel),
-                ids,
-            )),
+            Some(first) => Ok((self.ready(first, lines.collect()), ids)),
             None => Err(Rejected::new(self, Error::NoObjective)),
         }
     }
 
-    fn ready(
-        self,
-        first: model::Entries,
-        rest: Vec<model::Entries>,
-        mode: model::ObjectiveMode,
-    ) -> Builder<Objectives> {
+    fn ready(self, first: model::Entries, rest: Vec<model::Entries>) -> Builder<Objectives> {
         Builder {
             columns: self.columns,
             rows: self.rows,
-            objectives: Objectives::new(first, rest, mode),
+            objectives: Objectives::new(first, rest),
             limits: self.limits,
         }
     }
@@ -134,14 +93,9 @@ impl Builder<Pending> {
 impl Builder<Objectives> {
     /// Adds an additional minimization objective to the model.
     ///
-    /// Fails if the builder was transitioned via [`Builder<Pending>::lp_objective`], if any
-    /// column is unknown, if the objective activity range cannot be represented as a row, or if
-    /// the objective count limit is exceeded. On error, the builder is left unchanged.
+    /// Fails if any column is unknown or if the objective count limit is exceeded. On error, the
+    /// builder is left unchanged.
     pub fn objective(&mut self, terms: term::Terms) -> Result<objective::Id, Error> {
-        let objective = self.limits.objective(self.objectives.count())?;
-        if self.objectives.mode() == model::ObjectiveMode::SingleLevel {
-            return Err(Error::ObjectiveNotRepresentable { objective });
-        }
         let (objective, line) = self.objective_line(&terms, self.objectives.count())?;
 
         self.objectives.push(line);
@@ -154,12 +108,10 @@ impl Builder<Objectives> {
         let by_column = by_row.transposed(self.columns.count());
         let (columns, steering) = self.columns.into_boxes();
         let rows = self.rows.into_ranges();
-        let mode = self.objectives.mode();
 
         model::Model::from_parts(
             columns,
             steering,
-            mode,
             rows,
             self.objectives.into_lines(),
             by_row,
@@ -209,7 +161,8 @@ impl<S> Builder<S> {
         Ok(row)
     }
 
-    // An objective must also be buildable as a row, so that any level can get a tolerance row.
+    // An objective needs no row form: a level's hold row is built as any row is, its open sides
+    // past the limit steering.
     fn objective_line(
         &self,
         terms: &term::Terms,
@@ -218,9 +171,6 @@ impl<S> Builder<S> {
         let objective = self.limits.objective(count)?;
         let line = self.columns.resolve(terms)?;
 
-        if !line.activity().representable() {
-            return Err(Error::ObjectiveNotRepresentable { objective });
-        }
         Ok((objective, line.into_entries()))
     }
 }
@@ -265,13 +215,6 @@ pub enum Error {
         /// Maximum attainable row activity over built column bounds.
         activity_upper: i128,
     },
-    /// The objective's activity range exceeds [`column::Bounds::LIMIT`], so it cannot be
-    /// represented as a row (for example, as a lexicographic hold row).
-    #[error("{objective} could not be built as a row")]
-    ObjectiveNotRepresentable {
-        /// The rejected objective identifier.
-        objective: objective::Id,
-    },
     /// [`Builder::objectives`] was called with an empty iterator.
     #[error("a model needs at least one objective")]
     NoObjective,
@@ -301,23 +244,13 @@ pub enum Quantity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Objectives {
     lines: Vec<model::Entries>,
-    mode: model::ObjectiveMode,
 }
 
 impl Objectives {
-    fn new(
-        first: model::Entries,
-        rest: Vec<model::Entries>,
-        mode: model::ObjectiveMode,
-    ) -> Objectives {
+    fn new(first: model::Entries, rest: Vec<model::Entries>) -> Objectives {
         Objectives {
             lines: std::iter::once(first).chain(rest).collect(),
-            mode,
         }
-    }
-
-    fn mode(&self) -> model::ObjectiveMode {
-        self.mode
     }
 
     fn count(&self) -> usize {
@@ -630,13 +563,11 @@ pub(crate) mod activity {
                 })
         }
 
-        // A steering side of the range is saturated at the limit, so only a side that a proof
-        // may use must be within it.
+        // Whether a steering column contributes to each side beyond the limit, so a freed row's
+        // box saturates only sides that already stand in for an open one.
         pub(crate) fn representable(self) -> bool {
-            let steering = self.steering();
-
-            (steering.lower.is_steering() || column::Bounds::admits(self.lower))
-                && (steering.upper.is_steering() || column::Bounds::admits(self.upper))
+            (self.steering_lower != 0 || column::Bounds::admits(self.lower))
+                && (self.steering_upper != 0 || column::Bounds::admits(self.upper))
         }
 
         // The whole range as a logical's box, each steering side saturated at the limit; None when
@@ -653,10 +584,10 @@ pub(crate) mod activity {
 
         // A requested side within the activity range is the row's own. A side the range leaves
         // open, or one the activity range limits, is the activity's, and steers when a steering
-        // side contributes to it. A requested side beyond a steering activity side is reachable by
-        // the free column behind it, so that activity side is met at the requested one and
-        // steers, instead of the row being refused as unreachable: only real sides prove a row
-        // unreachable.
+        // side contributes to it or it lies past the limit. A requested side beyond a steering
+        // activity side is reachable by the free column behind it, so that activity side is met
+        // at the requested one and steers, instead of the row being refused as unreachable: only
+        // real sides prove a row unreachable.
         pub(crate) fn clip(self, range: row::Range) -> Result<row::Clipped, builder::Error> {
             let (requested_lower, requested_upper) =
                 row::range_sides(range, self.lower, self.upper);
@@ -678,13 +609,14 @@ pub(crate) mod activity {
             }
 
             let (own_lower, own_upper) = range.bounds();
+            let sides = self.steering();
             let steering = column::Steering::of(
                 column::SideRole::from_steering(
-                    self.steering_lower != 0
+                    sides.lower.is_steering()
                         && own_lower.is_none_or(|own| i128::from(own) < self.lower),
                 ),
                 column::SideRole::from_steering(
-                    self.steering_upper != 0
+                    sides.upper.is_steering()
                         && own_upper.is_none_or(|own| i128::from(own) > self.upper),
                 ),
             );
@@ -734,11 +666,16 @@ pub(crate) mod activity {
             }
         }
 
-        // Which sides of the range a steering side contributes to.
+        // Which sides of the range steer: those a steering side contributes to, and those past
+        // the limit on their own side (below it for the lower side, above it for the upper). Such
+        // a side is implied by the boxes but cannot box a logical, so it is saturated at the limit
+        // and no proof relies on it; a range wholly past the limit stays unrepresentable.
         fn steering(self) -> column::Steering {
+            let limit = i128::from(column::Bounds::LIMIT);
+
             column::Steering::of(
-                column::SideRole::from_steering(self.steering_lower != 0),
-                column::SideRole::from_steering(self.steering_upper != 0),
+                column::SideRole::from_steering(self.steering_lower != 0 || self.lower < -limit),
+                column::SideRole::from_steering(self.steering_upper != 0 || self.upper > limit),
             )
         }
 

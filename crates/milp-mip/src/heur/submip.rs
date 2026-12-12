@@ -978,7 +978,6 @@ fn open_sub_lp_session(
                     error:
                         simplex_model::builder::Error::UnreachableRange { .. }
                         | simplex_model::builder::Error::RowNotRepresentable { .. }
-                        | simplex_model::builder::Error::ObjectiveNotRepresentable { .. }
                         | simplex_model::builder::Error::TooMany { .. },
                 }
                 | direct::DirectError::Domain {

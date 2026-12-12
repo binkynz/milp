@@ -238,6 +238,12 @@ impl Reference {
             Sides::AtMost(value) => (low, i128::from(value)),
             Sides::Between(lower, upper) => (i128::from(lower), i128::from(upper)),
         };
+        let (own_lower, own_upper) = match sides {
+            Sides::Equal(value) => (Some(value), Some(value)),
+            Sides::AtLeast(value) => (Some(value), None),
+            Sides::AtMost(value) => (None, Some(value)),
+            Sides::Between(lower, upper) => (Some(lower), Some(upper)),
+        };
         let (lower, upper) = (lower.max(low), upper.min(high));
         if lower > upper {
             return Err(Failure::Builder(builder::Error::UnreachableRange {
@@ -247,7 +253,18 @@ impl Reference {
             }));
         }
 
+        // A side the activity sets past the limit on its own side steers, saturated at it.
         let limit = i128::from(Reference::BOUND);
+        let lower = if low < -limit && own_lower.is_none_or(|own| i128::from(own) < low) {
+            -limit
+        } else {
+            lower
+        };
+        let upper = if high > limit && own_upper.is_none_or(|own| i128::from(own) > high) {
+            limit
+        } else {
+            upper
+        };
         if !(-limit..=limit).contains(&lower) || !(-limit..=limit).contains(&upper) {
             return Err(Failure::Builder(builder::Error::RowNotRepresentable {
                 range,
@@ -260,17 +277,7 @@ impl Reference {
 
     fn objective(&self, terms: &[(usize, i64)]) -> Result<(), Failure> {
         Reference::terms(terms)?;
-        let (low, high) = self.activity(terms)?;
-        let limit = i128::from(Reference::BOUND);
-
-        if low < -limit || high > limit {
-            return Err(Failure::Builder(
-                builder::Error::ObjectiveNotRepresentable {
-                    objective: Reference::objective_id(self.objectives),
-                },
-            ));
-        }
-        Ok(())
+        self.activity(terms).map(|_| ())
     }
 
     fn id(slot: usize) -> column::Id {
@@ -279,18 +286,6 @@ impl Reference {
         let mut id = builder.column(point).unwrap();
         for _ in 0..slot {
             id = builder.column(point).unwrap();
-        }
-        id
-    }
-
-    fn objective_id(count: u32) -> objective::Id {
-        let mut builder = builder::Builder::new();
-        let column = builder.column(column::Bounds::new(0, 0).unwrap()).unwrap();
-        let unit =
-            || term::Terms::new([(column, term::Coefficient::try_from(1).unwrap())]).unwrap();
-        let (mut builder, mut id) = builder.objective(unit()).unwrap();
-        for _ in 0..count {
-            id = builder.objective(unit()).unwrap();
         }
         id
     }

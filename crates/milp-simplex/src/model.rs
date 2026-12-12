@@ -19,15 +19,22 @@ mod tests {
 
     const BOUND: i64 = column::Bounds::LIMIT;
 
+    // A column id from another builder, past the one column the tests' builders hold.
+    fn foreign() -> column::Id {
+        let mut donor = builder::Builder::new();
+        let _ = donor.column(fixture::bounds(0, 1)).unwrap();
+        donor.column(fixture::bounds(0, 1)).unwrap()
+    }
+
     #[test]
-    fn a_clipped_row_beyond_the_magnitude_limit_is_not_representable() {
+    fn a_requested_side_beyond_the_magnitude_limit_is_not_representable() {
         let mut builder = builder::Builder::new();
         let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
 
         assert_eq!(
-            builder.row(fixture::terms([(x, 2)]), row::Range::AtLeast(0)),
+            builder.row(fixture::terms([(x, 2)]), row::Range::AtLeast(BOUND + 1)),
             Err(builder::Error::RowNotRepresentable {
-                range: row::Range::AtLeast(0),
+                range: row::Range::AtLeast(BOUND + 1),
                 activity_lower: 0,
                 activity_upper: 2 * i128::from(BOUND),
             })
@@ -36,6 +43,31 @@ mod tests {
             builder.row(fixture::terms([(x, 2)]), fixture::between(0, BOUND)),
             Ok(row::Id::new(0))
         );
+    }
+
+    // An open side whose activity lies beyond the limit is implied by the boxes, so it steers at
+    // the limit instead of refusing the row; a requested side stays the row's own.
+    #[test]
+    fn an_open_side_beyond_the_magnitude_limit_steers_at_the_limit() {
+        for scale in [2, 3, 1 << 20] {
+            let mut builder = builder::Builder::new();
+            let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+            let y = builder.column(fixture::bounds(-BOUND, 0)).unwrap();
+            let row = builder
+                .row(
+                    fixture::terms([(x, scale), (y, scale)]),
+                    row::Range::AtLeast(-7),
+                )
+                .unwrap();
+            let (builder, _) = builder.objective(fixture::terms([(x, 1)])).unwrap();
+            let model = builder.build();
+            let clipped = *model.ranges().get(slot::Row::from(row)).unwrap();
+
+            assert_eq!((clipped.lower(), clipped.upper()), (-7, BOUND));
+            assert!(!clipped.steering().lower.is_steering());
+            assert!(clipped.steering().upper.is_steering());
+            assert!(clipped.written() == row::Written::default());
+        }
     }
 
     #[test]
@@ -104,52 +136,28 @@ mod tests {
         );
     }
 
+    // Objectives whose activity range passes the limit by a growing factor all build as levels.
     #[test]
-    fn objective_not_representable() {
-        let mut builder = builder::Builder::new();
-        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
-        let y = builder.column(fixture::bounds(0, 1)).unwrap();
+    fn objectives_with_activity_beyond_the_magnitude_limit_build_as_levels() {
+        for scale in [2, 5, 1 << 30] {
+            let mut builder = builder::Builder::new();
+            let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+            let y = builder.column(fixture::bounds(0, 1)).unwrap();
 
-        let rejected = builder
-            .objective(fixture::terms([(y, 1), (x, 2)]))
-            .unwrap_err();
-        assert_eq!(
-            rejected.error(),
-            builder::Error::ObjectiveNotRepresentable {
-                objective: objective::Id::new(0),
-            }
-        );
-        let (mut builder, first) = rejected
-            .into_builder()
-            .objective(fixture::terms([(x, 1)]))
-            .unwrap();
-        assert_eq!(first, objective::Id::new(0));
-        assert_eq!(
-            builder.objective(fixture::terms([(x, -1), (y, -1)])),
-            Err(builder::Error::ObjectiveNotRepresentable {
-                objective: objective::Id::new(1),
-            })
-        );
-    }
+            let (mut builder, first) = builder
+                .objective(fixture::terms([(y, 1), (x, scale)]))
+                .unwrap();
+            let second = builder
+                .objective(fixture::terms([(x, -scale), (y, -1)]))
+                .unwrap();
+            let model = builder.build();
 
-    #[test]
-    fn lp_objective_admits_wide_activity_and_rejects_second_level() {
-        let mut builder = builder::Builder::new();
-        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
-        let y = builder.column(fixture::bounds(0, 1)).unwrap();
-
-        let (mut builder, first) = builder
-            .lp_objective(fixture::terms([(y, 1), (x, 2)]))
-            .unwrap();
-        assert_eq!(first, objective::Id::new(0));
-        assert_eq!(
-            builder.objective(fixture::terms([(y, 1)])),
-            Err(builder::Error::ObjectiveNotRepresentable {
-                objective: objective::Id::new(1),
-            })
-        );
-        let model = builder.build();
-        assert_eq!(model.objectives(), 1);
+            assert_eq!(
+                (first, second),
+                (objective::Id::new(0), objective::Id::new(1))
+            );
+            assert_eq!(model.objectives(), 2);
+        }
     }
 
     #[test]
@@ -161,7 +169,9 @@ mod tests {
             .unwrap();
         let before = format!("{builder:?}");
 
-        let rejected = builder.objective(fixture::terms([(x, 4)])).unwrap_err();
+        let rejected = builder
+            .objective(fixture::terms([(x, 4), (foreign(), 1)]))
+            .unwrap_err();
 
         assert_eq!(format!("{:?}", rejected.into_builder()), before);
     }
@@ -426,13 +436,11 @@ mod tests {
         assert_eq!(format!("{builder:?}"), before);
 
         let refused = builder
-            .objectives([fixture::terms([(x, 1)]), fixture::terms([(x, 4)])])
+            .objectives([fixture::terms([(x, 1)]), fixture::terms([(foreign(), 4)])])
             .unwrap_err();
         assert_eq!(
             refused.error(),
-            builder::Error::ObjectiveNotRepresentable {
-                objective: objective::Id::new(1),
-            }
+            builder::Error::UnknownColumn { column: foreign() }
         );
         assert_eq!(format!("{:?}", refused.into_builder()), before);
     }
@@ -440,17 +448,17 @@ mod tests {
     #[test]
     fn a_rejection_formats_without_its_builder() {
         let mut builder = builder::Builder::new();
-        let x = builder.column(fixture::bounds(0, BOUND)).unwrap();
+        let _ = builder.column(fixture::bounds(0, BOUND)).unwrap();
 
-        let rejected = builder.objective(fixture::terms([(x, 4)])).unwrap_err();
+        let rejected = builder
+            .objective(fixture::terms([(foreign(), 4)]))
+            .unwrap_err();
 
         assert_eq!(
             format!("{rejected:?}"),
             format!(
                 "Rejected {{ error: {:?}, .. }}",
-                builder::Error::ObjectiveNotRepresentable {
-                    objective: objective::Id::new(0),
-                }
+                builder::Error::UnknownColumn { column: foreign() }
             )
         );
     }
@@ -496,14 +504,6 @@ use crate::index::{self, Key as _};
 use crate::session::rowset::cut;
 use crate::{bound, counter, slot, sparse};
 
-/// Whether a model admits additional lexicographic objectives or is locked to one LP objective.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ObjectiveMode {
-    #[default]
-    MultiLevel,
-    SingleLevel,
-}
-
 /// An immutable, validated integer-data linear program shared across sessions via `Arc`.
 ///
 /// Constructed through [`builder::Builder`]. Every structural column and row logical has finite
@@ -513,7 +513,6 @@ pub(crate) enum ObjectiveMode {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Model {
     columns: ColumnSpec,
-    mode: ObjectiveMode,
     rows: index::Vec<slot::Row, row::Clipped>,
     objectives: Vec<Entries>,
     matrix: SparseMatrix,
@@ -545,7 +544,6 @@ impl Model {
     pub(crate) fn from_parts(
         columns: index::Vec<slot::Var, column::Bounds>,
         steering: index::Vec<slot::Var, column::Steering>,
-        mode: ObjectiveMode,
         rows: index::Vec<slot::Row, row::Clipped>,
         objectives: Vec<Entries>,
         by_row: sparse::Lines<slot::Var>,
@@ -559,7 +557,6 @@ impl Model {
                 steering,
                 presence,
             },
-            mode,
             rows,
             objectives,
             matrix: SparseMatrix { by_column, by_row },
@@ -685,10 +682,6 @@ impl Model {
             .map_or(column::Steering::NONE, |range| range.steering())
     }
 
-    pub(crate) fn objective_mode(&self) -> ObjectiveMode {
-        self.mode
-    }
-
     pub(crate) fn objective(&self, objective: objective::Id) -> Option<&[(slot::Var, i64)]> {
         self.objectives
             .get(objective.get() as usize)
@@ -765,7 +758,6 @@ impl Model {
                 steering: self.columns.steering.clone(),
                 presence,
             },
-            mode: self.mode,
             rows,
             objectives: self.objectives.clone(),
             matrix: SparseMatrix {

@@ -1160,22 +1160,11 @@ mod working {
                 term::Terms::from_values(pairs).ok()
             };
 
-            let built = if num_objs == 1 {
-                let obj_terms = build_obj_terms(0)?;
-                match orig_model.objective_mode() {
-                    model::ObjectiveMode::SingleLevel => built.lp_objective(obj_terms).ok()?.0,
-                    model::ObjectiveMode::MultiLevel => match built.objective(obj_terms.clone()) {
-                        Ok((ready, _)) => ready,
-                        Err(rejected) => rejected.into_builder().lp_objective(obj_terms).ok()?.0,
-                    },
-                }
-            } else {
-                let mut all_terms = Vec::with_capacity(num_objs);
-                for obj_idx in 0..num_objs {
-                    all_terms.push(build_obj_terms(obj_idx)?);
-                }
-                built.objectives(all_terms).ok()?.0
-            };
+            let mut all_terms = Vec::with_capacity(num_objs);
+            for obj_idx in 0..num_objs {
+                all_terms.push(build_obj_terms(obj_idx)?);
+            }
+            let built = built.objectives(all_terms).ok()?.0;
 
             let mut objective_gcds = Vec::with_capacity(num_objs);
             objective_gcds.push(self.obj_gcd);
@@ -1404,7 +1393,7 @@ mod tests {
         )
         .unwrap();
         let (b, _) = b
-            .lp_objective(fixture::terms([(x, 100), (y, 1), (z, 1)]))
+            .objective(fixture::terms([(x, 100), (y, 1), (z, 1)]))
             .unwrap();
         let orig = Arc::new(b.build());
 
@@ -1503,7 +1492,7 @@ mod tests {
                     (c != 0).then_some((id, c))
                 })
                 .collect();
-            let Ok((b, _)) = b.lp_objective(fixture::terms(obj_pairs)) else {
+            let Ok((b, _)) = b.objective(fixture::terms(obj_pairs)) else {
                 return Ok(());
             };
             let orig = Arc::new(b.build());
@@ -1770,7 +1759,7 @@ mod tests {
         // preserving fractional x = 5/3 if y = 2.
         b.row(fixture::terms([(x, 3), (y, 2)]), row::Range::AtLeast(9))
             .unwrap();
-        let (b, _) = b.lp_objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
         let model = b.build();
 
         let presolve::Outcome::Presolved(presolved) = presolve::presolve(&model) else {
@@ -1802,7 +1791,7 @@ mod tests {
         inf_b
             .row(fixture::terms([(ix, 2), (iy, 2)]), row::Range::AtLeast(3))
             .unwrap();
-        let (inf_b, _) = inf_b.lp_objective(fixture::terms([(ix, 1)])).unwrap();
+        let (inf_b, _) = inf_b.objective(fixture::terms([(ix, 1)])).unwrap();
         assert_eq!(
             presolve::presolve(&inf_b.build()),
             presolve::Outcome::Infeasible
@@ -1824,7 +1813,7 @@ mod tests {
         // both eliminate and x1 picks x1 = 0, restoring xs = 10, obj = 30.
         b.row(fixture::terms([(x1, 1), (xs, 1)]), row::Range::AtLeast(10))
             .unwrap();
-        let (b, _) = b.lp_objective(fixture::terms([(x1, 10), (xs, 3)])).unwrap();
+        let (b, _) = b.objective(fixture::terms([(x1, 10), (xs, 3)])).unwrap();
         let orig = Arc::new(b.build());
 
         let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
