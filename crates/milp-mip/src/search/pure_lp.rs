@@ -463,8 +463,16 @@ impl Allowance {
         policy::DetBudget::from_sub_ticks(cap.saturating_sub(spent).max(1))
     }
 
+    /// Returns `true` when a cap is set and the solve has spent all of it.
+    fn exhausted(&self, global_clock: &clock::GlobalClock) -> bool {
+        let spent = global_clock
+            .cumulative_sub_ticks()
+            .saturating_sub(self.start);
+        self.cap.is_some_and(|cap| spent >= cap.sub_ticks())
+    }
+
     /// Stop reason for an optimal LP whose solution or bound did not verify exactly: cancellation
-    /// or the budget that bounded verification, or a verification fault when nothing bounded it.
+    /// or the cap verification used up, or a verification fault otherwise.
     fn unverified_stop_reason(
         &self,
         mip_policy: &policy::MipPolicy,
@@ -476,7 +484,7 @@ impl Allowance {
         }
         match search::check_budget(mip_policy, global_clock, cancel) {
             clock::CheckOutcome::Stop(r) => r,
-            _ if self.cap.is_some() => clock::StopReason::WorkLimit,
+            _ if self.exhausted(global_clock) => clock::StopReason::WorkLimit,
             _ => clock::StopReason::Fault,
         }
     }
@@ -698,5 +706,29 @@ mod tests {
         )));
         assert!(super::dual_gap_closed(Some(&obj), &obj, false, || None));
         assert!(super::dual_gap_closed(None, &obj, true, || None));
+    }
+    /// A capped allowance reports exhaustion only once its cap is spent, across a ladder of caps;
+    /// an uncapped one never does.
+    #[test]
+    fn allowance_is_exhausted_only_when_its_cap_is_spent() {
+        let weights = policy::MipPolicy::default().execution.family_weights();
+        for cap in [1_u64, 1 << 10, 1 << 30] {
+            let budget = policy::DetBudget::from_sub_ticks(cap);
+            let cap = budget.sub_ticks();
+            let allowance = super::Allowance {
+                cap: Some(budget),
+                start: 0,
+            };
+            let below = clock::GlobalClock::with_historical(weights, cap - 1, Default::default());
+            let at = clock::GlobalClock::with_historical(weights, cap, Default::default());
+            assert!(!allowance.exhausted(&below));
+            assert!(allowance.exhausted(&at));
+        }
+        let uncapped = super::Allowance {
+            cap: None,
+            start: 0,
+        };
+        let clk = clock::GlobalClock::with_historical(weights, u64::MAX / 2, Default::default());
+        assert!(!uncapped.exhausted(&clk));
     }
 }

@@ -203,6 +203,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Pure LPs on the MIP entry point (`milp`, `milp-mip`):** `Model::solve` and `LoadedMps::solve`
+  run pure LPs on the exact LP path (presolve plus exact basis reconstruction) instead of
+  reporting an exhausted work budget; the MIP pure-LP dispatch for lexicographic levels and fixed
+  integers claims `Optimal` only with an exact dual proof and reports unverified stops faithfully.
 - **Later-level claim validity (`milp-mip`):** in lexicographic solves, cuts, pool re-entry,
   reduced-cost fixings and conflicts derived at a level after the first are valid at that level,
   not only at later ones.
