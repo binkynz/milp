@@ -93,7 +93,7 @@ fn work_stamp(ev: &outcome::ProgressEvent) -> Option<u64> {
 #[test]
 fn progress_work_stamps_are_monotone_across_sizes() {
     let mut epochs_seen = 0_usize;
-    for n in [8, 12, 16] {
+    for n in [8, 12, 16, 24, 32, 40] {
         let built = build_multi_knapsack_cover(n);
         for opts in
             [
