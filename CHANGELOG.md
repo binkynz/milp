@@ -228,6 +228,11 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   outward `2^53` stand-ins settle instead of aborting, and when no single edge carries a ray both
   entry points solve a recession LP for an exactly verified one rather than erroring or reporting
   `Optimal` at the stand-ins; rays from presolved or decomposed MIPs are reported in model columns.
+- **Optimal on a starved recession LP (`milp-mip`):** a tree exhausted on a level with unboxed
+  columns and no safe root bound keeps `Optimal` only if the recession LP proves the relaxation
+  bounded; otherwise it reports `Unbounded` with a verified ray or stops with the recession LP's
+  work-limit or fault reason. A root ray that does not verify in the block's columns stops the
+  level instead of reporting `Unbounded` without a ray.
 - **Pure-LP dispatch recovery (`milp-mip`, `milp-simplex`):** the MIP engine's pure-LP dispatch
   re-solves faulted or unverified LPs along the LP path's polish ladder (`Polish::LADDER`,
   `LpSession::reseat`); unverified infeasibility is a fault, and an unverified optimal basis gives
