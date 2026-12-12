@@ -12,14 +12,22 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `ProgressEvent::IncumbentAccepted` / `EpochCommitted` (and the matching `SearchEvent` variants)
   carry the cumulative deterministic work at the event; `milp-bench run --out` appends
   `gap_integral` and `primal_integral` columns (Berthold 2013), normalized by the work budget.
-- **Online tree-size estimate (`milp-mip`, `milp`):** the coordinator tracks the closed `2^-depth`
-  tree weight exactly in fixed point and extrapolates remaining tree work from the progress rate
-  over the last half of tree work (Hendel et al. 2022); `Stats` reports `tree_progress_ppm` and
-  `tree_remaining_work_units`. Telemetry only; no search decision reads it.
+- **Online tree-size estimate (`milp-mip`, `milp`, breaking):** the coordinator tracks the
+  closed `2^-depth` tree weight exactly in fixed point, the sum of subtree gaps (`O(1)` per frontier
+  change), and the leaf frequency, forecasts each by double exponential smoothing over tree work,
+  and uses the forecast revised least over the last doubling of work (Hendel et al. 2022);
+  `Stats` reports `tree_progress_ppm` as `w / (w + R)`, exactly `1,000,000` only once the tree
+  closes (a proof with open nodes closes them), and `tree_remaining_work_units`.
+  `TreeProgress::fraction()` is renamed `tree_weight()`. Telemetry only; no search decision reads
+  it.
+- **Root dual-bound events (`milp`, `milp-mip`, `bench/`, breaking):**
+  `ProgressEvent::DualBoundImproved` (and `SearchEvent::DualBoundImproved`) reports work-stamped
+  root bounds after the root LP, each root cut round, root proofs and restarts, capped at the
+  incumbent and strictly improving per level; `milp-bench` counts them in `gap_integral`.
 - **Tree estimate on progress events (`milp`, `milp-mip`, `bench/`, breaking):**
   `ProgressEvent::EpochCommitted` carries `tree_progress_ppm` and `tree_remaining_work_units` (and
   `SearchEvent::EpochCommitted` the `TreeProgress` snapshot); `milp-bench run --out` appends
-  `tree_weight_final` and `tree_estimate_error`, the work-weighted mean `|log2|` ratio of predicted
+  `tree_progress_final` and `tree_estimate_error`, the work-weighted mean `|log2|` ratio of predicted
   to actual total work on trees that close.
 - **Incumbent attribution telemetry:** Every solve records the producer (node LP, warm start,
   caller, or heuristic rule), search stage, and cumulative work of its first and final incumbent
@@ -237,6 +245,11 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 - **Lifted-cover table pricing (`milp-mip`):** knapsack cover lifting sizes and prices its DP table
   by the reachable lifted range instead of the configured cap, so small rows no longer exhaust the
   family's root budget.
+- **Progress events on decomposed levels (`milp-mip`):** incumbents and dual bounds of a level
+  solved as independent blocks are reported in full-model objective space (fixed-column offset plus
+  every block) and only once every block has one, instead of as one block's partial objective;
+  incumbents adopted by root heuristics, the root portfolio, and pure-LP blocks are announced, and
+  optimal-face tie passes emit no events.
 - **Pure LPs on the MIP entry point (`milp`, `milp-mip`):** `Model::solve` and `LoadedMps::solve`
   run pure LPs on the exact LP path (presolve plus exact basis reconstruction) instead of
   reporting an exhausted work budget; the MIP pure-LP dispatch for lexicographic levels and fixed
