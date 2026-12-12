@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use num_bigint::BigInt;
 use proptest::prelude::*;
 
 use milp_exact::{decimal, number};
@@ -443,5 +444,51 @@ proptest! {
             + number::Rational::from_decimal(&dec_frac(c1)) * &x1
             + number::Rational::from_decimal(&dec_frac(17));
         prop_assert_eq!(unscaled_obj, direct_obj);
+    }
+}
+
+// Integer-column costs `1` and `1 + 10^-d` clear to the coprime pair `10^d, 10^d + 1`, which no
+// row or column scaling can shrink: past 2^46 the objective is refused with that least value,
+// whatever the continuous column beside them; below it the model scales.
+#[test]
+fn integer_columns_past_the_coefficient_limit_are_refused_at_their_least_value() {
+    for digits in [12_u32, 13, 14, 15, 20] {
+        let cols = vec![
+            raw::RawColumn::new("x", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+            raw::RawColumn::new("y", raw::RawVarKind::Integer, raw::RawBounds::binary()),
+            raw::RawColumn::new(
+                "z",
+                raw::RawVarKind::Continuous,
+                raw::RawBounds::new(Some(dec("0")), Some(dec("4"))),
+            ),
+        ];
+        let near_one = format!("1.{}1", "0".repeat(usize::try_from(digits - 1).unwrap()));
+        let objs = vec![raw::RawObjective::minimize(
+            "obj",
+            vec![(0, dec("1")), (1, dec(&near_one)), (2, dec("0.5"))],
+        )];
+        let rows = vec![raw::RawRow::at_most(
+            "r0",
+            vec![(0, dec("1")), (1, dec("1")), (2, dec("1"))],
+            dec("3"),
+        )];
+        let model = raw::RawModel::new("floor", cols, rows, objs).unwrap();
+        let least = BigInt::from(10_u32).pow(digits) + 1_u32;
+
+        let scaled = scale::ExactScaler::exact().scale(&model, None);
+
+        if least <= BigInt::from(domain::COEFFICIENT_LIMIT) {
+            assert!(scaled.is_ok(), "digits {digits}: {scaled:?}");
+        } else {
+            assert_eq!(
+                scaled.err(),
+                Some(scale::ScaleError::Unrepresentable {
+                    what: "cost",
+                    name: "obj".to_owned(),
+                    value: least.to_string(),
+                }),
+                "digits {digits}"
+            );
+        }
     }
 }

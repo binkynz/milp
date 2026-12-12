@@ -9,7 +9,7 @@ use num_traits::{One as _, Signed as _, Zero as _};
 use milp_exact::integer;
 
 use crate::scale::exact;
-use crate::{domain, scale};
+use crate::{domain, raw, scale};
 
 pub(super) fn matrix_exceeds_coeff_limit(matrix: &exact::MatrixScalingState) -> bool {
     let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
@@ -20,6 +20,60 @@ pub(super) fn matrix_exceeds_coeff_limit(matrix: &exact::MatrixScalingState) -> 
         .chain(matrix.objs.iter().map(|obj| &obj.terms))
         .flat_map(|terms| terms.iter())
         .any(|(_, v)| v.abs() > coeff_big)
+}
+
+// Integer columns keep unit scale, so every representation of a row or objective multiplies its
+// integer-column entries by one positive factor; the least that keeps them integral divides them
+// by their gcd. Past the coefficient limit after that division, no row or column scaling can
+// represent it, so it is refused before the coupled passes spend work on it.
+pub(super) fn refute_integer_floor(
+    model: &raw::RawModel,
+    cols: &exact::ColumnScalingState,
+    matrix: &exact::MatrixScalingState,
+) -> Result<(), scale::ScaleError> {
+    let rows = matrix
+        .rows
+        .iter()
+        .zip(&model.rows)
+        .map(|(row, raw_row)| ("coefficient", raw_row.name.as_str(), &row.terms));
+    let objs = matrix
+        .objs
+        .iter()
+        .zip(&model.objectives)
+        .map(|(obj, raw_obj)| ("cost", raw_obj.name.as_str(), &obj.terms));
+    let coeff_big = BigInt::from(domain::COEFFICIENT_LIMIT);
+
+    for (what, name, terms) in rows.chain(objs) {
+        let mut gcd = BigInt::zero();
+        let mut widest: Option<&BigInt> = None;
+        for (c, v) in terms {
+            if !cols
+                .entries
+                .get(*c)
+                .is_some_and(|entry| !entry.kind.is_continuous())
+            {
+                continue;
+            }
+            gcd = integer::gcd_bigint(&gcd, &v.abs());
+            if widest.is_none_or(|w| v.abs() > w.abs()) {
+                widest = Some(v);
+            }
+        }
+        if let Some(v) = widest
+            && !gcd.is_zero()
+        {
+            let floor = v / &gcd;
+            if floor.abs() > coeff_big {
+                return Err(scale::ScaleError::Unrepresentable {
+                    what,
+                    name: name.to_owned(),
+                    value: floor.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub(super) fn run_coupled_column_scaling(

@@ -178,6 +178,7 @@ impl ExactScaler {
 
         exact::reduce_rows_and_objectives(&mut matrix_state, exact::GcdPolicy::OnOverflow);
         if equilibrate::matrix_exceeds_coeff_limit(&matrix_state) {
+            equilibrate::refute_integer_floor(working, &columns_state, &matrix_state)?;
             equilibrate::run_coupled_column_scaling(&mut columns_state, &mut matrix_state, abort)?;
         }
 
