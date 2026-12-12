@@ -514,6 +514,7 @@ pub(crate) fn run_root_stage(
                             det_clock: &mut main_clk,
                             delta: &mut root_delta,
                             ledger: heur_ledger,
+                            observer: &mut *observer,
                         },
                     )?;
 
@@ -763,11 +764,12 @@ pub(crate) fn run_root_stage(
                                 selected_rules: fast_rules,
                                 cancel,
                             },
-                            (
-                                &mut suite_driver,
-                                &mut best_incumbent,
-                                &mut verified_incumbents,
-                            ),
+                            RootIncumbentTargets {
+                                suite: &mut suite_driver,
+                                best: &mut best_incumbent,
+                                verified: &mut verified_incumbents,
+                                observer: &mut *observer,
+                            },
                             Some(&mut primary_lp),
                             (global_clock, global_metrics, &mut main_clk),
                         )?;
@@ -1094,9 +1096,7 @@ pub(crate) fn run_root_stage(
                 |pass_cap_raw: u64,
                  comp_cap_for_pass: u64,
                  selected_rules: &[heur::ledger::RuleFamily],
-                 suite_ref: &mut suite::HeurSuite,
-                 best_inc_mut: &mut Option<search::IncumbentRecord>,
-                 verified_pool: &mut Vec<search::IncumbentRecord>,
+                 targets: RootIncumbentTargets<'_>,
                  (global_clk, global_mets): (&mut clock::GlobalClock, &mut metrics::Metrics)|
                  -> Result<(bool, u64), search::SearchError> {
                     let cap = remaining_root_cap
@@ -1104,7 +1104,7 @@ pub(crate) fn run_root_stage(
                         .max(1);
                     let gap = classify_heur_gap(
                         root_lb.as_ref(),
-                        best_inc_mut.as_ref(),
+                        targets.best.as_ref(),
                         &mip_policy.heur.ledger,
                     );
                     run_root_heur_pass(
@@ -1125,7 +1125,7 @@ pub(crate) fn run_root_stage(
                             selected_rules,
                             cancel,
                         },
-                        (suite_ref, best_inc_mut, verified_pool),
+                        targets,
                         primary_lp_opt.as_deref_mut(),
                         (global_clk, global_mets, &mut main_clk),
                     )
@@ -1246,9 +1246,12 @@ pub(crate) fn run_root_stage(
                             rounding_share,
                             pass_comp_cap,
                             rounding_slice,
-                            &mut suite_driver,
-                            &mut best_incumbent,
-                            &mut verified_incumbents,
+                            RootIncumbentTargets {
+                                suite: &mut suite_driver,
+                                best: &mut best_incumbent,
+                                verified: &mut verified_incumbents,
+                                observer: &mut *observer,
+                            },
                             (global_clock, global_metrics),
                         )?;
                         let r_comp = r_spent.saturating_sub(rounding_share);
@@ -1300,9 +1303,12 @@ pub(crate) fn run_root_stage(
                                 rem_constructive,
                                 rem_comp_after_r,
                                 constructive_slice,
-                                &mut suite_driver,
-                                &mut best_incumbent,
-                                &mut verified_incumbents,
+                                RootIncumbentTargets {
+                                    suite: &mut suite_driver,
+                                    best: &mut best_incumbent,
+                                    verified: &mut verified_incumbents,
+                                    observer: &mut *observer,
+                                },
                                 (global_clock, global_metrics),
                             )?;
                             let c_comp = c_spent.saturating_sub(rem_constructive);
@@ -1315,9 +1321,12 @@ pub(crate) fn run_root_stage(
                             p0_cap,
                             pass_comp_cap,
                             pass0_rules.get(1..).unwrap_or(&[]),
-                            &mut suite_driver,
-                            &mut best_incumbent,
-                            &mut verified_incumbents,
+                            RootIncumbentTargets {
+                                suite: &mut suite_driver,
+                                best: &mut best_incumbent,
+                                verified: &mut verified_incumbents,
+                                observer: &mut *observer,
+                            },
                             (global_clock, global_metrics),
                         )?;
                         let p0_comp = c_spent.saturating_sub(p0_cap);
@@ -1426,11 +1435,12 @@ pub(crate) fn run_root_stage(
                                     remaining_root_cap,
                                     cancel,
                                 },
-                                (
-                                    &mut suite_driver,
-                                    &mut best_incumbent,
-                                    &mut verified_incumbents,
-                                ),
+                                RootIncumbentTargets {
+                                    suite: &mut suite_driver,
+                                    best: &mut best_incumbent,
+                                    verified: &mut verified_incumbents,
+                                    observer: &mut *observer,
+                                },
                                 (global_clock, global_metrics, heur_ledger),
                             )?;
                             stage_used = stage_used.saturating_add(spent_p0);
@@ -1515,9 +1525,12 @@ pub(crate) fn run_root_stage(
                     raw_share,
                     pass_comp_cap,
                     rules,
-                    &mut suite_driver,
-                    &mut best_incumbent,
-                    &mut verified_incumbents,
+                    RootIncumbentTargets {
+                        suite: &mut suite_driver,
+                        best: &mut best_incumbent,
+                        verified: &mut verified_incumbents,
+                        observer: &mut *observer,
+                    },
                     (global_clock, global_metrics),
                 )?;
                 let pass_comp = spent.saturating_sub(raw_share);
@@ -1702,6 +1715,14 @@ fn build_safe_reduced_cost_table(
     )
 }
 
+/// Incumbent state a root heuristic pass adopts into and announces accepted incumbents through.
+struct RootIncumbentTargets<'a> {
+    suite: &'a mut suite::HeurSuite,
+    best: &'a mut Option<search::IncumbentRecord>,
+    verified: &'a mut Vec<search::IncumbentRecord>,
+    observer: &'a mut dyn search::SearchObserver,
+}
+
 struct RootHeurPassContext<'a> {
     ctx: &'a Arc<state::LevelContext>,
     mip_policy: &'a policy::MipPolicy,
@@ -1718,11 +1739,7 @@ struct RootHeurPassContext<'a> {
 
 fn run_root_heur_pass(
     pass: &RootHeurPassContext<'_>,
-    targets: (
-        &mut suite::HeurSuite,
-        &mut Option<search::IncumbentRecord>,
-        &mut Vec<search::IncumbentRecord>,
-    ),
+    targets: RootIncumbentTargets<'_>,
     live_lp: Option<&mut session::LpSession>,
     accounting: (
         &mut clock::GlobalClock,
@@ -1730,7 +1747,12 @@ fn run_root_heur_pass(
         &mut clock::DetClock,
     ),
 ) -> Result<(bool, u64), search::SearchError> {
-    let (suite_driver, best_incumbent, verified_pool) = targets;
+    let RootIncumbentTargets {
+        suite: suite_driver,
+        best: best_incumbent,
+        verified: verified_pool,
+        observer,
+    } = targets;
     let (global_clock, global_metrics, main_clk) = accounting;
     if matches!(
         search::check_budget(pass.mip_policy, global_clock, pass.cancel),
@@ -1817,6 +1839,12 @@ fn run_root_heur_pass(
             }
             if is_better_incumbent(pass.ctx, &rec, best_incumbent.as_ref()) {
                 improved = true;
+                commit::announce_incumbent(
+                    observer,
+                    pass.ctx.objective.active_level,
+                    &rec,
+                    global_clock.cumulative_sub_ticks(),
+                );
                 search::adopt_incumbent(best_incumbent, rec);
             }
         }
@@ -2433,18 +2461,19 @@ struct Stage4WorkerOutput {
 
 fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
-    targets: (
-        &mut suite::HeurSuite,
-        &mut Option<search::IncumbentRecord>,
-        &mut Vec<search::IncumbentRecord>,
-    ),
+    targets: RootIncumbentTargets<'_>,
     accounting: (
         &mut clock::GlobalClock,
         &mut metrics::Metrics,
         &mut heur::HeuristicLedger,
     ),
 ) -> Result<u64, search::SearchError> {
-    let (suite_driver, best_incumbent, verified_pool) = targets;
+    let RootIncumbentTargets {
+        suite: suite_driver,
+        best: best_incumbent,
+        verified: verified_pool,
+        observer,
+    } = targets;
     let (global_clock, global_metrics, heur_ledger) = accounting;
     let num_workers = usize::from(par.execution.workers().get()).max(1);
     if par.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
@@ -2612,6 +2641,11 @@ fn run_parallel_stage4_workers(
     };
     sorted.sort_by_key(|w| w.worker);
 
+    // Incumbents found by the batch are stamped with the work that produced them.
+    let batch_end_sub_ticks = sorted
+        .iter()
+        .map(|w| w.clock_delta.sub_ticks())
+        .fold(global_clock.cumulative_sub_ticks(), u64::saturating_add);
     let mut total_search_spent = 0_u64;
     let mut clk_deltas = Vec::with_capacity(sorted.len());
     for w in sorted {
@@ -2633,6 +2667,12 @@ fn run_parallel_stage4_workers(
                     .insert(&par.ctx.problems.kernel_model, crushed);
             }
             if is_better_incumbent(par.ctx, &rec, best_incumbent.as_ref()) {
+                commit::announce_incumbent(
+                    observer,
+                    par.ctx.objective.active_level,
+                    &rec,
+                    batch_end_sub_ticks,
+                );
                 search::adopt_incumbent(best_incumbent, rec);
             }
         }

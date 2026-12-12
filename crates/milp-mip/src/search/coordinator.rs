@@ -278,6 +278,14 @@ pub(crate) fn solve_single_level_with_control(
             &mut global_clock,
             &mut global_metrics,
         )?;
+        if let Some(inc) = lp_res.incumbent.as_ref() {
+            commit::announce_incumbent(
+                observer,
+                active_level,
+                inc,
+                global_clock.cumulative_sub_ticks(),
+            );
+        }
         let surviving_cuts = input.clone_state.carried_cuts;
         let surviving_clauses = input.clone_state.carried_clauses;
         let surviving_fixings = input.clone_state.carried_fixings;

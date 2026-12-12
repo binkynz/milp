@@ -24,7 +24,6 @@ pub(crate) struct TiePassRequest<'a> {
     pub(crate) cumulative_stats: &'a mut clock::UnweightedStats,
     pub(crate) metrics_acc: &'a mut metrics::Metrics,
     pub(crate) heur_acc: &'a mut heur::HeuristicLedger,
-    pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
 /// Resolves all declared tie coordinates on the settled optimal face of `base_problem` after
@@ -118,7 +117,8 @@ pub(crate) fn resolve_optimal_face_ties(
                 req.mip_policy,
                 req.execution,
                 req.cancel,
-                req.observer,
+                // The chunk objective is a synthetic tie key, not a user objective level.
+                &mut search::NullObserver,
             )?;
             *req.cumulative_sub_ticks = res.cumulative_sub_ticks;
             *req.cumulative_stats = res.cumulative_stats;

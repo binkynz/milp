@@ -14,7 +14,7 @@ use crate::kernel::{conflict, metrics};
 use crate::policy;
 use crate::presolve::{component, postsolve};
 use crate::search;
-use crate::search::{commit, coordinator, holds, holds_apply, restart, tie_passes};
+use crate::search::{commit, coordinator, holds, holds_apply, level_events, restart, tie_passes};
 
 /// Decomposed or full-problem block tracked across all objective levels.
 struct ActiveBlock {
@@ -215,6 +215,9 @@ pub(crate) fn solve_all_levels_with_overrides(
         };
 
         let fixed_offset_here = all_fixed_obj_offsets.get(lvl_idx).copied().unwrap_or(0);
+        let mut level_events =
+            level_events::LevelEvents::new(lvl_id, fixed_offset_here, num_blocks);
+        level_events.settle_fixed(observer, cumulative_sub_ticks);
         let single_unmapped_parent = num_blocks == 1
             && blocks.first().is_some_and(|b| b.orig_col_map.is_none())
             && fixed_parent_cols.iter().all(Option::is_none);
@@ -382,10 +385,11 @@ pub(crate) fn solve_all_levels_with_overrides(
                     &slice_policy,
                     execution,
                     cancel,
-                    observer,
+                    &mut level_events.scope(&mut *observer, b_idx),
                 )?;
                 block.resumable = controlled.resumable;
                 let res = controlled.result;
+                level_events.record_bound(b_idx, res.outcome.best_dual_bound.as_ref());
                 cumulative_sub_ticks = res.cumulative_sub_ticks;
                 cumulative_stats = res.cumulative_stats;
                 let delta = metrics::MetricsDelta {
@@ -910,7 +914,6 @@ pub(crate) fn solve_all_levels_with_overrides(
                 cumulative_stats: &mut cumulative_stats,
                 metrics_acc: &mut total_metrics,
                 heur_acc: &mut total_heur,
-                observer,
             })?;
         assembled_incumbent = Some(tied_inc);
         if let Some(reason) = tie_stop {

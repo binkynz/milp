@@ -3,7 +3,8 @@
 //! Coordinates pure-LP dispatch, pre-LP primal racing (`before_lp`), parallel root tasks and
 //! cutting-plane loops (`par_root`, `root_cuts`), barrier-synchronous worker epochs (`epoch`,
 //! `barrier`, `commit`), deterministic restarts (`restart`), optimal-face tie resolution
-//! (`tie_passes`), and persistent lexicographic working formulations (`holds`, `levels`).
+//! (`tie_passes`), persistent lexicographic working formulations (`holds`, `levels`), and
+//! parent-space progress events for decomposed levels (`level_events`).
 
 use thiserror::Error;
 
@@ -27,6 +28,7 @@ mod driver;
 mod epoch;
 mod holds;
 mod holds_apply;
+mod level_events;
 mod levels;
 mod node_tasks;
 mod par_root;

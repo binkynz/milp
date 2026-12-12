@@ -12,7 +12,7 @@ use crate::kernel::metrics;
 use crate::lp_bridge::{basis, completion, session, verify};
 use crate::policy;
 use crate::search;
-use crate::search::{node_tasks, pure_lp, root_cuts, root_tasks};
+use crate::search::{commit, node_tasks, pure_lp, root_cuts, root_tasks};
 
 /// Bundled inputs calling [`run_par_root`].
 pub(crate) struct ParRootRequest<'a> {
@@ -33,6 +33,7 @@ pub(crate) struct ParRootTargets<'a> {
     pub(crate) det_clock: &'a mut clock::DetClock,
     pub(crate) delta: &'a mut metrics::MetricsDelta,
     pub(crate) ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
 /// Cut/branch transition payload carried inside [`ParRootOutcome::ContinueToCuts`].
@@ -79,6 +80,7 @@ pub(crate) fn run_par_root(
     let det_clock = targets.det_clock;
     let delta = targets.delta;
     let ledger = targets.ledger;
+    let observer = targets.observer;
 
     let par_pol = &mip_policy.search.par_root;
     let mut best_incumbent = req_in.carried_incumbent;
@@ -218,7 +220,7 @@ pub(crate) fn run_par_root(
                         best_incumbent,
                         req_in.exact_held,
                         cancel,
-                        (det_clock, global_clock, delta, ledger),
+                        (det_clock, global_clock, delta, ledger, &mut *observer),
                     )?;
 
                     if let clock::CheckOutcome::Stop(reason) =
@@ -455,6 +457,12 @@ pub(crate) fn run_par_root(
                         .as_ref()
                         .is_none_or(|prev| rec.point.objective < prev.point.objective);
                     if replace {
+                        commit::announce_incumbent(
+                            observer,
+                            ctx.objective.active_level,
+                            &rec,
+                            global_clock.cumulative_sub_ticks(),
+                        );
                         search::adopt_incumbent(&mut best_incumbent, rec);
                     }
                 }
@@ -727,9 +735,10 @@ fn run_single_thread_steering_heuristics(
         &mut clock::GlobalClock,
         &mut metrics::MetricsDelta,
         &mut heur::HeuristicLedger,
+        &mut dyn search::SearchObserver,
     ),
 ) -> Result<Option<search::IncumbentRecord>, search::SearchError> {
-    let (det_clock, global_clock, delta, ledger) = targets;
+    let (det_clock, global_clock, delta, ledger, observer) = targets;
     if mip_policy.heur.enabled.is_off() {
         return Ok(best_incumbent);
     }
@@ -839,6 +848,12 @@ fn run_single_thread_steering_heuristics(
                     .as_ref()
                     .is_none_or(|old| rec.point.objective < old.point.objective)
                 {
+                    commit::announce_incumbent(
+                        observer,
+                        ctx.objective.active_level,
+                        &rec,
+                        global_clock.cumulative_sub_ticks(),
+                    );
                     search::adopt_incumbent(&mut best_incumbent, rec);
                 }
             }
@@ -977,6 +992,7 @@ mod tests {
                 det_clock: &mut det_clock,
                 delta: &mut delta,
                 ledger: &mut ledger,
+                observer: &mut search::NullObserver,
             },
         )
         .expect("par_root");
@@ -1050,6 +1066,7 @@ mod tests {
                 det_clock: &mut det_clock,
                 delta: &mut delta,
                 ledger: &mut ledger,
+                observer: &mut search::NullObserver,
             },
         )
         .expect("par_root");

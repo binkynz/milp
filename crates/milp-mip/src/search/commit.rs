@@ -582,6 +582,21 @@ pub(crate) fn strict_anytime_stop_status(
     }
 }
 
+/// Announces `inc` as the newly accepted incumbent of `level` at `cumulative_sub_ticks`.
+pub(crate) fn announce_incumbent(
+    observer: &mut dyn search::SearchObserver,
+    level: problem::objective::LevelId,
+    inc: &search::IncumbentRecord,
+    cumulative_sub_ticks: u64,
+) {
+    observer.on_event(&search::SearchEvent::IncumbentAccepted {
+        level,
+        objective: inc.point.objective.clone(),
+        source: inc.point.source,
+        cumulative_sub_ticks,
+    });
+}
+
 /// Merges two optional incumbents, retaining the strictly smaller active objective.
 pub(crate) fn merge_inc(
     a: Option<search::IncumbentRecord>,
