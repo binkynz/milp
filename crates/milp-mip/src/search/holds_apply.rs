@@ -689,9 +689,12 @@ fn scale_fractional_hold_row(
     let g_all = gcd_bigint(row_gcd, n.abs());
 
     let scaled_rhs = &n / &g_all;
-    let Ok(rhs_i64) = i64::try_from(&scaled_rhs) else {
+    let Some(rhs_i64) = i64::try_from(&scaled_rhs)
+        .ok()
+        .filter(|&rhs| domain::Bounds::admits(i128::from(rhs)))
+    else {
         return Err(search::SearchError::Model {
-            detail: "fractional lexicographic hold RHS exceeds i64 range".to_owned(),
+            detail: "fractional lexicographic hold RHS exceeds the row-side limit".to_owned(),
         });
     };
 
@@ -1197,6 +1200,62 @@ mod tests {
         let lin = level_con.as_linear().expect("linear hold row");
         assert_eq!(lin.terms(), &[(x0, 2), (x1, 4)]);
         assert_eq!(lin.range(), domain::Range::AtMost(1));
+    }
+
+    // A continuous hold whose reduced side passes the row-side limit is refused, as an integer
+    // hold is, instead of building a row the problem cannot hold; at the limit it is kept.
+    #[test]
+    fn refuses_a_fractional_hold_past_the_row_side_limit() {
+        let limit = i128::from(domain::Bounds::LIMIT);
+        for (numerator, kept) in [
+            (limit, true),
+            (3 * limit, true),
+            (3 * (limit + 1), false),
+            (limit << 8, false),
+        ] {
+            let mut mb = builder::Builder::new();
+            let x0 = mb.add_continuous(0, domain::Bounds::LIMIT).unwrap();
+            let x1 = mb.add_continuous(0, domain::Bounds::LIMIT).unwrap();
+            let obj = mb.objective(vec![(x0, 3), (x1, 6)]).unwrap();
+            let _ = mb
+                .level(objective::Level::new(
+                    obj,
+                    0,
+                    None,
+                    objective::HoldRule::exact(),
+                    None,
+                    objective::Position::Earlier,
+                ))
+                .unwrap();
+            let tail = mb.objective(vec![(x0, 1)]).unwrap();
+            let _ = mb
+                .level(objective::Level::new(
+                    tail,
+                    0,
+                    None,
+                    objective::HoldRule::exact(),
+                    None,
+                    objective::Position::Last,
+                ))
+                .unwrap();
+            let prob = mb.build().unwrap();
+            let lim = number::Rational::from_big(BigRational::new(
+                BigInt::from(numerator),
+                BigInt::from(2_i64),
+            ));
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+
+            let out = super::apply_exact_holds_and_face_fixings(
+                &prob,
+                &[(objective::LevelId::new(0), lim)],
+                &[],
+                objective::LevelId::new(1),
+                &mut clk,
+            );
+
+            assert_eq!(out.is_ok(), kept, "numerator {numerator}");
+        }
     }
 
     #[test]
