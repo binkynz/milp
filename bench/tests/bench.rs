@@ -181,7 +181,7 @@ fn canary_suite_phases_out_and_settings_json_work_end_to_end() {
     let phases = fs::read_to_string(&phases_tsv).unwrap();
     let phase_lines: Vec<&str> = phases.lines().collect();
     assert_eq!(phase_lines.len(), 3);
-    assert_eq!(phase_lines.first().unwrap().split('\t').count(), 33);
+    assert_eq!(phase_lines.first().unwrap().split('\t').count(), 35);
 
     let _ = fs::remove_dir_all(&dir);
 }

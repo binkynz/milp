@@ -5,7 +5,7 @@ use milp_core::clock;
 
 use crate::kernel::lp_cost;
 
-/// Canonical 11-phase search work attribution categories.
+/// Canonical 12-phase search work attribution categories.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
@@ -31,11 +31,14 @@ pub enum Phase {
     SubMip,
     /// Search-tree restarts, barrier delta sync, and lexicographic level handoffs.
     RestartLexHandoff,
+    /// Worker clock work outside every other phase window (path rewinds, basis captures,
+    /// epoch clause merges), so the phases sum to the clock.
+    NodeOverhead,
 }
 
 impl Phase {
     /// Total number of tracked execution phases.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
     /// All phases in canonical deterministic index order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -50,9 +53,10 @@ impl Phase {
         Self::TreeHeuristics,
         Self::SubMip,
         Self::RestartLexHandoff,
+        Self::NodeOverhead,
     ];
 
-    /// Dense array index `0..11`.
+    /// Dense array index `0..12`.
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
@@ -67,6 +71,7 @@ impl Phase {
             Self::TreeHeuristics => 8,
             Self::SubMip => 9,
             Self::RestartLexHandoff => 10,
+            Self::NodeOverhead => 11,
         }
     }
 
@@ -85,6 +90,7 @@ impl Phase {
             Self::TreeHeuristics => "tree_heuristics",
             Self::SubMip => "sub_mip",
             Self::RestartLexHandoff => "restart_lex_handoff",
+            Self::NodeOverhead => "node_overhead",
         }
     }
 }
@@ -138,6 +144,15 @@ impl MetricsDelta {
         if let Some(cell) = self.phase_sub_ticks.get_mut(phase.index()) {
             *cell = cell.saturating_add(sub_ticks);
         }
+    }
+
+    /// Sum of sub-ticks recorded across all phases.
+    #[must_use]
+    pub fn total_phase_sub_ticks(&self) -> u64 {
+        self.phase_sub_ticks
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add)
     }
 }
 
@@ -237,7 +252,7 @@ impl Metrics {
         self.node_lp_sub_ticks
     }
 
-    /// All 11 raw per-phase sub-tick totals.
+    /// All 12 raw per-phase sub-tick totals.
     #[must_use]
     pub const fn all_phase_sub_ticks(&self) -> &[u64; Phase::COUNT] {
         &self.phase_sub_ticks
@@ -250,6 +265,14 @@ impl Metrics {
             .iter()
             .copied()
             .fold(0_u64, u64::saturating_add)
+    }
+
+    /// Sum of sub-ticks across every phase but [`Phase::NodeOverhead`]: the search work that
+    /// heuristic budget shares scale with.
+    #[must_use]
+    pub fn search_phase_sub_ticks(&self) -> u64 {
+        self.total_phase_sub_ticks()
+            .saturating_sub(self.phase_sub_ticks(Phase::NodeOverhead))
     }
 
     /// Quantized [`clock::WorkTicks`] summed across all recorded phases.
@@ -270,7 +293,7 @@ impl Metrics {
         (100.0 * (raw as f64) / (total as f64)).clamp(0.0, 100.0)
     }
 
-    /// Percentage shares across all 11 canonical phases.
+    /// Percentage shares across all 12 canonical phases.
     #[must_use]
     pub fn all_phase_shares_pct(&self) -> [f64; Phase::COUNT] {
         let mut shares = [0.0_f64; Phase::COUNT];
@@ -336,7 +359,7 @@ mod tests {
     use crate::kernel::metrics;
 
     #[test]
-    fn metrics_delta_aggregates_all_11_phases_deterministically() {
+    fn metrics_delta_aggregates_all_12_phases_deterministically() {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
         let mut delta = metrics::MetricsDelta::new();
         let t0 = clk.spent_sub_ticks();
@@ -361,6 +384,6 @@ mod tests {
         let shares = agg.all_phase_shares_pct();
         let sum: f64 = shares.iter().sum();
         assert!((sum - 100.0).abs() <= (1.0 / 65_536.0) || agg.total_phase_sub_ticks() == 0);
-        assert_eq!(metrics::Phase::ALL.len(), 11);
+        assert_eq!(metrics::Phase::ALL.len(), 12);
     }
 }

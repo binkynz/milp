@@ -186,7 +186,7 @@ pub struct RunArgs {
     /// Write results to `<path>` (`.tsv` or `.json`) in addition to printing to stdout.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Optional path to write per-instance 11-phase deterministic work shares (`.tsv` or `.json`).
+    /// Optional path to write per-instance 12-phase deterministic work shares (`.tsv` or `.json`).
     #[arg(long)]
     pub phases_out: Option<PathBuf>,
 }
@@ -396,11 +396,11 @@ pub struct BenchAnytime {
     pub incumbent_trail: BenchIncumbentTrail,
 }
 
-/// Optional 11-phase deterministic work-unit telemetry captured for `--phases-out`.
+/// Optional 12-phase deterministic work-unit telemetry captured for `--phases-out`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BenchPhases {
     /// Raw deterministic work units per canonical phase matching [`runner::phases::PHASE_NAMES`].
-    pub phases: [u64; 11],
+    pub phases: [u64; 12],
     /// Deterministic work units spent in heuristic LP solves.
     pub heur_lp_raw: u64,
     /// Deterministic work units spent in root and node LP relaxation solves.
@@ -425,6 +425,7 @@ impl BenchPhases {
                 p.tree_heuristics,
                 p.sub_mip,
                 p.restart_lex_handoff,
+                p.node_overhead,
             ],
             heur_lp_raw: p.heur_lp_work_units,
             node_lp_raw: p.node_lp_work_units,

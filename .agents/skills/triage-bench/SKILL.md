@@ -9,9 +9,9 @@ Diagnose regressions from telemetry and exact invariants down to root cause befo
 
 ## 1. Diff Baseline vs. Candidate with `--phases-out`
 
-Capture both 21-column TSV rows and 11-phase deterministic shares (`presolve`, `root_lp`,
+Capture both 21-column TSV rows and 12-phase deterministic shares (`presolve`, `root_lp`,
 `root_cuts`, `root_heuristics`, `node_lp`, `strong_branching`, `tree_cuts`, `propagation_conflict`,
-`tree_heuristics`, `sub_mip`, `restart_lex_handoff`) on `--suite canary` or the affected `--only` slice:
+`tree_heuristics`, `sub_mip`, `restart_lex_handoff`, `node_overhead`) on `--suite canary` or the affected `--only` slice:
 
 ```sh
 target/release/milp-bench run --suite canary --raw-work-limit 200000 \

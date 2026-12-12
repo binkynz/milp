@@ -73,6 +73,7 @@ pub fn run(
         cond_cover_rem: cond_cover_base,
         cond_cover_fruitless_streak: 0,
         progress: false,
+        cost: cover::ProbeCost::default(),
     };
     let slice_opts = ProbeLoopOpts {
         acceptance,
@@ -106,6 +107,7 @@ pub fn run(
             &mut engine,
             implications,
             &groups,
+            &mut loop_state.cost,
             cancel,
             cover_frame.clock_mut(),
         )?;
@@ -151,6 +153,7 @@ struct ProbeLoopState {
     cond_cover_rem: u64,
     cond_cover_fruitless_streak: u32,
     progress: bool,
+    cost: cover::ProbeCost,
 }
 
 fn probe_candidate_slice(
@@ -184,9 +187,13 @@ fn probe_candidate_slice(
         if !ws.is_binary(col_slot) {
             continue;
         }
+        if !state.cost.fits(1, clock) {
+            return Ok(());
+        }
         ws.counts.columns_probed = ws.counts.columns_probed.saturating_add(1);
         slice_probes = slice_probes.saturating_add(1);
 
+        let probe_start = clock.spent_sub_ticks();
         let mut out_0 = engine.probe_branch(ws, implications, col_slot, 0, cancel, clock);
         maybe_refute_branch(
             &mut RefuteEnv {
@@ -214,6 +221,13 @@ fn probe_candidate_slice(
             state,
         )?;
 
+        if !matches!(out_0, disjunctive::BranchOutcome::Interrupted)
+            && !matches!(out_1, disjunctive::BranchOutcome::Interrupted)
+        {
+            state
+                .cost
+                .record(clock.spent_sub_ticks().saturating_sub(probe_start));
+        }
         match (out_0, out_1) {
             (disjunctive::BranchOutcome::Interrupted, _)
             | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(()),
@@ -1648,6 +1662,7 @@ mod tests {
             cond_cover_rem: 4_194_304,
             cond_cover_fruitless_streak: 0,
             progress: false,
+            cost: super::cover::ProbeCost::default(),
         };
         let opts = super::ProbeLoopOpts {
             acceptance: space::Acceptance::Every,

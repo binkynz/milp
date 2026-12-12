@@ -134,7 +134,7 @@ Local and CI checks run in tiers via `scripts/ci.sh`:
   assertions, tarball hygiene, building & running all curated examples, and `cargo deny check`.
 - `--with-tla` / `--with-nix`: adds TLC verification (`./scripts/tla.sh`) or `nix flake check`.
 - Macro benchmarks (`milp-bench` in `bench/`): Netlib+Kennington (`109`), MIPLIB 2017 (`185`),
-  `multilevel` OR (`22`), and Tier-1 `canary` (`~25`) with exact rational checking, 11-phase
+  `multilevel` OR (`22`), and Tier-1 `canary` (`~25`) with exact rational checking, 12-phase
   `--phases-out` telemetry, and paired regression gates.
 - Continuous fuzzing & microbenchmarks: eight `libFuzzer` targets (`fuzz/`) and Criterion kernels
   (`benches/exact_math.rs`, `benches/simplex_kernels.rs`, `benches/cut_separation.rs`).

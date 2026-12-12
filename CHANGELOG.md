@@ -27,7 +27,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `ClockFrame` stack, decimal-bucketed `QuantizedCap`, and RAII `DummyClockGuard` probe isolation,
   paired with immutable `Problem` IR preserving native linear, `Indicator`, and `Cardinality` rows.
 - **Standalone benchmark harness & Tier-1 canary (`bench/`):** Extracted benchmark execution into
-  `milp-bench` (`netlib`, `miplib`, `multilevel`, and curated `--suite canary`), adding 11-phase
+  `milp-bench` (`netlib`, `miplib`, `multilevel`, and curated `--suite canary`), adding 12-phase
   `--phases-out` deterministic telemetry and paired regression gates (`--gate-netlib`,
   `--gate-miplib`, `--gate-panel`, `--gate-low-budget`).
 - **Tiered CI verification (`scripts/ci.sh`, `.github/workflows/ci.yml`):** Added `--fast`
@@ -149,9 +149,25 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   per-step propagation cap.
 - **Tree heuristic accounting (`milp-mip`):** dive steps scan only still-open columns, miss backoff
   accumulates across tree epochs, and the deferred root heuristic pass is charged as root work.
+- **Phase attribution closes on the clock (`milp-mip`, `milp-simplex`, `milp-bench`):** worker work
+  no phase records lands in a new `node_overhead` phase (also in `--phases-out`). Basis capture is
+  linear-time and charged once, propagator backtracks cost only the changes undone, and
+  fractional-node boxes are built only when a heuristic uses them. Sub-MIP plunging now syncs the
+  propagator to the plunged child.
+- **Cheaper presolve on long rows (`milp-mip`):** weighted GUB search charges each clique once
+  instead of a row scan per target; presolve passes re-run only when they yielded or the model
+  changed, and probing declines probes whose projected cost exceeds the remaining budget.
+- **Lock-fixing orders stop on their fix rate (`milp-mip`):** an order that has backtracked stops
+  once its cost per fixed integer can no longer finish within its pass, leaving the budget to later
+  orders; rolling back an order is charged to the stage clock.
+- **Strong branching throttles smoothly (`milp-mip`):** strong branching is no longer switched off
+  when its work share exceeds a third of LP work; the existing share scaling throttles it instead.
 
 ### Fixed
 
+- **Plunge child side before the first incumbent (`milp-mip`):** plunges choose the child by
+  pseudocost until an incumbent exists; inference-history child selection applies only after one,
+  so an early one-sided history no longer steers every plunge.
 - **Clique-implied row sides (`milp-mip` presolve):** a row side is dropped only when every backing
   clique comes from a live row that keeps its own side, so overlapping rows can no longer drop each
   other's side and let the reduced model accept points the original rejects.

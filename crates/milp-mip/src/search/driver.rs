@@ -348,4 +348,78 @@ mod tests {
         assert_eq!(merged.found().source_label(), "node_lp");
         assert_eq!(merged.found().discovery.stage_label(), "tree");
     }
+
+    /// Four-row knapsack over `n` binaries with spread coefficients, so the search branches.
+    fn knapsack_ladder(n: usize) -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let coeff = |r: usize, i: usize| i64::try_from(3 + (i * (7 + 2 * r) + r) % 41).expect("c");
+        for r in 0..4 {
+            let cap: i64 = (0..n).map(|i| coeff(r, i)).sum::<i64>() / 3;
+            b.add_linear_domain(
+                xs.iter()
+                    .enumerate()
+                    .map(|(i, &x)| (x, coeff(r, i)))
+                    .collect(),
+                domain::Range::AtMost(cap),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Maximize,
+            xs.iter()
+                .enumerate()
+                .map(|(i, &x)| (x, i64::try_from(5 + (i * 13) % 37).expect("v"))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level");
+        b.build().expect("prob")
+    }
+
+    // Worker clock work no phase window covers lands in `NodeOverhead`, so the phases sum to the
+    // clock at every barrier (asserted in `commit_barrier_epoch` under debug assertions), across
+    // model sizes and worker counts, and the attribution is repeatable.
+    #[test]
+    fn node_overhead_closes_phase_attribution_across_sizes_and_workers() {
+        for n in [32_usize, 256, 2048] {
+            let prob = knapsack_ladder(n);
+            for workers in [1_u16, 2, 4] {
+                let mut pol = policy::MipPolicy::default();
+                let count = policy::WorkerCount::new(workers).expect("workers");
+                pol.execution.workers = count;
+                let ticks = u64::try_from(n / 2).expect("ticks");
+                pol.execution.work_limit = Some(policy::DetBudget::from_ticks(ticks));
+                let execution = if workers == 1 {
+                    exec::Execution::Inline
+                } else {
+                    exec::Execution::Dedicated(exec::WorkerCount::new(workers).expect("w"))
+                };
+                let run = || {
+                    let mut driver = search::KernelSearchDriver::new();
+                    driver
+                        .solve(
+                            search::SearchRequest::new(&prob, &pol, execution.clone()),
+                            &mut search::NullObserver,
+                        )
+                        .expect("solve ok")
+                };
+                let (first, second) = (run(), run());
+                assert_eq!(first.metrics, second.metrics, "n={n} workers={workers}");
+                if first.metrics.nodes_processed() > 1 {
+                    assert!(
+                        first.metrics.phase_sub_ticks(metrics::Phase::NodeOverhead) > 0,
+                        "n={n} workers={workers}"
+                    );
+                }
+                assert_eq!(
+                    first.metrics.search_phase_sub_ticks().saturating_add(
+                        first.metrics.phase_sub_ticks(metrics::Phase::NodeOverhead)
+                    ),
+                    first.metrics.total_phase_sub_ticks()
+                );
+            }
+        }
+    }
 }

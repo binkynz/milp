@@ -1,4 +1,4 @@
-//! Per-instance 11-phase deterministic work-share ledger serialization for `--phases-out`.
+//! Per-instance 12-phase deterministic work-share ledger serialization for `--phases-out`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -7,8 +7,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
-/// Canonical 11 solver search-phase column stems for `--phases-out`.
-pub const PHASE_NAMES: [&str; 11] = [
+/// Canonical 12 solver search-phase column stems for `--phases-out`.
+pub const PHASE_NAMES: [&str; 12] = [
     "presolve",
     "root_lp",
     "root_cuts",
@@ -20,6 +20,7 @@ pub const PHASE_NAMES: [&str; 11] = [
     "tree_heuristics",
     "sub_mip",
     "restart_lex_handoff",
+    "node_overhead",
 ];
 
 /// Per-instance phase breakdown row serialized by `--phases-out` (`.tsv` or `.json`).

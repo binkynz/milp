@@ -408,6 +408,7 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
             tree_heuristics: phase_wu(mip_metrics::Phase::TreeHeuristics),
             sub_mip: phase_wu(mip_metrics::Phase::SubMip),
             restart_lex_handoff: phase_wu(mip_metrics::Phase::RestartLexHandoff),
+            node_overhead: phase_wu(mip_metrics::Phase::NodeOverhead),
             heur_lp_work_units: clock::DetClock::sub_ticks_to_work_units(
                 out.metrics.heur_lp_sub_ticks(),
             ),

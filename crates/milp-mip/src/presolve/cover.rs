@@ -31,6 +31,38 @@ pub struct CoveringGroup {
     pub source: Option<problem::constraint::Id>,
 }
 
+/// Measured work of completed two-branch probes within one probing call.
+///
+/// An interrupted probe or an unfinished covering group yields nothing, so before starting
+/// one, its cost is projected from the average measured so far and the unit is declined
+/// when that projection exceeds the frame's remaining budget.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProbeCost {
+    spent_sub_ticks: u64,
+    probes: u64,
+}
+
+impl ProbeCost {
+    /// Records one completed two-branch probe that cost `sub_ticks`.
+    pub const fn record(&mut self, sub_ticks: u64) {
+        self.spent_sub_ticks = self.spent_sub_ticks.saturating_add(sub_ticks);
+        self.probes = self.probes.saturating_add(1);
+    }
+
+    /// Returns `true` unless `count` further probes at the measured average cost exceed the
+    /// remaining frame budget; with nothing measured yet the unit is always tried.
+    #[must_use]
+    pub fn fits(self, count: usize, clock: &clock::DetClock) -> bool {
+        let Some(avg) = self.spent_sub_ticks.checked_div(self.probes) else {
+            return true;
+        };
+        let Some(remaining) = clock.frame_budget_remaining_sub_ticks() else {
+            return true;
+        };
+        avg.saturating_mul(u64::try_from(count).unwrap_or(u64::MAX)) <= remaining
+    }
+}
+
 /// Collects all cardinality switch budgets `sum_{i} y_i <= K` (`K >= 1`) from BOTH
 /// native cardinalities (`AtMost`, `Equal`) and normalized linear binary rows.
 #[must_use]
@@ -882,6 +914,7 @@ pub fn run_cardinality_covering_refutations(
     engine: &mut disjunctive::SparseBranchEngine,
     implications: &kernel::structure::ImplicationTable,
     groups: &[CoveringGroup],
+    cost: &mut ProbeCost,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<bool, record::Contradiction> {
@@ -917,7 +950,7 @@ pub fn run_cardinality_covering_refutations(
         }
         let k = group.literals.len();
         let mut budget = group.budget_k as usize;
-        if k < 2 || budget == 0 || budget >= k {
+        if k < 2 || budget == 0 || budget >= k || !cost.fits(k, clock) {
             continue;
         }
 
@@ -925,6 +958,7 @@ pub fn run_cardinality_covering_refutations(
         let mut off_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
         let mut on_maps: Vec<BTreeMap<u32, (i64, i64)>> = vec![BTreeMap::new(); k];
         let mut active_switches = Vec::with_capacity(k);
+        let mut complete = true;
 
         for (s_idx, &(col, trig)) in group.literals.iter().enumerate() {
             if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
@@ -933,10 +967,21 @@ pub fn run_cardinality_covering_refutations(
             if !ws.is_binary(col) {
                 continue;
             }
+            // The refutation needs every switch; abandon a group that cannot finish.
+            if !cost.fits(k.saturating_sub(s_idx), clock) {
+                complete = false;
+                break;
+            }
             switches_probed = switches_probed.saturating_add(1);
             let off_val = 1 - trig;
+            let switch_start = clock.spent_sub_ticks();
             let off_res = prober.probe_branch(ws, implications, col, off_val, cancel, clock);
             let on_res = prober.probe_branch(ws, implications, col, trig, cancel, clock);
+            if !matches!(off_res, disjunctive::BranchOutcome::Interrupted)
+                && !matches!(on_res, disjunctive::BranchOutcome::Interrupted)
+            {
+                cost.record(clock.spent_sub_ticks().saturating_sub(switch_start));
+            }
 
             match (off_res, on_res) {
                 (disjunctive::BranchOutcome::Interrupted, _)
@@ -1031,7 +1076,7 @@ pub fn run_cardinality_covering_refutations(
             }
         }
 
-        if budget == 0 || active_switches.len() <= budget {
+        if !complete || budget == 0 || active_switches.len() <= budget {
             continue;
         }
 
@@ -2105,6 +2150,25 @@ mod tests {
     use milp_core::{clock, domain};
 
     use crate::presolve::{cover, working};
+
+    #[test]
+    fn probe_cost_declines_units_projected_past_the_frame_budget() {
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut cost = cover::ProbeCost::default();
+        assert!(cost.fits(1_000_000, &clk));
+        cost.record(10);
+        cost.record(30);
+        // No budget frame open: nothing to project against.
+        assert!(cost.fits(1_000_000, &clk));
+        for remaining in [20_u64, 200, 2_000] {
+            let mut frame = clk.push_frame_sub_ticks(remaining);
+            let per_probe = 20_usize;
+            let max_fit = usize::try_from(remaining).unwrap() / per_probe;
+            assert!(cost.fits(max_fit, frame.clock_mut()));
+            assert!(!cost.fits(max_fit + 1, frame.clock_mut()));
+            let _ = frame.finish();
+        }
+    }
 
     #[test]
     fn compute_cover_margins_uses_weakest_len_minus_k_bound_not_kth() {

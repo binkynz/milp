@@ -7,7 +7,7 @@ Unified, deterministic mixed-integer programming engine over `milp-core`, `milp-
 
 - **`policy`, `kernel`, `lp_bridge`:** Validated `MipPolicy` (`#![deny(dead_code)]`), CSR models
   preserving `Indicator`/`Cardinality` constraints, trails, 1-UIP conflicts, sparse propagation,
-  11-phase metrics, `DetClock`/`DummyClockGuard` LP bridge, and exact rational completion.
+  12-phase metrics, `DetClock`/`DummyClockGuard` LP bridge, and exact rational completion.
 - **`presolve`, `symmetry`, `cuts`:** Six-phase indicator/disjunctive presolve + `Postsolve`/`Replay`,
   tolerance-free bipartite symmetry breaking, and nine exact cut families (`CutLoopController`).
 - **`branch`, `heur`, `search`, `cert`:** Hybrid branching, 49-slot `HeuristicLedger`,

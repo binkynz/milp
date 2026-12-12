@@ -7,7 +7,9 @@
 //! and bounded `PropFrame` chronological backtracking before final sweep and
 //! exact continuous completion.
 //! Each order draws at most one priced fixing pass
-//! ([`propagation::Propagation::fixing_pass_ops_for`]) from the remaining job budget.
+//! ([`propagation::Propagation::fixing_pass_ops_for`]) from the remaining job budget; after a
+//! backtrack it stops once its cost per fixed integer projects past that pass, leaving the rest
+//! to later orders.
 
 use std::sync::Arc;
 
@@ -113,6 +115,7 @@ const ORDER_CONFIGS: [OrderConfig; 5] = [
 
 struct PropFrame {
     pos: usize,
+    fixed_before: usize,
     col: problem::column::Id,
     side: domain::Side,
     val: i64,
@@ -414,6 +417,11 @@ pub(crate) fn run_lock_fixing_in_suite(
     let mut best_cand: Option<heur::PrimalCandidate> = None;
     // Priced cost of one complete fixing pass.
     let pass_cost = verify::initial_propagation_cap_sub_ticks(clock, km);
+    let mut fix_counter = FixCounter {
+        stamp: vec![0; ncols],
+        generation: 0,
+    };
+    clock.record(clock::CounterFamily::Scan, usize_ops(ncols));
     let active_orders = ORDER_CONFIGS.into_iter().filter(|cfg| {
         !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
     });
@@ -441,6 +449,8 @@ pub(crate) fn run_lock_fixing_in_suite(
         }
 
         prop.rollback_to(base_prop_mark, &base_trail);
+        // Undoing the previous order is stage work, not this order's propagation.
+        prop.record_pending_work(clock);
         let mut cur_trail = base_trail.clone();
         let guard_ops = guard_tracker.reset_and_sync(&cur_trail);
         let order_cap = order_budget_cap(order_rem, pass_cost);
@@ -450,6 +460,8 @@ pub(crate) fn run_lock_fixing_in_suite(
 
         let mut stack: Vec<PropFrame> = Vec::new();
         let mut backtracks = 0_usize;
+        let mut cur_fixed = 0_usize;
+        let mut deepest_fixed = 0_usize;
         let mut pos = 0_usize;
         let mut deepest_pos = 0_usize;
         // Deepest-state boxes are copied only when a backtrack drops below their mark.
@@ -518,7 +530,18 @@ pub(crate) fn run_lock_fixing_in_suite(
                     pos = pos.saturating_add(1);
                     continue;
                 }
-                if !prop_active || prop_spent_sub_ticks >= prop_budget_sub_ticks {
+                // The pass price covers one refuted value per column; once a chronological
+                // backtrack re-spends undone cascades, the order must still project to finish.
+                if !prop_active
+                    || prop_spent_sub_ticks >= prop_budget_sub_ticks
+                    || backtracks > 0
+                        && projected_overrun(
+                            prop_spent_sub_ticks,
+                            deepest_fixed,
+                            ranked.len(),
+                            prop_budget_sub_ticks,
+                        )
+                {
                     break;
                 }
 
@@ -540,6 +563,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                 };
 
                 let trail_mark = cur_trail.mark();
+                let trail_len = cur_trail.len();
                 let prop_mark = prop.mark();
                 let lit = trail::Literal::new(spec.id, side, val);
                 let mut step_ctx = PropStepCtx {
@@ -555,9 +579,19 @@ pub(crate) fn run_lock_fixing_in_suite(
 
                 match outcome {
                     PushOutcome::Ok => {
+                        let fixed_before = cur_fixed;
+                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
+                            &cur_trail,
+                            trail_len,
+                            &pos_of_col,
+                            &mut fix_counter,
+                            o_clk,
+                        ));
+                        deepest_fixed = deepest_fixed.max(cur_fixed);
                         if can_complement {
                             stack.push(PropFrame {
                                 pos,
+                                fixed_before,
                                 col: spec.id,
                                 side,
                                 val,
@@ -590,7 +624,17 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     clock: o_clk,
                                 };
                                 match try_push_and_propagate(&mut flip_ctx, comp_lit, None) {
-                                    PushOutcome::Ok => true,
+                                    PushOutcome::Ok => {
+                                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
+                                            &cur_trail,
+                                            trail_len,
+                                            &pos_of_col,
+                                            &mut fix_counter,
+                                            o_clk,
+                                        ));
+                                        deepest_fixed = deepest_fixed.max(cur_fixed);
+                                        true
+                                    }
                                     PushOutcome::BudgetExpired => {
                                         cur_trail.rollback_to(f_tmark);
                                         prop.rollback_to(f_pmark, &cur_trail);
@@ -625,6 +669,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                             }
                             cur_trail.rollback_to(prev.trail_mark);
                             prop.rollback_to(prev.prop_mark, &cur_trail);
+                            cur_fixed = prev.fixed_before;
                             backtracks = backtracks.saturating_add(1);
                             if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
                             {
@@ -634,6 +679,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                 complement_literal(prev.col, prev.side, prev.val)
                             {
                                 let u_tmark = cur_trail.mark();
+                                let u_len = cur_trail.len();
                                 let u_pmark = prop.mark();
                                 let mut unwind_ctx = PropStepCtx {
                                     cur_trail: &mut cur_trail,
@@ -646,6 +692,14 @@ pub(crate) fn run_lock_fixing_in_suite(
                                 };
                                 match try_push_and_propagate(&mut unwind_ctx, comp_lit, None) {
                                     PushOutcome::Ok => {
+                                        cur_fixed = cur_fixed.saturating_add(count_new_fixes(
+                                            &cur_trail,
+                                            u_len,
+                                            &pos_of_col,
+                                            &mut fix_counter,
+                                            o_clk,
+                                        ));
+                                        deepest_fixed = deepest_fixed.max(cur_fixed);
                                         pos = prev.pos;
                                         unwound = true;
                                         break;
@@ -1783,6 +1837,62 @@ impl GuardCoverTracker {
     }
 }
 
+/// Per-column stamps of the last [`count_new_fixes`] call that counted the column.
+struct FixCounter {
+    stamp: Vec<u64>,
+    generation: u64,
+}
+
+/// Counts the ranked columns fixed by trail entries from `from_len` on, charging one Scan op
+/// per entry. A column tightened there was open before, so stamps only drop duplicates.
+fn count_new_fixes(
+    cur_trail: &trail::Trail,
+    from_len: usize,
+    pos_of_col: &[usize],
+    counter: &mut FixCounter,
+    clock: &mut clock::DetClock,
+) -> usize {
+    counter.generation = counter.generation.saturating_add(1);
+    let generation = counter.generation;
+    let entries = cur_trail.entries().get(from_len..).unwrap_or(&[]);
+    let mut fixed = 0_usize;
+    for entry in entries {
+        let slot = entry.column.slot();
+        let ranked = pos_of_col.get(slot).is_some_and(|&p| p != usize::MAX);
+        let Some(mark) = counter.stamp.get_mut(slot) else {
+            continue;
+        };
+        if !ranked || *mark == generation {
+            continue;
+        }
+        if cur_trail
+            .box_of(entry.column)
+            .is_some_and(|b| b.fixed_value().is_some())
+        {
+            *mark = generation;
+            fixed = fixed.saturating_add(1);
+        }
+    }
+    clock.record(clock::CounterFamily::Scan, usize_ops(entries.len()));
+
+    fixed
+}
+
+/// Returns `true` when finishing the order at its observed cost per fixed integer cannot fit
+/// `budget`: `spent * free > budget * fixed`, with `fixed` the deepest fixed count so far.
+fn projected_overrun(spent: u64, fixed: usize, free: usize, budget: u64) -> bool {
+    u128::from(spent).saturating_mul(usize_u128(free))
+        > u128::from(budget).saturating_mul(usize_u128(fixed))
+}
+
+fn usize_ops(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+fn usize_u128(count: usize) -> u128 {
+    u128::try_from(count).unwrap_or(u128::MAX)
+}
+
 /// Work budget of one fixing order: one priced pass, capped by the remaining job budget.
 fn order_budget_cap(order_rem: Option<u64>, pass_cost: u64) -> u64 {
     order_rem.map_or(pass_cost, |rem| rem.min(pass_cost)).max(1)
@@ -2102,7 +2212,7 @@ mod tests {
     use milp_core::{clock, problem};
 
     use crate::heur::verify;
-    use crate::kernel::model;
+    use crate::kernel::{model, trail};
     use crate::policy;
 
     #[test]
@@ -2207,6 +2317,73 @@ mod tests {
         .expect("ok");
         let _ = frame.finish();
         (clk.spent_sub_ticks(), res)
+    }
+
+    #[test]
+    fn backtracked_orders_stop_once_their_fix_rate_cannot_finish() {
+        // Ladder over free counts: the stop point scales with `free / fixed`, never a cliff.
+        for free in [1_usize, 16, 1_024, 1 << 20] {
+            let free_u64 = u64::try_from(free).expect("free");
+            let budget = free_u64 << 10;
+            for fixed in [1_usize, free / 4, free / 2, free] {
+                let fixed = fixed.max(1);
+                let at_rate = u64::try_from(fixed).expect("fixed") << 10;
+                assert!(!super::projected_overrun(at_rate, fixed, free, budget));
+                assert!(super::projected_overrun(at_rate + 1, fixed, free, budget));
+            }
+            assert!(!super::projected_overrun(0, 0, free, budget));
+            assert!(super::projected_overrun(1, 0, free, budget));
+        }
+        assert!(!super::projected_overrun(
+            u64::MAX,
+            usize::MAX,
+            usize::MAX,
+            u64::MAX
+        ));
+    }
+
+    #[test]
+    fn fix_counter_counts_each_newly_fixed_ranked_column_once() {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let y = b.add_binary().expect("y");
+        let w = b.add_integer(0, 10).expect("w");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            [(x, 1_i64), (y, 1), (w, 1)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+        let mut tr = trail::Trail::from_model(&km);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        // `y` is not ranked, so fixing it is not progress.
+        let pos_of_col = vec![0, usize::MAX, 1];
+        let mut counter = super::FixCounter {
+            stamp: vec![0; 3],
+            generation: 0,
+        };
+
+        let start = tr.len();
+        let _ = tr.push_decision(trail::Literal::lower(x, 1)).expect("x");
+        let _ = tr.propagate(trail::Literal::upper(y, 0), trail::TrailReason::Decision);
+        let _ = tr.propagate(trail::Literal::lower(w, 3), trail::TrailReason::Decision);
+        assert_eq!(
+            super::count_new_fixes(&tr, start, &pos_of_col, &mut counter, &mut clk),
+            1
+        );
+
+        // Two entries fix `w`; it counts once.
+        let start = tr.len();
+        let _ = tr.propagate(trail::Literal::lower(w, 5), trail::TrailReason::Decision);
+        let _ = tr.propagate(trail::Literal::upper(w, 5), trail::TrailReason::Decision);
+        assert_eq!(
+            super::count_new_fixes(&tr, start, &pos_of_col, &mut counter, &mut clk),
+            1
+        );
+        assert!(clk.spent_sub_ticks() > 0);
     }
 
     #[test]

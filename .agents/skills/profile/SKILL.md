@@ -5,14 +5,14 @@ description: Profile LP and MILP phase shares, work-unit efficiency, and wall-ti
 
 # Profiling `milp`
 
-Separate **algorithmic efficiency** (11-phase `DetClock` work shares, nodes, pivots) from
+Separate **algorithmic efficiency** (12-phase `DetClock` work shares, nodes, pivots) from
 **implementation throughput** (nanoseconds per pivot or node).
 
-## 1. Measure 11-Phase Deterministic Shares & Counters
+## 1. Measure 12-Phase Deterministic Shares & Counters
 
 Use `milp-bench` (`bench/`) with `--phases-out` to break down `presolve`, `root_lp`, `root_cuts`,
 `root_heuristics`, `node_lp`, `strong_branching`, `tree_cuts`, `propagation_conflict`,
-`tree_heuristics`, `sub_mip`, and `restart_lex_handoff`:
+`tree_heuristics`, `sub_mip`, `restart_lex_handoff`, and `node_overhead`:
 
 ```sh
 cargo build --release -p milp-bench -p milp-cli

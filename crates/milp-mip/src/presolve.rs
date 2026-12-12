@@ -132,7 +132,6 @@ impl Presolve {
                     .max(4_194_304);
             }
             let mut frame = clock.push_frame_sub_ticks(round_budget_sub_ticks);
-            let round_start_rev = ws_revision(&ws);
             let prev_nnz = ws.total_live_nnz();
             let prev_live_cols = ws.eliminated.iter().filter(|&&e| !e).count();
             let prev_recs = ws.records.len();
@@ -157,10 +156,7 @@ impl Presolve {
             let cur_nnz = ws.total_live_nnz().max(1);
 
             // 2. Native six-phase indicator pass (gated by yield/triggers after round 0).
-            if gates
-                .indicator
-                .should_run(round_idx, ws_revision(&ws), gates.prior_round)
-            {
+            if gates.indicator.should_run(round_idx, ws_revision(&ws)) {
                 let ind_cap = presolve_pass_sub_ticks(cur_nnz, 6, effort);
                 let ind_res = {
                     let mut iframe = frame.push_frame_sub_ticks(ind_cap);
@@ -195,9 +191,7 @@ impl Presolve {
 
             // 3. Linear matrix reductions: coefficient tightening, parallel rows, and fast column reductions.
             if policy.strengthen.is_on()
-                && gates
-                    .tighten_coeff
-                    .should_run(round_idx, ws_revision(&ws), gates.prior_round)
+                && gates.tighten_coeff.should_run(round_idx, ws_revision(&ws))
             {
                 let coeff_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
                 let coeff_res = {
@@ -217,10 +211,7 @@ impl Presolve {
                     }
                 }
             }
-            if gates
-                .parallel_rows
-                .should_run(round_idx, ws_revision(&ws), gates.prior_round)
-            {
+            if gates.parallel_rows.should_run(round_idx, ws_revision(&ws)) {
                 let prow_cap = presolve_pass_sub_ticks(cur_nnz, 5, effort);
                 let prow_res = {
                     let mut rframe = frame.push_frame_sub_ticks(prow_cap);
@@ -295,10 +286,7 @@ impl Presolve {
                     }
                 };
                 if policy.strengthen.is_on() && !frame.is_expired() {
-                    if gates
-                        .probing
-                        .should_run(round_idx, ws_revision(&ws), gates.prior_round)
-                    {
+                    if gates.probing.should_run(round_idx, ws_revision(&ws)) {
                         let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
                         let mut pframe = frame.push_frame_sub_ticks(probe_cap);
                         let res = probing::run(
@@ -411,15 +399,6 @@ impl Presolve {
                 .checked_div(prev_live_cols)
                 .unwrap_or(0);
 
-            let round_progressed = removed_nnz > 0
-                || removed_cols > 0
-                || round_recs > 0
-                || ws_revision(&ws) != round_start_rev;
-            gates.prior_round = if round_progressed {
-                PriorRoundProgress::Progressed
-            } else {
-                PriorRoundProgress::None
-            };
             if removed_nnz == 0 && removed_cols == 0 && round_recs == 0 {
                 break;
             }
@@ -501,13 +480,6 @@ impl Presolve {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum PriorRoundProgress {
-    #[default]
-    None,
-    Progressed,
-}
-
 #[derive(Clone, Copy, Default)]
 struct PassGate {
     last_yielded: bool,
@@ -515,16 +487,10 @@ struct PassGate {
 }
 
 impl PassGate {
-    const fn should_run(
-        self,
-        round_idx: usize,
-        cur_rev: usize,
-        prior_round: PriorRoundProgress,
-    ) -> bool {
-        round_idx == 0
-            || (round_idx == 1 && matches!(prior_round, PriorRoundProgress::Progressed))
-            || self.last_yielded
-            || cur_rev != self.rev_after_run
+    /// A deterministic pass re-run on unchanged input repeats its last outcome, so it runs
+    /// again only after it yielded or the working model changed since it finished.
+    const fn should_run(self, round_idx: usize, cur_rev: usize) -> bool {
+        round_idx == 0 || self.last_yielded || cur_rev != self.rev_after_run
     }
 
     const fn record(&mut self, yielded: bool, rev_after_run: usize) {
@@ -535,7 +501,6 @@ impl PassGate {
 
 #[derive(Clone, Copy, Default)]
 struct RoundPassGates {
-    prior_round: PriorRoundProgress,
     indicator: PassGate,
     tighten_coeff: PassGate,
     parallel_rows: PassGate,
@@ -554,7 +519,7 @@ struct FastColCtx<'a> {
     cancel: Option<&'a clock::CancelToken>,
 }
 
-const fn ws_revision(ws: &working::Working) -> usize {
+fn ws_revision(ws: &working::Working) -> usize {
     ws.records
         .len()
         .saturating_add(ws.substitutions.len())
@@ -566,6 +531,9 @@ const fn ws_revision(ws: &working::Working) -> usize {
         .saturating_add(ws.counts.indicators_reduced)
         .saturating_add(ws.counts.cardinalities_reduced)
         .saturating_add(ws.counts.probing_fixings)
+        .saturating_add(ws.transforms.len())
+        .saturating_add(ws.dominated.len())
+        .saturating_add(ws.clique_weakened_rows.len())
 }
 
 fn run_fast_column_reductions(
@@ -577,10 +545,7 @@ fn run_fast_column_reductions(
 ) -> Result<(), record::Contradiction> {
     let pass_cap = presolve_pass_sub_ticks(ctx.nnz, 5, ctx.effort);
 
-    if gates
-        .subst_eq
-        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
-    {
+    if gates.subst_eq.should_run(ctx.round_idx, ws_revision(ws)) {
         let mut sframe = clock.push_frame_sub_ticks(pass_cap);
         let res = reduce::substitute_equalities(ws, ctx.acceptance, ctx.cancel, sframe.clock_mut());
         let _ = sframe.finish();
@@ -591,7 +556,7 @@ fn run_fast_column_reductions(
     }
     if gates
         .parallel_cols
-        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
+        .should_run(ctx.round_idx, ws_revision(ws))
     {
         let mut mframe = clock.push_frame_sub_ticks(pass_cap);
         let res = reduce::merge_parallel_cols(ws, ctx.acceptance, ctx.cancel, mframe.clock_mut());
@@ -601,10 +566,7 @@ fn run_fast_column_reductions(
     if clock::CancelToken::any_cancelled(ctx.cancel) || clock.is_frame_expired() {
         return Ok(());
     }
-    if gates
-        .dual_fix
-        .should_run(ctx.round_idx, ws_revision(ws), gates.prior_round)
-    {
+    if gates.dual_fix.should_run(ctx.round_idx, ws_revision(ws)) {
         let mut dframe = clock.push_frame_sub_ticks(pass_cap);
         let res = reduce::dual_fix(ws, problem, ctx.acceptance, ctx.cancel, dframe.clock_mut());
         let _ = dframe.finish();
@@ -622,7 +584,6 @@ fn unchanged_outcome(
     let initial_km = kernel::model::Model::from_problem(problem)
         .map_err(|_| record::PresolveError::ArithmeticOverflow)?;
     let initial_struct = kernel::structure::Structure::extract_from_model(&initial_km, clock);
-
     Ok(record::Outcome::Unchanged {
         postsolve: Box::new(postsolve::Postsolve::identity()),
         structure: Box::new(initial_struct),
@@ -1106,5 +1067,85 @@ mod tests {
             r,
             record::Record::BinaryEquivalent { .. } | record::Record::Substituted { .. }
         )));
+    }
+
+    /// Set-partitioning rows of length `len` over columns covering `degree` rows each, plus
+    /// `dups` parallel copies per column class.
+    fn set_partition_model(
+        rows: usize,
+        len: usize,
+        degree: usize,
+        dups: usize,
+    ) -> (problem::Problem, usize) {
+        let mut b = problem::builder::Builder::new();
+        let classes = rows * len / degree;
+        let mut row_terms: Vec<Vec<(problem::column::Id, i64)>> = vec![Vec::new(); rows];
+        let mut obj = Vec::new();
+        for class in 0..classes {
+            for copy in 0..=dups {
+                let col = b.add_binary().unwrap();
+                obj.push((col, i64::try_from(1 + class % 7 + copy).unwrap()));
+                for k in 0..degree {
+                    let r = (class + k * (class / rows + 1)) % rows;
+                    let terms = row_terms.get_mut(r).unwrap();
+                    if !terms.iter().any(|&(c, _)| c == col) {
+                        terms.push((col, 1));
+                    }
+                }
+            }
+        }
+        let nnz = row_terms.iter().map(Vec::len).sum();
+        for (r, terms) in row_terms.into_iter().enumerate() {
+            b.add_linear_domain(
+                terms,
+                domain::Range::Equal(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(r).unwrap(),
+                )),
+            )
+            .unwrap();
+        }
+        b.objective(obj).unwrap();
+        (b.build().unwrap(), nnz)
+    }
+
+    /// Long set-partitioning rows: presolve work per nonzero stays flat across row length,
+    /// row count, column degree and duplicate count, and repeats bit for bit.
+    #[test]
+    fn set_partition_presolve_work_per_nonzero_is_flat_across_ladder() {
+        let mut ratios = Vec::new();
+        for rows in [4_usize, 16] {
+            for len in [256_usize, 2_048] {
+                for degree in [1_usize, 3] {
+                    for dups in [0_usize, 2] {
+                        let (prob, nnz) = set_partition_model(rows, len, degree, dups);
+                        let run = || {
+                            let mut clk = clock::DetClock::new(
+                                clock::WorkerId::MAIN,
+                                clock::FamilyWeights::default(),
+                            );
+                            let out = super::Presolve::run(
+                                &prob,
+                                policy::PresolvePolicy::default(),
+                                space::Acceptance::Every,
+                                None,
+                                None,
+                                &mut clk,
+                            )
+                            .unwrap();
+                            (format!("{out:?}"), clk.spent_sub_ticks())
+                        };
+                        let (first, spent) = run();
+                        let (second, spent_again) = run();
+                        assert_eq!(first, second);
+                        assert_eq!(spent, spent_again);
+                        ratios.push((spent / u64::try_from(nnz).unwrap(), rows, len, degree, dups));
+                    }
+                }
+            }
+        }
+        let max = ratios.iter().map(|r| r.0).max().unwrap();
+        let min = ratios.iter().map(|r| r.0).min().unwrap().max(1);
+        assert!(max <= 8 * min, "work per nonzero {ratios:?}");
     }
 }

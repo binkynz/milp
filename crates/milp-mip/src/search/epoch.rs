@@ -575,7 +575,7 @@ fn select_due_tree_slot(
                 slot,
                 stage: heur::ExecutionStage::Tree,
                 gap,
-                total_node_work_sub_ticks: metrics.total_phase_sub_ticks(),
+                total_node_work_sub_ticks: metrics.search_phase_sub_ticks(),
                 cumulative_lp_work_sub_ticks: node_lp_sub.saturating_add(root_lp_sub),
                 tree_nodes_explored: metrics.nodes_processed(),
                 integer_density_per_mille: policy::PerMille::default(),

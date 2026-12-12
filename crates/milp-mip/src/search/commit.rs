@@ -209,6 +209,16 @@ pub(crate) struct CommitTargets<'a> {
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
+/// Records the worker clock work of `res` that no phase window covered as
+/// [`metrics::Phase::NodeOverhead`].
+fn record_node_overhead(global_metrics: &mut metrics::Metrics, res: &node_tasks::WorkerTaskResult) {
+    let residual = res
+        .clock_delta
+        .sub_ticks()
+        .saturating_sub(res.epoch_delta.metrics.total_phase_sub_ticks());
+    global_metrics.record_phase(metrics::Phase::NodeOverhead, residual);
+}
+
 /// Commits all worker deltas from a completed barrier epoch strictly in canonical `WorkerId` order,
 /// conserving `GlobalLowerBound`, advancing `GlobalClock`, syncing learned clauses/cuts, and
 /// stitching VIPR proof fragments (`#[cfg(feature = "vipr")]`).
@@ -245,7 +255,13 @@ pub(crate) fn commit_barrier_epoch(
     #[cfg(feature = "vipr")]
     let mut fragments = Vec::new();
 
+    #[cfg(debug_assertions)]
+    let unattributed_before = targets
+        .global_clock
+        .cumulative_sub_ticks()
+        .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
+        record_node_overhead(targets.global_metrics, &res);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
         let rens_calls = res.heur_ledger.slot(ledger::RuleFamily::Rens.slot()).calls;
@@ -403,8 +419,21 @@ pub(crate) fn commit_barrier_epoch(
         coord.clauses_rev = coord.clauses_rev.saturating_add(1);
         coord.clauses_last_writer = single_worker_id.map(|w| (w, prev_rev));
         let d = dummy_clk.take_delta();
+        targets
+            .global_metrics
+            .record_phase(metrics::Phase::NodeOverhead, d.sub_ticks());
         targets.global_clock.merge_deltas([d]);
     }
+    // Every barrier charges its clock work to some phase, so the unattributed remainder (work
+    // merged before the tree) never grows.
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+        targets
+            .global_clock
+            .cumulative_sub_ticks()
+            .checked_sub(targets.global_metrics.total_phase_sub_ticks()),
+        unattributed_before
+    );
 
     if !separated_cuts_batch.is_empty() {
         let pool_mut = Arc::make_mut(&mut coord.cut_pool);

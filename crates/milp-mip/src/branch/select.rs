@@ -20,7 +20,7 @@ const DEFAULT_PROBE_MIN_PIVOTS: u32 = 32;
 const SB_PROBE_LOOKAHEAD_MULT: usize = 4;
 const SB_HARD_WORK_MULT: u64 = 3;
 const DEPTH_HALF_LIFE: u64 = 8;
-const SHARE_ABORT_MIN_DEPTH: u32 = 2;
+const WORKER_HEADROOM_MIN_DEPTH: u32 = 2;
 const PPM_SCALE: u64 = 1_000_000;
 const MIN_SHARE_PPM: u64 = 250_000;
 const MIN_SB_SCALE_PPM: u64 = 250_000;
@@ -918,13 +918,11 @@ fn compute_sb_budget_with_context(
     let effective_lp_sub = node_lp_sub
         .saturating_add(root_lp_sub.min(node_lp_sub))
         .saturating_add(SB_WARMUP_FLOOR_SUB_TICKS);
-    let sb_within_share = sb_sub.saturating_mul(3) <= effective_lp_sub;
-    let share_abort = input.depth >= SHARE_ABORT_MIN_DEPTH && !sb_within_share;
+    // No share cliff: an SB share above target shrinks probes and work smoothly via `share_ppm`.
     let mut allow_sb = (ctx.total_eligible > 1 || (input.depth == 0 && ctx.total_eligible == 1))
         && ctx.resolve_pass < 2
         && input.policy.probe.max_pivots.get() > 0
-        && !ctx.was_in_cooldown
-        && !share_abort;
+        && !ctx.was_in_cooldown;
 
     let depth_ppm = PPM_SCALE.saturating_mul(DEPTH_HALF_LIFE)
         / DEPTH_HALF_LIFE.saturating_add(u64::from(input.depth));
@@ -960,7 +958,7 @@ fn compute_sb_budget_with_context(
         scaled_work
     };
     let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);
-    if workers > 1 && input.depth >= SHARE_ABORT_MIN_DEPTH {
+    if workers > 1 && input.depth >= WORKER_HEADROOM_MIN_DEPTH {
         let max_sb_sub = effective_lp_sub / 3;
         let per_worker_headroom = max_sb_sub.saturating_sub(sb_sub) / workers;
         work_cap = work_cap.min(per_worker_headroom.max(min_work));
@@ -1442,6 +1440,56 @@ mod tests {
     }
 
     #[test]
+    fn sb_share_scaling_is_continuous_without_abort_cliff() {
+        let pol = policy::BranchPolicy::default();
+        let cand = branch::BranchCandidate {
+            col: column::Id::new(0),
+            lp_value: 0.5,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        };
+        let cands = [cand];
+        // Node LP ladder x SB/LP ratio ladder crossing the 1/4 target and the former 1/3 cliff:
+        // SB stays enabled and work cap / probe limits are non-increasing in the SB share.
+        for node_lp_wu in [1_000_u64, 64_000, 4_000_000] {
+            for depth in [2_u32, 8, 32] {
+                let mut prev: Option<(u64, usize)> = None;
+                for sb_per_mille in [0_u64, 200, 250, 300, 333, 334, 400, 1_000, 4_000, 64_000] {
+                    let mut m = crate::kernel::metrics::Metrics::new();
+                    m.record_phase(
+                        crate::kernel::metrics::Phase::NodeLp,
+                        clock::DetClock::work_units_to_sub_ticks(node_lp_wu),
+                    );
+                    m.record_phase(
+                        crate::kernel::metrics::Phase::StrongBranching,
+                        clock::DetClock::work_units_to_sub_ticks(node_lp_wu * sb_per_mille / 1_000),
+                    );
+                    let input = branch::BranchInput {
+                        node_id: space_node::NodeId::new(0, 0),
+                        depth,
+                        policy: &pol,
+                        candidates: &cands,
+                        metrics: &m,
+                    };
+                    let b = select::compute_sb_budget(&input, 0, false, 4, 4);
+                    assert!(
+                        b.allow_sb,
+                        "lp={node_lp_wu} depth={depth} sb={sb_per_mille}"
+                    );
+                    assert!(b.work_cap >= select::MIN_SB_WORK_CAP_SUB_TICKS);
+                    assert!(b.max_probes >= 1);
+                    if let Some((w, p)) = prev {
+                        assert!(b.work_cap <= w && b.max_probes <= p);
+                    }
+                    prev = Some((b.work_cap, b.max_probes));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sb_share_gate_caps_root_lp_by_node_lp_and_scales_smoothly() {
         let mut sel = select::ReliabilitySelector::new(7);
         let pol = policy::BranchPolicy::default();
@@ -1457,8 +1505,8 @@ mod tests {
         let cands = [cand];
 
         // RootLp contribution is capped by NodeLp: with NodeLp = 0 and RootLp = 300,000 WU,
-        // effective_lp = 16,384 WU -> SB = 110,000 WU aborts SB at depth >= 2, while shallow
-        // nodes (depth < 2) keep SB active with work_cap bounded at <= 4,096 WU.
+        // effective_lp = 16,384 WU, so SB = 110,000 WU is far above its share; SB stays active at
+        // every depth with work_cap bounded at <= 4,096 WU.
         let mut m = crate::kernel::metrics::Metrics::new();
         m.record_phase(
             crate::kernel::metrics::Phase::RootLp,
@@ -1498,10 +1546,11 @@ mod tests {
             ..depth0_input
         };
         let b2 = select::compute_sb_budget(&depth2_input, 0, false, 4, 4);
-        assert!(!b2.allow_sb);
+        assert!(b2.allow_sb);
+        assert_eq!(b2.work_cap, select::MIN_SB_WORK_CAP_SUB_TICKS);
 
         // Once NodeLp grows to 400,000 WU (effective_lp = 400k + min(300k, 400k) + 16,384 = 716,384),
-        // SB share (110,000 * 3 <= 716,384) is allowed again, and reliability scaling reduces probes.
+        // SB is within its share again, and reliability scaling reduces probes.
         let mut m_with_node = m.clone();
         m_with_node.record_phase(
             crate::kernel::metrics::Phase::NodeLp,
@@ -1535,7 +1584,8 @@ mod tests {
         assert!(!pass2_within.allow_sb);
         assert!(!pass2_depth0.allow_sb);
 
-        // Huge RootLp alone (400,000 WU, NodeLp = 0) must NOT subsidize SB at depth >= 2.
+        // Huge RootLp alone (400,000 WU, NodeLp = 0) must NOT subsidize SB at depth >= 2: the
+        // work cap stays at its throttled minimum.
         let mut m_root_rich = crate::kernel::metrics::Metrics::new();
         m_root_rich.record_phase(
             crate::kernel::metrics::Phase::RootLp,
@@ -1555,7 +1605,8 @@ mod tests {
             4,
             4,
         );
-        assert!(!b_root_rich.allow_sb);
+        assert!(b_root_rich.allow_sb);
+        assert_eq!(b_root_rich.work_cap, select::MIN_SB_WORK_CAP_SUB_TICKS);
 
         // Large RootLp (64,000 vs 640,000 WU) with NodeLp = 0 must NOT inflate work_cap above 4,096 WU.
         let mut m_small = crate::kernel::metrics::Metrics::new();

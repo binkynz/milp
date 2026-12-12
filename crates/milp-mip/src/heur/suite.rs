@@ -1114,7 +1114,7 @@ impl HeurSuite {
                     slot: rule.slot(),
                     stage: req.stage,
                     gap: req.gap,
-                    total_node_work_sub_ticks: req.metrics.total_phase_sub_ticks(),
+                    total_node_work_sub_ticks: req.metrics.search_phase_sub_ticks(),
                     cumulative_lp_work_sub_ticks: req
                         .metrics
                         .phase_sub_ticks(metrics::Phase::RootLp)
@@ -3086,7 +3086,9 @@ mod tests {
             );
             let grant = suite.completion_attempt_cap_sub(&km, &m);
             let mut found = false;
+            let mut resumes = 0_u32;
             for _ in 0..8 {
+                resumes += 1;
                 let cands =
                     root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
                 assert_eq!(live_lp.primal_iterate(), Some(primal.clone()), "n={n}");
@@ -3102,11 +3104,12 @@ mod tests {
                 !suite.completion.resumable_investment(true).is_some(),
                 "n={n}"
             );
-            // The resumed attempts together cost at most twice one uncapped completion.
-            let total = suite.completion.grant_sub_ticks(1, 0);
+            // Each grant at least doubles the investment, so the resumes needed are logarithmic
+            // in the uncapped cost over the seed grant.
+            let doublings = (uncapped / grant.max(1)).max(1).ilog2();
             assert!(
-                total <= uncapped.saturating_mul(2),
-                "n={n}: {total} vs {uncapped}"
+                resumes <= doublings.saturating_add(1),
+                "n={n}: {resumes} resumes for {uncapped} over {grant}"
             );
         }
     }

@@ -123,16 +123,16 @@ impl Snapshot {
         let weights = match weights {
             Weights::Keep if reference => None,
             Weights::Keep => {
-                let mut kept: Vec<_> = partition
-                    .positions()
-                    .map(|(_, var)| var)
-                    .zip(pricing.weights().values().iter().copied())
+                // One pass in variable order reads each basic's weight at its position: O(m + n).
+                let values = pricing.weights();
+                let kept = partition
+                    .statuses()
+                    .filter_map(|(_, status)| match status {
+                        partition::Status::Basic(position) => values.get(position).ok(),
+                        partition::Status::Lower | partition::Status::Upper => None,
+                    })
                     .collect();
-                kept.sort_by_key(|&(var, _)| var);
-                Some(Carried::new(
-                    kept.into_iter().map(|(_, weight)| weight).collect(),
-                    provenance,
-                ))
+                Some(Carried::new(kept, provenance))
             }
             Weights::Drop => None,
         };
@@ -410,7 +410,11 @@ impl Packed {
 
 #[cfg(test)]
 mod tests {
-    use crate::session::basis;
+    use std::sync::Arc;
+
+    use crate::model::{fixture, generator};
+    use crate::session::{self, basis};
+    use crate::{policy, solve};
 
     #[test]
     fn statuses_round_trip_across_byte_boundaries() {
@@ -429,6 +433,51 @@ mod tests {
         let read: Vec<_> = packed.iter().collect();
         assert_eq!(read, statuses.map(Some).to_vec());
         assert_eq!(packed.get(7), None);
+    }
+
+    // The single variable-order pass carries exactly the weights a sort of the basic positions by
+    // variable would, one per row, across a ladder of model sizes.
+    #[test]
+    fn kept_weights_match_a_variable_sorted_gather_across_sizes() {
+        let mut carried = 0;
+        for (items, sources) in [(8_u32, 16_u32), (50, 100), (200, 400)] {
+            let instance = generator::Job {
+                items,
+                sources,
+                stocked_percent: 30,
+            }
+            .instance();
+            let mut engine = session::Session::new(
+                Arc::new(fixture::model(&instance)),
+                policy::SimplexPolicy::default(),
+            );
+            let _ = engine
+                .solve(solve::Request {
+                    budget: solve::Budget::new(solve::Pivots::new(100_000)),
+                    cutoff: None,
+                    bound: solve::Bound::Each,
+                })
+                .unwrap();
+
+            let snapshot = engine.basis(basis::Weights::Keep);
+            let Some(kept) = snapshot.carried_weights() else {
+                continue;
+            };
+            let values = engine.dual().pricing().weights().values();
+            let mut reference: Vec<_> = engine
+                .state()
+                .partition()
+                .positions()
+                .map(|(_, var)| var)
+                .zip(values.iter().copied())
+                .collect();
+            reference.sort_by_key(|&(var, _)| var);
+            let reference: Vec<f64> = reference.into_iter().map(|(_, w)| w).collect();
+            assert_eq!(kept, reference.as_slice(), "{items}x{sources}");
+            assert_eq!(snapshot.footprint().1, snapshot.rows(), "{items}x{sources}");
+            carried += 1;
+        }
+        assert!(carried > 0);
     }
 }
 

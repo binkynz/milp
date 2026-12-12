@@ -707,6 +707,8 @@ pub struct PhaseWork {
     pub sub_mip: u64,
     /// Search-tree restarts, delta sync, and lexicographic handoffs.
     pub restart_lex_handoff: u64,
+    /// Worker work outside every other phase (path rewinds, basis captures, clause merges).
+    pub node_overhead: u64,
     /// Deterministic work units spent inside heuristic LP solves.
     pub heur_lp_work_units: u64,
     /// Deterministic work units spent inside root and tree relaxation LP solves.
@@ -734,7 +736,7 @@ pub struct Stats {
     /// Total deterministic work units expended (`1` work unit = `1,024` sub-ticks;
     /// `1,024` work units = `1` coarse tick).
     pub work_units: u64,
-    /// Per-phase deterministic work-unit breakdown across all 11 canonical search phases.
+    /// Per-phase deterministic work-unit breakdown across all 12 canonical search phases.
     pub phases: PhaseWork,
     /// Attribution of the first verified incumbent of the solve, if any.
     pub first_incumbent: Option<IncumbentAttribution>,

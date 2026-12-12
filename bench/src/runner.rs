@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn phases_tsv_header_and_row_cover_all_eleven_phases() {
+    fn phases_tsv_header_and_row_cover_all_twelve_phases() {
         let header = runner::phases::phases_tsv_header();
         for name in runner::phases::PHASE_NAMES {
             assert!(header.contains(&format!("{name}_pct")));

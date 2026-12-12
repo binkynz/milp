@@ -1222,8 +1222,7 @@ fn handle_optimal_node(
     }
 
     let br_before = worker.runtime.clock.spent_sub_ticks();
-    let mut combined_metrics = spec.metrics.cloned().unwrap_or_default();
-    combined_metrics.merge_delta(&worker.pending.metrics);
+    let combined_metrics = branch_metrics(spec.metrics, &worker.pending.metrics);
     let mut select_rt = select::LpSelectRuntime {
         lp: &mut worker.relaxation.lp,
         trail: &mut worker.relaxation.trail,
@@ -1317,31 +1316,19 @@ fn handle_optimal_node(
         select::LpSelectOutcome::Branch(step) => {
             let parent_basis = match artifacts.pre_cut_basis.take() {
                 Some(pre_cut) => pre_cut,
-                None => {
-                    let captured = worker.relaxation.lp.capture_basis(policy::Switch::On);
-                    record_basis_capture(&captured, &mut worker.runtime.clock);
-                    captured
-                }
+                None => worker.relaxation.lp.capture_basis(policy::Switch::On),
             };
             let cand_ref = cands.iter().find(|c| c.col == step.selected_col);
             let branch_lp_value = cand_ref
                 .map(|c| c.lp_value)
                 .or_else(|| primals.get(step.selected_col.slot()).copied())
                 .filter(|v| v.is_finite());
-            // Plunge into the side whose branchings propagate more fixings, as it reaches
-            // integral leaves sooner; the pseudocost side breaks ties.
-            let inference_dir = worker
-                .policies
-                .branch_selector
-                .steering()
-                .inference_preferred_direction(step.selected_col);
-            let plunge_dir = inference_dir.unwrap_or_else(|| {
-                spawn::choose_plunge_direction_with_steering(
-                    cand_ref,
-                    worker.policies.branch_selector.table(),
-                    Some(worker.policies.branch_selector.steering()),
-                )
-            });
+            let plunge_dir = plunge_direction(
+                &worker.policies.branch_selector,
+                cand_ref,
+                step.selected_col,
+                spec.incumbent_bound,
+            );
             let [mut first, mut second] = spawn::spawn_branch_children(
                 node,
                 &step,
@@ -1378,7 +1365,6 @@ fn build_paused_step_kind(
     completion_basis: Option<basis::BasisState>,
 ) -> NodeStepKind {
     let pause_basis = worker.relaxation.lp.capture_basis(policy::Switch::On);
-    record_basis_capture(&pause_basis, &mut worker.runtime.clock);
     let mut updated = node.clone().with_basis(Some(pause_basis));
     if completion_basis.is_some() {
         updated = updated.with_completion_basis(completion_basis);
@@ -1400,19 +1386,6 @@ fn build_paused_step_kind(
         ),
         updated_node: updated,
     }
-}
-
-/// Charges one basis capture on `clock`: one Scan op per packed status (columns plus rows) and,
-/// when steepest-edge weights are carried, `w * ceil(log2 w)` Scan ops for sorting the `w`
-/// weights into variable order.
-fn record_basis_capture(captured: &basis::BasisState, clock: &mut clock::DetClock) {
-    let (statuses, weights) = captured.footprint();
-    let weights = u64::from(weights);
-    let ceil_log2 = u64::from(u64::BITS.saturating_sub(weights.saturating_sub(1).leading_zeros()));
-    clock.record(
-        clock::CounterFamily::Scan,
-        u64::from(statuses).saturating_add(weights.saturating_mul(ceil_log2)),
-    );
 }
 
 fn record_child_lp_pseudocost(node: &store::StoredNode, child_obj: f64, worker: &mut WorkerState) {
@@ -1464,6 +1437,16 @@ fn record_child_lp_pseudocost(node: &store::StoredNode, child_obj: f64, worker: 
         });
 }
 
+/// Synced metrics plus this worker's live intra-epoch delta, so the SB budget sees its own spend.
+fn branch_metrics(
+    synced: Option<&metrics::Metrics>,
+    pending: &metrics::MetricsDelta,
+) -> metrics::Metrics {
+    let mut combined = synced.cloned().unwrap_or_default();
+    combined.merge_delta(pending);
+    combined
+}
+
 fn bump_dense_inference(scores: &mut [u64], max_score: &mut u64, col: column::Id) {
     if let Some(slot) = scores.get_mut(col.slot()) {
         let next = slot.saturating_add(1);
@@ -1508,6 +1491,26 @@ fn record_trail_inference_bumps(
         }
     }
     inferred
+}
+
+/// Side a plunge descends into after branching `col`. With an incumbent it is the side whose
+/// branchings propagate more fixings, as that reaches integral leaves sooner; before one (and on
+/// ties) it is the pseudocost side, since more fixings need not lead to a feasible leaf.
+fn plunge_direction(
+    selector: &select::ReliabilitySelector,
+    cand: Option<&branch::BranchCandidate>,
+    col: column::Id,
+    incumbent_bound: Option<&number::Rational>,
+) -> branch::BranchDirection {
+    incumbent_bound
+        .and_then(|_| selector.steering().inference_preferred_direction(col))
+        .unwrap_or_else(|| {
+            spawn::choose_plunge_direction_with_steering(
+                cand,
+                selector.table(),
+                Some(selector.steering()),
+            )
+        })
 }
 
 /// Attributes `inferred` propagated fixings to `node`'s branching decision when it is the only
@@ -1603,6 +1606,51 @@ mod tests {
     use crate::cuts::pool;
     use crate::kernel::conflict;
     use crate::policy;
+
+    #[test]
+    fn plunge_side_follows_inference_only_after_an_incumbent_across_ladder() {
+        use milp_core::problem::{column, metadata};
+
+        use crate::branch::{self, select};
+
+        let inc = number::Rational::from(1_i128);
+        for n in [1_u32, 4, 16, 64] {
+            let mut sel = select::ReliabilitySelector::new(u64::from(n));
+            // Up branchings propagate fixings and down ones none, so the global history prefers
+            // up for a column without history of its own.
+            for i in 0..n {
+                sel.record_branch_inferences(
+                    column::Id::new(i),
+                    branch::BranchDirection::Up,
+                    f64::from(n) * 2.0,
+                );
+                sel.record_branch_inferences(
+                    column::Id::new(i),
+                    branch::BranchDirection::Down,
+                    0.0,
+                );
+            }
+            let col = column::Id::new(n);
+            let cand = branch::BranchCandidate {
+                col,
+                lp_value: 0.25,
+                current_bounds: domain::Bounds::new(0, 1).unwrap(),
+                conflict_score_ppm: 0,
+                inference_gain_ppm: 0,
+                priority_class: metadata::PriorityClass::new(0),
+            };
+            assert_eq!(
+                super::plunge_direction(&sel, Some(&cand), col, None),
+                branch::BranchDirection::Down,
+                "n={n}: the pseudocost side rules before an incumbent"
+            );
+            assert_eq!(
+                super::plunge_direction(&sel, Some(&cand), col, Some(&inc)),
+                branch::BranchDirection::Up,
+                "n={n}: the inference side rules after one"
+            );
+        }
+    }
 
     #[test]
     fn worker_resolves_sb_forced_fixings_to_close_root_optimum() {
@@ -1970,108 +2018,29 @@ mod tests {
 
     #[test]
     fn worker_combines_live_pending_metrics_for_sb_budget() {
-        let mut mb = builder::Builder::new();
-        let x0 = mb.add_binary().unwrap();
-        let x1 = mb.add_binary().unwrap();
-        let x2 = mb.add_binary().unwrap();
-        let x3 = mb.add_binary().unwrap();
-        mb.add_linear_domain(
-            vec![(x0, 2), (x1, 2), (x2, 2), (x3, 2)],
-            domain::Range::AtLeast(3),
-            constraint::Origin::Model(constraint::Tag::new(0)),
-        )
-        .unwrap();
-        mb.add_level(
-            objective::Sense::Minimize,
-            vec![(x0, 1), (x1, 1), (x2, 1), (x3, 1)],
-            0_i64,
-            objective::HoldRule::exact(),
-        )
-        .unwrap();
-        let prob = Arc::new(mb.build().unwrap());
-        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
-        let ctx = state::LevelContext::new(bundle, 0, None);
-        let mip = policy::MipPolicy::default();
-
-        let mut w =
-            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
-        // Saturate intra-epoch StrongBranching work inside worker.pending.metrics while spec.metrics
-        // is None: at depth >= 2, live pending SB must throttle strong branching to 0 probes.
-        w.pending.metrics.add_phase_sub_ticks(
-            crate::kernel::metrics::Phase::StrongBranching,
-            clock::DetClock::work_units_to_sub_ticks(16_384),
-        );
-        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
-        let mut cpool = pool::CutPool::with_capacity(64);
-        let nid = space_node::NodeId::new(0, 5);
-        let mut node = store::StoredNode::new(
-            nid,
-            store::NodeTreeMeta {
-                depth: 2,
-                generation: 0,
-                lineage: space_node::Lineage::root(nid),
-                parent: None,
-                last_branch_col: None,
-            },
-            store::NodeBoundMeta {
-                lower: None,
-                estimate: number::Rational::zero(),
-                parent_lp_obj: None,
-            },
-            Vec::new(),
-        );
-        let mut tables = worker::NodeStepTables {
-            clauses: Some(&mut clauses),
-            cut_pool: Some(&mut cpool),
-            cancel: None,
-        };
-        let spec = worker::NodeRunSpec {
-            ctx: &ctx,
-            global_fixings: &[],
-            incumbent_bound: None,
-            incumbent_rank: None,
-            held_limits: &[],
-            topology: worker::ExecutionTopology::SingleWorker,
-            tree_cuts_enabled: policy::Switch::Off,
-            metrics: None,
-        };
-        let mut artifacts = super::StepArtifacts::default();
-        let sb_before = w
-            .pending
-            .metrics
-            .phase_sub_ticks
-            .get(crate::kernel::metrics::Phase::StrongBranching.index())
-            .copied()
-            .unwrap_or(0);
-        let disp = super::handle_optimal_node(
-            &spec,
-            &mut node,
-            &mut w,
-            &mut tables,
-            (
-                1.5,
-                Some(number::Rational::from(1_i128)),
-                &[0.5, 0.5, 0.5, 0.0],
-                None,
-            ),
-            0,
-            &mut artifacts,
-        )
-        .unwrap();
-        assert!(matches!(disp, super::OptimalDisposition::Finished(_)));
-        let sb_after = w
-            .pending
-            .metrics
-            .phase_sub_ticks
-            .get(crate::kernel::metrics::Phase::StrongBranching.index())
-            .copied()
-            .unwrap_or(0);
-        // Zero probes executed (only negligible pseudocost scoring ticks).
-        assert!(
-            sb_after.saturating_sub(sb_before) < clock::DetClock::work_units_to_sub_ticks(64),
-            "expected SB throttled by pending metrics, spent {}",
-            sb_after.saturating_sub(sb_before)
-        );
+        // Live intra-epoch SB work must reach the SB budget whether or not synced metrics exist.
+        for synced_sb_wu in [None, Some(0_u64), Some(1_000), Some(64_000)] {
+            let synced = synced_sb_wu.map(|wu| {
+                let mut m = crate::kernel::metrics::Metrics::new();
+                m.record_phase(
+                    crate::kernel::metrics::Phase::StrongBranching,
+                    clock::DetClock::work_units_to_sub_ticks(wu),
+                );
+                m
+            });
+            let mut pending = crate::kernel::metrics::MetricsDelta::default();
+            pending.add_phase_sub_ticks(
+                crate::kernel::metrics::Phase::StrongBranching,
+                clock::DetClock::work_units_to_sub_ticks(16_384),
+            );
+            let combined = super::branch_metrics(synced.as_ref(), &pending);
+            assert_eq!(
+                combined.phase_sub_ticks(crate::kernel::metrics::Phase::StrongBranching),
+                clock::DetClock::work_units_to_sub_ticks(
+                    synced_sb_wu.unwrap_or(0).saturating_add(16_384)
+                )
+            );
+        }
     }
 
     #[test]

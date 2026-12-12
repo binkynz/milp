@@ -1768,15 +1768,11 @@ impl LpSession {
     }
 }
 
-/// Entries a basis capture touches: one per packed variable status, and for carried weights one
-/// per weight gathered plus the comparisons of sorting them into variable order.
+/// Entries a basis capture touches: one per packed variable status and one per carried weight,
+/// which the capture reads in variable order from its basic position.
 fn capture_entries(captured: &basis::BasisState) -> u64 {
     let (statuses, weights) = captured.snapshot.footprint();
-    let weights = u64::from(weights);
-    let compared = weights.saturating_mul(u64::from(u64::BITS - weights.leading_zeros()));
-    u64::from(statuses)
-        .saturating_add(weights)
-        .saturating_add(compared)
+    u64::from(statuses).saturating_add(u64::from(weights))
 }
 
 fn multiplier_to_rational(mult: bound::Multiplier) -> Option<number::Rational> {

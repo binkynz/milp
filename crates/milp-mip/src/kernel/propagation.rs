@@ -317,6 +317,14 @@ impl ObjectiveCutoffCache {
     }
 }
 
+/// A cached column box replaced at or after trail position `tag`.
+#[derive(Clone, Copy, Debug)]
+struct UndoEntry {
+    col: column::Id,
+    old_box: trail::ColBox,
+    tag: usize,
+}
+
 /// Incremental sparse `i128` activity and residual propagator.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -324,7 +332,11 @@ pub struct Propagation {
     model: Arc<model::Model>,
     boxes_cache: Vec<trail::ColBox>,
     synced_trail_len: usize,
-    undo_log: Vec<(column::Id, trail::ColBox)>,
+    /// Cached-box changes for rollback, each tagged with a trail position at or after the entry
+    /// that caused it; tags never decrease along the log.
+    undo_log: Vec<UndoEntry>,
+    /// Trail length the cache last matched with an empty log; a shrink below it sweeps.
+    log_base_len: usize,
     linear_act: Vec<RowActivity>,
     /// Upper bound on each linear row's largest current term spread (`None`: unbounded);
     /// a row whose slack is at least this bound cannot tighten any term and is not scanned.
@@ -404,6 +416,7 @@ impl Propagation {
             boxes_cache,
             synced_trail_len: 0,
             undo_log: Vec::new(),
+            log_base_len: 0,
             linear_act,
             linear_max_spreads,
             ind_act,
@@ -583,6 +596,7 @@ impl Propagation {
         self.add_pending_scan(usize_ops(ncols.saturating_add(self.queued_len())));
         self.add_pending_propagation(restore_ops);
         self.undo_log.clear();
+        self.log_base_len = trail.len();
         self.linear_queue.clear();
         self.ind_queue.clear();
         self.card_queue.clear();
@@ -608,7 +622,7 @@ impl Propagation {
     pub fn rollback_to_checkpoint(&mut self, mark: usize, synced_trail_len: usize) {
         let mut restore_ops = 0_u64;
         while self.undo_log.len() > mark {
-            let Some((col, old_box)) = self.undo_log.pop() else {
+            let Some(UndoEntry { col, old_box, .. }) = self.undo_log.pop() else {
                 break;
             };
             restore_ops =
@@ -630,50 +644,71 @@ impl Propagation {
     /// Re-synchronizes cached row activities and dirty queues after trail
     /// forward steps or rollbacks without stale residuals.
     ///
-    /// Replayed trail entries and their activity updates, and the full column comparison sweep
-    /// taken when the trail shrank, accrue to the pending work counters drained by
-    /// [`Self::record_pending_work`].
+    /// A forward step replays the new trail entries. A shrink pops the undo entries tagged at or
+    /// past the new length (every cached change the dropped entries caused) and re-applies the
+    /// trail's box on those columns only, so a backtrack costs its changes, not a column sweep;
+    /// only a shrink below the log's base compares every column.
+    /// Replayed entries, popped entries and their activity updates accrue to the pending work
+    /// counters drained by [`Self::record_pending_work`].
     pub fn sync_from_trail(&mut self, trail: &trail::Trail) {
         let target = trail.boxes();
         let new_len = trail.len();
         let mut adjust_ops = 0_u64;
         if new_len >= self.synced_trail_len {
+            // A replayed column takes its final box, so its change is tagged with the batch end.
+            let tag = new_len.saturating_sub(1);
             let mut cursor = self.synced_trail_len;
             let entries = trail.entries();
             while let Some(entry) = entries.get(cursor) {
                 adjust_ops = adjust_ops.saturating_add(1);
                 if let Some(&new_box) = target.get(entry.column.slot()) {
-                    adjust_ops =
-                        adjust_ops.saturating_add(self.apply_col_change(entry.column, new_box));
+                    adjust_ops = adjust_ops.saturating_add(self.apply_col_change(
+                        entry.column,
+                        new_box,
+                        tag,
+                    ));
                 }
                 cursor = cursor.saturating_add(1);
             }
         } else {
-            // Trail shrank due to backtrack: restore modified columns against cache.
-            let mut any_widened = false;
-            let swept = self.boxes_cache.len().min(target.len());
-            self.add_pending_scan(usize_ops(swept));
-            for slot in 0..swept {
-                let Some(&old_box) = self.boxes_cache.get(slot) else {
-                    continue;
-                };
-                let Some(&new_box) = target.get(slot) else {
-                    continue;
-                };
-                if old_box != new_box
-                    && let Some(spec) = self.model.columns().get(slot)
-                {
-                    let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
-                    let ops = if widened {
-                        any_widened = true;
-                        self.restore_col_box_without_enqueue(spec.id, new_box)
-                    } else {
-                        self.apply_col_change(spec.id, new_box)
-                    };
-                    adjust_ops = adjust_ops.saturating_add(ops);
-                }
+            let mut popped = Vec::new();
+            while let Some(&UndoEntry { col, old_box, tag }) = self.undo_log.last()
+                && tag >= new_len
+            {
+                self.undo_log.pop();
+                adjust_ops =
+                    adjust_ops.saturating_add(self.restore_col_box_without_enqueue(col, old_box));
+                popped.push(col);
             }
-            if any_widened && let Some(cache) = self.objective_cache.as_mut() {
+            let tag = new_len.saturating_sub(1);
+            if new_len < self.log_base_len {
+                // The log does not reach below its base: compare every column instead.
+                popped = self.model.columns().iter().map(|spec| spec.id).collect();
+                self.log_base_len = new_len;
+            } else {
+                popped.sort_unstable();
+                popped.dedup();
+            }
+            self.add_pending_scan(usize_ops(popped.len()));
+            for &col in &popped {
+                let (Some(&old_box), Some(&new_box)) =
+                    (self.boxes_cache.get(col.slot()), target.get(col.slot()))
+                else {
+                    continue;
+                };
+                let widened = new_box.lower < old_box.lower || new_box.upper > old_box.upper;
+                let ops = if widened {
+                    // An unlogged widening: later shrinks below here compare every column.
+                    self.log_base_len = self.log_base_len.max(new_len);
+                    self.restore_col_box_without_enqueue(col, new_box)
+                } else {
+                    self.apply_col_change(col, new_box, tag)
+                };
+                adjust_ops = adjust_ops.saturating_add(ops);
+            }
+            if !popped.is_empty()
+                && let Some(cache) = self.objective_cache.as_mut()
+            {
                 cache.last_checked = None;
                 cache.obj_dirty = true;
             }
@@ -932,9 +967,10 @@ impl Propagation {
         PropagateOutcome::Consistent { applied }
     }
 
-    /// Applies a tightened `new_box` for `col`, logging the old box for rollback, and returns the
-    /// number of activity entries touched (see [`Self::adjust_col_activities`]).
-    fn apply_col_change(&mut self, col: column::Id, new_box: trail::ColBox) -> u64 {
+    /// Applies a tightened `new_box` for `col`, logging the old box for rollback under trail
+    /// position `tag` (raised to keep tags monotone), and returns the number of activity entries
+    /// touched (see [`Self::adjust_col_activities`]).
+    fn apply_col_change(&mut self, col: column::Id, new_box: trail::ColBox, tag: usize) -> u64 {
         let slot = col.slot();
         let Some(&old_box) = self.boxes_cache.get(slot) else {
             return 0;
@@ -942,7 +978,8 @@ impl Propagation {
         if old_box == new_box {
             return 0;
         }
-        self.undo_log.push((col, old_box));
+        let tag = self.undo_log.last().map_or(tag, |last| tag.max(last.tag));
+        self.undo_log.push(UndoEntry { col, old_box, tag });
         self.adjust_col_activities(col, old_box, new_box, true)
     }
 
@@ -1079,7 +1116,8 @@ impl Propagation {
         match trail.propagate(lit, reason) {
             Ok(trail::TightenOutcome::Tightened) => {
                 if let Some(new_box) = trail.box_of(lit.column) {
-                    let ops = self.apply_col_change(lit.column, new_box);
+                    let tag = trail.len().saturating_sub(1);
+                    let ops = self.apply_col_change(lit.column, new_box, tag);
                     if ops > 0 {
                         clock.record(clock::CounterFamily::Propagation, ops);
                     }
@@ -2902,6 +2940,173 @@ mod tests {
             tightened_by_rows > 0,
             "the walks must exercise row propagation"
         );
+    }
+
+    /// Random mixed-sign integer rows over `n` columns with bounds `0..=7`.
+    fn random_rows_model(
+        n: usize,
+        nrows: usize,
+        next: &mut impl FnMut(usize) -> usize,
+    ) -> model::Model {
+        let mut b = builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_integer(0, 7).unwrap()).collect();
+        for k in 0..u32::try_from(nrows).unwrap() {
+            let len = 2 + next(12);
+            let mut members: Vec<usize> = (0..len).map(|_| next(n)).collect();
+            members.sort_unstable();
+            members.dedup();
+            let terms: Vec<(column::Id, i64)> = members
+                .iter()
+                .map(|&c| {
+                    let sign = if next(4) == 0 { -1 } else { 1 };
+                    (
+                        *cols.get(c).unwrap(),
+                        sign * (1 + i64::try_from(next(5)).unwrap()),
+                    )
+                })
+                .collect();
+            let span: i64 = terms.iter().map(|t| 7 * t.1.abs()).sum();
+            let rhs = i64::try_from(next(usize::try_from(span).unwrap())).unwrap() / 2;
+            let _ = b.add_linear_domain(
+                terms,
+                domain::Range::AtMost(rhs),
+                constraint::Origin::Model(constraint::Tag::new(k)),
+            );
+        }
+        model::Model::from_problem(&b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn incremental_backtrack_sync_matches_the_dense_sweep_on_random_walks() {
+        // Two propagators follow the same random walk of decisions, propagations, trail-only
+        // backtracks (synced through the shrink path) and checkpoint rollbacks; one is forced
+        // onto the full column sweep. Boxes, activities and queues must agree after every step,
+        // and the cache must equal the trail's boxes.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % u64::try_from(bound.max(1)).unwrap()).unwrap()
+        };
+        let level0 = objective::LevelId::new(0);
+        let st = structure::Structure::default();
+        let mut shrinks = 0_usize;
+        for n in [8_usize, 128, 2048] {
+            for _ in 0..4 {
+                let km = Arc::new(random_rows_model(n, n / 2 + 2, &mut next));
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let (mut tr_inc, mut tr_dense) =
+                    (trail::Trail::from_model(&km), trail::Trail::from_model(&km));
+                let mut inc = propagation::Propagation::new(Arc::clone(&km));
+                let mut dense = propagation::Propagation::new(Arc::clone(&km));
+                let _ = inc.propagate(&mut tr_inc, &st, level0, None, &mut clk);
+                let _ = dense.propagate(&mut tr_dense, &st, level0, None, &mut clk);
+                let mut marks: Vec<(trail::TrailMark, usize)> = Vec::new();
+                for step in 0..200 {
+                    match next(6) {
+                        0 | 1 if !marks.is_empty() => {
+                            // Trail-only backtrack, then a sync through the shrink path.
+                            let keep = next(marks.len());
+                            let (mark, _) = *marks.get(keep).unwrap();
+                            tr_inc.rollback_to(mark);
+                            tr_dense.rollback_to(mark);
+                            marks.truncate(keep);
+                            dense.log_base_len = usize::MAX;
+                            shrinks += usize::from(tr_inc.len() < inc.synced_trail_len());
+                            inc.sync_from_trail(&tr_inc);
+                            dense.sync_from_trail(&tr_dense);
+                        }
+                        2 if !marks.is_empty() => {
+                            let keep = next(marks.len());
+                            let (mark, prop_mark) = *marks.get(keep).unwrap();
+                            tr_inc.rollback_to(mark);
+                            tr_dense.rollback_to(mark);
+                            inc.rollback_to(prop_mark, &tr_inc);
+                            dense.rollback_to(prop_mark, &tr_dense);
+                            marks.truncate(keep);
+                        }
+                        _ => {
+                            let col = column::Id::new(u32::try_from(next(n)).unwrap());
+                            let Some(cbox) = tr_inc.box_of(col) else {
+                                continue;
+                            };
+                            let (lo, hi) =
+                                (cbox.lower.finite().unwrap(), cbox.upper.finite().unwrap());
+                            if lo == hi {
+                                continue;
+                            }
+                            let cut = lo
+                                + i64::try_from(next(usize::try_from(hi - lo).unwrap())).unwrap();
+                            let lit = if next(2) == 0 {
+                                trail::Literal::upper(col, cut)
+                            } else {
+                                trail::Literal::lower(col, cut + 1)
+                            };
+                            marks.push((tr_inc.mark(), inc.mark()));
+                            let _ = tr_inc.push_decision(lit);
+                            let _ = tr_dense.push_decision(lit);
+                            let a = inc.propagate(&mut tr_inc, &st, level0, None, &mut clk);
+                            let b = dense.propagate(&mut tr_dense, &st, level0, None, &mut clk);
+                            assert_eq!(
+                                matches!(a, propagation::PropagateOutcome::Consistent { .. }),
+                                matches!(b, propagation::PropagateOutcome::Consistent { .. }),
+                                "n={n} step={step}"
+                            );
+                        }
+                    }
+                    assert_eq!(tr_inc.boxes(), tr_dense.boxes(), "n={n} step={step}");
+                    assert_eq!(inc.boxes_cache, dense.boxes_cache, "n={n} step={step}");
+                    assert_eq!(inc.linear_act, dense.linear_act, "n={n} step={step}");
+                    assert_eq!(inc.linear_queue, dense.linear_queue, "n={n} step={step}");
+                    if tr_inc.len() == inc.synced_trail_len() {
+                        assert_eq!(
+                            inc.boxes_cache.as_slice(),
+                            tr_inc.boxes(),
+                            "n={n} step={step}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(shrinks > 0, "the walks must exercise the shrink path");
+    }
+
+    #[test]
+    fn backtrack_sync_costs_its_changes_not_the_column_count() {
+        // One decision on a short chain, undone by a trail-only backtrack: the shrink sync's
+        // scan work is the same whatever the number of unrelated columns.
+        let mut scans = Vec::new();
+        for n in [1_000_usize, 8_000, 64_000] {
+            let mut b = builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+            let (x, y) = (*cols.first().unwrap(), *cols.get(1).unwrap());
+            b.add_linear_domain(
+                vec![(x, 1), (y, 1)],
+                domain::Range::AtMost(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let st = structure::Structure::default();
+            let level0 = objective::LevelId::new(0);
+            let mut tr = trail::Trail::from_model(&km);
+            let mut prop = propagation::Propagation::new(Arc::clone(&km));
+            let _ = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+            let mark = tr.mark();
+            let _ = tr.push_decision(trail::Literal::lower(x, 1));
+            let _ = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+            assert_eq!(tr.box_of(y).and_then(|b| b.fixed_value()), Some(0));
+            tr.rollback_to(mark);
+            prop.pending_scan_ops = 0;
+            prop.sync_from_trail(&tr);
+            assert_eq!(prop.boxes_cache.as_slice(), tr.boxes());
+            scans.push(prop.pending_scan_ops);
+        }
+        assert!(scans.windows(2).all(|w| w.first() == w.last()), "{scans:?}");
     }
 
     #[test]

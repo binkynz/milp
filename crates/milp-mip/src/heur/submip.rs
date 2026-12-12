@@ -1102,7 +1102,11 @@ pub(crate) fn run_submip_with_extras(
         } else {
             break;
         };
-        if !is_plunged {
+        // A plunged child extends the trail the propagator was rolled back to, so replaying its
+        // entries brings the cache to the child before the branching arms mark it.
+        if is_plunged {
+            prop.sync_from_trail(&node.trail_state);
+        } else {
             prop.sync_root_boxes_idle(&node.trail_state);
         }
         nodes_visited = nodes_visited.saturating_add(1);

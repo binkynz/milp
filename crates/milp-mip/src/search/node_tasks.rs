@@ -14,7 +14,7 @@ use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool};
 use crate::heur::{self, dive, ledger, suite};
-use crate::kernel::{conflict, metrics, trail};
+use crate::kernel::{conflict, metrics, model, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
@@ -28,7 +28,101 @@ pub(crate) struct FractionalNodeSnapshot {
     pub(crate) depth: u32,
     pub(crate) primals: Vec<f64>,
     pub(crate) lower_bound: Option<number::Rational>,
-    pub(crate) local_boxes: Vec<trail::ColBox>,
+    pub(crate) local_boxes: LazyNodeBoxes,
+}
+
+/// A node's local column boxes kept as the tightenings that produce them from the model bounds:
+/// the worker trail's entries, then the global fixings, then the node deltas. Capturing costs the
+/// tightenings; the dense boxes are built only for the heuristic call that uses them.
+#[derive(Clone, Debug)]
+pub(crate) struct LazyNodeBoxes {
+    model: Arc<model::Model>,
+    trail_and_deltas: Vec<(column::Id, domain::Side, i64)>,
+    deltas_start: usize,
+    global_fixings: Arc<Vec<reduced_costs::GlobalFixing>>,
+}
+
+impl LazyNodeBoxes {
+    /// Captures `node`'s boxes on `slot`'s current trail.
+    fn capture(slot: &mut WorkerSlot, view: &EpochSharedView, node: &store::StoredNode) -> Self {
+        Self::from_parts(
+            &view.ctx.problems.kernel_model,
+            slot.state.relaxation.trail.kernel(),
+            &view.global_fixings,
+            &node.payload.deltas,
+            &mut slot.state.runtime.clock,
+        )
+    }
+
+    /// Captures the boxes of `kernel_trail` under `global_fixings` and `deltas`, one Scan op per
+    /// tightening copied.
+    fn from_parts(
+        model: &Arc<model::Model>,
+        kernel_trail: &trail::Trail,
+        global_fixings: &Arc<Vec<reduced_costs::GlobalFixing>>,
+        deltas: &[branch::trail::PendingBoundDelta],
+        clock: &mut clock::DetClock,
+    ) -> Self {
+        let entries = kernel_trail.entries();
+        let mut trail_and_deltas = Vec::with_capacity(entries.len().saturating_add(deltas.len()));
+        trail_and_deltas.extend(entries.iter().map(|e| (e.column, e.side, e.applied)));
+        let deltas_start = trail_and_deltas.len();
+        trail_and_deltas.extend(deltas.iter().map(|d| (d.column, d.side, d.value)));
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(trail_and_deltas.len()).unwrap_or(u64::MAX),
+        );
+        Self {
+            model: Arc::clone(model),
+            trail_and_deltas,
+            deltas_start,
+            global_fixings: Arc::clone(global_fixings),
+        }
+    }
+
+    /// Builds the dense boxes, one Scan op per column and per tightening applied.
+    pub(crate) fn build(&self, clock: &mut clock::DetClock) -> Vec<trail::ColBox> {
+        let mut boxes: Vec<trail::ColBox> = self
+            .model
+            .columns()
+            .iter()
+            .copied()
+            .map(trail::ColBox::from_spec)
+            .collect();
+        let (trail_part, delta_part) = self
+            .trail_and_deltas
+            .split_at(self.deltas_start.min(self.trail_and_deltas.len()));
+        let fixings = self
+            .global_fixings
+            .iter()
+            .map(|g| (g.column, g.side, g.value));
+        let ops = boxes
+            .len()
+            .saturating_add(self.trail_and_deltas.len())
+            .saturating_add(self.global_fixings.len());
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(ops).unwrap_or(u64::MAX),
+        );
+        let ordered = trail_part
+            .iter()
+            .copied()
+            .chain(fixings)
+            .chain(delta_part.iter().copied());
+        for (col, side, value) in ordered {
+            tighten_box(&mut boxes, col, side, value);
+        }
+
+        boxes
+    }
+}
+
+fn tighten_box(boxes: &mut [trail::ColBox], col: column::Id, side: domain::Side, value: i64) {
+    if let Some(cbox) = boxes.get_mut(col.slot())
+        && let trail::TightenBoxOutcome::Tightened { next, .. } = cbox.tighten(side, value)
+    {
+        *cbox = next;
+    }
 }
 
 /// Returns `true` when `(depth, lower_bound)` is strictly deeper (or strictly tighter at equal
@@ -412,7 +506,7 @@ pub(crate) fn execute_worker_assignment(
                             depth: node.tree.depth,
                             primals: primals.clone(),
                             lower_bound: node.bound.lower.clone(),
-                            local_boxes: build_node_local_boxes(slot, view, &node),
+                            local_boxes: LazyNodeBoxes::capture(slot, view, &node),
                         });
                     }
 
@@ -424,6 +518,7 @@ pub(crate) fn execute_worker_assignment(
                             LiveLpAccess::Detached
                         };
                         let local_boxes = build_node_local_boxes(slot, view, &node);
+                        record_box_build(slot, view, &node);
                         let mut out = dispatch_worker_tree_heur(
                             slot,
                             view,
@@ -497,6 +592,7 @@ pub(crate) fn execute_worker_assignment(
                 slot.heur_suite.set_lp_cost_hint_sub_ticks(fallback_lp_hint);
             }
             let snap = view.frac_snapshot.as_deref();
+            let snap_boxes = snap.map(|s| s.local_boxes.build(&mut slot.state.runtime.clock));
             let mut out = dispatch_worker_tree_heur(
                 slot,
                 view,
@@ -504,7 +600,7 @@ pub(crate) fn execute_worker_assignment(
                 TreeNodeHeurContext {
                     node_primals: snap.map(|s| s.primals.as_slice()),
                     node_lower_bound: snap.and_then(|s| s.lower_bound.as_ref()),
-                    local_boxes: snap.map(|s| s.local_boxes.as_slice()),
+                    local_boxes: snap_boxes.as_deref(),
                     live_lp: LiveLpAccess::Detached,
                 },
                 cancel,
@@ -680,24 +776,42 @@ fn build_node_local_boxes(
     view: &EpochSharedView,
     node: &store::StoredNode,
 ) -> Vec<trail::ColBox> {
-    let mut boxes = slot.state.relaxation.trail.kernel().boxes().to_vec();
-    for gf in view.global_fixings.as_slice() {
-        if let Some(cbox) = boxes.get_mut(gf.column.slot())
-            && let trail::TightenBoxOutcome::Tightened { next, .. } =
-                cbox.tighten(gf.side, gf.value)
-        {
-            *cbox = next;
-        }
+    dense_node_boxes(
+        slot.state.relaxation.trail.kernel(),
+        &view.global_fixings,
+        &node.payload.deltas,
+    )
+}
+
+fn dense_node_boxes(
+    kernel_trail: &trail::Trail,
+    global_fixings: &[reduced_costs::GlobalFixing],
+    deltas: &[branch::trail::PendingBoundDelta],
+) -> Vec<trail::ColBox> {
+    let mut boxes = kernel_trail.boxes().to_vec();
+    for gf in global_fixings {
+        tighten_box(&mut boxes, gf.column, gf.side, gf.value);
     }
-    for d in &node.payload.deltas {
-        if let Some(cbox) = boxes.get_mut(d.column.slot())
-            && let trail::TightenBoxOutcome::Tightened { next, .. } = cbox.tighten(d.side, d.value)
-        {
-            *cbox = next;
-        }
+    for d in deltas {
+        tighten_box(&mut boxes, d.column, d.side, d.value);
     }
 
     boxes
+}
+
+/// Charges [`build_node_local_boxes`]: one Scan op per column, global fixing and node delta.
+fn record_box_build(slot: &mut WorkerSlot, view: &EpochSharedView, node: &store::StoredNode) {
+    let ops = slot
+        .state
+        .relaxation
+        .trail
+        .num_cols()
+        .saturating_add(view.global_fixings.len())
+        .saturating_add(node.payload.deltas.len());
+    slot.state.runtime.clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ops).unwrap_or(u64::MAX),
+    );
 }
 
 fn resolve_tree_heur_relaxation(
@@ -1540,10 +1654,67 @@ mod tests {
 
     use milp_core::{clock, domain, problem};
 
-    use crate::branch::{reduced_costs, state, worker};
+    use crate::branch::{self, reduced_costs, state, worker};
     use crate::cuts::{cut, pool};
-    use crate::kernel::{conflict, metrics};
+    use crate::kernel::{conflict, metrics, model, structure, trail};
     use crate::policy;
+
+    // Lazily built node boxes equal the eager build across a column ladder, and capturing them
+    // costs the tightenings copied, not the column count.
+    #[test]
+    fn lazy_node_boxes_match_the_eager_build_and_capture_flat_in_columns() {
+        let mut capture_work = Vec::new();
+        for n in [8_usize, 256, 4096] {
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).map(|_| b.add_integer(0, 9).expect("x")).collect();
+            let km = Arc::new(model::Model::from_problem(&b.build().expect("p")).expect("km"));
+            let mut tr = trail::Trail::from_model(&km);
+            let pick = |k: usize| *cols.get((k * 37 + 11) % n).expect("col");
+            for k in 0..6 {
+                let lit = if k % 2 == 0 {
+                    trail::Literal::upper(pick(k), 7 - i64::try_from(k).expect("k"))
+                } else {
+                    trail::Literal::lower(pick(k), 1)
+                };
+                let _ = tr.push_decision(lit);
+            }
+            let global = structure::global_validity();
+            let fixings = Arc::new(vec![
+                reduced_costs::GlobalFixing::new(pick(7), domain::Side::Upper, 4, global),
+                reduced_costs::GlobalFixing::new(pick(0), domain::Side::Upper, 3, global),
+            ]);
+            let deltas = [
+                branch::trail::PendingBoundDelta::new(
+                    pick(8),
+                    domain::Side::Lower,
+                    2,
+                    branch::trail::BoxOrigin::Exact,
+                ),
+                branch::trail::PendingBoundDelta::new(
+                    pick(1),
+                    domain::Side::Upper,
+                    5,
+                    branch::trail::BoxOrigin::Exact,
+                ),
+            ];
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let t0 = clk.spent_sub_ticks();
+            let lazy = super::LazyNodeBoxes::from_parts(&km, &tr, &fixings, &deltas, &mut clk);
+            capture_work.push(clk.spent_sub_ticks() - t0);
+            let eager = super::dense_node_boxes(&tr, &fixings, &deltas);
+            assert_ne!(
+                eager.as_slice(),
+                trail::Trail::from_model(&km).boxes(),
+                "n={n}"
+            );
+            assert_eq!(lazy.build(&mut clk), eager, "n={n}");
+        }
+        assert!(
+            capture_work.windows(2).all(|w| w.first() == w.last()),
+            "{capture_work:?}"
+        );
+    }
 
     #[test]
     fn worker_cut_sync_detects_pool_eviction_and_generation_reuse_cleanly() {
