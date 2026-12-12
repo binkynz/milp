@@ -638,10 +638,9 @@ struct StdHead {
 #[cfg(test)]
 mod tests {
     use milp_core::clock;
+    use milp_core::problem;
     use milp_core::space::node as space_node;
     use milp_exact::number;
-
-    use milp_core::problem;
 
     use crate::branch::store;
     use crate::heur;

@@ -6,6 +6,9 @@
 //! implications, and contracts forced/equivalent binaries via Tarjan's strongly
 //! connected components while retaining partial discoveries under work limits.
 //!
+//! A knapsack row's conflict graph is a threshold graph, so its star cliques are also kept as one
+//! family record; covering-clique lookups for GUB links answer from it positionally.
+//!
 //! # References
 //!
 //! - Robert Tarjan (1972). Depth-first search and linear graph algorithms.
@@ -13,6 +16,8 @@
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, and Dieter
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
+//! - Vašek Chvátal and Peter L. Hammer (1977). Aggregation of inequalities in integer
+//!   programming. Annals of Discrete Mathematics 1:145-162.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +34,7 @@ struct RawClique {
     orig_id: Option<problem::constraint::Id>,
     linear_row_idx: Option<usize>,
     pure_at_most_one: bool,
+    family: Option<FamilyTag>,
 }
 
 /// Extracted root structural tables plus binary equivalence collapse result.
@@ -41,6 +47,8 @@ pub struct CliqueAnalysis {
     pub implications: kernel::structure::ImplicationTable,
     /// Whether any column fixings or binary equivalences occurred in `Working`.
     pub modified: bool,
+    /// Covering-clique index over `cliques`.
+    pub(crate) cover: CoverIndex,
 }
 
 /// Runs clique/GUB detection, binary implication closure, Tarjan SCC equivalence
@@ -55,9 +63,10 @@ pub fn run(
     let mut gubs = kernel::structure::GubTable::new();
     let mut implications = kernel::structure::ImplicationTable::new();
     let mut raw_cliques: Vec<RawClique> = Vec::new();
+    let mut cover = CoverIndex::default();
     let root_val = kernel::structure::global_validity();
 
-    extract_linear_cliques(ws, &mut raw_cliques, cancel, clock);
+    extract_linear_cliques(ws, &mut raw_cliques, &mut cover, cancel, clock);
     extract_cardinality_cliques(ws, &mut raw_cliques, cancel, clock);
 
     // Subsumption filter: keep maximal packing/partitioning cliques deterministically,
@@ -124,6 +133,7 @@ pub fn run(
             validity: root_val,
         };
         let clique_idx = cliques.insert(rec);
+        cover.register(clique_idx, &cand.members, cand.family);
         for &m in &cand.members {
             lit_to_kept
                 .entry(literal_node_id(m))
@@ -143,6 +153,8 @@ pub fn run(
         kept_cliques.push((cand.members, cand.sense, cand.orig_id));
         ws.counts.cliques_extracted = ws.counts.cliques_extracted.saturating_add(1);
     }
+
+    cover.seal(clock);
 
     // Build directed binary implication graph (`lit -> target`) with an O(|C|) prefix/suffix
     // gadget for cliques of size >= 3, avoiding O(|C|^2) pairwise edge expansion.
@@ -367,6 +379,7 @@ pub fn run(
         gubs,
         implications,
         modified,
+        cover,
     })
 }
 
@@ -384,6 +397,7 @@ pub fn link_gubs(
     extract_gub_links(
         ws,
         &analysis.cliques,
+        &analysis.cover,
         &mut analysis.gubs,
         kernel::structure::global_validity(),
         cancel,
@@ -399,6 +413,7 @@ pub fn link_gubs(
 fn extract_gub_links(
     ws: &working::Working,
     cliques: &kernel::structure::CliqueTable,
+    index: &CoverIndex,
     gubs: &mut kernel::structure::GubTable,
     validity: milp_core::space::validity::Validity,
     cancel: Option<&clock::CancelToken>,
@@ -462,10 +477,14 @@ fn extract_gub_links(
             continue;
         }
 
+        let search = CoverSearch {
+            row_id,
+            cliques,
+            index,
+        };
         if let &[(target_slot, _)] = non_bin.as_slice() {
             if bin_terms.len() >= 2
-                && let Some(c_idx) =
-                    find_covering_clique_slot(row_id, target_slot, &bin_terms, cliques, clock)
+                && let Some(c_idx) = search.covering_clique(target_slot, &bin_terms, clock)
             {
                 let target = problem::column::Id::new(target_slot);
                 if seen_gubs.insert((target, c_idx)) {
@@ -483,7 +502,7 @@ fn extract_gub_links(
             if !is_weighted_or_eq {
                 continue;
             }
-            let best = find_leave_one_out_cover(row_id, &bin_terms, cliques, cancel, clock);
+            let best = search.leave_one_out_cover(&bin_terms, cancel, clock);
             if let Some((t_slot, c_idx)) = best {
                 let target = problem::column::Id::new(t_slot);
                 if seen_gubs.insert((target, c_idx)) {
@@ -499,119 +518,294 @@ fn extract_gub_links(
     }
 }
 
-/// Smallest-index best clique containing every term of `bin_terms` but not `target_slot`.
-fn find_covering_clique_slot(
+/// Covering-clique queries of one row against a clique table and its [`CoverIndex`].
+#[derive(Clone, Copy)]
+struct CoverSearch<'a> {
     row_id: problem::constraint::Id,
-    target_slot: u32,
-    bin_terms: &[(u32, i64)],
-    cliques: &kernel::structure::CliqueTable,
-    clock: &mut clock::DetClock,
-) -> Option<usize> {
-    if bin_terms.len() < 2 {
-        return None;
-    }
-    let slots: Vec<u32> = bin_terms.iter().map(|&(slot, _)| slot).collect();
-    let mut best: Option<(CoverKey, usize)> = None;
-    for c_idx in common_cliques(&slots, cliques, clock) {
-        let Some(rec) = cliques.records().get(c_idx) else {
-            continue;
-        };
-        if rec.support == Some(row_id)
-            || member_position(rec, target_slot).is_some()
-            || clique_cover_gap(rec, bin_terms, 0, clock) != Some(None)
-        {
-            continue;
-        }
-        let key = cover_key(rec, bin_terms.len(), 0);
-        if best.is_none_or(|(b, b_idx)| key > b || (key == b && c_idx < b_idx)) {
-            best = Some((key, c_idx));
-        }
-    }
-
-    best.map(|(_, c_idx)| c_idx)
+    cliques: &'a kernel::structure::CliqueTable,
+    index: &'a CoverIndex,
 }
 
-/// Best `(target, clique)` where the clique covers every term of `bin_terms` except `target`.
-///
-/// A cover of any target but the rarest term holds that term, so its cliques are probed for a
-/// single miss; covers of the rarest term are the cliques common to every other term.
-fn find_leave_one_out_cover(
-    row_id: problem::constraint::Id,
-    bin_terms: &[(u32, i64)],
-    cliques: &kernel::structure::CliqueTable,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Option<(u32, usize)> {
-    clock.record(
-        clock::CounterFamily::Detection,
-        u64::try_from(bin_terms.len().div_ceil(8))
-            .unwrap_or(u64::MAX)
-            .max(1),
-    );
-    let mut rarest: Option<(usize, usize)> = None;
-    let mut empty = 0_usize;
-    for (pos, &(slot, _)) in bin_terms.iter().enumerate() {
-        let cnt = cliques.cliques_of(problem::column::Id::new(slot)).len();
-        empty = empty.saturating_add(usize::from(cnt == 0));
-        if rarest.is_none_or(|(_, best)| cnt < best) {
-            rarest = Some((pos, cnt));
-        }
-    }
-    let (r_pos, r_cnt) = rarest?;
-    let &(r_slot, r_coeff) = bin_terms.get(r_pos)?;
-    // A cover misses one term, so a clique-free term must be the target.
-    if empty > usize::from(r_cnt == 0) {
-        return None;
-    }
-    let min_len = bin_terms.len().saturating_sub(1);
-    let mut best: Option<(CoverKey, usize, u32)> = None;
-    let mut offer = |key: CoverKey, c_idx: usize, t_slot: u32| {
-        if best.is_none_or(|(b, b_idx, b_slot)| {
+/// Running best `(key, clique, target)`, ties going to the lower clique then target index.
+#[derive(Default)]
+struct CoverBest(Option<(CoverKey, usize, u32)>);
+
+impl CoverBest {
+    fn offer(&mut self, key: CoverKey, c_idx: usize, t_slot: u32) {
+        if self.0.is_none_or(|(b, b_idx, b_slot)| {
             key > b || (key == b && (c_idx, t_slot) < (b_idx, b_slot))
         }) {
-            best = Some((key, c_idx, t_slot));
+            self.0 = Some((key, c_idx, t_slot));
         }
-    };
+    }
+}
 
-    for &c_idx in cliques.cliques_of(problem::column::Id::new(r_slot)) {
-        if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+impl<'a> CoverSearch<'a> {
+    /// Smallest-index best clique containing every term of `bin_terms` but not `target_slot`.
+    fn covering_clique(
+        self,
+        target_slot: u32,
+        bin_terms: &[(u32, i64)],
+        clock: &mut clock::DetClock,
+    ) -> Option<usize> {
+        if bin_terms.len() < 2 {
             return None;
         }
-        let Some(rec) = cliques.records().get(c_idx) else {
-            continue;
-        };
-        if rec.support == Some(row_id) || rec.members.len() < min_len {
-            continue;
+        let mut best = CoverBest::default();
+        let lists: Vec<&[usize]> = bin_terms
+            .iter()
+            .map(|&(slot, _)| self.index.plain_of(slot))
+            .collect();
+        for c_idx in common_cliques(lists, clock) {
+            let Some(rec) = self.cliques.records().get(c_idx) else {
+                continue;
+            };
+            if rec.support == Some(self.row_id)
+                || member_position(rec, target_slot).is_some()
+                || clique_cover_gap(rec, bin_terms, 0, clock) != Some(None)
+            {
+                continue;
+            }
+            best.offer(cover_key(rec, bin_terms.len(), 0), c_idx, target_slot);
         }
-        if let Some(Some(pos)) = clique_cover_gap(rec, bin_terms, 1, clock)
-            && let Some(&(t_slot, a_x)) = bin_terms.get(pos)
+
+        // A cover holds at most one light term, so the family is heavy in one of any two.
+        let mut meter = OpMeter::default();
+        let slots = bin_terms.iter().map(|&(slot, _)| slot);
+        let candidates = self
+            .index
+            .heavy_candidates(slots, 2, bin_terms.len(), &mut meter);
+        let mut positions: Vec<Option<usize>> = Vec::with_capacity(bin_terms.len());
+        for fid in candidates {
+            meter.flush(clock);
+            let Some(fam) = self.probe(fid, bin_terms, 0, &mut positions, &mut meter) else {
+                continue;
+            };
+            let mut shape = FamilyShape::default();
+            for &at in positions.iter().flatten() {
+                shape.add(at, fam.cutoff);
+            }
+            let (exclude, cost) = self.index.position(target_slot, fid);
+            meter.add(cost.saturating_add(fam.star_probes()));
+            if let Some((_, c_idx)) = fam.cover(shape, exclude)
+                && let Some(rec) = self.cliques.records().get(c_idx)
+            {
+                best.offer(cover_key(rec, bin_terms.len(), 0), c_idx, target_slot);
+            }
+        }
+        meter.finish(clock);
+
+        best.0.map(|(_, c_idx, _)| c_idx)
+    }
+
+    /// Best `(target, clique)` where the clique covers every term of `bin_terms` except `target`.
+    ///
+    /// Outside the star families, a cover of any target but the rarest term holds that term, so
+    /// its cliques are probed for a single miss; covers of the rarest term are the cliques common
+    /// to every other term. A covering family is heavy in one of the three terms with the fewest
+    /// heavy families and answers each target positionally.
+    fn leave_one_out_cover(
+        self,
+        bin_terms: &[(u32, i64)],
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> Option<(u32, usize)> {
+        record_ops(clock, bin_terms.len());
+        let mut best = CoverBest::default();
+        if !self.plain_leave_one_out(bin_terms, &mut best, cancel, clock)
+            || !self.family_leave_one_out(bin_terms, &mut best, cancel, clock)
         {
-            offer(cover_key(rec, min_len, a_x.unsigned_abs()), c_idx, t_slot);
+            return None;
+        }
+        best.0.map(|(_, c_idx, t_slot)| (t_slot, c_idx))
+    }
+
+    /// Plain-clique part of [`Self::leave_one_out_cover`]; `false` when stopped early.
+    fn plain_leave_one_out(
+        self,
+        bin_terms: &[(u32, i64)],
+        best: &mut CoverBest,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let mut rarest: Option<(usize, usize)> = None;
+        let mut empty = 0_usize;
+        for (pos, &(slot, _)) in bin_terms.iter().enumerate() {
+            let cnt = self.index.plain_of(slot).len();
+            empty = empty.saturating_add(usize::from(cnt == 0));
+            if rarest.is_none_or(|(_, best)| cnt < best) {
+                rarest = Some((pos, cnt));
+            }
+        }
+        let Some((r_pos, r_cnt)) = rarest else {
+            return true;
+        };
+        let Some(&(r_slot, r_coeff)) = bin_terms.get(r_pos) else {
+            return true;
+        };
+        // A cover misses one term, so a clique-free term must be the target.
+        if empty > usize::from(r_cnt == 0) {
+            return true;
+        }
+        let min_len = bin_terms.len().saturating_sub(1);
+        for &c_idx in self.index.plain_of(r_slot) {
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return false;
+            }
+            let Some(rec) = self.cliques.records().get(c_idx) else {
+                continue;
+            };
+            if rec.support == Some(self.row_id) || rec.members.len() < min_len {
+                continue;
+            }
+            if let Some(Some(pos)) = clique_cover_gap(rec, bin_terms, 1, clock)
+                && let Some(&(t_slot, a_x)) = bin_terms.get(pos)
+            {
+                best.offer(cover_key(rec, min_len, a_x.unsigned_abs()), c_idx, t_slot);
+            }
+        }
+
+        let lists: Vec<&[usize]> = bin_terms
+            .iter()
+            .filter(|&&(slot, _)| slot != r_slot)
+            .map(|&(slot, _)| self.index.plain_of(slot))
+            .collect();
+        for c_idx in common_cliques(lists, clock) {
+            let Some(rec) = self.cliques.records().get(c_idx) else {
+                continue;
+            };
+            if rec.support == Some(self.row_id)
+                || clique_cover_gap(rec, bin_terms, 1, clock) != Some(Some(r_pos))
+            {
+                continue;
+            }
+            best.offer(
+                cover_key(rec, min_len, r_coeff.unsigned_abs()),
+                c_idx,
+                r_slot,
+            );
+        }
+        true
+    }
+
+    /// Star-family part of [`Self::leave_one_out_cover`]; `false` when stopped early.
+    fn family_leave_one_out(
+        self,
+        bin_terms: &[(u32, i64)],
+        best: &mut CoverBest,
+        cancel: Option<&clock::CancelToken>,
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let min_len = bin_terms.len().saturating_sub(1);
+        // A cover misses one term and holds at most one light one, so the family is heavy in
+        // one of any three terms.
+        let mut meter = OpMeter::default();
+        let slots = bin_terms.iter().map(|&(slot, _)| slot);
+        let candidates = self.index.heavy_candidates(slots, 3, min_len, &mut meter);
+        let mut positions: Vec<Option<usize>> = Vec::with_capacity(bin_terms.len());
+        for fid in candidates {
+            meter.flush(clock);
+            if clock::CancelToken::any_cancelled(cancel) || clock.is_frame_expired() {
+                return false;
+            }
+            let Some(fam) = self.probe(fid, bin_terms, 1, &mut positions, &mut meter) else {
+                continue;
+            };
+            let mut shape = FamilyShape::default();
+            for &at in positions.iter().flatten() {
+                shape.add(at, fam.cutoff);
+            }
+            let mut offer = |t_pos: usize, cover: Option<(usize, usize)>| {
+                if let Some((_, c_idx)) = cover
+                    && let Some(rec) = self.cliques.records().get(c_idx)
+                    && let Some(&(t_slot, a_t)) = bin_terms.get(t_pos)
+                {
+                    best.offer(cover_key(rec, min_len, a_t.unsigned_abs()), c_idx, t_slot);
+                }
+            };
+            if let Some(t_pos) = positions.iter().position(Option::is_none) {
+                meter.add(fam.star_probes());
+                offer(t_pos, fam.cover(shape, None));
+            } else if shape.tails <= 2 {
+                meter.add(positions.len().saturating_mul(fam.star_probes()));
+                for (t_pos, &at) in positions.iter().enumerate() {
+                    if let Some(at) = at {
+                        offer(t_pos, fam.cover(shape.without(at, fam.cutoff), Some(at)));
+                    }
+                }
+            }
+        }
+        meter.finish(clock);
+        true
+    }
+
+    /// Positions of `bin_terms` in family `fid`, unless the family is supported by this row or
+    /// misses more than `max_missing` terms.
+    fn probe(
+        self,
+        fid: u32,
+        bin_terms: &[(u32, i64)],
+        max_missing: usize,
+        positions: &mut Vec<Option<usize>>,
+        meter: &mut OpMeter,
+    ) -> Option<&'a StarFamily> {
+        meter.add(1);
+        let fam = self.index.families.get(usize::try_from(fid).ok()?)?;
+        if fam.support == Some(self.row_id) {
+            return None;
+        }
+        positions.clear();
+        let mut misses = 0_usize;
+        for &(slot, _) in bin_terms {
+            let (at, cost) = self.index.position(slot, fid);
+            meter.add(cost);
+            if at.is_none() {
+                misses = misses.saturating_add(1);
+                if misses > max_missing {
+                    return None;
+                }
+            }
+            positions.push(at);
+        }
+        Some(fam)
+    }
+}
+
+/// Elementary operations charged to detection work in whole units of eight, carrying the
+/// remainder so that many small steps are not each rounded up.
+#[derive(Default)]
+struct OpMeter(usize);
+
+impl OpMeter {
+    fn add(&mut self, ops: usize) {
+        self.0 = self.0.saturating_add(ops);
+    }
+
+    fn flush(&mut self, clock: &mut clock::DetClock) {
+        let units = self.0 / 8;
+        if units > 0 {
+            clock.record(
+                clock::CounterFamily::Detection,
+                u64::try_from(units).unwrap_or(u64::MAX),
+            );
+            self.0 %= 8;
         }
     }
 
-    let others: Vec<u32> = bin_terms
-        .iter()
-        .filter(|&&(slot, _)| slot != r_slot)
-        .map(|&(slot, _)| slot)
-        .collect();
-    for c_idx in common_cliques(&others, cliques, clock) {
-        let Some(rec) = cliques.records().get(c_idx) else {
-            continue;
-        };
-        if rec.support == Some(row_id)
-            || clique_cover_gap(rec, bin_terms, 1, clock) != Some(Some(r_pos))
-        {
-            continue;
+    /// Charges the remainder, rounded up.
+    fn finish(self, clock: &mut clock::DetClock) {
+        if self.0 > 0 {
+            record_ops(clock, self.0);
         }
-        offer(
-            cover_key(rec, min_len, r_coeff.unsigned_abs()),
-            c_idx,
-            r_slot,
-        );
     }
+}
 
-    best.map(|(_, c_idx, t_slot)| (t_slot, c_idx))
+/// Charges `ops` elementary operations to detection work, at the rate of a row scan.
+fn record_ops(clock: &mut clock::DetClock, ops: usize) {
+    clock.record(
+        clock::CounterFamily::Detection,
+        u64::try_from(ops.div_ceil(8)).unwrap_or(u64::MAX).max(1),
+    );
 }
 
 /// Cover preference: exactly-one, exact size, fewer members, row-backed, then target weight.
@@ -627,29 +821,11 @@ fn cover_key(rec: &kernel::structure::CliqueRecord, covered: usize, weight: u64)
     )
 }
 
-/// Cliques holding every column of `slots`: the sorted incidence lists are intersected from the
+/// Cliques common to every sorted incidence list of `lists`: the lists are intersected from the
 /// shortest, each step charging the cheaper of a merge and a binary search per survivor.
-fn common_cliques(
-    slots: &[u32],
-    cliques: &kernel::structure::CliqueTable,
-    clock: &mut clock::DetClock,
-) -> Vec<usize> {
-    let mut lists: Vec<&[usize]> = slots
-        .iter()
-        .map(|&slot| cliques.cliques_of(problem::column::Id::new(slot)))
-        .collect();
+fn common_cliques(mut lists: Vec<&[usize]>, clock: &mut clock::DetClock) -> Vec<usize> {
     lists.sort_by_key(|list| list.len());
-    clock.record(
-        clock::CounterFamily::Detection,
-        u64::try_from(
-            lists
-                .len()
-                .saturating_mul(ceil_log2(lists.len()))
-                .div_ceil(8),
-        )
-        .unwrap_or(u64::MAX)
-        .max(1),
-    );
+    record_ops(clock, lists.len().saturating_mul(ceil_log2(lists.len())));
     let mut iter = lists.into_iter();
     let Some(first) = iter.next() else {
         return Vec::new();
@@ -661,12 +837,7 @@ fn common_cliques(
         }
         let search = common.len().saturating_mul(ceil_log2(list.len()));
         let merge = common.len().saturating_add(list.len());
-        clock.record(
-            clock::CounterFamily::Detection,
-            u64::try_from(search.min(merge).div_ceil(8))
-                .unwrap_or(u64::MAX)
-                .max(1),
-        );
+        record_ops(clock, search.min(merge));
         if search < merge {
             common.retain(|c| list.binary_search(c).is_ok());
         } else {
@@ -690,6 +861,420 @@ fn member_position(rec: &kernel::structure::CliqueRecord, slot: u32) -> Option<u
     rec.members
         .binary_search_by_key(&slot, |m| m.column.get())
         .ok()
+}
+
+/// Kept clique of a knapsack row's star family.
+#[derive(Clone, Copy)]
+enum FamilyMember {
+    /// The pairwise conflicting heaviest items.
+    Primary,
+    /// The star of tail offset `j`.
+    Star(usize),
+}
+
+/// Family owning a raw clique.
+#[derive(Clone, Copy)]
+struct FamilyTag {
+    family: u32,
+    member: FamilyMember,
+}
+
+/// Conflict structure of one knapsack row, a threshold graph.
+///
+/// Items are sorted by weight: items `0..=cutoff` pairwise conflict (the primary clique) and
+/// tail item `cutoff + 1 + j` conflicts with items `0..=reach[j]` (its star). `reach` is
+/// non-increasing, so a cover query is a binary search rather than a scan of every star.
+struct StarFamily {
+    support: Option<problem::constraint::Id>,
+    cutoff: usize,
+    reach: Vec<usize>,
+    /// Kept clique index of the primary clique and of each star.
+    primary: Option<usize>,
+    stars: Vec<Option<usize>>,
+    runs: Vec<StarRun>,
+}
+
+/// Maximal tail range ending at `end` with one reach (one star size), its second-lowest kept
+/// clique, and the best kept star `(run, clique)` of this and earlier runs.
+#[derive(Clone, Copy)]
+struct StarRun {
+    end: usize,
+    size: usize,
+    second: Option<usize>,
+    upto: Option<(usize, usize)>,
+}
+
+/// Positions of a term set inside one family: the heaviest two at most `cutoff`, and the tail.
+#[derive(Clone, Copy, Default)]
+struct FamilyShape {
+    top: Option<usize>,
+    next: Option<usize>,
+    tails: usize,
+    tail: Option<usize>,
+    other_tail: Option<usize>,
+}
+
+impl FamilyShape {
+    fn add(&mut self, pos: usize, cutoff: usize) {
+        if pos > cutoff {
+            self.tails = self.tails.saturating_add(1);
+            self.other_tail = self.tail;
+            self.tail = Some(pos);
+        } else if self.top.is_none_or(|t| pos > t) {
+            self.next = self.top;
+            self.top = Some(pos);
+        } else if self.next.is_none_or(|n| pos > n) {
+            self.next = Some(pos);
+        }
+    }
+
+    /// The shape without the term at `pos` (valid for one removal).
+    fn without(self, pos: usize, cutoff: usize) -> Self {
+        let mut out = self;
+        if pos > cutoff {
+            out.tails = out.tails.saturating_sub(1);
+            if out.tail == Some(pos) {
+                out.tail = out.other_tail;
+            }
+            out.other_tail = None;
+        } else if out.top == Some(pos) {
+            out.top = out.next;
+            out.next = None;
+        } else if out.next == Some(pos) {
+            out.next = None;
+        }
+        out
+    }
+}
+
+impl StarFamily {
+    /// Binary-search probes of one cover query.
+    fn star_probes(&self) -> usize {
+        2_usize.saturating_mul(ceil_log2(self.reach.len()))
+    }
+
+    /// Tail offsets whose star holds every item up to `pos`: a prefix of the tail.
+    fn reach_end(&self, pos: usize) -> usize {
+        self.reach.partition_point(|&r| r >= pos)
+    }
+
+    /// Runs ending at or before tail offset `end`.
+    fn runs_before(&self, end: usize) -> usize {
+        self.runs.partition_point(|run| run.end <= end)
+    }
+
+    /// Best kept star `(size, clique)` over the run-aligned tail range `start..end`. Star size
+    /// strictly falls from run to run, so the best of `..end` is it if it lies in the range.
+    fn best_in(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let (first, last) = (self.runs_before(start), self.runs_before(end));
+        let (run, c_idx) = self.runs.get(last.checked_sub(1)?)?.upto?;
+        (run >= first).then(|| Some((self.runs.get(run)?.size, c_idx)))?
+    }
+
+    /// Best kept star over tail offsets `..end` other than `skip`.
+    fn best_without(&self, end: usize, skip: usize) -> Option<(usize, usize)> {
+        let best = self.best_in(0, end)?;
+        let skipped = self.stars.get(skip).copied().flatten();
+        if skip >= end || skipped != Some(best.1) {
+            return Some(best);
+        }
+        let run = self.runs.partition_point(|r| r.end <= skip);
+        let here = self.runs.get(run)?;
+        if let Some(c_idx) = here.second {
+            return Some((here.size, c_idx));
+        }
+        let (prev, c_idx) = self.runs.get(run.checked_sub(1)?)?.upto?;
+        Some((self.runs.get(prev)?.size, c_idx))
+    }
+
+    /// Smallest, then lowest-index, kept clique `(size, clique)` holding every position of
+    /// `shape` and not position `exclude`.
+    fn cover(&self, shape: FamilyShape, exclude: Option<usize>) -> Option<(usize, usize)> {
+        let cutoff = self.cutoff;
+        match (shape.tails, shape.tail) {
+            (0, _) => {
+                let top = shape.top?;
+                let end = self.reach_end(top);
+                let star = match exclude {
+                    // Stars avoiding a heavy item `q` reach below it.
+                    Some(q) if q <= cutoff => self.best_in(self.reach_end(q), end),
+                    Some(q) => self.best_without(end, q.saturating_sub(cutoff).saturating_sub(1)),
+                    None => self.best_in(0, end),
+                };
+                let primary = self
+                    .primary
+                    .filter(|_| exclude.is_none_or(|q| q > cutoff))
+                    .map(|c_idx| (cutoff.saturating_add(1), c_idx));
+                match (primary, star) {
+                    (Some(p), Some(s)) => Some(p.min(s)),
+                    (p, s) => p.or(s),
+                }
+            }
+            // Tail items never conflict with each other, so only the one tail item's star can.
+            (1, Some(t)) => {
+                let j = t.checked_sub(cutoff)?.checked_sub(1)?;
+                let reach = *self.reach.get(j)?;
+                if shape.top.is_some_and(|p| p > reach)
+                    || exclude.is_some_and(|q| q <= reach || q == t)
+                {
+                    return None;
+                }
+                Some((
+                    reach.saturating_add(2),
+                    self.stars.get(j).copied().flatten()?,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Covering-clique index over a [`kernel::structure::CliqueTable`].
+///
+/// Knapsack star cliques number one per tail item and share their heavy prefix, so a column
+/// can sit in thousands of them. They are kept as one [`StarFamily`] per row, indexed per
+/// column by `(family, position)`; every other kept clique stays in a per-column list. A cover
+/// lookup then costs the families of its terms times a binary search, not the stars.
+#[derive(Default)]
+pub(crate) struct CoverIndex {
+    families: Vec<StarFamily>,
+    /// `(family, position)` per column slot, sorted by family.
+    family_of_col: Vec<Vec<(u32, u32)>>,
+    /// `(largest clique, family)` for the families in which the column is heavy (twice its
+    /// weight exceeds the capacity), per column slot, by descending size then family. Light
+    /// items never conflict with each other, so a cover holds at most one light term.
+    heavy_of_col: Vec<Vec<(Reverse<usize>, u32)>>,
+    /// Kept cliques outside every family per column slot, ascending.
+    plain_of_col: Vec<Vec<usize>>,
+}
+
+impl CoverIndex {
+    /// Indexes every clique of `cliques` as plain.
+    #[cfg(test)]
+    fn plain(cliques: &kernel::structure::CliqueTable) -> Self {
+        let mut out = Self::default();
+        for (c_idx, rec) in cliques.records().iter().enumerate() {
+            out.register(c_idx, &rec.members, None);
+        }
+        out
+    }
+
+    /// Records the family of one knapsack row, `lits` (with their heaviness) in weight order;
+    /// its cliques are bound by [`Self::register`] as they are kept.
+    fn add_family(
+        &mut self,
+        support: Option<problem::constraint::Id>,
+        cutoff: usize,
+        reach: Vec<usize>,
+        lits: impl Iterator<Item = (kernel::structure::BinaryLiteral, bool)>,
+        clock: &mut clock::DetClock,
+    ) {
+        let Ok(fid) = u32::try_from(self.families.len()) else {
+            return;
+        };
+        let size = reach
+            .first()
+            .map_or(0, |r| r.saturating_add(2))
+            .max(cutoff.saturating_add(1));
+        let mut count = 0_usize;
+        for (pos, (lit, heavy)) in lits.enumerate() {
+            let Ok(pos) = u32::try_from(pos) else {
+                break;
+            };
+            if let Some(list) = grow_slot(&mut self.family_of_col, lit.column.slot()) {
+                list.push((fid, pos));
+            }
+            if heavy && let Some(list) = grow_slot(&mut self.heavy_of_col, lit.column.slot()) {
+                list.push((Reverse(size), fid));
+            }
+            count = count.saturating_add(1);
+        }
+        record_ops(clock, count);
+        self.families.push(StarFamily {
+            support,
+            cutoff,
+            stars: vec![None; reach.len()],
+            reach,
+            primary: None,
+            runs: Vec::new(),
+        });
+    }
+
+    /// Binds kept clique `c_idx` to its family slot, or lists it per column when plain.
+    fn register(
+        &mut self,
+        c_idx: usize,
+        members: &[kernel::structure::BinaryLiteral],
+        family: Option<FamilyTag>,
+    ) {
+        if let Some(tag) = family {
+            let Some(fam) = usize::try_from(tag.family)
+                .ok()
+                .and_then(|f| self.families.get_mut(f))
+            else {
+                return;
+            };
+            match tag.member {
+                FamilyMember::Primary => fam.primary = Some(c_idx),
+                FamilyMember::Star(j) => {
+                    if let Some(slot) = fam.stars.get_mut(j) {
+                        *slot = Some(c_idx);
+                    }
+                }
+            }
+            return;
+        }
+        for m in members {
+            if let Some(list) = grow_slot(&mut self.plain_of_col, m.column.slot())
+                && list.last() != Some(&c_idx)
+            {
+                list.push(c_idx);
+            }
+        }
+    }
+
+    /// Builds each family's runs once every clique is bound, one pass over its stars.
+    fn seal(&mut self, clock: &mut clock::DetClock) {
+        let mut ops = 0_usize;
+        for fam in &mut self.families {
+            ops = ops.saturating_add(fam.reach.len());
+            fam.runs.clear();
+            let mut upto: Option<(usize, usize)> = None;
+            let mut start = 0_usize;
+            while let Some(&r) = fam.reach.get(start) {
+                let len = fam
+                    .reach
+                    .get(start..)
+                    .map_or(0, |rest| rest.iter().take_while(|&&x| x == r).count());
+                let end = start.saturating_add(len.max(1));
+                let (mut first, mut second) = (None, None);
+                for &c_idx in fam.stars.get(start..end).unwrap_or(&[]).iter().flatten() {
+                    if first.is_none_or(|f| c_idx < f) {
+                        second = first;
+                        first = Some(c_idx);
+                    } else if second.is_none_or(|s| c_idx < s) {
+                        second = Some(c_idx);
+                    }
+                }
+                if let Some(f) = first {
+                    upto = Some((fam.runs.len(), f));
+                }
+                fam.runs.push(StarRun {
+                    end,
+                    size: r.saturating_add(2),
+                    second,
+                    upto,
+                });
+                start = end;
+            }
+        }
+        for list in &mut self.heavy_of_col {
+            ops = ops.saturating_add(list.len().saturating_mul(ceil_log2(list.len())));
+            list.sort_unstable();
+        }
+        record_ops(clock, ops);
+    }
+
+    fn plain_of(&self, slot: u32) -> &[usize] {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.plain_of_col.get(s))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn families_of(&self, slot: u32) -> &[(u32, u32)] {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.family_of_col.get(s))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn heavy_of(&self, slot: u32) -> &[(Reverse<usize>, u32)] {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.heavy_of_col.get(s))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Families with a clique of at least `min_size` that are heavy in one of the `k` columns
+    /// of `slots` with the fewest such families: one pass over the columns, a binary search per
+    /// column, and a merge of the chosen lists.
+    fn heavy_candidates(
+        &self,
+        slots: impl Iterator<Item = u32>,
+        k: usize,
+        min_size: usize,
+        meter: &mut OpMeter,
+    ) -> Vec<u32> {
+        let mut fewest: Vec<(usize, u32)> = Vec::with_capacity(k.saturating_add(1));
+        for slot in slots {
+            let list = self.heavy_of(slot);
+            let len = list.partition_point(|&(Reverse(size), _)| size >= min_size);
+            meter.add(ceil_log2(list.len()).saturating_add(k));
+            let key = (len, slot);
+            let at = fewest.partition_point(|&f| f <= key);
+            if at < k {
+                fewest.insert(at, key);
+                fewest.truncate(k);
+            }
+        }
+        let mut out: Vec<(Reverse<usize>, u32)> = Vec::new();
+        for &(len, slot) in &fewest {
+            let list = self.heavy_of(slot).get(..len).unwrap_or(&[]);
+            meter.add(out.len().saturating_add(len));
+            out = merge_unique(&out, list);
+        }
+        out.into_iter().map(|(_, fid)| fid).collect()
+    }
+
+    /// Position of column `slot` in family `fid`, with the probes of the binary search.
+    fn position(&self, slot: u32, fid: u32) -> (Option<usize>, usize) {
+        let list = self.families_of(slot);
+        let at = list
+            .binary_search_by_key(&fid, |&(f, _)| f)
+            .ok()
+            .and_then(|i| list.get(i))
+            .and_then(|&(_, pos)| usize::try_from(pos).ok());
+        (at, ceil_log2(list.len()))
+    }
+}
+
+/// Sorted union of two ascending lists.
+fn merge_unique<T: Ord + Copy>(a: &[T], b: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+    let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(&&x), Some(&&y)) if x <= y => {
+                a.next();
+                if x == y {
+                    b.next();
+                }
+                x
+            }
+            (_, Some(&&y)) => {
+                b.next();
+                y
+            }
+            (Some(&&x), None) => {
+                a.next();
+                x
+            }
+            (None, None) => break,
+        };
+        out.push(next);
+    }
+    out
+}
+
+/// The list at `slot`, growing `table` on demand.
+fn grow_slot<T>(table: &mut Vec<Vec<T>>, slot: usize) -> Option<&mut Vec<T>> {
+    if slot >= table.len()
+        && let Some(len) = slot.checked_add(1)
+    {
+        table.resize_with(len, Vec::new);
+    }
+    table.get_mut(slot)
 }
 
 /// Which terms of `bin_terms` `rec` misses: `Some(None)` for none, `Some(Some(pos))` for exactly
@@ -972,6 +1557,7 @@ fn record_scalar_bound_implications(
 fn extract_linear_cliques(
     ws: &working::Working,
     raw: &mut Vec<RawClique>,
+    index: &mut CoverIndex,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -1024,6 +1610,7 @@ fn extract_linear_cliques(
                     orig_id: row.orig_id,
                     linear_row_idx: Some(r_idx),
                     pure_at_most_one,
+                    family: None,
                 });
             } else if let Some(target_lo) = total_i128.checked_sub(1)
                 && shifted_lo == Some(target_lo)
@@ -1055,6 +1642,7 @@ fn extract_linear_cliques(
                     orig_id: row.orig_id,
                     linear_row_idx: Some(r_idx),
                     pure_at_most_one,
+                    family: None,
                 });
             }
             continue;
@@ -1163,6 +1751,7 @@ fn extract_linear_cliques(
                         flip_polarity: false,
                     },
                     raw,
+                    index,
                     cancel,
                     clock,
                 );
@@ -1198,6 +1787,7 @@ fn extract_linear_cliques(
                         flip_polarity: true,
                     },
                     raw,
+                    index,
                     cancel,
                     clock,
                 );
@@ -1217,6 +1807,7 @@ fn emit_knapsack_cliques(
     norm_rhs: i128,
     meta: KnapsackRowMeta,
     raw: &mut Vec<RawClique>,
+    index: &mut CoverIndex,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) {
@@ -1267,6 +1858,7 @@ fn emit_knapsack_cliques(
                     orig_id: meta.orig_id,
                     linear_row_idx: Some(meta.linear_row_idx),
                     pure_at_most_one: false,
+                    family: None,
                 });
             }
         }
@@ -1288,6 +1880,16 @@ fn emit_knapsack_cliques(
     if cutoff == 0 {
         return;
     }
+    // Row terms are sorted by column, so strictly increasing slots mean distinct columns.
+    let distinct = bin_terms
+        .iter()
+        .zip(bin_terms.iter().skip(1))
+        .all(|(a, b)| a.0 < b.0);
+    let family = distinct
+        .then(|| u32::try_from(index.families.len()).ok())
+        .flatten();
+    let tag = |member| family.map(|family| FamilyTag { family, member });
+    let mut reach: Vec<usize> = Vec::new();
     let mut primary: Vec<_> = bin_weights
         .iter()
         .take(cutoff.saturating_add(1))
@@ -1302,6 +1904,7 @@ fn emit_knapsack_cliques(
             orig_id: meta.orig_id,
             linear_row_idx: Some(meta.linear_row_idx),
             pure_at_most_one: false,
+            family: tag(FamilyMember::Primary),
         });
     }
     let mut m = cutoff;
@@ -1323,7 +1926,8 @@ fn emit_knapsack_cliques(
             .get(m)
             .is_some_and(|&(_, w_m)| w_m.saturating_add(w_k) > cap_u128)
         {
-            continue;
+            // Unreachable (item 0 conflicts with `k`); stopping keeps tail offsets contiguous.
+            break;
         }
         clock.record(
             clock::CounterFamily::Detection,
@@ -1344,8 +1948,17 @@ fn emit_knapsack_cliques(
                 orig_id: meta.orig_id,
                 linear_row_idx: Some(meta.linear_row_idx),
                 pure_at_most_one: false,
+                family: tag(FamilyMember::Star(reach.len())),
             });
         }
+        reach.push(m);
+    }
+    if family.is_some() {
+        let lits = bin_weights
+            .iter()
+            .take(cutoff.saturating_add(1).saturating_add(reach.len()))
+            .map(|&(lit, w)| (lit, w.saturating_mul(2) > cap_u128));
+        index.add_family(meta.orig_id, cutoff, reach, lits, clock);
     }
 }
 
@@ -1393,6 +2006,7 @@ fn extract_cardinality_cliques(
                 orig_id: card.orig_id,
                 linear_row_idx: None,
                 pure_at_most_one: false,
+                family: None,
             });
         }
     }
@@ -3558,6 +4172,7 @@ mod tests {
                 clique::extract_gub_links(
                     &ws,
                     &cliques,
+                    &clique::CoverIndex::plain(&cliques),
                     &mut gubs,
                     kernel::structure::global_validity(),
                     None,
@@ -3633,7 +4248,13 @@ mod tests {
                 .map(|(_, std::cmp::Reverse((c_idx, t)), _)| (t, c_idx));
 
             let mut clk = test_clock();
-            let found = clique::find_leave_one_out_cover(row_id, &terms, &cliques, None, &mut clk);
+            let index = clique::CoverIndex::plain(&cliques);
+            let search = clique::CoverSearch {
+                row_id,
+                cliques: &cliques,
+                index: &index,
+            };
+            let found = search.leave_one_out_cover(&terms, None, &mut clk);
             assert_eq!(found, oracle, "n={n}");
 
             // Intersecting the incidence lists costs at most a merge of all of them.
@@ -3646,7 +4267,11 @@ mod tests {
                 })
                 .collect();
             let mut clk = test_clock();
-            assert_eq!(clique::common_cliques(&slots, &cliques, &mut clk), naive);
+            let lists = slots
+                .iter()
+                .map(|&c| cliques.cliques_of(problem::column::Id::new(c)))
+                .collect();
+            assert_eq!(clique::common_cliques(lists, &mut clk), naive);
             let incidence: usize = slots
                 .iter()
                 .map(|&c| cliques.cliques_of(problem::column::Id::new(c)).len())
@@ -4126,5 +4751,436 @@ mod tests {
         assert_eq!(empty.node_bound(), 0);
         assert!(empty.sources().is_empty());
         assert!(empty.neighbors(0).is_empty());
+    }
+
+    /// Deterministic generator for the cover-index fixtures.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next()).unwrap() % n.max(1)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum WeightProfile {
+        Geometric,
+        Uniform,
+        TwoLevel,
+        Equal,
+    }
+
+    fn profile_weights(profile: WeightProfile, n: usize, rng: &mut Lcg) -> Vec<i64> {
+        let mut geo = 4_000_i64;
+        (0..n)
+            .map(|i| match profile {
+                WeightProfile::Geometric => {
+                    geo = geo * 97 / 100 + 1;
+                    geo
+                }
+                WeightProfile::Uniform => 1 + i64::try_from(rng.below(100)).unwrap(),
+                WeightProfile::TwoLevel if i < n / 4 => 60 + i64::try_from(rng.below(5)).unwrap(),
+                WeightProfile::TwoLevel => 15 + i64::try_from(rng.below(5)).unwrap(),
+                WeightProfile::Equal => 10,
+            })
+            .collect()
+    }
+
+    /// `k` knapsack rows of `n` items over shared columns, a `>=` row and a row with negated
+    /// terms, a duplicate of the first, packing rows over heavy prefixes (some subsuming stars),
+    /// a partitioning row, cardinality rows, and continuous targets.
+    struct StarFixture {
+        prob: problem::Problem,
+        /// Columns of each knapsack row, heaviest first.
+        rows: Vec<Vec<problem::column::Id>>,
+        targets: Vec<problem::column::Id>,
+        row_ids: Vec<problem::constraint::Id>,
+    }
+
+    fn star_fixture(n: usize, k: usize, profile: WeightProfile, rng: &mut Lcg) -> StarFixture {
+        linked_star_fixture(n, k, profile, 0, rng)
+    }
+
+    /// [`star_fixture`] plus `links` rows `z - 5 x_a - 5 x_b <= 0` per knapsack row over
+    /// disjoint heavy pairs, each `z` a fresh target.
+    fn linked_star_fixture(
+        n: usize,
+        k: usize,
+        profile: WeightProfile,
+        links: usize,
+        rng: &mut Lcg,
+    ) -> StarFixture {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        let shared: Vec<_> = (0..n + n / 2).map(|_| b.add_binary().unwrap()).collect();
+        let complement: Vec<_> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+        let negated: Vec<_> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+        let targets: Vec<_> = (0..2).map(|_| b.add_continuous(0, 100).unwrap()).collect();
+        let mut rows = Vec::new();
+        let mut row_ids = Vec::new();
+        let mut first_row = None;
+        // `k` `<=` rows share columns; a `>=` row and a row with negated terms get their own,
+        // since their conflicts on `x = 0` literals would contradict the packing rows.
+        for r in 0..k + 2 {
+            let mut cols = match r.checked_sub(k) {
+                None => shared.clone(),
+                Some(0) => complement.clone(),
+                Some(_) => negated.clone(),
+            };
+            for i in (1..cols.len()).rev() {
+                cols.swap(i, rng.below(i + 1));
+            }
+            cols.truncate(n);
+            let mut w = profile_weights(profile, n, rng);
+            w.sort_unstable_by(|a, b| b.cmp(a));
+            let w1 = *w.get(1).unwrap();
+            let cap = w1 + *w.get(n / 3).unwrap() + i64::try_from(rng.below(3)).unwrap();
+            let total: i64 = w.iter().sum();
+            // Negating a term and shifting the bound moves its conflicts to `x = 0`.
+            let negate = |i: usize| r == k + 1 && i % 4 == 1;
+            let shift: i64 = (0..n)
+                .filter(|&i| negate(i))
+                .map(|i| *w.get(i).unwrap())
+                .sum();
+            let terms: Vec<_> = cols
+                .iter()
+                .zip(&w)
+                .enumerate()
+                .map(|(i, (&c, &a))| (c, if negate(i) { -a } else { a }))
+                .collect();
+            let range = if r == k {
+                // sum w (1 - x) <= cap  <=>  sum w x >= total - cap.
+                domain::Range::AtLeast(total - cap)
+            } else {
+                domain::Range::AtMost(cap - shift)
+            };
+            if first_row.is_none() {
+                first_row = Some((terms.clone(), range));
+            }
+            row_ids.push(b.add_linear_domain(terms, range, tag).unwrap());
+            rows.push(cols);
+        }
+        let (terms, range) = first_row.unwrap();
+        row_ids.push(b.add_linear_domain(terms, range, tag).unwrap());
+        // Packing rows over heavy prefixes of the shared rows, plus one partitioning row.
+        for (r, cols) in rows.iter().take(k).enumerate() {
+            for extra in 0..3 {
+                let heavy = 1 + rng.below(n / 2 + 1);
+                let mut set: Vec<_> = cols.iter().take(heavy).copied().collect();
+                set.push(*cols.get(rng.below(n)).unwrap());
+                set.sort_unstable();
+                set.dedup();
+                if set.len() < 2 {
+                    continue;
+                }
+                let range = if r == 0 && extra == 0 {
+                    domain::Range::Equal(1)
+                } else {
+                    domain::Range::AtMost(1)
+                };
+                let terms = set.iter().map(|&c| (c, 1)).collect();
+                row_ids.push(b.add_linear_domain(terms, range, tag).unwrap());
+            }
+            let card: Vec<_> = cols.iter().rev().take(3).copied().collect();
+            row_ids.push(
+                b.add_cardinality(card, problem::constraint::CardinalitySense::AtMost, 1, tag)
+                    .unwrap(),
+            );
+        }
+        let mut targets = targets;
+        for cols in rows.iter().take(k) {
+            for pair in cols.chunks(2).take(links) {
+                let z = b.add_continuous(0, 100).unwrap();
+                let mut terms = vec![(z, 1)];
+                terms.extend(pair.iter().map(|&c| (c, -5)));
+                row_ids.push(
+                    b.add_linear_domain(terms, domain::Range::AtMost(0), tag)
+                        .unwrap(),
+                );
+                targets.push(z);
+            }
+        }
+        let all = shared.iter().chain(&complement).chain(&negated);
+        b.objective(all.map(|&c| (c, 1)).collect()).unwrap();
+        StarFixture {
+            prob: b.build().unwrap(),
+            rows,
+            targets,
+            row_ids,
+        }
+    }
+
+    /// Occurrences of column `col` among the sorted members of `rec`.
+    fn column_count(rec: &kernel::structure::CliqueRecord, col: u32) -> usize {
+        rec.members.iter().filter(|m| m.column.get() == col).count()
+    }
+
+    /// Exhaustive scan of [`clique::CoverSearch::covering_clique`].
+    fn oracle_cover(
+        cliques: &kernel::structure::CliqueTable,
+        row_id: problem::constraint::Id,
+        target: u32,
+        terms: &[(u32, i64)],
+    ) -> Option<usize> {
+        let mut best: Option<(clique::CoverKey, std::cmp::Reverse<usize>)> = None;
+        for (c_idx, rec) in cliques.records().iter().enumerate() {
+            if rec.support == Some(row_id)
+                || column_count(rec, target) > 0
+                || terms.iter().any(|&(c, _)| column_count(rec, c) != 1)
+            {
+                continue;
+            }
+            let cand = (
+                clique::cover_key(rec, terms.len(), 0),
+                std::cmp::Reverse(c_idx),
+            );
+            best = best.max(Some(cand));
+        }
+        best.map(|(_, std::cmp::Reverse(c_idx))| c_idx)
+    }
+
+    /// Exhaustive scan of [`clique::CoverSearch::leave_one_out_cover`].
+    fn oracle_leave_one_out(
+        cliques: &kernel::structure::CliqueTable,
+        row_id: problem::constraint::Id,
+        terms: &[(u32, i64)],
+    ) -> Option<(u32, usize)> {
+        let mut best: Option<(clique::CoverKey, std::cmp::Reverse<(usize, u32)>)> = None;
+        for (c_idx, rec) in cliques.records().iter().enumerate() {
+            if rec.support == Some(row_id) || terms.iter().any(|&(c, _)| column_count(rec, c) > 1) {
+                continue;
+            }
+            let missing: Vec<_> = terms
+                .iter()
+                .filter(|&&(c, _)| column_count(rec, c) == 0)
+                .collect();
+            let &[&(t, a)] = missing.as_slice() else {
+                continue;
+            };
+            let key = clique::cover_key(rec, terms.len() - 1, a.unsigned_abs());
+            best = best.max(Some((key, std::cmp::Reverse((c_idx, t)))));
+        }
+        best.map(|(_, std::cmp::Reverse((c_idx, t)))| (t, c_idx))
+    }
+
+    /// Distinct columns of `row`, biased toward its heavy prefix.
+    fn sample_terms(row: &[problem::column::Id], len: usize, rng: &mut Lcg) -> Vec<(u32, i64)> {
+        let mut cols: Vec<u32> = Vec::new();
+        for _ in 0..4 * len {
+            if cols.len() == len {
+                break;
+            }
+            let span = rng.below(row.len()) + 1;
+            let pos = rng.below(span);
+            let c = row.get(pos).unwrap().get();
+            if !cols.contains(&c) {
+                cols.push(c);
+            }
+        }
+        cols.sort_unstable();
+        cols.iter()
+            .map(|&c| (c, 1 + i64::try_from(rng.below(4)).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn star_family_cover_matches_exhaustive_oracle_across_ladder() {
+        let mut rng = Lcg(7);
+        let (mut family_hits, mut subsumed_stars, mut queries) = (0_usize, 0_usize, 0_usize);
+        let (mut models, mut plain_hits) = (0_usize, 0_usize);
+        for n in [4_usize, 16, 64, 256] {
+            for profile in [
+                WeightProfile::Geometric,
+                WeightProfile::Uniform,
+                WeightProfile::TwoLevel,
+                WeightProfile::Equal,
+            ] {
+                for k in [1_usize, 2, 3] {
+                    let fx = star_fixture(n, k, profile, &mut rng);
+                    let mut clk = test_clock();
+                    let mut ws = working::Working::from_problem(&fx.prob, None, &mut clk).unwrap();
+                    let analysis =
+                        clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+                    models += 1;
+                    let cliques = &analysis.cliques;
+                    let owned: std::collections::BTreeSet<usize> = analysis
+                        .cover
+                        .families
+                        .iter()
+                        .flat_map(|f| f.primary.iter().chain(f.stars.iter().flatten()))
+                        .copied()
+                        .collect();
+                    subsumed_stars += analysis
+                        .cover
+                        .families
+                        .iter()
+                        .map(|f| f.stars.iter().filter(|s| s.is_none()).count())
+                        .sum::<usize>();
+                    let mut ids = fx.row_ids.clone();
+                    ids.push(problem::constraint::Id::new(u32::MAX - 1));
+                    for q in 0..120 {
+                        let row = fx.rows.get(q % fx.rows.len()).unwrap();
+                        let row_id = *ids.get(rng.below(ids.len())).unwrap();
+                        let search = clique::CoverSearch {
+                            row_id,
+                            cliques,
+                            index: &analysis.cover,
+                        };
+                        let ctx = format!("n={n} {profile:?} k={k} q={q}");
+
+                        let terms = sample_terms(row, 2 + q % 3, &mut rng);
+                        let target = if q % 2 == 0 {
+                            fx.targets.get(q % fx.targets.len()).unwrap().get()
+                        } else {
+                            row.get(rng.below(row.len())).unwrap().get()
+                        };
+                        if terms.len() >= 2 && terms.iter().all(|&(c, _)| c != target) {
+                            let found = search.covering_clique(target, &terms, &mut clk);
+                            assert_eq!(
+                                found,
+                                oracle_cover(cliques, row_id, target, &terms),
+                                "{ctx}"
+                            );
+                            family_hits += usize::from(found.is_some_and(|c| owned.contains(&c)));
+                            plain_hits += usize::from(found.is_some_and(|c| !owned.contains(&c)));
+                            queries += 1;
+                        }
+
+                        let terms = sample_terms(row, 3 + q % 3, &mut rng);
+                        if terms.len() >= 3 {
+                            let found = search.leave_one_out_cover(&terms, None, &mut clk);
+                            assert_eq!(
+                                found,
+                                oracle_leave_one_out(cliques, row_id, &terms),
+                                "{ctx}"
+                            );
+                            family_hits +=
+                                usize::from(found.is_some_and(|(_, c)| owned.contains(&c)));
+                            plain_hits +=
+                                usize::from(found.is_some_and(|(_, c)| !owned.contains(&c)));
+                            queries += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The ladder must exercise family answers and stars lost to subsumption.
+        assert_eq!(models, 48);
+        assert!(
+            family_hits > 0 && plain_hits > 0,
+            "{family_hits}/{plain_hits}/{queries}"
+        );
+        assert!(subsumed_stars > 0);
+    }
+
+    #[test]
+    fn star_family_cover_charge_is_sublinear_in_family_size() {
+        // `sum (2n - i) x_i <= 3n`: items below `n / 2` pairwise conflict and tail item `k`
+        // reaches `n - k - 1`, so item 0 sits in about `n / 2` stars. A scan of its cliques grows
+        // with `n`; the family lookup grows with `log n`.
+        let mut charges = Vec::new();
+        for n in [16_i64, 64, 256, 1024] {
+            let mut b = problem::builder::Builder::new();
+            let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let cols: Vec<_> = (0..n).map(|_| b.add_binary().unwrap()).collect();
+            let target = b.add_continuous(0, 100).unwrap();
+            let terms = cols.iter().zip(0..).map(|(&c, i)| (c, 2 * n - i)).collect();
+            b.add_linear_domain(terms, domain::Range::AtMost(3 * n), tag)
+                .unwrap();
+            b.objective(cols.iter().map(|&c| (c, 1)).collect()).unwrap();
+            let prob = b.build().unwrap();
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+            let col = |i: usize| cols.get(i).unwrap().get();
+            let degree = analysis
+                .cliques
+                .cliques_of(cols.first().copied().unwrap())
+                .len();
+            assert!(
+                degree * 2 >= usize::try_from(n).unwrap() - 2,
+                "n={n}: {degree}"
+            );
+            let cutoff = analysis.cover.families.first().unwrap().cutoff;
+
+            let search = clique::CoverSearch {
+                row_id: problem::constraint::Id::new(u32::MAX - 1),
+                cliques: &analysis.cliques,
+                index: &analysis.cover,
+            };
+            let pair = [(col(0), 1), (col(1), 1)];
+            let triple = [(col(0), 1), (col(1), 2), (col(cutoff + 1), 3)];
+            let before = clk.spent_sub_ticks();
+            let cover = search.covering_clique(target.get(), &pair, &mut clk);
+            let loo = search.leave_one_out_cover(&triple, None, &mut clk);
+            charges.push((n, clk.spent_sub_ticks() - before));
+            let row_id = search.row_id;
+            assert_eq!(
+                cover,
+                oracle_cover(&analysis.cliques, row_id, target.get(), &pair)
+            );
+            assert_eq!(
+                loo,
+                oracle_leave_one_out(&analysis.cliques, row_id, &triple)
+            );
+            assert!(cover.is_some() && loo.is_some(), "n={n}");
+        }
+        let (n0, c0) = *charges.first().unwrap();
+        let log = |n: i64| u64::try_from(clique::ceil_log2(usize::try_from(n).unwrap())).unwrap();
+        for &(n, c) in &charges {
+            assert!(c * log(n0) <= c0 * log(n), "n={n}: {c} vs n={n0}: {c0}");
+        }
+    }
+
+    #[test]
+    fn gub_link_count_is_monotone_in_frame_without_cliff() {
+        for k in [1_usize, 2, 3] {
+            let mut rng = Lcg(23);
+            let links = 4;
+            let fx = linked_star_fixture(48, k, WeightProfile::Geometric, links, &mut rng);
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&fx.prob, None, &mut clk).unwrap();
+            let analysis = clique::run(&mut ws, space::Acceptance::Every, None, &mut clk).unwrap();
+            let count_links = |clk: &mut clock::DetClock| {
+                let mut gubs = kernel::structure::GubTable::new();
+                clique::extract_gub_links(
+                    &ws,
+                    &analysis.cliques,
+                    &analysis.cover,
+                    &mut gubs,
+                    kernel::structure::global_validity(),
+                    None,
+                    clk,
+                );
+                gubs.links()
+                    .iter()
+                    .filter(|g| fx.targets.contains(&g.target))
+                    .count()
+            };
+            let mut clk = test_clock();
+            let full = count_links(&mut clk);
+            let cost = clk.spent_sub_ticks();
+            assert_eq!(full, k * links, "k={k}");
+
+            // Rows are linked in order and completed links are kept, so a larger frame never
+            // finds fewer links.
+            let mut last = 0;
+            for share in [1_u64, 2, 4, 8, 16, 32, 64] {
+                let mut clk = test_clock();
+                let mut frame = clk.push_frame_sub_ticks(cost * share / 64);
+                let found = count_links(frame.clock_mut());
+                assert!(found >= last, "k={k} share={share}: {found} < {last}");
+                last = found;
+            }
+            assert_eq!(last, full, "k={k}");
+        }
     }
 }

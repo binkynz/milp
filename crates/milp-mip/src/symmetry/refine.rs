@@ -852,7 +852,7 @@ impl OrderedPartition {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{OrderedPartition, SplitterSpan, TargetCellSpan, TraceMode};
+    use super::super::refine;
 
     struct Lcg(u64);
 
@@ -867,7 +867,7 @@ mod tests {
         }
     }
 
-    fn partition_from_lens(lens: &[usize]) -> OrderedPartition {
+    fn partition_from_lens(lens: &[usize]) -> refine::OrderedPartition {
         let n: usize = lens.iter().sum();
         let mut cell_of = Vec::with_capacity(n);
         let mut cell_starts = Vec::with_capacity(lens.len());
@@ -880,7 +880,7 @@ mod tests {
             pos += len;
         }
         let perm: Vec<u32> = (0..n).filter_map(|v| u32::try_from(v).ok()).collect();
-        OrderedPartition {
+        refine::OrderedPartition {
             inv_perm: perm.clone(),
             perm,
             cell_of,
@@ -895,13 +895,13 @@ mod tests {
             vertex_undo: Vec::new(),
             checkpoints: Vec::new(),
             baseline_trace: Vec::new(),
-            trace_mode: TraceMode::Ignore,
+            trace_mode: refine::TraceMode::Ignore,
         }
         .with_queued_initial(lens.len())
     }
 
     /// Reference selection: linear scan for the minimum `(len, start)` queued cell.
-    fn naive_smallest(p: &OrderedPartition) -> Option<usize> {
+    fn naive_smallest(p: &refine::OrderedPartition) -> Option<usize> {
         let mut best: Option<((usize, usize), usize)> = None;
         for (cid, &queued) in p.in_queue.iter().enumerate() {
             if !queued {
@@ -918,7 +918,7 @@ mod tests {
         best.map(|(_, cid)| cid)
     }
 
-    fn assert_queue_consistent(p: &OrderedPartition) {
+    fn assert_queue_consistent(p: &refine::OrderedPartition) {
         let expected: BTreeSet<(usize, usize, usize)> = p
             .in_queue
             .iter()
@@ -930,7 +930,7 @@ mod tests {
         assert!(p.work_queue.iter().all(|&(_, _, cid)| cid < p.num_cells()));
     }
 
-    fn random_split(p: &mut OrderedPartition, rng: &mut Lcg) {
+    fn random_split(p: &mut refine::OrderedPartition, rng: &mut Lcg) {
         let cid = rng.below(p.num_cells());
         let Some((start, len)) = p.cell_span(cid) else {
             return;
@@ -958,8 +958,8 @@ mod tests {
             return;
         }
         p.apply_cell_split(
-            SplitterSpan { start: 0, len: 1 },
-            TargetCellSpan {
+            refine::SplitterSpan { start: 0, len: 1 },
+            refine::TargetCellSpan {
                 cell: cid,
                 start,
                 len,

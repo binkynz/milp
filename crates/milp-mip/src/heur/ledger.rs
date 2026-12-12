@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 use milp_core::clock;
 use milp_exact::number;
 
-use crate::kernel::model;
+use crate::heur::{submip, verify};
+use crate::kernel::{model, propagation};
 use crate::{heur, policy};
 
 /// Number of concrete solver heuristic rules tracked in [`RULE_DESCRIPTORS`].
@@ -663,7 +664,111 @@ pub fn base_tree_cooldown_sub_ticks(slot: policy::HeuristicSlot, has_incumbent: 
     clock::DetClock::work_units_to_sub_ticks(wu)
 }
 
+/// Priced cost of a sub-MIP call whose rule has not measured one yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LnsCostPrior {
+    /// Model-size setup (sub-model build, LP session, propagator and trail), priced as Scan work.
+    pub(crate) setup_sub_ticks: u64,
+    /// Root LP work: a restricted sub-LP needs at most about as much.
+    pub(crate) root_lp_sub_ticks: u64,
+}
+
+impl LnsCostPrior {
+    /// Prices the setup of a sub-MIP over `km`; an upper bound since the sub-model is smaller.
+    pub(crate) fn for_model(
+        weights: &clock::FamilyWeights,
+        km: &model::Model,
+        root_lp_sub_ticks: u64,
+    ) -> Self {
+        let ops = verify::model_clone_ops(km)
+            .saturating_add(propagation::Propagation::setup_ops_for(km))
+            .saturating_add(verify::trail_setup_ops(km, None));
+        Self {
+            setup_sub_ticks: weights.charge_for(clock::CounterFamily::Scan, ops),
+            root_lp_sub_ticks,
+        }
+    }
+}
+
 impl super::HeuristicLedger {
+    /// Work one useful call of `rule` needs: its mean measured entry (call start to sub-root LP
+    /// optimum) plus its mean measured dive (sub-root LP to first sub-incumbent). Before samples
+    /// the entry is the priced setup plus one root LP, and the dive one more root LP.
+    #[must_use]
+    pub(crate) fn lns_useful_cost_sub_ticks(&self, rule: RuleFamily, prior: LnsCostPrior) -> u64 {
+        let stat = self.slot(rule.slot());
+        let entry = stat
+            .entry_sum_sub_ticks
+            .checked_div(stat.entry_samples)
+            .unwrap_or_else(|| {
+                prior
+                    .setup_sub_ticks
+                    .saturating_add(prior.root_lp_sub_ticks)
+            });
+        let dive = stat
+            .dive_sum_sub_ticks
+            .checked_div(stat.dive_samples)
+            .unwrap_or(prior.root_lp_sub_ticks);
+
+        entry.saturating_add(dive).max(1)
+    }
+
+    /// Records how far one sub-MIP call of `slot` that spent `spent_sub_ticks` got. A call that
+    /// stopped on its budget short of a mark only bounds that cost from below, so it records
+    /// twice its spend: repeated misses double the estimate until a call gets through.
+    pub(crate) fn record_submip_reach(
+        &mut self,
+        slot: policy::HeuristicSlot,
+        spent_sub_ticks: u64,
+        reach: submip::SubMipReach,
+    ) {
+        let (entry, dive) = match reach {
+            submip::SubMipReach::NotRun => return,
+            submip::SubMipReach::ExpiredBeforeRoot => (spent_sub_ticks.saturating_mul(2), None),
+            submip::SubMipReach::RootSolved {
+                after_root_sub_ticks,
+                to_first_leaf_sub_ticks,
+                expired,
+            } => (
+                spent_sub_ticks.saturating_sub(after_root_sub_ticks),
+                to_first_leaf_sub_ticks
+                    .or_else(|| expired.then(|| after_root_sub_ticks.saturating_mul(2))),
+            ),
+        };
+        let Some(stat) = self
+            .slots
+            .get_mut(slot.index())
+            .filter(|_| slot != policy::HeuristicSlot::GLOBAL)
+        else {
+            return;
+        };
+        stat.entry_sum_sub_ticks = stat.entry_sum_sub_ticks.saturating_add(entry);
+        stat.entry_samples = stat.entry_samples.saturating_add(1);
+        if let Some(d) = dive {
+            stat.dive_sum_sub_ticks = stat.dive_sum_sub_ticks.saturating_add(d);
+            stat.dive_samples = stat.dive_samples.saturating_add(1);
+        }
+    }
+
+    /// Orders `rules` by Laplace-smoothed success per unit of useful-call work, best first,
+    /// ties by canonical slot.
+    pub(crate) fn rank_lns_rules(&self, rules: &mut [RuleFamily], prior: LnsCostPrior) {
+        let value = |rule: RuleFamily| {
+            let stat = self.slot(rule.slot());
+            (
+                u128::from(stat.successes.saturating_add(1)),
+                u128::from(stat.calls.saturating_add(2))
+                    .saturating_mul(u128::from(self.lns_useful_cost_sub_ticks(rule, prior))),
+            )
+        };
+        rules.sort_by(|&a, &b| {
+            let ((na, da), (nb, db)) = (value(a), value(b));
+            nb.saturating_mul(da)
+                .cmp(&na.saturating_mul(db))
+                .then_with(|| a.slot().cmp(&b.slot()))
+        });
+    }
+
     /// Accumulates `Tree`-stage heuristic work separately so `PreLp` and `Root`
     /// heuristic spending does not exhaust the tree 15% `global_cap`.
     pub fn record_tree_work(&mut self, work_sub_ticks: u64) {
@@ -1066,6 +1171,122 @@ mod tests {
     use milp_exact::number;
 
     use crate::{heur, policy};
+
+    #[test]
+    fn lns_useful_cost_moves_from_priced_prior_to_measured_samples() {
+        let rens = super::RuleFamily::Rens;
+        let empty = heur::HeuristicLedger::new();
+        let mut prev = 0_u64;
+        for setup in [1_024_u64, 65_536, 4_194_304] {
+            for root_lp in [1_024_u64, 16_384, 131_072, 1_048_576] {
+                let prior = super::LnsCostPrior {
+                    setup_sub_ticks: setup,
+                    root_lp_sub_ticks: root_lp,
+                };
+                let useful = empty.lns_useful_cost_sub_ticks(rens, prior);
+                assert_eq!(useful, setup + 2 * root_lp);
+                assert!(useful > prev || root_lp == 1_024);
+                prev = useful;
+            }
+        }
+
+        let prior = super::LnsCostPrior {
+            setup_sub_ticks: 1 << 30,
+            root_lp_sub_ticks: 1 << 30,
+        };
+        let mut ledger = heur::HeuristicLedger::new();
+        ledger.record_submip_reach(rens.slot(), 9_999, super::submip::SubMipReach::NotRun);
+        ledger.record_submip_reach(
+            policy::HeuristicSlot::GLOBAL,
+            9_999,
+            super::submip::SubMipReach::ExpiredBeforeRoot,
+        );
+        assert_eq!(ledger, heur::HeuristicLedger::new());
+
+        // Entry is the spend before the sub-root LP's end; the dive runs to the first leaf.
+        ledger.record_submip_reach(
+            rens.slot(),
+            1_000,
+            super::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: 300,
+                to_first_leaf_sub_ticks: Some(100),
+                expired: false,
+            },
+        );
+        assert_eq!(ledger.lns_useful_cost_sub_ticks(rens, prior), 800);
+        // A call cut short records twice its spend on the mark it missed.
+        ledger.record_submip_reach(
+            rens.slot(),
+            500,
+            super::submip::SubMipReach::ExpiredBeforeRoot,
+        );
+        ledger.record_submip_reach(
+            rens.slot(),
+            900,
+            super::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: 400,
+                to_first_leaf_sub_ticks: None,
+                expired: true,
+            },
+        );
+        let entry = (700 + 1_000 + 500) / 3;
+        let dive = (100 + 800) / 2;
+        assert_eq!(ledger.lns_useful_cost_sub_ticks(rens, prior), entry + dive);
+
+        let mut merged = heur::HeuristicLedger::new();
+        merged.merge_barrier_delta(&ledger);
+        merged.merge_barrier_delta(&ledger);
+        assert_eq!(merged.lns_useful_cost_sub_ticks(rens, prior), entry + dive);
+        assert_eq!(merged.slot(rens.slot()).entry_samples, 6);
+    }
+
+    #[test]
+    fn lns_rules_rank_by_success_per_useful_work_with_canonical_ties() {
+        let prior = super::LnsCostPrior {
+            setup_sub_ticks: 1_000,
+            root_lp_sub_ticks: 1_000,
+        };
+        let all = [
+            super::RuleFamily::Proximity,
+            super::RuleFamily::Rins,
+            super::RuleFamily::Rens,
+        ];
+        for k in 1..=all.len() {
+            let mut rules = all.get(..k).map(<[_]>::to_vec).unwrap_or_default();
+            heur::HeuristicLedger::new().rank_lns_rules(&mut rules, prior);
+            let mut canonical = rules.clone();
+            canonical.sort_by_key(|r| r.slot());
+            assert_eq!(rules, canonical, "ties go by canonical slot (K = {k})");
+        }
+
+        // A cheaper measured call outranks an equal success record; a success outranks a miss.
+        let mut ledger = heur::HeuristicLedger::new();
+        let solved = |leaf| super::submip::SubMipReach::RootSolved {
+            after_root_sub_ticks: leaf,
+            to_first_leaf_sub_ticks: Some(leaf),
+            expired: false,
+        };
+        ledger.record_submip_reach(super::RuleFamily::Proximity.slot(), 200, solved(100));
+        let mut rules = all.to_vec();
+        ledger.rank_lns_rules(&mut rules, prior);
+        assert_eq!(rules.first(), Some(&super::RuleFamily::Proximity));
+        ledger.record(heur::LedgerDelta::new(
+            super::RuleFamily::Rins.slot(),
+            1,
+            heur::SlotOutcome::FoundSolution,
+            0,
+        ));
+        ledger.record(heur::LedgerDelta::new(
+            super::RuleFamily::Rens.slot(),
+            1,
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
+        ledger.rank_lns_rules(&mut rules, prior);
+        let rins = rules.iter().position(|r| *r == super::RuleFamily::Rins);
+        let rens = rules.iter().position(|r| *r == super::RuleFamily::Rens);
+        assert!(rins < rens);
+    }
 
     #[test]
     fn tree_call_history_pools_dive_arms_and_merges_across_workers() {

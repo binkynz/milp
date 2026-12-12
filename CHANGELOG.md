@@ -38,6 +38,15 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Measured sub-MIP pricing (`milp-mip`):** root LNS admission and grants come from each rule's
+  measured entry and dive cost (no 32,768 WU floor); sub-MIP strong-branching probes are priced from
+  measured warm-LP and probe cost with doubling; plunging uses a measured gap/work-share band.
+- **Star-family GUB cover index (`milp-mip`, breaking):** presolve GUB linking finds covering cliques
+  through per-knapsack-row star families filtered by heavy items (Chvátal, Hammer 1977), matching a
+  full scan in far less work; `presolve::clique::CliqueAnalysis` gains a crate-private field.
+- **LP-guided shift (`milp-mip`):** after the root LP, shift runs in the fractional dive role and its
+  LP-confidence start keeps the remaining slice instead of an even share.
+
 - **Measured root completion budgets (`milp-mip`):** completion budgets come from the measured cold
   root LP cost, carried across slices and restarts; attempts resume from their investment (cold
   reduced-LP completions included, across root-to-tree hand-off), and root stage-4 shares use
@@ -176,6 +185,8 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Pre-LP pipeline in decomposed solves (`milp-mip`):** root-init slices run the pre-LP gate under
+  the caller's root stage cap, so multi-block models no longer skip it.
 - **Propagator sync on diverged trails (`milp-mip`):** trail entries carry never-reused serials and
   `Propagation::mark` returns a `Checkpoint` of the synced history, so bounds pushed while the
   propagator lagged (rapid clique search, dives and pump steps over local boxes) are replayed.

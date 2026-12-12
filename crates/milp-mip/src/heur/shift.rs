@@ -467,13 +467,13 @@ pub(crate) fn run_shift_in_suite(
         {
             break;
         }
-        // Each remaining start gets an equal slice of what is left; unused work flows forward.
-        let starts_left = u64::try_from(starts.saturating_sub(start_idx).max(1)).unwrap_or(1);
         let avail = match (search_rem, clock.frame_budget_remaining_sub_ticks()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let slice = avail.map_or(u64::MAX / 4, |a| (a / starts_left).max(1));
+        let slice = avail.map_or(u64::MAX / 4, |a| {
+            start_slice_sub_ticks(a, start_idx, starts, relaxation)
+        });
         let mut frame = clock.push_frame_sub_ticks(slice);
         frame.record(
             clock::CounterFamily::Scan,
@@ -837,6 +837,24 @@ fn rollback_shift_vals(work_vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, 
             *cell = old;
         }
     }
+}
+
+/// Slice of `avail` for start `start_idx`. With an LP point the first start follows it in
+/// confidence order and keeps the whole remainder: its discrepancy revisions are where the LP
+/// point pays off, while the uninformed seeds repeat the pre-LP run. Without one, every start
+/// takes an even share of what is left. Unused work flows forward either way.
+fn start_slice_sub_ticks(
+    avail: u64,
+    start_idx: usize,
+    starts: usize,
+    relaxation: Option<&space::Relaxed>,
+) -> u64 {
+    if start_idx == 0 && relaxation.is_some() {
+        return avail.max(1);
+    }
+    let starts_left = u64::try_from(starts.saturating_sub(start_idx).max(1)).unwrap_or(1);
+
+    (avail / starts_left).max(1)
 }
 
 /// Fixes `col_slot` to `val` and propagates to a fixpoint inside the start's slice. A
@@ -1494,6 +1512,29 @@ mod tests {
             .expect("ok");
             let _ = frame.finish();
             assert!(cand.is_some(), "parity chain must be solved for n={n}");
+        }
+    }
+
+    #[test]
+    fn lp_confidence_start_keeps_the_remainder_across_budget_ladder() {
+        let relaxed = milp_core::space::Relaxed::new(vec![0.5; 4]);
+        for avail in [1_u64, 1_000, 1_000_000, u64::MAX / 8] {
+            for starts in [1_usize, 2, 8] {
+                assert_eq!(
+                    super::start_slice_sub_ticks(avail, 0, starts, Some(&relaxed)),
+                    avail
+                );
+                let even = (avail / u64::try_from(starts).unwrap_or(1)).max(1);
+                assert_eq!(super::start_slice_sub_ticks(avail, 0, starts, None), even);
+                if starts > 1 {
+                    // Later starts split what the LP-confidence start left.
+                    let left = u64::try_from(starts - 1).unwrap_or(1);
+                    assert_eq!(
+                        super::start_slice_sub_ticks(avail, 1, starts, Some(&relaxed)),
+                        (avail / left).max(1)
+                    );
+                }
+            }
         }
     }
 

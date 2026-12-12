@@ -11,7 +11,7 @@
 //! Neighborhoods to Improve MIP Solutions*, Mathematical Programming 102(1):71-90.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use num_bigint::BigInt;
@@ -92,6 +92,93 @@ pub(crate) struct SubMipOutcome {
     pub(crate) lp_solves: u64,
     /// True when pre-LP reduction, presolve, or root-node LP/probing proves the sub-MIP infeasible.
     pub(crate) presolve_infeasible: bool,
+    /// How far the call got, measured for the ledger's entry-cost estimate.
+    pub(crate) reach: SubMipReach,
+}
+
+/// Progress of one sub-MIP call, in work measured on its frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SubMipReach {
+    /// Stopped before a sub-root LP for a reason more work would not change.
+    #[default]
+    NotRun,
+    /// Ran out of budget before the sub-root LP finished.
+    ExpiredBeforeRoot,
+    /// Solved the sub-root LP and searched on from it.
+    RootSolved {
+        /// Work after the sub-root LP.
+        after_root_sub_ticks: u64,
+        /// Work from the sub-root LP to the first sub-incumbent, if one was found.
+        to_first_leaf_sub_ticks: Option<u64>,
+        /// Whether the call stopped on its budget.
+        expired: bool,
+    },
+}
+
+impl SubMipOutcome {
+    /// Splits off the candidate, storing the measured reach in `reach`.
+    pub(crate) fn into_parts(self, reach: &mut SubMipReach) -> Option<heur::PrimalCandidate> {
+        *reach = self.reach;
+        self.candidate
+    }
+
+    fn expired_before_root() -> Self {
+        Self {
+            reach: SubMipReach::ExpiredBeforeRoot,
+            ..Self::default()
+        }
+    }
+}
+
+/// Measured LP reoptimization costs of one sub-MIP that price its strong-branching probes.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReoptCost {
+    root_lp_sub_ticks: u64,
+    warm_sum_sub_ticks: u64,
+    warm_count: u64,
+    probe_sum_sub_ticks: u64,
+    probe_count: u64,
+    /// Budget of the last probe that stopped on it; doubled into the next probe budget.
+    limit_hit_sub_ticks: u64,
+}
+
+impl ReoptCost {
+    /// Mean warm (plunged) node LP cost; half the sub-root LP before the first sample.
+    fn warm_sub_ticks(&self) -> u64 {
+        self.warm_sum_sub_ticks
+            .checked_div(self.warm_count)
+            .unwrap_or(self.root_lp_sub_ticks / 2)
+            .max(1)
+    }
+
+    /// Probe budget: twice the larger of the measured probe and warm node LP costs.
+    fn probe_budget_sub_ticks(&self) -> u64 {
+        let probe = self
+            .probe_sum_sub_ticks
+            .checked_div(self.probe_count)
+            .unwrap_or(0)
+            .max(self.limit_hit_sub_ticks);
+        probe.max(self.warm_sub_ticks()).saturating_mul(2)
+    }
+
+    fn observe_node_lp(&mut self, cost_sub_ticks: u64, is_root: bool, is_plunged: bool) {
+        if is_root {
+            self.root_lp_sub_ticks = cost_sub_ticks;
+        } else if is_plunged {
+            self.warm_sum_sub_ticks = self.warm_sum_sub_ticks.saturating_add(cost_sub_ticks);
+            self.warm_count = self.warm_count.saturating_add(1);
+        }
+    }
+
+    fn observe_probe(&mut self, cost_sub_ticks: u64, budget_sub_ticks: u64, hit_limit: bool) {
+        if hit_limit {
+            self.limit_hit_sub_ticks = budget_sub_ticks;
+        } else {
+            self.probe_sum_sub_ticks = self.probe_sum_sub_ticks.saturating_add(cost_sub_ticks);
+            self.probe_count = self.probe_count.saturating_add(1);
+            self.limit_hit_sub_ticks = 0;
+        }
+    }
 }
 
 struct ProjectedSubModel {
@@ -193,6 +280,126 @@ impl Ord for BestEstNode {
             .then_with(|| other.0.lower_bound.total_cmp(&self.0.lower_bound))
             .then_with(|| other.0.seq.cmp(&self.0.seq))
     }
+}
+
+/// Open-node lower bounds kept next to the best-estimate heap for an `O(log n)` best-bound
+/// lookup; each update returns its comparison count for the caller to charge.
+#[derive(Default)]
+struct OpenBounds(BTreeSet<(u64, u64)>);
+
+impl OpenBounds {
+    /// Order-preserving `u64` key of an `f64` under [`f64::total_cmp`].
+    fn key(v: f64) -> u64 {
+        let bits = v.to_bits();
+        if bits >> 63 == 1 {
+            !bits
+        } else {
+            bits | (1 << 63)
+        }
+    }
+
+    fn unkey(key: u64) -> f64 {
+        f64::from_bits(if key >> 63 == 1 {
+            key & !(1 << 63)
+        } else {
+            !key
+        })
+    }
+
+    fn log_ops(&self) -> u64 {
+        u64::from(usize::BITS - self.0.len().leading_zeros()).max(1)
+    }
+
+    fn insert(&mut self, node: &SubNode) -> u64 {
+        let _ = self.0.insert((Self::key(node.lower_bound), node.seq));
+        self.log_ops()
+    }
+
+    fn remove(&mut self, node: &SubNode) -> u64 {
+        let ops = self.log_ops();
+        let _ = self.0.remove(&(Self::key(node.lower_bound), node.seq));
+        ops
+    }
+
+    fn rebuild(&mut self, heap: &BinaryHeap<BestEstNode>) -> u64 {
+        self.0 = heap
+            .iter()
+            .map(|n| (Self::key(n.0.lower_bound), n.0.seq))
+            .collect();
+        let n = u64::try_from(self.0.len()).unwrap_or(u64::MAX);
+        n.saturating_mul(self.log_ops())
+    }
+
+    fn min(&self) -> Option<f64> {
+        self.0.first().map(|&(key, _)| Self::unkey(key))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WalkKind {
+    /// A plunged child below the sub-root.
+    Dive,
+    /// The sub-root or a node popped from the heap.
+    #[default]
+    BestFirst,
+}
+
+/// Measured sub-MIP node work split between the current dive and best-first nodes.
+#[derive(Clone, Copy, Debug, Default)]
+struct WalkWork {
+    /// Work on plunged nodes since the last best-first node.
+    dive_sub_ticks: u64,
+    /// Work on best-first nodes over the whole call.
+    best_first_sub_ticks: u64,
+    mark_sub_ticks: u64,
+    kind: WalkKind,
+}
+
+impl WalkWork {
+    /// Charges the work since the last mark to the node kind that was running.
+    fn settle(&mut self, now_sub_ticks: u64) {
+        let spent = now_sub_ticks.saturating_sub(self.mark_sub_ticks);
+        match self.kind {
+            WalkKind::Dive => self.dive_sub_ticks = self.dive_sub_ticks.saturating_add(spent),
+            WalkKind::BestFirst => {
+                self.best_first_sub_ticks = self.best_first_sub_ticks.saturating_add(spent);
+            }
+        }
+        self.mark_sub_ticks = now_sub_ticks;
+    }
+
+    fn begin(&mut self, kind: WalkKind) {
+        if kind == WalkKind::BestFirst {
+            self.dive_sub_ticks = 0;
+        }
+        self.kind = kind;
+    }
+}
+
+struct PlungeGap {
+    child_lb: f64,
+    open_lb: Option<f64>,
+    /// Sub-incumbent cutoff; `None` before the first sub-incumbent.
+    cutoff: Option<f64>,
+    best_first_sub_ticks: u64,
+    dive_sub_ticks: u64,
+}
+
+/// Whether a dive continues into its preferred child. Before a sub-incumbent it runs to a leaf
+/// (a dead dive ends on its own by infeasibility or cutoff). After one, the child bound must lie
+/// within the fraction `rho = best_first / (best_first + dive + 1)` of the gap above the best
+/// open bound, so a dive that outspends best-first search narrows its band toward it.
+fn plunge_continues(gap: &PlungeGap) -> bool {
+    let (Some(upper), Some(open_lb)) = (gap.cutoff, gap.open_lb) else {
+        return true;
+    };
+    if !gap.child_lb.is_finite() || !open_lb.is_finite() || !upper.is_finite() {
+        return true;
+    }
+    let best_first = gap.best_first_sub_ticks as f64;
+    let rho = best_first / (best_first + gap.dive_sub_ticks as f64 + 1.0);
+
+    gap.child_lb <= open_lb + (upper - open_lb).max(0.0) * rho
 }
 
 fn shift_linear_terms_and_range(
@@ -856,7 +1063,7 @@ pub(crate) fn run_submip_with_extras(
 
     if frame.is_expired() {
         let _ = frame.finish();
-        return Ok(SubMipOutcome::default());
+        return Ok(SubMipOutcome::expired_before_root());
     }
 
     let (sub_nnz, sub_rows) = problem_total_nnz(&proj.sub_prob);
@@ -936,7 +1143,7 @@ pub(crate) fn run_submip_with_extras(
     );
     if frame.is_expired() {
         let _ = frame.finish();
-        return Ok(SubMipOutcome::default());
+        return Ok(SubMipOutcome::expired_before_root());
     }
 
     if presolved_km.num_cols() == 0 {
@@ -973,6 +1180,7 @@ pub(crate) fn run_submip_with_extras(
             candidate: cand,
             lp_solves: u64::from(solved_lp),
             presolve_infeasible: false,
+            ..Default::default()
         });
     }
 
@@ -1017,7 +1225,7 @@ pub(crate) fn run_submip_with_extras(
             prop.sync_root_boxes_idle(&root_trail);
             if frame.is_expired() {
                 let _ = frame.finish();
-                return Ok(SubMipOutcome::default());
+                return Ok(SubMipOutcome::expired_before_root());
             }
         }
     }
@@ -1080,6 +1288,11 @@ pub(crate) fn run_submip_with_extras(
         basis: None,
     });
     let mut open_heap: BinaryHeap<BestEstNode> = BinaryHeap::new();
+    let mut open_bounds = OpenBounds::default();
+    let mut walk = WalkWork::default();
+    let mut reopt = ReoptCost::default();
+    let mut root_lp_end_sub_ticks: Option<u64> = None;
+    let mut first_leaf_sub_ticks: Option<u64> = None;
     let mut pcosts = SubPseudocosts::new(sub_ncols);
     let node_limit = usize::try_from(submip_pol.submip_node_limit.get()).unwrap_or(500);
     let mut best_cand: Option<heur::PrimalCandidate> = None;
@@ -1093,16 +1306,23 @@ pub(crate) fn run_submip_with_extras(
     let mut root_lp_error = false;
 
     for _ in 0..node_limit {
+        walk.settle(frame.elapsed_sub_ticks());
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
         let (node, is_plunged) = if let Some(n) = plunge_node.take() {
             (n, true)
         } else if let Some(n) = open_heap.pop() {
+            frame.record(clock::CounterFamily::Scan, open_bounds.remove(&n.0));
             (n.0, false)
         } else {
             break;
         };
+        walk.begin(if is_plunged && node.depth > 0 {
+            WalkKind::Dive
+        } else {
+            WalkKind::BestFirst
+        });
         // A plunged child extends the trail the propagator was rolled back to, so replaying its
         // entries brings the cache to the child before the branching arms mark it.
         if is_plunged {
@@ -1141,6 +1361,10 @@ pub(crate) fn run_submip_with_extras(
             frame.clock_mut(),
         );
         let sub_lp_cost_sub_ticks = frame.elapsed_sub_ticks().saturating_sub(lp_t0);
+        reopt.observe_node_lp(sub_lp_cost_sub_ticks, nodes_visited == 1, is_plunged);
+        if nodes_visited == 1 {
+            root_lp_end_sub_ticks = Some(frame.elapsed_sub_ticks());
+        }
         let (objective_approx, primal, lp_optimal) = match lp_out {
             Ok(session::LpOutcome::Optimal {
                 objective_approx,
@@ -1276,6 +1500,9 @@ pub(crate) fn run_submip_with_extras(
             {
                 best_active_obj = Some(cand_active_obj.clone());
                 best_cand = Some(cand);
+                if first_leaf_sub_ticks.is_none() {
+                    first_leaf_sub_ticks = Some(frame.elapsed_sub_ticks());
+                }
                 if spec.stop_mode == SubMipStopMode::StopOnFirst {
                     let _ = lp.undo(lp_mark);
                     break;
@@ -1290,6 +1517,7 @@ pub(crate) fn run_submip_with_extras(
                     let cutoff_f64 = (eff as f64) + 1e-6;
                     open_heap
                         .retain(|n| !n.0.lower_bound.is_finite() || n.0.lower_bound <= cutoff_f64);
+                    frame.record(clock::CounterFamily::Scan, open_bounds.rebuild(&open_heap));
                 }
             }
         }
@@ -1303,9 +1531,6 @@ pub(crate) fn run_submip_with_extras(
 
         // Choose branching fractional integer variable cleanly under remaining DetClock budget.
         let frame_rem = total_cap_sub_ticks.saturating_sub(frame.elapsed_sub_ticks());
-        let sb_min_rem = sub_lp_cost_sub_ticks
-            .saturating_mul(6)
-            .max(clock::DetClock::work_units_to_sub_ticks(65_536));
         let sb_rem_budget = (total_cap_sub_ticks / 4).saturating_sub(sb_work_used);
         let sb_slice_cap = sb_rem_budget.min(frame_rem / 4);
         let branch_ctx = BranchPickContext {
@@ -1315,23 +1540,21 @@ pub(crate) fn run_submip_with_extras(
             primal: &primal,
             sub_obj: &sub_obj,
             parent_lb: objective_approx,
-            strong_branching: if lp_optimal
-                && frame_rem >= sb_min_rem
-                && submip_pol.submip_strong_branching.is_on()
-                && sb_slice_cap > 0
-            {
+            strong_branching: if lp_optimal && submip_pol.submip_strong_branching.is_on() {
                 policy::Switch::On
             } else {
                 policy::Switch::Off
             },
             lp_req: base_lp_req,
-            sub_lp_cost_sub_ticks,
-            sb_budget_cap_sub_ticks: Some(sb_slice_cap),
+            sb_grant: SbGrant {
+                slice_cap_sub_ticks: Some(sb_slice_cap),
+                frame_rem_sub_ticks: frame_rem,
+            },
             cancel,
         };
         let sb_start_sub = frame.elapsed_sub_ticks();
         let (branch_pick, probe_solves) =
-            pick_submip_branch(&branch_ctx, &mut pcosts, &mut lp, &mut frame);
+            pick_submip_branch(&branch_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
         lp_solves = lp_solves.saturating_add(probe_solves);
         if probe_solves > 0 {
             sb_work_used =
@@ -1414,8 +1637,20 @@ pub(crate) fn run_submip_with_extras(
         } else {
             (f64::NEG_INFINITY, 0.0)
         };
-        let allow_plunge =
-            !node.depth.is_multiple_of(16) || node.depth == 0 || prune_down || prune_up;
+        let allow_plunge = prune_down
+            || prune_up
+            || node.depth == 0
+            || plunge_continues(&PlungeGap {
+                child_lb: lb_clean,
+                open_lb: open_bounds.min(),
+                cutoff: best_cand
+                    .is_some()
+                    .then_some(lp_cutoff)
+                    .flatten()
+                    .map(|c| c as f64),
+                best_first_sub_ticks: walk.best_first_sub_ticks,
+                dive_sub_ticks: walk.dive_sub_ticks,
+            });
         let mut sibling_basis: Option<basis::BasisState> = None;
         for (is_pref, side, bound_v, br_frac, d_est) in branch_arms {
             if (side == domain::Side::Upper && prune_down)
@@ -1464,6 +1699,7 @@ pub(crate) fn run_submip_with_extras(
                 if will_plunge {
                     plunge_node = Some(child);
                 } else {
+                    frame.record(clock::CounterFamily::Scan, open_bounds.insert(&child));
                     open_heap.push(BestEstNode(child));
                 }
             }
@@ -1478,12 +1714,23 @@ pub(crate) fn run_submip_with_extras(
         && !root_lp_error
         && !frame_expired
         && !clock::CancelToken::any_cancelled(cancel);
+    let end_sub_ticks = frame.elapsed_sub_ticks();
     let _ = frame.finish();
+    let reach = match root_lp_end_sub_ticks {
+        Some(root_end) => SubMipReach::RootSolved {
+            after_root_sub_ticks: end_sub_ticks.saturating_sub(root_end),
+            to_first_leaf_sub_ticks: first_leaf_sub_ticks.map(|t| t.saturating_sub(root_end)),
+            expired: frame_expired,
+        },
+        None if frame_expired => SubMipReach::ExpiredBeforeRoot,
+        None => SubMipReach::NotRun,
+    };
 
     Ok(SubMipOutcome {
         candidate: best_cand,
         lp_solves,
         presolve_infeasible: root_infeasible,
+        reach,
     })
 }
 
@@ -2148,9 +2395,17 @@ struct BranchPickContext<'a> {
     parent_lb: f64,
     strong_branching: policy::Switch,
     lp_req: session::LpRequest,
-    sub_lp_cost_sub_ticks: u64,
-    sb_budget_cap_sub_ticks: Option<u64>,
+    sb_grant: SbGrant,
     cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Work a node may spend on strong branching and what it must keep to finish a dive.
+#[derive(Clone, Copy, Debug)]
+struct SbGrant {
+    /// Strong-branching share left for this node (`None`: unbounded).
+    slice_cap_sub_ticks: Option<u64>,
+    /// Sub-MIP frame work left.
+    frame_rem_sub_ticks: u64,
 }
 
 /// Node work owed after a fractional leaf recovery before the next one: the node-LP cooldown
@@ -2172,15 +2427,32 @@ fn fractional_recovery_cooldown_sub_ticks(
         .max(last_recovery_cost_sub_ticks)
 }
 
-fn submip_sb_probe_budget(
-    sub_lp_cost_sub_ticks: u64,
-    lp_req_work: policy::DetBudget,
-) -> policy::DetBudget {
-    let min_probe_sub = clock::DetClock::work_units_to_sub_ticks(4_096);
-    let max_probe_sub = clock::DetClock::work_units_to_sub_ticks(65_536);
-    let probe_sub = (sub_lp_cost_sub_ticks / 4).clamp(min_probe_sub, max_probe_sub);
+fn submip_sb_probe_budget(reopt: &ReoptCost, lp_req_work: policy::DetBudget) -> policy::DetBudget {
+    policy::DetBudget::from_sub_ticks(reopt.probe_budget_sub_ticks()).min(lp_req_work)
+}
 
-    policy::DetBudget::from_sub_ticks(probe_sub).min(lp_req_work)
+/// Strong branching pays when the grant covers both arms of one candidate and the frame still
+/// finishes a dive afterwards: one warm reoptimization per fractional integer.
+fn sb_affordable(
+    grant: SbGrant,
+    probe_sub_ticks: u64,
+    frac_count: usize,
+    warm_sub_ticks: u64,
+) -> bool {
+    let both_arms = probe_sub_ticks.saturating_mul(2);
+    let dive = u64::try_from(frac_count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(warm_sub_ticks);
+    grant.slice_cap_sub_ticks.is_none_or(|cap| cap >= both_arms)
+        && grant.frame_rem_sub_ticks >= both_arms.saturating_add(dive)
+}
+
+/// Result of one strong-branching arm probe.
+#[derive(Clone, Copy, Debug)]
+struct ArmProbe {
+    gain: Option<f64>,
+    infeasible: bool,
+    solved: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2210,10 +2482,10 @@ fn probe_submip_arm(
     hold: &session::LpHold,
     col_id: problem::column::Id,
     arm: (domain::Side, i64),
-    probe_req: session::LpRequest,
+    (probe_req, reopt): (session::LpRequest, &mut ReoptCost),
     ctx: &BranchPickContext<'_>,
     frame: &mut clock::ClockFrame<'_>,
-) -> (Option<f64>, bool, u64) {
+) -> ArmProbe {
     let (side, val) = arm;
     if let Some(lp_bounds) = lp.column_bounds(col_id) {
         let crosses = match side {
@@ -2221,7 +2493,11 @@ fn probe_submip_arm(
             domain::Side::Upper => val < lp_bounds.lower(),
         };
         if crosses {
-            return (None, true, 0);
+            return ArmProbe {
+                gain: None,
+                infeasible: true,
+                solved: 0,
+            };
         }
     }
 
@@ -2231,6 +2507,7 @@ fn probe_submip_arm(
     let mut gain_opt: Option<f64> = None;
     let mut infeas = false;
 
+    let probe_t0 = frame.elapsed_sub_ticks();
     if lp.tighten_column(col_id, side, val).is_err() {
         infeas = true;
     } else if let Ok(outcome) = lp.solve(
@@ -2239,6 +2516,18 @@ fn probe_submip_arm(
         frame.clock_mut(),
     ) {
         solved = 1;
+        let hit_limit = matches!(
+            outcome,
+            session::LpOutcome::Unsolved {
+                cause: simplex_solve::Cause::Budget,
+                ..
+            }
+        );
+        reopt.observe_probe(
+            frame.elapsed_sub_ticks().saturating_sub(probe_t0),
+            probe_req.work.sub_ticks(),
+            hit_limit,
+        );
         match outcome {
             session::LpOutcome::Optimal {
                 objective_approx, ..
@@ -2257,12 +2546,17 @@ fn probe_submip_arm(
     }
     let _ = lp.undo(mark);
 
-    (gain_opt, infeas, solved)
+    ArmProbe {
+        gain: gain_opt,
+        infeasible: infeas,
+        solved,
+    }
 }
 
 fn pick_submip_branch(
     ctx: &BranchPickContext<'_>,
     pcosts: &mut SubPseudocosts,
+    reopt: &mut ReoptCost,
     lp: &mut session::LpSession,
     frame: &mut clock::ClockFrame<'_>,
 ) -> (BranchPickDecision, u64) {
@@ -2329,14 +2623,16 @@ fn pick_submip_branch(
         ),
     );
 
-    let probe_work = submip_sb_probe_budget(ctx.sub_lp_cost_sub_ticks, ctx.lp_req.work);
-    let insufficient_sb_headroom = ctx
-        .sb_budget_cap_sub_ticks
-        .is_some_and(|cap| cap < probe_work.sub_ticks().saturating_mul(2));
+    let probe_work = submip_sb_probe_budget(reopt, ctx.lp_req.work);
     if ctx.strong_branching == policy::Switch::Off
         || ranked.len() == 1
         || frame.is_expired()
-        || insufficient_sb_headroom
+        || !sb_affordable(
+            ctx.sb_grant,
+            probe_work.sub_ticks(),
+            ranked.len(),
+            reopt.warm_sub_ticks(),
+        )
     {
         ranked.sort_by(|a, b| {
             a.priority
@@ -2363,14 +2659,11 @@ fn pick_submip_branch(
     });
 
     let probe_req = ctx.lp_req.with_budget(ctx.lp_req.pivots, probe_work);
-    let raw_sb_cap = probe_work
-        .sub_ticks()
-        .saturating_mul(6)
-        .max(ctx.sub_lp_cost_sub_ticks.saturating_mul(4))
-        .max(1);
     let sb_sub_cap = ctx
-        .sb_budget_cap_sub_ticks
-        .map_or(raw_sb_cap, |cap| raw_sb_cap.min(cap).max(1));
+        .sb_grant
+        .slice_cap_sub_ticks
+        .unwrap_or(ctx.sb_grant.frame_rem_sub_ticks)
+        .max(1);
 
     let hold = lp.hold();
     let mut sb_frame = frame.push_frame_sub_ticks(sb_sub_cap);
@@ -2396,39 +2689,39 @@ fn pick_submip_branch(
         let up_frac = ((ce as f64) - cand.x_val).clamp(0.0, 1.0);
 
         let (down_gain, down_infeas) = if verify::in_endpoint_box_i64(cbox.lower, cbox.upper, fl) {
-            let (g, inf, s) = probe_submip_arm(
+            let probe = probe_submip_arm(
                 lp,
                 &hold,
                 col_spec.id,
                 (domain::Side::Upper, fl),
-                probe_req,
+                (probe_req, &mut *reopt),
                 ctx,
                 &mut sb_frame,
             );
-            probe_solves = probe_solves.saturating_add(s);
-            if let Some(gain) = g {
+            probe_solves = probe_solves.saturating_add(probe.solved);
+            if let Some(gain) = probe.gain {
                 pcosts.observe(cand.col, domain::Side::Upper, down_frac, gain);
             }
-            (g, inf)
+            (probe.gain, probe.infeasible)
         } else {
             (None, true)
         };
 
         let (up_gain, up_infeas) = if verify::in_endpoint_box_i64(cbox.lower, cbox.upper, ce) {
-            let (g, inf, s) = probe_submip_arm(
+            let probe = probe_submip_arm(
                 lp,
                 &hold,
                 col_spec.id,
                 (domain::Side::Lower, ce),
-                probe_req,
+                (probe_req, &mut *reopt),
                 ctx,
                 &mut sb_frame,
             );
-            probe_solves = probe_solves.saturating_add(s);
-            if let Some(gain) = g {
+            probe_solves = probe_solves.saturating_add(probe.solved);
+            if let Some(gain) = probe.gain {
                 pcosts.observe(cand.col, domain::Side::Lower, up_frac, gain);
             }
-            (g, inf)
+            (probe.gain, probe.infeasible)
         } else {
             (None, true)
         };
@@ -2805,6 +3098,169 @@ mod tests {
             super::RowActivityStatus::Infeasible,
         );
         let _ = km;
+    }
+
+    /// Before a sub-incumbent the dive always continues; after one, the child bound must sit in
+    /// the measured best-first work share of the gap above the best open bound, which narrows
+    /// continuously as the dive outspends best-first search and resets with a heap pop.
+    #[test]
+    fn plunge_dives_to_a_leaf_then_narrows_by_measured_work_share() {
+        let gap =
+            |child_lb: f64, cutoff: Option<f64>, best_first: u64, dive: u64| super::PlungeGap {
+                child_lb,
+                open_lb: Some(0.0),
+                cutoff,
+                best_first_sub_ticks: best_first,
+                dive_sub_ticks: dive,
+            };
+        for depth_work in [0_u64, 15, 16, 17, 1 << 20] {
+            assert!(super::plunge_continues(&gap(1e9, None, 1, depth_work)));
+        }
+        assert!(super::plunge_continues(&super::PlungeGap {
+            open_lb: None,
+            ..gap(50.0, Some(100.0), 0, 1_000)
+        }));
+        // Band = rho * gap with rho = bf / (bf + dive + 1): the child at 40% of the gap plunges
+        // while the dive is cheap and stops once it has spent more than best-first search.
+        assert!(super::plunge_continues(&gap(40.0, Some(100.0), 1_000, 0)));
+        assert!(super::plunge_continues(&gap(
+            40.0,
+            Some(100.0),
+            1_000,
+            1_000
+        )));
+        assert!(!super::plunge_continues(&gap(
+            40.0,
+            Some(100.0),
+            1_000,
+            1_600
+        )));
+        assert!(super::plunge_continues(&gap(0.0, Some(100.0), 0, 1 << 30)));
+        let mut prev = true;
+        for dive in (0..=8).map(|k| 250_u64 * k) {
+            let now = super::plunge_continues(&gap(40.0, Some(100.0), 1_000, dive));
+            assert!(prev || !now, "the band only narrows as the dive grows");
+            prev = now;
+        }
+
+        let mut walk = super::WalkWork::default();
+        walk.begin(super::WalkKind::BestFirst);
+        walk.settle(100);
+        walk.begin(super::WalkKind::Dive);
+        walk.settle(400);
+        assert_eq!((walk.best_first_sub_ticks, walk.dive_sub_ticks), (100, 300));
+        walk.begin(super::WalkKind::BestFirst);
+        walk.settle(450);
+        assert_eq!((walk.best_first_sub_ticks, walk.dive_sub_ticks), (150, 0));
+    }
+
+    /// Odd-cycle covers of length `2D + 1` (optimum `D + 1`) need dives on both sides of the
+    /// former 16-level restart; every rung finds the optimum and repeats bit-identically.
+    #[test]
+    fn submip_finds_odd_cycle_optimum_across_depth_ladder() {
+        for d in [8_usize, 15, 16, 17, 32, 64] {
+            let n = 2 * d + 1;
+            let mut b = problem::builder::Builder::new();
+            let cols: Vec<_> = (0..n).filter_map(|_| b.add_binary().ok()).collect();
+            for (i, &u) in cols.iter().enumerate() {
+                let Some(&v) = cols.get((i + 1) % n) else {
+                    continue;
+                };
+                b.add_linear(
+                    [(u, 1_i64), (v, 1_i64)],
+                    problem::scalar::LinearRange::ge(1_i64),
+                    problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+                )
+                .expect("cover");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                cols.iter().map(|&c| (c, 1_i64)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let spec = super::SubMipSpec {
+                fixed_integers: Vec::new(),
+                tightened_bounds: Vec::new(),
+                extra_rows: Vec::new(),
+                override_objective: None,
+                cutoff_objective_upper: None,
+                source: heur::CandidateSource::Rens,
+                slot: heur::ledger::RuleFamily::Rens.slot(),
+                active_slot: 0,
+                stop_mode: super::SubMipStopMode::ContinueImproving,
+            };
+            let run = || {
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let out = super::run_submip_detailed(
+                    &km,
+                    &spec,
+                    None,
+                    &policy::HeurPolicy::default(),
+                    &policy::LpBridgePolicy::default(),
+                    None,
+                    &mut clk,
+                )
+                .expect("ok");
+                (
+                    out.candidate.map(|c| c.objective),
+                    out.reach,
+                    clk.spent_sub_ticks(),
+                )
+            };
+            let first = run();
+            assert_eq!(
+                first.0,
+                Some(number::Rational::from(i64::try_from(d + 1).unwrap_or(0)))
+            );
+            assert!(matches!(
+                first.1,
+                super::SubMipReach::RootSolved {
+                    to_first_leaf_sub_ticks: Some(_),
+                    ..
+                }
+            ));
+            assert_eq!(first, run(), "D = {d}");
+        }
+    }
+
+    /// Strong branching turns on from measured reoptimization costs: across frame budgets and
+    /// fractional counts it is affordable exactly when the slice holds both arms and the frame
+    /// still finishes a dive, which a 32k WU sub-MIP with cheap warm LPs now satisfies.
+    #[test]
+    fn sb_affordability_follows_measured_reoptimization_cost_across_budget_ladder() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut reopt = super::ReoptCost::default();
+        reopt.observe_node_lp(wu(2_000), true, false);
+        for _ in 0..4 {
+            reopt.observe_node_lp(wu(300), false, true);
+        }
+        reopt.observe_node_lp(wu(50_000), false, false);
+        assert_eq!(reopt.warm_sub_ticks(), wu(300));
+        let probe = reopt.probe_budget_sub_ticks();
+        assert_eq!(probe, wu(600));
+        for frac in [1_usize, 2, 3, 40] {
+            let mut prev = false;
+            for total in [4_096_u64, 16_384, 32_768, 131_072, 524_288].map(wu) {
+                let grant = super::SbGrant {
+                    slice_cap_sub_ticks: Some(total / 4),
+                    frame_rem_sub_ticks: total,
+                };
+                let on = super::sb_affordable(grant, probe, frac, reopt.warm_sub_ticks());
+                let expected = total / 4 >= 2 * probe
+                    && total >= 2 * probe + wu(300) * u64::try_from(frac).unwrap_or(u64::MAX);
+                assert_eq!(on, expected, "frac={frac} total={total}");
+                assert!(on || !prev, "affordability never drops as the budget grows");
+                prev = on;
+                if total == wu(32_768) && frac <= 3 {
+                    assert!(on);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3576,18 +4032,20 @@ mod tests {
         let sub_obj = [1.0_f64, 10.0_f64, 1.0_f64];
         let mut pcosts = super::SubPseudocosts::new(3);
         let wu = clock::DetClock::work_units_to_sub_ticks;
+        // Before any warm sample the probe budget is the sub-root LP cost (twice half of it).
+        let mut reopt = super::ReoptCost::default();
+        reopt.observe_node_lp(wu(80_000), true, false);
         assert_eq!(
-            super::submip_sb_probe_budget(wu(4_000), lp_req.work),
-            policy::DetBudget::from_sub_ticks(wu(4_096))
+            super::submip_sb_probe_budget(&reopt, lp_req.work),
+            policy::DetBudget::from_sub_ticks(wu(80_000)).min(lp_req.work)
         );
-        assert_eq!(
-            super::submip_sb_probe_budget(wu(80_000), lp_req.work),
-            policy::DetBudget::from_sub_ticks(wu(20_000))
-        );
-        assert_eq!(
-            super::submip_sb_probe_budget(wu(1_000_000), lp_req.work),
-            policy::DetBudget::from_sub_ticks(wu(65_536))
-        );
+        // Warm node LPs replace the seed, and a probe that hits its budget doubles it.
+        reopt.observe_node_lp(wu(1_000), false, true);
+        assert_eq!(reopt.probe_budget_sub_ticks(), wu(2_000));
+        reopt.observe_probe(wu(2_000), wu(2_000), true);
+        assert_eq!(reopt.probe_budget_sub_ticks(), wu(4_000));
+        reopt.observe_probe(wu(600), wu(4_000), false);
+        assert_eq!(reopt.probe_budget_sub_ticks(), wu(2_000));
 
         let gated_ctx = super::BranchPickContext {
             sub_km: &km,
@@ -3598,32 +4056,46 @@ mod tests {
             parent_lb: objective_approx,
             strong_branching: policy::Switch::On,
             lp_req,
-            sub_lp_cost_sub_ticks: wu(80_000),
-            sb_budget_cap_sub_ticks: Some(wu(10_000)),
+            sb_grant: super::SbGrant {
+                slice_cap_sub_ticks: Some(wu(3_000)),
+                frame_rem_sub_ticks: wu(1_000_000),
+            },
             cancel: None,
         };
         let (_, gated_probes) =
-            super::pick_submip_branch(&gated_ctx, &mut pcosts, &mut lp, &mut frame);
+            super::pick_submip_branch(&gated_ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
         assert_eq!(
             gated_probes, 0,
-            "SB must skip probing when sb_budget_cap cannot fit two arm probes"
+            "SB must skip probing when the grant cannot fit two arm probes"
+        );
+        let dive_gated_ctx = super::BranchPickContext {
+            sb_grant: super::SbGrant {
+                slice_cap_sub_ticks: None,
+                frame_rem_sub_ticks: wu(4_000),
+            },
+            ..gated_ctx
+        };
+        let (_, dive_gated_probes) = super::pick_submip_branch(
+            &dive_gated_ctx,
+            &mut pcosts,
+            &mut reopt,
+            &mut lp,
+            &mut frame,
+        );
+        assert_eq!(
+            dive_gated_probes, 0,
+            "SB must skip probing when the frame cannot finish a dive afterwards"
         );
 
         let ctx = super::BranchPickContext {
-            sub_km: &km,
-            sub_st: &st,
-            sub_trail: &sub_trail,
-            primal: &primal,
-            sub_obj: &sub_obj,
-            parent_lb: objective_approx,
-            strong_branching: policy::Switch::On,
-            lp_req,
-            sub_lp_cost_sub_ticks: wu(16_384),
-            sb_budget_cap_sub_ticks: None,
-            cancel: None,
+            sb_grant: super::SbGrant {
+                slice_cap_sub_ticks: None,
+                frame_rem_sub_ticks: wu(1_000_000),
+            },
+            ..gated_ctx
         };
         let (decision, probe_solves) =
-            super::pick_submip_branch(&ctx, &mut pcosts, &mut lp, &mut frame);
+            super::pick_submip_branch(&ctx, &mut pcosts, &mut reopt, &mut lp, &mut frame);
         let _ = frame.finish();
 
         assert!(probe_solves >= 2);

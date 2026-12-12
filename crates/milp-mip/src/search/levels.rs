@@ -2392,6 +2392,37 @@ mod tests {
     }
 
     #[test]
+    fn multi_block_root_init_runs_the_pre_lp_gate_across_a_block_ladder() {
+        // The root-init slice resumes past the gate, so its stage-4 sentinel cap must not starve
+        // the gate: the first incumbent comes from the pre-LP pipeline.
+        for num_blocks in [2_usize, 3, 4] {
+            for cycle_len in [5_usize, 1_001, 3_001] {
+                let prob = build_disjoint_odd_cycle_blocks(num_blocks, cycle_len, 1);
+                let mut mip_policy = policy::MipPolicy::default();
+                mip_policy.execution.work_limit = Some(policy::DetBudget::from_ticks(2_048));
+                let mut obs = NoopObserver;
+                let outcome = super::solve_all_levels(
+                    &prob,
+                    &mip_policy,
+                    &exec::Execution::Inline,
+                    &[],
+                    None,
+                    &mut obs,
+                )
+                .expect("multi-block solve succeeds");
+                let inc = outcome.incumbent.unwrap_or_else(|| {
+                    panic!("no incumbent: blocks={num_blocks} cycle={cycle_len}")
+                });
+                assert_eq!(
+                    inc.first_found().discovery.stage,
+                    crate::heur::ExecutionStage::PreLp,
+                    "blocks={num_blocks} cycle={cycle_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn multi_block_quantum_passes_preserve_strict_prefix_determinism() {
         let prob = build_disjoint_odd_cycle_blocks(12, 7, 1);
         let mut base_policy = policy::MipPolicy::default();

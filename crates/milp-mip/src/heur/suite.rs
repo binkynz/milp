@@ -39,6 +39,7 @@ struct AdapterRunResult {
     outcome: heur::HeurOutcome,
     skeletons: Vec<verify::PendingSkeleton>,
     lock_fixing_partial: Option<LockFixingPartialFixing>,
+    submip_reach: submip::SubMipReach,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +212,7 @@ impl RuleAdapter {
                 outcome: heur::HeurOutcome::NoCandidate,
                 skeletons: Vec::new(),
                 lock_fixing_partial: None,
+                submip_reach: submip::SubMipReach::NotRun,
             });
         }
 
@@ -246,6 +248,7 @@ impl RuleAdapter {
         };
         let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
         let mut lock_fixing_partial: Option<LockFixingPartialFixing> = None;
+        let mut submip_reach = submip::SubMipReach::NotRun;
 
         let frame_budget = Some(input.budget.as_cap().sub_ticks());
         let cand = match self.rule {
@@ -579,87 +582,75 @@ impl RuleAdapter {
                 }
             }
             ledger::RuleFamily::Rens => match input.relaxation {
-                Some(rel) => {
-                    neighborhood::run_rens_with_context(
-                        input.model,
-                        rel,
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .candidate
-                }
+                Some(rel) => neighborhood::run_rens_with_context(
+                    input.model,
+                    rel,
+                    sub_ctx,
+                    cancel,
+                    frame.clock_mut(),
+                )?
+                .into_parts(&mut submip_reach),
                 None => None,
             },
             ledger::RuleFamily::Rins => match (input.relaxation, input.incumbent) {
-                (Some(rel), Some(inc)) => {
-                    neighborhood::run_rins_with_context(
-                        input.model,
-                        rel,
-                        inc,
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .candidate
-                }
+                (Some(rel), Some(inc)) => neighborhood::run_rins_with_context(
+                    input.model,
+                    rel,
+                    inc,
+                    sub_ctx,
+                    cancel,
+                    frame.clock_mut(),
+                )?
+                .into_parts(&mut submip_reach),
                 _ => None,
             },
             ledger::RuleFamily::Crossover => {
                 match (input.incumbent, pool.diverse_partner(input.model)) {
-                    (Some(inc), Some(partner)) => {
-                        neighborhood::run_crossover_with_context(
-                            input.model,
-                            inc,
-                            partner.candidate.values.as_slice(),
-                            sub_ctx,
-                            cancel,
-                            frame.clock_mut(),
-                        )?
-                        .candidate
-                    }
+                    (Some(inc), Some(partner)) => neighborhood::run_crossover_with_context(
+                        input.model,
+                        inc,
+                        partner.candidate.values.as_slice(),
+                        sub_ctx,
+                        cancel,
+                        frame.clock_mut(),
+                    )?
+                    .into_parts(&mut submip_reach),
                     _ => None,
                 }
             }
             ledger::RuleFamily::Dins => match input.relaxation {
-                Some(rel) => {
-                    neighborhood::run_dins_with_context(
-                        input.model,
-                        rel,
-                        pool,
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .candidate
-                }
+                Some(rel) => neighborhood::run_dins_with_context(
+                    input.model,
+                    rel,
+                    pool,
+                    sub_ctx,
+                    cancel,
+                    frame.clock_mut(),
+                )?
+                .into_parts(&mut submip_reach),
                 None => None,
             },
             ledger::RuleFamily::LocalBranching => match input.incumbent {
-                Some(inc) => {
-                    neighborhood::run_local_branching_with_context(
-                        input.model,
-                        inc,
-                        neighborhood::LocalBranchingRadius::PolicyAuto(input.relaxation),
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .candidate
-                }
+                Some(inc) => neighborhood::run_local_branching_with_context(
+                    input.model,
+                    inc,
+                    neighborhood::LocalBranchingRadius::PolicyAuto(input.relaxation),
+                    sub_ctx,
+                    cancel,
+                    frame.clock_mut(),
+                )?
+                .into_parts(&mut submip_reach),
                 None => None,
             },
             ledger::RuleFamily::Proximity => match input.incumbent {
-                Some(inc) => {
-                    neighborhood::run_proximity_with_context(
-                        input.model,
-                        inc,
-                        sub_ctx,
-                        cancel,
-                        frame.clock_mut(),
-                    )?
-                    .candidate
-                }
+                Some(inc) => neighborhood::run_proximity_with_context(
+                    input.model,
+                    inc,
+                    sub_ctx,
+                    cancel,
+                    frame.clock_mut(),
+                )?
+                .into_parts(&mut submip_reach),
                 None => None,
             },
             ledger::RuleFamily::Polish => {
@@ -690,6 +681,7 @@ impl RuleAdapter {
             outcome,
             skeletons,
             lock_fixing_partial,
+            submip_reach,
         })
     }
 
@@ -977,6 +969,20 @@ impl HeurSuite {
         self.run_stage_with_node_context(req, hints, None, clock)
     }
 
+    /// Reorders the LNS rules of `rules` by value per useful-call work; other rules keep
+    /// their positions.
+    fn rank_root_lns_rules(&self, rules: &mut [ledger::RuleFamily], prior: ledger::LnsCostPrior) {
+        let is_lns = |r: &ledger::RuleFamily| r.lns_class() == heur::LnsClass::Lns;
+        let mut lns: Vec<ledger::RuleFamily> = rules.iter().copied().filter(is_lns).collect();
+        if lns.len() < 2 {
+            return;
+        }
+        self.ledger.rank_lns_rules(&mut lns, prior);
+        for (slot, rule) in rules.iter_mut().filter(|r| is_lns(r)).zip(lns) {
+            *slot = rule;
+        }
+    }
+
     pub(crate) fn run_stage_with_node_context(
         &mut self,
         req: SuiteStageRequest<'_>,
@@ -1057,6 +1063,15 @@ impl HeurSuite {
             ),
         };
         rules.retain(|&rule| self.rule_inputs_ready(rule, req.relaxation));
+        let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
+        let eff_root_lp_sub = self
+            .lp_cost_hint_sub_ticks
+            .map_or(root_lp_sub, |h| root_lp_sub.max(h));
+        let lns_prior =
+            ledger::LnsCostPrior::for_model(&clock.weights(), req.model, eff_root_lp_sub);
+        if req.stage == heur::ExecutionStage::Root {
+            self.rank_root_lns_rules(&mut rules, lns_prior);
+        }
         let owned_st;
         let st = match req.structure {
             Some(existing) => existing,
@@ -1140,10 +1155,6 @@ impl HeurSuite {
             );
             let nnz = req.model.total_nnz().max(1);
             let nnz_u64 = u64::try_from(nnz).unwrap_or(u64::MAX);
-            let root_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::RootLp);
-            let eff_root_lp_sub = self
-                .lp_cost_hint_sub_ticks
-                .map_or(root_lp_sub, |h| root_lp_sub.max(h));
             let root_size_cap = if req.stage == heur::ExecutionStage::Root {
                 let nnz_sub = nnz_u64.saturating_mul(8_192).max(524_288);
                 Some(
@@ -1210,6 +1221,18 @@ impl HeurSuite {
                     bounded_elastic
                 } else {
                     raw_allowance.sub_ticks().min(bounded_elastic)
+                };
+                // A root sub-MIP gets at least one useful call or passes its share on.
+                let effective = if req.stage == heur::ExecutionStage::Root
+                    && rule.lns_class() == heur::LnsClass::Lns
+                {
+                    let useful = self.ledger.lns_useful_cost_sub_ticks(rule, lns_prior);
+                    if useful > rem_stage {
+                        continue;
+                    }
+                    effective.max(useful)
+                } else {
+                    effective
                 };
                 policy::DetBudget::from_sub_ticks(effective)
             } else if let Some(sc) = root_lns_cap.or(root_size_cap) {
@@ -1279,6 +1302,8 @@ impl HeurSuite {
             )?;
             let _ = frame.finish();
             let (spent, rule_lp_sub) = rule_mark.finish(clock);
+            self.ledger
+                .record_submip_reach(rule.slot(), spent, run_res.submip_reach);
             search_spent = search_spent.saturating_add(spent);
             self.last_stage_work.total_sub_ticks =
                 self.last_stage_work.total_sub_ticks.saturating_add(spent);
@@ -1978,6 +2003,7 @@ fn run_with_shared_structures(
             outcome,
             skeletons: Vec::new(),
             lock_fixing_partial: None,
+            submip_reach: submip::SubMipReach::NotRun,
         });
     }
 

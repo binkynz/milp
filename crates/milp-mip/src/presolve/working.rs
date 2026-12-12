@@ -1078,7 +1078,7 @@ pub fn canonicalize_terms(
 mod tests {
     use milp_core::problem;
 
-    use super::canonicalize_terms;
+    use super::super::working;
 
     fn id(slot: u32) -> problem::column::Id {
         problem::column::Id::new(slot)
@@ -1093,8 +1093,8 @@ mod tests {
                 .collect();
             let mut shuffled = sorted.clone();
             shuffled.reverse();
-            let fast = canonicalize_terms(&sorted);
-            let merged = canonicalize_terms(&shuffled);
+            let fast = working::canonicalize_terms(&sorted);
+            let merged = working::canonicalize_terms(&shuffled);
             assert_eq!(fast, merged);
             let out = fast.unwrap_or_default();
             assert!(out.iter().all(|&(_, c)| c != 0));
@@ -1102,6 +1102,6 @@ mod tests {
         }
         // Duplicates fall back to the merge and cancel exactly.
         let dup = [(id(3), 4_i64), (id(1), 2), (id(3), -4)];
-        assert_eq!(canonicalize_terms(&dup), Ok(vec![(1, 2)]));
+        assert_eq!(working::canonicalize_terms(&dup), Ok(vec![(1, 2)]));
     }
 }

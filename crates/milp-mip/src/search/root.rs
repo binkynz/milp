@@ -144,6 +144,9 @@ pub(crate) struct RootStageRequest<'a> {
     /// Cold root LP cost measured by earlier slices and epochs.
     pub(crate) prior_lp_cost: lp_cost::LpCostRecord,
     pub(crate) cut_schedule: RootCutSchedule,
+    /// Outer cap of the pre-LP gate: the caller's root stage cap, which a root-init slice's
+    /// stage-4 sentinel cap must not replace, since a resumed slice never re-enters the gate.
+    pub(crate) pre_lp_cap: Option<policy::DetBudget>,
 }
 
 /// Mutable search targets updated during [`run_root_stage`].
@@ -416,9 +419,9 @@ pub(crate) fn run_root_stage(
                                             execution,
                                             decision: gate_decision,
                                             exact_held: req_in.exact_held,
-                                            outer_cap_sub_ticks: effective_root_stage_cap_sub(
-                                                mip_policy,
-                                            ),
+                                            outer_cap_sub_ticks: req_in
+                                                .pre_lp_cap
+                                                .map(|cap| cap.sub_ticks().max(1)),
                                             cancel,
                                         },
                                         global_clock,
@@ -1098,7 +1101,6 @@ pub(crate) fn run_root_stage(
             }
 
             let root_lp_ref = root_lp_reference_sub(global_metrics, km, prior_root_lp_sub_ticks);
-            let min_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&mip_policy.heur.submip);
             let pass0_rules = stage4_pass0_rules(IncumbentPresence::of(best_incumbent.as_ref()));
             let mut run_stage4_pass =
                 |pass_cap_raw: u64,
@@ -1210,6 +1212,14 @@ pub(crate) fn run_root_stage(
                 let gap_scale = smooth_gap_scale_from_ratio(rel_gap);
                 let budgets = compute_stage4_budgets(root_lp_ref, remaining_root_cap);
                 suite_driver.set_lp_cost_hint_sub_ticks(budgets.w_ref);
+                // Same reference the suite prices its per-rule grants from.
+                let lns_prior = heur::ledger::LnsCostPrior::for_model(
+                    &mip_policy.execution.family_weights(),
+                    km,
+                    global_metrics
+                        .phase_sub_ticks(metrics::Phase::RootLp)
+                        .max(budgets.w_ref),
+                );
                 let scaled_min_floor =
                     ((budgets.min_stage_floor as f64) * (gap_scale / 0.20).min(1.0)).round() as u64;
                 let raw_phase_cap = (((budgets.base_phase_cap as f64) * gap_scale).round() as u64)
@@ -1365,10 +1375,19 @@ pub(crate) fn run_root_stage(
 
                         // Dispatch the independent roles concurrently, each with exactly the share
                         // it would receive on the main thread; the remaining roles continue below.
+                        let lns_need = stage4_role_rules(
+                            Stage4PassKind::LnsRens,
+                            IncumbentPresence::of(best_incumbent.as_ref()),
+                            post_p0_scale,
+                            suite_driver.pool.entries().len(),
+                        )
+                        .map_or(0, |rules| {
+                            lns_useful_need_sub_ticks(&suite_driver.ledger, lns_prior, rules)
+                        });
                         if should_dispatch_parallel_stage4(
                             best_incumbent.is_some(),
                             rem_after_p0,
-                            min_lns_sub,
+                            lns_need,
                         ) {
                             for vi in &verified_incumbents {
                                 if let Some(crushed) =
@@ -1388,7 +1407,10 @@ pub(crate) fn run_root_stage(
                                 phase_cap: post_p0_phase_cap,
                                 rem_phase: rem_after_p0,
                                 w_ref: post_p0_budgets.w_ref,
-                                min_lns_sub,
+                                lns_cost: LnsRoleCost {
+                                    ledger: &suite_driver.ledger,
+                                    prior: lns_prior,
+                                },
                                 setup_sub: lp_role_setup_sub,
                             });
                             let pool_snapshot: Vec<heur::PrimalCandidate> = suite_driver
@@ -1486,10 +1508,17 @@ pub(crate) fn run_root_stage(
                     setup_sub: lp_role_setup_sub,
                 })
                 .min(rem_phase);
-                if pass_kind.is_lns() && raw_share < min_lns_sub {
-                    completed_mask |= pass_kind.mask_bit();
-                    continue;
-                }
+                // A sub-MIP role gets at least one useful call of its cheapest rule, or is skipped.
+                let raw_share = if pass_kind.is_lns() {
+                    let need = lns_useful_need_sub_ticks(&suite_driver.ledger, lns_prior, rules);
+                    if need > rem_phase {
+                        completed_mask |= pass_kind.mask_bit();
+                        continue;
+                    }
+                    raw_share.max(need)
+                } else {
+                    raw_share
+                };
                 if raw_share == 0 {
                     completed_mask |= pass_kind.mask_bit();
                     continue;
@@ -1986,9 +2015,10 @@ fn stage4_role_share(input: Stage4ShareInput<'_>) -> u64 {
 const JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
 const CUTOFF_JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::CutoffJump];
 const PUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityPump];
-const DIVE_FRACTIONAL_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-    heur::ledger::DiveArm::Fractional,
-)];
+const DIVE_FRACTIONAL_RULES: &[heur::ledger::RuleFamily] = &[
+    heur::ledger::RuleFamily::Shift,
+    heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
+];
 const DIVE_LINESEARCH_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
     heur::ledger::DiveArm::Linesearch,
 )];
@@ -2071,8 +2101,29 @@ struct Stage4ConcurrentRoleInput<'a> {
     phase_cap: u64,
     rem_phase: u64,
     w_ref: u64,
-    min_lns_sub: u64,
+    lns_cost: LnsRoleCost<'a>,
     setup_sub: u64,
+}
+
+/// Root suite ledger and prior that price one useful sub-MIP call per LNS rule.
+#[derive(Clone, Copy)]
+struct LnsRoleCost<'a> {
+    ledger: &'a heur::HeuristicLedger,
+    prior: heur::ledger::LnsCostPrior,
+}
+
+/// Cheapest useful sub-MIP call among the LNS rules of `rules`; `0` when none is a sub-MIP.
+fn lns_useful_need_sub_ticks(
+    ledger: &heur::HeuristicLedger,
+    prior: heur::ledger::LnsCostPrior,
+    rules: &[heur::ledger::RuleFamily],
+) -> u64 {
+    rules
+        .iter()
+        .filter(|r| r.lns_class() == heur::LnsClass::Lns)
+        .map(|&r| ledger.lns_useful_cost_sub_ticks(r, prior))
+        .min()
+        .unwrap_or(0)
 }
 
 /// Concurrent roles still pending, in schedule order, each with the share it would receive
@@ -2102,9 +2153,17 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
             setup_sub: input.setup_sub,
         })
         .min(rem_phase);
-        let admitted =
-            budget_sub_ticks > 0 && (!role.kind.is_lns() || budget_sub_ticks >= input.min_lns_sub);
-        if admitted {
+        let budget_sub_ticks = if role.kind.is_lns() {
+            let need =
+                lns_useful_need_sub_ticks(input.lns_cost.ledger, input.lns_cost.prior, rules);
+            if need > rem_phase {
+                continue;
+            }
+            budget_sub_ticks.max(need)
+        } else {
+            budget_sub_ticks
+        };
+        if budget_sub_ticks > 0 {
             rem_phase = rem_phase.saturating_sub(budget_sub_ticks);
             out.push(Stage4WorkerRole {
                 kind: role.kind,
@@ -2143,12 +2202,10 @@ const fn stage4_pass0_rules(incumbent: IncumbentPresence) -> &'static [heur::led
         heur::ledger::RuleFamily::LockFixing,
         heur::ledger::RuleFamily::DepGraph,
         heur::ledger::RuleFamily::RapidClique,
-        heur::ledger::RuleFamily::Shift,
         heur::ledger::RuleFamily::SetCover,
     ];
     const WITH_INCUMBENT: &[heur::ledger::RuleFamily] = &[
         heur::ledger::RuleFamily::Rounding,
-        heur::ledger::RuleFamily::Shift,
         heur::ledger::RuleFamily::SetCover,
     ];
 
@@ -2338,12 +2395,14 @@ fn is_better_incumbent(
     })
 }
 
+/// With an incumbent the concurrent batch dispatches only when the phase still affords one
+/// useful call of the LNS role.
 fn should_dispatch_parallel_stage4(
     has_incumbent: bool,
     rem_after_p0: u64,
-    min_lns_sub: u64,
+    lns_need_sub: u64,
 ) -> bool {
-    !has_incumbent || rem_after_p0 >= min_lns_sub
+    !has_incumbent || rem_after_p0 >= lns_need_sub
 }
 
 fn record_verified_incumbent(
@@ -2880,6 +2939,7 @@ mod tests {
                 prior_root_lp_sub_ticks: 0,
                 prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::DeferToNextSlice,
+                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
             },
             super::RootStageTargets {
                 cut_pool: &mut cut_pool,
@@ -2928,6 +2988,7 @@ mod tests {
                 prior_root_lp_sub_ticks: root_lp_after_init,
                 prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                pre_lp_cap: tight_pol.search.budgets.root_stage_cap,
             },
             super::RootStageTargets {
                 cut_pool: &mut cut_pool,
@@ -2975,6 +3036,7 @@ mod tests {
                 prior_root_lp_sub_ticks: root_lp_after_tight,
                 prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
             },
             super::RootStageTargets {
                 cut_pool: &mut cut_pool,
@@ -3047,9 +3109,13 @@ mod tests {
             super::stage4_pass0_rules(super::IncumbentPresence::Present),
             &[
                 heur::ledger::RuleFamily::Rounding,
-                heur::ledger::RuleFamily::Shift,
                 heur::ledger::RuleFamily::SetCover,
             ]
+        );
+        // The LP-guided shift runs in the fractional dive role, ahead of the dive.
+        assert_eq!(
+            super::DIVE_FRACTIONAL_RULES.first(),
+            Some(&heur::ledger::RuleFamily::Shift)
         );
         // Without an incumbent, fix-and-propagate, implication-graph, and rapid constructive
         // rules keep running after the root LP.
@@ -3098,6 +3164,93 @@ mod tests {
         );
         let prob = b.build().expect("problem");
         crate::kernel::model::Model::from_problem(&prob).expect("model")
+    }
+
+    /// Root sub-MIP admission follows the priced useful-call cost with no fixed floor: across
+    /// root-LP, model-size, incumbent and rule-count (K = 1, 2, 3) ladders, an LNS role is admitted
+    /// exactly when the phase left at its turn affords its cheapest rule's useful call, its grant
+    /// covers that call, admissions never shrink as the root LP grows, and the batch fits the phase.
+    #[test]
+    fn root_lns_admission_is_priced_and_continuous_across_ladders() {
+        let weights = clock::FamilyWeights::default();
+        let roles = policy::RootRolePolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let ledger = heur::HeuristicLedger::new();
+        let mut prev_setup = 0_u64;
+        for n in [16_usize, 256, 4_096] {
+            let km = chain_model(n);
+            let setup =
+                crate::heur::ledger::LnsCostPrior::for_model(&weights, &km, 0).setup_sub_ticks;
+            assert!(
+                setup > prev_setup,
+                "setup grows with the model ({n} columns)"
+            );
+            prev_setup = setup;
+            for (incumbent, gap_scale, k) in [
+                (super::IncumbentPresence::Absent, 1.0, 1),
+                (super::IncumbentPresence::Present, 0.25, 2),
+                (super::IncumbentPresence::Present, 1.0, 3),
+            ] {
+                let order = super::stage4_role_order(incumbent);
+                let mut prev_admitted = 0_usize;
+                for w in [
+                    2_048_u64,
+                    8_192,
+                    32_768,
+                    65_536,
+                    131_072,
+                    262_144,
+                    1 << 20,
+                    1 << 22,
+                ] {
+                    let w_ref = wu(w);
+                    let phase_cap = w_ref.saturating_mul(4);
+                    let prior = crate::heur::ledger::LnsCostPrior::for_model(&weights, &km, w_ref);
+                    let batch = super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
+                        order: &order,
+                        roles: &roles,
+                        incumbent,
+                        completed_mask: super::Stage4PassKind::Constructive.mask_bit(),
+                        lns_cap: policy::SubMipPolicy::default().submip_work_cap.sub_ticks(),
+                        gap_scale,
+                        pool_len: 2,
+                        phase_cap,
+                        rem_phase: phase_cap,
+                        w_ref,
+                        lns_cost: super::LnsRoleCost {
+                            ledger: &ledger,
+                            prior,
+                        },
+                        setup_sub: 0,
+                    });
+                    let total: u64 = batch.iter().map(|r| r.budget_sub_ticks).sum();
+                    assert!(total <= phase_cap);
+                    let mut rem = phase_cap;
+                    let mut admitted = 0_usize;
+                    for role in order.iter().filter(|r| r.kind.runs_concurrently()) {
+                        let Some(rules) =
+                            super::stage4_role_rules(role.kind, incumbent, gap_scale, 2)
+                        else {
+                            continue;
+                        };
+                        let got = batch.iter().find(|b| b.kind == role.kind);
+                        if role.kind.is_lns() {
+                            assert_eq!(rules.len(), k);
+                            let need = super::lns_useful_need_sub_ticks(&ledger, prior, rules);
+                            assert_eq!(got.is_some(), need <= rem, "n={n} w={w} K={k}");
+                            if let Some(g) = got {
+                                assert!(g.budget_sub_ticks >= need);
+                                admitted += 1;
+                            }
+                        }
+                        rem = rem.saturating_sub(got.map_or(0, |g| g.budget_sub_ticks));
+                    }
+                    assert!(admitted >= prev_admitted, "n={n} w={w} K={k}");
+                    prev_admitted = admitted;
+                }
+                assert_eq!(prev_admitted, 1, "the largest root LP admits the LNS role");
+            }
+        }
     }
 
     /// The LP-guided roles (dives and pump) receive the priced model setup on top of their
@@ -3172,10 +3325,18 @@ mod tests {
             phase_cap,
             rem_phase: phase_cap,
             w_ref,
-            min_lns_sub: 0,
+            lns_cost: super::LnsRoleCost {
+                ledger: &heur::HeuristicLedger::new(),
+                prior: ZERO_LNS_PRIOR,
+            },
             setup_sub: 0,
         })
     }
+
+    const ZERO_LNS_PRIOR: crate::heur::ledger::LnsCostPrior = crate::heur::ledger::LnsCostPrior {
+        setup_sub_ticks: 0,
+        root_lp_sub_ticks: 0,
+    };
 
     #[test]
     fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once() {
@@ -3301,7 +3462,10 @@ mod tests {
                     phase_cap,
                     rem_phase,
                     w_ref: wu(2_097_152),
-                    min_lns_sub: 0,
+                    lns_cost: super::LnsRoleCost {
+                        ledger: &heur::HeuristicLedger::new(),
+                        prior: ZERO_LNS_PRIOR,
+                    },
                     setup_sub: 0,
                 });
                 assert!(!batch.is_empty());
@@ -3419,6 +3583,7 @@ mod tests {
                 prior_root_lp_sub_ticks: 0,
                 prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                pre_lp_cap: tight_pol.search.budgets.root_stage_cap,
             },
             super::RootStageTargets {
                 cut_pool: &mut cut_pool,
@@ -3442,8 +3607,7 @@ mod tests {
     #[test]
     fn stage4_dispatches_identically_under_single_and_double_work_budget() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let min_lns =
-            crate::heur::ledger::min_tree_lns_budget_sub_ticks(&policy::SubMipPolicy::default());
+        let min_lns = wu(32_768);
         assert!(super::should_dispatch_parallel_stage4(
             false,
             wu(1_000),
@@ -3547,6 +3711,7 @@ mod tests {
                     prior_root_lp_sub_ticks: wu(50_000),
                     prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                     cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
+                    pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
                 },
                 super::RootStageTargets {
                     cut_pool: &mut cut_pool,
@@ -3567,7 +3732,7 @@ mod tests {
             )
         };
 
-        // L = 40,960 WU (< 2 * min_lns_sub) vs 2L = 81,920 WU must dispatch identically before L.
+        // L = 40,960 WU vs 2L = 81,920 WU must dispatch identically before L.
         let budget_l = wu(40_960);
         let (out_l, work_l, heur_l, ledger_l) = run_with_limit(budget_l);
         let (out_2l, work_2l, heur_2l, ledger_2l) = run_with_limit(budget_l.saturating_mul(2));

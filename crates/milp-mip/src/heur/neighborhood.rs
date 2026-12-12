@@ -353,6 +353,7 @@ pub(crate) fn run_rens_with_context(
             candidate: cand,
             lp_solves: u64::from(solved_lp),
             presolve_infeasible: false,
+            ..Default::default()
         });
     }
 

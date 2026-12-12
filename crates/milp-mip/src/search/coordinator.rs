@@ -648,6 +648,7 @@ pub(crate) fn solve_single_level_with_control(
                     prior_root_lp_sub_ticks,
                     prior_lp_cost: prior_metrics.lp_cost(),
                     cut_schedule,
+                    pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
                 },
                 root::RootStageTargets {
                     cut_pool: &mut input.clone_state.carried_cuts,

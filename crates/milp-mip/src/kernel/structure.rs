@@ -971,7 +971,6 @@ fn extract_structure_gubs(
     let cols = km.columns();
     let mut bin_terms: Vec<model::CsrTerm> = Vec::new();
     let mut non_bin: Vec<model::CsrTerm> = Vec::new();
-    let mut sorted_cols: Vec<column::Id> = Vec::new();
     let mut gub_scratch = WeightedGubScratch::default();
 
     for (slot, row) in km.linear_rows().iter().enumerate() {
@@ -1014,14 +1013,8 @@ fn extract_structure_gubs(
 
         if let [only_nb] = non_bin.as_slice() {
             if bin_terms.len() >= 2
-                && let Some(c_idx) = find_covering_clique(
-                    row.id,
-                    only_nb.column,
-                    &bin_terms,
-                    &out.cliques,
-                    &mut sorted_cols,
-                    clock,
-                )
+                && let Some(c_idx) =
+                    find_covering_clique(row.id, only_nb.column, &bin_terms, &out.cliques, clock)
                 && seen_gubs.insert((only_nb.column, c_idx))
             {
                 out.gubs.insert(GubLink {
@@ -1281,12 +1274,14 @@ fn sole_uncovered_term(rec: &CliqueRecord, sorted_terms: &[(column::Id, usize)])
     sole
 }
 
+/// Best clique holding every column of `bin_terms` but not `target`, no column twice, and not
+/// supported by `row_id`. Members are sorted, so membership is a binary search and a repeated
+/// column sits in adjacent slots.
 fn find_covering_clique(
     row_id: constraint::Id,
     target: column::Id,
     bin_terms: &[model::CsrTerm],
     cliques: &CliqueTable,
-    sorted_cols: &mut Vec<column::Id>,
     clock: &mut clock::DetClock,
 ) -> Option<usize> {
     if bin_terms.len() < 2 || clock.is_frame_expired() {
@@ -1320,36 +1315,23 @@ fn find_covering_clique(
             clock.record(clock::CounterFamily::Detection, 1);
             continue;
         }
+        let probes = bin_terms.len().saturating_add(1);
+        let search = probes.saturating_mul(
+            usize::try_from(usize::BITS.saturating_sub(rec.members.len().leading_zeros()))
+                .unwrap_or(usize::MAX),
+        );
         clock.record(
             clock::CounterFamily::Detection,
-            u64::try_from(
-                rec.members
-                    .len()
-                    .saturating_add(bin_terms.len())
-                    .div_ceil(8)
-                    .max(1),
-            )
-            .unwrap_or(1),
+            u64::try_from(rec.members.len().saturating_add(search).div_ceil(8).max(1)).unwrap_or(1),
         );
-        sorted_cols.clear();
-        let mut contains_target = false;
-        for m in &rec.members {
-            if m.column == target {
-                contains_target = true;
-                break;
-            }
-            sorted_cols.push(m.column);
-        }
-        if contains_target {
-            continue;
-        }
-        sorted_cols.sort_unstable();
-        if sorted_cols.windows(2).any(|w| w.first() == w.get(1)) {
-            continue;
-        }
-        if !bin_terms
-            .iter()
-            .all(|t| sorted_cols.binary_search(&t.column).is_ok())
+        let holds = |col: column::Id| rec.members.binary_search_by_key(&col, |m| m.column).is_ok();
+        if holds(target)
+            || rec
+                .members
+                .iter()
+                .zip(rec.members.iter().skip(1))
+                .any(|(a, b)| a.column == b.column)
+            || !bin_terms.iter().all(|t| holds(t.column))
         {
             continue;
         }
@@ -1733,7 +1715,6 @@ mod tests {
             .map(|(i, t)| (i, t.coeff.unsigned_abs(), t.column))
             .collect();
         target_order.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.2.cmp(&r.2)));
-        let mut sorted_cols: Vec<column::Id> = Vec::new();
         let mut rest: Vec<model::CsrTerm> = Vec::new();
         let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
         for &(skip_idx, _, _) in &target_order {
@@ -1753,14 +1734,9 @@ mod tests {
                     rest.push(other);
                 }
             }
-            if let Some(c_idx) = structure::find_covering_clique(
-                row_id,
-                t.column,
-                &rest,
-                cliques,
-                &mut sorted_cols,
-                clock,
-            ) && let Some(rec) = cliques.records().get(c_idx)
+            if let Some(c_idx) =
+                structure::find_covering_clique(row_id, t.column, &rest, cliques, clock)
+                && let Some(rec) = cliques.records().get(c_idx)
             {
                 let key = (
                     rec.sense == structure::CliqueSense::ExactlyOne,
@@ -1895,6 +1871,99 @@ mod tests {
             }
         }
         n + 1 == bin_terms.len() && !rec.members.iter().any(|m| m.column == target)
+    }
+
+    /// The covering search before members were probed in place: it copied and sorted every
+    /// visited clique's columns.
+    fn sorting_covering_clique(
+        row_id: constraint::Id,
+        target: column::Id,
+        bin_terms: &[model::CsrTerm],
+        cliques: &structure::CliqueTable,
+    ) -> Option<usize> {
+        if bin_terms.len() < 2 {
+            return None;
+        }
+        let rarest = bin_terms
+            .iter()
+            .map(|t| (cliques.cliques_of(t.column).len(), t.column))
+            .min()?;
+        type Ranked = ((bool, bool, usize, bool), std::cmp::Reverse<usize>);
+        let mut best: Option<Ranked> = None;
+        for &c_idx in cliques.cliques_of(rarest.1) {
+            let rec = cliques.records().get(c_idx).unwrap();
+            let mut cols: Vec<column::Id> = rec.members.iter().map(|m| m.column).collect();
+            cols.sort_unstable();
+            if rec.support == Some(row_id)
+                || rec.members.len() < bin_terms.len()
+                || cols.contains(&target)
+                || cols.windows(2).any(|w| w.first() == w.get(1))
+                || !bin_terms
+                    .iter()
+                    .all(|t| cols.binary_search(&t.column).is_ok())
+            {
+                continue;
+            }
+            let key = (
+                rec.sense == structure::CliqueSense::ExactlyOne,
+                rec.members.len() == bin_terms.len(),
+                usize::MAX - rec.members.len(),
+                rec.support.is_some(),
+            );
+            best = best.max(Some((key, std::cmp::Reverse(c_idx))));
+        }
+        best.map(|(_, std::cmp::Reverse(c_idx))| c_idx)
+    }
+
+    #[test]
+    fn covering_search_matches_sorting_search_and_charges_member_probes() {
+        let mut rng = Lcg(0xc0e5);
+        let mut found = 0_usize;
+        for scale in 1..=4_u32 {
+            for _ in 0..300 {
+                let (row_id, mut bin_terms, table) = random_instance(&mut rng, scale);
+                let target = bin_terms.pop().unwrap().column;
+                bin_terms.retain(|t| t.column != target);
+                let Some(rarest) = bin_terms
+                    .iter()
+                    .map(|t| (table.cliques_of(t.column).len(), t.column))
+                    .min_by_key(|&(len, _)| len)
+                else {
+                    continue;
+                };
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let fast =
+                    structure::find_covering_clique(row_id, target, &bin_terms, &table, &mut clk);
+                let reference = sorting_covering_clique(row_id, target, &bin_terms, &table);
+                assert_eq!(fast, reference, "scale={scale}");
+                found += usize::from(fast.is_some());
+                if bin_terms.len() < 2 || rarest.0 == 0 {
+                    continue;
+                }
+
+                // One row scan, then per visited clique a member scan plus one binary search
+                // per term and for the target.
+                let probes =
+                    |m: usize| (bin_terms.len() + 1) * (usize::BITS - m.leading_zeros()) as usize;
+                let ops: u64 = std::iter::once(bin_terms.len().div_ceil(8).max(1))
+                    .chain(table.cliques_of(rarest.1).iter().map(|&c| {
+                        let rec = table.records().get(c).unwrap();
+                        if rec.support == Some(row_id) || rec.members.len() < bin_terms.len() {
+                            1
+                        } else {
+                            (rec.members.len() + probes(rec.members.len()))
+                                .div_ceil(8)
+                                .max(1)
+                        }
+                    }))
+                    .map(|o| u64::try_from(o).unwrap())
+                    .sum();
+                let unit = u64::from(clk.weights().rate(clock::CounterFamily::Detection));
+                assert_eq!(clk.spent_sub_ticks(), ops * unit, "scale={scale}");
+            }
+        }
+        assert!(found > 0);
     }
 
     #[test]

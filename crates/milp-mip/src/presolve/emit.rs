@@ -1064,6 +1064,7 @@ mod tests {
             gubs: structure::GubTable::new(),
             implications: structure::ImplicationTable::new(),
             modified: false,
+            cover: clique::CoverIndex::default(),
         };
         let root_val = structure::global_validity();
         let c_idx = ca.cliques.insert(structure::CliqueRecord {
