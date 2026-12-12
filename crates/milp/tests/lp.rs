@@ -455,3 +455,73 @@ fn pure_lps_through_the_mip_entry_point_match_the_lp_path() {
         assert!(out_hard.is_unbounded(), "{out_hard:?}");
     }
 }
+
+#[test]
+fn pure_lps_through_the_mip_entry_point_keep_options_and_outcome_semantics() {
+    let mut m = model::Model::new();
+    let vars: Vec<model::Var> = (0..40).map(|_| m.real_var(0.0..=10.0).unwrap()).collect();
+    for row in 0..30_usize {
+        let lhs: model::LinearExpr = vars
+            .iter()
+            .enumerate()
+            .map(|(j, &v)| (v, i64::try_from(1 + 2 * ((row * 7 + j * 3) % 5)).unwrap()))
+            .collect();
+        m.constrain(lhs.le(i64::try_from(50 + row).unwrap()))
+            .unwrap();
+    }
+    let obj: model::LinearExpr = vars
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| (v, i64::try_from(3 + j % 11).unwrap()))
+        .collect();
+    let level = m.maximize(obj).unwrap();
+    let built = m.build().unwrap();
+    assert!(built.is_pure_lp());
+
+    // The verified optimum is reported once to the observer, with LP-shaped statistics.
+    let mut events = Vec::new();
+    let mut obs = outcome::FnObserver::new(|ev: &outcome::ProgressEvent| events.push(ev.clone()));
+    let out = built
+        .solve_with(&options::Options::new(), &[], None, Some(&mut obs))
+        .unwrap();
+    let outcome::Outcome::Optimal(opt) = &out else {
+        panic!("expected Optimal, got {out:?}");
+    };
+    support::assert_outcome_valid("observed_lp", &built, &out);
+    assert_eq!(opt.stats().nodes, 0);
+    assert_eq!(opt.stats().lp_solves, 1);
+    assert_eq!(
+        opt.stats().work_units,
+        opt.levels().first().unwrap().work_units
+    );
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        outcome::ProgressEvent::IncumbentAccepted { objective, .. } if objective == opt.objective()
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, outcome::ProgressEvent::LevelSettled { .. }))
+    );
+
+    // A level-0 work budget binds the LP like the global one, and warm starts are still checked.
+    let tight = options::Budget::Work(milp::work_units!(1));
+    for opts in [
+        options::Options::new().with_budget(tight),
+        options::Options::new()
+            .with_level_override(level, options::LevelOptions::new().with_budget(tight)),
+    ] {
+        let out_wl = built.solve(&opts).unwrap();
+        support::assert_outcome_valid("tight_lp", &built, &out_wl);
+        assert_eq!(
+            out_wl.as_unknown().map(outcome::Unknown::reason),
+            Some(outcome::StopReason::WorkLimit),
+            "{out_wl:?}"
+        );
+    }
+    let bad_start = outcome::WarmStart::from_vec(vec![exact::Rational::zero()]);
+    assert!(matches!(
+        built.solve_with(&options::Options::new(), &[bad_start], None, None),
+        Err(outcome::SolveError::InvalidWarmStart { .. })
+    ));
+}

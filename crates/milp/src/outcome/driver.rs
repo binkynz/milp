@@ -11,7 +11,7 @@ use milp_exact::number;
 use milp_mip::search as mip_search;
 use milp_mip::search::SolveDriver as _;
 
-use crate::outcome::{lazy as lazy_adapter, translate};
+use crate::outcome::{lazy as lazy_adapter, pure_lp, translate};
 use crate::{exec, model, options, outcome};
 
 pub(crate) fn solve(
@@ -44,6 +44,7 @@ pub(crate) fn solve(
             cancel_param: cancel,
             cancel_opt: opts.cancel.as_ref(),
             cert_cap_bytes: None,
+            pure_lp: pure_lp::PureLpRoute::for_model(built, opts),
         },
         observer,
     )
@@ -87,6 +88,7 @@ pub(crate) fn solve_certified(
             cancel_param: cancel,
             cancel_opt: opts.cancel.as_ref(),
             cert_cap_bytes: Some(opts.proof_memory.as_bytes()),
+            pure_lp: None,
         },
         observer,
     )
@@ -105,6 +107,8 @@ struct SolveInput<'a> {
     cancel_param: Option<&'a exec::CancelToken>,
     cancel_opt: Option<&'a exec::CancelToken>,
     cert_cap_bytes: Option<u64>,
+    /// Set when the model is a pure LP solved on the exact LP path instead of the MIP search.
+    pure_lp: Option<pure_lp::PureLpRoute>,
 }
 
 fn run_solve(
@@ -146,7 +150,7 @@ fn run_solve(
         scaled_starts.push(start);
     }
 
-    let internal_cancel = clock::CancelToken::new();
+    let internal_cancel = exec::CancelToken::new();
     // Propagate pre-cancelled caller tokens synchronously before spawning WatchdogGuard
     // so the solver never executes pre-LP heuristics or LP work before the background poll wakes.
     if input
@@ -168,7 +172,7 @@ fn run_solve(
             input.built.lazy_callbacks(),
             rescale_arc,
             &fault,
-            internal_cancel.clone(),
+            internal_cancel.as_core().clone(),
         );
         let with_fam = (**prob_arc).clone().with_families(families).map_err(|_| {
             outcome::SolveError::InvalidOptions {
@@ -184,7 +188,7 @@ fn run_solve(
     let timeout_flag = Arc::new(AtomicBool::new(false));
     let _watchdog = if needs_watchdog {
         Some(WatchdogGuard::spawn(
-            internal_cancel.clone(),
+            internal_cancel.as_core().clone(),
             Arc::clone(&timeout_flag),
             input.time_limit.map(options::TimeLimit::as_duration),
             input.cancel_param.cloned(),
@@ -194,8 +198,18 @@ fn run_solve(
         None
     };
 
+    if let Some(route) = input.pure_lp {
+        return pure_lp::solve(
+            input.built,
+            route,
+            &internal_cancel,
+            || timeout_flag.load(Ordering::Acquire),
+            observer,
+        );
+    }
+
     let req = mip_search::SearchRequest::new(prob_ref, input.mip_policy, input.execution.to_core())
-        .with_cancel(Some(&internal_cancel))
+        .with_cancel(Some(internal_cancel.as_core()))
         .with_initial_starts(&scaled_starts)
         .with_level_overrides(input.level_policies);
 

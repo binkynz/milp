@@ -1,0 +1,185 @@
+//! Dispatch of pure linear programs solved through [`model::BuiltModel::solve`] onto the exact
+//! [`lp::LpSolver`] path (presolve, simplex, and exact reconstruction from the final basis), so a
+//! continuous single-level model is solved by one LP engine whichever entry point is used.
+//!
+//! The LP result maps onto the MIP [`outcome::Outcome`] vocabulary: an exactly verified optimum is
+//! `Optimal`, a proven infeasible or unbounded LP keeps its status (with the recession ray), and
+//! an unsettled solve is `Unknown` with the work-limit, cancellation, time-limit, or `Aborted`
+//! (engine fault) reason.
+
+use crate::{exact, exec, lp, model, options, outcome};
+
+/// Caller options that apply to a pure-LP solve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PureLpRoute {
+    work_limit: Option<options::WorkUnits>,
+    seed: u64,
+}
+
+impl PureLpRoute {
+    /// Returns the route for `built` when it is a pure LP, keeping the tighter of the global and
+    /// level-0 work budgets (node and solution budgets do not bind an LP).
+    pub(crate) fn for_model(built: &model::BuiltModel, opts: &options::Options) -> Option<Self> {
+        if !built.is_pure_lp() {
+            return None;
+        }
+        let work = |budget: options::Budget| match budget {
+            options::Budget::Work(units) => Some(units),
+            options::Budget::Unlimited
+            | options::Budget::Nodes(_)
+            | options::Budget::Solutions(_) => None,
+        };
+        let level = opts
+            .level_overrides
+            .get(&model::LevelId::from_slot(0))
+            .and_then(|lvl| lvl.budget)
+            .and_then(work);
+        let work_limit = match (work(opts.budget), level) {
+            (Some(a), Some(b)) => Some(if b.get() < a.get() { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        Some(Self {
+            work_limit,
+            seed: opts.seed.get(),
+        })
+    }
+}
+
+/// Solves pure-LP `built` under `route`, observing `cancel`; `timed_out` reports whether a
+/// cancellation came from the wall-clock limit.
+pub(crate) fn solve(
+    built: &model::BuiltModel,
+    route: PureLpRoute,
+    cancel: &exec::CancelToken,
+    timed_out: impl Fn() -> bool,
+    observer: Option<&mut dyn outcome::Observer>,
+) -> Result<outcome::Outcome, outcome::SolveError> {
+    let lp_err = |e: lp::LpError| outcome::SolveError::InvalidOptions {
+        detail: e.to_string(),
+    };
+    let mut solver = lp::LpSolver::from_built(built).map_err(lp_err)?;
+    let mut lp_opts = lp::LpOptions::new()
+        .with_presolve(lp::LpPresolve::Auto)
+        .with_cancel(cancel.clone());
+    lp_opts.work_limit = route.work_limit;
+    lp_opts.seed = route.seed;
+    let sol = solver.solve_with(&lp_opts).map_err(lp_err)?;
+
+    let level = model::LevelId::from_slot(0);
+    let work_units = sol.work_units();
+    let stats = outcome::Stats {
+        lp_solves: 1,
+        simplex_pivots: sol.pivots(),
+        work_units,
+        phases: outcome::PhaseWork {
+            root_lp: work_units,
+            node_lp_work_units: work_units,
+            ..outcome::PhaseWork::default()
+        },
+        ..outcome::Stats::default()
+    };
+    let level_outcome =
+        |status, objective: Option<&exact::Rational>, dual_bound| outcome::LevelOutcome {
+            level,
+            status,
+            objective: objective.cloned(),
+            dual_bound,
+            hold: outcome::LevelHold::None,
+            nodes: 0,
+            work_units,
+        };
+
+    let out = match (sol.status(), sol.objective()) {
+        (lp::Status::Optimal, Some(obj)) => {
+            let values = (0..built.num_vars())
+                .map(|slot| {
+                    sol.primals()
+                        .get(slot)
+                        .cloned()
+                        .unwrap_or_else(exact::Rational::zero)
+                })
+                .collect();
+            outcome::Outcome::Optimal(outcome::Optimal {
+                objectives: vec![obj.clone()],
+                solution: outcome::Solution::new(values),
+                levels: vec![level_outcome(
+                    outcome::LevelStatus::Optimal,
+                    Some(obj),
+                    Some(obj.clone()),
+                )],
+                stats,
+                certificate: None,
+            })
+        }
+        (lp::Status::Infeasible, _) => outcome::Outcome::Infeasible(outcome::Infeasible {
+            level: Some(level),
+            ray: None,
+            levels: vec![level_outcome(outcome::LevelStatus::Infeasible, None, None)],
+            stats,
+            certificate: None,
+        }),
+        (lp::Status::Unbounded, _) => {
+            let ray = sol.ray().and_then(|r| {
+                let entries: Vec<(model::Var, i128)> = r
+                    .entries()
+                    .iter()
+                    .filter(|&&(_, step)| step != 0)
+                    .filter_map(|&(var, step)| {
+                        u32::try_from(var.index())
+                            .ok()
+                            .map(|slot| (model::Var::from_slot(slot), step))
+                    })
+                    .collect();
+                (!entries.is_empty()).then(|| outcome::Ray::new(level, entries))
+            });
+            outcome::Outcome::Unbounded(outcome::Unbounded {
+                level: Some(level),
+                ray,
+                base_solution: None,
+                levels: vec![level_outcome(outcome::LevelStatus::Unbounded, None, None)],
+                stats,
+                certificate: None,
+            })
+        }
+        _ => {
+            let reason = match sol.stop_reason() {
+                Some(outcome::StopReason::Cancelled) if timed_out() => {
+                    outcome::StopReason::TimeLimit
+                }
+                Some(
+                    reason @ (outcome::StopReason::WorkLimit | outcome::StopReason::Cancelled),
+                ) => reason,
+                _ => outcome::StopReason::Aborted,
+            };
+            let dual_bound = sol.safe_dual_bound().cloned();
+            outcome::Outcome::Unknown(outcome::Unknown {
+                reason,
+                dual_bound: dual_bound.clone(),
+                ray: None,
+                levels: vec![level_outcome(
+                    outcome::LevelStatus::Unknown,
+                    None,
+                    dual_bound,
+                )],
+                stats,
+                certificate: None,
+            })
+        }
+    };
+
+    if let Some(obs) = observer {
+        if let Some(obj) = out.objective() {
+            obs.on_event(&outcome::ProgressEvent::IncumbentAccepted {
+                level,
+                objective: obj.clone(),
+            });
+        }
+        if let Some(lvl) = out.levels().first() {
+            obs.on_event(&outcome::ProgressEvent::LevelSettled {
+                outcome: lvl.clone(),
+            });
+        }
+    }
+
+    Ok(out)
+}

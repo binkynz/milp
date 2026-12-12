@@ -4,6 +4,7 @@
 
 pub(crate) mod driver;
 pub(crate) mod lazy;
+pub(crate) mod pure_lp;
 pub(crate) mod translate;
 
 use std::fmt;

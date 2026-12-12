@@ -119,13 +119,16 @@ pub(crate) fn solve_pure_lp(
         ));
     }
 
-    // The LP is the whole solve: bound it by the root-stage and global work budgets only, not by
-    // the per-node work or pivot caps.
-    let mut req = root_cuts::root_lp_request(
-        mip_policy,
-        problem.constraints().len(),
-        search::remaining_work_sub_ticks(mip_policy, global_clock),
-    );
+    // The LP is the whole solve: bound it and its exact verification together by the root-stage
+    // and global work budgets only, not by the per-node work cap.
+    let remaining = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    let mut req = root_cuts::root_lp_request(mip_policy, problem.constraints().len(), remaining);
+    let allowance = Allowance {
+        cap: (mip_policy.search.budgets.root_stage_cap.is_some() || remaining.is_some())
+            .then_some(req.work),
+        start: global_clock.cumulative_sub_ticks(),
+    };
+    // Simplex pivots are bounded by the work allowance; the per-node pivot cap does not apply.
     req.pivots = policy::PositiveCount::const_new(u32::MAX);
     if req.bound_mode == policy::BoundEvalMode::SteeringOnly {
         req.bound_mode = policy::BoundEvalMode::Direct;
@@ -140,13 +143,6 @@ pub(crate) fn solve_pure_lp(
     global_metrics.record_phase(metrics::Phase::RootLp, lp_spent);
     global_metrics.record_node_lp(lp_spent);
 
-    // Exact verification of the LP result is charged against what the solve left of the budget.
-    let verify_work = root_cuts::root_lp_request(
-        mip_policy,
-        problem.constraints().len(),
-        search::remaining_work_sub_ticks(mip_policy, global_clock),
-    )
-    .work;
     let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
     let raw_rc = lp.take_reduced_costs();
 
@@ -208,7 +204,7 @@ pub(crate) fn solve_pure_lp(
             let point = match completion::certify_lp_vertex_within(
                 &lp,
                 &bundle.kernel_model,
-                verify_work,
+                allowance.left(global_clock),
                 cancel_atomic,
                 &mut work_clock,
             ) {
@@ -243,7 +239,7 @@ pub(crate) fn solve_pure_lp(
 
             let Some(inc_state) = check_res.incumbent else {
                 let dual = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
-                let stop = unverified_stop_reason(mip_policy, global_clock, cancel);
+                let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(stopped_result(
                     active_level,
                     stop,
@@ -254,21 +250,20 @@ pub(crate) fn solve_pure_lp(
             };
 
             let exact_obj = inc_state.candidate.active_value.clone();
-            let safe_rat = safe_bound
-                .map(|b| exact_bound_to_rational(problem, active_level, b))
-                .unwrap_or_else(|| exact_obj.clone());
-            // A dyadic safe bound cannot reach a non-dyadic optimum, so close the remaining gap
-            // with the exact duals of the optimal basis.
-            let verified_dual_gap = safe_rat >= exact_obj
-                || primal_dual_verified
-                || lp
-                    .exact_dual_polish(
+            let safe_rat = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+            // A dyadic safe bound cannot reach a non-dyadic optimum and is missing when an
+            // unboxed column blocks it, so prove the gap closed with the exact duals of the basis.
+            let polish_work = allowance.left(global_clock);
+            let verified_dual_gap =
+                dual_gap_closed(safe_rat.as_ref(), &exact_obj, primal_dual_verified, || {
+                    lp.exact_dual_polish(
                         &ctx.problems.kernel_model,
-                        verify_work,
+                        polish_work,
                         &mut work_clock,
                         cancel_atomic,
                     )
-                    .is_some_and(|raw| ctx.objective.snap_rational_to_lattice(&raw) >= exact_obj);
+                    .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
+                });
             let polish_delta = work_clock.take_delta();
             global_clock.merge_deltas([polish_delta]);
 
@@ -327,12 +322,12 @@ pub(crate) fn solve_pure_lp(
                 });
             }
 
-            let reason = unverified_stop_reason(mip_policy, global_clock, cancel);
+            let reason = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
             Ok(PureLpResult {
                 outcome: search::LevelOutcome {
                     level: active_level,
                     status: search::SolveStatus::FeasibleStopped { reason },
-                    best_dual_bound: Some(safe_rat),
+                    best_dual_bound: safe_rat,
                     best_incumbent: Some(exact_obj),
                     hold_state: search::HoldState::None,
                     nodes_explored: 1,
@@ -378,7 +373,7 @@ pub(crate) fn solve_pure_lp(
             let reason = match cause {
                 simplex_solve::Cause::Cancelled => clock::StopReason::Cancelled,
                 simplex_solve::Cause::Budget => clock::StopReason::WorkLimit,
-                simplex_solve::Cause::Numerical(_) | _ => clock::StopReason::Fault,
+                _ => clock::StopReason::Fault,
             };
             Ok(stopped_result(
                 active_level,
@@ -450,20 +445,55 @@ pub(crate) fn detect_unbounded_ray(
     None
 }
 
-/// Stop reason for an optimal LP whose solution or bound did not verify exactly: the budget or
-/// cancellation that cut verification short, otherwise a verification fault.
-fn unverified_stop_reason(
-    mip_policy: &policy::MipPolicy,
-    global_clock: &clock::GlobalClock,
-    cancel: Option<&clock::CancelToken>,
-) -> clock::StopReason {
-    if clock::CancelToken::any_cancelled(cancel) {
-        return clock::StopReason::Cancelled;
+/// Work shared by the LP solve and its exact verification.
+struct Allowance {
+    /// Root-stage or global cap on the whole pure-LP solve, `None` when neither is set.
+    cap: Option<policy::DetBudget>,
+    /// Cumulative global work when the solve started.
+    start: u64,
+}
+
+impl Allowance {
+    /// Work left for the next verification step.
+    fn left(&self, global_clock: &clock::GlobalClock) -> policy::DetBudget {
+        let spent = global_clock
+            .cumulative_sub_ticks()
+            .saturating_sub(self.start);
+        let cap = self.cap.map_or(u64::MAX / 4, policy::DetBudget::sub_ticks);
+        policy::DetBudget::from_sub_ticks(cap.saturating_sub(spent).max(1))
     }
-    match search::check_budget(mip_policy, global_clock, cancel) {
-        clock::CheckOutcome::Stop(r) => r,
-        _ => clock::StopReason::Fault,
+
+    /// Stop reason for an optimal LP whose solution or bound did not verify exactly: cancellation
+    /// or the budget that bounded verification, or a verification fault when nothing bounded it.
+    fn unverified_stop_reason(
+        &self,
+        mip_policy: &policy::MipPolicy,
+        global_clock: &clock::GlobalClock,
+        cancel: Option<&clock::CancelToken>,
+    ) -> clock::StopReason {
+        if clock::CancelToken::any_cancelled(cancel) {
+            return clock::StopReason::Cancelled;
+        }
+        match search::check_budget(mip_policy, global_clock, cancel) {
+            clock::CheckOutcome::Stop(r) => r,
+            _ if self.cap.is_some() => clock::StopReason::WorkLimit,
+            _ => clock::StopReason::Fault,
+        }
     }
+}
+
+/// Returns `true` when the optimum `exact_obj` of an exactly feasible vertex is proven: by the
+/// safe bound, by the session's own primal-dual verification, or by the exact dual bound
+/// `dual_bound` computes. A missing safe bound proves nothing.
+fn dual_gap_closed(
+    safe_bound: Option<&number::Rational>,
+    exact_obj: &number::Rational,
+    primal_dual_verified: bool,
+    dual_bound: impl FnOnce() -> Option<number::Rational>,
+) -> bool {
+    safe_bound.is_some_and(|b| b >= exact_obj)
+        || primal_dual_verified
+        || dual_bound().is_some_and(|b| &b >= exact_obj)
 }
 
 fn stopped_result(
@@ -578,4 +608,95 @@ fn build_optimality_witness(
         cand.rank.clone(),
         active_level,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use milp_core::clock;
+    use milp_core::domain;
+    use milp_core::problem::{self, builder, column, constraint, objective};
+    use milp_exact::number;
+
+    use crate::kernel::metrics;
+    use crate::policy;
+    use crate::search;
+
+    /// `min x + y` over free `x, y` with `3x + y >= 5` and `x + 2y >= 4`, whose optimum `13/5` at
+    /// `(6/5, 7/5)` is non-dyadic, so no dyadic safe bound can reach it.
+    fn free_column_lp() -> Arc<problem::Problem> {
+        let mut mb = builder::Builder::new();
+        let free = || {
+            column::Column::sided(
+                column::Side::Free,
+                column::Side::Free,
+                column::Integrality::Continuous,
+            )
+            .unwrap()
+        };
+        let x = mb.add_column(free()).unwrap();
+        let y = mb.add_column(free()).unwrap();
+        for (tag, terms, rhs) in [(0, [(x, 3), (y, 1)], 5), (1, [(x, 1), (y, 2)], 4)] {
+            mb.add_linear_domain(
+                terms.to_vec(),
+                domain::Range::AtLeast(rhs),
+                constraint::Origin::Model(constraint::Tag::new(tag)),
+            )
+            .unwrap();
+        }
+        let obj = mb.objective(vec![(x, 1), (y, 1)]).unwrap();
+        mb.level(objective::Level::new(
+            obj,
+            0_i128,
+            None,
+            objective::HoldRule::exact(),
+            None,
+            objective::Position::Last,
+        ))
+        .unwrap();
+        Arc::new(mb.build().unwrap())
+    }
+
+    #[test]
+    fn non_dyadic_optimum_over_free_columns_is_proven_by_exact_duals() {
+        let prob = free_column_lp();
+        let mip_policy = policy::MipPolicy::default();
+        let level = prob.objectives().levels().next().unwrap().0;
+        let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        let mut global_metrics = metrics::Metrics::new();
+        let res = super::solve_pure_lp(
+            &prob,
+            level,
+            &mip_policy,
+            None,
+            None,
+            &mut global_clock,
+            &mut global_metrics,
+        )
+        .unwrap();
+        let optimum =
+            number::Rational::from_big(num_rational::BigRational::new(13.into(), 5.into()));
+        assert_eq!(res.outcome.status, search::SolveStatus::Optimal);
+        assert_eq!(res.outcome.best_dual_bound, Some(optimum.clone()));
+        assert_eq!(res.outcome.best_incumbent, Some(optimum));
+    }
+
+    #[test]
+    fn exactly_feasible_vertex_without_a_dual_proof_is_not_optimal() {
+        let obj = number::Rational::from(3_i128);
+        let below = number::Rational::from(2_i128);
+        // No safe bound proves nothing; a dual-infeasible basis yields no exact dual bound or one
+        // below the vertex objective.
+        assert!(!super::dual_gap_closed(None, &obj, false, || None));
+        assert!(!super::dual_gap_closed(None, &obj, false, || Some(
+            below.clone()
+        )));
+        assert!(!super::dual_gap_closed(Some(&below), &obj, false, || None));
+        assert!(super::dual_gap_closed(None, &obj, false, || Some(
+            obj.clone()
+        )));
+        assert!(super::dual_gap_closed(Some(&obj), &obj, false, || None));
+        assert!(super::dual_gap_closed(None, &obj, true, || None));
+    }
 }
