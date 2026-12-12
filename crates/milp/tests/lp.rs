@@ -349,6 +349,28 @@ fn lp_presolve_auto_matches_exact_direct_solve_and_handles_all_outcomes() {
 /// Builds a feasible bounded LP `max c^T x` over `x in [0, 10]^cols` with `rows` packing rows of
 /// odd coefficients (so vertices are non-dyadic) plus `degenerate` zero-slack duplicate rows.
 fn generated_lp(cols: usize, rows: usize, degenerate: usize, seed: u64) -> model::BuiltModel {
+    generated_lp_like(cols, rows, degenerate, seed, LpShape::Plain)
+}
+
+/// How [`generated_lp_like`] dresses its LP for the MIP engine's own pure-LP dispatch.
+#[derive(Clone, Copy, Debug)]
+enum LpShape {
+    /// The bare LP.
+    Plain,
+    /// One extra integer column fixed at `1` in every packing row and the objective.
+    FixedInteger,
+    /// A second lexicographic level minimizing the column sum under the held first level.
+    Lexicographic,
+}
+
+/// [`generated_lp`] in the given [`LpShape`]; every shape has the same level-0 optimum.
+fn generated_lp_like(
+    cols: usize,
+    rows: usize,
+    degenerate: usize,
+    seed: u64,
+    shape: LpShape,
+) -> model::BuiltModel {
     let mut state = seed;
     let mut next = |modulus: u64| {
         state = state
@@ -358,6 +380,10 @@ fn generated_lp(cols: usize, rows: usize, degenerate: usize, seed: u64) -> model
     };
     let mut m = model::Model::new();
     let vars: Vec<model::Var> = (0..cols).map(|_| m.real_var(0.0..=10.0).unwrap()).collect();
+    let fixed = match shape {
+        LpShape::FixedInteger => Some(m.int_var(1..=1).unwrap()),
+        LpShape::Plain | LpShape::Lexicographic => None,
+    };
     let mut row_exprs = Vec::new();
     for _ in 0..rows {
         let mut expr = model::LinearExpr::zero();
@@ -368,7 +394,10 @@ fn generated_lp(cols: usize, rows: usize, degenerate: usize, seed: u64) -> model
         }
         let rhs = 7 + next(97);
         row_exprs.push((expr.clone(), rhs));
-        m.constrain(expr.le(rhs)).unwrap();
+        match fixed {
+            Some(z) => m.constrain((expr + z).le(rhs + 1)).unwrap(),
+            None => m.constrain(expr.le(rhs)).unwrap(),
+        };
     }
     for (expr, rhs) in row_exprs.iter().take(degenerate) {
         m.constrain((expr.clone() * 3).le(3 * rhs)).unwrap();
@@ -378,8 +407,55 @@ fn generated_lp(cols: usize, rows: usize, degenerate: usize, seed: u64) -> model
     for &v in &vars {
         obj += (1 + next(13)) * v;
     }
-    m.maximize(obj).unwrap();
+    match shape {
+        LpShape::Plain => {
+            m.maximize(obj).unwrap();
+        }
+        LpShape::FixedInteger => {
+            let z = fixed.unwrap();
+            m.maximize(obj + z - 1).unwrap();
+        }
+        LpShape::Lexicographic => {
+            m.maximize(obj).unwrap();
+            let mut sum = model::LinearExpr::zero();
+            for &v in &vars {
+                sum += v;
+            }
+            m.minimize(sum).unwrap();
+        }
+    }
     m.build().unwrap()
+}
+
+/// LPs the MIP engine dispatches itself (a fixed integer column, or lexicographic levels) reach
+/// the LP path's exactly proven level-0 optimum across a size ladder.
+#[test]
+fn lp_like_models_through_the_mip_dispatch_match_the_lp_path() {
+    for (cols, rows, degenerate, seed) in [
+        (3, 2, 0, 1),
+        (8, 6, 2, 2),
+        (20, 15, 5, 3),
+        (40, 30, 10, 4),
+        (80, 60, 30, 5),
+    ] {
+        let lp_sol = generated_lp(cols, rows, degenerate, seed)
+            .to_lp()
+            .unwrap()
+            .solve()
+            .unwrap();
+        assert_eq!(lp_sol.status(), lp::Status::Optimal);
+        for shape in [LpShape::FixedInteger, LpShape::Lexicographic] {
+            let built = generated_lp_like(cols, rows, degenerate, seed, shape);
+            assert!(!built.is_pure_lp());
+            let out = built.solve(&options::Options::default()).unwrap();
+            let label = format!("{shape:?}_{cols}x{rows}");
+            let outcome::Outcome::Optimal(sol) = &out else {
+                panic!("{label}: expected Optimal, got {out:?}");
+            };
+            assert_eq!(sol.objectives().first(), lp_sol.objective(), "{label}");
+            support::assert_outcome_valid(&label, &built, &out);
+        }
+    }
 }
 
 #[test]

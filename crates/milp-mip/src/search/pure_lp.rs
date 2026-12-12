@@ -8,7 +8,7 @@ use num_traits::One as _;
 
 use milp_core::{check, clock, domain, problem, proof, space};
 use milp_exact::number;
-use milp_simplex::{session as simplex_session, solve as simplex_solve};
+use milp_simplex::{policy as simplex_policy, session as simplex_session, solve as simplex_solve};
 
 use crate::branch::{candidate, reduced_costs, state};
 use crate::heur;
@@ -25,6 +25,47 @@ pub(crate) struct PureLpResult {
     pub(crate) optimality: Option<proof::Optimality>,
     pub(crate) basis: Option<basis::BasisState>,
     pub(crate) reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+}
+
+impl PureLpResult {
+    /// Stop reason of an unproven result, `None` when the level is settled.
+    fn stop_reason(&self) -> Option<clock::StopReason> {
+        match self.outcome.status {
+            search::SolveStatus::FeasibleStopped { reason }
+            | search::SolveStatus::UnsettledStopped { reason } => Some(reason),
+            search::SolveStatus::Optimal
+            | search::SolveStatus::Infeasible
+            | search::SolveStatus::Unbounded
+            | search::SolveStatus::InfeasibleOrUnbounded => None,
+        }
+    }
+
+    /// Returns `true` when this unproven result is better than `other`: it has an incumbent and
+    /// `other` does not, or neither has one and its dual bound is stronger.
+    fn improves_on(&self, other: &Self) -> bool {
+        match (&self.incumbent, &other.incumbent) {
+            (Some(_), None) => true,
+            (None, None) => match (
+                &self.outcome.best_dual_bound,
+                &other.outcome.best_dual_bound,
+            ) {
+                (Some(a), Some(b)) => a > b,
+                (Some(_), None) => true,
+                (None, _) => false,
+            },
+            (_, Some(_)) => false,
+        }
+    }
+
+    /// Restates a stopped result with `reason` and the level work spent so far.
+    fn restate_stop(&mut self, reason: clock::StopReason, work_spent_sub_ticks: u64) {
+        if let search::SolveStatus::FeasibleStopped { reason: r }
+        | search::SolveStatus::UnsettledStopped { reason: r } = &mut self.outcome.status
+        {
+            *r = reason;
+        }
+        self.outcome.work_spent_sub_ticks = work_spent_sub_ticks;
+    }
 }
 
 /// Returns `true` when `problem` has at least one objective level, no indicators, cardinalities,
@@ -94,11 +135,7 @@ pub(crate) fn solve_pure_lp(
         ));
     }
 
-    let mut work_clock =
-        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
-
     let lowered = Arc::new(direct::lower_problem(problem)?);
-    let t_before = work_clock.spent_sub_ticks();
     let mut lp = session::LpSession::from_lowered(Arc::clone(&lowered), mip_policy.lp_bridge);
     if active_level.slot() > 0 {
         lp.activate_objective(active_level.slot())?;
@@ -134,15 +171,105 @@ pub(crate) fn solve_pure_lp(
         req.bound_mode = policy::BoundEvalMode::Direct;
     }
 
-    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
-    let lp_outcome = lp.solve(req, cancel_atomic, &mut work_clock)?;
-    let delta = work_clock.take_delta();
-    let lp_spent = delta.sub_ticks();
-    let _ = t_before;
-    global_clock.merge_deltas([delta]);
-    global_metrics.record_phase(metrics::Phase::RootLp, lp_spent);
-    global_metrics.record_node_lp(lp_spent);
+    let dispatch = Dispatch {
+        problem,
+        active_level,
+        lowered: &lowered,
+        mip_policy,
+        cancel,
+        allowance,
+    };
+    let lp_outcome = run_lp(&dispatch, &mut lp, req, global_clock, global_metrics)?;
+    // A numerical stop or an optimal basis that does not verify exactly is re-solved along the
+    // polish ladder within the same allowance, keeping the most informative unproven result.
+    let mut ladder = simplex_policy::Polish::LADDER.into_iter();
+    let mut best = settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
+    while best.stop_reason() == Some(clock::StopReason::Fault) {
+        let reseated = loop {
+            match ladder.next() {
+                Some(pass) if lp.reseat(pass)? => break true,
+                Some(_) => {}
+                None => break false,
+            }
+        };
+        if !reseated
+            || allowance.exhausted(global_clock)
+            || !matches!(
+                search::check_budget(mip_policy, global_clock, cancel),
+                clock::CheckOutcome::Continue
+            )
+        {
+            best.restate_stop(
+                allowance.unverified_stop_reason(mip_policy, global_clock, cancel),
+                global_clock.level_sub_ticks(),
+            );
+            break;
+        }
+        req.work = allowance.left(global_clock);
+        let lp_outcome = run_lp(&dispatch, &mut lp, req, global_clock, global_metrics)?;
+        let next = settle(&dispatch, &mut lp, lp_outcome, global_clock)?;
+        let Some(reason) = next.stop_reason() else {
+            return Ok(next);
+        };
+        if next.improves_on(&best) {
+            best = next;
+        }
+        best.restate_stop(reason, global_clock.level_sub_ticks());
+    }
 
+    Ok(best)
+}
+
+/// Fixed inputs of one pure-LP dispatch.
+struct Dispatch<'a> {
+    problem: &'a Arc<problem::Problem>,
+    active_level: problem::objective::LevelId,
+    lowered: &'a direct::LoweredModel,
+    mip_policy: &'a policy::MipPolicy,
+    cancel: Option<&'a clock::CancelToken>,
+    allowance: Allowance,
+}
+
+/// Solves `lp` under `req` and charges the work to `global_clock`.
+fn run_lp(
+    dispatch: &Dispatch<'_>,
+    lp: &mut session::LpSession,
+    req: session::LpRequest,
+    global_clock: &mut clock::GlobalClock,
+    global_metrics: &mut metrics::Metrics,
+) -> Result<session::LpOutcome, search::SearchError> {
+    let weights = dispatch.mip_policy.execution.family_weights();
+    let mut work_clock = clock::DetClock::new(clock::WorkerId::MAIN, weights);
+    let cancel = dispatch.cancel.map(clock::CancelToken::as_atomic);
+    let outcome = lp.solve(req, cancel, &mut work_clock)?;
+    let delta = work_clock.take_delta();
+    let spent = delta.sub_ticks();
+    global_clock.merge_deltas([delta]);
+    global_metrics.record_phase(metrics::Phase::RootLp, spent);
+    global_metrics.record_node_lp(spent);
+
+    Ok(outcome)
+}
+
+/// Verifies `lp_outcome` exactly and maps it onto a level result; an engine or verification
+/// failure is a [`clock::StopReason::Fault`] stop.
+fn settle(
+    dispatch: &Dispatch<'_>,
+    lp: &mut session::LpSession,
+    lp_outcome: session::LpOutcome,
+    global_clock: &mut clock::GlobalClock,
+) -> Result<PureLpResult, search::SearchError> {
+    let Dispatch {
+        problem,
+        active_level,
+        lowered,
+        mip_policy,
+        cancel,
+        allowance,
+    } = *dispatch;
+    let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
+    let mut work_clock =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let saved_basis = Some(lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
     let raw_rc = lp.take_reduced_costs();
 
@@ -171,7 +298,7 @@ pub(crate) fn solve_pure_lp(
                 && let Some(ray) = detect_unbounded_ray(
                     problem,
                     active_level,
-                    &lowered,
+                    lowered,
                     mip_policy,
                     cancel,
                     &mut work_clock,
@@ -202,7 +329,7 @@ pub(crate) fn solve_pure_lp(
             // the optimal basis first and fall back to the iterate only if that fails.
             let bundle = state::ProblemBundle::unreduced(Arc::clone(problem))?;
             let point = match completion::certify_lp_vertex_within(
-                &lp,
+                lp,
                 &bundle.kernel_model,
                 allowance.left(global_clock),
                 cancel_atomic,
@@ -237,8 +364,24 @@ pub(crate) fn solve_pure_lp(
             let eval_delta = work_clock.take_delta();
             global_clock.merge_deltas([eval_delta]);
 
+            let safe_rat = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+            // A dyadic safe bound cannot reach a non-dyadic optimum and is missing when an
+            // unboxed column blocks it; the exact duals of the basis then bound the level, and
+            // still do when its vertex is not exactly feasible.
+            let polish_work = allowance.left(global_clock);
+            let exact_dual = || {
+                lp.exact_dual_polish(
+                    &ctx.problems.kernel_model,
+                    polish_work,
+                    &mut work_clock,
+                    cancel_atomic,
+                )
+                .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
+            };
             let Some(inc_state) = check_res.incumbent else {
-                let dual = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
+                let dual = strongest_dual(safe_rat, None, primal_dual_verified, exact_dual);
+                let polish_delta = work_clock.take_delta();
+                global_clock.merge_deltas([polish_delta]);
                 let stop = allowance.unverified_stop_reason(mip_policy, global_clock, cancel);
                 return Ok(stopped_result(
                     active_level,
@@ -250,20 +393,8 @@ pub(crate) fn solve_pure_lp(
             };
 
             let exact_obj = inc_state.candidate.active_value.clone();
-            let safe_rat = safe_bound.map(|b| exact_bound_to_rational(problem, active_level, b));
-            // A dyadic safe bound cannot reach a non-dyadic optimum and is missing when an
-            // unboxed column blocks it, so prove the gap closed with the exact duals of the basis.
-            let polish_work = allowance.left(global_clock);
-            let verified_dual_gap =
-                dual_gap_closed(safe_rat.as_ref(), &exact_obj, primal_dual_verified, || {
-                    lp.exact_dual_polish(
-                        &ctx.problems.kernel_model,
-                        polish_work,
-                        &mut work_clock,
-                        cancel_atomic,
-                    )
-                    .map(|raw| ctx.objective.snap_rational_to_lattice(&raw))
-                });
+            let dual = strongest_dual(safe_rat, Some(&exact_obj), primal_dual_verified, exact_dual);
+            let verified_dual_gap = dual.as_ref().is_some_and(|b| b >= &exact_obj);
             let polish_delta = work_clock.take_delta();
             global_clock.merge_deltas([polish_delta]);
 
@@ -327,7 +458,7 @@ pub(crate) fn solve_pure_lp(
                 outcome: search::LevelOutcome {
                     level: active_level,
                     status: search::SolveStatus::FeasibleStopped { reason },
-                    best_dual_bound: safe_rat,
+                    best_dual_bound: dual,
                     best_incumbent: Some(exact_obj),
                     hold_state: search::HoldState::None,
                     nodes_explored: 1,
@@ -341,7 +472,16 @@ pub(crate) fn solve_pure_lp(
                 reduced_costs: None,
             })
         }
-        session::LpOutcome::Infeasible { .. } => Ok(PureLpResult {
+        session::LpOutcome::Infeasible {
+            verified: false, ..
+        } => Ok(stopped_result(
+            active_level,
+            clock::StopReason::Fault,
+            None,
+            saved_basis,
+            global_clock.level_sub_ticks(),
+        )),
+        session::LpOutcome::Infeasible { verified: true, .. } => Ok(PureLpResult {
             outcome: search::LevelOutcome {
                 level: active_level,
                 status: search::SolveStatus::Infeasible,
@@ -473,6 +613,7 @@ pub(crate) fn original_ray(
 }
 
 /// Work shared by the LP solve and its exact verification.
+#[derive(Clone, Copy)]
 struct Allowance {
     /// Root-stage or global cap on the whole pure-LP solve, `None` when neither is set.
     cap: Option<policy::DetBudget>,
@@ -517,18 +658,27 @@ impl Allowance {
     }
 }
 
-/// Returns `true` when the optimum `exact_obj` of an exactly feasible vertex is proven: by the
-/// safe bound, by the session's own primal-dual verification, or by the exact dual bound
-/// `dual_bound` computes. A missing safe bound proves nothing.
-fn dual_gap_closed(
-    safe_bound: Option<&number::Rational>,
-    exact_obj: &number::Rational,
+/// Strongest proven dual bound of the level: `exact_obj` when the session verified the basis
+/// primal-dual optimal for it, else the larger of the safe bound and the exact dual bound
+/// `exact_dual` computes, which runs only when the safe bound does not already reach `exact_obj`.
+fn strongest_dual(
+    safe_bound: Option<number::Rational>,
+    exact_obj: Option<&number::Rational>,
     primal_dual_verified: bool,
-    dual_bound: impl FnOnce() -> Option<number::Rational>,
-) -> bool {
-    safe_bound.is_some_and(|b| b >= exact_obj)
-        || primal_dual_verified
-        || dual_bound().is_some_and(|b| &b >= exact_obj)
+    exact_dual: impl FnOnce() -> Option<number::Rational>,
+) -> Option<number::Rational> {
+    if primal_dual_verified && let Some(obj) = exact_obj {
+        return Some(obj.clone());
+    }
+    if let (Some(safe), Some(obj)) = (&safe_bound, exact_obj)
+        && safe >= obj
+    {
+        return safe_bound;
+    }
+    match (safe_bound, exact_dual()) {
+        (Some(a), Some(b)) => Some(if b > a { b } else { a }),
+        (a, b) => a.or(b),
+    }
 }
 
 fn stopped_result(
@@ -721,19 +871,36 @@ mod tests {
     fn exactly_feasible_vertex_without_a_dual_proof_is_not_optimal() {
         let obj = number::Rational::from(3_i128);
         let below = number::Rational::from(2_i128);
+        let closed =
+            |safe: Option<&number::Rational>, verified, exact: Option<&number::Rational>| {
+                super::strongest_dual(safe.cloned(), Some(&obj), verified, || exact.cloned())
+                    .is_some_and(|b| b >= obj)
+            };
         // No safe bound proves nothing; a dual-infeasible basis yields no exact dual bound or one
         // below the vertex objective.
-        assert!(!super::dual_gap_closed(None, &obj, false, || None));
-        assert!(!super::dual_gap_closed(None, &obj, false, || Some(
-            below.clone()
-        )));
-        assert!(!super::dual_gap_closed(Some(&below), &obj, false, || None));
-        assert!(super::dual_gap_closed(None, &obj, false, || Some(
-            obj.clone()
-        )));
-        assert!(super::dual_gap_closed(Some(&obj), &obj, false, || None));
-        assert!(super::dual_gap_closed(None, &obj, true, || None));
+        assert!(!closed(None, false, None));
+        assert!(!closed(None, false, Some(&below)));
+        assert!(!closed(Some(&below), false, None));
+        assert!(closed(None, false, Some(&obj)));
+        assert!(closed(Some(&obj), false, None));
+        assert!(closed(None, true, None));
     }
+
+    /// Without a vertex the stronger of the safe and exact dual bounds is kept.
+    #[test]
+    fn strongest_dual_keeps_the_larger_bound_without_a_vertex() {
+        let low = number::Rational::from(1_i128);
+        let high = number::Rational::from(2_i128);
+        let best = |safe: Option<&number::Rational>, exact: Option<&number::Rational>| {
+            super::strongest_dual(safe.cloned(), None, true, || exact.cloned())
+        };
+        assert_eq!(best(Some(&low), Some(&high)), Some(high.clone()));
+        assert_eq!(best(Some(&high), Some(&low)), Some(high.clone()));
+        assert_eq!(best(None, Some(&low)), Some(low.clone()));
+        assert_eq!(best(Some(&low), None), Some(low));
+        assert_eq!(best(None, None), None);
+    }
+
     /// A capped allowance reports exhaustion only once its cap is spent, across a ladder of caps;
     /// an uncapped one never does.
     #[test]

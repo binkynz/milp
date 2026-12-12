@@ -496,6 +496,74 @@ pub enum Raise {
     Steps,
 }
 
+/// Starting basis of one [`Polish`] re-solve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolishStart {
+    /// Resume from the basis the unverified solve ended on.
+    Warm,
+    /// Start from scratch.
+    Cold,
+}
+
+/// One re-solve of an LP whose optimal basis did not verify exactly or whose solve stopped on a
+/// numerical failure: tighter tolerances, a changed perturbation or scaling, and a start basis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Polish {
+    perturbation: Perturbation,
+    scaling: Option<Scaling>,
+    feasibility: Feasibility,
+    start: PolishStart,
+}
+
+impl Polish {
+    /// Escalating re-solves, tried in order until one basis verifies: unperturbed with strict
+    /// tolerances, perturbed with a strict primal tolerance, box-row scaled, and from scratch.
+    pub const LADDER: [Polish; 4] = [
+        Polish::new(Perturbation::Off, None, 1.0e-12, 1.0e-12, PolishStart::Warm),
+        Polish::new(Perturbation::On, None, 1.0e-13, 1.0e-8, PolishStart::Warm),
+        Polish::new(
+            Perturbation::On,
+            Some(Scaling::BoxRow),
+            1.0e-12,
+            1.0e-8,
+            PolishStart::Warm,
+        ),
+        Polish::new(Perturbation::On, None, 1.0e-12, 1.0e-7, PolishStart::Cold),
+    ];
+
+    const fn new(
+        perturbation: Perturbation,
+        scaling: Option<Scaling>,
+        primal: f64,
+        dual: f64,
+        start: PolishStart,
+    ) -> Polish {
+        Polish {
+            perturbation,
+            scaling,
+            feasibility: Feasibility { primal, dual },
+            start,
+        }
+    }
+
+    /// `base` with this pass's perturbation, scaling, and feasibility tolerances.
+    #[must_use]
+    pub const fn apply(self, mut base: SimplexPolicy) -> SimplexPolicy {
+        base.perturbation.mode = self.perturbation;
+        if let Some(scaling) = self.scaling {
+            base.scaling.mode = scaling;
+        }
+        base.numerical.feasibility = self.feasibility;
+        base
+    }
+
+    /// Starting basis of this pass.
+    #[must_use]
+    pub const fn start(self) -> PolishStart {
+        self.start
+    }
+}
+
 /// Initial basis selection strategy when starting a solve from scratch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Crash {

@@ -14,7 +14,8 @@ use milp_core::{clock, domain, problem, row_origin};
 use milp_exact::{dixon, linear, number, value};
 use milp_simplex::session::basis as simplex_basis;
 use milp_simplex::{
-    bound, cert, counter, model as simplex_model, session as simplex_session, solve,
+    bound, cert, counter, model as simplex_model, policy as simplex_policy,
+    session as simplex_session, solve,
 };
 
 use crate::kernel::model;
@@ -294,7 +295,8 @@ pub struct LpSession {
     last_farkas_ray: Option<FarkasRay>,
     base_row_origins: Option<Vec<Option<BaseRowOrigin>>>,
     restricted_base_rows: bool,
-    /// Entries basis captures touched since the last solve, recorded on that solve's clock.
+    /// Entries basis captures and engine rebuilds touched since the last solve, recorded on that
+    /// solve's clock.
     unrecorded_captures: u64,
 }
 
@@ -386,6 +388,47 @@ impl LpSession {
         self.simplex
             .activate(oid)
             .map_err(|_| SessionError::InvalidObjective { slot: obj_slot })
+    }
+
+    /// Rebuilds the simplex engine for the re-solve `pass`, keeping the active objective and, for
+    /// a warm pass, the current basis. Returns `false`, leaving the session unchanged, when that
+    /// basis does not load. Only for a session without dynamic cuts or bound changes. The rebuild
+    /// scans the model and the basis copy, both recorded on the next [`Self::solve`]'s clock.
+    pub(crate) fn reseat(&mut self, pass: simplex_policy::Polish) -> Result<bool, SessionError> {
+        let objective = self.simplex.active_objective();
+        let mut simplex = simplex_session::Session::new(
+            Arc::clone(&self.lowered.simplex_model),
+            pass.apply(self.policy.to_simplex_policy()),
+        );
+        simplex.activate(objective).map_err(|_| {
+            let slot = self
+                .lowered
+                .objective_ids
+                .iter()
+                .position(|&id| id == objective);
+            SessionError::InvalidObjective {
+                slot: slot.unwrap_or(usize::MAX),
+            }
+        })?;
+        let mut copied = 0_u64;
+        if pass.start() == simplex_policy::PolishStart::Warm {
+            let snapshot = self.simplex.basis(simplex_basis::Weights::Keep);
+            let (statuses, weights) = snapshot.footprint();
+            copied = u64::from(statuses).saturating_add(u64::from(weights));
+            if simplex.load(&snapshot).is_err() {
+                return Ok(false);
+            }
+        }
+        self.unrecorded_captures = self
+            .unrecorded_captures
+            .saturating_add(self.lowered.simplex_model.nonzeros())
+            .saturating_add(copied);
+        self.simplex = simplex;
+        self.loaded_basis = None;
+        self.last_reduced_costs = None;
+        self.last_farkas_ray = None;
+
+        Ok(true)
     }
 
     /// Exact safe reduced costs captured from the latest optimal [`Self::solve`] when requested.
@@ -2015,6 +2058,54 @@ mod tests {
                 assert_eq!(safe_bound.unwrap().value().floor(), Some(3));
             }
             other => panic!("expected restored Optimal, got {other:?}"),
+        }
+    }
+
+    /// Re-seating along every polish pass keeps the active objective level, and a warm pass
+    /// restarts from the optimal basis it was handed.
+    #[test]
+    fn reseat_keeps_the_active_level_and_warm_basis_across_the_polish_ladder() {
+        let mut mb = builder::Builder::new();
+        let cont = || column::Column::bounded(0, 10, column::Integrality::Continuous).unwrap();
+        let x0 = mb.add_column(cont()).unwrap();
+        let x1 = mb.add_column(cont()).unwrap();
+        mb.add_linear_domain(
+            vec![(x0, 1), (x1, 2)],
+            domain::Range::AtLeast(6),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        for terms in [vec![(x0, 1), (x1, 3)], vec![(x0, 2), (x1, 1)]] {
+            mb.add_level(
+                objective::Sense::Minimize,
+                terms,
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        }
+        let prob = mb.build().unwrap();
+        let lp_pol = policy::LpBridgePolicy::default();
+        let req =
+            session::LpRequest::from_policy(&lp_pol).with_bound_mode(policy::BoundEvalMode::Direct);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let bound_of = |out: session::LpOutcome| match out {
+            session::LpOutcome::Optimal { safe_bound, .. } => safe_bound.map(|b| b.value()),
+            other => panic!("expected Optimal, got {other:?}"),
+        };
+
+        let mut lp = session::LpSession::from_problem(&prob, lp_pol).unwrap();
+        lp.activate_objective(1).unwrap();
+        // Level 1: min 2 x0 + x1 s.t. x0 + 2 x1 >= 6 -> x1 = 3 (level 0 would give 6).
+        let expected = bound_of(lp.solve(req, None, &mut clk).unwrap());
+        assert_eq!(expected.and_then(|b| b.floor()), Some(3));
+        for pass in milp_simplex::policy::Polish::LADDER {
+            assert!(lp.reseat(pass).unwrap());
+            let pivots = lp.counters().pivots;
+            assert_eq!(bound_of(lp.solve(req, None, &mut clk).unwrap()), expected);
+            if pass.start() == milp_simplex::policy::PolishStart::Warm {
+                assert_eq!(lp.counters().pivots, pivots, "{pass:?}");
+            }
         }
     }
 

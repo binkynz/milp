@@ -24,11 +24,6 @@ use crate::lp;
 use crate::lp::verify_exact as ve;
 
 const POLISH_PIVOTS: u32 = 20_000;
-const POLISH_PRIMAL_TOL: f64 = 1.0e-12;
-const POLISH_STRICT_PRIMAL_TOL: f64 = 1.0e-13;
-const POLISH_STRICT_DUAL_TOL: f64 = 1.0e-12;
-const POLISH_MODERATE_DUAL_TOL: f64 = 1.0e-8;
-const POLISH_RELAXED_DUAL_TOL: f64 = 1.0e-7;
 
 /// Immutable scaled-space problem view verified against simplex basis snapshots.
 pub(crate) struct VerifyTarget<'a> {
@@ -65,21 +60,6 @@ pub(crate) enum VerifiedBasis {
         basis_snap: simplex_session::basis::Snapshot,
         extra_pivots: u64,
     },
-}
-
-#[derive(Clone, Copy)]
-enum WarmMode {
-    Warm,
-    Fresh,
-}
-
-#[derive(Clone, Copy)]
-struct PolishPass {
-    perturbation: simplex_policy::Perturbation,
-    scaling: Option<simplex_policy::Scaling>,
-    primal: f64,
-    dual: f64,
-    warm: WarmMode,
 }
 
 #[derive(Clone, Copy)]
@@ -456,52 +436,18 @@ pub(crate) fn verify_or_polish_optimal(
         .prime_bounds
         .iter()
         .any(|&(lo, hi)| lo.is_none() || hi.is_none());
-    let passes = [
-        PolishPass {
-            perturbation: simplex_policy::Perturbation::Off,
-            scaling: None,
-            primal: POLISH_PRIMAL_TOL,
-            dual: POLISH_STRICT_DUAL_TOL,
-            warm: WarmMode::Warm,
-        },
-        PolishPass {
-            perturbation: simplex_policy::Perturbation::On,
-            scaling: None,
-            primal: POLISH_STRICT_PRIMAL_TOL,
-            dual: POLISH_MODERATE_DUAL_TOL,
-            warm: WarmMode::Warm,
-        },
-        PolishPass {
-            perturbation: simplex_policy::Perturbation::On,
-            scaling: Some(simplex_policy::Scaling::BoxRow),
-            primal: POLISH_PRIMAL_TOL,
-            dual: POLISH_MODERATE_DUAL_TOL,
-            warm: WarmMode::Warm,
-        },
-        PolishPass {
-            perturbation: simplex_policy::Perturbation::On,
-            scaling: None,
-            primal: POLISH_PRIMAL_TOL,
-            dual: POLISH_RELAXED_DUAL_TOL,
-            warm: WarmMode::Fresh,
-        },
-    ];
 
     let mut extra_pivots = 0_u64;
-    for pass in passes {
+    for pass in simplex_policy::Polish::LADDER {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             break;
         }
-        let mut tight = ctx.base_policy;
-        tight.perturbation.mode = pass.perturbation;
-        if let Some(scaling) = pass.scaling {
-            tight.scaling.mode = scaling;
-        }
-        tight.numerical.feasibility.primal = pass.primal;
-        tight.numerical.feasibility.dual = pass.dual;
+        let tight = pass.apply(ctx.base_policy);
 
         let mut polish_sess = simplex_session::Session::new(Arc::clone(&model), tight);
-        if matches!(pass.warm, WarmMode::Warm) && polish_sess.load(&snap_with_weights).is_err() {
+        if pass.start() == simplex_policy::PolishStart::Warm
+            && polish_sess.load(&snap_with_weights).is_err()
+        {
             continue;
         }
         let req = simplex_solve::Request::new(simplex_solve::Budget::new(
