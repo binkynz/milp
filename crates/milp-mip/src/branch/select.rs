@@ -199,6 +199,19 @@ impl ReliabilitySelector {
         }
     }
 
+    /// Records the fixings propagated right after one branching decision.
+    pub(crate) fn record_branch_inferences(
+        &mut self,
+        col: column::Id,
+        dir: branch::BranchDirection,
+        count: f64,
+    ) {
+        self.steering.observe_branch_inferences(col, dir, count);
+        self.steering_delta
+            .branch_inferences
+            .push((col, dir, count));
+    }
+
     /// Drains any accumulated pending pseudocost updates after epoch completion.
     pub fn take_pending(&mut self) -> pseudocost::PendingPseudocostUpdates {
         std::mem::take(&mut self.pending)

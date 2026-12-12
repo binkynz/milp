@@ -10,7 +10,7 @@
 //!   Weninger (2020). Presolve reductions in mixed integer programming. INFORMS
 //!   Journal on Computing 32(2):473-506.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use milp_core::{clock, domain, problem, space};
 
@@ -209,6 +209,10 @@ pub struct Working {
     pub col_in_queue: Vec<bool>,
     /// True when binary bounds or structure changed since the previous clique rebuild.
     pub binary_dirty: bool,
+    /// Rows that lost a side (or were retired) as implied by cliques of other rows.
+    pub clique_weakened_rows: BTreeSet<usize>,
+    /// Rows whose cliques justified such a reduction, so they must keep their sides.
+    pub clique_backing_rows: BTreeSet<usize>,
 }
 
 impl Working {
@@ -463,6 +467,8 @@ impl Working {
             dirty_cols,
             col_in_queue,
             binary_dirty: true,
+            clique_weakened_rows: BTreeSet::new(),
+            clique_backing_rows: BTreeSet::new(),
         };
         ws.recompute_locks(problem, clock);
 

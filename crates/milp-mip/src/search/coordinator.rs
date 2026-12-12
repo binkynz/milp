@@ -646,6 +646,7 @@ pub(crate) fn solve_single_level_with_control(
                     cancel,
                     resume: resume_root,
                     prior_root_lp_sub_ticks,
+                    prior_lp_cost: prior_metrics.lp_cost(),
                     cut_schedule,
                 },
                 root::RootStageTargets {
@@ -1012,6 +1013,7 @@ pub(crate) fn solve_single_level_with_control(
     let should_restart_root = ready.should_restart_root;
     let zero_root_flags = ready.zero_root_flags;
     let initial_worker0_lp = ready.initial_worker0_lp;
+    let root_completion = ready.completion;
 
     let mut initial_kernel_pool = Vec::new();
     for vi in &ready.verified_incumbents {
@@ -1083,6 +1085,7 @@ pub(crate) fn solve_single_level_with_control(
     if let Some((init_lp, init_cuts)) = initial_worker0_lp {
         barrier_runner = barrier_runner.with_initial_worker0_lp(init_lp, init_cuts);
     }
+    barrier_runner = barrier_runner.with_root_completion(root_completion);
     if zero_root_flags {
         barrier_runner.reset_root_cut_flags(mip_policy.cuts.strategy);
     }
@@ -1567,6 +1570,7 @@ fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metrics) {
         restarts: src.restarts(),
     };
     dst.merge_delta(&delta);
+    dst.merge_lp_cost(src.lp_cost());
 }
 
 fn retain_tables(retention: restart::TableRetention, ctx: &state::LevelContext) -> bool {

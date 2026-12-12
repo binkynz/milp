@@ -8,6 +8,7 @@
 
 pub mod conflict;
 pub(crate) mod conflict_watch;
+pub(crate) mod lp_cost;
 pub mod metrics;
 pub mod model;
 pub mod propagation;

@@ -91,6 +91,14 @@ struct SteeringColumn {
     conflict: f64,
     inference: f64,
     closure_hits: u32,
+    branch_inferences: [SideRecord; 2],
+}
+
+const fn direction_index(dir: branch::BranchDirection) -> usize {
+    match dir {
+        branch::BranchDirection::Down => 0,
+        branch::BranchDirection::Up => 1,
+    }
 }
 
 /// Epoch-local steering updates (full-precision pseudocost gains, VSIDS conflict bumps,
@@ -106,6 +114,8 @@ pub struct SteeringDelta {
     pub inference_bumps: Vec<(column::Id, f64)>,
     /// Columns whose strong-branching probe fathomed one or both arms.
     pub closures: Vec<column::Id>,
+    /// Propagated fixings observed after one branching decision `(col, dir, count)`.
+    pub branch_inferences: Vec<(column::Id, branch::BranchDirection, f64)>,
 }
 
 impl SteeringDelta {
@@ -122,6 +132,7 @@ impl SteeringDelta {
             && self.conflict_bumps.is_empty()
             && self.inference_bumps.is_empty()
             && self.closures.is_empty()
+            && self.branch_inferences.is_empty()
     }
 }
 
@@ -132,6 +143,7 @@ pub struct SteeringTable {
     columns: BTreeMap<column::Id, SteeringColumn>,
     global_down: SideRecord,
     global_up: SideRecord,
+    global_branch_inferences: [SideRecord; 2],
     conflict_bump: f64,
     conflict_max: f64,
     inference_max: f64,
@@ -143,6 +155,7 @@ impl Default for SteeringTable {
             columns: BTreeMap::new(),
             global_down: SideRecord::default(),
             global_up: SideRecord::default(),
+            global_branch_inferences: [SideRecord::default(); 2],
             conflict_bump: 1.0,
             conflict_max: 0.0,
             inference_max: 0.0,
@@ -242,6 +255,64 @@ impl SteeringTable {
         }
     }
 
+    /// Records `count` fixings propagated right after branching `col` in direction `dir`
+    /// (inference history: Achterberg, Koch, Martin (2005). Branching rules revisited.
+    /// Operations Research Letters 33(1)).
+    pub fn observe_branch_inferences(
+        &mut self,
+        col: column::Id,
+        dir: branch::BranchDirection,
+        count: f64,
+    ) {
+        let side = direction_index(dir);
+        if let Some(rec) = self
+            .columns
+            .entry(col)
+            .or_default()
+            .branch_inferences
+            .get_mut(side)
+        {
+            rec.observe(count);
+        }
+        if let Some(rec) = self.global_branch_inferences.get_mut(side) {
+            rec.observe(count);
+        }
+    }
+
+    /// Returns the direction whose branchings propagated more fixings on average for `col`, from
+    /// its own history once both directions are observed, else from the global history where an
+    /// unobserved direction counts as zero and wins ties so it gets observed; `None` on a tie or
+    /// without data.
+    #[must_use]
+    pub fn inference_preferred_direction(
+        &self,
+        col: column::Id,
+    ) -> Option<branch::BranchDirection> {
+        let [own_down, own_up] = self
+            .columns
+            .get(&col)
+            .map_or([SideRecord::default(); 2], |c| c.branch_inferences);
+        let [down, up] = if own_down.count > 0 && own_up.count > 0 {
+            [own_down, own_up]
+        } else {
+            self.global_branch_inferences
+        };
+        match (down.count, up.count) {
+            (0, 0) => None,
+            (0, _) if up.mean().unwrap_or(0.0) <= 0.0 => Some(branch::BranchDirection::Down),
+            (_, 0) if down.mean().unwrap_or(0.0) <= 0.0 => Some(branch::BranchDirection::Up),
+            _ => match down
+                .mean()
+                .unwrap_or(0.0)
+                .total_cmp(&up.mean().unwrap_or(0.0))
+            {
+                std::cmp::Ordering::Less => Some(branch::BranchDirection::Up),
+                std::cmp::Ordering::Greater => Some(branch::BranchDirection::Down),
+                std::cmp::Ordering::Equal => None,
+            },
+        }
+    }
+
     /// Returns normalized conflict activity in `[0.0, 1.0]` for `col`.
     #[must_use]
     pub fn conflict_norm(&self, col: column::Id) -> f64 {
@@ -329,6 +400,9 @@ impl SteeringTable {
         }
         for &(col, cnt) in &delta.inference_bumps {
             self.record_inference(col, cnt);
+        }
+        for &(col, dir, cnt) in &delta.branch_inferences {
+            self.observe_branch_inferences(col, dir, cnt);
         }
     }
 
@@ -707,6 +781,44 @@ mod tests {
 
     use crate::branch::{self, pseudocost};
     use crate::policy;
+
+    #[test]
+    fn inference_direction_explores_then_follows_history_across_ladder() {
+        use branch::BranchDirection::{Down, Up};
+        for n in [1_u32, 3, 16, 64] {
+            let mut t = pseudocost::SteeringTable::new();
+            let col = column::Id::new(n);
+            assert_eq!(t.inference_preferred_direction(col), None);
+            // A fruitless side alone hands the choice to the unobserved side.
+            t.observe_branch_inferences(column::Id::new(0), Down, 0.0);
+            assert_eq!(t.inference_preferred_direction(col), Some(Up));
+            // A fruitful side alone beats the unobserved side (counted as zero).
+            let mut u = pseudocost::SteeringTable::new();
+            u.observe_branch_inferences(column::Id::new(0), Up, f64::from(n));
+            assert_eq!(u.inference_preferred_direction(col), Some(Up));
+            // Global means decide until `col` has both sides; then its own history wins.
+            for i in 0..n {
+                t.observe_branch_inferences(column::Id::new(i), Up, f64::from(n) * 8.0);
+                t.observe_branch_inferences(column::Id::new(i), Down, 1.0);
+            }
+            assert_eq!(t.inference_preferred_direction(col), Some(Up));
+            t.observe_branch_inferences(col, Down, f64::from(n) * 4.0);
+            assert_eq!(t.inference_preferred_direction(col), Some(Up));
+            t.observe_branch_inferences(col, Up, 0.0);
+            assert_eq!(t.inference_preferred_direction(col), Some(Down));
+            // Merged deltas replay the same history.
+            let mut merged = pseudocost::SteeringTable::new();
+            let mut delta = pseudocost::SteeringDelta::new();
+            delta.branch_inferences.push((col, Down, 2.0));
+            delta.branch_inferences.push((col, Up, 1.0));
+            merged.merge_delta(&delta);
+            assert_eq!(merged.inference_preferred_direction(col), Some(Down));
+            assert_eq!(
+                merged.inference_preferred_direction(column::Id::new(n + 1)),
+                Some(Down)
+            );
+        }
+    }
 
     #[test]
     fn preferred_direction_steers_toward_smaller_deterioration() {

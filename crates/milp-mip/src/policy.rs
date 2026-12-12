@@ -1436,8 +1436,6 @@ pub struct NodeSelectionPolicy {
     pub mode: NodeSelectionMode,
     /// Maximum consecutive depth-first plunge steps before an incumbent is found.
     pub pre_incumbent_plunge_limit: PositiveCount,
-    /// Maximum consecutive depth-first plunge steps after an incumbent exists.
-    pub post_incumbent_plunge_limit: PositiveCount,
 }
 
 impl Default for NodeSelectionPolicy {
@@ -1445,7 +1443,6 @@ impl Default for NodeSelectionPolicy {
         Self {
             mode: NodeSelectionMode::HybridPlungeEstimate,
             pre_incumbent_plunge_limit: PositiveCount::const_new(48),
-            post_incumbent_plunge_limit: PositiveCount::const_new(2),
         }
     }
 }
@@ -1819,9 +1816,11 @@ pub struct BeforeLpGatePolicy {
     pub constructive: PreLpStageLimit,
     /// Limit of the jump/walk repair stage.
     ///
-    /// A walk sweep costs about `2` work units per nonzero on sparse models, so `32` per nonzero
-    /// grants about 16 sweeps; the walk's idle rule usually stops it earlier. The per-integer
-    /// term pays for seed and box bookkeeping.
+    /// A walk step costs about twice the length of its column's rows, so a sweep (one step per
+    /// movable column, or per row when rows are fewer) is not a fixed cost per nonzero. The
+    /// walk's idle rule ends a pass after a few sweeps without progress; this limit bounds the
+    /// work spent while it keeps progressing. The per-integer term pays for seed and box
+    /// bookkeeping.
     pub walk_repair: PreLpStageLimit,
 }
 
@@ -2331,10 +2330,6 @@ mod tests {
         assert_eq!(mip.presolve.min_rounds_before_least.get(), 2);
         assert_eq!(mip.presolve.effort_factor.get(), 16);
         assert_eq!(mip.heur.dive_and_pump.feasibility_pump_rounds.get(), 2_000);
-        assert_eq!(
-            mip.branch.node_selection.post_incumbent_plunge_limit.get(),
-            2
-        );
         assert_eq!(
             mip.heur.submip.submip_work_cap,
             policy::DetBudget::from_ticks(2_048)

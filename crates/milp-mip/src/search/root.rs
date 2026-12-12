@@ -8,8 +8,8 @@ use milp_exact::number;
 
 use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::cuts::pool;
-use crate::heur::{self, dive, suite};
-use crate::kernel::{metrics, propagation};
+use crate::heur::{self, dive, ledger, suite};
+use crate::kernel::{lp_cost, metrics, propagation};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
@@ -63,6 +63,8 @@ pub(crate) enum RootResumePoint {
         stage_used: u64,
         stage4_comp_used: u64,
         parallel_pass_done: bool,
+        /// Root LP the stage-4 heuristics complete skeletons on.
+        primary_lp: Option<Box<session::LpSession>>,
     },
 }
 
@@ -70,6 +72,8 @@ pub(crate) enum RootResumePoint {
 pub(crate) struct SuspendedRootStage {
     pub(crate) point: RootResumePoint,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
+    /// Completion account of the root heuristics, with any parked attempt.
+    pub(crate) completion: ledger::CompletionAccount,
 }
 
 /// Frontier handoff payload returned inside [`RootStageOutcome::ReadyForTree`].
@@ -85,6 +89,8 @@ pub(crate) struct RootReadyState {
     pub(crate) should_restart_root: bool,
     pub(crate) zero_root_flags: bool,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
+    /// Completion account the tree heuristics of worker 0 adopt.
+    pub(crate) completion: ledger::CompletionAccount,
 }
 
 /// Outcome produced after completing Node 0 before entering the epoch tree search loop.
@@ -135,6 +141,8 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) resume: Option<Box<SuspendedRootStage>>,
     pub(crate) prior_root_lp_sub_ticks: u64,
+    /// Cold root LP cost measured by earlier slices and epochs.
+    pub(crate) prior_lp_cost: lp_cost::LpCostRecord,
     pub(crate) cut_schedule: RootCutSchedule,
 }
 
@@ -168,8 +176,10 @@ pub(crate) fn run_root_stage(
     let observer = targets.observer;
 
     let mut best_incumbent = req_in.carried_incumbent;
+    let mut resumed_completion = ledger::CompletionAccount::default();
     let mut resume_point = req_in.resume.map(|r| {
         best_incumbent = merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
+        resumed_completion = r.completion;
         r.point
     });
     let mut verified_incumbents: Vec<search::IncumbentRecord> = Vec::new();
@@ -177,6 +187,7 @@ pub(crate) fn run_root_stage(
         record_verified_incumbent(&mut verified_incumbents, inc.clone());
     }
     let prior_root_lp_sub_ticks = req_in.prior_root_lp_sub_ticks;
+    global_metrics.merge_lp_cost(req_in.prior_lp_cost);
     let prob = &ctx.problems.problem;
     let orig_prob = &ctx.problems.original_problem;
     let km = &ctx.problems.kernel_model;
@@ -191,6 +202,7 @@ pub(crate) fn run_root_stage(
             Box::new(SuspendedRootStage {
                 point,
                 incumbent: best_incumbent.clone(),
+                completion: std::mem::take(&mut resumed_completion),
             })
         });
         return Ok(RootStageOutcome::Stopped {
@@ -244,6 +256,7 @@ pub(crate) fn run_root_stage(
             stage_used,
             stage4_comp_used,
             parallel_pass_done,
+            primary_lp,
         }) => {
             let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
             sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
@@ -269,7 +282,7 @@ pub(crate) fn run_root_stage(
                 root_heur_spent,
                 sd,
                 warm_b,
-                None,
+                primary_lp,
                 stage4_completed_mask,
                 stage_used,
                 stage4_comp_used,
@@ -292,7 +305,7 @@ pub(crate) fn run_root_stage(
                 mut root_rc_raw,
                 should_restart_root,
                 root_node,
-                suite_driver,
+                mut suite_driver,
                 resumed_into_cuts,
                 resumed_cut_state,
             ) = match other_resume {
@@ -448,6 +461,7 @@ pub(crate) fn run_root_stage(
                                             root_heur_spent: blf_heur_spent,
                                         },
                                         incumbent: best_incumbent.clone(),
+                                        completion: std::mem::take(&mut resumed_completion),
                                     }));
                                     return Ok(RootStageOutcome::Stopped {
                                         reason,
@@ -548,6 +562,7 @@ pub(crate) fn run_root_stage(
                                     root_heur_spent,
                                 },
                                 incumbent: merged_inc.clone(),
+                                completion: std::mem::take(&mut resumed_completion),
                             }));
                             return Ok(RootStageOutcome::Stopped {
                                 reason,
@@ -575,6 +590,12 @@ pub(crate) fn run_root_stage(
                         }
                     };
 
+                    // This slice's root solve; a cheaper warm re-solve never lowers a carried
+                    // cold measurement.
+                    global_metrics.merge_lp_cost(lp_cost::LpCostRecord::measured(
+                        global_metrics.phase_sub_ticks(metrics::Phase::RootLp),
+                        km.total_nnz(),
+                    ));
                     let empty_f64: BTreeMap<problem::column::Id, f64> = BTreeMap::new();
                     let empty_u64: BTreeMap<problem::column::Id, u64> = BTreeMap::new();
                     let cancel_atomic = cancel.map(clock::CancelToken::as_atomic);
@@ -714,9 +735,11 @@ pub(crate) fn run_root_stage(
                             clock::CheckOutcome::Stop(_)
                         )
                     {
-                        let root_lp_sub = prior_root_lp_sub_ticks
-                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
-                        let pre_cut_cap = pre_cut_heur_cap_sub(root_lp_sub, root_stage_cap_sub);
+                        let pre_cut_cap = pre_cut_heur_cap_sub(
+                            km,
+                            mip_policy.execution.family_weights(),
+                            root_stage_cap_sub,
+                        );
                         let fast_rules: &[heur::ledger::RuleFamily] =
                             &[heur::ledger::RuleFamily::Rounding];
                         // One measured completion attempt for rounded skeletons.
@@ -798,6 +821,7 @@ pub(crate) fn run_root_stage(
                                 })),
                             },
                             incumbent: best_incumbent.clone(),
+                            completion: suite_driver.take_completion_account(),
                         }));
                         return Ok(RootStageOutcome::Stopped {
                             reason: clock::StopReason::WorkLimit,
@@ -945,6 +969,7 @@ pub(crate) fn run_root_stage(
                             })),
                         },
                         incumbent: best_incumbent.clone(),
+                        completion: suite_driver.take_completion_account(),
                     }));
                     return Ok(RootStageOutcome::Stopped {
                         reason,
@@ -1021,6 +1046,7 @@ pub(crate) fn run_root_stage(
         }
     };
 
+    suite_driver.adopt_completion_account(std::mem::take(&mut resumed_completion));
     let relaxed_opt = final_primals
         .as_ref()
         .map(|prims| space::Relaxed::new(prims.clone()));
@@ -1071,9 +1097,7 @@ pub(crate) fn run_root_stage(
                 suite_driver.pool.insert(km, crushed);
             }
 
-            let root_lp_sub = prior_root_lp_sub_ticks
-                .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp));
-            let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+            let root_lp_ref = root_lp_reference_sub(global_metrics, km, prior_root_lp_sub_ticks);
             let min_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&mip_policy.heur.submip);
             let pass0_rules = stage4_pass0_rules(IncumbentPresence::of(best_incumbent.as_ref()));
             let mut run_stage4_pass =
@@ -1118,8 +1142,15 @@ pub(crate) fn run_root_stage(
                 };
 
             let lns_cap = mip_policy.heur.submip.submip_work_cap.sub_ticks();
-            let constructive_cap = clock::DetClock::work_units_to_sub_ticks(262_144);
-            let rounding_cap = clock::DetClock::work_units_to_sub_ticks(65_536);
+            // Pass-0 search shares are bounded by priced sweeps: rounding sweeps once per
+            // polarity mode, each constructive rule once, and one sweep call is the least useful
+            // share. Completion work comes from the phase pool instead.
+            let weights = mip_policy.execution.family_weights();
+            let rounding_price = rounding_price_sub(km, weights);
+            let sweep_call = epoch::TreeRuleCosts::for_model(km, weights).sweep_call_sub_ticks(1);
+            let constructive_price = sweep_call.saturating_mul(
+                u64::try_from(pass0_rules.len().saturating_sub(1)).unwrap_or(u64::MAX),
+            );
             let mut completed_mask = resume_completed_mask;
             let mut stage_used = resume_stage_used;
             let mut stage4_comp_used = resume_comp_used;
@@ -1177,12 +1208,7 @@ pub(crate) fn run_root_stage(
                     break;
                 }
                 let gap_scale = smooth_gap_scale_from_ratio(rel_gap);
-                let budgets = compute_stage4_budgets(
-                    root_lp_sub,
-                    km.total_nnz(),
-                    remaining_root_cap,
-                    rel_gap,
-                );
+                let budgets = compute_stage4_budgets(root_lp_ref, remaining_root_cap);
                 suite_driver.set_lp_cost_hint_sub_ticks(budgets.w_ref);
                 let scaled_min_floor =
                     ((budgets.min_stage_floor as f64) * (gap_scale / 0.20).min(1.0)).round() as u64;
@@ -1196,9 +1222,7 @@ pub(crate) fn run_root_stage(
                 let pass_comp_cap = max_stage4_comp.saturating_sub(stage4_comp_used);
 
                 if pass_kind == Stage4PassKind::Constructive {
-                    let pass0_min = clock::DetClock::work_units_to_sub_ticks(
-                        nnz_u64.saturating_mul(8).clamp(512, 16_384),
-                    );
+                    let pass0_min = sweep_call;
                     let eff_pass0_min = remaining_root_cap.map_or(pass0_min, |c| pass0_min.min(c));
                     let rem_phase0 = phase_cap.max(eff_pass0_min).saturating_sub(stage_used);
                     if rem_phase0 == 0 {
@@ -1219,16 +1243,7 @@ pub(crate) fn run_root_stage(
                     .max(1);
                     if has_lp {
                         let (rounding_slice, constructive_slice) = pass0_rules.split_at(1);
-                        let rounding_floor = clock::DetClock::work_units_to_sub_ticks(
-                            nnz_u64.saturating_mul(4).clamp(256, 8_192),
-                        );
-                        let eff_rounding_floor =
-                            remaining_root_cap.map_or(rounding_floor, |c| rounding_floor.min(c));
-                        let rounding_share = (pass0_share / 2)
-                            .max(eff_rounding_floor)
-                            .min(rounding_cap)
-                            .min(rem_phase0)
-                            .max(1);
+                        let rounding_share = rounding_price.min(pass0_share).max(1);
                         let (_, r_spent) = run_stage4_pass(
                             rounding_share,
                             pass_comp_cap,
@@ -1277,7 +1292,7 @@ pub(crate) fn run_root_stage(
                         }
                         let rem_constructive = pass0_share
                             .saturating_sub(r_spent.min(rounding_share))
-                            .min(constructive_cap)
+                            .min(constructive_price)
                             .min(phase_cap.max(eff_pass0_min).saturating_sub(stage_used));
                         if rem_constructive > 0 && !constructive_slice.is_empty() {
                             let rem_comp_after_r = pass_comp_cap
@@ -1297,7 +1312,7 @@ pub(crate) fn run_root_stage(
                             stage4_comp_used = stage4_comp_used.saturating_add(c_comp);
                         }
                     } else {
-                        let p0_cap = pass0_share.min(constructive_cap).max(1);
+                        let p0_cap = pass0_share.min(constructive_price).max(1);
                         let (_, c_spent) = run_stage4_pass(
                             p0_cap,
                             pass_comp_cap,
@@ -1331,12 +1346,8 @@ pub(crate) fn run_root_stage(
                             (Some(lb), Some(inc)) if *lb >= inc.point.objective
                         );
                         let post_p0_scale = smooth_gap_scale_from_ratio(post_p0_gap);
-                        let post_p0_budgets = compute_stage4_budgets(
-                            root_lp_sub,
-                            km.total_nnz(),
-                            remaining_root_cap,
-                            post_p0_gap,
-                        );
+                        let post_p0_budgets =
+                            compute_stage4_budgets(root_lp_ref, remaining_root_cap);
                         let post_p0_floor = ((post_p0_budgets.min_stage_floor as f64)
                             * (post_p0_scale / 0.20).min(1.0))
                         .round() as u64;
@@ -1535,8 +1546,10 @@ pub(crate) fn run_root_stage(
                 stage_used,
                 stage4_comp_used,
                 parallel_pass_done,
+                primary_lp: primary_lp_opt,
             },
             incumbent: best_incumbent.clone(),
+            completion: suite_driver.take_completion_account(),
         }));
         return Ok(RootStageOutcome::Stopped {
             reason,
@@ -1638,6 +1651,7 @@ pub(crate) fn run_root_stage(
         should_restart_root: should_restart_root && cut_pool.is_empty(),
         zero_root_flags,
         initial_worker0_lp,
+        completion: suite_driver.take_completion_account(),
     })))
 }
 
@@ -1709,16 +1723,12 @@ fn run_root_heur_pass(
     ) {
         return Ok((false, 0));
     }
-    let comp_headroom =
-        if pass.completion_headroom_cap > 0 && heur::verify::has_continuous_columns(pass.km) {
-            // One measured completion attempt per rule, within the caller's share.
-            suite_driver
-                .completion_attempt_cap_sub(pass.km, global_metrics)
-                .saturating_mul(u64::try_from(pass.selected_rules.len().max(1)).unwrap_or(u64::MAX))
-                .min(pass.completion_headroom_cap)
-        } else {
-            0
-        };
+    // Completions draw on the caller's pool remainder; the suite meters each attempt's grant.
+    let comp_headroom = if heur::verify::has_continuous_columns(pass.km) {
+        pass.completion_headroom_cap
+    } else {
+        0
+    };
     let unclipped_frame_cap = pass.pass_cap.saturating_add(comp_headroom);
     // The remaining global work only stops the pass (a stop frame); it never sizes the pass
     // budget that the rules plan against.
@@ -2118,9 +2128,7 @@ fn stage4_worker_role_indices(
 
 fn stage4_rens_cap(phase_cap: u64, w_ref: u64, no_incumbent: bool) -> u64 {
     if no_incumbent {
-        (phase_cap / 2)
-            .min(clock::DetClock::work_units_to_sub_ticks(4_194_304))
-            .max(1)
+        (phase_cap / 2).max(1)
     } else {
         (w_ref / 4).max(1)
     }
@@ -2206,13 +2214,39 @@ fn effective_root_stage_cap_sub(mip_policy: &policy::MipPolicy) -> Option<u64> {
         .map(|cap| cap.sub_ticks().max(1))
 }
 
-fn pre_cut_heur_cap_sub(root_lp_sub: u64, root_stage_cap_sub: Option<u64>) -> u64 {
-    let floor = clock::DetClock::work_units_to_sub_ticks(4_096);
-    let ceil = clock::DetClock::work_units_to_sub_ticks(16_384);
-    let eff_floor = root_stage_cap_sub.map_or(floor, |cap| floor.min(cap));
-    let eff_ceil = root_stage_cap_sub.map_or(ceil, |cap| ceil.min(cap));
+/// Measured root LP work on this model: this epoch's root LP solves (cold plus cut-loop
+/// re-solves), never below one cold root solve, which a restart or resume does not repeat.
+fn root_lp_reference_sub(
+    metrics: &metrics::Metrics,
+    km: &crate::kernel::model::Model,
+    prior_root_lp_sub: u64,
+) -> u64 {
+    let epoch_root_lp =
+        prior_root_lp_sub.saturating_add(metrics.phase_sub_ticks(metrics::Phase::RootLp));
 
-    (root_lp_sub / 8).clamp(eff_floor, eff_ceil).max(1)
+    metrics
+        .lp_cost()
+        .cold_root_sub_ticks(km.total_nnz())
+        .map_or(epoch_root_lp, |cold| cold.max(epoch_root_lp))
+}
+
+/// Search share of one rounding call: its setup plus a propagation sweep per polarity mode.
+fn rounding_price_sub(km: &crate::kernel::model::Model, weights: clock::FamilyWeights) -> u64 {
+    epoch::TreeRuleCosts::for_model(km, weights)
+        .sweep_call_sub_ticks(u64::try_from(heur::rounding::ROUNDING_MODES).unwrap_or(u64::MAX))
+}
+
+/// Pre-cut rounding share: one priced rounding call; its completion is granted separately.
+fn pre_cut_heur_cap_sub(
+    km: &crate::kernel::model::Model,
+    weights: clock::FamilyWeights,
+    root_stage_cap_sub: Option<u64>,
+) -> u64 {
+    let price = rounding_price_sub(km, weights);
+
+    root_stage_cap_sub
+        .map_or(price, |cap| price.min(cap))
+        .max(1)
 }
 
 struct Stage4Budgets {
@@ -2221,41 +2255,15 @@ struct Stage4Budgets {
     w_ref: u64,
 }
 
-fn compute_stage4_budgets(
-    root_lp_sub: u64,
-    total_nnz: usize,
-    remaining_root_cap: Option<u64>,
-    rel_gap: Option<f64>,
-) -> Stage4Budgets {
-    let gap_scale = smooth_gap_scale_from_ratio(rel_gap);
-    let nnz_u64 = u64::try_from(total_nnz.max(1)).unwrap_or(u64::MAX);
-    let w_ref_floor = clock::DetClock::work_units_to_sub_ticks(8_192);
-    let w_ref_ceil_wu = 1_048_576_u64.saturating_add((1_048_576.0 * gap_scale).round() as u64);
-    let w_ref_ceil = clock::DetClock::work_units_to_sub_ticks(w_ref_ceil_wu);
-    let eff_w_ref_floor = remaining_root_cap.map_or(w_ref_floor, |cap| w_ref_floor.min(cap));
-    let eff_w_ref_ceil = remaining_root_cap.map_or(w_ref_ceil, |cap| w_ref_ceil.min(cap));
-    let w_ref = root_lp_sub
-        .max(clock::DetClock::work_units_to_sub_ticks(
-            nnz_u64.saturating_mul(8),
-        ))
-        .clamp(eff_w_ref_floor, eff_w_ref_ceil);
-
-    let base_floor = clock::DetClock::work_units_to_sub_ticks(16_384);
-    let base_ceil_wu = 3_145_728_u64.saturating_add((5_242_880.0 * gap_scale).round() as u64);
-    let base_ceil = clock::DetClock::work_units_to_sub_ticks(base_ceil_wu);
-    let eff_base_floor = remaining_root_cap.map_or(base_floor, |cap| base_floor.min(cap));
-    let eff_base_ceil = remaining_root_cap.map_or(base_ceil, |cap| base_ceil.min(cap));
-    let base_phase_cap = w_ref.saturating_mul(4).clamp(eff_base_floor, eff_base_ceil);
-
-    let raw_min_floor = (w_ref / 2).clamp(
-        clock::DetClock::work_units_to_sub_ticks(4_096),
-        clock::DetClock::work_units_to_sub_ticks(16_384),
-    );
-    let min_stage_floor = remaining_root_cap.map_or(raw_min_floor, |cap| raw_min_floor.min(cap));
+/// Stage-4 anchors from the measured root LP work `w_ref`: four root LPs of primal work, and
+/// a half root LP floor. Only the root stage cap bounds them.
+fn compute_stage4_budgets(root_lp_sub: u64, remaining_root_cap: Option<u64>) -> Stage4Budgets {
+    let bound = |v: u64| remaining_root_cap.map_or(v, |cap| v.min(cap));
+    let w_ref = bound(root_lp_sub).max(1);
 
     Stage4Budgets {
-        base_phase_cap,
-        min_stage_floor,
+        base_phase_cap: bound(w_ref.saturating_mul(4)),
+        min_stage_floor: w_ref / 2,
         w_ref,
     }
 }
@@ -2409,7 +2417,6 @@ fn run_parallel_stage4_workers(
             &par.ctx.problems.kernel_model,
             global_metrics,
             Some(par.w_ref),
-            &par.mip_policy.lp_bridge,
         )
     } else {
         0
@@ -2611,6 +2618,8 @@ mod tests {
     use milp_core::{clock, domain, exec};
     use milp_exact::number;
 
+    use crate::kernel::{lp_cost, metrics};
+    use crate::search::epoch;
     use crate::{heur, policy, search};
 
     struct NoopObserver;
@@ -2637,27 +2646,21 @@ mod tests {
         let one_tick = policy::DetBudget::from_ticks(1).sub_ticks();
         let four_ticks = policy::DetBudget::from_ticks(4).sub_ticks();
         let high_lp = clock::DetClock::work_units_to_sub_ticks(512_000);
+        let weights = clock::FamilyWeights::default();
 
         for cap in [one_tick / 2, one_tick, four_ticks] {
-            let pre_cap = super::pre_cut_heur_cap_sub(high_lp, Some(cap));
-            assert!(
-                pre_cap <= cap.max(1),
-                "pre_cut_cap {pre_cap} exceeded root_stage_cap {cap}"
-            );
-
-            for nnz in [16_usize, 512_usize, 16_384_usize] {
-                let budgets = super::compute_stage4_budgets(high_lp, nnz, Some(cap), None);
+            for n in [16_usize, 512, 16_384] {
+                let km = chain_model(n);
+                let pre_cap = super::pre_cut_heur_cap_sub(&km, weights, Some(cap));
                 assert!(
-                    budgets.base_phase_cap <= cap,
-                    "base_phase_cap {} exceeded cap {cap} for nnz={nnz}",
-                    budgets.base_phase_cap
-                );
-                assert!(
-                    budgets.min_stage_floor <= cap,
-                    "min_stage_floor {} exceeded cap {cap} for nnz={nnz}",
-                    budgets.min_stage_floor
+                    pre_cap <= cap.max(1),
+                    "pre-cut {pre_cap} > cap {cap} at n={n}"
                 );
             }
+            let budgets = super::compute_stage4_budgets(high_lp, Some(cap));
+            assert!(budgets.base_phase_cap <= cap);
+            assert!(budgets.min_stage_floor <= cap);
+            assert!(budgets.w_ref <= cap);
         }
     }
 
@@ -2745,45 +2748,84 @@ mod tests {
         );
     }
 
+    /// The stage-4 anchors track the measured root LP linearly from tiny to huge, with no
+    /// plateau: rungs straddle 2^31 sub-ticks, where a hidden ceiling would show.
     #[test]
-    fn compute_stage4_budgets_scales_smoothly_from_tiny_to_large_root_lp() {
+    fn compute_stage4_budgets_track_the_root_lp_without_floor_or_ceiling() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
+        let ladder = [
+            wu(1_000),
+            wu(64_000),
+            wu(2_000_000),
+            (1_u64 << 31) - 1,
+            1_u64 << 31,
+            (1_u64 << 31) + 1,
+            wu(8_900_000),
+            wu(64_000_000),
+        ];
+        let mut prev: Option<(u64, super::Stage4Budgets)> = None;
+        for root_lp in ladder {
+            let b = super::compute_stage4_budgets(root_lp, None);
+            assert_eq!(b.w_ref, root_lp);
+            assert_eq!(b.base_phase_cap, root_lp.saturating_mul(4));
+            assert_eq!(b.min_stage_floor, root_lp / 2);
+            if let Some((prev_lp, prev_b)) = prev {
+                assert!(
+                    b.base_phase_cap > prev_b.base_phase_cap,
+                    "plateau at {root_lp}"
+                );
+                // Continuous: the anchor grows no faster than its input.
+                assert!(
+                    u128::from(b.base_phase_cap) * u128::from(prev_lp)
+                        <= u128::from(prev_b.base_phase_cap) * u128::from(root_lp)
+                );
+            }
+            prev = Some((root_lp, b));
+        }
+    }
 
-        let tiny = super::compute_stage4_budgets(wu(1_000), 40, None, Some(0.05));
+    /// The stage-4 reference is the larger of this epoch's root LP work and the carried cold
+    /// root solve, rescaled by the nonzero ratio when the model changed.
+    #[test]
+    fn root_lp_reference_keeps_the_carried_cold_solve_across_restarts() {
+        let km = chain_model(64);
+        let nnz = km.total_nnz();
+        let mut m = metrics::Metrics::new();
+        let cold = 9_000_000_000_u64;
+        m.record_phase(metrics::Phase::RootLp, 500_000_000);
+        assert_eq!(super::root_lp_reference_sub(&m, &km, 0), 500_000_000);
+        m.merge_lp_cost(lp_cost::LpCostRecord::measured(cold, nnz));
+        assert_eq!(super::root_lp_reference_sub(&m, &km, 0), cold);
         assert_eq!(
-            tiny.base_phase_cap,
-            wu(32_768),
-            "tiny root LP should yield bounded Stage 4 base cap (got {})",
-            tiny.base_phase_cap
+            super::root_lp_reference_sub(&m, &km, cold),
+            cold.saturating_add(500_000_000)
         );
-        assert_eq!(
-            tiny.min_stage_floor,
-            wu(4_096),
-            "tiny root LP should keep non-starved Stage 4 floor (got {})",
-            tiny.min_stage_floor
-        );
+        let mut halved = metrics::Metrics::new();
+        halved.merge_lp_cost(lp_cost::LpCostRecord::measured(cold, nnz.saturating_mul(2)));
+        assert_eq!(super::root_lp_reference_sub(&halved, &km, 0), cold / 2);
+    }
 
-        let large_nom = super::compute_stage4_budgets(wu(2_000_000), 50_000, None, Some(0.05));
-        assert!(
-            large_nom.base_phase_cap >= wu(3_145_728) && large_nom.base_phase_cap <= wu(8_388_608),
-            "moderate gap large root LP should interpolate smoothly between 3.15M and 8.39M WU (got {})",
-            large_nom.base_phase_cap
-        );
-        assert_eq!(large_nom.min_stage_floor, wu(16_384));
-
-        // Verify zero discontinuity across historical 0.15 / 0.20 gap thresholds.
-        let b_19 = super::compute_stage4_budgets(wu(3_000_000), 50_000, None, Some(0.19));
-        let b_20 = super::compute_stage4_budgets(wu(3_000_000), 50_000, None, Some(0.20));
-        let b_21 = super::compute_stage4_budgets(wu(3_000_000), 50_000, None, Some(0.21));
-        assert!(b_19.base_phase_cap <= b_20.base_phase_cap);
-        assert!(b_20.base_phase_cap <= b_21.base_phase_cap);
-
-        let large_wide = super::compute_stage4_budgets(wu(3_000_000), 50_000, None, None);
-        assert_eq!(
-            large_wide.base_phase_cap,
-            wu(8_388_608),
-            "wide/no-incumbent large root LP should unlock 8_388_608 WU Stage 4 cap"
-        );
+    /// Pass-0 rounding is priced as setup plus one sweep per polarity mode on the model: it
+    /// grows with the model across a ladder, never faster than the model.
+    #[test]
+    fn rounding_price_scales_with_model_size_without_plateau() {
+        let weights = clock::FamilyWeights::default();
+        let mut prev: Option<(usize, u64)> = None;
+        for n in [20_usize, 2_500, 25_000, 250_000] {
+            let km = chain_model(n);
+            let price = super::rounding_price_sub(&km, weights);
+            let costs = epoch::TreeRuleCosts::for_model(&km, weights);
+            assert_eq!(price, costs.sweep_call_sub_ticks(3), "n={n}");
+            assert_eq!(super::pre_cut_heur_cap_sub(&km, weights, None), price);
+            if let Some((prev_n, prev_price)) = prev {
+                assert!(price > prev_price, "plateau at n={n}");
+                assert!(
+                    u128::from(price) * u128::try_from(prev_n).unwrap()
+                        <= u128::from(prev_price) * u128::try_from(n).unwrap() * 2
+                );
+            }
+            prev = Some((n, price));
+        }
     }
 
     #[test]
@@ -2836,6 +2878,7 @@ mod tests {
                 cancel: None,
                 resume: None,
                 prior_root_lp_sub_ticks: 0,
+                prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::DeferToNextSlice,
             },
             super::RootStageTargets {
@@ -2883,6 +2926,7 @@ mod tests {
                 cancel: None,
                 resume: Some(susp1),
                 prior_root_lp_sub_ticks: root_lp_after_init,
+                prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
             },
             super::RootStageTargets {
@@ -2929,6 +2973,7 @@ mod tests {
                 cancel: None,
                 resume: Some(susp2),
                 prior_root_lp_sub_ticks: root_lp_after_tight,
+                prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
             },
             super::RootStageTargets {
@@ -3024,14 +3069,10 @@ mod tests {
         let w_ref = wu(1_048_576);
         let phase_cap = wu(10_000_000);
         assert_eq!(super::stage4_rens_cap(phase_cap, w_ref, false), w_ref / 4);
-        assert_eq!(
-            super::stage4_rens_cap(phase_cap, w_ref, true),
-            wu(4_194_304)
-        );
-        assert_eq!(
-            super::stage4_rens_cap(wu(2_000_000), w_ref, true),
-            wu(1_000_000)
-        );
+        // Without an incumbent RENS takes half the phase, however large.
+        for phase in [wu(2_000_000), phase_cap, wu(64_000_000)] {
+            assert_eq!(super::stage4_rens_cap(phase, w_ref, true), phase / 2);
+        }
     }
 
     fn chain_model(n: usize) -> crate::kernel::model::Model {
@@ -3359,8 +3400,10 @@ mod tests {
                 stage_used: 0,
                 stage4_comp_used: 0,
                 parallel_pass_done: false,
+                primary_lp: None,
             },
             incumbent: None,
+            completion: crate::heur::ledger::CompletionAccount::default(),
         });
         let out = super::run_root_stage(
             super::RootStageRequest {
@@ -3374,6 +3417,7 @@ mod tests {
                 cancel: None,
                 resume: Some(susp_in),
                 prior_root_lp_sub_ticks: 0,
+                prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                 cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
             },
             super::RootStageTargets {
@@ -3484,8 +3528,10 @@ mod tests {
                     stage_used: 0,
                     stage4_comp_used: 0,
                     parallel_pass_done: false,
+                    primary_lp: None,
                 },
                 incumbent: None,
+                completion: crate::heur::ledger::CompletionAccount::default(),
             });
             let outcome = super::run_root_stage(
                 super::RootStageRequest {
@@ -3499,6 +3545,7 @@ mod tests {
                     cancel: None,
                     resume: Some(susp_in),
                     prior_root_lp_sub_ticks: wu(50_000),
+                    prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
                     cut_schedule: super::RootCutSchedule::RunInStage3Resumable,
                 },
                 super::RootStageTargets {

@@ -65,6 +65,12 @@ impl TreeRuleCosts {
         }
     }
 
+    /// Cost of an LP-free call of `sweeps` propagation sweeps after the setup.
+    pub(crate) const fn sweep_call_sub_ticks(self, sweeps: u64) -> u64 {
+        self.setup_sub_ticks
+            .saturating_add(self.pass_sub_ticks.saturating_mul(sweeps))
+    }
+
     /// Cost of a call of `rule` that takes `steps` steps: a mean node LP (root LP before the
     /// first node) grossed up for the completion reserve if LP-backed, else one sweep.
     fn call_sub_ticks(
@@ -74,9 +80,7 @@ impl TreeRuleCosts {
         search_metrics: &metrics::Metrics,
     ) -> u64 {
         if !is_lp_backed(rule) {
-            return self
-                .setup_sub_ticks
-                .saturating_add(self.pass_sub_ticks.saturating_mul(steps));
+            return self.sweep_call_sub_ticks(steps);
         }
         let lp_step_sub = search_metrics
             .phase_sub_ticks(metrics::Phase::NodeLp)

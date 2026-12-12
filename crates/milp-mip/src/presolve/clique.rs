@@ -1775,6 +1775,28 @@ enum ColumnIndexCoverage {
     Indexed,
 }
 
+/// Working rows backing every clique in `groups`, or `None` when a clique has no supporting
+/// row, is supported by `own` itself, or comes from a row that is dead or clique-weakened.
+fn clique_backing_rows(
+    ws: &working::Working,
+    cliques: &kernel::structure::CliqueTable,
+    groups: &[CliqueRowGroup],
+    own: Option<problem::constraint::Id>,
+) -> Option<Vec<usize>> {
+    groups
+        .iter()
+        .map(|g| {
+            let support = cliques.records().get(g.c_idx)?.support?;
+            if Some(support) == own {
+                return None;
+            }
+            let r_idx = ws.orig_row_map.get(support.slot()).copied().flatten()?;
+            let live = ws.rows.get(r_idx).is_some_and(|r| r.live);
+            (live && !ws.clique_weakened_rows.contains(&r_idx)).then_some(r_idx)
+        })
+        .collect()
+}
+
 /// Indexes each binary column to all cliques containing it (with its polarity in that clique).
 ///
 /// `cliques` is ordered largest-first, so smaller clique indices break ties toward larger cliques.
@@ -1927,25 +1949,25 @@ fn tighten_with_cliques(
             progress = true;
         }
 
-        // Retire redundant open rows (or drop one redundant side) only when none of the
-        // supporting cliques originated from this row itself.
-        if row.orig_id.is_some()
+        // Retire redundant open rows (or drop one redundant side) only when every supporting
+        // clique comes from another live row that keeps its sides: a clique derived from a row
+        // this rule already weakened (or from no row) is not implied by the reduced rows, so
+        // two rows could otherwise drop each other's side and the reduced model would admit
+        // points the original rejects.
+        let backing_rows = (row.orig_id.is_some()
             && matches!(row.guard, working::Guard::Open)
             && !matches!(acceptance, space::Acceptance::Refusing)
-            && groups.iter().all(|g| {
-                cliques
-                    .records()
-                    .get(g.c_idx)
-                    .is_some_and(|rec| rec.support != row.orig_id)
-            })
-        {
+            && !ws.clique_backing_rows.contains(&r_idx))
+        .then(|| clique_backing_rows(ws, cliques, &groups, row.orig_id))
+        .flatten();
+        if let Some(backing) = backing_rows {
             let upper_redundant = row
                 .upper
                 .is_none_or(|hi| open_most == 0 && clique_most <= hi);
             let lower_redundant = row
                 .lower
                 .is_none_or(|lo| open_least == 0 && clique_least >= lo);
-            if upper_redundant && lower_redundant {
+            let weakened = if upper_redundant && lower_redundant {
                 if let Some(r_mut) = ws.rows.get_mut(r_idx)
                     && r_mut.live
                 {
@@ -1954,7 +1976,9 @@ fn tighten_with_cliques(
                     if let Some(id) = row.orig_id {
                         ws.records.push(record::Record::RowRemoved { row: id });
                     }
-                    progress = true;
+                    true
+                } else {
+                    false
                 }
             } else if upper_redundant && row.upper.is_some() {
                 if let Some(r_mut) = ws.rows.get_mut(r_idx)
@@ -1962,7 +1986,9 @@ fn tighten_with_cliques(
                 {
                     r_mut.upper = None;
                     ws.mark_row_dirty(r_idx);
-                    progress = true;
+                    true
+                } else {
+                    false
                 }
             } else if lower_redundant
                 && row.lower.is_some()
@@ -1971,6 +1997,13 @@ fn tighten_with_cliques(
             {
                 r_mut.lower = None;
                 ws.mark_row_dirty(r_idx);
+                true
+            } else {
+                false
+            };
+            if weakened {
+                ws.clique_weakened_rows.insert(r_idx);
+                ws.clique_backing_rows.extend(backing);
                 progress = true;
             }
         }
@@ -2850,6 +2883,64 @@ mod tests {
 
     fn test_clock() -> clock::DetClock {
         clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::uniform())
+    }
+
+    #[test]
+    fn rows_cannot_drop_each_others_side_through_their_own_cliques_across_ladder() {
+        // Row A covers `0..k`, row B covers `1..=k`, both `== 1`. A clique supported by B spans
+        // A's columns and one supported by A spans B's, so either `<= 1` side is implied by the
+        // other row, but dropping both admits `x_0 = x_k = 1`.
+        for k in [2_u32, 3, 8, 31] {
+            let mut b = problem::builder::Builder::new();
+            let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let xs: Vec<_> = (0..=k).map(|_| b.add_binary().unwrap()).collect();
+            let row_a: Vec<_> = xs.iter().take(k as usize).map(|&c| (c, 1)).collect();
+            let row_b: Vec<_> = xs.iter().skip(1).map(|&c| (c, 1)).collect();
+            b.add_linear_domain(row_a, domain::Range::Equal(1), tag)
+                .unwrap();
+            b.add_linear_domain(row_b, domain::Range::Equal(1), tag)
+                .unwrap();
+            b.objective(xs.iter().map(|&c| (c, 1)).collect()).unwrap();
+            let prob = b.build().unwrap();
+
+            let mut clk = test_clock();
+            let mut ws = working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let members: Vec<_> = xs
+                .iter()
+                .map(|&column| kernel::structure::BinaryLiteral {
+                    column,
+                    polarity: kernel::structure::BinaryPolarity::One,
+                })
+                .collect();
+            let mut cliques = kernel::structure::CliqueTable::new();
+            for support in [1_u32, 0] {
+                cliques.insert(kernel::structure::CliqueRecord {
+                    members: members.clone(),
+                    sense: kernel::structure::CliqueSense::AtMostOne,
+                    support: Some(problem::constraint::Id::new(support)),
+                    validity: kernel::structure::global_validity(),
+                });
+            }
+            let _ = clique::tighten_with_cliques(
+                &mut ws,
+                &cliques,
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+
+            let uppers = ws
+                .rows
+                .iter()
+                .filter(|r| r.live && r.upper == Some(1))
+                .count();
+            assert!(uppers >= 1, "k={k}: both rows lost their <= 1 side");
+            assert!(
+                ws.rows.iter().all(|r| r.live && r.lower == Some(1)),
+                "k={k}: lower sides must stay"
+            );
+        }
     }
 
     #[test]

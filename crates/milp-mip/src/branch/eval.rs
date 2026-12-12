@@ -1182,10 +1182,11 @@ fn node_lp_candidate(
         .filter(|(_, c)| c.integrality() == column::Integrality::Integer)
         .filter_map(|(id, _)| int_vals.get(id.slot()).map(|&v| (id, v)))
         .collect();
+    let node_work = lp.policy().node_work_cap;
     let done = completion::complete_on_working_lp(
         lp,
         km,
-        &fixed,
+        (&fixed, node_work),
         req.node.payload.completion_basis.as_ref(),
         req.cancel,
         clock,

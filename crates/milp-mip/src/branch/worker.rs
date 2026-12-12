@@ -713,7 +713,7 @@ fn run_node_step_inner(
             last_primals: None,
         });
     }
-    record_trail_inference_bumps(
+    let inferred = record_trail_inference_bumps(
         &worker.relaxation.trail,
         trail_len_before_prop,
         &mut worker.policies.inference_scores,
@@ -721,6 +721,7 @@ fn run_node_step_inner(
         &mut worker.pending.pseudocosts,
         &mut worker.policies.branch_selector,
     );
+    record_branch_inferences(node, worker, inferred);
     worker.active_path.lp_trail_synced_len = worker.relaxation.trail.kernel().len();
 
     let mut cached_checkpoint = (!worker.relaxation.propagator.has_pending_work()
@@ -955,7 +956,7 @@ fn run_node_step_inner(
                         )? {
                             break NodeStepKind::ClosedCutoff;
                         }
-                        record_trail_inference_bumps(
+                        let _ = record_trail_inference_bumps(
                             &worker.relaxation.trail,
                             trail_len_before,
                             &mut worker.policies.inference_scores,
@@ -1012,7 +1013,7 @@ fn run_node_step_inner(
                         )? {
                             break NodeStepKind::ClosedInfeasible;
                         }
-                        record_trail_inference_bumps(
+                        let _ = record_trail_inference_bumps(
                             &worker.relaxation.trail,
                             trail_len_before,
                             &mut worker.policies.inference_scores,
@@ -1327,11 +1328,20 @@ fn handle_optimal_node(
                 .map(|c| c.lp_value)
                 .or_else(|| primals.get(step.selected_col.slot()).copied())
                 .filter(|v| v.is_finite());
-            let plunge_dir = spawn::choose_plunge_direction_with_steering(
-                cand_ref,
-                worker.policies.branch_selector.table(),
-                Some(worker.policies.branch_selector.steering()),
-            );
+            // Plunge into the side whose branchings propagate more fixings, as it reaches
+            // integral leaves sooner; the pseudocost side breaks ties.
+            let inference_dir = worker
+                .policies
+                .branch_selector
+                .steering()
+                .inference_preferred_direction(step.selected_col);
+            let plunge_dir = inference_dir.unwrap_or_else(|| {
+                spawn::choose_plunge_direction_with_steering(
+                    cand_ref,
+                    worker.policies.branch_selector.table(),
+                    Some(worker.policies.branch_selector.steering()),
+                )
+            });
             let [mut first, mut second] = spawn::spawn_branch_children(
                 node,
                 &step,
@@ -1469,13 +1479,15 @@ fn record_trail_inference_bumps(
     inference_max: &mut u64,
     pending: &mut pseudocost::PendingPseudocostUpdates,
     branch_selector: &mut select::ReliabilitySelector,
-) {
+) -> u64 {
     let Some(entries) = branch_trail.kernel().entries().get(start_entry_idx..) else {
-        return;
+        return 0;
     };
+    let mut inferred = 0_u64;
     for entry in entries {
         match entry.reason {
             kernel_trail::TrailReason::Implication { trigger } => {
+                inferred = inferred.saturating_add(1);
                 bump_dense_inference(inference_scores, inference_max, trigger);
                 pending.inference_bumps.push((trigger, 1));
                 branch_selector.record_inference_bump(trigger, 1.0);
@@ -1485,6 +1497,7 @@ fn record_trail_inference_bumps(
             }
             kernel_trail::TrailReason::Constraint { .. }
             | kernel_trail::TrailReason::Clause { .. } => {
+                inferred = inferred.saturating_add(1);
                 bump_dense_inference(inference_scores, inference_max, entry.column);
                 pending.inference_bumps.push((entry.column, 1));
                 branch_selector.record_inference_bump(entry.column, 1.0);
@@ -1494,6 +1507,32 @@ fn record_trail_inference_bumps(
             | kernel_trail::TrailReason::ObjectiveCutoff { .. } => {}
         }
     }
+    inferred
+}
+
+/// Attributes `inferred` propagated fixings to `node`'s branching decision when it is the only
+/// decision replayed on top of the cached parent path (a plunge step), so the count is exact.
+fn record_branch_inferences(node: &store::StoredNode, worker: &mut WorkerState, inferred: u64) {
+    let fresh = node
+        .payload
+        .deltas
+        .len()
+        .saturating_sub(worker.active_path.deltas.len());
+    if fresh != 1 || worker.active_path.frames.is_empty() {
+        return;
+    }
+    let Some(last) = node.payload.deltas.last() else {
+        return;
+    };
+    let dir = match last.side {
+        domain::Side::Lower => branch::BranchDirection::Up,
+        domain::Side::Upper => branch::BranchDirection::Down,
+    };
+    let count = f64::from(u32::try_from(inferred).unwrap_or(u32::MAX));
+    worker
+        .policies
+        .branch_selector
+        .record_branch_inferences(last.column, dir, count);
 }
 
 fn populate_inference_gains(

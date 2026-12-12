@@ -3,6 +3,8 @@
 
 use milp_core::clock;
 
+use crate::kernel::lp_cost;
+
 /// Canonical 11-phase search work attribution categories.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -153,6 +155,7 @@ pub struct Metrics {
     clauses_learned: u64,
     tightenings: u64,
     restarts: u64,
+    lp_cost: lp_cost::LpCostRecord,
 }
 
 impl Metrics {
@@ -191,6 +194,16 @@ impl Metrics {
         if let Some(cell) = self.phase_sub_ticks.get_mut(phase.index()) {
             *cell = cell.saturating_add(sub_ticks);
         }
+    }
+
+    /// The measured cold root LP cost record.
+    pub(crate) const fn lp_cost(&self) -> lp_cost::LpCostRecord {
+        self.lp_cost
+    }
+
+    /// Folds `record` (a measurement or a carried record) into the cold root LP cost.
+    pub(crate) fn merge_lp_cost(&mut self, record: lp_cost::LpCostRecord) {
+        self.lp_cost.merge(record);
     }
 
     /// Directly accumulates `sub_ticks` onto heuristic LP work.

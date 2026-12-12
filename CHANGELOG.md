@@ -38,6 +38,16 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Measured root completion budgets (`milp-mip`):** completion budgets come from the measured cold
+  root LP cost, carried across slices and restarts; attempts resume from their investment (cold
+  reduced-LP completions included, across root-to-tree hand-off), and root stage-4 shares use
+  measured or priced costs instead of constant clamps.
+- **Walk idle rule (`milp-mip`):** a walk sweep counts `min(movable columns, rows)` steps, so
+  long-row models with few rows stop stalling the pre-LP budget; breakout repair idles after sweeps
+  of its own measured setup work instead of a share of the remaining budget.
+- **Plunging after an incumbent (`milp-mip`, breaking):** node selection plunges until each plunge
+  is fathomed and picks the child by inference history (Achterberg, Koch, Martin 2005), pseudocost
+  breaking ties; `NodeSelectionPolicy::post_incumbent_plunge_limit` is removed.
 - **Honest work pricing (`milp-core`, `milp-simplex`, `milp-mip`):** Work that previously ran
   unpriced or under-priced is charged where it happens, so one work unit tracks a similar amount of
   computation across subsystems: propagation charges every dequeue, activity update, rollback and
@@ -142,6 +152,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Clique-implied row sides (`milp-mip` presolve):** a row side is dropped only when every backing
+  clique comes from a live row that keeps its own side, so overlapping rows can no longer drop each
+  other's side and let the reduced model accept points the original rejects.
 - **Warm heuristic completions on the live LP (`milp-mip`, `milp-simplex`):** mixed-model skeletons
   are completed by a warm fixed-integer re-solve with budgets from measured re-solve cost, resuming
   from the reached basis; their work and copies (`Session::settle_copies`) are charged to the

@@ -1076,7 +1076,7 @@ pub(crate) struct SkeletonCompletionCtx<'a> {
     /// Caller's working LP, re-solved warm when present.
     pub(crate) live_lp: Option<&'a mut session::LpSession>,
     /// Basis an earlier expired attempt on this skeleton reached.
-    pub(crate) warm: Option<&'a basis::BasisState>,
+    pub(crate) warm: Option<&'a CompletionBasis>,
     pub(crate) work_cap: clock::QuantizedCap,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
@@ -1127,21 +1127,31 @@ pub(crate) fn complete_pending_skeleton(
         u64::try_from(km.num_cols().saturating_add(fixed.len()).max(1)).unwrap_or(u64::MAX),
     );
 
-    let eff_work = ctx.work_cap.min(ctx.lp_policy.node_work_cap.as_cap());
+    let eff_work = ctx.work_cap;
     let cancel_flag = ctx.cancel.map(clock::CancelToken::as_atomic);
     let mut attempt = clock.push_frame(eff_work);
     let mut resume_basis = None;
-    let warm_status = match ctx.live_lp {
+    let (working_warm, cold_warm) = match ctx.warm {
+        Some(CompletionBasis::Working(state)) => (Some(state), None),
+        Some(CompletionBasis::Cold(state)) => (None, Some(state)),
+        None => (None, None),
+    };
+    // A reduced-LP basis resumes on the reduced LP only; a working basis needs the live LP.
+    let live_lp = ctx.live_lp.filter(|_| cold_warm.is_none());
+    let warm_status = match live_lp {
         Some(lp) => {
             let done = completion::complete_on_working_lp(
                 lp,
                 km,
-                &fixed,
-                ctx.warm,
+                (
+                    &fixed,
+                    policy::DetBudget::from_sub_ticks(eff_work.sub_ticks()),
+                ),
+                working_warm,
                 cancel_flag,
                 attempt.clock_mut(),
             )?;
-            resume_basis = done.resume_basis;
+            resume_basis = done.resume_basis.map(CompletionBasis::Working);
             match done.status {
                 completion::CompletionStatus::Undecided
                     if resume_basis.is_none()
@@ -1164,13 +1174,15 @@ pub(crate) fn complete_pending_skeleton(
                 .map_or(eff_work, clock::QuantizedCap::from_sub_ticks);
             let req = completion::CompletionRequest::new(km, &fixed, ctx.lp_policy)
                 .with_objective(skeleton.active_slot);
-            completion::solve_exact_completion_metered(
+            let done = completion::solve_exact_completion_resumable(
                 &req,
-                rem_work,
-                default_pivots,
+                (rem_work, default_pivots),
+                cold_warm,
                 cancel_flag,
                 attempt.clock_mut(),
-            )
+            );
+            resume_basis = done.resume_basis.map(CompletionBasis::Cold);
+            done.status
         }
     };
     let expired = resume_basis.is_some() || attempt.is_expired();
@@ -1209,8 +1221,17 @@ pub(crate) fn complete_pending_skeleton(
 pub(crate) struct SkeletonCompletion {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
     pub(crate) end: heur::ledger::AttemptEnd,
-    /// Basis an expired warm re-solve reached.
-    pub(crate) resume_basis: Option<basis::BasisState>,
+    /// Basis an expired re-solve reached.
+    pub(crate) resume_basis: Option<CompletionBasis>,
+}
+
+/// Basis a budget-stopped completion reached, by the LP it ran on.
+#[derive(Clone, Debug)]
+pub(crate) enum CompletionBasis {
+    /// The caller's working LP with the integers fixed on its trail.
+    Working(basis::BasisState),
+    /// The skeleton's reduced continuous LP.
+    Cold(completion::ColdCompletionBasis),
 }
 
 /// Fixes integer variables from `vals` and completes continuous variables via

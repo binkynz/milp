@@ -366,13 +366,8 @@ fn run_stage(
     let job_budget = req.stage_plan.job_budget_sub_ticks();
     let completion_headroom = if km.has_continuous_columns() {
         let floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
-        suite::sibling_completion_cap_sub(
-            km,
-            &metrics::Metrics::new(),
-            None,
-            &req.mip_policy.lp_bridge,
-        )
-        .min(job_budget.max(floor))
+        suite::sibling_completion_cap_sub(km, &metrics::Metrics::new(), None)
+            .min(job_budget.max(floor))
     } else {
         0
     };

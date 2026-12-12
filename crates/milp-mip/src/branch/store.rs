@@ -358,6 +358,7 @@ pub struct FrontierQueue {
     pop_count: u64,
     last_popped_id: Option<space_node::NodeId>,
     last_children: [Option<space_node::NodeId>; 2],
+    last_sibling: Option<space_node::NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,11 +400,12 @@ impl FrontierQueue {
             pop_count: 0,
             last_popped_id: None,
             last_children: [None, None],
+            last_sibling: None,
         }
     }
 
     /// Updates whether a primal incumbent has been accepted so `HybridPlungeEstimate` transitions
-    /// from pre-incumbent plunging to bounded post-incumbent plunging / `BestBound` selection.
+    /// from pre-incumbent plunging to post-incumbent plunging with `BestBound` restarts.
     pub const fn set_incumbent_present(&mut self, present: policy::Switch) {
         self.plunge_regime = match present {
             policy::Switch::Off => PlungeRegime::PreIncumbent,
@@ -499,6 +501,17 @@ impl FrontierQueue {
         let node = self.nodes.remove(&id)?;
         self.remove_index_entries(&node);
         self.pop_count = self.pop_count.saturating_add(1);
+        self.last_sibling = self
+            .last_children
+            .contains(&Some(id))
+            .then(|| {
+                self.last_children
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|c| *c != id)
+            })
+            .flatten();
         if pick == PlungePick::Plunge || self.first_live_last_child().is_none() {
             self.last_popped_id = Some(id);
             self.last_children = [None, None];
@@ -582,18 +595,15 @@ impl FrontierQueue {
                 self.by_estimate.first().map(|k| (k.id, PlungePick::Plunge))
             }
             policy::NodeSelectionMode::HybridPlungeEstimate => match self.plunge_regime {
-                // After an incumbent is found, alternate bounded child plunges up to
-                // `post_incumbent_plunge_limit` steps with global `BestBound` selection.
-                PlungeRegime::PostIncumbent => {
-                    let limit = u64::from(self.policy.post_incumbent_plunge_limit.get().max(1));
-                    if !self.pop_count.is_multiple_of(limit)
-                        && let Some(child_id) = self.first_live_last_child()
-                    {
-                        return Some((child_id, PlungePick::Plunge));
-                    }
-
-                    self.by_lower.first().map(|k| (k.id, PlungePick::Plunge))
-                }
+                // After an incumbent is found, plunge into a child of the last node, else its
+                // sibling, until the plunge is fathomed, then restart from `BestBound`: plunge
+                // nodes warm-start from their parent and reach the integral leaves that improve
+                // the incumbent, while the restarts keep the dual bound moving.
+                PlungeRegime::PostIncumbent => self
+                    .first_live_last_child()
+                    .or_else(|| self.last_sibling.filter(|s| self.nodes.contains_key(s)))
+                    .or_else(|| self.by_lower.first().map(|k| k.id))
+                    .map(|id| (id, PlungePick::Plunge)),
                 PlungeRegime::PreIncumbent => {
                     // Before an incumbent is found, plunge deeply without resetting the active
                     // plunge anchor when dipping periodically to BestLower / BestEstimate.
@@ -780,7 +790,6 @@ mod tests {
     fn hybrid_plunge_switches_to_best_bound_post_incumbent() {
         let pol = policy::NodeSelectionPolicy {
             pre_incumbent_plunge_limit: policy::PositiveCount::const_new(4),
-            post_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
             ..Default::default()
         };
 
@@ -859,7 +868,6 @@ mod tests {
     fn hybrid_plunge_uses_best_bound_post_incumbent_and_alternates_pre_incumbent() {
         let pol = policy::NodeSelectionPolicy {
             pre_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
-            post_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
             ..Default::default()
         };
         let mut q = store::FrontierQueue::new(pol);
@@ -890,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_incumbent_plunge_preserves_anchor_across_dips_and_post_incumbent_plunge_limit() {
+    fn pre_incumbent_plunge_preserves_anchor_across_dips_and_post_incumbent_plunge_order() {
         use milp_core::{domain, problem};
 
         use crate::branch::trail;
@@ -959,23 +967,44 @@ mod tests {
         let picked = q_pref.pop_next().expect("preferred plunge child");
         assert_eq!(picked.id.sequence(), 11);
 
-        // `post_incumbent_plunge_limit` bounds post-incumbent child plunging before dipping back to BestBound.
-        let post_pol = policy::NodeSelectionPolicy {
-            post_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
-            ..pol
-        };
-        let mut q_post = store::FrontierQueue::new(post_pol);
-        q_post.set_incumbent_present(policy::Switch::On);
-        q_post.push(sample_node(1, 0, 1, 1));
-        q_post.push(sample_node(2, 0, 2, 2));
-        let p0 = q_post.pop_next().expect("best bound pop 0");
-        assert_eq!(p0.id.sequence(), 1);
-        q_post.push(mk_child(20, p0.id, 3, domain::Side::Upper));
-        q_post.push(mk_child(21, p0.id, 3, domain::Side::Lower));
-        // Pop 1 (1 % 2 != 0) plunges into first child `20` (lb=3 > 2 -> worse lb than `2`, yet plunged).
-        assert_eq!(q_post.pop_next().expect("post plunge").id.sequence(), 20);
-        // Pop 2 (2 % 2 == 0) dips back to BestBound `2`.
-        assert_eq!(q_post.pop_next().expect("post best bound").id.sequence(), 2);
+        // Post-incumbent plunging follows children, then the sibling, then BestBound, at every
+        // plunge depth (no step count ends a plunge early).
+        for plunge_depth in [1_u32, 4, 16, 64] {
+            let mut q_post = store::FrontierQueue::new(pol);
+            q_post.set_incumbent_present(policy::Switch::On);
+            q_post.push(sample_node(1, 0, 1, 1));
+            q_post.push(sample_node(2, 0, 2, 2));
+            let mut cur = q_post.pop_next().expect("best bound pop");
+            assert_eq!(cur.id.sequence(), 1);
+            let mut seq = 100_u32;
+            let mut last_sibling = None;
+            for _ in 0..plunge_depth {
+                let d_next = cur.tree.depth.saturating_add(1);
+                // Child bounds exceed the open node `2`, yet the plunge continues.
+                let first = mk_child(seq, cur.id, d_next.saturating_add(2), domain::Side::Lower);
+                let second = mk_child(
+                    seq + 1,
+                    cur.id,
+                    d_next.saturating_add(2),
+                    domain::Side::Upper,
+                );
+                seq += 2;
+                q_post.push(first);
+                q_post.push(second);
+                cur = q_post.pop_next().expect("plunge child");
+                assert_eq!(
+                    cur.id.sequence(),
+                    u64::from(seq - 2),
+                    "depth {plunge_depth}: child first"
+                );
+                last_sibling = Some(u64::from(seq - 1));
+            }
+            // The deepest node spawns nothing: its sibling continues the plunge.
+            let sib = q_post.pop_next().expect("sibling");
+            assert_eq!(Some(sib.id.sequence()), last_sibling);
+            // The sibling spawns nothing either: the plunge restarts from BestBound.
+            assert_eq!(q_post.pop_next().expect("best bound").id.sequence(), 2);
+        }
         let _ = root_id;
     }
 }

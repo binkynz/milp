@@ -94,6 +94,19 @@ impl BarrierRunner {
         self
     }
 
+    /// Hands the root heuristics' completion account (measured cost and parked attempt) to
+    /// Worker 0, the slot that inherits the root LP.
+    pub(crate) fn with_root_completion(self, account: heur::ledger::CompletionAccount) -> Self {
+        if let Some(slot_arc) = self.slots.first() {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.heur_suite.adopt_completion_account(account);
+        }
+
+        self
+    }
+
     /// Re-initializes worker slots on a fresh formulation after a root restart.
     pub(crate) fn rebuild_slots(
         &mut self,
@@ -551,5 +564,60 @@ mod tests {
         assert!(slot0.state.relaxation.lp.tableau(&prob).is_some());
         assert_eq!(slot0.worker_cuts, vec![pool::WorkerCutRecord::active(sref)]);
         assert_eq!(slot0.state.relaxation.lp.dynamic_cut_count(), 1);
+    }
+
+    #[test]
+    fn root_completion_account_goes_to_worker_zero_only_across_worker_counts() {
+        use crate::heur::{ledger, suite};
+        use crate::kernel::metrics;
+
+        let mut mb = builder::Builder::new();
+        let x = mb.add_binary().unwrap();
+        let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+        mb.add_linear_domain(
+            vec![(x, 2), (y, 1)],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 3), (y, 1)],
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+        let km = &ctx.problems.kernel_model;
+        let none = metrics::Metrics::new();
+        for workers in [1_u16, 2, 3] {
+            let lowered = Arc::new(direct::lower_kernel_model(km).unwrap());
+            let seed = suite::sibling_completion_cap_sub(km, &none, None);
+            let measured = seed.saturating_mul(7);
+            let mut account = ledger::CompletionAccount::default();
+            account.record(0, measured, ledger::AttemptEnd::Settled);
+            let runner = barrier::BarrierRunner::new_with_lowered(
+                exec::Execution::Dedicated(exec::WorkerCount::new(workers).unwrap()),
+                exec::SolveId::new(1),
+                &ctx,
+                lowered,
+                None,
+                &mip,
+                0,
+            )
+            .unwrap()
+            .with_root_completion(account);
+            for (idx, slot_arc) in runner.slots.iter().enumerate() {
+                let slot = slot_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let grant = slot.heur_suite.completion_attempt_cap_sub(km, &none);
+                let want = if idx == 0 { measured } else { seed };
+                assert_eq!(grant, want, "workers={workers} slot={idx}");
+            }
+        }
     }
 }

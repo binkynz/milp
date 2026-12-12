@@ -105,20 +105,54 @@ pub fn solve_exact_completion_metered(
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
-    let effective_work = request.policy.node_work_cap.as_cap().min(work_cap);
-    let mut frame = clock.push_frame(effective_work);
-    let res = solve_completion_inner(
+    solve_exact_completion_resumable(request, (work_cap, pivot_cap), None, cancel, clock).status
+}
+
+/// Reduced completion LP and the basis a budget-stopped [`solve_exact_completion_resumable`]
+/// reached on it; the same fixing resumes on that LP from that basis.
+#[derive(Clone, Debug)]
+pub struct ColdCompletionBasis {
+    model: Arc<simplex_model::Model>,
+    snapshot: simplex_session::basis::Snapshot,
+}
+
+/// Result of [`solve_exact_completion_resumable`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct ColdCompletion {
+    /// Exact completion verdict.
+    pub status: CompletionStatus,
+    /// Basis reached when the simplex stopped on its work or pivot budget.
+    pub resume_basis: Option<ColdCompletionBasis>,
+}
+
+/// [`solve_exact_completion_metered`] that starts from `warm` (a basis an earlier budget-stopped
+/// run on the same fixing reached) and returns the basis it reaches when it stops on its budget.
+pub fn solve_exact_completion_resumable(
+    request: &CompletionRequest<'_>,
+    (work_cap, pivot_cap): (clock::QuantizedCap, u32),
+    warm: Option<&ColdCompletionBasis>,
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> ColdCompletion {
+    let mut frame = clock.push_frame(work_cap);
+    let mut resume_basis = None;
+    let status = solve_completion_inner(
         request,
         CompletionBudget {
-            work_cap: effective_work,
+            work_cap,
             pivot_cap,
         },
+        (warm, &mut resume_basis),
         cancel,
         frame.clock_mut(),
     );
     let _ = frame.finish();
 
-    res
+    ColdCompletion {
+        status,
+        resume_basis,
+    }
 }
 
 /// Certifies the vertex of `lp`'s current basis as an exact candidate when it is integral on
@@ -179,10 +213,10 @@ pub struct WorkingCompletion {
 /// resumable completion basis).
 ///
 /// The integer columns are fixed by tightening their live bounds on the reversible trail, the
-/// working LP is re-solved with dual simplex under the policy node budget, and the resulting
-/// basis vertex is certified exactly by [`certify_lp_vertex`]. All work (bound scans, pivots,
-/// and exact reconstruction) is charged to `clock` inside a frame capped by the policy
-/// `node_work_cap` and nested in the caller's frame. On return the trail is rewound and the
+/// working LP is re-solved with dual simplex under the policy node pivot cap and the `work`
+/// budget, and the resulting basis vertex is certified exactly by [`certify_lp_vertex`]. All work
+/// (bound scans, pivots, and exact reconstruction) is charged to `clock` inside a frame capped by
+/// `work` and nested in the caller's frame. On return the trail is rewound and the
 /// pre-call basis restored from a hot-start hold, and the cached reduced costs of the node solve
 /// are put back, so the session is left as the caller handed it over. The session's hold slot
 /// is single: callers must not keep a hold of their own across this call.
@@ -193,7 +227,7 @@ pub struct WorkingCompletion {
 pub fn complete_on_working_lp(
     lp: &mut session::LpSession,
     km: &model::Model,
-    fixed: &[(problem::column::Id, i64)],
+    (fixed, work): (&[(problem::column::Id, i64)], policy::DetBudget),
     warm: Option<&basis::BasisState>,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
@@ -205,14 +239,13 @@ pub fn complete_on_working_lp(
     if clock::CancelToken::flag_cancelled(cancel) {
         return Ok(undecided);
     }
-    let lp_policy = lp.policy();
-    let mut frame = clock.push_frame(lp_policy.node_work_cap.as_cap());
+    let mut frame = clock.push_frame(work.as_cap());
     let clk = frame.clock_mut();
     let hold = lp.hold();
     let mark = lp.mark();
     let saved_reduced_costs = lp.take_reduced_costs();
 
-    let attempt = fix_and_resolve(lp, km, fixed, warm, cancel, clk);
+    let attempt = fix_and_resolve(lp, km, (fixed, work), warm, cancel, clk);
 
     lp.undo(mark)?;
     lp.resume(&hold)?;
@@ -226,7 +259,7 @@ pub fn complete_on_working_lp(
 fn fix_and_resolve(
     lp: &mut session::LpSession,
     km: &model::Model,
-    fixed: &[(problem::column::Id, i64)],
+    (fixed, work): (&[(problem::column::Id, i64)], policy::DetBudget),
     warm: Option<&basis::BasisState>,
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
@@ -263,6 +296,7 @@ fn fix_and_resolve(
 
     let lp_policy = lp.policy();
     let request = session::LpRequest::from_policy(&lp_policy)
+        .with_budget(lp_policy.max_node_pivots, work)
         .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
         .with_capture_primal(policy::Switch::Off);
     match lp.solve(request, cancel, clock)? {
@@ -300,6 +334,10 @@ struct ReducedRow {
 fn solve_completion_inner(
     request: &CompletionRequest<'_>,
     budget: CompletionBudget,
+    (warm, resume): (
+        Option<&ColdCompletionBasis>,
+        &mut Option<ColdCompletionBasis>,
+    ),
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> CompletionStatus {
@@ -577,7 +615,12 @@ fn solve_completion_inner(
         return CompletionStatus::Undecided;
     }
 
-    let sm = Arc::new(ob.build());
+    // The same fixing rebuilds the same reduced LP; a resumed run reuses the built one, which
+    // its basis is bound to.
+    let sm = match warm {
+        Some(basis) => Arc::clone(&basis.model),
+        None => Arc::new(ob.build()),
+    };
     let mut primary_pol = request.policy.to_simplex_policy();
     primary_pol.crash = simplex_policy::Crash::Auto;
     primary_pol.bound = simplex_policy::BoundEvaluationPolicy::SteeringOnly;
@@ -586,7 +629,7 @@ fn solve_completion_inner(
         .pivot_cap
         .min(request.policy.max_node_pivots.get())
         .max(1);
-    let solve_work = budget.work_cap.min(request.policy.node_work_cap.as_cap());
+    let solve_work = budget.work_cap;
     let start_sub = clock.spent_sub_ticks();
     let attempt_ctx = CompletionAttemptCtx {
         km,
@@ -602,7 +645,13 @@ fn solve_completion_inner(
         budget,
     };
 
-    let (first_status, retry) = run_completion_attempt(&attempt_ctx, primary_pol, cancel, clock);
+    let (first_status, retry) = run_completion_attempt(
+        &attempt_ctx,
+        primary_pol,
+        (warm, &mut *resume),
+        cancel,
+        clock,
+    );
     if retry == RetryPolicy::RetryStrict
         && !clock::CancelToken::flag_cancelled(cancel)
         && !clock.is_frame_expired()
@@ -613,7 +662,8 @@ fn solve_completion_inner(
         strict_pol.numerical.feasibility.primal = 1.0e-12;
         strict_pol.numerical.feasibility.dual = 1.0e-12;
 
-        let (second_status, _) = run_completion_attempt(&attempt_ctx, strict_pol, cancel, clock);
+        let (second_status, _) =
+            run_completion_attempt(&attempt_ctx, strict_pol, (None, resume), cancel, clock);
         return second_status;
     }
 
@@ -715,10 +765,18 @@ struct CompletionAttemptCtx<'a> {
 fn run_completion_attempt(
     ctx: &CompletionAttemptCtx<'_>,
     simplex_pol: simplex_policy::SimplexPolicy,
+    (warm, resume): (
+        Option<&ColdCompletionBasis>,
+        &mut Option<ColdCompletionBasis>,
+    ),
     cancel: Option<&AtomicBool>,
     clock: &mut clock::DetClock,
 ) -> (CompletionStatus, RetryPolicy) {
     let mut sess = simplex_session::Session::new(Arc::clone(ctx.sm), simplex_pol);
+    if let Some(basis) = warm {
+        // A basis that no longer fits only costs warmth: the session keeps its own start.
+        let _ = sess.load(&basis.snapshot);
+    }
     let sreq = solve::Request::new(
         solve::Budget::new(solve::Pivots::new(ctx.solve_pivots)).with_work(ctx.solve_work),
     )
@@ -731,6 +789,13 @@ fn run_completion_attempt(
         }
         Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Numerical(_)) => {
             return (CompletionStatus::Undecided, RetryPolicy::RetryStrict);
+        }
+        Ok(solve::Outcome::Unsolved(u)) if matches!(u.cause, solve::Cause::Budget) => {
+            *resume = Some(ColdCompletionBasis {
+                model: Arc::clone(ctx.sm),
+                snapshot: sess.basis(simplex_session::basis::Weights::Keep),
+            });
+            return (CompletionStatus::Undecided, RetryPolicy::Done);
         }
         Ok(solve::Outcome::Cutoff(_) | solve::Outcome::Unsolved(_)) | Ok(_) | Err(_) => {
             return (CompletionStatus::Undecided, RetryPolicy::Done);
@@ -1762,8 +1827,15 @@ mod tests {
         let spent_before = clk.spent_sub_ticks();
         let engine_before = clk.family_count(clock::CounterFamily::Engine);
         let pivots_before = lp.counters().pivots;
-        let done =
-            completion::complete_on_working_lp(&mut lp, &km, &fixed, None, None, &mut clk).unwrap();
+        let done = completion::complete_on_working_lp(
+            &mut lp,
+            &km,
+            (&fixed, lp_pol.node_work_cap),
+            None,
+            None,
+            &mut clk,
+        )
+        .unwrap();
         let half = number::Rational::new(1, 2).unwrap();
         match done.status {
             completion::CompletionStatus::OptimalExact { values } => {
@@ -1806,9 +1878,15 @@ mod tests {
         // A two-pivot slice spends its budget re-entering from the node basis, so restarting from
         // the node basis on every attempt never finishes the four basis changes.
         for _ in 0..blocks.saturating_mul(2) {
-            let cold =
-                completion::complete_on_working_lp(&mut lp, &km, &fixed, None, None, &mut clk)
-                    .unwrap();
+            let cold = completion::complete_on_working_lp(
+                &mut lp,
+                &km,
+                (&fixed, short_slice.node_work_cap),
+                None,
+                None,
+                &mut clk,
+            )
+            .unwrap();
             assert_eq!(cold.status, completion::CompletionStatus::Undecided);
             assert!(cold.resume_basis.is_some());
         }
@@ -1825,7 +1903,7 @@ mod tests {
             let done = completion::complete_on_working_lp(
                 &mut lp,
                 &km,
-                &fixed,
+                (&fixed, short_slice.node_work_cap),
                 warm.as_ref(),
                 None,
                 &mut clk,
@@ -1842,5 +1920,58 @@ mod tests {
         };
         assert!(attempts > 1);
         assert_eq!(finished.get(2), Some(&number::Rational::new(1, 2).unwrap()));
+    }
+
+    #[test]
+    fn paused_cold_completion_resumes_to_the_uncapped_vertex_across_ladder() {
+        for blocks in [2_usize, 4, 8] {
+            let (prob, xs) = fixed_pivot_blocks(blocks);
+            let km = model::Model::from_problem(&prob).unwrap();
+            let lp_pol = policy::LpBridgePolicy::default();
+            let fixed: Vec<(column::Id, i64)> = xs.iter().map(|&x| (x, 1)).collect();
+            let req = completion::CompletionRequest::new(&km, &fixed, &lp_pol);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let uncapped = completion::solve_exact_completion_resumable(
+                &req,
+                (clock::QuantizedCap::UNBOUNDED, u32::MAX),
+                None,
+                None,
+                &mut clk,
+            );
+            let completion::CompletionStatus::OptimalExact { values: want } = uncapped.status
+            else {
+                panic!("blocks={blocks}: uncapped completion must certify");
+            };
+
+            // Two pivots per call (the first re-enters from the loaded basis): every call but
+            // the last pauses with a basis to resume from.
+            let mut warm = None;
+            let mut calls = 0_usize;
+            let got = loop {
+                calls = calls.saturating_add(1);
+                assert!(
+                    calls <= blocks.saturating_mul(4),
+                    "blocks={blocks}: no progress"
+                );
+                let done = completion::solve_exact_completion_resumable(
+                    &req,
+                    (clock::QuantizedCap::UNBOUNDED, 2),
+                    warm.as_ref(),
+                    None,
+                    &mut clk,
+                );
+                match done.status {
+                    completion::CompletionStatus::OptimalExact { values } => break values,
+                    completion::CompletionStatus::Undecided => {
+                        assert!(done.resume_basis.is_some(), "blocks={blocks}");
+                        warm = done.resume_basis;
+                    }
+                    completion::CompletionStatus::Infeasible => panic!("completion is feasible"),
+                }
+            };
+            assert!(calls > 1, "blocks={blocks}: a one-pivot call never paused");
+            assert_eq!(got, want, "blocks={blocks}");
+        }
     }
 }

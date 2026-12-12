@@ -14,7 +14,7 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
 /// Number of deterministic rounding polarity strategies explored when budget holds.
-const ROUNDING_MODES: usize = 3;
+pub(crate) const ROUNDING_MODES: usize = 3;
 
 pub(crate) struct RoundingSuiteOpts<'a> {
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,

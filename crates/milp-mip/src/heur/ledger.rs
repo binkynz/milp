@@ -551,41 +551,76 @@ pub(crate) enum AttemptEnd {
     Expired,
 }
 
-/// Work grant for attempts of measured cost: at least the last settled spend, doubled after
-/// an expiry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AttemptCostLedger {
-    last: Option<AttemptRecord>,
+/// A completion attempt stopped on its budget, resumable from the basis it reached.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCompletion {
+    pub(crate) skeleton: heur::verify::PendingSkeleton,
+    pub(crate) basis: heur::verify::CompletionBasis,
+    /// Work already spent on this skeleton.
+    pub(crate) invested_sub_ticks: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AttemptRecord {
-    granted_sub_ticks: u64,
-    spent_sub_ticks: u64,
-    end: AttemptEnd,
+/// Completion work account: an attempt is granted the largest of the caller's seed (one measured
+/// LP solve), the remaining measured completion cost, and what the skeleton has already invested.
+///
+/// An expired attempt parks its basis, so a resumed skeleton keeps its investment; granting at
+/// least that investment doubles the total per attempt, bounding the attempts on an unmeasured
+/// completion by `log2(cost / seed)` and the per-attempt restart overhead by a constant share.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompletionAccount {
+    expected_sub_ticks: u64,
+    pending: Option<PendingCompletion>,
 }
 
-impl AttemptCostLedger {
-    /// Work to grant the next attempt, never below `seed_sub_ticks`.
-    pub(crate) fn grant_sub_ticks(&self, seed_sub_ticks: u64) -> u64 {
-        let measured = match self.last {
-            None => 0,
-            Some(rec) => match rec.end {
-                AttemptEnd::Settled => rec.spent_sub_ticks,
-                AttemptEnd::Expired => rec.granted_sub_ticks.saturating_mul(2),
-            },
-        };
-
-        measured.max(seed_sub_ticks).max(1)
+impl CompletionAccount {
+    /// Work to grant an attempt on a skeleton that already invested `invested_sub_ticks`.
+    pub(crate) fn grant_sub_ticks(&self, seed_sub_ticks: u64, invested_sub_ticks: u64) -> u64 {
+        self.expected_sub_ticks
+            .saturating_sub(invested_sub_ticks)
+            .max(seed_sub_ticks)
+            .max(invested_sub_ticks)
+            .max(1)
     }
 
-    /// Records one attempt that was granted `granted_sub_ticks` and spent `spent_sub_ticks`.
-    pub(crate) fn record(&mut self, granted_sub_ticks: u64, spent_sub_ticks: u64, end: AttemptEnd) {
-        self.last = Some(AttemptRecord {
-            granted_sub_ticks,
-            spent_sub_ticks,
-            end,
-        });
+    /// Records an attempt on a skeleton that had invested `invested_sub_ticks` before spending
+    /// `spent_sub_ticks`; a settled attempt's total is a measured completion cost.
+    pub(crate) fn record(
+        &mut self,
+        invested_sub_ticks: u64,
+        spent_sub_ticks: u64,
+        end: AttemptEnd,
+    ) {
+        if end == AttemptEnd::Settled {
+            let total = invested_sub_ticks.saturating_add(spent_sub_ticks);
+            self.expected_sub_ticks = self.expected_sub_ticks.max(total);
+        }
+    }
+
+    /// Parks an expired attempt so the next attempt resumes it.
+    pub(crate) fn park(&mut self, pending: PendingCompletion) {
+        self.pending = Some(pending);
+    }
+
+    /// Takes the parked attempt, if any.
+    pub(crate) fn take_pending(&mut self) -> Option<PendingCompletion> {
+        self.pending.take()
+    }
+
+    /// Work the parked attempt has invested when it can resume here: a reduced-LP basis
+    /// resumes anywhere, a working-LP basis only with a live LP.
+    pub(crate) fn resumable_investment(&self, has_live_lp: bool) -> Option<u64> {
+        self.pending
+            .as_ref()
+            .filter(|p| has_live_lp || matches!(p.basis, heur::verify::CompletionBasis::Cold(_)))
+            .map(|p| p.invested_sub_ticks)
+    }
+
+    /// Adopts `other`'s measurement and, when this account has none parked, its parked attempt.
+    pub(crate) fn adopt(&mut self, other: Self) {
+        self.expected_sub_ticks = self.expected_sub_ticks.max(other.expected_sub_ticks);
+        if self.pending.is_none() {
+            self.pending = other.pending;
+        }
     }
 }
 
@@ -1593,22 +1628,61 @@ mod tests {
     }
 
     #[test]
-    fn attempt_cost_ledger_seeds_then_doubles_on_expiry_and_tracks_settled_cost() {
+    fn completion_account_grants_the_seed_until_a_settled_attempt_measures_more() {
         for seed in [1_u64, 1_000, 1_000_000] {
-            let mut led = super::AttemptCostLedger::default();
-            assert_eq!(led.grant_sub_ticks(seed), seed);
-            let mut grant = led.grant_sub_ticks(seed);
-            for _ in 0..3 {
-                led.record(grant, grant, super::AttemptEnd::Expired);
-                let next = led.grant_sub_ticks(seed);
-                assert_eq!(next, grant.saturating_mul(2));
-                grant = next;
+            let mut acct = super::CompletionAccount::default();
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed);
+            // Expiries carry no measurement: the grant never grows without one.
+            acct.record(0, seed, super::AttemptEnd::Expired);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed);
+            // A settled completion that cost five seeds is the expected cost from then on.
+            acct.record(seed, seed.saturating_mul(4), super::AttemptEnd::Settled);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed.saturating_mul(5));
+            // A resumed skeleton is granted what remains of it, and at least its investment.
+            assert_eq!(
+                acct.grant_sub_ticks(seed, seed.saturating_mul(2)),
+                seed.saturating_mul(3)
+            );
+            assert_eq!(
+                acct.grant_sub_ticks(seed, seed.saturating_mul(9)),
+                seed.saturating_mul(9)
+            );
+            // A cheaper settled attempt never lowers the measured cost.
+            acct.record(0, seed / 2, super::AttemptEnd::Settled);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed.saturating_mul(5));
+        }
+    }
+
+    #[test]
+    fn completion_account_resumes_and_accumulates_investment() {
+        // A completion of cost `total` seeded with `seed` finishes after at most
+        // `2 + log2(total / seed)` resumed attempts and spends exactly `total` overall.
+        for (total, seed) in [(10_u64, 3_u64), (9, 3), (1_000, 1), (7, 10)] {
+            let mut acct = super::CompletionAccount::default();
+            let mut invested = 0_u64;
+            let mut attempts = 0_u64;
+            loop {
+                attempts = attempts.saturating_add(1);
+                let grant = acct.grant_sub_ticks(seed, invested);
+                let spent = grant.min(total.saturating_sub(invested));
+                let end = if invested.saturating_add(spent) >= total {
+                    super::AttemptEnd::Settled
+                } else {
+                    super::AttemptEnd::Expired
+                };
+                acct.record(invested, spent, end);
+                invested = invested.saturating_add(spent);
+                if end == super::AttemptEnd::Settled {
+                    break;
+                }
             }
-            // A settled attempt grants at least what it measured, never less than the seed.
-            led.record(grant, seed.saturating_mul(5), super::AttemptEnd::Settled);
-            assert_eq!(led.grant_sub_ticks(seed), seed.saturating_mul(5));
-            led.record(grant, seed / 2, super::AttemptEnd::Settled);
-            assert_eq!(led.grant_sub_ticks(seed), seed.max(1));
+            assert_eq!(invested, total);
+            let doublings = u64::from(total.div_ceil(seed).next_power_of_two().trailing_zeros());
+            assert!(
+                attempts <= doublings.saturating_add(2),
+                "{attempts} attempts"
+            );
+            assert_eq!(acct.grant_sub_ticks(seed, 0), total.max(seed));
         }
     }
 }

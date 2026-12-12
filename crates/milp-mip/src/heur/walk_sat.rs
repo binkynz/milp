@@ -55,7 +55,8 @@ pub struct WalkSatConfig {
     pub mode: WalkSatMode,
     /// Random noise flip probability in per-mille units (`0..=1_000`).
     pub noise_per_mille: u32,
-    /// Sweeps (one step per movable column) without progress that end one walk pass.
+    /// Sweeps (one step per movable column, or per row when rows are fewer) without progress
+    /// that end one walk pass.
     pub idle_sweeps: u64,
     /// Plateau allowance: a pass also idles `2 * breakout_patience` steps past its sweeps.
     pub breakout_patience: usize,
@@ -97,19 +98,21 @@ impl Default for WalkSatConfig {
 
 /// Sweep-relative stopping rule of one walk pass: the pass ends after `idle_sweeps` sweeps
 /// (plus one plateau's escape schedule, `2 * breakout_patience` steps) without a new pass-best
-/// violated count or a 10% drop of the weighted penalty.
-/// Stagnation criteria in sweeps follow Hoos and Stützle (2004), *Stochastic Local Search:
-/// Foundations and Applications*, Morgan Kaufmann; Luteberget and Sartor (2023), *Feasibility
-/// Jump: an LP-free Lagrangian MIP heuristic*, Mathematical Programming Computation
-/// 15:365-388, measure effort in the same per-column steps.
+/// violated count or a 10% drop of the weighted penalty. Violations depend on the point only
+/// through its row activities, whose span has dimension at most `min(movable, rows)`, so a
+/// sweep is that many steps: long-row models with few rows no longer pay one costly step per
+/// column. Stagnation criteria in sweeps follow Hoos and Stützle (2004), *Stochastic Local
+/// Search: Foundations and Applications*, Morgan Kaufmann; Luteberget and Sartor (2023),
+/// *Feasibility Jump: an LP-free Lagrangian MIP heuristic*, Mathematical Programming
+/// Computation 15:365-388, measure effort in the same per-column steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IdleRule {
     idle_steps: u64,
 }
 
 impl IdleRule {
-    fn new(movable_count: usize, cfg: &WalkSatConfig) -> Self {
-        let sweep_steps = u64::try_from(movable_count.max(1)).unwrap_or(u64::MAX);
+    fn new(movable_count: usize, row_count: usize, cfg: &WalkSatConfig) -> Self {
+        let sweep_steps = u64::try_from(movable_count.min(row_count).max(1)).unwrap_or(u64::MAX);
         let escape_horizon =
             u64::try_from(cfg.breakout_patience.saturating_mul(2)).unwrap_or(u64::MAX);
         let idle_steps = sweep_steps
@@ -2750,7 +2753,13 @@ fn run_walk_sat_pass_with_completion(
     // progress and every pass terminates.
     let mut pass_best_viols = state.total_violated();
     let mut reference_penalty = state.weighted_penalty(&mut frame);
-    let idle = IdleRule::new(state.scores.movable_count, &ctx.cfg);
+    // Rows the pass walks on: linear, indicator, cardinality, and the objective cutoff.
+    let walk_rows = km
+        .num_linear()
+        .saturating_add(km.indicators().len())
+        .saturating_add(km.cardinalities().len())
+        .saturating_add(usize::from(state.cutoff.is_some()));
+    let idle = IdleRule::new(state.scores.movable_count, walk_rows, &ctx.cfg);
     let mut step = 0_u64;
     let mut completion_work = 0_u64;
     let mut last_progress_step = 0_u64;
@@ -3367,8 +3376,18 @@ fn run_walk_sat_inner(
         && !clock::CancelToken::any_cancelled(cancel)
         && let Some(b_cap) = remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
             .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
-        && let Some(repaired) =
-            run_breakout_repair(km, &boxes, &obj_coeffs, &seed_vals, b_cap, cancel, clock)
+        && let Some(repaired) = run_breakout_repair(
+            &BreakoutTarget {
+                km,
+                boxes: &boxes,
+                obj_coeffs: &obj_coeffs,
+                idle_sweeps: cfg.idle_sweeps,
+                cancel,
+            },
+            &seed_vals,
+            b_cap,
+            clock,
+        )
         && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
         match complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
@@ -3460,19 +3479,18 @@ struct BreakoutTarget<'a> {
     km: &'a model::Model,
     boxes: &'a [trail::ColBox],
     obj_coeffs: &'a [i64],
-    cap_sub_ticks: u64,
+    /// Setup sweeps of work without a 1% penalty drop that end the repair.
+    idle_sweeps: u64,
     cancel: Option<&'a clock::CancelToken>,
 }
 
 fn run_breakout_repair(
-    km: &model::Model,
-    boxes: &[trail::ColBox],
-    obj_coeffs: &[i64],
+    target: &BreakoutTarget<'_>,
     seed_vals: &[i64],
     cap_sub_ticks: u64,
-    cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Option<Vec<i64>> {
+    let (km, boxes) = (target.km, target.boxes);
     let mut frame = clock.push_frame_sub_ticks(cap_sub_ticks.max(1));
     let mut values: Vec<i64> = boxes
         .iter()
@@ -3487,14 +3505,7 @@ fn run_breakout_repair(
         let _ = frame.finish();
         return None;
     };
-    let target = BreakoutTarget {
-        km,
-        boxes,
-        obj_coeffs,
-        cap_sub_ticks,
-        cancel,
-    };
-    let out = run_breakout_repair_with_rows(&target, &mut values, &mut inc, &mut frame);
+    let out = run_breakout_repair_with_rows(target, &mut values, &mut inc, &mut frame);
     let _ = frame.finish();
 
     out
@@ -3509,7 +3520,6 @@ fn run_breakout_repair_with_rows(
     let km = target.km;
     let boxes = target.boxes;
     let obj_coeffs = target.obj_coeffs;
-    let cap_sub_ticks = target.cap_sub_ticks;
     let cancel = target.cancel;
     // Weight table and initial best-point copy.
     charge_dense_scan(frame, km.num_linear().saturating_add(values.len()));
@@ -3517,7 +3527,12 @@ fn run_breakout_repair_with_rows(
     let mut best_viols = inc.total_violated();
     let mut best_values = values.to_vec();
     let mut best_penalty = breakout_weighted_penalty(inc, &lin_weights);
-    let breakout_idle_cap = (cap_sub_ticks / 4).max(1);
+    // The O(nnz) row build and weight table are the repair's sweep: idleness is priced in
+    // them, never in the remaining budget, so leftover budget does not stretch a plateau.
+    let breakout_idle_work = frame
+        .elapsed_sub_ticks()
+        .max(1)
+        .saturating_mul(target.idle_sweeps.max(1));
     let mut last_penalty_improve_sub = frame.elapsed_sub_ticks();
 
     while !frame.is_expired() && !clock::CancelToken::any_cancelled(cancel) {
@@ -3854,7 +3869,7 @@ fn run_breakout_repair_with_rows(
         if cur_p.saturating_mul(100) < best_penalty.saturating_mul(99) {
             best_penalty = cur_p;
             last_penalty_improve_sub = now_sub;
-        } else if now_sub.saturating_sub(last_penalty_improve_sub) >= breakout_idle_cap {
+        } else if now_sub.saturating_sub(last_penalty_improve_sub) >= breakout_idle_work {
             break;
         }
     }
@@ -5091,9 +5106,15 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let cap = clock::DetClock::work_units_to_sub_ticks(16_384);
-        let repaired =
-            super::run_breakout_repair(&km, &boxes, &obj, &[0, 0, 0], cap, None, &mut clk)
-                .expect("breakout must repair [0, 0, 0]");
+        let target = super::BreakoutTarget {
+            km: &km,
+            boxes: &boxes,
+            obj_coeffs: &obj,
+            idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+            cancel: None,
+        };
+        let repaired = super::run_breakout_repair(&target, &[0, 0, 0], cap, &mut clk)
+            .expect("breakout must repair [0, 0, 0]");
         assert_eq!(repaired.iter().sum::<i64>(), 2);
     }
 
@@ -5241,8 +5262,14 @@ mod tests {
             ];
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-            let res =
-                super::run_breakout_repair(&km, &boxes, &[0, 1], &[0, 0], huge_cap, None, &mut clk);
+            let target = super::BreakoutTarget {
+                km: &km,
+                boxes: &boxes,
+                obj_coeffs: &[0, 1],
+                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+                cancel: None,
+            };
+            let res = super::run_breakout_repair(&target, &[0, 0], huge_cap, &mut clk);
             assert!(res.is_none());
             assert!(
                 clk.spent_sub_ticks() < wu(4_096),
@@ -5294,7 +5321,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &obj,
-                cap_sub_ticks: huge_cap,
+                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
                 cancel: None,
             };
             let res =
@@ -5792,44 +5819,158 @@ mod tests {
     }
 
     #[test]
-    fn idle_rule_counts_sweeps_of_movable_columns_across_ladder() {
+    fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
         for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
-            for &sweeps in &[1_u64, 2, 4, 9] {
-                let cfg = super::WalkSatConfig {
-                    idle_sweeps: sweeps,
-                    ..Default::default()
-                };
-                let rule = super::IdleRule::new(movable, &cfg);
-                let horizon = u64::try_from(cfg.breakout_patience * 2).unwrap_or(0);
-                let steps = u64::try_from(movable).unwrap_or(u64::MAX) * sweeps + horizon;
-                assert_eq!(rule.idle_steps, steps, "movable={movable} sweeps={sweeps}");
-                // Step clause: idle exactly after `sweeps` sweeps without progress.
-                assert!(!rule.is_idle(steps, steps - 1, 0, 0));
-                assert!(rule.is_idle(steps, steps, 0, 0));
-                // Completion clause: at a measured mean step cost `c`, completion work worth
-                // the missing steps also ends the pass; walk steps count once however costly.
-                for &cost in &[1_u64, 13, 4_096] {
-                    let step = 2 * steps;
-                    let walk_work = step * cost;
-                    assert!(rule.is_idle(step, 0, steps * cost, walk_work));
-                    assert!(!rule.is_idle(step, 0, steps * cost - 1, walk_work));
-                    let half = steps / 2;
-                    assert!(rule.is_idle(step, half, (steps - half) * cost, walk_work));
-                    assert!(!rule.is_idle(step, steps - 1, 0, walk_work));
+            for &rows in &[1_usize, 36, 5_000, 1_000_000] {
+                for &sweeps in &[1_u64, 2, 4, 9] {
+                    let cfg = super::WalkSatConfig {
+                        idle_sweeps: sweeps,
+                        ..Default::default()
+                    };
+                    let rule = super::IdleRule::new(movable, rows, &cfg);
+                    let horizon = u64::try_from(cfg.breakout_patience * 2).unwrap_or(0);
+                    let sweep = u64::try_from(movable.min(rows)).unwrap_or(u64::MAX);
+                    let steps = sweep * sweeps + horizon;
+                    assert_eq!(rule.idle_steps, steps, "movable={movable} rows={rows}");
+                    // Step clause: idle exactly after `sweeps` sweeps without progress.
+                    assert!(!rule.is_idle(steps, steps - 1, 0, 0));
+                    assert!(rule.is_idle(steps, steps, 0, 0));
+                    // Completion clause: at a measured mean step cost `c`, completion work
+                    // worth the missing steps also ends the pass.
+                    for &cost in &[1_u64, 13, 4_096] {
+                        let step = 2 * steps;
+                        let walk_work = step * cost;
+                        assert!(rule.is_idle(step, 0, steps * cost, walk_work));
+                        assert!(!rule.is_idle(step, 0, steps * cost - 1, walk_work));
+                        let half = steps / 2;
+                        assert!(rule.is_idle(step, half, (steps - half) * cost, walk_work));
+                        assert!(!rule.is_idle(step, steps - 1, 0, walk_work));
+                    }
                 }
             }
         }
-        // A zero idle-sweep setting still stops after one sweep instead of never stopping.
+        // A zero idle-sweep setting or an empty model still stops after one step per sweep.
         let zero = super::WalkSatConfig {
             idle_sweeps: 0,
             breakout_patience: 0,
             ..Default::default()
         };
-        assert_eq!(super::IdleRule::new(5, &zero).idle_steps, 5);
+        assert_eq!(super::IdleRule::new(5, 9, &zero).idle_steps, 5);
+        assert_eq!(super::IdleRule::new(5, 0, &zero).idle_steps, 1);
         assert_eq!(
             super::WalkSatConfig::default().idle_sweeps,
             super::JUMP_IDLE_SWEEPS
         );
+    }
+
+    /// `rows` rows over the same `len` binaries, alternating `sum = 1` and `sum = 2`, so no
+    /// point is feasible and every row has length `len`.
+    fn infeasible_long_rows_model(rows: usize, len: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let xs: Vec<_> = (0..len).map(|_| b.add_binary().expect("x")).collect();
+        for r in 0..rows {
+            let rhs = 1 + i64::try_from(r % 2).expect("rhs");
+            b.add_linear(
+                xs.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::eq(rhs),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(r).expect("tag"),
+                )),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            Vec::<(problem::column::Id, i64)>::new(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        model::Model::from_problem(&prob).expect("km")
+    }
+
+    #[test]
+    fn long_row_walk_idle_work_per_nonzero_is_flat_across_row_length_ladder() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let huge = wu(1_u64 << 40);
+        for &rows in &[2_usize, 4, 8] {
+            let mut per_nnz = Vec::new();
+            for &len in &[64_usize, 512, 4_096] {
+                let km = infeasible_long_rows_model(rows, len);
+                let boxes = model_boxes(&km);
+                let obj = vec![0_i64; len];
+                let run = || {
+                    let mut clk = clock::DetClock::new(
+                        clock::WorkerId::new(0),
+                        clock::FamilyWeights::default(),
+                    );
+                    let mut f = clk.push_frame_sub_ticks(huge);
+                    let st = structure::Structure::extract_from_model(&km, f.clock_mut());
+                    let ctx = super::WalkPassContext {
+                        km: &km,
+                        st: &st,
+                        active_slot: 0,
+                        boxes: &boxes,
+                        obj_coeffs: &obj,
+                        cfg: super::WalkSatConfig::default(),
+                        row_mode: super::WalkRowMode::WidenedContinuous,
+                        pass_cap_sub_ticks: huge,
+                        has_completion_reserve: false,
+                        rng_salt: 0,
+                        on_failed_completion: super::FailedCompletion::Perturb,
+                    };
+                    let before = f.elapsed_sub_ticks();
+                    let out = run_walk_sat_pass(&ctx, vec![0_i64; len], None, f.clock_mut());
+                    (out, f.elapsed_sub_ticks() - before)
+                };
+                let (out, spent) = run();
+                assert!(out.is_none(), "rows={rows} len={len}: model is infeasible");
+                assert_eq!(run().1, spent, "rows={rows} len={len}: deterministic work");
+                let nnz = u64::try_from(rows * len).expect("nnz");
+                per_nnz.push(spent / nnz);
+            }
+            // A sweep is one step per row here, and a step costs about twice the row length
+            // per row, so the idle pass's work per nonzero stays flat in the row length.
+            let lo = per_nnz.iter().copied().min().expect("lo").max(1);
+            let hi = per_nnz.iter().copied().max().expect("hi");
+            assert!(
+                hi <= 4 * lo,
+                "rows={rows}: work per nnz {per_nnz:?} not flat"
+            );
+        }
+    }
+
+    #[test]
+    fn breakout_idle_is_independent_of_remaining_cap_across_ladder() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for &(rows, len) in &[(2_usize, 16_usize), (4, 128), (8, 1_024)] {
+            let km = infeasible_long_rows_model(rows, len);
+            let boxes = model_boxes(&km);
+            let obj = vec![0_i64; len];
+            let target = super::BreakoutTarget {
+                km: &km,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+                cancel: None,
+            };
+            let mut spent = Vec::new();
+            for &mult in &[1_u64, 4, 16] {
+                let cap = wu(1_u64 << 30).saturating_mul(mult);
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+                let out = super::run_breakout_repair(&target, &vec![0_i64; len], cap, &mut clk);
+                assert!(out.is_none(), "rows={rows} len={len}");
+                assert!(clk.spent_sub_ticks() < cap / 4, "rows={rows} len={len}");
+                spent.push(clk.spent_sub_ticks());
+            }
+            assert!(
+                spent.windows(2).all(|w| w.first() == w.last()),
+                "rows={rows} len={len}: breakout work {spent:?} depends on the cap"
+            );
+        }
     }
 
     #[test]
