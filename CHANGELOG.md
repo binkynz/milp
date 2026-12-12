@@ -38,6 +38,13 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Funded root cut families (`milp-mip`):** a root cut family whose last yielding round cleared
+  tail-off is funded with at least its measured cost per accepted cut until it yields nothing or
+  tails off; the total root cut budget scales from the measured root LP cost.
+- **Root re-solve after restart (`milp-mip`, breaking):** a root restart re-runs the root LP, cut
+  loop and heuristics on the restarted formulation (resumable across slices), keeping pseudocosts
+  of surviving columns; an infeasible fixed formulation closes the level as optimal with an
+  incumbent, and restarted reduced costs no longer drive next-level face fixings.
 - **Measured tree LNS sizing (`milp-mip`, breaking):** tree LNS is gated and sized by the measured
   cost of one useful sub-MIP call instead of 32k/131k WU floors and nnz clamps, and tree-measured
   costs reach the shared ledger; `AllowanceRequest` gains `lns_useful_sub_ticks` and
