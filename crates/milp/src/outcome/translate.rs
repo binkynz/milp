@@ -52,24 +52,30 @@ pub(crate) fn translate_event(
             })
         }
         mip_search::SearchEvent::IncumbentAccepted {
-            level, objective, ..
+            level,
+            objective,
+            cumulative_sub_ticks,
+            ..
         } => {
             let slot = level.slot();
             Some(outcome::ProgressEvent::IncumbentAccepted {
                 level: model::LevelId::from_slot(level.get()),
                 objective: unscale_objective(objective, slot, senses, rescale),
+                work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
             })
         }
         mip_search::SearchEvent::EpochCommitted {
             epoch,
             nodes_explored,
             best_dual_bound,
+            cumulative_sub_ticks,
         } => Some(outcome::ProgressEvent::EpochCommitted {
             epoch: *epoch,
             nodes_explored: *nodes_explored,
             dual_bound: best_dual_bound
                 .as_ref()
                 .map(|b| unscale_objective(b, 0, senses, rescale)),
+            work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
         }),
         mip_search::SearchEvent::LexLevelSettled { outcome: lvl } => {
             Some(outcome::ProgressEvent::LevelSettled {

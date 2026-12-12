@@ -81,6 +81,45 @@ fn non_terminal_prefix(events: &[outcome::ProgressEvent]) -> Vec<outcome::Progre
         .collect()
 }
 
+fn work_stamp(ev: &outcome::ProgressEvent) -> Option<u64> {
+    match ev {
+        outcome::ProgressEvent::IncumbentAccepted { work_units, .. }
+        | outcome::ProgressEvent::EpochCommitted { work_units, .. } => Some(*work_units),
+        _ => None,
+    }
+}
+
+#[test]
+fn progress_work_stamps_are_monotone_across_sizes() {
+    let mut epochs_seen = 0_usize;
+    for n in [8, 12, 16] {
+        let built = build_multi_knapsack_cover(n);
+        for opts in
+            [
+                options::Options::new().with_seed(7),
+                options::Options::new().with_seed(7).with_parallelism(
+                    options::Parallelism::workers(exec::WorkerCount::new(2).unwrap()),
+                ),
+            ]
+        {
+            let (_, events) = record_trace(&built, &opts);
+            let stamps: Vec<u64> = events.iter().filter_map(work_stamp).collect();
+            assert!(!stamps.is_empty(), "n={n}");
+            assert!(
+                stamps.windows(2).all(|w| w.first() <= w.get(1)),
+                "n={n}: {stamps:?}"
+            );
+            epochs_seen += events
+                .iter()
+                .filter(|ev| {
+                    matches!(ev, outcome::ProgressEvent::EpochCommitted { work_units, .. } if *work_units > 0)
+                })
+                .count();
+        }
+    }
+    assert!(epochs_seen > 0);
+}
+
 #[test]
 fn single_thread_and_multi_thread_thread_pool_produce_bit_exact_repeats() {
     let built = build_multi_knapsack_cover(16);

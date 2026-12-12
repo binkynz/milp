@@ -643,6 +643,8 @@ fn evaluate_optimal(
             root_lp_pct: None,
             rel_gap: if is_exact { Some(0.0) } else { None },
             incumbent_trail: crate::BenchIncumbentTrail::default(),
+            gap_integral: None,
+            primal_integral: None,
         },
         phases: None,
     }
@@ -730,6 +732,8 @@ fn evaluate_unbounded(
             root_lp_pct: None,
             rel_gap: None,
             incumbent_trail: crate::BenchIncumbentTrail::default(),
+            gap_integral: None,
+            primal_integral: None,
         },
         phases: None,
     }
@@ -791,6 +795,8 @@ fn infeasible_row(
             root_lp_pct: None,
             rel_gap: None,
             incumbent_trail: crate::BenchIncumbentTrail::default(),
+            gap_integral: None,
+            primal_integral: None,
         },
         phases: None,
     }

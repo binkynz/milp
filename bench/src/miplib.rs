@@ -13,7 +13,7 @@ use milp_core::{raw, scale};
 use milp_exact::decimal;
 use milp_format::mps as fmt_mps;
 
-use crate::{checker, manifest, runner};
+use crate::{checker, integral, manifest, runner};
 
 /// Curated 30-instance MIPLIB panel (`--only near-opt`) targeting tight-gap, symmetric, and
 /// brittle instances.
@@ -237,9 +237,11 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         .with_budget(options::Budget::Work(work_units))
         .with_parallelism(parallelism);
 
+    let mut recorder =
+        integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned()));
     let cancel = exec::CancelToken::new();
     let timed = runner::run_with_timeout(req.timeout, &cancel, || {
-        loaded.solve_with(&opts, &[], Some(&cancel), None)
+        loaded.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder))
     });
     let timed_out = timed.outcome == runner::TimeoutOutcome::TimedOut;
 
@@ -267,9 +269,11 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
             raw_model: &raw_model,
             loaded: &loaded,
             published_str: &published_str,
+            budget: work_limit,
         },
         &out,
         timed_out,
+        recorder,
         started,
     )
 }
@@ -282,12 +286,14 @@ struct MiplibEvalContext<'a> {
     raw_model: &'a raw::RawModel,
     loaded: &'a mps::LoadedMps,
     published_str: &'a str,
+    budget: u64,
 }
 
 fn evaluate_miplib_outcome(
     ctx: &MiplibEvalContext<'_>,
     out: &outcome::Outcome,
     timed_out: bool,
+    recorder: integral::GapRecorder,
     started: Instant,
 ) -> crate::BenchRow {
     let MiplibEvalContext {
@@ -298,6 +304,7 @@ fn evaluate_miplib_outcome(
         raw_model,
         loaded,
         published_str,
+        budget,
     } = *ctx;
     let status = outcome_status_str(out, timed_out);
     let objective = out.objective().map(|r| r.to_big());
@@ -381,6 +388,20 @@ fn evaluate_miplib_outcome(
     };
 
     let stats = out.stats();
+    let integrals = recorder.finish(&integral::Terminal {
+        objective: objective.as_ref(),
+        bound: bound.as_ref(),
+        closure: if matches!(
+            status,
+            "optimal" | "infeasible" | "unbounded" | "infeasible-or-unbounded"
+        ) {
+            integral::Closure::Proven
+        } else {
+            integral::Closure::Open
+        },
+        work_used: stats.work_units,
+        budget,
+    });
     let phases = crate::BenchPhases::from_stats(stats);
     let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(stats.work_units);
     crate::BenchRow {
@@ -413,6 +434,8 @@ fn evaluate_miplib_outcome(
             root_lp_pct,
             rel_gap,
             incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
+            gap_integral: Some(integrals.gap),
+            primal_integral: integrals.primal,
         },
         phases: Some(phases),
     }
@@ -460,6 +483,15 @@ fn judge_trivial_infeasible(
     sense: fmt_mps::Sense,
     started: Instant,
 ) -> crate::BenchRow {
+    let trivial =
+        integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned()))
+            .finish(&integral::Terminal {
+                objective: None,
+                bound: None,
+                closure: integral::Closure::Proven,
+                work_used: 0,
+                budget: 0,
+            });
     let (verdict, detail) = match entry.published_bound() {
         Some(pub_bound) => match pub_bound.judge(sense, "infeasible", None, None) {
             manifest::published::MiplibVerdict::Pass => {
@@ -506,6 +538,8 @@ fn judge_trivial_infeasible(
             root_lp_pct: None,
             rel_gap: None,
             incumbent_trail: crate::BenchIncumbentTrail::default(),
+            gap_integral: Some(trivial.gap),
+            primal_integral: trivial.primal,
         },
         phases: None,
     }

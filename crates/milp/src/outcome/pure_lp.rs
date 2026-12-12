@@ -172,6 +172,7 @@ pub(crate) fn solve(
             obs.on_event(&outcome::ProgressEvent::IncumbentAccepted {
                 level,
                 objective: obj.clone(),
+                work_units,
             });
         }
         if let Some(lvl) = out.levels().first() {

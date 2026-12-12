@@ -434,6 +434,8 @@ pub(crate) fn run_root_stage(
                                                     level: active_level,
                                                     objective: inc.point.objective.clone(),
                                                     source: inc.point.source,
+                                                    cumulative_sub_ticks: global_clock
+                                                        .cumulative_sub_ticks(),
                                                 },
                                             );
                                             search::adopt_incumbent(&mut best_incumbent, inc);
@@ -666,6 +668,8 @@ pub(crate) fn run_root_stage(
                                                 level: active_level,
                                                 objective: obj_rat,
                                                 source: inc.point.source,
+                                                cumulative_sub_ticks: global_clock
+                                                    .cumulative_sub_ticks(),
                                             },
                                         );
                                         search::adopt_incumbent(&mut best_incumbent, inc);
@@ -897,6 +901,7 @@ pub(crate) fn run_root_stage(
                         level: active_level,
                         objective: incumbent.point.objective.clone(),
                         source: incumbent.point.source,
+                        cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                     });
                     return Ok(RootStageOutcome::Optimal {
                         incumbent,

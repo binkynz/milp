@@ -5,6 +5,7 @@ pub mod canary;
 pub mod checker;
 pub mod diff;
 pub mod fetch;
+pub mod integral;
 pub mod manifest;
 pub mod miplib;
 pub mod multilevel;
@@ -394,6 +395,10 @@ pub struct BenchAnytime {
     /// First/final incumbent attribution (`first_inc_*`, `final_inc_source` TSV columns).
     #[serde(flatten)]
     pub incumbent_trail: BenchIncumbentTrail,
+    /// Primal-dual gap integral over the work budget ([`integral::Integrals::gap`]).
+    pub gap_integral: Option<f64>,
+    /// Primal gap integral against the published value ([`integral::Integrals::primal`]).
+    pub primal_integral: Option<f64>,
 }
 
 /// Optional 12-phase deterministic work-unit telemetry captured for `--phases-out`.
@@ -469,7 +474,7 @@ pub struct BenchRow {
 
 impl BenchRow {
     /// Tab-separated header line for the unified benchmark schema.
-    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source";
+    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source\tgap_integral\tprimal_integral";
 
     /// Constructs a new empty [`BenchRow`] with default fields.
     #[must_use]
@@ -497,9 +502,10 @@ impl BenchRow {
             None => "-".to_owned(),
         };
         let fmt_label = |v: Option<&String>| v.map_or_else(|| "-".to_owned(), |l| clean(l));
+        let fmt_integral = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |g| format!("{g:.9}"));
         let trail = &self.anytime.incumbent_trail;
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             clean(&self.id.suite),
             clean(&self.id.instance),
             clean(&self.id.group),
@@ -527,12 +533,19 @@ impl BenchRow {
                 .first_inc_work
                 .map_or_else(|| "-".to_owned(), |w| w.to_string()),
             fmt_label(trail.final_inc_source.as_ref()),
+            fmt_integral(self.anytime.gap_integral),
+            fmt_integral(self.anytime.primal_integral),
         )
     }
 
-    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16- and 21-column rows).
+    /// Parses one TSV line conforming to [`BenchRow::HEADER`] (or legacy 16-, 21-, and 25-column
+    /// rows).
     pub fn parse_tsv_line(line: &str, line_num: usize) -> Result<Self, BenchError> {
-        let parts: Vec<&str> = line.split('\t').collect();
+        let all: Vec<&str> = line.split('\t').collect();
+        let (parts, integral_cols) = match all.split_at_checked(25) {
+            Some((head, [gap, primal])) => (head, Some((*gap, *primal))),
+            _ => (all.as_slice(), None),
+        };
         let (
             suite,
             instance,
@@ -552,7 +565,7 @@ impl BenchRow {
             detail,
             extra,
             trail_cols,
-        ) = match parts.as_slice() {
+        ) = match parts {
             [
                 suite,
                 instance,
@@ -681,8 +694,8 @@ impl BenchRow {
             ),
             _ => {
                 return Err(BenchError::Ledger(format!(
-                    "line {line_num}: expected 16, 21, or 25 tab-separated fields, found {}",
-                    parts.len()
+                    "line {line_num}: expected 16, 21, 25, or 27 tab-separated fields, found {}",
+                    all.len()
                 )));
             }
         };
@@ -732,6 +745,13 @@ impl BenchRow {
             None => BenchIncumbentTrail::default(),
         };
 
+        let (gap_integral, primal_integral) = match integral_cols {
+            Some((gap_s, primal_s)) => (
+                parse_opt_f64(gap_s, "gap_integral")?,
+                parse_opt_f64(primal_s, "primal_integral")?,
+            ),
+            None => (None, None),
+        };
         let anytime = match extra {
             Some((levels_s, inc_s, heur_s, lp_s, gap_s)) => {
                 let has_incumbent = match inc_s.trim() {
@@ -750,6 +770,8 @@ impl BenchRow {
                     root_lp_pct: parse_opt_f64(lp_s, "root_lp_pct")?,
                     rel_gap: parse_opt_f64(gap_s, "rel_gap")?,
                     incumbent_trail,
+                    gap_integral,
+                    primal_integral,
                 }
             }
             None => BenchAnytime {
@@ -759,6 +781,8 @@ impl BenchRow {
                 root_lp_pct: None,
                 rel_gap: diff::compute_relative_gap_str(objective, bound),
                 incumbent_trail,
+                gap_integral,
+                primal_integral,
             },
         };
 

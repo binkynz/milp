@@ -542,6 +542,7 @@ pub(crate) fn solve_single_level_with_control(
                                 level: active_level,
                                 objective: inc_rec.point.objective.clone(),
                                 source: inc_rec.point.source,
+                                cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                             });
                         }
                         (

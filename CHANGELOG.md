@@ -8,6 +8,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Work-stamped progress events and gap integrals (`milp`, `milp-mip`, `bench/`, breaking):**
+  `ProgressEvent::IncumbentAccepted` / `EpochCommitted` (and the matching `SearchEvent` variants)
+  carry the cumulative deterministic work at the event; `milp-bench run --out` appends
+  `gap_integral` and `primal_integral` columns (Berthold 2013), normalized by the work budget.
 - **Incumbent attribution telemetry:** Every solve records the producer (node LP, warm start,
   caller, or heuristic rule), search stage, and cumulative work of its first and final incumbent
   (`milp_mip::search::LevelOutcome::incumbent_trail`, `milp::outcome::Stats::first_incumbent` /

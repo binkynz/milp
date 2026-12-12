@@ -154,6 +154,8 @@ pub(super) fn run_instance(
             root_lp_pct,
             rel_gap,
             incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
+            gap_integral: None,
+            primal_integral: None,
         },
         phases: Some(phases),
     }

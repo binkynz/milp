@@ -825,6 +825,8 @@ pub enum ProgressEvent {
         level: model::LevelId,
         /// Exact objective value in original model coordinates.
         objective: exact::Rational,
+        /// Cumulative deterministic work units spent when the incumbent was accepted.
+        work_units: u64,
     },
     /// Committed one parallel or sequential tree barrier epoch.
     EpochCommitted {
@@ -834,6 +836,8 @@ pub enum ProgressEvent {
         nodes_explored: u64,
         /// Tightest exact dual bound established so far in original model coordinates, if any.
         dual_bound: Option<exact::Rational>,
+        /// Cumulative deterministic work units spent at the commit.
+        work_units: u64,
     },
     /// Completed a lexicographic objective level.
     LevelSettled {

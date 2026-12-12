@@ -512,6 +512,8 @@ pub enum SearchEvent {
         objective: number::Rational,
         /// Heuristic or relaxation source identifier.
         source: heur::CandidateSource,
+        /// Cumulative deterministic solve sub-ticks when the incumbent was accepted.
+        cumulative_sub_ticks: u64,
     },
     /// Barrier epoch committed cleanly with monotonic dual bound and node counts.
     EpochCommitted {
@@ -521,6 +523,8 @@ pub enum SearchEvent {
         nodes_explored: u64,
         /// Tightest exact dual bound known after commit, if any.
         best_dual_bound: Option<number::Rational>,
+        /// Cumulative deterministic solve sub-ticks after the commit.
+        cumulative_sub_ticks: u64,
     },
     /// Lexicographic level finished execution and recorded hold transition state.
     LexLevelSettled {

@@ -255,6 +255,11 @@ pub(crate) fn commit_barrier_epoch(
     #[cfg(feature = "vipr")]
     let mut fragments = Vec::new();
 
+    // Incumbents found during the epoch are stamped with the work that produced them.
+    let epoch_end_sub_ticks = results.iter().map(|r| r.clock_delta.sub_ticks()).fold(
+        targets.global_clock.cumulative_sub_ticks(),
+        u64::saturating_add,
+    );
     #[cfg(debug_assertions)]
     let unattributed_before = targets
         .global_clock
@@ -303,6 +308,7 @@ pub(crate) fn commit_barrier_epoch(
                         level: ctx.objective.active_level,
                         objective: cand.point.objective.clone(),
                         source: cand.point.source,
+                        cumulative_sub_ticks: epoch_end_sub_ticks,
                     });
                 coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
                 search::adopt_incumbent(&mut coord.incumbent, cand);
@@ -504,6 +510,7 @@ pub(crate) fn commit_barrier_epoch(
             epoch: coord.epoch_index,
             nodes_explored: targets.global_metrics.nodes_processed(),
             best_dual_bound: coord.best_dual_bound.clone(),
+            cumulative_sub_ticks: targets.global_clock.cumulative_sub_ticks(),
         });
 
     let new_inc_obj = coord
@@ -756,6 +763,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                     level: call.ctx.objective.active_level,
                     objective: new_inc.point.objective.clone(),
                     source: new_inc.point.source,
+                    cumulative_sub_ticks: call.global_clock.cumulative_sub_ticks(),
                 });
             search::adopt_incumbent(&mut current, new_inc);
             outcome = heur::SlotOutcome::FoundSolution;

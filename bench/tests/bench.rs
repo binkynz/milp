@@ -120,14 +120,15 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
         }
     }
     let header = lines.first().unwrap();
-    assert!(
-        header.ends_with(
-            "rel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source"
-        )
-    );
+    assert!(header.ends_with("final_inc_source\tgap_integral\tprimal_integral"));
     let legacy: Vec<&str> = lines.get(1).unwrap().split('\t').take(21).collect();
     let legacy_row = milp_bench::BenchRow::parse_tsv_line(&legacy.join("\t"), 2).unwrap();
     assert_eq!(legacy_row.anytime.incumbent_trail.first_inc_source, None);
+    let pre_integral: Vec<&str> = lines.get(1).unwrap().split('\t').take(25).collect();
+    let pre_row = milp_bench::BenchRow::parse_tsv_line(&pre_integral.join("\t"), 2).unwrap();
+    assert_eq!(pre_row.anytime.gap_integral, None);
+    let odd: Vec<&str> = lines.get(1).unwrap().split('\t').take(26).collect();
+    assert!(milp_bench::BenchRow::parse_tsv_line(&odd.join("\t"), 2).is_err());
 
     let self_diff = run_bench_cli(&[
         "diff",

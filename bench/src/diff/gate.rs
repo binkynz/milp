@@ -211,6 +211,8 @@ mod tests {
                 root_lp_pct: None,
                 rel_gap: None,
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
+                gap_integral: None,
+                primal_integral: None,
             },
             phases: None,
         }
@@ -293,6 +295,8 @@ mod tests {
                 root_lp_pct: Some(25.0),
                 rel_gap: None,
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
+                gap_integral: None,
+                primal_integral: None,
             },
             phases: None,
         }
@@ -629,6 +633,8 @@ mod tests {
                 root_lp_pct: Some(20.0),
                 rel_gap,
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
+                gap_integral: None,
+                primal_integral: None,
             },
             phases: None,
         }
