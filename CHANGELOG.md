@@ -38,6 +38,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Measured tree LNS sizing (`milp-mip`, breaking):** tree LNS is gated and sized by the measured
+  cost of one useful sub-MIP call instead of 32k/131k WU floors and nnz clamps, and tree-measured
+  costs reach the shared ledger; `AllowanceRequest` gains `lns_useful_sub_ticks` and
+  `tree_lp_axis_sub_ticks`.
 - **Measured sub-MIP pricing (`milp-mip`):** root LNS admission and grants come from each rule's
   measured entry and dive cost (no 32,768 WU floor); sub-MIP strong-branching probes are priced from
   measured warm-LP and probe cost with doubling; plunging uses a measured gap/work-share band.
@@ -185,6 +189,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Later-level claim validity (`milp-mip`):** in lexicographic solves, cuts, pool re-entry,
+  reduced-cost fixings and conflicts derived at a level after the first are valid at that level,
+  not only at later ones.
 - **Pre-LP pipeline in decomposed solves (`milp-mip`):** root-init slices run the pre-LP gate under
   the caller's root stage cap, so multi-block models no longer skip it.
 - **Propagator sync on diverged trails (`milp-mip`):** trail entries carry never-reused serials and
