@@ -203,6 +203,27 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Unbounded rays on steered optima (`milp`, `milp-mip`, `milp-simplex`):** optima resting on
+  outward `2^53` stand-ins settle instead of aborting, and when no single edge carries a ray both
+  entry points solve a recession LP for an exactly verified one rather than erroring or reporting
+  `Optimal` at the stand-ins; rays from presolved or decomposed MIPs are reported in model columns.
+- **Pure-LP dispatch recovery (`milp-mip`, `milp-simplex`):** the MIP engine's pure-LP dispatch
+  re-solves faulted or unverified LPs along the LP path's polish ladder (`Polish::LADDER`,
+  `LpSession::reseat`); unverified infeasibility is a fault, and an unverified optimal basis gives
+  `Unknown` an exact dual bound.
+- **Lexicographic objectives past `2^53` (`milp-simplex`, `milp-mip`, breaking):** open row sides
+  past the magnitude limit steer instead of being refused, so levels whose objective activity range
+  passes `2^53` lower; `Builder::lp_objective` and `builder::Error::ObjectiveNotRepresentable` are
+  removed. Fractional holds past the row-side limit are refused where they are built.
+- **Integer-coefficient refusal before scaling (`milp-core`):** models whose integer-column
+  coefficients cannot fit in `2^46` under any scaling are refused in `O(nnz)` before the coupled
+  scaling passes.
+- **Bounds past the bound limit (`milp-mip`):** reduced-cost fixing and propagation no longer store
+  bounds past `2^53` on a free side (a "bound would widen" abort); such bounds are dropped as a
+  valid relaxation.
+- **Lifted-cover table pricing (`milp-mip`):** knapsack cover lifting sizes and prices its DP table
+  by the reachable lifted range instead of the configured cap, so small rows no longer exhaust the
+  family's root budget.
 - **Pure LPs on the MIP entry point (`milp`, `milp-mip`):** `Model::solve` and `LoadedMps::solve`
   run pure LPs on the exact LP path (presolve plus exact basis reconstruction) instead of
   reporting an exhausted work budget; the MIP pure-LP dispatch for lexicographic levels and fixed
