@@ -164,7 +164,7 @@ pub(crate) fn run_root_cut_loop(
                 need_initial_lp_reseed = true;
                 clock::DetClock::work_units_to_sub_ticks(FRESH_ROOT_LP_FALLBACK_WU)
             };
-            let controller = scheduler::CutLoopController::new(
+            let mut controller = scheduler::CutLoopController::new(
                 mip_policy.cuts,
                 scheduler::ContextMode::Root,
                 prob.constraints().len(),
@@ -173,6 +173,7 @@ pub(crate) fn run_root_cut_loop(
                 req_in.initial_node.bound.lower.clone(),
             )
             .with_max_rounds(max_rounds);
+            controller.anchor_total_work(measured_lp);
 
             Box::new(ResumableRootCutLoopState {
                 root_node: req_in.initial_node,
@@ -299,6 +300,7 @@ pub(crate) fn run_root_cut_loop(
                 state
                     .controller
                     .seed_root_lp_work(lp_delta.min(max_lp_seed).max(1));
+                state.controller.anchor_total_work(lp_delta);
                 state.need_initial_lp_reseed = false;
             }
             let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);

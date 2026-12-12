@@ -694,7 +694,8 @@ impl CutRound {
             let redist_cap = match slot {
                 cut::SeparatorSlot::Cglp | cut::SeparatorSlot::Implied => initial_share,
                 _ => initial_share.saturating_add(initial_share / 4),
-            };
+            }
+            .max(controller.funding_floor(slot));
             let fam_sub_budget = budgets
                 .get(&slot)
                 .copied()
@@ -849,7 +850,7 @@ impl CutRound {
         }
 
         controller.set_starved_families(starved_families);
-        controller.observe_round_families(&generated_by_family, &accepted);
+        controller.observe_round_families(&generated_by_family, &accepted, &work_by_family);
 
         CutRoundOutcome {
             accepted,

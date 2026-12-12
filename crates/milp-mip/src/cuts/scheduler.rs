@@ -349,6 +349,8 @@ pub struct CutLoopController {
     starved_families: settings::FamilyMask,
     family_starved_grace: [u32; cut::SeparatorSlot::ALL.len()],
     last_round_ran: [bool; cut::SeparatorSlot::ALL.len()],
+    family_cut_cost: [u64; cut::SeparatorSlot::ALL.len()],
+    funded_families: settings::FamilyMask,
     pub(crate) round_cache: RoundStaticCache,
 }
 
@@ -389,6 +391,8 @@ impl CutLoopController {
             starved_families: settings::FamilyMask::new(0),
             family_starved_grace: [0; cut::SeparatorSlot::ALL.len()],
             last_round_ran: [false; cut::SeparatorSlot::ALL.len()],
+            family_cut_cost: [0; cut::SeparatorSlot::ALL.len()],
+            funded_families: settings::FamilyMask::new(0),
             round_cache: RoundStaticCache::default(),
         }
     }
@@ -413,6 +417,34 @@ impl CutLoopController {
             root_lp_work,
             self.roi_factor_ppm,
         );
+    }
+
+    /// Sizes the total root cut budget from the measured root LP cost while round sizing keeps its
+    /// seed anchor.
+    pub fn anchor_total_work(&mut self, measured_root_lp_work: u64) {
+        if self.state.rounds_completed > 0 || measured_root_lp_work <= self.root_lp_work {
+            return;
+        }
+        self.remaining_total_work = compute_total_cut_work(
+            self.cfg.policy,
+            self.mode,
+            measured_root_lp_work,
+            self.roi_factor_ppm,
+        );
+    }
+
+    /// Root work a family is funded with: its measured cost per accepted cut while its latest
+    /// yielding round moved the bound past tail-off, else zero.
+    #[must_use]
+    pub fn funding_floor(&self, slot: cut::SeparatorSlot) -> u64 {
+        if self.mode != ContextMode::Root || !self.funded_families.contains(slot) {
+            return 0;
+        }
+        self.family_cut_cost
+            .get(slot.bit() as usize)
+            .copied()
+            .unwrap_or(0)
+            .min(self.remaining_total_work)
     }
 
     /// Computes dynamic pool density thresholds from rolling LP re-solve work growth.
@@ -589,8 +621,13 @@ impl CutLoopController {
                 .clamp(min_floor, raw_round_budget)
         }
         .min(self.remaining_total_work);
+        let funded = cut::SeparatorSlot::ALL
+            .into_iter()
+            .map(|slot| self.funding_floor(slot))
+            .fold(0_u64, u64::saturating_add)
+            .min(self.remaining_total_work);
 
-        RoundBudget::new(cuts_scaled, nnz_cap.max(1), per_round_work)
+        RoundBudget::new(cuts_scaled, nnz_cap.max(1), per_round_work.max(funded))
     }
 
     /// Records per-family yields observed during a round so unproductive separators enter a bounded
@@ -599,6 +636,7 @@ impl CutLoopController {
         &mut self,
         generated: &BTreeMap<cut::SeparatorSlot, usize>,
         accepted: &[cut::Cut],
+        work_by_family: &BTreeMap<cut::SeparatorSlot, u64>,
     ) {
         let mut acc_by_slot = [0_u64; cut::SeparatorSlot::ALL.len()];
         for c in accepted {
@@ -616,6 +654,10 @@ impl CutLoopController {
                 *cell = ran;
             }
             if acc_cnt > 0 {
+                let spent = work_by_family.get(&slot).copied().unwrap_or(0);
+                if let Some(cost) = self.family_cut_cost.get_mut(idx) {
+                    *cost = spent.checked_div(acc_cnt).unwrap_or(spent);
+                }
                 if let Some(streak) = self.state.family_zero_streak.get_mut(idx) {
                     *streak = 0;
                 }
@@ -629,6 +671,7 @@ impl CutLoopController {
                     *app = app.saturating_add(acc_cnt);
                 }
             } else if ran && let Some(streak) = self.state.family_zero_streak.get_mut(idx) {
+                self.funded_families = self.funded_families.without(slot);
                 let grace_avail = self
                     .family_starved_grace
                     .get(idx)
@@ -854,15 +897,19 @@ impl CutLoopController {
             for (slot, budget) in raw_budgets {
                 let norm = u64::try_from(u128::from(budget).saturating_mul(total_u128) / sum_u128)
                     .unwrap_or(budget);
-                alloc.insert(slot, norm);
+                alloc.insert(slot, self.funded(slot, norm, total_round_work));
             }
         } else {
             for (slot, budget) in raw_budgets {
-                alloc.insert(slot, budget);
+                alloc.insert(slot, self.funded(slot, budget, total_round_work));
             }
         }
 
         alloc
+    }
+
+    fn funded(&self, slot: cut::SeparatorSlot, budget: u64, total_round_work: u64) -> u64 {
+        budget.max(self.funding_floor(slot).min(total_round_work))
     }
 
     /// Evaluates one completed separation round and decides whether to continue or cleanly transition
@@ -931,6 +978,7 @@ impl CutLoopController {
         self.state.zero_rounds = 0;
 
         let tail_eval = self.evaluate_tail_off(roi_work, new_bound, incumbent_bound);
+        self.update_funding(tail_eval.tail_off);
         self.attribute_dual_gain(tail_eval.rel_gain);
         self.step_family_cooldowns(tail_eval.rel_gain);
         self.remaining_total_work = self.remaining_total_work.saturating_sub(sep_work);
@@ -1049,6 +1097,26 @@ impl CutLoopController {
                     *cd = cd.saturating_sub(1);
                 }
             }
+        }
+    }
+
+    /// Families that yielded in a round clearing tail-off stay funded; a tail-off round unfunds
+    /// them.
+    fn update_funding(&mut self, tail_off: bool) {
+        for slot in cut::SeparatorSlot::ALL {
+            let yielded = self
+                .state
+                .last_round_applied
+                .get(slot.bit() as usize)
+                .is_some_and(|&n| n > 0);
+            if !yielded {
+                continue;
+            }
+            self.funded_families = if tail_off {
+                self.funded_families.without(slot)
+            } else {
+                self.funded_families.with(slot)
+            };
         }
     }
 
@@ -1225,11 +1293,150 @@ const fn escalate_strategy(current: policy::CutStrategy) -> policy::CutStrategy 
 
 #[cfg(test)]
 mod tests {
-    use milp_core::clock;
+    use std::collections::BTreeMap;
+
+    use milp_core::problem::{column, constraint};
+    use milp_core::space::{node, validity};
+    use milp_core::{clock, domain};
     use milp_exact::number;
 
     use crate::cuts::{cut, scheduler, settings};
     use crate::policy;
+
+    fn gomory_cuts(count: u64) -> Vec<cut::Cut> {
+        (0..count)
+            .map(|i| {
+                let proof = cut::CutProof::combined(
+                    validity::Validity::below(node::NodeId::new(0, 0)),
+                    cut::CombinedProof::new(
+                        vec![(
+                            cut::RowPremise::problem(
+                                constraint::Id::new(0),
+                                domain::Side::Upper,
+                                1,
+                                1,
+                            ),
+                            1,
+                        )],
+                        Vec::new(),
+                        1,
+                        cut::RoundMode::Exact,
+                    ),
+                );
+                let col = column::Id::new(u32::try_from(i).expect("col"));
+                cut::Cut::new(cut::SeparatorSlot::Gomory, vec![(col, 1)], 0, proof).expect("cut")
+            })
+            .collect()
+    }
+
+    fn yield_round(
+        ctrl: &mut scheduler::CutLoopController,
+        count: u64,
+        spent: u64,
+        bound: i64,
+    ) -> scheduler::CutLoopDecision {
+        let generated = BTreeMap::from([(
+            cut::SeparatorSlot::Gomory,
+            usize::try_from(count).expect("count"),
+        )]);
+        let work = BTreeMap::from([(cut::SeparatorSlot::Gomory, spent)]);
+        ctrl.observe_round_families(&generated, &gomory_cuts(count), &work);
+        ctrl.record_round_with_roi_work(
+            usize::try_from(count).expect("count"),
+            1,
+            (spent, spent),
+            Some(&number::Rational::from(bound)),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn productive_family_is_funded_at_its_measured_cut_cost_until_it_tails_off_or_dries_up() {
+        let pol = policy::CutsPolicy::default();
+        let gomory = settings::FamilyMask::new(0).with(cut::SeparatorSlot::Gomory);
+        let seed = clock::DetClock::work_units_to_sub_ticks(4_096);
+        for cost_wu in [256_u64, 16_384, 1_048_576] {
+            for count in 1_u64..=3 {
+                let cost = clock::DetClock::work_units_to_sub_ticks(cost_wu);
+                let new_ctrl = || {
+                    let mut ctrl = scheduler::CutLoopController::new(
+                        pol,
+                        scheduler::ContextMode::Root,
+                        40,
+                        80_000,
+                        seed,
+                        Some(number::Rational::from(1_000_i64)),
+                    )
+                    .with_max_rounds(16);
+                    ctrl.anchor_total_work(cost.saturating_mul(16));
+                    ctrl
+                };
+                let mut ctrl = new_ctrl();
+                assert_eq!(ctrl.funding_floor(cut::SeparatorSlot::Gomory), 0);
+                let dec = yield_round(&mut ctrl, count, cost.saturating_mul(count), 1_100);
+                assert!(matches!(dec, scheduler::CutLoopDecision::Continue { .. }));
+                let floor = ctrl.funding_floor(cut::SeparatorSlot::Gomory);
+                assert_eq!(
+                    floor,
+                    cost.min(ctrl.remaining_total_work),
+                    "{cost_wu}/{count}"
+                );
+                let budget = ctrl.next_round_budget();
+                assert!(budget.work_remaining >= floor);
+                let alloc = ctrl.allocate_family_budgets(gomory, budget.work_remaining);
+                assert!(alloc.get(&cut::SeparatorSlot::Gomory).copied().unwrap_or(0) >= floor);
+
+                // A funded round that yields nothing spends the grace.
+                let none = BTreeMap::from([(cut::SeparatorSlot::Gomory, 0_usize)]);
+                ctrl.observe_round_families(&none, &[], &BTreeMap::new());
+                assert_eq!(ctrl.funding_floor(cut::SeparatorSlot::Gomory), 0);
+
+                // A yielding round that leaves the bound in tail-off unfunds the family too.
+                let mut flat = new_ctrl();
+                let _ = yield_round(&mut flat, count, cost.saturating_mul(count), 1_100);
+                let _ = yield_round(&mut flat, count, cost.saturating_mul(count), 1_100);
+                assert_eq!(flat.funding_floor(cut::SeparatorSlot::Gomory), 0);
+            }
+        }
+
+        // Tree-node rounds are priced by the tree and never draw root funding.
+        let mut node_ctrl = scheduler::CutLoopController::new(
+            pol,
+            scheduler::ContextMode::TreeNode { depth: 1 },
+            40,
+            80_000,
+            seed,
+            Some(number::Rational::from(1_000_i64)),
+        );
+        let _ = yield_round(&mut node_ctrl, 1, seed, 1_100);
+        assert_eq!(node_ctrl.funding_floor(cut::SeparatorSlot::Gomory), 0);
+    }
+
+    #[test]
+    fn root_total_cut_work_follows_the_measured_root_lp_above_the_seed() {
+        let pol = policy::CutsPolicy::default();
+        for seed_wu in [1_024_u64, 65_536, 524_288] {
+            let seed = clock::DetClock::work_units_to_sub_ticks(seed_wu);
+            let mut prev = 0;
+            for mult in [1_u64, 2, 3] {
+                let mut ctrl = scheduler::CutLoopController::new(
+                    pol,
+                    scheduler::ContextMode::Root,
+                    40,
+                    80_000,
+                    seed,
+                    None,
+                );
+                let seeded = ctrl.remaining_total_work;
+                ctrl.anchor_total_work(seed.saturating_mul(mult));
+                assert!(ctrl.remaining_total_work >= seeded);
+                assert!(ctrl.remaining_total_work > prev);
+                assert_eq!(mult == 1, ctrl.remaining_total_work == seeded);
+                prev = ctrl.remaining_total_work;
+            }
+        }
+    }
 
     #[test]
     fn smooth_roi_factor_tapers_monotonically_without_row_cliffs() {
@@ -1599,8 +1806,8 @@ mod tests {
         );
         let mut zero_gen = std::collections::BTreeMap::new();
         zero_gen.insert(cut::SeparatorSlot::Cglp, 0);
-        micro_ctrl.observe_round_families(&zero_gen, &[]);
-        micro_ctrl.observe_round_families(&zero_gen, &[]);
+        micro_ctrl.observe_round_families(&zero_gen, &[], &BTreeMap::new());
+        micro_ctrl.observe_round_families(&zero_gen, &[], &BTreeMap::new());
         let cglp_idx = usize::try_from(cut::SeparatorSlot::Cglp.bit()).unwrap_or(0);
         assert_eq!(
             micro_ctrl.state().family_zero_streak.get(cglp_idx).copied(),
@@ -1875,7 +2082,7 @@ mod tests {
         let mut gen_rejected = std::collections::BTreeMap::new();
         gen_rejected.insert(cut::SeparatorSlot::Mir, 5);
         for _ in 0..4 {
-            reject_ctrl.observe_round_families(&gen_rejected, &[]);
+            reject_ctrl.observe_round_families(&gen_rejected, &[], &BTreeMap::new());
         }
         let mir_idx = usize::try_from(cut::SeparatorSlot::Mir.bit()).unwrap_or(0);
         assert_eq!(
@@ -1911,7 +2118,7 @@ mod tests {
         let starved_mask = settings::FamilyMask::new(1_u32 << cut::SeparatorSlot::Implied.bit());
         for _ in 0..2 {
             starve_ctrl.set_starved_families(starved_mask);
-            starve_ctrl.observe_round_families(&gen_map, &[]);
+            starve_ctrl.observe_round_families(&gen_map, &[], &BTreeMap::new());
         }
         let imp_idx = usize::try_from(cut::SeparatorSlot::Implied.bit()).unwrap_or(0);
         assert_eq!(
@@ -1931,7 +2138,7 @@ mod tests {
         );
         for _ in 0..4 {
             starve_ctrl.set_starved_families(starved_mask);
-            starve_ctrl.observe_round_families(&gen_map, &[]);
+            starve_ctrl.observe_round_families(&gen_map, &[], &BTreeMap::new());
         }
         assert!(
             starve_ctrl
@@ -1990,7 +2197,7 @@ mod tests {
 
         // Streaks 1..3 keep Cglp funded (no permanent death at streak >= 2).
         for step in 1_u32..=3 {
-            ctrl.observe_round_families(&zero_cglp, &[]);
+            ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
             assert_eq!(
                 ctrl.state().family_zero_streak.get(cglp_idx).copied(),
                 Some(step)
@@ -2007,7 +2214,7 @@ mod tests {
         }
 
         // Streak 4 puts Cglp into cooldown; a later 0.5%+ bound gain wakes it early.
-        ctrl.observe_round_families(&zero_cglp, &[]);
+        ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
         assert_eq!(
             ctrl.state().family_zero_streak.get(cglp_idx).copied(),
             Some(4)
@@ -2026,7 +2233,7 @@ mod tests {
         // Simulate next round where Cglp did not run and bound jumped by >= 5e-3 (`100 -> 101`).
         let mut only_mir = std::collections::BTreeMap::new();
         only_mir.insert(cut::SeparatorSlot::Mir, 2);
-        ctrl.observe_round_families(&only_mir, &[]);
+        ctrl.observe_round_families(&only_mir, &[], &BTreeMap::new());
         let jump_b = number::Rational::from(101_i64);
         let _ = ctrl.record_round_with_roi_work(
             2,
@@ -2043,13 +2250,13 @@ mod tests {
 
         // Drive streak to 64 -> permanently retired even after a large bound jump.
         for _ in 4..64 {
-            ctrl.observe_round_families(&zero_cglp, &[]);
+            ctrl.observe_round_families(&zero_cglp, &[], &BTreeMap::new());
         }
         assert_eq!(
             ctrl.state().family_zero_streak.get(cglp_idx).copied(),
             Some(64)
         );
-        ctrl.observe_round_families(&only_mir, &[]);
+        ctrl.observe_round_families(&only_mir, &[], &BTreeMap::new());
         let jump_b2 = number::Rational::from(110_i64);
         let _ = ctrl.record_round_with_roi_work(
             2,
