@@ -37,14 +37,14 @@ pub struct CoveringGroup {
 /// one, its cost is projected from the average measured so far and the unit is declined
 /// when that projection exceeds the frame's remaining budget.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ProbeCost {
+pub(crate) struct ProbeCost {
     spent_sub_ticks: u64,
     probes: u64,
 }
 
 impl ProbeCost {
     /// Records one completed two-branch probe that cost `sub_ticks`.
-    pub const fn record(&mut self, sub_ticks: u64) {
+    pub(crate) const fn record(&mut self, sub_ticks: u64) {
         self.spent_sub_ticks = self.spent_sub_ticks.saturating_add(sub_ticks);
         self.probes = self.probes.saturating_add(1);
     }
@@ -52,7 +52,7 @@ impl ProbeCost {
     /// Returns `true` unless `count` further probes at the measured average cost exceed the
     /// remaining frame budget; with nothing measured yet the unit is always tried.
     #[must_use]
-    pub fn fits(self, count: usize, clock: &clock::DetClock) -> bool {
+    pub(crate) fn fits(self, count: usize, clock: &clock::DetClock) -> bool {
         let Some(avg) = self.spent_sub_ticks.checked_div(self.probes) else {
             return true;
         };
@@ -909,7 +909,7 @@ fn collect_candidate_rows(
 /// - If `base + top_K < L` (or `base - top_K > U`), returns exact `Contradiction::DisjunctiveCover`.
 /// - If omitting `t` breaks feasibility, forces `y_t = 1`.
 /// - If activating `t` (`delta_t` + top-`K-1` others) breaks feasibility, forces `y_t = 0`.
-pub fn run_cardinality_covering_refutations(
+pub(crate) fn run_cardinality_covering_refutations(
     ws: &mut working::Working,
     engine: &mut disjunctive::SparseBranchEngine,
     implications: &kernel::structure::ImplicationTable,

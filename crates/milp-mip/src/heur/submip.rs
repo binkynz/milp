@@ -1087,7 +1087,8 @@ pub(crate) fn run_submip_with_extras(
     let mut lp_solves = 0_u64;
     let mut nodes_visited = 0_u64;
     let mut sb_work_used = 0_u64;
-    let mut last_frac_recovery_sub_ticks = 0_u64;
+    let mut last_frac_recovery_end_sub_ticks = 0_u64;
+    let mut last_frac_recovery_cost_sub_ticks = 0_u64;
     let mut frac_recovery_work_used = 0_u64;
     let mut root_lp_error = false;
 
@@ -1212,19 +1213,20 @@ pub(crate) fn run_submip_with_extras(
         let (num_int, frac_int_count) =
             count_fractional_integers(&presolved_km, &primal, &mut frame);
         let no_incumbent = spec.cutoff_objective_upper.is_none() && best_cand.is_none();
-        let elapsed_now = frame.elapsed_sub_ticks();
-        let work_since_frac = elapsed_now.saturating_sub(last_frac_recovery_sub_ticks);
+        let work_since_frac = frame
+            .elapsed_sub_ticks()
+            .saturating_sub(last_frac_recovery_end_sub_ticks);
         let base_cooldown = if no_incumbent {
             sub_lp_cost_sub_ticks.max(1)
         } else {
             sub_lp_cost_sub_ticks.saturating_mul(2).max(1)
         };
-        let frac_den = u64::try_from(num_int.max(1)).unwrap_or(1);
-        let frac_num = u64::try_from(frac_int_count).unwrap_or(1);
-        let adaptive_cooldown = base_cooldown
-            .saturating_mul(frac_num)
-            .div_ceil(frac_den)
-            .max(base_cooldown / 2);
+        let adaptive_cooldown = fractional_recovery_cooldown_sub_ticks(
+            base_cooldown,
+            last_frac_recovery_cost_sub_ticks,
+            frac_int_count,
+            num_int,
+        );
         let frac_budget_cap = if no_incumbent {
             total_cap_sub_ticks / 2
         } else {
@@ -1235,7 +1237,6 @@ pub(crate) fn run_submip_with_extras(
         } else if (nodes_visited <= 1 || work_since_frac >= adaptive_cooldown)
             && frac_recovery_work_used < frac_budget_cap
         {
-            last_frac_recovery_sub_ticks = elapsed_now;
             LeafFractionalMode::AllowFractional
         } else {
             LeafFractionalMode::IntegralOnly
@@ -1257,8 +1258,11 @@ pub(crate) fn run_submip_with_extras(
         let (leaf_cand, leaf_ovr_obj, leaf_solved_lp) =
             try_node_leaf_candidate(&leaf_ctx, &mut frame)?;
         if fractional_mode == LeafFractionalMode::AllowFractional {
-            frac_recovery_work_used = frac_recovery_work_used
-                .saturating_add(frame.elapsed_sub_ticks().saturating_sub(leaf_start_sub));
+            last_frac_recovery_end_sub_ticks = frame.elapsed_sub_ticks();
+            last_frac_recovery_cost_sub_ticks =
+                last_frac_recovery_end_sub_ticks.saturating_sub(leaf_start_sub);
+            frac_recovery_work_used =
+                frac_recovery_work_used.saturating_add(last_frac_recovery_cost_sub_ticks);
         }
         if leaf_solved_lp {
             lp_solves = lp_solves.saturating_add(1);
@@ -1435,7 +1439,7 @@ pub(crate) fn run_submip_with_extras(
                     prop.propagate(&mut child_trail, &sub_st, level_id, None, frame.clock_mut()),
                     propagation::PropagateOutcome::Consistent { .. }
                 );
-            prop.rollback_to(prop_mark, &node.trail_state);
+            prop.rollback_to(prop_mark);
             if propagated_ok {
                 let will_plunge = is_pref && allow_plunge && plunge_node.is_none();
                 let child_basis = if will_plunge {
@@ -2147,6 +2151,25 @@ struct BranchPickContext<'a> {
     sub_lp_cost_sub_ticks: u64,
     sb_budget_cap_sub_ticks: Option<u64>,
     cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Node work owed after a fractional leaf recovery before the next one: the node-LP cooldown
+/// scaled by the fractional share, and at least the last recovery's own measured cost, since a
+/// recovery may complete continuous columns on the full model at many times a sub-LP's cost.
+fn fractional_recovery_cooldown_sub_ticks(
+    base_cooldown_sub_ticks: u64,
+    last_recovery_cost_sub_ticks: u64,
+    frac_int_count: usize,
+    num_int: usize,
+) -> u64 {
+    let frac_den = u64::try_from(num_int.max(1)).unwrap_or(1);
+    let frac_num = u64::try_from(frac_int_count).unwrap_or(1);
+
+    base_cooldown_sub_ticks
+        .saturating_mul(frac_num)
+        .div_ceil(frac_den)
+        .max(base_cooldown_sub_ticks / 2)
+        .max(last_recovery_cost_sub_ticks)
 }
 
 fn submip_sb_probe_budget(
@@ -3021,6 +3044,26 @@ mod tests {
         let cand = super::run_submip(&km, &spec, &heur_pol, &lp_pol, None, &mut clk)
             .expect("coupled infeasible submip should return Ok(None)");
         assert!(cand.is_none());
+    }
+
+    #[test]
+    fn fractional_recovery_cooldown_is_priced_by_its_own_measured_cost_across_ladder() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for base in [wu(1), wu(96), wu(4_096), wu(282_000)] {
+            for (frac, num_int) in [(1_usize, 19_usize), (7, 19), (19, 19), (305, 447)] {
+                let lp_only = super::fractional_recovery_cooldown_sub_ticks(base, 0, frac, num_int);
+                assert!(lp_only >= base / 2 && lp_only <= base);
+                let mut prev = lp_only;
+                for mult in [0_u64, 1, 2, 25, 1_000] {
+                    let last = base.saturating_mul(mult);
+                    let cd =
+                        super::fractional_recovery_cooldown_sub_ticks(base, last, frac, num_int);
+                    assert_eq!(cd, lp_only.max(last));
+                    assert!(cd >= prev);
+                    prev = cd;
+                }
+            }
+        }
     }
 
     #[test]

@@ -1424,7 +1424,7 @@ fn round_propagated(
                 propagation::PropagateOutcome::BudgetExpired { .. } => {
                     prop_kept_active = false;
                     ctx.trial_trail.rollback_to(step_t_mark);
-                    ctx.prop.rollback_to(step_p_mark, ctx.trial_trail);
+                    ctx.prop.rollback_to(step_p_mark);
                     break;
                 }
             };
@@ -1436,7 +1436,7 @@ fn round_propagated(
         }
 
         ctx.trial_trail.rollback_to(step_t_mark);
-        ctx.prop.rollback_to(step_p_mark, ctx.trial_trail);
+        ctx.prop.rollback_to(step_p_mark);
 
         let lp_v = ctx.cur_lp.get(c).copied().unwrap_or(cand_val as f64);
         let alt_val = if lp_v >= cand_val as f64 {
@@ -1490,7 +1490,7 @@ fn round_propagated(
             }
         } else {
             ctx.trial_trail.rollback_to(alt_t_mark);
-            ctx.prop.rollback_to(alt_p_mark, ctx.trial_trail);
+            ctx.prop.rollback_to(alt_p_mark);
             if !prop_kept_active {
                 break;
             }
@@ -1513,7 +1513,7 @@ fn round_propagated(
 
     let _ = pframe.finish();
     ctx.trial_trail.rollback_to(round_t_mark);
-    ctx.prop.rollback_to(round_p_mark, ctx.trial_trail);
+    ctx.prop.rollback_to(round_p_mark);
 
     prop_kept_active
 }

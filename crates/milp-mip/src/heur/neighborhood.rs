@@ -1216,7 +1216,7 @@ fn try_commit_fixing(
         ) == Ok(trail::TightenOutcome::Conflict)
     {
         ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+        ctx.prop.rollback_to(prop_mark);
         return None;
     }
 
@@ -1244,13 +1244,13 @@ fn try_commit_fixing(
         propagation::PropagateOutcome::Consistent { .. } => Some(true),
         propagation::PropagateOutcome::Conflict { .. } => {
             ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+            ctx.prop.rollback_to(prop_mark);
             None
         }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;
             ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+            ctx.prop.rollback_to(prop_mark);
             if ctx
                 .trial_trail
                 .push_decision(trail::Literal::lower(col_id, val))
@@ -1286,7 +1286,7 @@ fn try_commit_interval(
             == Ok(trail::TightenOutcome::Conflict)
     {
         ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+        ctx.prop.rollback_to(prop_mark);
         return false;
     }
     if tighten_hi
@@ -1296,7 +1296,7 @@ fn try_commit_interval(
         ) == Ok(trail::TightenOutcome::Conflict)
     {
         ctx.trial_trail.rollback_to(trail_mark);
-        ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+        ctx.prop.rollback_to(prop_mark);
         return false;
     }
 
@@ -1324,13 +1324,13 @@ fn try_commit_interval(
         propagation::PropagateOutcome::Consistent { .. } => true,
         propagation::PropagateOutcome::Conflict { .. } => {
             ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+            ctx.prop.rollback_to(prop_mark);
             false
         }
         propagation::PropagateOutcome::BudgetExpired { .. } => {
             *ctx.prop_active = false;
             ctx.trial_trail.rollback_to(trail_mark);
-            ctx.prop.rollback_to(prop_mark, ctx.trial_trail);
+            ctx.prop.rollback_to(prop_mark);
             false
         }
     }

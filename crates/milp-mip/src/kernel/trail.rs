@@ -7,8 +7,12 @@
 //! chain is monotone, so depth queries such as [`Trail::falsified_depth`] and
 //! [`Trail::premise_depth`] walk back from the head over the satisfying suffix
 //! only, instead of scanning the whole trail.
+//!
+//! Every entry also carries a never-reused [`Serial`], so a cache synchronized against an
+//! earlier trail history can find the prefix it still shares after rollbacks and regrowth.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -309,6 +313,24 @@ pub struct TrailEntry {
     pub reason: TrailReason,
 }
 
+/// Source of distinct [`Serial`] lineages; values are only compared for equality.
+static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_lineage() -> u64 {
+    NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Never-reused identity of one [`TrailEntry`] push.
+///
+/// `seq` increases along every trail's entries (a clone continues its source's counter), and
+/// `lineage` names the trail instance that pushed the entry, so serials are unique across clones.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Serial {
+    lineage: u64,
+    seq: u64,
+}
+
 /// Checkpoint restoring [`Trail`] back to an earlier decision state.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,17 +396,55 @@ enum ChainHit {
 }
 
 /// Reversible column bound trail with `O(1)` decision-depth and reason queries.
+///
+/// Equality compares domain state and history, not entry [`Serial`]s.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Trail {
     boxes: Vec<ColBox>,
     entries: Vec<TrailEntry>,
+    serials: Vec<Serial>,
     links: Vec<Option<usize>>,
     meta_history: Vec<(usize, domain::Side, u32, TrailReason)>,
     meta: Vec<ColMeta>,
     decision_marks: Vec<TrailMark>,
     depth: u32,
+    lineage: u64,
+    next_seq: u64,
 }
+
+impl Clone for Trail {
+    /// Copies the trail under a fresh lineage, so entries pushed by the copy and by the source
+    /// never share a [`Serial`].
+    fn clone(&self) -> Self {
+        Self {
+            boxes: self.boxes.clone(),
+            entries: self.entries.clone(),
+            serials: self.serials.clone(),
+            links: self.links.clone(),
+            meta_history: self.meta_history.clone(),
+            meta: self.meta.clone(),
+            decision_marks: self.decision_marks.clone(),
+            depth: self.depth,
+            lineage: fresh_lineage(),
+            next_seq: self.next_seq,
+        }
+    }
+}
+
+impl PartialEq for Trail {
+    fn eq(&self, other: &Self) -> bool {
+        self.boxes == other.boxes
+            && self.entries == other.entries
+            && self.links == other.links
+            && self.meta_history == other.meta_history
+            && self.meta == other.meta
+            && self.decision_marks == other.decision_marks
+            && self.depth == other.depth
+    }
+}
+
+impl Eq for Trail {}
 
 impl Trail {
     /// Builds a root-level trail initialized from [`model::Model`].
@@ -401,11 +461,14 @@ impl Trail {
         Self {
             boxes,
             entries: Vec::new(),
+            serials: Vec::new(),
             links: Vec::new(),
             meta_history: Vec::new(),
             meta: vec![ColMeta::default(); n],
             decision_marks: Vec::new(),
             depth: 0,
+            lineage: fresh_lineage(),
+            next_seq: 0,
         }
     }
 
@@ -449,6 +512,22 @@ impl Trail {
     #[must_use]
     pub fn entries(&self) -> &[TrailEntry] {
         &self.entries
+    }
+
+    /// Serial of the entry at `idx`.
+    #[must_use]
+    pub fn serial_at(&self, idx: usize) -> Option<Serial> {
+        self.serials.get(idx).copied()
+    }
+
+    /// Length of the prefix this trail still shares with any history whose last entry was
+    /// `last`, or `None` when `last` was pushed by another trail instance.
+    ///
+    /// Entries that survive from before `last` was pushed carry smaller `seq` values and every
+    /// later push a larger one, so the shared prefix is a binary search (`O(log len)`).
+    #[must_use]
+    pub fn shared_prefix_len(&self, last: Serial) -> Option<usize> {
+        (last.lineage == self.lineage).then(|| self.serials.partition_point(|s| s.seq <= last.seq))
     }
 
     /// Creates a rollback checkpoint at the current depth and trail offset.
@@ -509,6 +588,11 @@ impl Trail {
                 self.meta_history
                     .push((slot, literal.side, prev_depth, prev_reason));
                 self.links.push(prev_head);
+                self.serials.push(Serial {
+                    lineage: self.lineage,
+                    seq: self.next_seq,
+                });
+                self.next_seq = self.next_seq.saturating_add(1);
                 self.entries.push(TrailEntry {
                     column: literal.column,
                     side: literal.side,
@@ -538,6 +622,7 @@ impl Trail {
             }
             let restored = self.meta_history.pop();
             let link = self.links.pop().flatten();
+            let _ = self.serials.pop();
             if let Some(cm) = self.meta.get_mut(slot) {
                 let sm = cm.side_mut(entry.side);
                 if let Some((_, _, old_depth, old_reason)) = restored {

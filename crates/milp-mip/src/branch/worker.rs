@@ -136,8 +136,7 @@ struct ActivePathFrame {
     deltas_len: usize,
     node_id: space_node::NodeId,
     trail_mark: trail::BranchTrailMark,
-    prop_mark: usize,
-    prop_synced_len: usize,
+    prop_mark: propagation::Checkpoint,
     lp_mark: simplex_session::trail::Mark,
     lp_trail_synced_len: usize,
 }
@@ -146,8 +145,7 @@ struct ActivePathFrame {
 struct PathCheckpoint {
     deltas_len: usize,
     trail_mark: trail::BranchTrailMark,
-    prop_mark: usize,
-    prop_synced_len: usize,
+    prop_mark: propagation::Checkpoint,
     lp_mark: simplex_session::trail::Mark,
     lp_trail_synced_len: usize,
 }
@@ -216,7 +214,9 @@ impl ActivePathCache {
         if keep_len == 0 {
             if !self.frames.is_empty() {
                 relax.trail.rollback_to(self.root_trail_mark);
-                relax.propagator.rollback_to_checkpoint(0, 0);
+                relax
+                    .propagator
+                    .rollback_to(propagation::Checkpoint::ORIGIN);
                 relax.lp.undo(self.root_lp_mark)?;
                 self.frames.clear();
             }
@@ -229,9 +229,7 @@ impl ActivePathCache {
             && let Some(lca) = self.frames.get(keep_len.saturating_sub(1)).copied()
         {
             relax.trail.rollback_to(lca.trail_mark);
-            relax
-                .propagator
-                .rollback_to_checkpoint(lca.prop_mark, lca.prop_synced_len);
+            relax.propagator.rollback_to(lca.prop_mark);
             relax.lp.undo(lca.lp_mark)?;
             self.frames.truncate(keep_len);
             self.deltas.truncate(lca.deltas_len);
@@ -248,15 +246,15 @@ impl ActivePathCache {
         match self.frames.last().copied() {
             Some(top) => {
                 relax.trail.rollback_to(top.trail_mark);
-                relax
-                    .propagator
-                    .rollback_to_checkpoint(top.prop_mark, top.prop_synced_len);
+                relax.propagator.rollback_to(top.prop_mark);
                 relax.lp.undo(top.lp_mark)?;
                 self.lp_trail_synced_len = top.lp_trail_synced_len;
             }
             None => {
                 relax.trail.rollback_to(self.root_trail_mark);
-                relax.propagator.rollback_to_checkpoint(0, 0);
+                relax
+                    .propagator
+                    .rollback_to(propagation::Checkpoint::ORIGIN);
                 relax.lp.undo(self.root_lp_mark)?;
                 self.lp_trail_synced_len = 0;
             }
@@ -267,7 +265,9 @@ impl ActivePathCache {
 
     fn on_lp_rebuilt(&mut self, relax: &mut WorkerRelaxation) {
         relax.trail.rollback_to(self.root_trail_mark);
-        relax.propagator.rollback_to_checkpoint(0, 0);
+        relax
+            .propagator
+            .rollback_to(propagation::Checkpoint::ORIGIN);
         self.root_lp_mark = relax.lp.mark();
         self.frames.clear();
         self.deltas.clear();
@@ -311,7 +311,6 @@ impl ActivePathCache {
             node_id: node.id,
             trail_mark: checkpoint.trail_mark,
             prop_mark: checkpoint.prop_mark,
-            prop_synced_len: checkpoint.prop_synced_len,
             lp_mark: checkpoint.lp_mark,
             lp_trail_synced_len: checkpoint.lp_trail_synced_len,
         });
@@ -730,7 +729,6 @@ fn run_node_step_inner(
             deltas_len: node.payload.deltas.len(),
             trail_mark: worker.relaxation.trail.mark(),
             prop_mark: worker.relaxation.propagator.mark(),
-            prop_synced_len: worker.relaxation.propagator.synced_trail_len(),
             lp_mark: worker.relaxation.lp.mark(),
             lp_trail_synced_len: worker.relaxation.trail.kernel().len(),
         });
@@ -973,7 +971,6 @@ fn run_node_step_inner(
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
                                 prop_mark: worker.relaxation.propagator.mark(),
-                                prop_synced_len: worker.relaxation.propagator.synced_trail_len(),
                                 lp_mark: worker.relaxation.lp.mark(),
                                 lp_trail_synced_len: worker.relaxation.trail.kernel().len(),
                             });
@@ -1030,7 +1027,6 @@ fn run_node_step_inner(
                                 deltas_len: node.payload.deltas.len(),
                                 trail_mark: worker.relaxation.trail.mark(),
                                 prop_mark: worker.relaxation.propagator.mark(),
-                                prop_synced_len: worker.relaxation.propagator.synced_trail_len(),
                                 lp_mark: worker.relaxation.lp.mark(),
                                 lp_trail_synced_len: worker.relaxation.trail.kernel().len(),
                             });

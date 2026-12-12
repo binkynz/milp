@@ -1236,7 +1236,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             break;
         }
         let mut cur_trail = base_trail.clone();
-        prop.rollback_to(base_prop_mark, &cur_trail);
+        prop.rollback_to(base_prop_mark);
         tracker.reset_states_from_trail(&cur_trail);
 
         let mut best_partial: Option<PartialSnapshot> = None;
@@ -1470,7 +1470,7 @@ impl PartialSnapshot {
 struct DfsFrame {
     trail_mark: trail::TrailMark,
     undo_mark: (usize, usize, usize),
-    prop_mark: usize,
+    prop_mark: propagation::Checkpoint,
     decision: (usize, i64),
     alt: Option<(usize, i64)>,
 }
@@ -1496,7 +1496,11 @@ fn try_push_branch(
     col_idx: usize,
     val: i64,
     clock: &mut clock::DetClock,
-) -> Option<(trail::TrailMark, (usize, usize, usize), usize)> {
+) -> Option<(
+    trail::TrailMark,
+    (usize, usize, usize),
+    propagation::Checkpoint,
+)> {
     let _ = ctx.km.columns().get(col_idx)?;
     let trail_mark = state.cur_trail.mark();
     let undo_mark = state.tracker.undo_mark();
@@ -1511,7 +1515,7 @@ fn try_push_branch(
     }
 
     state.rollback_trail(trail_mark);
-    state.prop.rollback_to(prop_mark, state.cur_trail);
+    state.prop.rollback_to(prop_mark);
     state
         .tracker
         .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
@@ -1524,10 +1528,10 @@ fn rollback_frame(
     state: &mut DfsState<'_>,
     trail_mark: trail::TrailMark,
     undo_mark: (usize, usize, usize),
-    prop_mark: usize,
+    prop_mark: propagation::Checkpoint,
 ) {
     state.rollback_trail(trail_mark);
-    state.prop.rollback_to(prop_mark, state.cur_trail);
+    state.prop.rollback_to(prop_mark);
     state
         .tracker
         .rollback_to_undo(undo_mark, state.cur_trail.entries().len());
@@ -1616,7 +1620,7 @@ fn dfs_clauses(
                 return true;
             }
             state.rollback_trail(leaf_tmark);
-            state.prop.rollback_to(leaf_pmark, state.cur_trail);
+            state.prop.rollback_to(leaf_pmark);
             state
                 .tracker
                 .rollback_to_undo(leaf_umark, state.cur_trail.entries().len());

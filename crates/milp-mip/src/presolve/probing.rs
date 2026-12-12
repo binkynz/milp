@@ -221,13 +221,6 @@ fn probe_candidate_slice(
             state,
         )?;
 
-        if !matches!(out_0, disjunctive::BranchOutcome::Interrupted)
-            && !matches!(out_1, disjunctive::BranchOutcome::Interrupted)
-        {
-            state
-                .cost
-                .record(clock.spent_sub_ticks().saturating_sub(probe_start));
-        }
         match (out_0, out_1) {
             (disjunctive::BranchOutcome::Interrupted, _)
             | (_, disjunctive::BranchOutcome::Interrupted) => return Ok(()),
@@ -300,6 +293,10 @@ fn probe_candidate_slice(
                 }
             }
         }
+        // A finished candidate, harvest and refresh included, is the unit `fits` projects.
+        state
+            .cost
+            .record(clock.spent_sub_ticks().saturating_sub(probe_start));
     }
 
     Ok(())
@@ -1685,6 +1682,101 @@ mod tests {
             ws.counts.columns_probed, n_bins,
             "expected all {n_bins} binary columns to be probed without 512-column cliff"
         );
+    }
+
+    /// Common-bound VUB pairs on `n_bins` switches; every probe costs about the same.
+    fn common_bound_model(n_bins: usize) -> problem::Problem {
+        let mut b = problem::builder::Builder::new();
+        let tag = problem::constraint::Tag::new(0);
+        let mut obj = Vec::with_capacity(n_bins);
+        for _ in 0..n_bins {
+            let y = b.add_binary().expect("y");
+            let x = b.add_continuous(0, 10).expect("x");
+            b.add_linear(
+                [(x, 1_i64), (y, -10_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub0");
+            b.add_linear(
+                [(x, 1_i64), (y, 10_i64)],
+                problem::scalar::LinearRange::le(10_i64),
+                problem::constraint::Origin::Model(tag),
+            )
+            .expect("vub1");
+            obj.push((x, 1_i64));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("lvl");
+        b.build().expect("prob")
+    }
+
+    /// Probes every candidate of `prob` inside a frame of `frame_sub` sub-ticks; returns the
+    /// columns probed, the work spent and whether the frame expired.
+    fn probe_slice_in_frame(prob: &problem::Problem, frame_sub: u64) -> (usize, u64, bool) {
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let mut ws =
+            crate::presolve::working::Working::from_problem(prob, None, &mut clk).expect("ws");
+        let mut imp = crate::kernel::structure::ImplicationTable::new();
+        let mut engine = super::disjunctive::SparseBranchEngine::new(&ws, &mut clk);
+        let (inds, rest) = super::rank_binary_probe_candidates_metered(&ws, None, Some(&mut clk));
+        let candidates: Vec<u32> = inds.into_iter().chain(rest).collect();
+        let mut state = super::ProbeLoopState {
+            cond_cover_base: 4_194_304,
+            cond_cover_rem: 4_194_304,
+            cond_cover_fruitless_streak: 0,
+            progress: false,
+            cost: super::cover::ProbeCost::default(),
+        };
+        let opts = super::ProbeLoopOpts {
+            acceptance: space::Acceptance::Every,
+            root_val: crate::kernel::structure::global_validity(),
+            cancel: None,
+        };
+        let mut frame = clk.push_frame_sub_ticks(frame_sub);
+        let start = frame.elapsed_sub_ticks();
+        super::probe_candidate_slice(
+            &mut ws,
+            &mut engine,
+            &mut imp,
+            &candidates,
+            opts,
+            &mut state,
+            frame.clock_mut(),
+        )
+        .expect("probing slice ok");
+        let spent = frame.elapsed_sub_ticks().saturating_sub(start);
+        (ws.counts.columns_probed, spent, frame.is_expired())
+    }
+
+    /// Under a frame that fits a quarter of the probes, the measured probe cost stops the slice
+    /// before a probe that cannot finish: some but not all binaries are probed, the frame never
+    /// expires mid-probe, and no further probe would have fit, across a size ladder.
+    #[test]
+    fn probe_cost_stops_the_slice_short_of_the_binaries_under_a_tight_frame() {
+        for n_bins in [64_usize, 256, 1_024] {
+            let prob = common_bound_model(n_bins);
+            let (all, full_spent, _) = probe_slice_in_frame(&prob, u64::MAX / 4);
+            assert!(all >= 16, "n={n_bins}: probed {all} unconstrained");
+            let per_probe = full_spent / u64::try_from(all).expect("n");
+            // A quarter of the probes plus half of one: the last half cannot fit a probe.
+            let cap = full_spent / 4 + per_probe / 2;
+            let (probed, spent, expired) = probe_slice_in_frame(&prob, cap);
+            assert!(
+                probed > 0 && probed < all,
+                "n={n_bins}: probed {probed} of {all}"
+            );
+            assert!(!expired, "n={n_bins}: a probe overran the frame");
+            assert!(
+                spent.saturating_add(per_probe) > cap,
+                "n={n_bins}: stopped at {spent} with a probe still fitting {cap}"
+            );
+        }
     }
 
     #[test]

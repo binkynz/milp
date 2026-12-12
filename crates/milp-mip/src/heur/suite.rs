@@ -1082,19 +1082,31 @@ impl HeurSuite {
         } else {
             0
         };
+        // An attempt is granted its share of the completion plus its own priced overhead.
+        let attempt_cap = |completion: &ledger::CompletionAccount,
+                           warm: Option<&verify::CompletionBasis>,
+                           invested: u64| {
+            completion
+                .grant_sub_ticks(comp_seed, invested)
+                .saturating_add(verify::completion_overhead_sub_ticks(
+                    req.model,
+                    live_lp.as_deref(),
+                    warm,
+                    clock.weights(),
+                ))
+        };
         let attempt_comp_cap = if model_has_cont {
-            self.completion.grant_sub_ticks(comp_seed, 0)
+            attempt_cap(&self.completion, None, 0)
         } else {
             0
         };
         // A parked attempt is owed its own grant on top of the fresh attempts.
         let resume_extra = self
             .completion
-            .resumable_investment(live_lp.is_some())
+            .resumable(live_lp.is_some())
             .filter(|_| model_has_cont)
-            .map_or(0, |inv| {
-                self.completion
-                    .grant_sub_ticks(comp_seed, inv)
+            .map_or(0, |p| {
+                attempt_cap(&self.completion, Some(&p.basis), p.invested_sub_ticks)
                     .saturating_sub(attempt_comp_cap)
             });
         let stage_comp_cap = attempt_comp_cap
@@ -1291,10 +1303,7 @@ impl HeurSuite {
 
             // Decoupled sibling ClockFrame for mixed-integer continuous LP completion; an
             // attempt interrupted on its budget resumes first from the basis it reached.
-            let has_resume = self
-                .completion
-                .resumable_investment(live_lp.is_some())
-                .is_some();
+            let has_resume = self.completion.resumable(live_lp.is_some()).is_some();
             if cand.is_none()
                 && (!skeletons.is_empty() || has_resume)
                 && !clock.is_frame_expired()
@@ -1332,12 +1341,24 @@ impl HeurSuite {
                     .max(attempt_comp_cap.min(rem_comp))
                     .min(headroom);
                 if comp_cap > 0 {
+                    let weights = clock.weights();
                     let comp_mark = HeurClockMark::start(clock);
                     let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
                     let mut best_comp: Option<heur::PrimalCandidate> = None;
                     let had_incumbent = has_incumbent || !discovered.is_empty();
                     for (skel, warm, invested) in attempts {
-                        if comp_frame.is_expired() || clock::CancelToken::any_cancelled(req.cancel)
+                        let overhead = verify::completion_overhead_sub_ticks(
+                            req.model,
+                            live_lp.as_deref(),
+                            warm.as_ref(),
+                            weights,
+                        );
+                        // An attempt whose fixed overhead does not fit makes no progress.
+                        if comp_frame.is_expired()
+                            || comp_frame
+                                .budget_remaining_sub_ticks()
+                                .is_some_and(|rem| rem <= overhead)
+                            || clock::CancelToken::any_cancelled(req.cancel)
                         {
                             if let Some(basis) = warm {
                                 self.completion.park(ledger::PendingCompletion {
@@ -1349,7 +1370,10 @@ impl HeurSuite {
                             break;
                         }
                         let attempt_t0 = comp_frame.elapsed_sub_ticks();
-                        let grant = self.completion.grant_sub_ticks(comp_seed, invested);
+                        let grant = self
+                            .completion
+                            .grant_sub_ticks(comp_seed, invested)
+                            .saturating_add(overhead);
                         let attempt = verify::complete_pending_skeleton(
                             req.model,
                             &skel,
@@ -1989,6 +2013,7 @@ pub(crate) fn split_mixed_integer_frame_budget(
 mod tests {
     use milp_core::{clock, problem, space};
 
+    use crate::heur::{ledger, verify};
     use crate::kernel::{lp_cost, metrics, model};
     use crate::{heur, policy};
 
@@ -2973,6 +2998,66 @@ mod tests {
         model::Model::from_problem(&prob).expect("km")
     }
 
+    /// Capacitated fixed-charge transport on `n` facilities and `n` customers: a rounding of the
+    /// facilities changes their capacities, which re-routes the flows.
+    fn transport_model(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let demand = 4_i64;
+        let cap = 2 * demand;
+        let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let flows: Vec<Vec<_>> = (0..n)
+            .map(|_| {
+                (0..n)
+                    .map(|_| b.add_continuous(0_i64, demand).expect("f"))
+                    .collect()
+            })
+            .collect();
+        let tag = |t: usize| {
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                u32::try_from(t).expect("tag"),
+            ))
+        };
+        for (i, (&x, row)) in xs.iter().zip(&flows).enumerate() {
+            b.add_linear(
+                row.iter().map(|&f| (f, 1_i64)).chain([(x, -cap)]),
+                problem::scalar::LinearRange::le(0_i64),
+                tag(i),
+            )
+            .expect("cap");
+        }
+        // Unmet demand is penalized, so every rounding of the facilities is feasible.
+        let unmet: Vec<_> = (0..n)
+            .map(|_| b.add_continuous(0_i64, demand).expect("u"))
+            .collect();
+        for (j, &u) in unmet.iter().enumerate() {
+            b.add_linear(
+                flows
+                    .iter()
+                    .filter_map(|row| row.get(j).map(|&f| (f, 1_i64)))
+                    .chain([(u, 1_i64)]),
+                problem::scalar::LinearRange::ge(demand),
+                tag(n + j),
+            )
+            .expect("demand");
+        }
+        let cost = |i: usize, j: usize| 1 + i64::try_from((i * 7 + j * 3) % 11).expect("c");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            xs.iter()
+                .enumerate()
+                .map(|(i, &x)| (x, 10 * i64::try_from(i % 5).expect("f")))
+                .chain(flows.iter().enumerate().flat_map(|(i, row)| {
+                    row.iter().enumerate().map(move |(j, &f)| (f, cost(i, j)))
+                }))
+                .chain(unmet.iter().map(|&u| (u, 100_i64))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        model::Model::from_problem(&prob).expect("km")
+    }
+
     /// Root LP of `km` solved on a live session, with its primal and measured cost.
     fn solved_live_lp(
         km: &model::Model,
@@ -3043,73 +3128,119 @@ mod tests {
             assert!(!cands.is_empty(), "n={n}: rounded point not completed");
             // The completion ran on the live LP and handed it back unchanged.
             assert_eq!(live_lp.primal_iterate(), Some(primal), "n={n}");
-            assert!(
-                !suite.completion.resumable_investment(true).is_some(),
-                "n={n}"
-            );
+            assert!(!suite.completion.resumable(true).is_some(), "n={n}");
         }
+    }
+
+    /// Work one fixed-integer re-solve may spend before its first budget check: the start
+    /// refactorization of a loaded basis and one pivot.
+    fn simplex_check_quantum_sub(
+        live_lp: &mut crate::lp_bridge::session::LpSession,
+        lp_pol: policy::LpBridgePolicy,
+        clk: &mut clock::DetClock,
+    ) -> u64 {
+        let hold = live_lp.hold();
+        let basis = live_lp.capture_basis(policy::Switch::On);
+        live_lp.load_basis(&basis).expect("load");
+        live_lp.settle_owed(clk);
+        let req = crate::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+            .with_budget(lp_pol.max_node_pivots, policy::DetBudget::from_sub_ticks(1))
+            .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+        let t0 = clk.spent_sub_ticks();
+        let _ = live_lp.solve(req, None, clk).expect("solve");
+        let start = clk.spent_sub_ticks().saturating_sub(t0);
+        live_lp.resume(&hold).expect("resume");
+        live_lp.settle_owed(clk);
+        start.saturating_add(
+            clk.weights()
+                .charge_for(clock::CounterFamily::Engine, clock::SIMPLEX_PIVOT_OPS),
+        )
     }
 
     #[test]
     fn starved_completion_resumes_from_its_investment_until_it_settles() {
         let lp_pol = policy::LpBridgePolicy::default();
-        for n in [16_usize, 64] {
-            let km = facility_model(n);
+        for n in [8_usize, 16, 32] {
+            let km = transport_model(n);
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let weights = clk.weights();
             let (mut live_lp, primal, full) = solved_live_lp(&km, lp_pol, &mut clk);
-            // Measure one uncapped completion, then seed a quarter of it.
+            let quantum = simplex_check_quantum_sub(&mut live_lp, lp_pol, &mut clk);
+            // Measure one uncapped completion, then seed the smallest measured LP cost.
             let mut probe = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
-            let rel_probe = space::Relaxed::new(primal.clone());
-            let found_probe = root_rounding_on_live_lp(
-                &mut probe,
-                &km,
-                &rel_probe,
-                &full,
-                &mut live_lp,
-                &mut clk,
-            );
+            let rel = space::Relaxed::new(primal.clone());
+            let found_probe =
+                root_rounding_on_live_lp(&mut probe, &km, &rel, &full, &mut live_lp, &mut clk);
             assert!(!found_probe.is_empty(), "n={n}");
             let uncapped = probe.completion.grant_sub_ticks(1, 0);
             let mut m = metrics::Metrics::default();
-            m.merge_lp_cost(lp_cost::LpCostRecord::measured(
-                (uncapped / 4).max(1),
-                km.total_nnz(),
-            ));
+            m.merge_lp_cost(lp_cost::LpCostRecord::measured(1, km.total_nnz()));
+            let seed = super::sibling_completion_cap_sub(&km, &m, None);
             let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
-            let rel = space::Relaxed::new(primal.clone());
-            let first = root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
-            assert!(first.is_empty(), "n={n}");
-            assert!(
-                suite.completion.resumable_investment(true).is_some(),
-                "n={n}: interrupted attempt dropped"
-            );
-            let grant = suite.completion_attempt_cap_sub(&km, &m);
+            // Each call runs one attempt: (grant, spent, end).
+            let mut attempts: Vec<(u64, u64, ledger::AttemptEnd)> = Vec::new();
             let mut found = false;
-            let mut resumes = 0_u32;
-            for _ in 0..8 {
-                resumes += 1;
+            for _ in 0..24 {
+                let (warm, invested) = suite
+                    .completion
+                    .resumable(true)
+                    .map_or((None, 0), |p| (Some(p.basis.clone()), p.invested_sub_ticks));
+                let overhead = verify::completion_overhead_sub_ticks(
+                    &km,
+                    Some(&live_lp),
+                    warm.as_ref(),
+                    weights,
+                );
+                let grant = suite
+                    .completion
+                    .grant_sub_ticks(seed, invested)
+                    .saturating_add(overhead);
                 let cands =
                     root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
                 assert_eq!(live_lp.primal_iterate(), Some(primal.clone()), "n={n}");
-                if !cands.is_empty() {
+                if cands.is_empty() {
+                    let after = suite.completion.resumable(true).expect("parked");
+                    let spent = after.invested_sub_ticks.saturating_sub(invested);
+                    attempts.push((grant, spent, ledger::AttemptEnd::Expired));
+                } else {
+                    let total = suite.completion.grant_sub_ticks(1, 0);
+                    attempts.push((
+                        grant,
+                        total.saturating_sub(invested),
+                        ledger::AttemptEnd::Settled,
+                    ));
                     found = true;
                     break;
                 }
-                // Expiries carry no measurement, so the fresh-attempt grant stays the seed.
-                assert_eq!(suite.completion_attempt_cap_sub(&km, &m), grant, "n={n}");
             }
             assert!(found, "n={n}: resumed completion never settled");
+            assert!(suite.completion.resumable(true).is_none(), "n={n}");
             assert!(
-                !suite.completion.resumable_investment(true).is_some(),
-                "n={n}"
+                attempts.len() >= 2,
+                "n={n}: the seed did not starve the first attempt"
             );
-            // Each grant at least doubles the investment, so the resumes needed are logarithmic
-            // in the uncapped cost over the seed grant.
-            let doublings = (uncapped / grant.max(1)).max(1).ilog2();
+            for &(grant, spent, end) in &attempts {
+                if end == ledger::AttemptEnd::Expired {
+                    assert!(
+                        spent <= grant.saturating_add(quantum),
+                        "n={n}: expired attempt spent {spent} over grant {grant} + {quantum}"
+                    );
+                }
+            }
+            let count = u64::try_from(attempts.len()).expect("count");
+            let settled_total = suite.completion.grant_sub_ticks(1, 0);
             assert!(
-                resumes <= doublings.saturating_add(1),
-                "n={n}: {resumes} resumes for {uncapped} over {grant}"
+                settled_total <= uncapped.saturating_mul(2).saturating_add(count * quantum),
+                "n={n}: settled {settled_total} vs uncapped {uncapped}, {count} attempts"
+            );
+            // Each grant at least doubles the investment, so the attempts are logarithmic in the
+            // uncapped cost over the first grant.
+            let first = attempts.first().map_or(1, |a| a.0.max(1));
+            let doublings = (uncapped / first).max(1).ilog2();
+            assert!(
+                count <= u64::from(doublings) + 2,
+                "n={n}: {count} attempts for {uncapped} over {first}"
             );
         }
     }

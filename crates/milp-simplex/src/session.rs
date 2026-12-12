@@ -969,12 +969,24 @@ mod checkpoint {
             Ok(())
         }
 
+        /// Entries a [`Self::hold`] of the current state copies.
+        pub fn hold_footprint(&self) -> u64 {
+            self.state.footprint().saturating_add(self.dual.footprint())
+        }
+
+        /// Entries a [`Self::resume`] to a hold of the current state copies.
+        pub fn resume_footprint(&self) -> u64 {
+            self.state
+                .resumed_footprint(&self.state)
+                .saturating_add(self.dual.footprint())
+        }
+
         /// Saves the current basis, factorization, pricing weights, and state into the engine's single
         /// hot-start slot, invalidating any earlier [`hold::Hold`].
         ///
         /// The entries the save copies are charged to the next solve.
         pub fn hold(&mut self) -> hold::Hold {
-            let copied = self.state.footprint().saturating_add(self.dual.footprint());
+            let copied = self.hold_footprint();
             let hold = self
                 .history
                 .hot

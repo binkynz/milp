@@ -120,7 +120,7 @@ struct PropFrame {
     side: domain::Side,
     val: i64,
     trail_mark: trail::TrailMark,
-    prop_mark: usize,
+    prop_mark: propagation::Checkpoint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,7 +448,7 @@ pub(crate) fn run_lock_fixing_in_suite(
             }
         }
 
-        prop.rollback_to(base_prop_mark, &base_trail);
+        prop.rollback_to(base_prop_mark);
         // Undoing the previous order is stage work, not this order's propagation.
         prop.record_pending_work(clock);
         let mut cur_trail = base_trail.clone();
@@ -603,12 +603,12 @@ pub(crate) fn run_lock_fixing_in_suite(
                     }
                     PushOutcome::BudgetExpired => {
                         cur_trail.rollback_to(trail_mark);
-                        prop.rollback_to(prop_mark, &cur_trail);
+                        prop.rollback_to(prop_mark);
                         break;
                     }
                     PushOutcome::Conflict => {
                         cur_trail.rollback_to(trail_mark);
-                        prop.rollback_to(prop_mark, &cur_trail);
+                        prop.rollback_to(prop_mark);
 
                         let cur_flipped = can_complement
                             && complement_literal(spec.id, side, val).is_some_and(|comp_lit| {
@@ -637,13 +637,13 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     }
                                     PushOutcome::BudgetExpired => {
                                         cur_trail.rollback_to(f_tmark);
-                                        prop.rollback_to(f_pmark, &cur_trail);
+                                        prop.rollback_to(f_pmark);
                                         prop_active = false;
                                         false
                                     }
                                     PushOutcome::Conflict => {
                                         cur_trail.rollback_to(f_tmark);
-                                        prop.rollback_to(f_pmark, &cur_trail);
+                                        prop.rollback_to(f_pmark);
                                         false
                                     }
                                 }
@@ -668,7 +668,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                                 o_clk.record(clock::CounterFamily::Scan, ncols_ops);
                             }
                             cur_trail.rollback_to(prev.trail_mark);
-                            prop.rollback_to(prev.prop_mark, &cur_trail);
+                            prop.rollback_to(prev.prop_mark);
                             cur_fixed = prev.fixed_before;
                             backtracks = backtracks.saturating_add(1);
                             if o_clk.is_frame_expired() || clock::CancelToken::any_cancelled(cancel)
@@ -706,13 +706,13 @@ pub(crate) fn run_lock_fixing_in_suite(
                                     }
                                     PushOutcome::BudgetExpired => {
                                         cur_trail.rollback_to(u_tmark);
-                                        prop.rollback_to(u_pmark, &cur_trail);
+                                        prop.rollback_to(u_pmark);
                                         prop_active = false;
                                         break;
                                     }
                                     PushOutcome::Conflict => {
                                         cur_trail.rollback_to(u_tmark);
-                                        prop.rollback_to(u_pmark, &cur_trail);
+                                        prop.rollback_to(u_pmark);
                                     }
                                 }
                             }

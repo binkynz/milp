@@ -1026,9 +1026,9 @@ pub enum IntegralNodeDisposition {
 /// values, so its exact vertex is reconstructed and verified ([`completion::certify_lp_vertex`])
 /// without building or solving another LP. Only when that exact certification fails (the
 /// floating-point vertex was a hair off integral, or did not verify) are the integer columns
-/// fixed on the working LP and the LP re-solved warm from the node basis
-/// ([`completion::complete_on_working_lp`]); an interrupted re-solve pauses the node with its
-/// reached basis so the next visit resumes it. All of this work is charged to `clock`.
+/// fixed on the working LP and the LP re-solved warm from the node basis; an interrupted
+/// re-solve pauses the node with its reached basis so the next visit resumes it. All of this
+/// work is charged to `clock`.
 pub fn evaluate_integral_node(
     req: IntegralNodeRequest<'_>,
     primals: &[f64],
@@ -1186,7 +1186,8 @@ fn node_lp_candidate(
     let done = completion::complete_on_working_lp(
         lp,
         km,
-        (&fixed, node_work),
+        &fixed,
+        node_work,
         req.node.payload.completion_basis.as_ref(),
         req.cancel,
         clock,

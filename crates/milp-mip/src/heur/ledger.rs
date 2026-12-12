@@ -565,7 +565,8 @@ pub(crate) struct PendingCompletion {
 ///
 /// An expired attempt parks its basis, so a resumed skeleton keeps its investment; granting at
 /// least that investment doubles the total per attempt, bounding the attempts on an unmeasured
-/// completion by `log2(cost / seed)` and the per-attempt restart overhead by a constant share.
+/// completion by `log2(cost / seed)`. Callers add each attempt's priced fixed overhead (scans,
+/// hold, basis load, restore) on top, so restarts never eat the grant.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompletionAccount {
     expected_sub_ticks: u64,
@@ -606,13 +607,12 @@ impl CompletionAccount {
         self.pending.take()
     }
 
-    /// Work the parked attempt has invested when it can resume here: a reduced-LP basis
-    /// resumes anywhere, a working-LP basis only with a live LP.
-    pub(crate) fn resumable_investment(&self, has_live_lp: bool) -> Option<u64> {
+    /// The parked attempt when it can resume here: a reduced-LP basis resumes anywhere, a
+    /// working-LP basis only with a live LP.
+    pub(crate) fn resumable(&self, has_live_lp: bool) -> Option<&PendingCompletion> {
         self.pending
             .as_ref()
             .filter(|p| has_live_lp || matches!(p.basis, heur::verify::CompletionBasis::Cold(_)))
-            .map(|p| p.invested_sub_ticks)
     }
 
     /// Adopts `other`'s measurement and, when this account has none parked, its parked attempt.

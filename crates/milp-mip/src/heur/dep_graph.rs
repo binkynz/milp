@@ -472,7 +472,7 @@ pub(crate) fn run_dep_graph_in_suite(
         if restart > 0 {
             let undone = cur_trail.len().saturating_sub(root_len);
             cur_trail.rollback_to(root_mark);
-            prop.rollback_to(root_prop_mark, &cur_trail);
+            prop.rollback_to(root_prop_mark);
             prop.record_pending_work(clock);
             clock.record(
                 clock::CounterFamily::Scan,
@@ -594,12 +594,12 @@ pub(crate) fn run_dep_graph_in_suite(
                         }
                         propagation::PropagateOutcome::Conflict { .. } => {
                             cur_trail.rollback_to(mark);
-                            prop.rollback_to(prop_mark, &cur_trail);
+                            prop.rollback_to(prop_mark);
                             prop.record_pending_work(clock);
                         }
                         propagation::PropagateOutcome::BudgetExpired { .. } => {
                             cur_trail.rollback_to(mark);
-                            prop.rollback_to(prop_mark, &cur_trail);
+                            prop.rollback_to(prop_mark);
                             prop.record_pending_work(clock);
                             failed = true;
                             break;

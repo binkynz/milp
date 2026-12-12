@@ -1081,6 +1081,36 @@ pub(crate) struct SkeletonCompletionCtx<'a> {
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
+/// Work a [`complete_pending_skeleton`] attempt spends outside its re-solve, priced before it
+/// starts: the fixing scans, and on `live_lp` the hold, a warm basis load and the restore.
+pub(crate) fn completion_overhead_sub_ticks(
+    km: &model::Model,
+    live_lp: Option<&session::LpSession>,
+    warm: Option<&CompletionBasis>,
+    weights: clock::FamilyWeights,
+) -> u64 {
+    let ints = km.num_integer_cols();
+    let scans = km
+        .num_cols()
+        .saturating_add(ints)
+        .saturating_add(ints.saturating_mul(2));
+    let scan_sub = weights.charge_for(
+        clock::CounterFamily::Scan,
+        u64::try_from(scans).unwrap_or(u64::MAX),
+    );
+    let lp_sub = match (live_lp, warm) {
+        (Some(_), Some(CompletionBasis::Cold(_))) | (None, _) => 0,
+        (Some(lp), None) => lp
+            .hold_charge_sub_ticks(weights)
+            .saturating_add(lp.restore_charge_sub_ticks(weights)),
+        (Some(lp), Some(CompletionBasis::Working(_))) => lp
+            .hold_charge_sub_ticks(weights)
+            .saturating_mul(2)
+            .saturating_add(lp.restore_charge_sub_ticks(weights)),
+    };
+    scan_sub.saturating_add(lp_sub)
+}
+
 /// Completes the continuous columns of a deferred integer skeleton.
 ///
 /// With a live LP the integers are fixed on its trail and re-solved warm
@@ -1112,6 +1142,10 @@ pub(crate) fn complete_pending_skeleton(
         .map(settled);
     }
 
+    // The attempt frame holds the fixing scan too, so the grant bounds the whole attempt.
+    let eff_work = ctx.work_cap;
+    let cancel_flag = ctx.cancel.map(clock::CancelToken::as_atomic);
+    let mut attempt = clock.push_frame(eff_work);
     let mut fixed = Vec::new();
     for (slot_idx, spec) in km.columns().iter().enumerate() {
         if spec.integrality == problem::column::Integrality::Integer
@@ -1122,14 +1156,10 @@ pub(crate) fn complete_pending_skeleton(
     }
 
     // One op per column inspected plus one per fixing pushed.
-    clock.record(
+    attempt.clock_mut().record(
         clock::CounterFamily::Scan,
         u64::try_from(km.num_cols().saturating_add(fixed.len()).max(1)).unwrap_or(u64::MAX),
     );
-
-    let eff_work = ctx.work_cap;
-    let cancel_flag = ctx.cancel.map(clock::CancelToken::as_atomic);
-    let mut attempt = clock.push_frame(eff_work);
     let mut resume_basis = None;
     let (working_warm, cold_warm) = match ctx.warm {
         Some(CompletionBasis::Working(state)) => (Some(state), None),
@@ -1143,9 +1173,11 @@ pub(crate) fn complete_pending_skeleton(
             let done = completion::complete_on_working_lp(
                 lp,
                 km,
-                (
-                    &fixed,
-                    policy::DetBudget::from_sub_ticks(eff_work.sub_ticks()),
+                &fixed,
+                policy::DetBudget::from_sub_ticks(
+                    attempt
+                        .budget_remaining_sub_ticks()
+                        .unwrap_or(eff_work.sub_ticks()),
                 ),
                 working_warm,
                 cancel_flag,
@@ -1176,7 +1208,10 @@ pub(crate) fn complete_pending_skeleton(
                 .with_objective(skeleton.active_slot);
             let done = completion::solve_exact_completion_resumable(
                 &req,
-                (rem_work, default_pivots),
+                completion::CompletionBudget {
+                    work_cap: rem_work,
+                    pivot_cap: default_pivots,
+                },
                 cold_warm,
                 cancel_flag,
                 attempt.clock_mut(),

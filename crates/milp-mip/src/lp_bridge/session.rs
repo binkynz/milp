@@ -515,6 +515,26 @@ impl LpSession {
         LpHold(self.simplex.hold())
     }
 
+    /// Work that restoring a hold taken now and capturing the reached basis record: the resume's
+    /// copies and the capture's statuses, weights and cut references.
+    pub(crate) fn restore_charge_sub_ticks(&self, weights: clock::FamilyWeights) -> u64 {
+        let rows = u64::from(self.simplex.model().rows());
+        let captured = u64::from(self.simplex.model().columns())
+            .saturating_add(rows.saturating_mul(2))
+            .saturating_add(u64::try_from(self.dynamic_cuts.len()).unwrap_or(u64::MAX));
+        weights
+            .charge_for(
+                clock::CounterFamily::Engine,
+                self.simplex.resume_footprint(),
+            )
+            .saturating_add(weights.charge_for(clock::CounterFamily::Scan, captured))
+    }
+
+    /// Work a hold of the current state records, which also bounds a basis load's copies.
+    pub(crate) fn hold_charge_sub_ticks(&self, weights: clock::FamilyWeights) -> u64 {
+        weights.charge_for(clock::CounterFamily::Engine, self.simplex.hold_footprint())
+    }
+
     /// Records on `clock` the hold, resume and capture copies owed to the next [`Self::solve`].
     pub(crate) fn settle_owed(&mut self, clock: &mut clock::DetClock) {
         let captured = std::mem::take(&mut self.unrecorded_captures);

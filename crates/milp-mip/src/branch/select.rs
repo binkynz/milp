@@ -933,10 +933,19 @@ fn compute_sb_budget_with_context(
             / u64::try_from(rel_denom).unwrap_or(1),
     );
     let target_sb_sub = (effective_lp_sub / 4).max(1);
-    let share_ppm = if sb_sub <= target_sb_sub {
+    // Below the root, the other workers' in-flight probes (each within the base cap) count
+    // toward the share, so concurrent SB throttles on the same continuous scale.
+    let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);
+    let in_flight_sub = if input.depth >= WORKER_HEADROOM_MIN_DEPTH {
+        DEFAULT_SB_WORK_CAP_SUB_TICKS.saturating_mul(workers.saturating_sub(1))
+    } else {
+        0
+    };
+    let projected_sb_sub = sb_sub.saturating_add(in_flight_sub);
+    let share_ppm = if projected_sb_sub <= target_sb_sub {
         PPM_SCALE
     } else {
-        (target_sb_sub.saturating_mul(PPM_SCALE) / sb_sub).clamp(MIN_SHARE_PPM, PPM_SCALE)
+        (target_sb_sub.saturating_mul(PPM_SCALE) / projected_sb_sub).clamp(MIN_SHARE_PPM, PPM_SCALE)
     };
     let combined_scale_ppm =
         ((u128::from(depth_ppm) * u128::from(rel_scale_ppm) * u128::from(share_ppm))
@@ -951,18 +960,12 @@ fn compute_sb_budget_with_context(
             .unwrap_or(base_work)
             .clamp(min_work, base_work);
     let streak_shift = ctx.zero_gain_streak.min(8);
-    let mut work_cap = if input.policy.sb_backoff.enabled.is_on() && streak_shift > 0 {
+    let work_cap = if input.policy.sb_backoff.enabled.is_on() && streak_shift > 0 {
         let backoff_work = (base_work >> streak_shift).clamp(min_work, base_work);
         scaled_work.min(backoff_work)
     } else {
         scaled_work
     };
-    let workers = u64::try_from(ctx.active_workers.max(1)).unwrap_or(1);
-    if workers > 1 && input.depth >= WORKER_HEADROOM_MIN_DEPTH {
-        let max_sb_sub = effective_lp_sub / 3;
-        let per_worker_headroom = max_sb_sub.saturating_sub(sb_sub) / workers;
-        work_cap = work_cap.min(per_worker_headroom.max(min_work));
-    }
 
     let lookahead_cap = usize::try_from(input.policy.probe.lookahead_cap.get()).unwrap_or(8);
     let eff_lookahead = scale_nonzero(lookahead_cap, combined_u64).min(lookahead_cap);
@@ -2300,5 +2303,72 @@ mod tests {
         );
         assert!(multi_worker.work_cap < wide_denom.work_cap);
         assert!(multi_worker.work_cap >= select::MIN_SB_WORK_CAP_SUB_TICKS);
+    }
+
+    #[test]
+    fn multi_worker_sb_scales_continuously_across_the_share_and_worker_ladder() {
+        let pol = policy::BranchPolicy::default();
+        let cand = branch::BranchCandidate {
+            col: column::Id::new(0),
+            lp_value: 0.5,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        };
+        let cands = [cand];
+        let budget = |node_lp_wu: u64, sb_per_mille: u64, workers: usize| {
+            let mut m = crate::kernel::metrics::Metrics::new();
+            m.record_phase(
+                crate::kernel::metrics::Phase::NodeLp,
+                clock::DetClock::work_units_to_sub_ticks(node_lp_wu),
+            );
+            m.record_phase(
+                crate::kernel::metrics::Phase::StrongBranching,
+                clock::DetClock::work_units_to_sub_ticks(node_lp_wu * sb_per_mille / 1_000),
+            );
+            let input = branch::BranchInput {
+                node_id: space_node::NodeId::new(0, 0),
+                depth: 4,
+                policy: &pol,
+                candidates: &cands,
+                metrics: &m,
+            };
+            select::compute_sb_budget_with_context(
+                &input,
+                select::SbBudgetContext {
+                    resolve_pass: 0,
+                    was_in_cooldown: false,
+                    total_eligible: 4,
+                    unreliable_count: 4,
+                    total_integer_cols: 4,
+                    zero_gain_streak: 0,
+                    active_workers: workers,
+                },
+            )
+        };
+        for node_lp_wu in [64_000_u64, 256_000, 1_024_000] {
+            for workers in [1_usize, 2, 4, 8] {
+                let mut prev: Option<u64> = None;
+                for sb_per_mille in [0_u64, 200, 250, 300, 333, 334, 400, 1_000] {
+                    let b = budget(node_lp_wu, sb_per_mille, workers);
+                    assert!(b.allow_sb, "lp={node_lp_wu} w={workers} sb={sb_per_mille}");
+                    if let Some(p) = prev {
+                        // Non-increasing in the share, and no step across the former 1/3 cliff
+                        // beyond what the share itself moves (334/333 < 1.01).
+                        assert!(b.work_cap <= p);
+                        if sb_per_mille == 334 {
+                            assert!(b.work_cap.saturating_mul(101) >= p.saturating_mul(100));
+                        }
+                    }
+                    if workers > 1 {
+                        assert!(
+                            b.work_cap <= budget(node_lp_wu, sb_per_mille, workers / 2).work_cap
+                        );
+                    }
+                    prev = Some(b.work_cap);
+                }
+            }
+        }
     }
 }

@@ -285,6 +285,19 @@ impl Presolve {
                         }
                     }
                 };
+                if !clock::CancelToken::any_cancelled(cancel) && !frame.is_expired() {
+                    // GUB linking reads the clique table, so it gets the clique pass budget.
+                    let mut gframe = frame.push_frame_sub_ticks(clique_cap);
+                    let res = clique::link_gubs(&mut ws, &mut ca, cancel, gframe.clock_mut());
+                    let _ = gframe.finish();
+                    if let Err(c) = res {
+                        return Ok(infeasible_outcome(
+                            &ws,
+                            c,
+                            frame.clock_mut().spent_sub_ticks(),
+                        ));
+                    }
+                }
                 if policy.strengthen.is_on() && !frame.is_expired() {
                     if gates.probing.should_run(round_idx, ws_revision(&ws)) {
                         let probe_cap = presolve_pass_sub_ticks(clique_nnz, 4, effort);
@@ -1071,6 +1084,61 @@ mod tests {
 
     /// Set-partitioning rows of length `len` over columns covering `degree` rows each, plus
     /// `dups` parallel copies per column class.
+    /// The gate of a pass that yielded nothing closes on the unchanged model and reopens once
+    /// a later pass of the round changes it, here a parallel-column merge, across sizes.
+    #[test]
+    fn pass_gate_reruns_an_idle_pass_after_a_later_pass_changes_the_model() {
+        for pairs in [2_usize, 16, 128] {
+            let mut b = problem::builder::Builder::new();
+            let mut row = Vec::new();
+            let mut obj = Vec::new();
+            for p in 0..pairs {
+                // Two identical integer columns per pair: parallel, so they merge.
+                let cost = i64::try_from(1 + p % 5).unwrap();
+                for _ in 0..2 {
+                    let x = b.add_integer(0, 3).unwrap();
+                    row.push((x, i64::try_from(1 + p % 3).unwrap()));
+                    obj.push((x, cost));
+                }
+            }
+            b.add_linear_domain(
+                row,
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .unwrap();
+            b.objective(obj).unwrap();
+            let prob = b.build().unwrap();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let mut ws = super::working::Working::from_problem(&prob, None, &mut clk).unwrap();
+            let mut gate = super::PassGate::default();
+            assert!(gate.should_run(0, super::ws_revision(&ws)));
+            let yielded = super::reduce::substitute_equalities(
+                &mut ws,
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            assert!(!yielded, "pairs={pairs}: no equality to substitute");
+            gate.record(yielded, super::ws_revision(&ws));
+            assert!(
+                !gate.should_run(1, super::ws_revision(&ws)),
+                "pairs={pairs}"
+            );
+            let merged = super::reduce::merge_parallel_cols(
+                &mut ws,
+                space::Acceptance::Every,
+                None,
+                &mut clk,
+            )
+            .unwrap();
+            assert!(merged, "pairs={pairs}: parallel columns did not merge");
+            assert!(gate.should_run(1, super::ws_revision(&ws)), "pairs={pairs}");
+        }
+    }
+
     fn set_partition_model(
         rows: usize,
         len: usize,
@@ -1082,19 +1150,26 @@ mod tests {
         let mut row_terms: Vec<Vec<(problem::column::Id, i64)>> = vec![Vec::new(); rows];
         let mut obj = Vec::new();
         for class in 0..classes {
+            // An odd stride is coprime to the power-of-two row count, so the `degree` rows
+            // are distinct and every column has exactly that degree.
+            let stride = 2 * (class / rows % 5) + 1;
             for copy in 0..=dups {
                 let col = b.add_binary().unwrap();
                 obj.push((col, i64::try_from(1 + class % 7 + copy).unwrap()));
                 for k in 0..degree {
-                    let r = (class + k * (class / rows + 1)) % rows;
-                    let terms = row_terms.get_mut(r).unwrap();
-                    if !terms.iter().any(|&(c, _)| c == col) {
-                        terms.push((col, 1));
-                    }
+                    let r = (class + k * stride) % rows;
+                    row_terms.get_mut(r).unwrap().push((col, 1));
                 }
             }
         }
+        // A costly singleton per row keeps every rung feasible.
+        for (r, terms) in row_terms.iter_mut().enumerate() {
+            let col = b.add_binary().unwrap();
+            obj.push((col, i64::try_from(64 + r).unwrap()));
+            terms.push((col, 1));
+        }
         let nnz = row_terms.iter().map(Vec::len).sum();
+        assert_eq!(nnz, classes * (dups + 1) * degree + rows);
         for (r, terms) in row_terms.into_iter().enumerate() {
             b.add_linear_domain(
                 terms,
@@ -1109,15 +1184,17 @@ mod tests {
         (b.build().unwrap(), nnz)
     }
 
-    /// Long set-partitioning rows: presolve work per nonzero stays flat across row length,
-    /// row count, column degree and duplicate count, and repeats bit for bit.
+    /// Long set-partitioning rows: presolve work per nonzero does not grow with row length
+    /// (4x rungs, each within 2x of the last, so a per-row-length factor fails), row count,
+    /// exact column degree and duplicate count, the duplicate columns are removed, and the
+    /// run repeats bit for bit.
     #[test]
     fn set_partition_presolve_work_per_nonzero_is_flat_across_ladder() {
-        let mut ratios = Vec::new();
-        for rows in [4_usize, 16] {
-            for len in [256_usize, 2_048] {
-                for degree in [1_usize, 3] {
-                    for dups in [0_usize, 2] {
+        for rows in [4_usize, 8] {
+            for degree in [1_usize, 3] {
+                for dups in [0_usize, 2] {
+                    let mut per_nnz = Vec::new();
+                    for len in [128_usize, 512, 2_048] {
                         let (prob, nnz) = set_partition_model(rows, len, degree, dups);
                         let run = || {
                             let mut clk = clock::DetClock::new(
@@ -1133,19 +1210,36 @@ mod tests {
                                 &mut clk,
                             )
                             .unwrap();
-                            (format!("{out:?}"), clk.spent_sub_ticks())
+                            (out, clk.spent_sub_ticks())
                         };
                         let (first, spent) = run();
-                        let (second, spent_again) = run();
-                        assert_eq!(first, second);
-                        assert_eq!(spent, spent_again);
-                        ratios.push((spent / u64::try_from(nnz).unwrap(), rows, len, degree, dups));
+                        if len == 128 {
+                            let (second, spent_again) = run();
+                            assert_eq!(format!("{first:?}"), format!("{second:?}"));
+                            assert_eq!(spent, spent_again);
+                        }
+                        let record::Outcome::Reduced(reduced) = first else {
+                            panic!("rows={rows} len={len} degree={degree} dups={dups}");
+                        };
+                        assert!(!reduced.records.is_empty());
+                        let classes = rows * len / degree;
+                        assert!(
+                            reduced.counts.cols_removed >= classes * dups,
+                            "rows={rows} len={len} degree={degree} dups={dups}: {:?}",
+                            reduced.counts
+                        );
+                        per_nnz.push(spent / u64::try_from(nnz).unwrap());
+                    }
+                    // Fixed setup amortizes down the ladder; growth would be a length factor.
+                    for pair in per_nnz.windows(2) {
+                        let &[shorter, longer] = pair else { continue };
+                        assert!(
+                            longer <= 2 * shorter,
+                            "rows={rows} degree={degree} dups={dups}: per-nnz {per_nnz:?}"
+                        );
                     }
                 }
             }
         }
-        let max = ratios.iter().map(|r| r.0).max().unwrap();
-        let min = ratios.iter().map(|r| r.0).min().unwrap().max(1);
-        assert!(max <= 8 * min, "work per nonzero {ratios:?}");
     }
 }

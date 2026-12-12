@@ -379,12 +379,13 @@ mod tests {
     }
 
     // Worker clock work no phase window covers lands in `NodeOverhead`, so the phases sum to the
-    // clock at every barrier (asserted in `commit_barrier_epoch` under debug assertions), across
-    // model sizes and worker counts, and the attribution is repeatable.
+    // solve clock up to the pre-tree work at every worker count and model size, and the
+    // attribution is repeatable.
     #[test]
     fn node_overhead_closes_phase_attribution_across_sizes_and_workers() {
         for n in [32_usize, 256, 2048] {
             let prob = knapsack_ladder(n);
+            let mut pre_tree = None;
             for workers in [1_u16, 2, 4] {
                 let mut pol = policy::MipPolicy::default();
                 let count = policy::WorkerCount::new(workers).expect("workers");
@@ -413,12 +414,13 @@ mod tests {
                         "n={n} workers={workers}"
                     );
                 }
-                assert_eq!(
-                    first.metrics.search_phase_sub_ticks().saturating_add(
-                        first.metrics.phase_sub_ticks(metrics::Phase::NodeOverhead)
-                    ),
-                    first.metrics.total_phase_sub_ticks()
-                );
+                // Against the solve clock: only the pre-tree work is unattributed, and it does
+                // not grow with the tree the worker count produces.
+                let clock_sub = first.levels.first().map_or(0, |l| l.work_spent_sub_ticks);
+                let gap = clock_sub
+                    .checked_sub(first.metrics.total_phase_sub_ticks())
+                    .expect("phases within the clock");
+                assert_eq!(*pre_tree.get_or_insert(gap), gap, "n={n} workers={workers}");
             }
         }
     }

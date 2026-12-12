@@ -249,7 +249,7 @@ pub(crate) fn run_rounding_in_suite(
             break;
         }
         let mut cur_trail = root_trail.clone();
-        prop.rollback_to(root_prop_mark, &cur_trail);
+        prop.rollback_to(root_prop_mark);
 
         let mut vals = vec![0_i64; ncols];
         // Trail copy plus the dense value vector fill.
@@ -505,18 +505,18 @@ fn round_mode_columns(
                     }
                     propagation::PropagateOutcome::Conflict { .. } => {
                         cur_trail.rollback_to(mark);
-                        prop.rollback_to(prop_mark, cur_trail);
+                        prop.rollback_to(prop_mark);
                     }
                     propagation::PropagateOutcome::BudgetExpired { .. } => {
                         cur_trail.rollback_to(mark);
-                        prop.rollback_to(prop_mark, cur_trail);
+                        prop.rollback_to(prop_mark);
                         prop_active = false;
                         break;
                     }
                 }
             } else {
                 cur_trail.rollback_to(mark);
-                prop.rollback_to(prop_mark, cur_trail);
+                prop.rollback_to(prop_mark);
             }
         }
         if !assigned && let Some(target) = vals.get_mut(col) {

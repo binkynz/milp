@@ -1062,8 +1062,32 @@ struct WeightedGubScratch {
     sorted_terms: Vec<(column::Id, usize)>,
     /// Per-clique verdict from [`sole_uncovered_term`], memoized for the current row.
     sole_uncovered: BTreeMap<usize, Option<usize>>,
-    /// Best covering clique key per target term index.
-    per_target: BTreeMap<usize, (bool, bool, usize, bool, usize)>,
+    /// Best covering clique per target term index.
+    per_target: BTreeMap<usize, CoverChoice>,
+}
+
+/// Preference of a clique covering a target's remaining terms, compared field by field.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CoverRank {
+    exactly_one: bool,
+    /// Holds exactly the remaining terms.
+    tight: bool,
+    /// `usize::MAX - members`: smaller cliques rank higher.
+    shortness: usize,
+    row_supported: bool,
+}
+
+/// Covering clique chosen for one target: the best rank, then the lowest clique index.
+#[derive(Clone, Copy)]
+struct CoverChoice {
+    rank: CoverRank,
+    clique: usize,
+}
+
+impl CoverChoice {
+    fn beats(self, other: Self) -> bool {
+        self.rank > other.rank || (self.rank == other.rank && self.clique < other.clique)
+    }
 }
 
 /// Selects the best `(target, clique)` GUB link for a weighted or equality row whose
@@ -1184,25 +1208,24 @@ fn find_weighted_gub(
             if !covers {
                 continue;
             }
-            let key = (
-                rec.sense == CliqueSense::ExactlyOne,
-                rec.members.len() == rest_len,
-                usize::MAX.saturating_sub(rec.members.len()),
-                rec.support.is_some(),
-                c_idx,
-            );
-            let slot = scratch.per_target.entry(target_idx).or_insert(key);
-            if (key.0, key.1, key.2, key.3) > (slot.0, slot.1, slot.2, slot.3)
-                || ((key.0, key.1, key.2, key.3) == (slot.0, slot.1, slot.2, slot.3)
-                    && key.4 < slot.4)
-            {
-                *slot = key;
+            let choice = CoverChoice {
+                rank: CoverRank {
+                    exactly_one: rec.sense == CliqueSense::ExactlyOne,
+                    tight: rec.members.len() == rest_len,
+                    shortness: usize::MAX.saturating_sub(rec.members.len()),
+                    row_supported: rec.support.is_some(),
+                },
+                clique: c_idx,
+            };
+            let slot = scratch.per_target.entry(target_idx).or_insert(choice);
+            if choice.beats(*slot) {
+                *slot = choice;
             }
         }
     }
 
     let mut best: Option<(bool, bool, usize, u64, column::Id, usize)> = None;
-    for (&target_idx, &(_, _, _, _, c_idx)) in &scratch.per_target {
+    for (&target_idx, &CoverChoice { clique: c_idx, .. }) in &scratch.per_target {
         let (Some(t), Some(rec)) = (bin_terms.get(target_idx), cliques.records().get(c_idx)) else {
             continue;
         };

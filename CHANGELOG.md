@@ -46,8 +46,12 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   long-row models with few rows stop stalling the pre-LP budget; breakout repair idles after sweeps
   of its own measured setup work instead of a share of the remaining budget.
 - **Plunging after an incumbent (`milp-mip`, breaking):** node selection plunges until each plunge
-  is fathomed and picks the child by inference history (Achterberg, Koch, Martin 2005), pseudocost
-  breaking ties; `NodeSelectionPolicy::post_incumbent_plunge_limit` is removed.
+  is fathomed and picks the child by inference history once an incumbent exists (Achterberg, Koch,
+  Martin 2005), pseudocost otherwise and breaking ties;
+  `NodeSelectionPolicy::post_incumbent_plunge_limit` is removed.
+- **Pre-incumbent plunge restarts (`milp-mip`):** before the first incumbent, a plunge whose child
+  and sibling are both closed restarts from the best-estimate node instead of backtracking to the
+  deepest open node.
 - **Honest work pricing (`milp-core`, `milp-simplex`, `milp-mip`):** Work that previously ran
   unpriced or under-priced is charged where it happens, so one work unit tracks a similar amount of
   computation across subsystems: propagation charges every dequeue, activity update, rollback and
@@ -149,8 +153,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   per-step propagation cap.
 - **Tree heuristic accounting (`milp-mip`):** dive steps scan only still-open columns, miss backoff
   accumulates across tree epochs, and the deferred root heuristic pass is charged as root work.
-- **Phase attribution closes on the clock (`milp-mip`, `milp-simplex`, `milp-bench`):** worker work
-  no phase records lands in a new `node_overhead` phase (also in `--phases-out`). Basis capture is
+- **Phase attribution closes on the clock (`milp`, `milp-mip`, `milp-simplex`, `milp-bench`):**
+  worker work no phase records lands in a new `node_overhead` phase (`--phases-out` TSV grows from
+  33 to 35 columns). Basis capture is
   linear-time and charged once, propagator backtracks cost only the changes undone, and
   fractional-node boxes are built only when a heuristic uses them. Sub-MIP plunging now syncs the
   propagator to the plunged child.
@@ -162,12 +167,24 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   orders; rolling back an order is charged to the stage clock.
 - **Strong branching throttles smoothly (`milp-mip`):** strong branching is no longer switched off
   when its work share exceeds a third of LP work; the existing share scaling throttles it instead.
+- **GUB-link row tightening (`milp-mip` presolve):** each GUB-link row is tightened by its covering
+  clique in a separately budgeted pass after the clique pass, and the covering-clique search is a
+  fully charged sorted-list intersection, strengthening root bounds when the clique pass runs out.
+- **Sub-MIP leaf recovery spacing (`milp-mip`):** fractional leaf recovery is spaced by its own
+  measured cost instead of the node LP cost, so full-model completions no longer dominate work in
+  mixed neighbourhoods.
 
 ### Fixed
 
-- **Plunge child side before the first incumbent (`milp-mip`):** plunges choose the child by
-  pseudocost until an incumbent exists; inference-history child selection applies only after one,
-  so an early one-sided history no longer steers every plunge.
+- **Propagator sync on diverged trails (`milp-mip`):** trail entries carry never-reused serials and
+  `Propagation::mark` returns a `Checkpoint` of the synced history, so bounds pushed while the
+  propagator lagged (rapid clique search, dives and pump steps over local boxes) are replayed.
+- **Completion and probe budgets hold (`milp-mip`, `milp-simplex`, breaking):** completion attempts
+  price their hold, load, restore and fixing scans up front, so an expired attempt overruns its grant
+  by at most one simplex check; probing projects whole candidates; multi-worker strong branching
+  counts in-flight probes instead of clamping at LP/3; `solve_exact_completion_metered` honours the
+  caller's `work_cap`. `Session::hold_footprint`/`resume_footprint` are added; `ProbeCost`,
+  `WorkingCompletion` and related completion items are now crate-private.
 - **Clique-implied row sides (`milp-mip` presolve):** a row side is dropped only when every backing
   clique comes from a live row that keeps its own side, so overlapping rows can no longer drop each
   other's side and let the reduced model accept points the original rejects.

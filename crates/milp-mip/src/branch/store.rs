@@ -1,5 +1,8 @@
 //! Deterministic open-node frontier storage supporting best-bound, best-estimate, plunging
 //! depth-first, and automatic memory-pressure switching while tracking the exact global lower bound.
+//!
+//! A closed plunge restarts from the best open node rather than backtracking depth-first, as in
+//! Achterberg (2007), *Constraint Integer Programming*, PhD thesis, TU Berlin, Chapter 6.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -582,6 +585,11 @@ impl FrontierQueue {
             .find(|cid| self.nodes.contains_key(cid))
     }
 
+    fn first_live_plunge_node(&self) -> Option<space_node::NodeId> {
+        self.first_live_last_child()
+            .or_else(|| self.last_sibling.filter(|s| self.nodes.contains_key(s)))
+    }
+
     fn pick_next_id(&self) -> Option<(space_node::NodeId, PlungePick)> {
         if self.memory_dfs_active {
             return self.by_dfs.first().map(|k| (k.id, PlungePick::Plunge));
@@ -600,13 +608,14 @@ impl FrontierQueue {
                 // nodes warm-start from their parent and reach the integral leaves that improve
                 // the incumbent, while the restarts keep the dual bound moving.
                 PlungeRegime::PostIncumbent => self
-                    .first_live_last_child()
-                    .or_else(|| self.last_sibling.filter(|s| self.nodes.contains_key(s)))
+                    .first_live_plunge_node()
                     .or_else(|| self.by_lower.first().map(|k| k.id))
                     .map(|id| (id, PlungePick::Plunge)),
                 PlungeRegime::PreIncumbent => {
-                    // Before an incumbent is found, plunge deeply without resetting the active
-                    // plunge anchor when dipping periodically to BestLower / BestEstimate.
+                    // Before an incumbent is found, plunge into a child, else the sibling, and
+                    // restart a closed plunge from `BestEstimate` rather than backtracking to the
+                    // deepest open node, whose subtree just failed; periodic dips to BestLower /
+                    // BestEstimate keep the active plunge anchor.
                     let interval = u64::from(self.policy.pre_incumbent_plunge_limit.get().max(1));
                     if self.pop_count.is_multiple_of(interval) {
                         let dip_index = self.pop_count / interval;
@@ -618,8 +627,8 @@ impl FrontierQueue {
                         return id.map(|id| (id, PlungePick::Dip));
                     }
 
-                    self.first_live_last_child()
-                        .or_else(|| self.by_dfs.first().map(|k| k.id))
+                    self.first_live_plunge_node()
+                        .or_else(|| self.by_estimate.first().map(|k| k.id))
                         .map(|id| (id, PlungePick::Plunge))
                 }
             },
@@ -886,15 +895,16 @@ mod tests {
         assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
         assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
 
-        // PreIncumbent dips use by_lower when dip_index % 4 == 0, and by_estimate otherwise.
+        // PreIncumbent dips use by_lower when dip_index % 4 == 0, and by_estimate otherwise; with
+        // no plunge child or sibling the plunge restarts from by_estimate, not the deepest node.
         let mut q_pre = store::FrontierQueue::new(pol);
         q_pre.push(sample_node(1, 1, 5, 100));
         q_pre.push(sample_node(2, 1, 20, 25));
         q_pre.push(sample_node(3, 4, 10, 50));
         assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 1);
-        assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 3);
-        q_pre.push(sample_node(4, 1, 8, 200));
         assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 2);
+        q_pre.push(sample_node(4, 1, 8, 200));
+        assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 3);
     }
 
     #[test]
@@ -1006,5 +1016,41 @@ mod tests {
             assert_eq!(q_post.pop_next().expect("best bound").id.sequence(), 2);
         }
         let _ = root_id;
+
+        // Pre-incumbent plunges also follow children, then the sibling, and once closed restart
+        // from the best-estimate node instead of the deepest open node, at every plunge depth.
+        let pol_long = policy::NodeSelectionPolicy {
+            pre_incumbent_plunge_limit: policy::PositiveCount::const_new(1024),
+            ..Default::default()
+        };
+        for plunge_depth in [1_u32, 4, 16, 64] {
+            let mut q_pre = store::FrontierQueue::new(pol_long);
+            q_pre.push(sample_node(1, 0, 0, 0));
+            let mut cur = q_pre.pop_next().expect("root dip");
+            // Shallow node with the best estimate, outside the plunge.
+            q_pre.push(sample_node(2, 1, 0, -1));
+            let mut seq = 100_u32;
+            let mut last_sibling = None;
+            for _ in 0..plunge_depth {
+                let d_next = cur.tree.depth.saturating_add(1);
+                let first = mk_child(seq, cur.id, d_next, domain::Side::Lower);
+                let second = mk_child(seq + 1, cur.id, d_next, domain::Side::Upper);
+                seq += 2;
+                q_pre.push(first);
+                q_pre.push(second);
+                cur = q_pre.pop_next().expect("plunge child");
+                assert_eq!(
+                    cur.id.sequence(),
+                    u64::from(seq - 2),
+                    "depth {plunge_depth}: child first"
+                );
+                last_sibling = Some(u64::from(seq - 1));
+            }
+            let sib = q_pre.pop_next().expect("sibling");
+            assert_eq!(Some(sib.id.sequence()), last_sibling);
+            // Deeper siblings stay open, yet the closed plunge restarts from the best estimate.
+            assert_eq!(Some(q_pre.len()), usize::try_from(plunge_depth).ok());
+            assert_eq!(q_pre.pop_next().expect("restart").id.sequence(), 2);
+        }
     }
 }

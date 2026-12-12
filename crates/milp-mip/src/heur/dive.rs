@@ -716,7 +716,7 @@ fn run_dive_with_session(
                 }
 
                 cur_trail.rollback_to(t_mark);
-                prop.rollback_to(p_mark, &cur_trail);
+                prop.rollback_to(p_mark);
                 lp.undo(lp_mark)?;
                 synced_lp_len = prev_synced.min(cur_trail.entries().len());
                 if early_outcome.is_some() {
@@ -838,7 +838,7 @@ fn run_dive_with_session(
                 }
 
                 cur_trail.rollback_to(alt_t_mark);
-                prop.rollback_to(alt_p_mark, &cur_trail);
+                prop.rollback_to(alt_p_mark);
                 lp.undo(alt_lp_mark)?;
                 synced_lp_len = alt_prev_synced.min(cur_trail.entries().len());
                 backtrack_work_used = backtrack_work_used
@@ -1408,7 +1408,7 @@ enum TailStepOutcome {
 
 struct TailDecision {
     t_mark: trail::TrailMark,
-    p_mark: usize,
+    p_mark: propagation::Checkpoint,
     col: usize,
     alt_val: i64,
     order_idx: usize,
@@ -1461,7 +1461,7 @@ fn backtrack_tail_decisions(
     while !pframe.is_expired() {
         let prev = decisions.pop()?;
         ctx.work_trail.rollback_to(prev.t_mark);
-        ctx.prop.rollback_to(prev.p_mark, ctx.work_trail);
+        ctx.prop.rollback_to(prev.p_mark);
         let prev_spec = ctx.km.columns().get(prev.col)?;
         let rec_t_mark = ctx.work_trail.mark();
         let rec_p_mark = ctx.prop.mark();
@@ -1471,12 +1471,12 @@ fn backtrack_tail_decisions(
             }
             TailStepOutcome::BudgetExpired => {
                 ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark, ctx.work_trail);
+                ctx.prop.rollback_to(rec_p_mark);
                 return None;
             }
             TailStepOutcome::Conflict => {
                 ctx.work_trail.rollback_to(rec_t_mark);
-                ctx.prop.rollback_to(rec_p_mark, ctx.work_trail);
+                ctx.prop.rollback_to(rec_p_mark);
             }
         }
     }
@@ -1603,12 +1603,12 @@ fn tail_propagated_round(
             }
             TailStepOutcome::BudgetExpired => {
                 ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark, ctx.work_trail);
+                ctx.prop.rollback_to(p_mark);
                 break;
             }
             TailStepOutcome::Conflict => {
                 ctx.work_trail.rollback_to(t_mark);
-                ctx.prop.rollback_to(p_mark, ctx.work_trail);
+                ctx.prop.rollback_to(p_mark);
                 if pframe.is_expired() {
                     break;
                 }
@@ -1622,12 +1622,12 @@ fn tail_propagated_round(
                         }
                         TailStepOutcome::BudgetExpired => {
                             ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark, ctx.work_trail);
+                            ctx.prop.rollback_to(alt_p_mark);
                             break;
                         }
                         TailStepOutcome::Conflict => {
                             ctx.work_trail.rollback_to(alt_t_mark);
-                            ctx.prop.rollback_to(alt_p_mark, ctx.work_trail);
+                            ctx.prop.rollback_to(alt_p_mark);
                         }
                     }
                 }
