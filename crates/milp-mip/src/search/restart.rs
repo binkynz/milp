@@ -33,13 +33,7 @@ pub(crate) fn evaluate_restart(
     restarts_done: u32,
     initial_dual: Option<&number::Rational>,
 ) -> RestartDecision {
-    if mip_policy.execution.restart_rule == policy::RestartRule::Off
-        || mip_policy.cert.mode == policy::CertifiedMode::Vipr
-        || coord.frontier.is_empty()
-    {
-        return RestartDecision::None;
-    }
-    if restarts_done >= mip_policy.search.epoch.restarts_max.get() {
+    if !restart_allowed(coord, mip_policy, restarts_done) {
         return RestartDecision::None;
     }
 
@@ -48,7 +42,6 @@ pub(crate) fn evaluate_restart(
         .saturating_sub(coord.node_lp_at_restart);
 
     let prob = &ctx.problems.problem;
-    let eq_pm = eq_row_ratio_pm(prob);
     let sqrt_scale = u64::from(mip_policy.search.epoch.restart_sqrt_scale_per_mille.get());
     let cols_sqrt = integer_sqrt(prob.columns().len() as u64).max(1);
     let min_work_sub = clock::DetClock::work_units_to_sub_ticks(
@@ -58,6 +51,41 @@ pub(crate) fn evaluate_restart(
         return RestartDecision::None;
     }
 
+    fixing_restart_decision(coord, ctx, mip_policy, initial_dual)
+}
+
+/// Whether the root should restart on entering the tree, once the root cut loop and heuristics
+/// have committed their fixings: the barrier rule without its tree-work delay, since an open
+/// root gap already shows the tree is needed, and with no dual progress yet to credit.
+pub(crate) fn should_restart_at_tree_entry(
+    coord: &commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    restarts_done: u32,
+) -> bool {
+    restart_allowed(coord, mip_policy, restarts_done)
+        && fixing_restart_decision(coord, ctx, mip_policy, None) == RestartDecision::RestartRoot
+}
+
+fn restart_allowed(
+    coord: &commit::CoordinatorState,
+    mip_policy: &policy::MipPolicy,
+    restarts_done: u32,
+) -> bool {
+    mip_policy.execution.restart_rule != policy::RestartRule::Off
+        && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+        && !coord.frontier.is_empty()
+        && restarts_done < mip_policy.search.epoch.restarts_max.get()
+}
+
+/// Classifies the global fixings committed since the last restart.
+fn fixing_restart_decision(
+    coord: &commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    mip_policy: &policy::MipPolicy,
+    initial_dual: Option<&number::Rational>,
+) -> RestartDecision {
+    let prob = &ctx.problems.problem;
     let total_valid_fixings = coord
         .global_fixings
         .active_slice(ctx.objective.active_level, None)
@@ -71,9 +99,6 @@ pub(crate) fn evaluate_restart(
     let high_fixings = fixing_ratio_pm >= par_pol.restart_fixing_ratio_per_mille.get()
         || (fixing_ratio_pm >= par_pol.restart_fixing_minor_per_mille.get()
             && valid_fixings >= par_pol.restart_fixing_minor_offset.get() as usize);
-    let eq_triggered =
-        eq_pm >= mip_policy.search.epoch.restart_eq_ratio_per_mille.get() && valid_fixings > 0;
-
     let progress_pm = mip_policy.search.epoch.restart_progress_per_mille.get();
     let dual_progress_met = match (initial_dual, &coord.best_dual_bound, &coord.incumbent) {
         (Some(d0), Some(d_cur), Some(inc)) if *d_cur > *d0 && inc.point.objective > *d0 => {
@@ -93,7 +118,10 @@ pub(crate) fn evaluate_restart(
 
     if high_fixings && valid_fixings > 0 && (dual_progress_met || fixing_ratio_pm >= progress_pm) {
         RestartDecision::RestartRoot
-    } else if (high_fixings || eq_triggered) && valid_fixings > 0 {
+    } else if valid_fixings > 0
+        && (high_fixings
+            || eq_row_ratio_pm(prob) >= mip_policy.search.epoch.restart_eq_ratio_per_mille.get())
+    {
         RestartDecision::CleanFrontier
     } else {
         RestartDecision::None
@@ -518,7 +546,6 @@ pub(crate) fn run_restarted_root(
             carried_incumbent: coord.incumbent.clone(),
             exact_held: &held_limits,
             warm_basis: None,
-            is_restart: true,
             cancel,
             resume: stage,
             prior_root_lp_sub_ticks,
@@ -1498,5 +1525,76 @@ mod tests {
             super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None),
             super::RestartDecision::None
         );
+    }
+
+    #[test]
+    fn tree_entry_restart_follows_the_fixing_fraction_without_a_work_delay_across_ladder() {
+        for n in [16_usize, 48, 128] {
+            let mut b = problem::builder::Builder::new();
+            let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            b.add_linear_domain(
+                vars.iter().map(|&v| (v, 1)).collect(),
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("c0");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                vars.iter().map(|&v| (v, 1)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = Arc::new(b.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = state::LevelContext::new(bundle, 0, None);
+            let mip = policy::MipPolicy::default();
+            let coord_with = |fixed: usize| {
+                let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+                frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+                let mut fixings = reduced_costs::GlobalFixingTable::new();
+                let fix: Vec<_> = vars
+                    .iter()
+                    .take(fixed)
+                    .map(|&v| {
+                        reduced_costs::GlobalFixing::new(
+                            v,
+                            domain::Side::Upper,
+                            0,
+                            ctx.problems.problem.validity(),
+                        )
+                    })
+                    .collect();
+                let _ = fixings.merge_fixings(&fix);
+                commit::CoordinatorState::new(commit::CoordinatorInit {
+                    mip_policy: mip,
+                    frontier,
+                    cut_pool: pool::CutPool::with_capacity(8),
+                    fixings,
+                    incumbent: None,
+                    incumbent_kernel_pool: Vec::new(),
+                    best_dual_bound: Some(number::Rational::zero()),
+                    held_limits: Vec::new(),
+                    root_primals: None,
+                })
+            };
+            let progress = usize::try_from(mip.search.epoch.restart_progress_per_mille.get())
+                .expect("per mille");
+            let below = coord_with(n * progress / 1_000 - 1);
+            let at = coord_with((n * progress).div_ceil(1_000));
+            assert!(
+                !super::should_restart_at_tree_entry(&below, &ctx, &mip, 0),
+                "n={n}"
+            );
+            assert!(
+                super::should_restart_at_tree_entry(&at, &ctx, &mip, 0),
+                "n={n}"
+            );
+            let max = mip.search.epoch.restarts_max.get();
+            assert!(!super::should_restart_at_tree_entry(&at, &ctx, &mip, max));
+            let mut vipr = mip;
+            vipr.cert.mode = policy::CertifiedMode::Vipr;
+            assert!(!super::should_restart_at_tree_entry(&at, &ctx, &vipr, 0));
+        }
     }
 }

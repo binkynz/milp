@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, problem, space};
 use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
@@ -409,40 +409,6 @@ fn alternate_aux_lp_policy(
     };
 
     base
-}
-
-/// Counts non-fixed columns already tightened to fixed bounds in `fixings` (or global boxes) for
-/// root restart triggering (`restart_fixing_ratio_per_mille`, `restart_fixing_minor_per_mille`,
-/// `restart_fixing_minor_offset`).
-pub(crate) fn should_trigger_root_fixing_restart(
-    problem: &problem::Problem,
-    fixings: &reduced_costs::GlobalFixingTable,
-    par_root: &policy::ParRootPolicy,
-) -> bool {
-    let total_int = problem
-        .columns()
-        .iter()
-        .filter(|(_, c)| {
-            c.integrality() == problem::column::Integrality::Integer
-                && !c.finite().is_some_and(domain::Bounds::is_fixed)
-        })
-        .count();
-    if total_int == 0 || fixings.is_empty() {
-        return false;
-    }
-
-    let fixed_count = fixings.len();
-    let ratio_pm = u32::try_from(fixed_count.saturating_mul(1_000) / total_int).unwrap_or(1_000);
-    if ratio_pm >= par_root.restart_fixing_ratio_per_mille.get() {
-        return true;
-    }
-
-    let minor_threshold = (total_int.saturating_mul(
-        usize::try_from(par_root.restart_fixing_minor_per_mille.get()).unwrap_or(0),
-    ) / 1_000)
-        .saturating_add(usize::try_from(par_root.restart_fixing_minor_offset.get()).unwrap_or(0));
-
-    fixed_count >= minor_threshold.max(1)
 }
 
 /// Maximum deterministic `DetClock` work budget (in ticks) for parallel `AuxLp` lanes.

@@ -38,6 +38,13 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Changed
 
+- **Tree-entry root restart (`milp-mip`, breaking):** the root restart is decided once the root cut
+  loop and heuristics commit their fixings, by the in-tree fixing rule without its work delay; the
+  pre-cut trigger and `CutLoopPolicy::adaptive_root_pass_restart_mult` are removed, and a restarted
+  level hands the entry root's reduced costs to the next lexicographic level.
+- **Near-linear hot spots (`milp-core`, `milp-mip`):** lineage ancestor queries use skew-binary jump
+  pointers (Myers 1983), and flow cover literal counting, presolve substitution lookup and support
+  row coverage drop their super-linear scans; results and work are unchanged.
 - **Funded root cut families (`milp-mip`):** a root cut family whose last yielding round cleared
   tail-off is funded with at least its measured cost per accepted cut until it yields nothing or
   tails off; the total root cut budget scales from the measured root LP cost.

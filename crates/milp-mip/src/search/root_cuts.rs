@@ -44,7 +44,6 @@ pub(crate) struct RootCutLoopRequest<'a> {
     pub(crate) initial_primals: Option<Vec<f64>>,
     pub(crate) initial_incumbent: Option<&'a search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
-    pub(crate) is_restart: bool,
     pub(crate) root_lp_sub_ticks: u64,
     pub(crate) resumable: bool,
     pub(crate) resume_state: Option<Box<ResumableRootCutLoopState>>,
@@ -152,7 +151,6 @@ pub(crate) fn run_root_cut_loop(
                 prob,
                 &mip_policy.search.cut_loop,
                 mip_policy.cuts.root_rounds.get(),
-                req_in.is_restart,
             );
             let measured_lp = measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, det_clock);
             let mut need_initial_lp_reseed = false;
@@ -1316,7 +1314,6 @@ fn compute_regime_round_cap(
     problem: &problem::Problem,
     cut_loop: &policy::CutLoopPolicy,
     cuts_root_rounds: u32,
-    is_restart: bool,
 ) -> u32 {
     if cuts_root_rounds == 0 {
         return 0;
@@ -1347,15 +1344,7 @@ fn compute_regime_round_cap(
     {
         base = base.saturating_mul(cut_loop.regime_nonfrac_mult.get().max(1));
     }
-    let round_cap = if is_restart {
-        let mult = cut_loop.adaptive_root_pass_restart_mult.get().max(1);
-        base = base.saturating_mul(mult);
-        cuts_root_rounds.saturating_mul(mult)
-    } else {
-        cuts_root_rounds
-    };
-
-    base.min(round_cap).max(1)
+    base.min(cuts_root_rounds).max(1)
 }
 
 /// The measured root LP cost; the clock's LP families also hold heuristic re-solves, so they

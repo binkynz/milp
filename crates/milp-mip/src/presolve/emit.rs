@@ -92,10 +92,12 @@ pub fn emit_reduced(
             .max(1),
     );
 
-    let mut is_subst = vec![false; n];
-    for f in &ws.substitutions {
-        if let Some(flag) = is_subst.get_mut(f.column as usize) {
-            *flag = true;
+    // First substitution formula eliminating each original slot.
+    let mut subst_of: Vec<Option<u32>> = vec![None; n];
+    for (idx, f) in ws.substitutions.iter().enumerate() {
+        if let Some(first @ None) = subst_of.get_mut(f.column as usize) {
+            *first =
+                Some(u32::try_from(idx).map_err(|_| record::PresolveError::ArithmeticOverflow)?);
         }
     }
     let mut merged_info: Vec<Option<(u32, i64)>> = vec![None; n];
@@ -109,7 +111,7 @@ pub fn emit_reduced(
     let mut orig_to_red: Vec<Option<problem::column::Id>> = vec![None; n];
 
     for slot in 0..n {
-        if is_subst.get(slot).copied().unwrap_or(false)
+        if subst_of.get(slot).copied().flatten().is_some()
             || merged_info.get(slot).copied().flatten().is_some()
         {
             continue;
@@ -195,16 +197,9 @@ pub fn emit_reduced(
             }
             continue;
         }
-        if let Some(sub_idx) = ws
-            .substitutions
-            .iter()
-            .position(|f| f.column as usize == slot)
-        {
+        if let Some(sub_idx) = subst_of.get(slot).copied().flatten() {
             if let Some(f) = col_fates.get_mut(slot) {
-                *f = postsolve::Fate::Substituted(
-                    u32::try_from(sub_idx)
-                        .map_err(|_| record::PresolveError::ArithmeticOverflow)?,
-                );
+                *f = postsolve::Fate::Substituted(sub_idx);
             }
             continue;
         }

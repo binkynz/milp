@@ -521,9 +521,7 @@ impl<'a> SupportBaseLookup<'a> {
         members: &[structure::BinaryLiteral],
     ) -> Option<(Vec<(cut::RowPremise, i128)>, validity::Validity)> {
         let covers_base = |base: &BaseInequality| -> bool {
-            members
-                .iter()
-                .all(|m| base.derivation.terms().any(|(c, _)| c == m.column))
+            row_covers_members(members, base.derivation.terms().map(|(c, _)| c))
         };
         let slot = support.slot();
         if let Some(base) = self.by_upper.get(slot).copied().flatten()
@@ -541,11 +539,13 @@ impl<'a> SupportBaseLookup<'a> {
         let con = env.model.problem.constraints().get(support)?;
         match con.kind() {
             constraint::ConstraintKind::Linear(lin) => {
-                let covers_lin = members.iter().all(|m| {
+                let covers_lin = row_covers_members(
+                    members,
                     lin.terms()
                         .iter()
-                        .any(|&(c, coeff)| c == m.column && coeff != 0)
-                });
+                        .filter(|&&(_, coeff)| coeff != 0)
+                        .map(|&(c, _)| c),
+                );
                 if !covers_lin {
                     return None;
                 }
@@ -568,7 +568,7 @@ impl<'a> SupportBaseLookup<'a> {
                 }
             }
             constraint::ConstraintKind::Cardinality(card) => {
-                let covers_card = members.iter().all(|m| card.columns().contains(&m.column));
+                let covers_card = row_covers_members(members, card.columns().iter().copied());
                 if !covers_card {
                     return None;
                 }
@@ -587,6 +587,37 @@ impl<'a> SupportBaseLookup<'a> {
                 ))
             }
             _ => None,
+        }
+    }
+}
+
+/// Whether every member's column occurs in `row`, in `O((members + row) log members)`.
+fn row_covers_members(
+    members: &[structure::BinaryLiteral],
+    mut row: impl Iterator<Item = column::Id>,
+) -> bool {
+    match members {
+        [] => true,
+        [only] => row.any(|c| c == only.column),
+        _ => {
+            let mut cols: Vec<column::Id> = members.iter().map(|m| m.column).collect();
+            cols.sort_unstable();
+            cols.dedup();
+            let mut found = vec![false; cols.len()];
+            let mut missing = cols.len();
+            for c in row {
+                if let Ok(at) = cols.binary_search(&c)
+                    && let Some(seen) = found.get_mut(at)
+                    && !*seen
+                {
+                    *seen = true;
+                    missing = missing.saturating_sub(1);
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+            missing == 0
         }
     }
 }
@@ -1788,6 +1819,36 @@ mod tests {
 
     use crate::cuts::{exact, separate};
     use crate::kernel::{model, structure};
+
+    #[test]
+    fn row_coverage_matches_the_pairwise_scan_across_member_counts() {
+        let lit = |c: u32, one: bool| {
+            let polarity = if one {
+                structure::BinaryPolarity::One
+            } else {
+                structure::BinaryPolarity::Zero
+            };
+            structure::BinaryLiteral::new(column::Id::new(c), polarity)
+        };
+        for width in [1_u32, 2, 3, 16, 129] {
+            let row: Vec<column::Id> = (0..width).map(|c| column::Id::new(c * 3)).collect();
+            for count in [0_u32, 1, 2, 5, width] {
+                let mut members: Vec<structure::BinaryLiteral> = (0..count.min(width))
+                    .map(|k| lit(k * 3, k % 2 == 0))
+                    .collect();
+                // A repeated column under the other polarity is still covered.
+                members.extend(members.first().map(|m| lit(m.column.get(), false)));
+                let want = members.iter().all(|m| row.contains(&m.column));
+                assert!(want);
+                assert_eq!(
+                    separate::row_covers_members(&members, row.iter().copied()),
+                    want
+                );
+                members.push(lit(width * 3 + 1, true));
+                assert!(!separate::row_covers_members(&members, row.iter().copied()));
+            }
+        }
+    }
 
     #[test]
     fn derived_vub_index_extracts_and_resolves_row_premises() {

@@ -125,6 +125,7 @@ pub fn separate(
     let max_base_len = env.control.settings.flow.max_base_len.as_usize();
     let mut cuts = Vec::new();
     let mut short_skipped = 0_usize;
+    let mut shared = flow_extract::SharedLiterals::default();
     for base in bases {
         if env.is_cancelled() {
             return separate::SeparationResult::cancelled(cuts, work);
@@ -171,7 +172,7 @@ pub fn separate(
             }
         }
         work = work.saturating_add(u64::try_from(len).unwrap_or(0));
-        if let Some(cut) = separate_base(env, base, &bounds_index) {
+        if let Some(cut) = separate_base(env, base, &bounds_index, &mut shared) {
             work = work.saturating_add(
                 u64::try_from(base.derivation.len())
                     .unwrap_or(0)
@@ -188,8 +189,9 @@ fn separate_base(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
     bounds_index: &flow_vub::VarBoundsIndex,
+    shared: &mut flow_extract::SharedLiterals,
 ) -> Option<cut::Cut> {
-    let row = flow_extract::extract_flow_row(env, base, bounds_index)?;
+    let row = flow_extract::extract_flow_row(env, base, bounds_index, shared)?;
     let frac_tol = env.control.settings.flow.fractional_tol.approximate();
     if row.inflows.is_empty() || !row.has_fractional_binary(frac_tol) {
         return None;

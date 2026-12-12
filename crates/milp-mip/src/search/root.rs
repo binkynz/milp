@@ -43,7 +43,6 @@ pub(crate) enum RootResumePoint {
         root_basis: Option<basis::BasisState>,
         root_lb: Option<number::Rational>,
         root_rc_raw: Option<verify::RawReducedCostBundle>,
-        should_restart_root: bool,
         root_heur_spent: u64,
         cut_session: Option<Box<ResumableRootCutSession>>,
     },
@@ -56,7 +55,6 @@ pub(crate) enum RootResumePoint {
         root_basis: Option<basis::BasisState>,
         root_lb: Option<number::Rational>,
         root_rc_raw: Option<verify::RawReducedCostBundle>,
-        should_restart_root: bool,
         zero_root_flags: bool,
         root_heur_spent: u64,
         stage4_completed_mask: u8,
@@ -86,7 +84,6 @@ pub(crate) struct RootReadyState {
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     pub(crate) verified_incumbents: Vec<search::IncumbentRecord>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
-    pub(crate) should_restart_root: bool,
     pub(crate) zero_root_flags: bool,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
     /// Completion account the tree heuristics of worker 0 adopt.
@@ -137,7 +134,6 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
-    pub(crate) is_restart: bool,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) resume: Option<Box<SuspendedRootStage>>,
     pub(crate) prior_root_lp_sub_ticks: u64,
@@ -169,7 +165,6 @@ pub(crate) fn run_root_stage(
     let mip_policy = req_in.mip_policy;
     let execution = req_in.execution;
     let warm_basis = req_in.warm_basis;
-    let is_restart = req_in.is_restart;
     let cancel = req_in.cancel;
     let cut_pool = targets.cut_pool;
     let fixings = targets.fixings;
@@ -233,7 +228,6 @@ pub(crate) fn run_root_stage(
         root_basis,
         root_lb,
         root_rc_raw,
-        should_restart_root,
         zero_root_flags,
         root_heur_spent,
         mut suite_driver,
@@ -252,7 +246,6 @@ pub(crate) fn run_root_stage(
             root_basis,
             root_lb,
             root_rc_raw,
-            should_restart_root,
             zero_root_flags,
             root_heur_spent,
             stage4_completed_mask,
@@ -280,7 +273,6 @@ pub(crate) fn run_root_stage(
                 root_basis,
                 root_lb,
                 root_rc_raw,
-                should_restart_root,
                 zero_root_flags,
                 root_heur_spent,
                 sd,
@@ -306,7 +298,6 @@ pub(crate) fn run_root_stage(
                 mut root_basis,
                 mut root_lb,
                 mut root_rc_raw,
-                should_restart_root,
                 root_node,
                 mut suite_driver,
                 resumed_into_cuts,
@@ -320,7 +311,6 @@ pub(crate) fn run_root_stage(
                     root_basis,
                     root_lb,
                     root_rc_raw,
-                    should_restart_root,
                     root_heur_spent: prior_heur_spent,
                     cut_session,
                 }) => {
@@ -379,7 +369,6 @@ pub(crate) fn run_root_stage(
                         root_basis,
                         root_lb,
                         root_rc_raw,
-                        should_restart_root,
                         root_node,
                         sd,
                         true,
@@ -532,66 +521,65 @@ pub(crate) fn run_root_stage(
                         root_heur_spent.saturating_add(delta_root_heur_spent(&root_delta));
                     global_metrics.merge_delta(&root_delta);
 
-                    let (
-                        lp_primals,
-                        steering_primals,
-                        root_basis,
-                        mut root_lb,
-                        root_rc_raw,
-                        should_restart_root,
-                    ) = match par_out {
-                        par_root::ParRootOutcome::Infeasible => {
-                            return Ok(RootStageOutcome::Infeasible);
-                        }
-                        par_root::ParRootOutcome::Unbounded { ray } => {
-                            return Ok(RootStageOutcome::Unbounded { ray });
-                        }
-                        par_root::ParRootOutcome::Stopped {
-                            reason,
-                            best_dual_bound,
-                            incumbent,
-                        } => {
-                            let merged_inc =
-                                merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
-                            let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
-                            let partial_basis = primary_lp
-                                .capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
-                            let suspended = Some(Box::new(SuspendedRootStage {
-                                point: RootResumePoint::ParRoot {
-                                    before_lp_fixings,
-                                    lowered: Some(lowered),
-                                    root_basis: Some(partial_basis),
-                                    root_lb: merged_lb.clone(),
-                                    root_heur_spent,
-                                },
-                                incumbent: merged_inc.clone(),
-                                completion: std::mem::take(&mut resumed_completion),
-                            }));
-                            return Ok(RootStageOutcome::Stopped {
-                                reason,
-                                best_dual_bound: merged_lb,
-                                incumbent: merged_inc,
-                                root_reduced_costs: None,
-                                suspended,
-                            });
-                        }
-                        par_root::ParRootOutcome::ContinueToCuts(cont) => {
-                            if let Some(ref inc) = cont.incumbent {
-                                record_verified_incumbent(&mut verified_incumbents, inc.clone());
+                    let (lp_primals, steering_primals, root_basis, mut root_lb, root_rc_raw) =
+                        match par_out {
+                            par_root::ParRootOutcome::Infeasible => {
+                                return Ok(RootStageOutcome::Infeasible);
                             }
-                            best_incumbent =
-                                merge_best_incumbent_for_ctx(ctx, best_incumbent, cont.incumbent);
-                            let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
-                            (
-                                cont.primals,
-                                cont.steering_primals,
-                                cont.basis,
-                                merged_lb,
-                                cont.reduced_costs,
-                                cont.should_restart_root,
-                            )
-                        }
-                    };
+                            par_root::ParRootOutcome::Unbounded { ray } => {
+                                return Ok(RootStageOutcome::Unbounded { ray });
+                            }
+                            par_root::ParRootOutcome::Stopped {
+                                reason,
+                                best_dual_bound,
+                                incumbent,
+                            } => {
+                                let merged_inc =
+                                    merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
+                                let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
+                                let partial_basis = primary_lp
+                                    .capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
+                                let suspended = Some(Box::new(SuspendedRootStage {
+                                    point: RootResumePoint::ParRoot {
+                                        before_lp_fixings,
+                                        lowered: Some(lowered),
+                                        root_basis: Some(partial_basis),
+                                        root_lb: merged_lb.clone(),
+                                        root_heur_spent,
+                                    },
+                                    incumbent: merged_inc.clone(),
+                                    completion: std::mem::take(&mut resumed_completion),
+                                }));
+                                return Ok(RootStageOutcome::Stopped {
+                                    reason,
+                                    best_dual_bound: merged_lb,
+                                    incumbent: merged_inc,
+                                    root_reduced_costs: None,
+                                    suspended,
+                                });
+                            }
+                            par_root::ParRootOutcome::ContinueToCuts(cont) => {
+                                if let Some(ref inc) = cont.incumbent {
+                                    record_verified_incumbent(
+                                        &mut verified_incumbents,
+                                        inc.clone(),
+                                    );
+                                }
+                                best_incumbent = merge_best_incumbent_for_ctx(
+                                    ctx,
+                                    best_incumbent,
+                                    cont.incumbent,
+                                );
+                                let merged_lb = merge_best_bound(resumed_lb, cont.safe_bound);
+                                (
+                                    cont.primals,
+                                    cont.steering_primals,
+                                    cont.basis,
+                                    merged_lb,
+                                    cont.reduced_costs,
+                                )
+                            }
+                        };
 
                     // This slice's root solve; a cheaper warm re-solve never lowers a carried
                     // cold measurement.
@@ -815,7 +803,6 @@ pub(crate) fn run_root_stage(
                                 root_basis,
                                 root_lb: root_lb.clone(),
                                 root_rc_raw,
-                                should_restart_root,
                                 root_heur_spent,
                                 cut_session: Some(Box::new(ResumableRootCutSession {
                                     primary_lp,
@@ -845,7 +832,6 @@ pub(crate) fn run_root_stage(
                         root_basis,
                         root_lb,
                         root_rc_raw,
-                        should_restart_root,
                         root_node,
                         suite_driver,
                         false,
@@ -874,7 +860,6 @@ pub(crate) fn run_root_stage(
                     initial_primals: initial_cut_primals,
                     initial_incumbent: best_incumbent.as_ref(),
                     exact_held: req_in.exact_held,
-                    is_restart,
                     root_lp_sub_ticks: total_root_lp_sub_ticks,
                     resumable: use_resumable_cuts,
                     resume_state: resumed_cut_state,
@@ -963,7 +948,6 @@ pub(crate) fn run_root_stage(
                             root_basis: Some(cut_basis),
                             root_lb: merged_lb.clone(),
                             root_rc_raw,
-                            should_restart_root,
                             root_heur_spent,
                             cut_session: Some(Box::new(ResumableRootCutSession {
                                 primary_lp,
@@ -1035,7 +1019,6 @@ pub(crate) fn run_root_stage(
                 root_basis,
                 root_lb,
                 root_rc_raw,
-                should_restart_root,
                 zero_root_flags,
                 root_heur_spent,
                 suite_driver,
@@ -1568,7 +1551,6 @@ pub(crate) fn run_root_stage(
                 root_basis,
                 root_lb: root_lb.clone(),
                 root_rc_raw,
-                should_restart_root,
                 zero_root_flags,
                 root_heur_spent,
                 stage4_completed_mask,
@@ -1677,7 +1659,6 @@ pub(crate) fn run_root_stage(
         incumbent: best_incumbent,
         verified_incumbents,
         root_reduced_costs: safe_rc_table,
-        should_restart_root: should_restart_root && cut_pool.is_empty(),
         zero_root_flags,
         initial_worker0_lp,
         completion: suite_driver.take_completion_account(),
@@ -2933,7 +2914,6 @@ mod tests {
                 carried_incumbent: None,
                 exact_held: &[],
                 warm_basis: None,
-                is_restart: false,
                 cancel: None,
                 resume: None,
                 prior_root_lp_sub_ticks: 0,
@@ -2982,7 +2962,6 @@ mod tests {
                 carried_incumbent: None,
                 exact_held: &[],
                 warm_basis: None,
-                is_restart: false,
                 cancel: None,
                 resume: Some(susp1),
                 prior_root_lp_sub_ticks: root_lp_after_init,
@@ -3030,7 +3009,6 @@ mod tests {
                 carried_incumbent: None,
                 exact_held: &[],
                 warm_basis: None,
-                is_restart: false,
                 cancel: None,
                 resume: Some(susp2),
                 prior_root_lp_sub_ticks: root_lp_after_tight,
@@ -3558,7 +3536,6 @@ mod tests {
                 root_basis: None,
                 root_lb: Some(number::Rational::from(3_i64)),
                 root_rc_raw: None,
-                should_restart_root: false,
                 zero_root_flags: false,
                 root_heur_spent: 0,
                 stage4_completed_mask: 0,
@@ -3578,7 +3555,6 @@ mod tests {
                 carried_incumbent: None,
                 exact_held: &[],
                 warm_basis: None,
-                is_restart: false,
                 cancel: None,
                 resume: Some(susp_in),
                 prior_root_lp_sub_ticks: 0,
@@ -3686,7 +3662,6 @@ mod tests {
                     root_basis: None,
                     root_lb: Some(number::Rational::new(5, 2).expect("rat")),
                     root_rc_raw: None,
-                    should_restart_root: false,
                     zero_root_flags: false,
                     root_heur_spent: 0,
                     stage4_completed_mask: 0,
@@ -3706,7 +3681,6 @@ mod tests {
                     carried_incumbent: None,
                     exact_held: &[],
                     warm_basis: None,
-                    is_restart: false,
                     cancel: None,
                     resume: Some(susp_in),
                     prior_root_lp_sub_ticks: wu(50_000),

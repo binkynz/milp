@@ -90,8 +90,9 @@ pub(super) fn extract_flow_row(
     env: &separate::SeparationEnv<'_>,
     base: &separate::BaseInequality,
     bounds_index: &flow_vub::VarBoundsIndex,
+    shared: &mut SharedLiterals,
 ) -> Option<RelaxedFlowRow> {
-    let shared = count_shared_literals(env, base, bounds_index);
+    shared.collect(env, base, bounds_index);
     let mut inflow_arcs: Vec<PendingArc> = Vec::new();
     let mut outflow_arcs: Vec<PendingArc> = Vec::new();
     let mut direct_in: BTreeMap<structure::BinaryLiteral, i128> = BTreeMap::new();
@@ -126,7 +127,7 @@ pub(super) fn extract_flow_row(
         let is_bin = separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col);
 
         if let Some(selected) =
-            select_bound_link(env, col, *sides, sign, is_bin, bounds_index, &shared)
+            select_bound_link(env, col, *sides, sign, is_bin, bounds_index, shared)
             && let Some(joined) =
                 separate::join_validity(validity, selected.validity, env.scope.lineage)
         {
@@ -393,32 +394,59 @@ fn clamp_vlb(sides: &exact::BoundSides, l0: i128, l1: i128) -> (i128, i128) {
     }
 }
 
-fn count_shared_literals(
-    env: &separate::SeparationEnv<'_>,
-    base: &separate::BaseInequality,
-    bounds_index: &flow_vub::VarBoundsIndex,
-) -> BTreeMap<(structure::BinaryLiteral, TermSign), usize> {
-    let mut counts: BTreeMap<(structure::BinaryLiteral, TermSign), usize> = BTreeMap::new();
-    for (col, coeff) in base.derivation.terms() {
-        let sign = if coeff > 0 {
-            TermSign::Positive
-        } else {
-            TermSign::Negative
-        };
-        // `links(col)` holds at most one link per literal and never a literal on `col` itself,
-        // so every valid link and the column's own literal are distinct per term.
-        for link in bounds_index.links(col) {
-            if structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage) {
-                *counts.entry((link.literal, sign)).or_insert(0) += 1;
+/// `(literal, sign)` keys carried by at least two same-sign terms of one base, sorted for binary
+/// search; both buffers are reused across the bases of one separation call.
+#[derive(Default)]
+pub(super) struct SharedLiterals {
+    keys: Vec<(structure::BinaryLiteral, TermSign)>,
+    shared: Vec<(structure::BinaryLiteral, TermSign)>,
+}
+
+impl SharedLiterals {
+    fn collect(
+        &mut self,
+        env: &separate::SeparationEnv<'_>,
+        base: &separate::BaseInequality,
+        bounds_index: &flow_vub::VarBoundsIndex,
+    ) {
+        self.keys.clear();
+        for (col, coeff) in base.derivation.terms() {
+            let sign = if coeff > 0 {
+                TermSign::Positive
+            } else {
+                TermSign::Negative
+            };
+            // `links(col)` holds at most one link per literal and never a literal on `col` itself,
+            // so every valid link and the column's own literal are distinct per term.
+            self.keys.extend(
+                bounds_index
+                    .links(col)
+                    .iter()
+                    .filter(|link| {
+                        structure::is_valid_at(link.validity, env.scope.level, env.scope.lineage)
+                    })
+                    .map(|link| (link.literal, sign)),
+            );
+            if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
+                let lit = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
+                self.keys.push((lit, sign));
             }
         }
-        if separate::is_binary_column(env.model.problem, env.relaxation.col_sides, col) {
-            let lit = structure::BinaryLiteral::new(col, structure::BinaryPolarity::One);
-            *counts.entry((lit, sign)).or_insert(0) += 1;
-        }
+        // Links ascend by literal, so each term adds presorted runs that the stable sort merges.
+        self.keys.sort();
+        self.shared.clear();
+        self.shared.extend(
+            self.keys
+                .chunk_by(|l, r| l == r)
+                .filter(|run| run.len() >= 2)
+                .filter_map(|run| run.first().copied()),
+        );
     }
 
-    counts
+    /// Whether at least two terms of `sign` carry `literal`.
+    fn is_shared(&self, literal: structure::BinaryLiteral, sign: TermSign) -> bool {
+        self.shared.binary_search(&(literal, sign)).is_ok()
+    }
 }
 
 fn select_bound_link<'a>(
@@ -428,7 +456,7 @@ fn select_bound_link<'a>(
     sign: TermSign,
     is_bin: bool,
     bounds_index: &'a flow_vub::VarBoundsIndex,
-    shared: &BTreeMap<(structure::BinaryLiteral, TermSign), usize>,
+    shared: &SharedLiterals,
 ) -> Option<&'a flow_vub::VarBoundLink> {
     let x_star = env.relaxation.point.get(col.slot()).copied().unwrap_or(0.0);
     let mut best: Option<(bool, bool, f64, &'a flow_vub::VarBoundLink)> = None;
@@ -440,7 +468,7 @@ fn select_bound_link<'a>(
         {
             continue;
         }
-        let is_shared = shared.get(&(link.literal, sign)).copied().unwrap_or(0) >= 2;
+        let is_shared = shared.is_shared(link.literal, sign);
         if is_bin && (link.literal.column == col || !is_shared) {
             continue;
         }

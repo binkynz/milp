@@ -43,7 +43,6 @@ pub(crate) struct ParRootContinuation {
     pub(crate) safe_bound: Option<number::Rational>,
     pub(crate) reduced_costs: Option<verify::RawReducedCostBundle>,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
-    pub(crate) should_restart_root: bool,
 }
 
 /// Outcome of the initial root LP + parallel root portfolio phase prior to root cuts.
@@ -174,9 +173,6 @@ pub(crate) fn run_par_root(
                             safe_bound: best_safe_bound,
                             reduced_costs: best_reduced_costs,
                             incumbent: best_incumbent,
-                            should_restart_root: root_tasks::should_trigger_root_fixing_restart(
-                                prob, fixings, par_pol,
-                            ),
                         },
                     )));
                 }
@@ -324,9 +320,6 @@ pub(crate) fn run_par_root(
                 safe_bound: best_safe_bound,
                 reduced_costs: best_reduced_costs,
                 incumbent: best_incumbent,
-                should_restart_root: root_tasks::should_trigger_root_fixing_restart(
-                    prob, fixings, par_pol,
-                ),
             },
         )));
     }
@@ -694,9 +687,6 @@ pub(crate) fn run_par_root(
         }
     }
 
-    let should_restart_root =
-        root_tasks::should_trigger_root_fixing_restart(prob, fixings, par_pol);
-
     Ok(ParRootOutcome::ContinueToCuts(Box::new(
         ParRootContinuation {
             primals: settled_primals,
@@ -705,7 +695,6 @@ pub(crate) fn run_par_root(
             safe_bound: best_safe_bound,
             reduced_costs: best_reduced_costs,
             incumbent: best_incumbent,
-            should_restart_root,
         },
     )))
 }

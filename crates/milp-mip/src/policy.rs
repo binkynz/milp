@@ -1964,8 +1964,6 @@ impl Default for RootRolePolicy {
 pub struct CutLoopPolicy {
     /// Baseline adaptive cut pass limit before considering deeper passes.
     pub adaptive_root_pass_base: PositiveCount,
-    /// Multiplier applied to root pass caps after a restart.
-    pub adaptive_root_pass_restart_mult: PositiveCount,
     /// Equality row ratio threshold classifying equality-heavy constraint regimes.
     pub regime_eq_ratio_per_mille: PerMille,
     /// Integer variable ratio threshold classifying integer-rich regimes.
@@ -1990,7 +1988,6 @@ impl Default for CutLoopPolicy {
     fn default() -> Self {
         Self {
             adaptive_root_pass_base: PositiveCount::const_new(16),
-            adaptive_root_pass_restart_mult: PositiveCount::const_new(2),
             regime_eq_ratio_per_mille: PerMille::const_clamped(900),
             regime_int_ratio_per_mille: PerMille::const_clamped(300),
             regime_nonfrac_mult: PositiveCount::const_new(1),

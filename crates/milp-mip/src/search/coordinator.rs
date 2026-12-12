@@ -63,6 +63,9 @@ pub(crate) struct ResumableTreeState {
     pub(crate) root_basis: Option<basis::BasisState>,
     pub(crate) initial_postsolve: Arc<postsolve::Postsolve>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+    /// Entry root's table, kept after a root restart for the next level (see
+    /// [`handoff_reduced_costs`]).
+    pub(crate) entry_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) restarts_done: u32,
     pub(crate) initial_root_dual: Option<number::Rational>,
     pub(crate) symmetry_first_branch_done: bool,
@@ -644,7 +647,6 @@ pub(crate) fn solve_single_level_with_control(
                     carried_incumbent: initial_incumbent.clone(),
                     exact_held: &input.exact_held,
                     warm_basis: input.clone_state.carried_basis.as_ref(),
-                    is_restart: false,
                     cancel,
                     resume: resume_root,
                     prior_root_lp_sub_ticks,
@@ -1013,7 +1015,6 @@ pub(crate) fn solve_single_level_with_control(
     let root_lb = ready.best_dual_bound;
     let root_inc = ready.incumbent;
     let root_reduced_costs = ready.root_reduced_costs;
-    let should_restart_root = ready.should_restart_root;
     let zero_root_flags = ready.zero_root_flags;
     let initial_worker0_lp = ready.initial_worker0_lp;
     let root_completion = ready.completion;
@@ -1110,6 +1111,7 @@ pub(crate) fn solve_single_level_with_control(
         root_basis,
         initial_postsolve,
         root_reduced_costs,
+        entry_reduced_costs: None,
         restarts_done: 0,
         initial_root_dual,
         symmetry_first_branch_done: false,
@@ -1133,16 +1135,18 @@ pub(crate) fn solve_single_level_with_control(
         is_vipr,
     };
 
-    let proved_infeasible_during_search = should_restart_root
-        && mip_policy.cert.mode != policy::CertifiedMode::Vipr
-        && mip_policy.search.epoch.restarts_max.get() > 0
-        && run_root_restart(
-            &mut tree_state,
-            None,
-            &env,
-            (&mut global_clock, &mut global_metrics, &mut heur_ledger),
-            observer,
-        )? == RestartStep::Infeasible;
+    let proved_infeasible_during_search = restart::should_restart_at_tree_entry(
+        &tree_state.coord,
+        &tree_state.ctx_arc,
+        mip_policy,
+        tree_state.restarts_done,
+    ) && run_root_restart(
+        &mut tree_state,
+        None,
+        &env,
+        (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+        observer,
+    )? == RestartStep::Infeasible;
 
     run_tree_search_loop(
         tree_state,
@@ -1153,6 +1157,37 @@ pub(crate) fn solve_single_level_with_control(
         heur_ledger,
         observer,
     )
+}
+
+/// Whether the tree still searches the level's entry formulation or a restarted one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Formulation {
+    Entry,
+    Restarted,
+}
+
+impl Formulation {
+    fn of(ctx: &state::LevelContext, initial_postsolve: &Arc<postsolve::Postsolve>) -> Self {
+        if Arc::ptr_eq(&ctx.problems.postsolve, initial_postsolve) {
+            Self::Entry
+        } else {
+            Self::Restarted
+        }
+    }
+}
+
+/// The table that prices the entry formulation, the one the next level's optimal-face fixings
+/// read through the entry postsolve. A restarted root's table prices the fixed formulation,
+/// whose cutoff fixings exclude the optimal face, so the entry table outlives the restart.
+fn handoff_reduced_costs<T>(
+    formulation: Formulation,
+    current: Option<T>,
+    entry: Option<T>,
+) -> Option<T> {
+    match formulation {
+        Formulation::Entry => current,
+        Formulation::Restarted => entry,
+    }
 }
 
 /// Effect of [`run_root_restart`] on the tree loop.
@@ -1182,6 +1217,7 @@ fn run_root_restart(
         root::RootCutSchedule::RunInStage3
     };
     let fresh = resume.is_none();
+    let formulation = Formulation::of(&tree.ctx_arc, &tree.initial_postsolve);
     let hooks = restart::RootRestartHooks {
         global_clock: &mut *global_clock,
         global_metrics: &mut *global_metrics,
@@ -1243,7 +1279,11 @@ fn run_root_restart(
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
     tree.initial_root_dual = tree.coord.best_dual_bound.clone();
     tree.root_basis = None;
-    tree.root_reduced_costs = None;
+    tree.entry_reduced_costs = handoff_reduced_costs(
+        formulation,
+        tree.root_reduced_costs.take(),
+        tree.entry_reduced_costs.take(),
+    );
     if let Some(r) = restarted {
         tree.root_basis = r.root_basis;
         tree.root_reduced_costs = r.root_reduced_costs;
@@ -1614,11 +1654,11 @@ fn run_tree_search_loop(
             active_level,
             mip_policy,
             root_basis: tree.root_basis,
-            // After a root restart the table prices the fixed formulation, whose cutoff fixings
-            // exclude the optimal face, so it is not handed to the next level.
-            root_reduced_costs: tree
-                .root_reduced_costs
-                .filter(|_| Arc::ptr_eq(&tree.ctx_arc.problems.postsolve, &tree.initial_postsolve)),
+            root_reduced_costs: handoff_reduced_costs(
+                Formulation::of(&tree.ctx_arc, &tree.initial_postsolve),
+                tree.root_reduced_costs,
+                tree.entry_reduced_costs,
+            ),
             root_postsolve: Some(tree.initial_postsolve),
             proved_infeasible: proved_infeasible_during_search,
             stop_reason: stop_reason_opt,
@@ -1979,4 +2019,30 @@ fn map_pseudocosts_to_reduced(
         };
         (ps.unmerged_original_column(red_col) == Some(orig_col)).then_some(red_col)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn entry_reduced_costs_outlive_every_root_restart_across_ladder() {
+        for restarts in [1_u32, 2, 3] {
+            // Tables are tagged by the generation that priced them; generation 0 is the entry.
+            let mut current = Some(0_u32);
+            let mut entry = None;
+            let mut formulation = super::Formulation::Entry;
+            for generation in 1..=restarts {
+                entry = super::handoff_reduced_costs(formulation, current.take(), entry.take());
+                current = Some(generation);
+                formulation = super::Formulation::Restarted;
+            }
+            assert_eq!(
+                super::handoff_reduced_costs(formulation, current, entry),
+                Some(0)
+            );
+        }
+        assert_eq!(
+            super::handoff_reduced_costs(super::Formulation::Entry, Some(0_u32), None),
+            Some(0)
+        );
+    }
 }

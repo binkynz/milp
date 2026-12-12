@@ -3,6 +3,8 @@
 //! # References
 //!
 //! - Tobias Achterberg (2007). Constraint Integer Programming. PhD thesis, Technische Universität Berlin. Published by Cuvillier, Göttingen, 2009.
+//! - Eugene W. Myers (1983). An applicative random-access stack. Information Processing Letters
+//!   17(5):241-248.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -41,6 +43,8 @@ impl NodeId {
 /// Persistent parent-linked ancestry chain from the tree root down to a node.
 ///
 /// Children share their parent's `Arc` chain in `O(1)` space; equality compares node ids in order.
+/// Each link also keeps a skew-binary jump pointer, so ancestor queries on chains whose ids ascend
+/// from the root (as tree-allocated ids do) take `O(log depth)`; other chains are walked linearly.
 /// Dropping deep lineages is iterative and stack-safe.
 #[derive(Clone, Debug, Default)]
 pub struct Lineage {
@@ -54,7 +58,9 @@ impl Lineage {
             last: Some(Arc::new(Link {
                 id,
                 parent: None,
+                jump: None,
                 length: 1,
+                ascending: true,
             })),
         }
     }
@@ -71,20 +77,36 @@ impl Lineage {
 
     /// Creates a child lineage descending from `fork`.
     pub fn below(fork: &Lineage, id: NodeId) -> Lineage {
+        let parent = fork.last.as_ref();
+        // Myers' rule: jump twice as far as the parent when its two jump spans are equal.
+        let jump = parent.map(|p| {
+            match p
+                .jump
+                .as_ref()
+                .and_then(|j| j.jump.as_ref().map(|jj| (j, jj)))
+            {
+                Some((j, jj))
+                    if p.length.saturating_sub(j.length) == j.length.saturating_sub(jj.length) =>
+                {
+                    Arc::clone(jj)
+                }
+                _ => Arc::clone(p),
+            }
+        });
         Lineage {
             last: Some(Arc::new(Link {
                 id,
-                parent: fork.last.clone(),
+                parent: parent.cloned(),
+                jump,
                 length: fork.len().saturating_add(1),
+                ascending: parent.is_none_or(|p| p.ascending && p.id < id),
             })),
         }
     }
 
     /// Returns the zero-based depth of `id` on this lineage, or `None` if absent.
     pub fn depth(&self, id: NodeId) -> Option<usize> {
-        self.up()
-            .find(|link| link.id == id)
-            .map(|link| link.length.saturating_sub(1))
+        self.find(id).map(|link| link.length.saturating_sub(1))
     }
 
     /// Returns `true` if `id` is an ancestor of (or equal to) this lineage's node.
@@ -119,6 +141,29 @@ impl Lineage {
         self.up().skip(1).map(|link| (link.id, 1))
     }
 
+    fn find(&self, id: NodeId) -> Option<&Link> {
+        let mut cur = self.last.as_deref();
+        while let Some(link) = cur {
+            if link.id == id {
+                return Some(link);
+            }
+            if !link.ascending {
+                cur = link.parent.as_deref();
+                continue;
+            }
+            // Ids ascend from the root: everything above `link` is smaller, and every link skipped
+            // by a jump that lands at or above `id` is larger than `id`.
+            if link.id < id {
+                return None;
+            }
+            cur = match link.jump.as_deref() {
+                Some(jump) if jump.id >= id => Some(jump),
+                _ => link.parent.as_deref(),
+            };
+        }
+        None
+    }
+
     fn up(&self) -> impl Iterator<Item = &Link> + '_ {
         std::iter::successors(self.last.as_deref(), |link| link.parent.as_deref())
     }
@@ -149,16 +194,24 @@ impl Hash for Lineage {
 struct Link {
     id: NodeId,
     parent: Option<Arc<Link>>,
+    jump: Option<Arc<Link>>,
     length: usize,
+    ascending: bool,
 }
 
 // A long list is let go one link at a time, so a deep tree's lineage never recurses its depth.
+// A jump target is a strict ancestor still held through `parent`, so releasing it first frees
+// nothing.
 impl Drop for Link {
     fn drop(&mut self) {
+        drop(self.jump.take());
         let mut next = self.parent.take();
         while let Some(link) = next {
             next = match Arc::try_unwrap(link) {
-                Ok(mut alone) => alone.parent.take(),
+                Ok(mut alone) => {
+                    drop(alone.jump.take());
+                    alone.parent.take()
+                }
                 Err(_) => None,
             };
         }
@@ -209,5 +262,31 @@ mod tests {
         assert_eq!(deep.len(), 100_000);
         assert_eq!(deep.depth(id(0)), Some(0));
         drop(deep);
+    }
+
+    #[test]
+    fn ancestor_queries_match_a_linear_walk_on_ascending_and_mixed_chains() {
+        for (step, len) in [(1_u64, 1_u64), (1, 2), (2, 3), (3, 17), (1, 64), (5, 257)] {
+            let mut chain = node::Lineage::root(id(0));
+            let mut ids = vec![id(0)];
+            for k in 1..len {
+                chain = chain.child(id(k * step));
+                ids.push(id(k * step));
+            }
+            // A sibling branch interleaves ids that never sit on `chain`.
+            let mut mixed = chain.child(id(1));
+            mixed = mixed.child(id(len * step + 7));
+            let mixed_ids: Vec<node::NodeId> = mixed.ids().collect();
+            for probe in 0..(len * step + 9) {
+                let want = ids.iter().position(|&x| x == id(probe));
+                assert_eq!(
+                    chain.depth(id(probe)),
+                    want,
+                    "step {step} len {len} probe {probe}"
+                );
+                let mixed_want = mixed_ids.iter().rposition(|&x| x == id(probe));
+                assert_eq!(mixed.depth(id(probe)), mixed_want, "mixed probe {probe}");
+            }
+        }
     }
 }
