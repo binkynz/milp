@@ -219,9 +219,88 @@ fn probe_rlib(
 fn normalize_stderr(raw: &str, ui_dir: &Path, manifest_dir: &Path) -> String {
     let ui_str = ui_dir.to_string_lossy();
     let manifest_str = manifest_dir.to_string_lossy();
-    raw.replace(ui_str.as_ref(), "$DIR")
+    let replaced = raw
+        .replace(ui_str.as_ref(), "$DIR")
         .replace(manifest_str.as_ref(), "$CARGO_MANIFEST_DIR")
-        .replace('\r', "")
+        .replace('\r', "");
+
+    let trailing_newline = replaced.ends_with('\n');
+    let out: Vec<String> = replaced.lines().map(normalize_rust_src_line).collect();
+    let mut joined = out.join("\n");
+    if trailing_newline && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn normalize_rust_src_line(line: &str) -> String {
+    for marker in ["--> ", "::: "] {
+        if let Some((prefix, rest)) = line.split_once(marker)
+            && let Some(normalized) = normalize_rust_src_path(rest)
+        {
+            return format!("{prefix}{marker}{normalized}");
+        }
+    }
+    line.to_owned()
+}
+
+fn normalize_rust_src_path(rest: &str) -> Option<String> {
+    let rest_fwd = rest.replace('\\', "/");
+    let is_abs_unix = rest_fwd.starts_with('/');
+    let is_abs_win = rest_fwd.as_bytes().get(1..3) == Some(b":/")
+        && rest_fwd
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+    if !is_abs_unix && !is_abs_win {
+        return None;
+    }
+
+    const RUSTLIB_PREFIX: &str = "/lib/rustlib/src/rust";
+    const RUSTLIB_MARKER: &str = "/lib/rustlib/src/rust/library/";
+    if let Some(idx) = rest_fwd.find(RUSTLIB_MARKER)
+        && let Some(suffix) = rest_fwd.get(idx + RUSTLIB_PREFIX.len()..)
+    {
+        return Some(format!("$RUST_SRC{suffix}"));
+    }
+
+    for lib_marker in [
+        "/library/core/",
+        "/library/alloc/",
+        "/library/std/",
+        "/library/proc_macro/",
+        "/library/test/",
+    ] {
+        if let Some(idx) = rest_fwd.find(lib_marker)
+            && let Some(suffix) = rest_fwd.get(idx..)
+        {
+            return Some(format!("$RUST_SRC{suffix}"));
+        }
+    }
+
+    None
+}
+
+#[test]
+fn normalize_stderr_strips_sysroot_library_prefixes() {
+    let ui = Path::new("/workspace/crates/milp/tests/ui");
+    let manifest = Path::new("/workspace/crates/milp");
+    let raw = "\
+error[E0080]: evaluation panicked
+  --> /workspace/crates/milp/tests/ui/case.rs:1:1
+  --> /sysroot/toolchains/stable/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> /rustc/deadbeef/library/core/src/panic.rs:62:9
+  --> C:\\sysroot\\toolchains\\lib\\rustlib\\src\\rust\\library\\std\\src\\panicking.rs:10:5
+";
+    let got = normalize_stderr(raw, ui, manifest);
+    let expected = "\
+error[E0080]: evaluation panicked
+  --> $DIR/case.rs:1:1
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/std/src/panicking.rs:10:5
+";
+    assert_eq!(got, expected);
 }
 
 fn assert_stderr_matches(rs_path: &Path, expected: &str, actual: &str) {

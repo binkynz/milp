@@ -5,7 +5,7 @@ error[E0080]: evaluation panicked: work_units! requires a value in WorkUnits::MI
    |                                ^^^^^^^^^^^^^^^^^^^^ evaluation of `_A` failed inside this call
    |
 note: inside `milp::__private::work_units`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -20,7 +20,7 @@ error[E0080]: evaluation panicked: time_limit! requires a duration in 1 ms ..= 2
    |                                ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_B` failed inside this call
    |
 note: inside `milp::__private::time_limit_millis`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -37,7 +37,7 @@ error[E0080]: evaluation panicked: time_limit! requires a duration in 1 ms ..= 2
 note: inside `milp::__private::time_limit_hours`
   --> crates/milp/src/__private.rs:48:22
 note: inside `milp::__private::time_limit_secs`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -52,7 +52,7 @@ error[E0080]: evaluation panicked: proof_memory! requires a limit in 1 MiB ..= 6
    |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_D` failed inside this call
    |
 note: inside `milp::__private::proof_memory_mib`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -67,7 +67,7 @@ error[E0080]: evaluation panicked: tree_memory! requires a limit in 16 MiB ..= 2
    |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_E` failed inside this call
    |
 note: inside `milp::__private::tree_memory_mib`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -82,7 +82,7 @@ error[E0080]: evaluation panicked: tolerance_ratio! requires 0 <= numerator <= d
    |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_F` failed inside this call
    |
 note: inside `milp::__private::tolerance_ratio`
-  --> /home/sean/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src/panic.rs:62:9
+  --> $RUST_SRC/library/core/src/panic.rs:62:9
    |
 62 |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
