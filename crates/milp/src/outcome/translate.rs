@@ -69,6 +69,7 @@ pub(crate) fn translate_event(
             nodes_explored,
             best_dual_bound,
             cumulative_sub_ticks,
+            tree_progress,
         } => Some(outcome::ProgressEvent::EpochCommitted {
             epoch: *epoch,
             nodes_explored: *nodes_explored,
@@ -76,6 +77,10 @@ pub(crate) fn translate_event(
                 .as_ref()
                 .map(|b| unscale_objective(b, 0, senses, rescale)),
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
+            tree_progress_ppm: tree_progress.ppm(),
+            tree_remaining_work_units: tree_progress
+                .remaining_work_sub_ticks()
+                .map(clock::DetClock::sub_ticks_to_work_units),
         }),
         mip_search::SearchEvent::LexLevelSettled { outcome: lvl } => {
             Some(outcome::ProgressEvent::LevelSettled {

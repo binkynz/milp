@@ -13,7 +13,7 @@ use milp_exact::number;
 use crate::branch;
 use crate::cert;
 use crate::heur;
-use crate::kernel::{metrics, model};
+use crate::kernel::{estimate, metrics, model};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::presolve::record as presolve_record;
@@ -525,6 +525,8 @@ pub enum SearchEvent {
         best_dual_bound: Option<number::Rational>,
         /// Cumulative deterministic solve sub-ticks after the commit.
         cumulative_sub_ticks: u64,
+        /// Closed tree weight and estimated remaining tree work after the commit.
+        tree_progress: estimate::TreeProgress,
     },
     /// Lexicographic level finished execution and recorded hold transition state.
     LexLevelSettled {

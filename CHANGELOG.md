@@ -16,6 +16,11 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   tree weight exactly in fixed point and extrapolates remaining tree work from the progress rate
   over the last half of tree work (Hendel et al. 2022); `Stats` reports `tree_progress_ppm` and
   `tree_remaining_work_units`. Telemetry only; no search decision reads it.
+- **Tree estimate on progress events (`milp`, `milp-mip`, `bench/`, breaking):**
+  `ProgressEvent::EpochCommitted` carries `tree_progress_ppm` and `tree_remaining_work_units` (and
+  `SearchEvent::EpochCommitted` the `TreeProgress` snapshot); `milp-bench run --out` appends
+  `tree_weight_final` and `tree_estimate_error`, the work-weighted mean `|log2|` ratio of predicted
+  to actual total work on trees that close.
 - **Incumbent attribution telemetry:** Every solve records the producer (node LP, warm start,
   caller, or heuristic rule), search stage, and cumulative work of its first and final incumbent
   (`milp_mip::search::LevelOutcome::incumbent_trail`, `milp::outcome::Stats::first_incumbent` /

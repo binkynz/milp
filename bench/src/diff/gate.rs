@@ -213,6 +213,8 @@ mod tests {
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
                 gap_integral: None,
                 primal_integral: None,
+                tree_weight_final: None,
+                tree_estimate_error: None,
             },
             phases: None,
         }
@@ -297,6 +299,8 @@ mod tests {
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
                 gap_integral: None,
                 primal_integral: None,
+                tree_weight_final: None,
+                tree_estimate_error: None,
             },
             phases: None,
         }
@@ -635,6 +639,8 @@ mod tests {
                 incumbent_trail: crate::BenchIncumbentTrail::default(),
                 gap_integral: None,
                 primal_integral: None,
+                tree_weight_final: None,
+                tree_estimate_error: None,
             },
             phases: None,
         }

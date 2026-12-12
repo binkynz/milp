@@ -156,6 +156,8 @@ pub(super) fn run_instance(
             incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
             gap_integral: None,
             primal_integral: None,
+            tree_weight_final: None,
+            tree_estimate_error: None,
         },
         phases: Some(phases),
     }

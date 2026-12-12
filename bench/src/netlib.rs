@@ -645,6 +645,8 @@ fn evaluate_optimal(
             incumbent_trail: crate::BenchIncumbentTrail::default(),
             gap_integral: None,
             primal_integral: None,
+            tree_weight_final: None,
+            tree_estimate_error: None,
         },
         phases: None,
     }
@@ -734,6 +736,8 @@ fn evaluate_unbounded(
             incumbent_trail: crate::BenchIncumbentTrail::default(),
             gap_integral: None,
             primal_integral: None,
+            tree_weight_final: None,
+            tree_estimate_error: None,
         },
         phases: None,
     }
@@ -797,6 +801,8 @@ fn infeasible_row(
             incumbent_trail: crate::BenchIncumbentTrail::default(),
             gap_integral: None,
             primal_integral: None,
+            tree_weight_final: None,
+            tree_estimate_error: None,
         },
         phases: None,
     }

@@ -531,6 +531,7 @@ pub(crate) fn commit_barrier_epoch(
             nodes_explored: targets.global_metrics.nodes_processed(),
             best_dual_bound: coord.best_dual_bound.clone(),
             cumulative_sub_ticks: targets.global_clock.cumulative_sub_ticks(),
+            tree_progress: progress,
         });
 
     let new_inc_obj = coord

@@ -844,6 +844,12 @@ pub enum ProgressEvent {
         dual_bound: Option<exact::Rational>,
         /// Cumulative deterministic work units spent at the commit.
         work_units: u64,
+        /// Closed fraction of the tree after the commit, in parts per million (see
+        /// [`Stats::tree_progress_ppm`]).
+        tree_progress_ppm: u32,
+        /// Estimated work units the tree still needs after the commit (see
+        /// [`Stats::tree_remaining_work_units`]).
+        tree_remaining_work_units: Option<u64>,
     },
     /// Completed a lexicographic objective level.
     LevelSettled {

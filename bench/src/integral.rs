@@ -203,6 +203,8 @@ mod tests {
                 nodes_explored: 0,
                 dual_bound: Some(exact::Rational::from(bound)),
                 work_units: work,
+                tree_progress_ppm: 0,
+                tree_remaining_work_units: None,
             },
         );
     }

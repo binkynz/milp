@@ -13,7 +13,7 @@ use milp_core::{raw, scale};
 use milp_exact::decimal;
 use milp_format::mps as fmt_mps;
 
-use crate::{checker, integral, manifest, runner};
+use crate::{checker, estimate, integral, manifest, runner};
 
 /// Curated 30-instance MIPLIB panel (`--only near-opt`) targeting tight-gap, symmetric, and
 /// brittle instances.
@@ -237,8 +237,10 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         .with_budget(options::Budget::Work(work_units))
         .with_parallelism(parallelism);
 
-    let mut recorder =
-        integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned()));
+    let mut recorder = RunRecorder {
+        gap: integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned())),
+        tree: estimate::TreeRecorder::new(),
+    };
     let cancel = exec::CancelToken::new();
     let timed = runner::run_with_timeout(req.timeout, &cancel, || {
         loaded.solve_with(&opts, &[], Some(&cancel), Some(&mut recorder))
@@ -278,6 +280,19 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
     )
 }
 
+/// Observer feeding both the gap integrals and the tree-estimate accuracy of one run.
+struct RunRecorder {
+    gap: integral::GapRecorder,
+    tree: estimate::TreeRecorder,
+}
+
+impl outcome::Observer for RunRecorder {
+    fn on_event(&mut self, event: &outcome::ProgressEvent) {
+        self.gap.on_event(event);
+        self.tree.on_event(event);
+    }
+}
+
 struct MiplibEvalContext<'a> {
     entry: &'a manifest::MiplibEntry,
     group: &'a str,
@@ -293,7 +308,7 @@ fn evaluate_miplib_outcome(
     ctx: &MiplibEvalContext<'_>,
     out: &outcome::Outcome,
     timed_out: bool,
-    recorder: integral::GapRecorder,
+    recorder: RunRecorder,
     started: Instant,
 ) -> crate::BenchRow {
     let MiplibEvalContext {
@@ -388,7 +403,8 @@ fn evaluate_miplib_outcome(
     };
 
     let stats = out.stats();
-    let integrals = recorder.finish(&integral::Terminal {
+    let tree = recorder.tree.finish(stats.tree_progress_ppm);
+    let integrals = recorder.gap.finish(&integral::Terminal {
         objective: objective.as_ref(),
         bound: bound.as_ref(),
         closure: if matches!(
@@ -436,6 +452,8 @@ fn evaluate_miplib_outcome(
             incumbent_trail: crate::BenchIncumbentTrail::from_stats(stats),
             gap_integral: Some(integrals.gap),
             primal_integral: integrals.primal,
+            tree_weight_final: tree.weight_final,
+            tree_estimate_error: tree.error,
         },
         phases: Some(phases),
     }
@@ -540,6 +558,8 @@ fn judge_trivial_infeasible(
             incumbent_trail: crate::BenchIncumbentTrail::default(),
             gap_integral: Some(trivial.gap),
             primal_integral: trivial.primal,
+            tree_weight_final: None,
+            tree_estimate_error: None,
         },
         phases: None,
     }
