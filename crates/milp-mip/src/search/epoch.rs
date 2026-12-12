@@ -5,7 +5,8 @@ use milp_exact::number;
 
 use crate::branch::store;
 use crate::heur;
-use crate::kernel::metrics;
+use crate::heur::{dive, verify};
+use crate::kernel::{metrics, model, propagation};
 use crate::policy;
 use crate::search;
 
@@ -29,6 +30,122 @@ pub(crate) const fn tree_lp_axis_sub_ticks(
     } else {
         node_lp_sub
     }
+}
+
+/// Model-size prices (in sub-ticks) of one tree heuristic call's fixed setup and step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeRuleCosts {
+    /// Propagator, trail and objective setup (Scan work).
+    setup_sub_ticks: u64,
+    /// One fixpoint sweep from the full root queue: the step of an LP-free rule.
+    pass_sub_ticks: u64,
+    /// Percent of an LP-backed frame left to search after the completion reserve.
+    search_share_percent: u64,
+}
+
+impl TreeRuleCosts {
+    /// Prices the setup and one sweep on `km` with the clock family `weights`.
+    #[must_use]
+    pub(crate) fn for_model(km: &model::Model, weights: clock::FamilyWeights) -> Self {
+        let setup_ops = propagation::Propagation::setup_ops_for(km)
+            .saturating_add(verify::trail_setup_ops(km, None))
+            .saturating_add(verify::objective_coeffs_ops(km, 0).saturating_mul(2));
+        let search_share_percent = if verify::has_continuous_columns(km) {
+            100_u64.saturating_sub(dive::DEFERRED_COMPLETION_RESERVE_PERCENT)
+        } else {
+            100
+        };
+        Self {
+            setup_sub_ticks: weights.charge_for(clock::CounterFamily::Scan, setup_ops),
+            pass_sub_ticks: weights.charge_for(
+                clock::CounterFamily::Propagation,
+                propagation::Propagation::sweep_ops_for(km),
+            ),
+            search_share_percent,
+        }
+    }
+
+    /// Cost of a call of `rule` that takes `steps` steps: a mean node LP (root LP before the
+    /// first node) grossed up for the completion reserve if LP-backed, else one sweep.
+    fn call_sub_ticks(
+        self,
+        rule: heur::ledger::RuleFamily,
+        steps: u64,
+        search_metrics: &metrics::Metrics,
+    ) -> u64 {
+        if !is_lp_backed(rule) {
+            return self
+                .setup_sub_ticks
+                .saturating_add(self.pass_sub_ticks.saturating_mul(steps));
+        }
+        let lp_step_sub = search_metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp)
+            .checked_div(search_metrics.nodes_processed())
+            .filter(|&mean| mean > 0)
+            .unwrap_or_else(|| search_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+        let search_need = self
+            .setup_sub_ticks
+            .saturating_add(lp_step_sub.saturating_mul(steps));
+        search_need
+            .saturating_mul(100)
+            .checked_div(self.search_share_percent)
+            .unwrap_or(search_need)
+    }
+}
+
+const fn is_lp_backed(rule: heur::ledger::RuleFamily) -> bool {
+    matches!(
+        rule,
+        heur::ledger::RuleFamily::Dive(_) | heur::ledger::RuleFamily::FeasibilityPump
+    )
+}
+
+/// Smallest useful tree budget (sub-ticks) of `rule`: setup plus
+/// [`dive::min_useful_lp_steps`] LP steps (LP-backed) or one sweep (LP-free), raised to twice
+/// the family's mean tree call up to [`standard_tree_budget_ceiling`], so a rule that keeps
+/// exhausting its budget gets doubling calls at halving frequency.
+#[must_use]
+pub(crate) fn min_useful_tree_cost_sub_ticks(
+    rule: heur::ledger::RuleFamily,
+    costs: TreeRuleCosts,
+    search_metrics: &metrics::Metrics,
+    ledger: &heur::HeuristicLedger,
+    heur_pol: &policy::HeurPolicy,
+) -> u64 {
+    let steps = if is_lp_backed(rule) {
+        dive::min_useful_lp_steps(heur_pol)
+    } else {
+        1
+    };
+    let estimate = costs.call_sub_ticks(rule, steps, search_metrics);
+    let doubled_history = ledger
+        .tree_family_average_work_sub_ticks(rule)
+        .saturating_mul(2)
+        .min(standard_tree_budget_ceiling(
+            rule,
+            costs,
+            search_metrics,
+            heur_pol,
+        ));
+
+    estimate.max(doubled_history).max(1)
+}
+
+/// Largest Standard tree budget (sub-ticks) of `rule`: `1/16` of the LP reference work,
+/// bounded by a call over the full dive planning horizon ([`dive::planning_depth`] steps).
+#[must_use]
+pub(crate) fn standard_tree_budget_ceiling(
+    rule: heur::ledger::RuleFamily,
+    costs: TreeRuleCosts,
+    search_metrics: &metrics::Metrics,
+    heur_pol: &policy::HeurPolicy,
+) -> u64 {
+    let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+    let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
+    let horizon = u64::try_from(dive::planning_depth(heur_pol)).unwrap_or(u64::MAX);
+
+    (lp_ref / 16).min(costs.call_sub_ticks(rule, horizon, search_metrics))
 }
 
 /// Paused node task paired with its partial [`store::StoredNode`] awaiting deterministic resume.
@@ -78,6 +195,7 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) root_sub_mip_sub_ticks: u64,
     pub(crate) has_fresh_tree_frac_snapshot: bool,
     pub(crate) mip_policy: &'a policy::MipPolicy,
+    pub(crate) rule_costs: TreeRuleCosts,
 }
 
 pub(crate) fn tree_cuts_budget_allows(
@@ -417,7 +535,11 @@ fn select_due_tree_slot(
     } else {
         INC_RULES
     };
+    // LNS rules are admitted first-fit in ring order. Standard rules are served
+    // least-recently-run first; an unfunded head blocks cheaper rules so they cannot starve it.
     let start_idx = (epoch_index as usize) % ring.len();
+    let mut lns_pick: Option<(usize, policy::HeuristicSlot, u64)> = None;
+    let mut std_head: Option<StdHead> = None;
     for offset in 0..ring.len() {
         let Some(rule) = ring.get((start_idx + offset) % ring.len()).copied() else {
             continue;
@@ -434,7 +556,7 @@ fn select_due_tree_slot(
             continue;
         }
         let phase_allowed = match lns_class {
-            heur::LnsClass::Lns => allow_lns,
+            heur::LnsClass::Lns => allow_lns && lns_pick.is_none(),
             heur::LnsClass::Standard => allow_std,
         };
         let due_lp_sub =
@@ -458,21 +580,55 @@ fn select_due_tree_slot(
             },
             heur_pol,
         );
-        let remaining_cap = match lns_class {
-            heur::LnsClass::Lns => max_lns_heur.saturating_sub(tree_sub_mip_sub),
-            heur::LnsClass::Standard => max_std_heur.saturating_sub(tree_heur_sub),
-        };
-        let min_cap_required = if lns_class == heur::LnsClass::Lns {
-            min_tree_lns_budget_sub_ticks(&heur_pol.submip)
-        } else {
-            1
-        };
-        if allowance.sub_ticks() >= min_cap_required && remaining_cap >= min_cap_required {
-            return Some((slot, remaining_cap));
+        match lns_class {
+            heur::LnsClass::Lns => {
+                let remaining_cap = max_lns_heur.saturating_sub(tree_sub_mip_sub);
+                let min_cap_required = min_tree_lns_budget_sub_ticks(&heur_pol.submip);
+                if allowance.sub_ticks() >= min_cap_required && remaining_cap >= min_cap_required {
+                    lns_pick = Some((offset, slot, remaining_cap));
+                }
+            }
+            heur::LnsClass::Standard => {
+                let idle_lp_sub = due_lp_sub.saturating_sub(ledger.tree_lp_checkpoint(slot));
+                if std_head.is_none_or(|head| idle_lp_sub > head.idle_lp_sub) {
+                    std_head = Some(StdHead {
+                        offset,
+                        rule,
+                        idle_lp_sub,
+                        allowance_sub_ticks: allowance.sub_ticks(),
+                    });
+                }
+            }
         }
     }
 
-    None
+    let std_pick = std_head.and_then(|head| {
+        let remaining_cap = max_std_heur.saturating_sub(tree_heur_sub);
+        let floor =
+            min_useful_tree_cost_sub_ticks(head.rule, input.rule_costs, metrics, ledger, heur_pol);
+        (remaining_cap >= floor).then(|| {
+            (
+                head.offset,
+                head.rule.slot(),
+                remaining_cap.min(head.allowance_sub_ticks.max(floor)),
+            )
+        })
+    });
+
+    match (lns_pick, std_pick) {
+        (Some(lns), Some(std)) => Some(if lns.0 < std.0 { lns } else { std }),
+        (pick, None) | (None, pick) => pick,
+    }
+    .map(|(_, slot, cap)| (slot, cap))
+}
+
+/// Least-recently-run due Standard rule considered by [`select_due_tree_slot`].
+#[derive(Clone, Copy)]
+struct StdHead {
+    offset: usize,
+    rule: heur::ledger::RuleFamily,
+    idle_lp_sub: u64,
+    allowance_sub_ticks: u64,
 }
 
 #[cfg(test)]
@@ -481,12 +637,305 @@ mod tests {
     use milp_core::space::node as space_node;
     use milp_exact::number;
 
+    use milp_core::problem;
+
     use crate::branch::store;
     use crate::heur;
     use crate::heur::ledger as h_ledger;
-    use crate::kernel::metrics;
+    use crate::kernel::{metrics, model};
     use crate::policy;
     use crate::search;
+
+    /// Builds an `n`-column binary conflict chain (`x_i + x_{i+1} <= 1`, maximize the sum), so
+    /// rows, columns, and nonzeros all grow linearly with `n`.
+    fn chain_model(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+        for pair in vars.windows(2) {
+            b.add_linear(
+                pair.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::le(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&c| (c, -1_i64)).collect::<Vec<_>>(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        model::Model::from_problem(&prob).expect("km")
+    }
+
+    /// Metrics after `nodes` tree nodes costing `node_lp_wu` work units of LP each.
+    fn tree_metrics(nodes: u64, node_lp_wu: u64, tree_heur_sub: u64) -> metrics::Metrics {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut m = metrics::Metrics::new();
+        m.merge_delta(&metrics::MetricsDelta {
+            nodes_processed: nodes,
+            ..Default::default()
+        });
+        m.record_phase(metrics::Phase::NodeLp, wu(node_lp_wu.saturating_mul(nodes)));
+        m.record_phase(metrics::Phase::TreeHeuristics, tree_heur_sub);
+        m
+    }
+
+    /// Standard-rule pool `lp_ref / 5 + 16k` before any incumbent, as planned by
+    /// [`super::select_due_tree_slot`].
+    fn no_inc_std_pool(m: &metrics::Metrics) -> u64 {
+        let lp_ref = m
+            .phase_sub_ticks(metrics::Phase::NodeLp)
+            .saturating_add(m.phase_sub_ticks(metrics::Phase::RootLp) / 2);
+        (lp_ref / 5).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384))
+    }
+
+    /// Ledger past its one-shot deferred root pass, so plans use the periodic tree slots.
+    fn tree_ledger() -> heur::HeuristicLedger {
+        let mut ledger = heur::HeuristicLedger::new();
+        ledger.mark_deferred_root_fired();
+        ledger
+    }
+
+    fn plan_single_slot(
+        m: &metrics::Metrics,
+        ledger: &heur::HeuristicLedger,
+        costs: super::TreeRuleCosts,
+        mip_policy: &policy::MipPolicy,
+    ) -> Option<(policy::HeuristicSlot, u64)> {
+        let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+        let mut paused = Vec::new();
+        let plan = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 1,
+            num_workers: 1,
+            frontier: &mut frontier,
+            paused_tasks: &mut paused,
+            best_incumbent: None,
+            best_dual_bound: None,
+            search_metrics: m,
+            heur_ledger: ledger,
+            root_sub_mip_sub_ticks: 0,
+            has_fresh_tree_frac_snapshot: false,
+            mip_policy,
+            rule_costs: costs,
+        });
+        let assign = plan.assignments.first()?;
+        Some((assign.tree_heur?, assign.tree_heur_cap_sub_ticks?))
+    }
+
+    #[test]
+    fn standard_tree_slot_waits_for_its_useful_floor_across_a_scaling_ladder() {
+        let mip_policy = policy::MipPolicy::default();
+        let weights = clock::FamilyWeights::default();
+        let ledger = tree_ledger();
+        let fj = h_ledger::RuleFamily::FeasibilityJump;
+        let dive = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional);
+        let mut prev_floors: Option<(u64, u64)> = None;
+        for k in [1_u64, 4, 16] {
+            let n = usize::try_from(k.saturating_mul(64)).unwrap_or(64);
+            let km = chain_model(n);
+            let costs = super::TreeRuleCosts::for_model(&km, weights);
+            let node_lp_wu = k.saturating_mul(2_048);
+            let probe = tree_metrics(40, node_lp_wu, 0);
+            let fj_floor =
+                super::min_useful_tree_cost_sub_ticks(fj, costs, &probe, &ledger, &mip_policy.heur);
+            let dive_floor = super::min_useful_tree_cost_sub_ticks(
+                dive,
+                costs,
+                &probe,
+                &ledger,
+                &mip_policy.heur,
+            );
+            // A pure-integer dive must afford its setup plus the minimum LP steps.
+            let steps = crate::heur::dive::min_useful_lp_steps(&mip_policy.heur);
+            let lp_steps_sub =
+                clock::DetClock::work_units_to_sub_ticks(node_lp_wu).saturating_mul(steps);
+            assert!(
+                dive_floor > lp_steps_sub,
+                "k={k}: {dive_floor} <= {lp_steps_sub}"
+            );
+            assert!(fj_floor > 0 && fj_floor < dive_floor, "k={k}");
+            if let Some((prev_fj, prev_dive)) = prev_floors {
+                assert!(
+                    fj_floor > prev_fj && dive_floor > prev_dive,
+                    "k={k}: floors must grow"
+                );
+            }
+            prev_floors = Some((fj_floor, dive_floor));
+
+            // Epoch 1 starts the ring at FeasibilityJump and all rules tie, so it is the head.
+            let pool = no_inc_std_pool(&probe);
+            let starved = tree_metrics(40, node_lp_wu, pool.saturating_sub(fj_floor) + 1);
+            assert_eq!(
+                plan_single_slot(&starved, &ledger, costs, &mip_policy),
+                None,
+                "k={k}: a pool below the head's floor must keep accruing"
+            );
+            let funded = tree_metrics(40, node_lp_wu, pool.saturating_sub(fj_floor));
+            let (slot, cap) =
+                plan_single_slot(&funded, &ledger, costs, &mip_policy).expect("funded head");
+            assert_eq!(slot, fj.slot(), "k={k}");
+            assert_eq!(
+                cap, fj_floor,
+                "k={k}: the pool holds exactly the head's floor"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_tree_head_blocks_cheaper_rules_until_funded() {
+        let mip_policy = policy::MipPolicy::default();
+        let km = chain_model(256);
+        let costs = super::TreeRuleCosts::for_model(&km, clock::FamilyWeights::default());
+        let fj = h_ledger::RuleFamily::FeasibilityJump;
+        let dive = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional);
+        let probe = tree_metrics(40, 4_096, 0);
+        let node_lp_sub = probe.phase_sub_ticks(metrics::Phase::NodeLp);
+
+        // FeasibilityJump never ran while the rest ran at half the LP work: it is the head.
+        let mut ledger = tree_ledger();
+        for rule in [
+            h_ledger::RuleFamily::Rounding,
+            dive,
+            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Linesearch),
+            h_ledger::RuleFamily::FeasibilityPump,
+            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Coefficient),
+            h_ledger::RuleFamily::Shift,
+            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
+            h_ledger::RuleFamily::SetCover,
+            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
+            h_ledger::RuleFamily::LockFixing,
+        ] {
+            ledger.record_tree_lp_checkpoint(rule.slot(), node_lp_sub / 2);
+        }
+        let fj_floor =
+            super::min_useful_tree_cost_sub_ticks(fj, costs, &probe, &ledger, &mip_policy.heur);
+        let pool = no_inc_std_pool(&probe);
+        let (slot, _) = plan_single_slot(
+            &tree_metrics(40, 4_096, pool.saturating_sub(fj_floor)),
+            &ledger,
+            costs,
+            &mip_policy,
+        )
+        .expect("head funded");
+        assert_eq!(slot, fj.slot());
+
+        // After FeasibilityJump runs the dive is the head; a pool short of its floor runs nothing.
+        ledger.record_tree_lp_checkpoint(fj.slot(), node_lp_sub);
+        let rounding_floor = super::min_useful_tree_cost_sub_ticks(
+            h_ledger::RuleFamily::Rounding,
+            costs,
+            &probe,
+            &ledger,
+            &mip_policy.heur,
+        );
+        let dive_floor =
+            super::min_useful_tree_cost_sub_ticks(dive, costs, &probe, &ledger, &mip_policy.heur);
+        assert!(rounding_floor < dive_floor);
+        assert_eq!(
+            plan_single_slot(
+                &tree_metrics(40, 4_096, pool.saturating_sub(rounding_floor)),
+                &ledger,
+                costs,
+                &mip_policy,
+            ),
+            None,
+            "a cheaper rule must not jump the unfunded head"
+        );
+        let (slot, cap) = plan_single_slot(
+            &tree_metrics(40, 4_096, pool.saturating_sub(dive_floor)),
+            &ledger,
+            costs,
+            &mip_policy,
+        )
+        .expect("head funded");
+        assert_eq!(
+            slot,
+            dive.slot(),
+            "ties on idle LP work follow the rotated ring"
+        );
+        assert!(cap >= dive_floor);
+    }
+
+    #[test]
+    fn failing_rule_family_floor_doubles_its_mean_call_up_to_the_ceiling() {
+        let mip_policy = policy::MipPolicy::default();
+        let km = chain_model(256);
+        let costs = super::TreeRuleCosts::for_model(&km, clock::FamilyWeights::default());
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let m = tree_metrics(400, 4_096, 0);
+        let fractional = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional);
+        let guided = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided);
+        let rounding = h_ledger::RuleFamily::Rounding;
+        let mut ledger = tree_ledger();
+        let base =
+            super::min_useful_tree_cost_sub_ticks(fractional, costs, &m, &ledger, &mip_policy.heur);
+        let rounding_base =
+            super::min_useful_tree_cost_sub_ticks(rounding, costs, &m, &ledger, &mip_policy.heur);
+        let ceiling = super::standard_tree_budget_ceiling(fractional, costs, &m, &mip_policy.heur);
+        assert!(base < ceiling);
+
+        // One exhausted Guided dive of `base` raises every dive arm's floor to `2 * base`.
+        ledger.record_tree_call(guided.slot(), base);
+        let doubled =
+            super::min_useful_tree_cost_sub_ticks(fractional, costs, &m, &ledger, &mip_policy.heur);
+        assert_eq!(doubled, base.saturating_mul(2).min(ceiling));
+        assert_eq!(
+            super::min_useful_tree_cost_sub_ticks(rounding, costs, &m, &ledger, &mip_policy.heur),
+            rounding_base,
+            "LP-free rules keep their own history"
+        );
+
+        // Growth stops at the per-call ceiling.
+        ledger.record_tree_call(guided.slot(), wu(64_000_000));
+        assert_eq!(
+            super::min_useful_tree_cost_sub_ticks(fractional, costs, &m, &ledger, &mip_policy.heur),
+            ceiling
+        );
+    }
+
+    #[test]
+    fn standard_ceiling_is_the_lp_share_bounded_by_the_planning_horizon_across_a_ladder() {
+        let mip_policy = policy::MipPolicy::default();
+        let heur_pol = &mip_policy.heur;
+        let horizon = u64::try_from(crate::heur::dive::planning_depth(heur_pol)).unwrap_or(64);
+        let dive = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional);
+        let fj = h_ledger::RuleFamily::FeasibilityJump;
+        let mut prev: Option<(u64, u64)> = None;
+        for k in [1_u64, 4, 16] {
+            let km = chain_model(usize::try_from(k.saturating_mul(64)).unwrap_or(64));
+            let costs = super::TreeRuleCosts::for_model(&km, clock::FamilyWeights::default());
+            let node_lp_wu = k.saturating_mul(2_048);
+            let step = clock::DetClock::work_units_to_sub_ticks(node_lp_wu);
+
+            // Few nodes: the LP share binds.
+            let early = tree_metrics(4, node_lp_wu, 0);
+            let share = early.phase_sub_ticks(metrics::Phase::NodeLp) / 16;
+            assert!(super::standard_tree_budget_ceiling(dive, costs, &early, heur_pol) <= share);
+
+            // Many nodes: the share outgrows one call over the full horizon.
+            let late = tree_metrics(4_096, node_lp_wu, 0);
+            let dive_ceiling = super::standard_tree_budget_ceiling(dive, costs, &late, heur_pol);
+            let fj_ceiling = super::standard_tree_budget_ceiling(fj, costs, &late, heur_pol);
+            assert_eq!(
+                dive_ceiling,
+                costs.setup_sub_ticks + horizon * step,
+                "k={k}"
+            );
+            assert_eq!(
+                fj_ceiling,
+                costs.setup_sub_ticks + horizon * costs.pass_sub_ticks,
+                "k={k}"
+            );
+            if let Some((prev_dive, prev_fj)) = prev {
+                assert!(dive_ceiling > prev_dive && fj_ceiling > prev_fj, "k={k}");
+            }
+            prev = Some((dive_ceiling, fj_ceiling));
+        }
+    }
 
     #[test]
     fn plan_epoch_gates_tree_heuristics_by_lp_interval_and_decouples_submip() {
@@ -511,6 +960,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert!(
             plan_zero
@@ -547,6 +997,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let picked = plan_lns
             .assignments
@@ -588,6 +1039,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert!(
             plan_cooled
@@ -628,6 +1080,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let assign = plan.assignments.first().expect("worker assignment");
         let picked = assign.tree_heur.expect("LNS slot due below max_lns_heur");
@@ -658,6 +1111,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert!(
             plan_capped
@@ -721,6 +1175,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan.assignments
@@ -775,6 +1230,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan_before.assignments.first().expect("assign").heur_mode,
@@ -796,6 +1252,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let assign = plan_fire.assignments.first().expect("assign");
         assert_eq!(assign.heur_mode, super::TreeHeurMode::DeferredRoot);
@@ -816,6 +1273,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan_after.assignments.first().expect("assign").heur_mode,
@@ -856,6 +1314,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let picked = plan
             .assignments
@@ -902,6 +1361,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: false,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_ne!(
             plan_stale.assignments.first().and_then(|a| a.tree_heur),
@@ -932,6 +1392,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan_allowed.assignments.first().and_then(|a| a.tree_heur),
@@ -953,6 +1414,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_ne!(
             plan_cooled.assignments.first().and_then(|a| a.tree_heur),
@@ -991,6 +1453,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(plan.assignments.len(), 4);
         let w0 = plan.assignments.first().expect("w0");
@@ -1024,6 +1487,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan_one.assignments.len(),
@@ -1068,6 +1532,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let w0 = plan.assignments.first().expect("w0");
         assert_eq!(w0.kind, search::EpochTaskKind::StrongBranchProbe);
@@ -1118,6 +1583,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let w0_init = plan_initial.assignments.first().expect("w0_init");
         assert_eq!(w0_init.tree_heur, Some(rins_slot));
@@ -1158,6 +1624,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         let picked_after = plan_after_miss
             .assignments
@@ -1190,6 +1657,7 @@ mod tests {
             root_sub_mip_sub_ticks: 0,
             has_fresh_tree_frac_snapshot: true,
             mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
             plan_high_lp.assignments.first().expect("w0_high").tree_heur,

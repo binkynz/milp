@@ -515,6 +515,15 @@ impl LpSession {
         LpHold(self.simplex.hold())
     }
 
+    /// Records on `clock` the hold, resume and capture copies owed to the next [`Self::solve`].
+    pub(crate) fn settle_owed(&mut self, clock: &mut clock::DetClock) {
+        let captured = std::mem::take(&mut self.unrecorded_captures);
+        if captured > 0 {
+            clock.record(clock::CounterFamily::Scan, captured);
+        }
+        self.simplex.settle_copies(clock);
+    }
+
     /// Restores the basis, factorization, and pricing weights saved in `hold`.
     pub fn resume(&mut self, hold: &LpHold) -> Result<(), SessionError> {
         self.last_farkas_ray = None;

@@ -89,8 +89,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   rapid constructive search, and jump/walk repair in canonical order, and stops at the first
   verified incumbent. Each stage has its own size-relative limit
   (`policy::BeforeLpGatePolicy::{propagation, box_repair, fix_propagate, constructive,
-  walk_repair}`, typed `policy::PreLpStageLimit`), fix-and-propagate attempts scale with the
-  integer column fraction (`fix_propagate_max_attempts`), and global limits are checked between
+  walk_repair}`, typed `policy::PreLpStageLimit`), and global limits are checked between
   stages. Concurrent stage jobs merge at a barrier in canonical order and charge the sum of all
   worker work. Removed `BeforeLpGatePolicy::{ring_capacity, scale_min, scale_max, work_ceiling,
   heavy_int_density_per_mille}`.
@@ -117,9 +116,25 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   and stores implication graphs as CSR. Rapid-clique nogood dedup uses an epoch-stamped marker.
   Flow-cover link selection and the final branching score pass are linear. Results, work charges,
   and search paths are bit-identical; wall time drops up to 3.5x on instances that hit these paths.
+- **Lock fixing priced per pass (`milp-mip`, breaking policy):** each fixing order gets one priced
+  fixing pass with unused work rolling forward (stage limit 9 WU per nonzero, was 6), deepest boxes
+  are copied only when backtracking below them, and exactly-one cliques use two watched members.
+  Removed `BeforeLpGatePolicy::fix_propagate_max_attempts`.
+- **Idle-stopped walk passes (`milp-mip`, breaking):** walk passes end after
+  `WalkSatConfig::idle_sweeps` sweeps without progress (replaces `step_multiplier`) with unspent
+  budget rolling forward; points get a cheap full-row screen before exact certification, skeletons
+  are deduplicated per run, and guard escapes are near-linear (walk-repair limit 32 WU per nonzero).
+- **Cost-derived tree heuristic budgets (`milp-mip`):** Standard rules wait until the tree pool can
+  pay their smallest useful call, failing rules get doubling budgets at lower frequency (served
+  least-recently-run first), and per-call ceilings derive from LP share and dive planning horizon
+  instead of fixed 131,072 / 1,048,576 / 2,048 WU constants.
 
 ### Fixed
 
+- **Warm heuristic completions on the live LP (`milp-mip`, `milp-simplex`):** mixed-model skeletons
+  are completed by a warm fixed-integer re-solve with budgets from measured re-solve cost, resuming
+  from the reached basis; their work and copies (`Session::settle_copies`) are charged to the
+  completion, and root cut-loop LP budgets use the measured root LP cost only.
 - **Honest work metering in walk-based repair and clique presolve (`milp-mip`):** the walk-based
   repair heuristic now stops at its first feasible point (after a metered objective polish and
   equality two-opt descent) instead of spinning with a dense objective re-evaluation per lap, and

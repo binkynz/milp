@@ -1798,16 +1798,9 @@ pub struct BeforeLpGatePolicy {
     pub box_repair: PreLpStageLimit,
     /// Limit of the fix-and-propagate stage (including its partial-fixing sub-MIP).
     ///
-    /// The default grants `6` work units per nonzero, priced from what one fix-and-propagate
-    /// pass charges. Fixing every integer column once touches each nonzero in one activity
-    /// update, one requeue and dequeue of its row, and one rescan of that row's terms; a
-    /// refuted first value repeats that work and adds the rollback restore. On sparse rows
-    /// this is about `11` to `14` Propagation operations, or `2` to `2.6` work units, per
-    /// nonzero per pass. The stage splits its limit evenly between its two jobs (lock fixing
-    /// and dependency-graph fixing), so `6` per nonzero leaves each job at least one full pass
-    /// after its `O(nnz)` propagator and trail setup (covered by the fixed base). The
-    /// per-integer term pays for per-decision bookkeeping (trail push, structure dequeue,
-    /// candidate pick).
+    /// `9` work units per nonzero: each of the two jobs needs about `4.3` (setup `0.22`, root
+    /// sweep `0.75`, corners `0.35`, one priced fixing pass `2.63`, tail repair `0.35`). The
+    /// per-integer term pays for order ranking and per-decision bookkeeping.
     pub fix_propagate: PreLpStageLimit,
     /// Limit of the rapid constructive search stage.
     ///
@@ -1826,15 +1819,10 @@ pub struct BeforeLpGatePolicy {
     pub constructive: PreLpStageLimit,
     /// Limit of the jump/walk repair stage.
     ///
-    /// Feasibility jump is a local search priced in Polish operations: one sweep that
-    /// evaluates and applies a jump for every column touches each nonzero about four times
-    /// (score and update of each incident row, `0.31` work units). The default `2` per nonzero
-    /// therefore grants a single job several sweeps, which a local search needs to escape its
-    /// first plateau.
+    /// A walk sweep costs about `2` work units per nonzero on sparse models, so `32` per nonzero
+    /// grants about 16 sweeps; the walk's idle rule usually stops it earlier. The per-integer
+    /// term pays for seed and box bookkeeping.
     pub walk_repair: PreLpStageLimit,
-    /// Fix-and-propagate attempts on an all-integer model; the attempts actually made scale
-    /// with the integer fraction of the columns (fewer on mostly continuous models).
-    pub fix_propagate_max_attempts: PositiveCount,
 }
 
 impl BeforeLpGatePolicy {
@@ -1880,10 +1868,9 @@ impl Default for BeforeLpGatePolicy {
             max_race_workers: WorkerCount::const_clamped(4),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
             box_repair: PreLpStageLimit::new(2_048, 6, 2),
-            fix_propagate: PreLpStageLimit::new(16_384, 6, 4),
+            fix_propagate: PreLpStageLimit::new(16_384, 9, 4),
             constructive: PreLpStageLimit::new(8_192, 4, 2),
-            walk_repair: PreLpStageLimit::new(8_192, 2, 2),
-            fix_propagate_max_attempts: PositiveCount::const_new(5),
+            walk_repair: PreLpStageLimit::new(8_192, 32, 2),
         }
     }
 }
@@ -2431,10 +2418,6 @@ mod tests {
         assert!(mip.heur.pre_lp_skip_when_incumbent_present.is_on());
         assert!(mip.heur.submip.submip_strong_branching.is_on());
         assert!(mip.heur.submip.lns_dual_reset_exempt.is_on());
-        assert_eq!(
-            mip.search.before_lp_gate.fix_propagate_max_attempts.get(),
-            5
-        );
         assert!(mip.search.par_root.aux_lp_enabled.is_on());
         assert!(mip.search.epoch.delta_sync_cuts_and_clauses.is_on());
         assert!(mip.search.lex_hold.fail_closed_cancel_reassembly.is_on());

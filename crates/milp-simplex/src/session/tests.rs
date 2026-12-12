@@ -4256,6 +4256,25 @@ pub(super) mod warm {
     }
 
     #[test]
+    fn settled_copies_are_charged_once_to_the_given_clock() {
+        let mut engine = super::choose_three();
+        objective(&mut engine);
+        let hold = engine.hold();
+        engine.resume(&hold).unwrap();
+        let mut clk = milp_core::clock::DetClock::new(
+            milp_core::clock::WorkerId::MAIN,
+            milp_core::clock::FamilyWeights::default(),
+        );
+
+        engine.settle_copies(&mut clk);
+        let charged = clk.spent_sub_ticks();
+        engine.settle_copies(&mut clk);
+
+        assert!(charged > 0);
+        assert_eq!(clk.spent_sub_ticks(), charged);
+    }
+
+    #[test]
     fn a_hold_goes_stale_when_the_trail_moves_or_a_newer_hold_replaces_it() {
         let mut engine = super::choose_three();
         objective(&mut engine);

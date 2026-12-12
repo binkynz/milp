@@ -217,6 +217,7 @@ pub fn complete_on_working_lp(
     lp.undo(mark)?;
     lp.resume(&hold)?;
     lp.restore_reduced_costs(saved_reduced_costs);
+    lp.settle_owed(clk);
     let _ = frame.finish();
 
     attempt

@@ -10,6 +10,8 @@ mod suite;
 
 use std::sync::Arc;
 
+use milp_core::clock;
+
 use crate::bound::proof;
 use crate::cert as certificate;
 use crate::counter::{self, diagnostics as counter_diag};
@@ -139,6 +141,12 @@ impl Session {
         diagnostics.absorb(&self.proofs.proof.tallied());
         diagnostics.trace.path = self.stats.diagnostics.trace.path;
         diagnostics
+    }
+
+    /// Records on `clock` the copies a hold, resume, load or renewal owes, which the next solve
+    /// would otherwise pay.
+    pub fn settle_copies(&mut self, clock: &mut clock::DetClock) {
+        self.dual.settle_copied(clock);
     }
 
     /// Captures an opaque [`crossover::CrossoverSnapshot`] of the engine's adaptive crossover

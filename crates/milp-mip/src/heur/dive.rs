@@ -22,6 +22,27 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{branch, heur, policy};
 
+/// Fewest LP re-solves a dive plans for; also the tree scheduler's smallest useful dive.
+pub(crate) const MIN_USEFUL_LP_STEPS: usize = 4;
+
+/// Percent of a dive frame reserved for deferred continuous completion on mixed models.
+pub(crate) const DEFERRED_COMPLETION_RESERVE_PERCENT: u64 = 15;
+
+/// Steps a dive plans its fixing batches over: `dive_max_depth`, or `64` when unset.
+#[must_use]
+pub(crate) fn planning_depth(heur_policy: &policy::HeurPolicy) -> usize {
+    heur_policy
+        .dive_and_pump
+        .dive_max_depth
+        .map_or(64_usize, policy::PositiveCount::as_usize)
+}
+
+/// LP steps of the smallest useful dive: [`MIN_USEFUL_LP_STEPS`] bounded by [`planning_depth`].
+#[must_use]
+pub(crate) fn min_useful_lp_steps(heur_policy: &policy::HeurPolicy) -> u64 {
+    u64::try_from(MIN_USEFUL_LP_STEPS.min(planning_depth(heur_policy).max(1))).unwrap_or(1)
+}
+
 /// Depth-stopping policy for diving rounds.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -466,10 +487,7 @@ fn run_dive_with_session(
     let (mut up_pseudocosts, mut down_pseudocosts) =
         seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
-    let policy_depth = heur_policy
-        .dive_and_pump
-        .dive_max_depth
-        .map_or(64_usize, policy::PositiveCount::as_usize);
+    let policy_depth = planning_depth(heur_policy);
     let explicit_max_depth = match cfg.depth_mode {
         DiveDepthMode::PolicyBounded => heur_policy
             .dive_and_pump
@@ -488,7 +506,8 @@ fn run_dive_with_session(
         cfg.frame_budget_sub_ticks
             .filter(|&total| total > 0)
             .map(|total| {
-                let reserve = (total.saturating_mul(15) / 100).max(1);
+                let reserve =
+                    (total.saturating_mul(DEFERRED_COMPLETION_RESERVE_PERCENT) / 100).max(1);
                 let search_cap = total.saturating_sub(reserve).max(1);
 
                 (search_cap, reserve)
@@ -566,7 +585,7 @@ fn run_dive_with_session(
                 .saturating_sub(s_clk.spent_sub_ticks().saturating_sub(search_start));
             let rem_lp_steps =
                 usize::try_from((rem_search_sub / lp_step_est).max(1)).unwrap_or(policy_depth);
-            let min_steps = 4.min(policy_depth.max(1));
+            let min_steps = MIN_USEFUL_LP_STEPS.min(policy_depth.max(1));
             let target_steps = rem_lp_steps.clamp(min_steps, policy_depth.max(1));
             let sqrt_cap = ((frac_count as f64).sqrt().round().max(0.0) as usize)
                 .saturating_mul(2)

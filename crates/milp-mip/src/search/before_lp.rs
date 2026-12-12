@@ -6,9 +6,8 @@
 //! 1. [`PreLpStage::BoxRepair`]: cheap box/lock rounding points followed by one-opt
 //!    interval repair;
 //! 2. [`PreLpStage::FixPropagate`]: fix-and-propagate along several priority orders (with
-//!    a partial-fixing sub-MIP) and implication-graph constructive fixing. The number of
-//!    fixing orders tried scales with the integer fraction of the columns instead of an
-//!    absolute cap, so mostly continuous models spend fewer attempts;
+//!    a partial-fixing sub-MIP) and implication-graph constructive fixing, each order
+//!    drawing at most one priced fixing pass from the job budget;
 //! 3. [`PreLpStage::Constructive`]: rapid clique/cover depth-first search, set-cover
 //!    construction, and shift-and-propagate;
 //! 4. [`PreLpStage::WalkRepair`]: weighted-violation jump/walk local search.
@@ -122,7 +121,6 @@ impl PreLpStagePlan {
 pub(crate) struct PreLpPlan {
     pub(crate) propagation_sub_ticks: u64,
     pub(crate) stages: [PreLpStagePlan; 4],
-    pub(crate) fix_propagate_attempts: usize,
     pub(crate) race_workers: usize,
 }
 
@@ -196,22 +194,11 @@ impl BeforeLpGate {
             return GateDecision::Skip;
         }
 
-        let cols = u64::try_from(km.num_cols())
-            .unwrap_or(u64::MAX)
-            .max(integers);
         let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
         let stages = PreLpStage::CANONICAL.map(|stage| PreLpStagePlan {
             stage,
             limit_sub_ticks: stage.limit(gate_policy).sub_ticks(nnz, integers).max(1),
         });
-        let max_attempts = u64::from(gate_policy.fix_propagate_max_attempts.get());
-        let fix_propagate_attempts = usize::try_from(
-            max_attempts
-                .saturating_mul(integers)
-                .div_ceil(cols)
-                .clamp(1, max_attempts.max(1)),
-        )
-        .unwrap_or(1);
         let race_workers = available_workers
             .min(usize::from(gate_policy.max_race_workers.get()))
             .max(1);
@@ -219,7 +206,6 @@ impl BeforeLpGate {
         GateDecision::Run(PreLpPlan {
             propagation_sub_ticks: gate_policy.propagation.sub_ticks(nnz, integers).max(1),
             stages,
-            fix_propagate_attempts,
             race_workers,
         })
     }
@@ -382,8 +368,8 @@ fn run_stage(
         let floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
         suite::sibling_completion_cap_sub(
             km,
-            heur::ExecutionStage::PreLp,
             &metrics::Metrics::new(),
+            None,
             &req.mip_policy.lp_bridge,
         )
         .min(job_budget.max(floor))
@@ -394,7 +380,6 @@ fn run_stage(
         stage: req.stage_plan.stage,
         budget_sub_ticks: job_budget,
         frame_sub_ticks: job_budget.saturating_add(completion_headroom),
-        fix_propagate_attempts: req.plan.fix_propagate_attempts,
     };
     let mut out = StageRunOutput {
         incumbent: None,
@@ -617,7 +602,6 @@ struct JobSpec {
     stage: PreLpStage,
     budget_sub_ticks: u64,
     frame_sub_ticks: u64,
-    fix_propagate_attempts: usize,
 }
 
 struct JobRequest<'a> {
@@ -663,7 +647,6 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
     let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(req.km)));
     suite_driver.set_pre_lp_seed(req.seed.map(<[i64]>::to_vec));
-    suite_driver.set_fix_propagate_attempts(Some(req.spec.fix_propagate_attempts));
     let m_snap = metrics::Metrics::new();
 
     let mut frame = clk.push_bounded_frame_sub_ticks(req.frame_cap_sub_ticks, req.stop_sub_ticks);
@@ -910,27 +893,6 @@ mod tests {
     }
 
     #[test]
-    fn fix_propagate_attempts_follow_the_integer_fraction() {
-        let max_attempts = policy::BeforeLpGatePolicy::default()
-            .fix_propagate_max_attempts
-            .as_usize();
-        let mut prev = usize::MAX;
-        for ncont in [0_usize, 40, 200, 800, 4_000] {
-            let plan = run_plan(40, 200, ncont, 1);
-            if ncont == 0 {
-                assert_eq!(plan.fix_propagate_attempts, max_attempts);
-            }
-            assert!(plan.fix_propagate_attempts >= 1);
-            assert!(plan.fix_propagate_attempts <= prev);
-            prev = plan.fix_propagate_attempts;
-        }
-        assert!(
-            prev < max_attempts,
-            "mostly continuous models try fewer orders"
-        );
-    }
-
-    #[test]
     fn gate_skips_with_incumbent_disabled_policy_or_no_integer_columns() {
         let gate = policy::BeforeLpGatePolicy::default();
         let km = model::Model::from_problem(&cover_model(10, 40, 0)).unwrap();
@@ -1078,7 +1040,6 @@ mod tests {
             ) else {
                 panic!("a model with integer columns must run the pre-LP pipeline");
             };
-            assert_eq!(plan.fix_propagate_attempts, 1);
             let limit = plan.stages.first().map_or(0, |s| s.limit_sub_ticks);
             assert!(limit > prev_limit);
             prev_limit = limit;

@@ -27,7 +27,6 @@ struct SharedLpArtifacts<'a> {
     lp_cost_hint_sub_ticks: Option<u64>,
     defer_completion: bool,
     active_slot: usize,
-    lock_fixing_orders: Option<usize>,
 }
 
 struct LockFixingPartialFixing {
@@ -78,35 +77,37 @@ impl HeurClockMark {
 pub(crate) const SIBLING_COMPLETION_MIN_WU: u64 = 65_536;
 pub(crate) const SIBLING_COMPLETION_MAX_WU: u64 = 2_097_152;
 
-/// Computes the deterministic sibling completion frame budget in sub-ticks from
-/// `(lp_ref, nnz)` without starving continuous LPs inside tiny rule frames.
+/// Measured cost of one warm re-solve: the mean node LP, else the root LP, else `None`.
+pub(crate) fn warm_resolve_cost_sub(metrics: &metrics::Metrics) -> Option<u64> {
+    let node_lp = metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    if node_lp > 0
+        && let Some(mean) = node_lp.checked_div(metrics.nodes_processed())
+    {
+        return Some(mean.max(1));
+    }
+    let root_lp = metrics.phase_sub_ticks(metrics::Phase::RootLp);
+
+    (root_lp > 0).then_some(root_lp)
+}
+
+/// Work for one completion attempt: the measured warm re-solve cost, else the LP cost hint,
+/// else an `O(nnz)` cold estimate, bounded by the policy node LP cap.
 pub(crate) fn sibling_completion_cap_sub(
     km: &model::Model,
-    stage: heur::ExecutionStage,
     metrics: &metrics::Metrics,
+    lp_cost_hint_sub_ticks: Option<u64>,
     lp_policy: &policy::LpBridgePolicy,
 ) -> u64 {
-    let min_sub = clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MIN_WU);
-    let max_sub = clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MAX_WU);
-    let nnz_sub = clock::DetClock::work_units_to_sub_ticks(
+    let cold_seed = clock::DetClock::work_units_to_sub_ticks(
         u64::try_from(km.total_nnz().max(1))
-            .unwrap_or(1)
+            .unwrap_or(u64::MAX)
             .saturating_mul(64),
     );
-    let raw = match stage {
-        heur::ExecutionStage::PreLp => nnz_sub.clamp(min_sub, max_sub),
-        _ => {
-            let lp_ref = metrics
-                .phase_sub_ticks(metrics::Phase::RootLp)
-                .saturating_add(metrics.phase_sub_ticks(metrics::Phase::NodeLp));
-            lp_ref
-                .saturating_mul(4)
-                .max(nnz_sub)
-                .clamp(min_sub, max_sub)
-        }
-    };
+    let estimate = warm_resolve_cost_sub(metrics)
+        .or(lp_cost_hint_sub_ticks.filter(|&h| h > 0))
+        .unwrap_or(cold_seed);
 
-    raw.min(lp_policy.node_work_cap.sub_ticks().max(1))
+    estimate.min(lp_policy.node_work_cap.sub_ticks()).max(1)
 }
 
 pub(crate) fn pre_lp_fixing_submip_cap_sub(
@@ -192,7 +193,6 @@ impl RuleAdapter {
                 lp_cost_hint_sub_ticks: None,
                 defer_completion: false,
                 active_slot: 0,
-                lock_fixing_orders: None,
             },
             cancel,
             clock,
@@ -289,7 +289,6 @@ impl RuleAdapter {
                         frame_budget_sub_ticks: frame_budget,
                         defer_completion: artifacts.defer_completion,
                         active_slot: artifacts.active_slot,
-                        max_orders: artifacts.lock_fixing_orders,
                     },
                     cancel,
                     frame.clock_mut(),
@@ -830,7 +829,8 @@ pub struct HeurSuite {
     lns_cursor: usize,
     last_stage_work: StageWorkSummary,
     dual_bound: Option<f64>,
-    fix_propagate_attempts: Option<usize>,
+    completion_cost: ledger::AttemptCostLedger,
+    resume_completion: Option<(verify::PendingSkeleton, basis::BasisState)>,
 }
 
 impl HeurSuite {
@@ -853,7 +853,8 @@ impl HeurSuite {
             lns_cursor: 0,
             last_stage_work: StageWorkSummary::default(),
             dual_bound: None,
-            fix_propagate_attempts: None,
+            completion_cost: ledger::AttemptCostLedger::default(),
+            resume_completion: None,
         }
     }
 
@@ -887,12 +888,6 @@ impl HeurSuite {
         self.pre_lp_seed = seed;
     }
 
-    /// Limits the fix-and-propagate (`LockFixing`) rule to `attempts` fixing orders; `None`
-    /// tries every applicable order.
-    pub(crate) fn set_fix_propagate_attempts(&mut self, attempts: Option<usize>) {
-        self.fix_propagate_attempts = attempts;
-    }
-
     pub(crate) fn take_pre_lp_seed(&mut self) -> Option<Vec<i64>> {
         self.pre_lp_seed.take()
     }
@@ -910,6 +905,21 @@ impl HeurSuite {
     /// Attaches an optional reference LP solve cost in sub-ticks for scaling heuristic LP caps.
     pub(crate) fn set_lp_cost_hint_sub_ticks(&mut self, lp_cost_sub_ticks: u64) {
         self.lp_cost_hint_sub_ticks = (lp_cost_sub_ticks > 0).then_some(lp_cost_sub_ticks);
+    }
+
+    /// Work for the next completion attempt, grown by the completion ledger after expiries.
+    pub(crate) fn completion_attempt_cap_sub(
+        &self,
+        km: &model::Model,
+        metrics: &metrics::Metrics,
+    ) -> u64 {
+        let seed =
+            sibling_completion_cap_sub(km, metrics, self.lp_cost_hint_sub_ticks, &self.lp_policy);
+
+        self.completion_cost
+            .grant_sub_ticks(seed)
+            .min(self.lp_policy.node_work_cap.sub_ticks())
+            .max(1)
     }
 
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
@@ -1039,31 +1049,14 @@ impl HeurSuite {
         let mut comp_spent_total: u64 = 0;
         let mut ran_post_inc_cutoff = false;
         let model_has_cont = req.model.has_continuous_columns();
-        let stage_comp_cap = if model_has_cont {
-            let base_comp =
-                sibling_completion_cap_sub(req.model, req.stage, req.metrics, &self.lp_policy);
-            let raw_comp = match (req.stage, self.lp_cost_hint_sub_ticks) {
-                (heur::ExecutionStage::PreLp, _) | (_, None) => base_comp,
-                (_, Some(hint)) => {
-                    let min_sub =
-                        clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MIN_WU);
-                    let max_sub =
-                        clock::DetClock::work_units_to_sub_ticks(SIBLING_COMPLETION_MAX_WU);
-                    let hint_comp = hint
-                        .saturating_mul(4)
-                        .clamp(min_sub, max_sub)
-                        .min(self.lp_policy.node_work_cap.sub_ticks().max(1));
-                    base_comp.max(hint_comp)
-                }
-            };
-            match req.stage_budget_sub_ticks {
-                Some(sb) if total_rules > 1 => raw_comp.min(sb),
-                Some(sb) => raw_comp.min(sb.max(clock::DetClock::work_units_to_sub_ticks(65_536))),
-                None => raw_comp,
-            }
+        // Every rule of the stage earns one completion attempt; unused attempts flow forward.
+        let attempt_comp_cap = if model_has_cont {
+            self.completion_attempt_cap_sub(req.model, req.metrics)
         } else {
             0
         };
+        let stage_comp_cap =
+            attempt_comp_cap.saturating_mul(u64::try_from(total_rules.max(1)).unwrap_or(u64::MAX));
 
         for (idx, rule) in rules.into_iter().enumerate() {
             if clock.is_frame_expired() || clock::CancelToken::any_cancelled(req.cancel) {
@@ -1155,6 +1148,11 @@ impl HeurSuite {
                         .sub_ticks()
                         .max(min_tree_lns_sub)
                         .min(lns_elastic)
+                } else if req.stage == heur::ExecutionStage::Tree
+                    && rule.lns_class() == heur::LnsClass::Standard
+                {
+                    // The tree scheduler already applied the slot allowance and useful floor.
+                    bounded_elastic
                 } else {
                     raw_allowance.sub_ticks().min(bounded_elastic)
                 };
@@ -1220,7 +1218,6 @@ impl HeurSuite {
                     lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                     defer_completion: rule_defer_completion,
                     active_slot: req.active_slot,
-                    lock_fixing_orders: self.fix_propagate_attempts,
                 },
                 req.cancel,
                 frame.clock_mut(),
@@ -1249,70 +1246,66 @@ impl HeurSuite {
             let mut skeletons = run_res.skeletons;
             let mut rule_spent_total = spent;
 
-            // Decoupled sibling ClockFrame for mixed-integer continuous LP completion.
+            // Decoupled sibling ClockFrame for mixed-integer continuous LP completion; an
+            // attempt interrupted on its budget resumes first from the basis it reached.
+            let has_resume = live_lp.is_some() && self.resume_completion.is_some();
             if cand.is_none()
-                && !skeletons.is_empty()
+                && (!skeletons.is_empty() || has_resume)
                 && !clock.is_frame_expired()
                 && !clock::CancelToken::any_cancelled(req.cancel)
             {
                 verify::rank_skeletons_by_int_obj(req.model, req.active_slot, &mut skeletons);
-                let rem_comp = stage_comp_cap.saturating_sub(comp_spent_total);
-                let rules_left = u64::try_from(total_rules.saturating_sub(idx))
-                    .unwrap_or(1)
-                    .max(1);
-                let comp_cap = if rem_comp == 0 {
-                    0
-                } else if rules_left > 1 {
-                    let divisor = rules_left.min(2);
-                    (rem_comp / divisor).min((stage_comp_cap / 2).max(1)).max(1)
+                let resumed = if has_resume {
+                    self.resume_completion.take()
                 } else {
-                    rem_comp
+                    None
                 };
-                let min_useful_wu = clock::DetClock::work_units_to_sub_ticks(8_192);
-                let pending_count = skeletons.len();
-                if comp_cap > 0 && pending_count > 0 {
+                let mut attempts: Vec<(verify::PendingSkeleton, Option<basis::BasisState>)> =
+                    Vec::with_capacity(skeletons.len().saturating_add(1));
+                attempts.extend(resumed.map(|(skel, warm)| (skel, Some(warm))));
+                attempts.extend(skeletons.drain(..).map(|skel| (skel, None)));
+                let rem_comp = stage_comp_cap.saturating_sub(comp_spent_total);
+                // Keep one attempt in reserve for each later rule of the stage.
+                let later_rules = u64::try_from(total_rules.saturating_sub(idx).saturating_sub(1))
+                    .unwrap_or(u64::MAX);
+                let comp_cap = rem_comp
+                    .saturating_sub(attempt_comp_cap.saturating_mul(later_rules))
+                    .max(attempt_comp_cap.min(rem_comp));
+                if comp_cap > 0 {
                     let comp_mark = HeurClockMark::start(clock);
                     let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
                     let mut best_comp: Option<heur::PrimalCandidate> = None;
-                    let mut comp_local_spent = 0_u64;
                     let had_incumbent = has_incumbent || !discovered.is_empty();
-                    for (skel_idx, skel) in skeletons.iter().enumerate() {
+                    for (skel, warm) in attempts {
                         if comp_frame.is_expired() || clock::CancelToken::any_cancelled(req.cancel)
                         {
+                            if let Some(warm_basis) = warm {
+                                self.resume_completion = Some((skel, warm_basis));
+                            }
                             break;
                         }
-                        let skel_left = u64::try_from(pending_count.saturating_sub(skel_idx))
-                            .unwrap_or(1)
-                            .max(1);
-                        let rem_local = comp_cap.saturating_sub(comp_local_spent);
-                        if rem_local == 0 {
-                            break;
-                        }
-                        let per_skel_cap = if skel_idx == 0 && pending_count > 1 {
-                            let share = if rem_local / skel_left < min_useful_wu.saturating_mul(2) {
-                                rem_local.saturating_mul(3) / 4
-                            } else {
-                                rem_local.saturating_mul(2) / 3
-                            };
-                            share.max(1).min(rem_local)
-                        } else {
-                            rem_local.checked_div(skel_left).unwrap_or(0).max(1)
-                        };
-                        let skel_t0 = comp_frame.clock_mut().spent_sub_ticks();
-                        let skel_res = verify::complete_pending_skeleton(
+                        let attempt_t0 = comp_frame.elapsed_sub_ticks();
+                        let attempt = verify::complete_pending_skeleton(
                             req.model,
-                            skel,
-                            &self.lp_policy,
-                            clock::QuantizedCap::from_sub_ticks(per_skel_cap),
-                            req.cancel,
+                            &skel,
+                            verify::SkeletonCompletionCtx {
+                                lp_policy: &self.lp_policy,
+                                live_lp: live_lp.as_deref_mut(),
+                                warm: warm.as_ref(),
+                                work_cap: clock::QuantizedCap::from_sub_ticks(attempt_comp_cap),
+                                cancel: req.cancel,
+                            },
                             comp_frame.clock_mut(),
                         )?;
-                        comp_local_spent = comp_local_spent.saturating_add(
-                            comp_frame
-                                .clock_mut()
-                                .spent_sub_ticks()
-                                .saturating_sub(skel_t0),
+                        self.completion_cost.record(
+                            attempt_comp_cap,
+                            comp_frame.elapsed_sub_ticks().saturating_sub(attempt_t0),
+                            attempt.end,
                         );
+                        if let Some(reached) = attempt.resume_basis {
+                            self.resume_completion = Some((skel, reached));
+                        }
+                        let skel_res = attempt.candidate;
                         if let Some(c) = skel_res
                             && best_comp
                                 .as_ref()
@@ -1337,6 +1330,8 @@ impl HeurSuite {
                         .heur_lp_sub_ticks
                         .saturating_add(comp_lp_sub);
                     cand = best_comp;
+                } else if let Some((skel, Some(warm_basis))) = attempts.into_iter().next() {
+                    self.resume_completion = Some((skel, warm_basis));
                 }
             }
 
@@ -1568,7 +1563,6 @@ impl HeurSuite {
                                 lp_cost_hint_sub_ticks: self.lp_cost_hint_sub_ticks,
                                 defer_completion: false,
                                 active_slot: req.active_slot,
-                                lock_fixing_orders: self.fix_propagate_attempts,
                             },
                             req.cancel,
                             jump_frame.clock_mut(),
@@ -2448,9 +2442,7 @@ mod tests {
 
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
         let stage_cap = wu(8_192);
-        let headroom =
-            super::sibling_completion_cap_sub(&km, heur::ExecutionStage::Root, &m, &lp_pol)
-                .min(stage_cap);
+        let headroom = super::sibling_completion_cap_sub(&km, &m, None, &lp_pol).min(stage_cap);
         let mut outer = clk.push_frame_sub_ticks(stage_cap.saturating_add(headroom));
         let rel = milp_core::space::Relaxed::new(vec![0.4, 0.7, 1.4]);
         let _ = suite
@@ -2875,5 +2867,195 @@ mod tests {
             .expect("nominal tree LNS run ok");
         assert_eq!(suite.ledger.slot(rins_slot).calls, 2);
         assert_eq!(suite.ledger.tree_lp_checkpoint(rins_slot), wu(81_920));
+    }
+
+    /// Facility model `y_i <= 10 x_i`, `sum y_i >= 5n`: every rounded point needs completion.
+    fn facility_model(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let mut ys = Vec::new();
+        for i in 0..n {
+            let x = b.add_binary().expect("x");
+            let y = b.add_continuous(0_i64, 10_i64).expect("y");
+            b.add_linear(
+                [(y, 1_i64), (x, -10_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("link");
+            ys.push((x, y));
+        }
+        let demand = i64::try_from(n.saturating_mul(5)).unwrap_or(i64::MAX);
+        b.add_linear(
+            ys.iter().map(|&(_, y)| (y, 1_i64)),
+            problem::scalar::LinearRange::ge(demand),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(u32::MAX)),
+        )
+        .expect("demand");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            ys.iter().enumerate().flat_map(|(i, &(x, y))| {
+                [(x, 7_i64 + i64::try_from(i % 3).unwrap_or(0)), (y, 1_i64)]
+            }),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        model::Model::from_problem(&prob).expect("km")
+    }
+
+    /// Root LP of `km` solved on a live session, with its primal and measured cost.
+    fn solved_live_lp(
+        km: &model::Model,
+        lp_pol: policy::LpBridgePolicy,
+        clk: &mut clock::DetClock,
+    ) -> (
+        crate::lp_bridge::session::LpSession,
+        Vec<f64>,
+        metrics::Metrics,
+    ) {
+        let mut live_lp =
+            crate::lp_bridge::session::LpSession::from_kernel_model(km, lp_pol).expect("live_lp");
+        let req = crate::lp_bridge::session::LpRequest::from_policy(&lp_pol)
+            .with_bound_mode(policy::BoundEvalMode::SteeringOnly);
+        let t0 = clk.spent_sub_ticks();
+        let _ = live_lp.solve(req, None, clk).expect("solve ok");
+        let mut m = metrics::Metrics::default();
+        m.record_phase(
+            metrics::Phase::RootLp,
+            clk.spent_sub_ticks().saturating_sub(t0).max(1),
+        );
+        let primal = live_lp.primal_iterate().expect("primal");
+        (live_lp, primal, m)
+    }
+
+    fn root_rounding_on_live_lp(
+        suite: &mut super::HeurSuite,
+        km: &model::Model,
+        rel: &space::Relaxed,
+        m: &metrics::Metrics,
+        live_lp: &mut crate::lp_bridge::session::LpSession,
+        clk: &mut clock::DetClock,
+    ) -> Vec<heur::PrimalCandidate> {
+        suite
+            .run_rules_with_live_lp(
+                super::SuiteStageRequest {
+                    stage: heur::ExecutionStage::Root,
+                    model: km,
+                    relaxation: Some(rel),
+                    structure: None,
+                    gap: heur::GapStatus::NoIncumbent,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: m,
+                    stage_budget_sub_ticks: Some(clock::DetClock::work_units_to_sub_ticks(262_144)),
+                    cancel: None,
+                    selected_rules: Some(&[heur::ledger::RuleFamily::Rounding]),
+                    active_slot: 0,
+                },
+                crate::heur::dive::DiveHints::default(),
+                None,
+                Some(live_lp),
+                clk,
+            )
+            .expect("run_rules_with_live_lp ok")
+    }
+
+    #[test]
+    fn rounding_skeleton_completes_warm_on_live_lp_across_scaling_ladder() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        for n in [4_usize, 16, 64] {
+            let km = facility_model(n);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let (mut live_lp, primal, m) = solved_live_lp(&km, lp_pol, &mut clk);
+            let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+            let rel = space::Relaxed::new(primal.clone());
+            let cands = root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
+            assert!(!cands.is_empty(), "n={n}: rounded point not completed");
+            // The completion ran on the live LP and handed it back unchanged.
+            assert_eq!(live_lp.primal_iterate(), Some(primal), "n={n}");
+            assert!(suite.resume_completion.is_none(), "n={n}");
+        }
+    }
+
+    #[test]
+    fn starved_completion_resumes_with_a_growing_grant_until_it_settles() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        for n in [16_usize, 64] {
+            let km = facility_model(n);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let (mut live_lp, primal, _) = solved_live_lp(&km, lp_pol, &mut clk);
+            // A one-sub-tick root LP estimate starves the first attempt.
+            let mut m = metrics::Metrics::default();
+            m.record_phase(metrics::Phase::RootLp, 1);
+            let mut suite = super::HeurSuite::new(policy::HeurPolicy::default(), lp_pol);
+            let rel = space::Relaxed::new(primal.clone());
+            let first = root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
+            assert!(first.is_empty(), "n={n}");
+            assert!(
+                suite.resume_completion.is_some(),
+                "n={n}: interrupted attempt dropped"
+            );
+            let mut grant = suite.completion_attempt_cap_sub(&km, &m);
+            assert!(grant >= 2, "n={n}");
+            let mut found = false;
+            for _ in 0..64 {
+                let cands =
+                    root_rounding_on_live_lp(&mut suite, &km, &rel, &m, &mut live_lp, &mut clk);
+                assert_eq!(live_lp.primal_iterate(), Some(primal.clone()), "n={n}");
+                if !cands.is_empty() {
+                    found = true;
+                    break;
+                }
+                let next = suite.completion_attempt_cap_sub(&km, &m);
+                assert!(next >= grant, "n={n}: grant shrank while attempts expire");
+                grant = next;
+            }
+            assert!(found, "n={n}: resumed completion never settled");
+        }
+    }
+
+    #[test]
+    fn completion_attempt_tracks_measured_lp_cost_without_floor_or_ceiling() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        let node_cap = lp_pol.node_work_cap.sub_ticks();
+        for n in [4_usize, 16, 64] {
+            let km = facility_model(n);
+            // Before any LP: an O(nnz) cold-solve estimate, linear in the model size.
+            let nnz = u64::try_from(km.total_nnz()).expect("nnz");
+            let empty = metrics::Metrics::default();
+            assert_eq!(
+                super::sibling_completion_cap_sub(&km, &empty, None, &lp_pol),
+                clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(64)).min(node_cap)
+            );
+            for root_lp in [1_u64, 1_000, 1_000_000] {
+                // Before any node: the root LP cost itself, however small or large.
+                let mut m = metrics::Metrics::default();
+                m.record_phase(metrics::Phase::RootLp, root_lp);
+                assert_eq!(super::warm_resolve_cost_sub(&m), Some(root_lp));
+                assert_eq!(
+                    super::sibling_completion_cap_sub(&km, &m, None, &lp_pol),
+                    root_lp.min(node_cap)
+                );
+            }
+        }
+        // After nodes: the mean node-LP solve, bounded only by the policy node cap.
+        let mut delta = metrics::MetricsDelta::new();
+        delta.nodes_processed = 4;
+        let mut m = metrics::Metrics::default();
+        m.merge_delta(&delta);
+        m.record_phase(metrics::Phase::RootLp, 1_000_000);
+        m.record_phase(metrics::Phase::NodeLp, 4_000);
+        assert_eq!(super::warm_resolve_cost_sub(&m), Some(1_000));
+        m.record_phase(metrics::Phase::NodeLp, node_cap.saturating_mul(8));
+        let km = facility_model(4);
+        assert_eq!(
+            super::sibling_completion_cap_sub(&km, &m, None, &lp_pol),
+            node_cap
+        );
     }
 }

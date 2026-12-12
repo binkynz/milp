@@ -542,6 +542,53 @@ pub(crate) const fn min_tree_lns_budget_sub_ticks(submip: &policy::SubMipPolicy)
     }
 }
 
+/// How a budgeted completion attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptEnd {
+    /// Answered (point, infeasible, or a failure more work would not fix).
+    Settled,
+    /// Stopped on its work budget.
+    Expired,
+}
+
+/// Work grant for attempts of measured cost: at least the last settled spend, doubled after
+/// an expiry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttemptCostLedger {
+    last: Option<AttemptRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AttemptRecord {
+    granted_sub_ticks: u64,
+    spent_sub_ticks: u64,
+    end: AttemptEnd,
+}
+
+impl AttemptCostLedger {
+    /// Work to grant the next attempt, never below `seed_sub_ticks`.
+    pub(crate) fn grant_sub_ticks(&self, seed_sub_ticks: u64) -> u64 {
+        let measured = match self.last {
+            None => 0,
+            Some(rec) => match rec.end {
+                AttemptEnd::Settled => rec.spent_sub_ticks,
+                AttemptEnd::Expired => rec.granted_sub_ticks.saturating_mul(2),
+            },
+        };
+
+        measured.max(seed_sub_ticks).max(1)
+    }
+
+    /// Records one attempt that was granted `granted_sub_ticks` and spent `spent_sub_ticks`.
+    pub(crate) fn record(&mut self, granted_sub_ticks: u64, spent_sub_ticks: u64, end: AttemptEnd) {
+        self.last = Some(AttemptRecord {
+            granted_sub_ticks,
+            spent_sub_ticks,
+            end,
+        });
+    }
+}
+
 /// Returns the baseline LP-work cooldown interval (in deterministic sub-ticks) between tree
 /// heuristic attempts for `slot`.
 #[must_use]
@@ -631,6 +678,40 @@ impl super::HeuristicLedger {
         if let Some(entry) = self.slots.get_mut(slot.index()) {
             entry.tree_lp_checkpoint_sub_ticks = entry.tree_lp_checkpoint_sub_ticks.max(lp_sub);
         }
+    }
+
+    /// Records one tree-stage call of `slot` that spent `work_sub_ticks`.
+    pub fn record_tree_call(&mut self, slot: policy::HeuristicSlot, work_sub_ticks: u64) {
+        if slot == policy::HeuristicSlot::GLOBAL {
+            return;
+        }
+        if let Some(entry) = self.slots.get_mut(slot.index()) {
+            entry.tree_calls = entry.tree_calls.saturating_add(1);
+            entry.tree_work_spent_sub_ticks = entry
+                .tree_work_spent_sub_ticks
+                .saturating_add(work_sub_ticks);
+        }
+    }
+
+    /// Mean tree call cost (sub-ticks) of `rule`'s family; dive arms share one history since
+    /// they differ only in fixing order. `0` before the first call.
+    #[must_use]
+    pub fn tree_family_average_work_sub_ticks(&self, rule: RuleFamily) -> u64 {
+        let (calls, work) = match rule {
+            RuleFamily::Dive(_) => DiveArm::ALL.iter().fold((0_u64, 0_u64), |(c, w), &arm| {
+                let stat = self.slot(RuleFamily::Dive(arm).slot());
+                (
+                    c.saturating_add(stat.tree_calls),
+                    w.saturating_add(stat.tree_work_spent_sub_ticks),
+                )
+            }),
+            _ => {
+                let stat = self.slot(rule.slot());
+                (stat.tree_calls, stat.tree_work_spent_sub_ticks)
+            }
+        };
+
+        work.checked_div(calls).unwrap_or(0)
     }
 
     /// Computes the deterministic LP-work cooldown (in sub-ticks) for `slot`, doubling per
@@ -950,6 +1031,38 @@ mod tests {
     use milp_exact::number;
 
     use crate::{heur, policy};
+
+    #[test]
+    fn tree_call_history_pools_dive_arms_and_merges_across_workers() {
+        let fractional = super::RuleFamily::Dive(super::DiveArm::Fractional);
+        let guided = super::RuleFamily::Dive(super::DiveArm::Guided);
+        let shift = super::RuleFamily::Shift;
+        let mut main = heur::HeuristicLedger::new();
+        assert_eq!(main.tree_family_average_work_sub_ticks(fractional), 0);
+
+        main.record_tree_call(fractional.slot(), 1_000);
+        let mut peer = heur::HeuristicLedger::new();
+        peer.record_tree_call(guided.slot(), 3_000);
+        peer.record_tree_call(shift.slot(), 50);
+        peer.record_tree_call(policy::HeuristicSlot::GLOBAL, 9_999);
+        main.merge_barrier_delta(&peer);
+
+        // Both dive arms read the pooled dive history; other rules keep their own.
+        assert_eq!(main.tree_family_average_work_sub_ticks(fractional), 2_000);
+        assert_eq!(main.tree_family_average_work_sub_ticks(guided), 2_000);
+        assert_eq!(main.tree_family_average_work_sub_ticks(shift), 50);
+        assert_eq!(main.slot(guided.slot()).tree_calls, 1);
+        assert_eq!(
+            main.global().tree_calls,
+            0,
+            "the aggregate slot is never a tree rule"
+        );
+        assert_eq!(
+            main.slot(guided.slot()).calls,
+            0,
+            "tree history leaves call counts alone"
+        );
+    }
 
     #[test]
     fn uniform_lns_dual_bound_improved_skips_all_lns_and_halves_standard() {
@@ -1443,5 +1556,25 @@ mod tests {
             "due Tree LNS under GapStatus::Nominal after 1st miss must meet min_tree_lns_budget_sub_ticks ({min_lns}), got {}",
             allowance.sub_ticks()
         );
+    }
+
+    #[test]
+    fn attempt_cost_ledger_seeds_then_doubles_on_expiry_and_tracks_settled_cost() {
+        for seed in [1_u64, 1_000, 1_000_000] {
+            let mut led = super::AttemptCostLedger::default();
+            assert_eq!(led.grant_sub_ticks(seed), seed);
+            let mut grant = led.grant_sub_ticks(seed);
+            for _ in 0..3 {
+                led.record(grant, grant, super::AttemptEnd::Expired);
+                let next = led.grant_sub_ticks(seed);
+                assert_eq!(next, grant.saturating_mul(2));
+                grant = next;
+            }
+            // A settled attempt grants at least what it measured, never less than the seed.
+            led.record(grant, seed.saturating_mul(5), super::AttemptEnd::Settled);
+            assert_eq!(led.grant_sub_ticks(seed), seed.saturating_mul(5));
+            led.record(grant, seed / 2, super::AttemptEnd::Settled);
+            assert_eq!(led.grant_sub_ticks(seed), seed.max(1));
+        }
     }
 }

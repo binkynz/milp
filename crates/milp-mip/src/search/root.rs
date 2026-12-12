@@ -719,8 +719,9 @@ pub(crate) fn run_root_stage(
                         let pre_cut_cap = pre_cut_heur_cap_sub(root_lp_sub, root_stage_cap_sub);
                         let fast_rules: &[heur::ledger::RuleFamily] =
                             &[heur::ledger::RuleFamily::Rounding];
+                        // One measured completion attempt for rounded skeletons.
                         let pre_cut_comp_cap = if root_stage_cap_sub.is_none() {
-                            pre_cut_cap.min(clock::DetClock::work_units_to_sub_ticks(65_536))
+                            suite_driver.completion_attempt_cap_sub(km, global_metrics)
                         } else {
                             0
                         };
@@ -1190,19 +1191,9 @@ pub(crate) fn run_root_stage(
                 let unclipped_phase_cap = raw_phase_cap.saturating_sub(root_heur_spent);
                 let phase_cap =
                     remaining_root_cap.map_or(unclipped_phase_cap, |c| unclipped_phase_cap.min(c));
-                let comp_ceil = clock::DetClock::work_units_to_sub_ticks(2_097_152);
-                let max_stage4_comp = (phase_cap / 2).min(comp_ceil);
-                let comp_floor =
-                    clock::DetClock::work_units_to_sub_ticks(65_536).min(max_stage4_comp);
-                let per_pass_comp_cap = budgets
-                    .w_ref
-                    .saturating_mul(4)
-                    .clamp(comp_floor, comp_ceil)
-                    .min(max_stage4_comp)
-                    .max(1);
-                let pass_comp_cap = max_stage4_comp
-                    .saturating_sub(stage4_comp_used)
-                    .min(per_pass_comp_cap);
+                // Completion work shares half of the phase.
+                let max_stage4_comp = phase_cap / 2;
+                let pass_comp_cap = max_stage4_comp.saturating_sub(stage4_comp_used);
 
                 if pass_kind == Stage4PassKind::Constructive {
                     let pass0_min = clock::DetClock::work_units_to_sub_ticks(
@@ -1720,13 +1711,11 @@ fn run_root_heur_pass(
     }
     let comp_headroom =
         if pass.completion_headroom_cap > 0 && heur::verify::has_continuous_columns(pass.km) {
-            suite::sibling_completion_cap_sub(
-                pass.km,
-                heur::ExecutionStage::Root,
-                global_metrics,
-                &pass.mip_policy.lp_bridge,
-            )
-            .min(pass.completion_headroom_cap)
+            // One measured completion attempt per rule, within the caller's share.
+            suite_driver
+                .completion_attempt_cap_sub(pass.km, global_metrics)
+                .saturating_mul(u64::try_from(pass.selected_rules.len().max(1)).unwrap_or(u64::MAX))
+                .min(pass.completion_headroom_cap)
         } else {
             0
         };
@@ -2416,16 +2405,12 @@ fn run_parallel_stage4_workers(
     let comp_headroom = if par.remaining_root_cap.is_none()
         && heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model)
     {
-        let comp_ceil = clock::DetClock::work_units_to_sub_ticks(2_097_152);
-        let comp_floor = clock::DetClock::work_units_to_sub_ticks(65_536);
-        let par_comp_cap = par.w_ref.saturating_mul(4).clamp(comp_floor, comp_ceil);
         suite::sibling_completion_cap_sub(
             &par.ctx.problems.kernel_model,
-            heur::ExecutionStage::Root,
             global_metrics,
+            Some(par.w_ref),
             &par.mip_policy.lp_bridge,
         )
-        .min(par_comp_cap)
     } else {
         0
     };

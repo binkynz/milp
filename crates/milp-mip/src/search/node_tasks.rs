@@ -731,16 +731,10 @@ fn resolve_tree_heur_relaxation(
     (relaxed, dual_bound_f64)
 }
 
-fn tree_comp_headroom(view: &EpochSharedView, budget_sub_ticks: u64) -> u64 {
+/// Completion headroom of one tree heuristic stage: one completion attempt of the slot's suite.
+fn tree_comp_headroom(view: &EpochSharedView, suite_ref: &suite::HeurSuite) -> u64 {
     if heur::verify::has_continuous_columns(&view.ctx.problems.kernel_model) {
-        suite::sibling_completion_cap_sub(
-            &view.ctx.problems.kernel_model,
-            heur::ExecutionStage::Tree,
-            &view.metrics,
-            &view.mip_policy.lp_bridge,
-        )
-        .min(budget_sub_ticks)
-        .min(clock::DetClock::work_units_to_sub_ticks(131_072))
+        suite_ref.completion_attempt_cap_sub(&view.ctx.problems.kernel_model, &view.metrics)
     } else {
         0
     }
@@ -851,7 +845,7 @@ fn run_deferred_root_pass(
         candidates: Vec::new(),
     };
     let (relaxed, dual_bound_f64) = resolve_tree_heur_relaxation(view, slot, &node_ctx);
-    let comp_headroom = tree_comp_headroom(view, budget_sub_ticks);
+    let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
     let unclipped = budget_sub_ticks.saturating_add(comp_headroom);
     // The remaining work limit is a stop cap only; the rules plan against `unclipped`.
     let stop_cap = view.mip_policy.execution.work_limit.map(|lim| {
@@ -1001,7 +995,11 @@ fn dispatch_worker_tree_heur(
         return Ok(empty_out);
     }
 
-    let tree_budget = compute_tree_heur_budget(view, heur_slot, assignment.tree_heur_cap_sub_ticks);
+    let Some(tree_budget) =
+        compute_tree_heur_budget(view, heur_slot, assignment.tree_heur_cap_sub_ticks)
+    else {
+        return Ok(empty_out);
+    };
     if ledger::rule_for_slot(heur_slot) == Some(ledger::RuleFamily::Rens) {
         node_ctx.local_boxes = None;
     }
@@ -1036,7 +1034,7 @@ fn run_tree_heur_pass(
 
     let selected_rule = ledger::rule_for_slot(heur_slot);
     let selected_slice = selected_rule.as_ref().map(std::slice::from_ref);
-    let comp_headroom = tree_comp_headroom(view, budget_sub_ticks);
+    let comp_headroom = tree_comp_headroom(view, &slot.heur_suite);
     let t0 = slot.state.runtime.clock.spent_sub_ticks();
     let mut h_frame = slot
         .state
@@ -1094,6 +1092,7 @@ fn run_tree_heur_pass(
     out.ledger
         .record(heur::LedgerDelta::new(heur_slot, spent, delta_outcome, 0));
     out.ledger.record_tree_work(spent);
+    out.ledger.record_tree_call(heur_slot, spent);
     out.ledger.record_tree_lp_checkpoint(heur_slot, lp_sub);
 
     Ok(out)
@@ -1103,41 +1102,54 @@ fn compute_tree_heur_budget(
     view: &EpochSharedView,
     heur_slot: policy::HeuristicSlot,
     phase_rem_cap_sub_ticks: Option<u64>,
-) -> u64 {
+) -> Option<u64> {
     let node_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
-    let raw = if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
+    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
         let nnz = u64::try_from(view.ctx.problems.kernel_model.total_nnz().max(1)).unwrap_or(1);
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
         let warmup_floor =
             clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(32).clamp(4_096, 65_536))
                 .min(lns_cap);
         let base_lns = (lp_ref / 4).max(warmup_floor).min(lns_cap);
-        if view.incumbent_bound.is_none() {
+        let raw = if view.incumbent_bound.is_none() {
             (base_lns.saturating_mul(3) / 2).min(lns_cap)
         } else {
             base_lns
-        }
-    } else {
-        let std_floor = clock::DetClock::work_units_to_sub_ticks(2_048);
-        let lp_backed = matches!(
-            ledger::rule_for_slot(heur_slot),
-            Some(ledger::RuleFamily::Dive(_) | ledger::RuleFamily::FeasibilityPump)
-        );
-        let std_cap = if lp_backed {
-            (lp_ref / 8).clamp(
-                clock::DetClock::work_units_to_sub_ticks(131_072),
-                clock::DetClock::work_units_to_sub_ticks(1_048_576),
-            )
-        } else {
-            clock::DetClock::work_units_to_sub_ticks(131_072)
         };
+        return Some(phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1)));
+    }
 
-        (lp_ref / 16).saturating_add(std_floor).min(std_cap)
-    };
+    // A Standard rule gets at least its smallest useful call, or is skipped.
+    let (useful_floor, ceiling) = standard_rule_bounds(view, heur_slot);
+    let raw = ceiling.max(useful_floor);
+    match phase_rem_cap_sub_ticks {
+        None => Some(raw),
+        Some(cap) => (cap >= useful_floor).then(|| raw.min(cap).max(1)),
+    }
+}
 
-    phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1))
+/// Smallest useful and largest tree budget of the Standard rule in `heur_slot`; `(1, 1)` for
+/// slots without a rule.
+fn standard_rule_bounds(view: &EpochSharedView, heur_slot: policy::HeuristicSlot) -> (u64, u64) {
+    ledger::rule_for_slot(heur_slot).map_or((1, 1), |rule| {
+        let costs = epoch::TreeRuleCosts::for_model(
+            &view.ctx.problems.kernel_model,
+            view.mip_policy.execution.family_weights(),
+        );
+        let heur_pol = &view.mip_policy.heur;
+        (
+            epoch::min_useful_tree_cost_sub_ticks(
+                rule,
+                costs,
+                &view.metrics,
+                &view.heur_ledger,
+                heur_pol,
+            ),
+            epoch::standard_tree_budget_ceiling(rule, costs, &view.metrics, heur_pol),
+        )
+    })
 }
 
 /// Bundled parameters calling [`incumbent_from_heur_candidate`].
@@ -1697,7 +1709,8 @@ mod tests {
         };
 
         let rins_budget =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None);
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None)
+                .expect("funded tree budget");
         assert!(
             rins_budget >= wu(4_096) && rins_budget <= wu(16_384),
             "tiny model early tree LNS must get nnz-scaled warmup floor, not 524k ({rins_budget})"
@@ -1706,7 +1719,8 @@ mod tests {
             &view,
             super::ledger::RuleFamily::Rins.slot(),
             Some(wu(2_048)),
-        );
+        )
+        .expect("funded tree budget");
         assert_eq!(
             clamped_budget,
             wu(2_048),
@@ -1716,13 +1730,18 @@ mod tests {
             &view,
             super::ledger::RuleFamily::Rounding.slot(),
             None,
-        );
+        )
+        .expect("funded tree budget");
         assert!(
             round_budget < wu(8_192),
             "low NodeLp must keep standard tree heur budget proportional ({round_budget})"
         );
 
         let mut high_metrics = metrics::Metrics::new();
+        high_metrics.merge_delta(&metrics::MetricsDelta {
+            nodes_processed: 600,
+            ..Default::default()
+        });
         high_metrics.record_phase(metrics::Phase::RootLp, wu(2_000_000));
         high_metrics.record_phase(metrics::Phase::NodeLp, wu(6_000_000));
         let high_view = super::EpochSharedView {
@@ -1733,26 +1752,42 @@ mod tests {
             &high_view,
             super::ledger::RuleFamily::Dive(super::ledger::DiveArm::Fractional).slot(),
             None,
-        );
-        assert!(
-            dive_budget > wu(131_072) && dive_budget <= wu(1_048_576),
-            "LP-backed Dive must scale std_cap up to 1_048_576 WU (got {dive_budget})"
+        )
+        .expect("funded tree budget");
+        assert_eq!(
+            dive_budget,
+            wu(500_000),
+            "below its 64-step horizon a dive is bounded by lp_ref / 16"
         );
         let pump_budget = super::compute_tree_heur_budget(
             &high_view,
             super::ledger::RuleFamily::FeasibilityPump.slot(),
             None,
-        );
+        )
+        .expect("funded tree budget");
         assert_eq!(pump_budget, dive_budget);
         let lp_free_budget = super::compute_tree_heur_budget(
             &high_view,
             super::ledger::RuleFamily::Rounding.slot(),
             None,
+        )
+        .expect("funded tree budget");
+        assert!(
+            lp_free_budget < wu(8_192),
+            "an LP-free call is bounded by its sweep horizon, not the LP share ({lp_free_budget})"
+        );
+
+        // A phase cap below the smallest useful call skips the rule.
+        let dive_slot = super::ledger::RuleFamily::Dive(super::ledger::DiveArm::Fractional).slot();
+        let (dive_floor, _) = super::standard_rule_bounds(&high_view, dive_slot);
+        assert!(dive_floor > wu(10_000).saturating_mul(4));
+        assert_eq!(
+            super::compute_tree_heur_budget(&high_view, dive_slot, Some(dive_floor - 1)),
+            None
         );
         assert_eq!(
-            lp_free_budget,
-            wu(131_072),
-            "LP-free standard rules must remain capped at 131_072 WU"
+            super::compute_tree_heur_budget(&high_view, dive_slot, Some(dive_floor)),
+            Some(dive_floor)
         );
     }
 
@@ -2121,13 +2156,15 @@ mod tests {
 
         // 12M lp_ref / 4 * 3/2 = 4.5M WU, clamped at 2,048 ticks (2,097,152 WU) or phase rem cap.
         let unclipped =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None);
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None)
+                .expect("funded tree budget");
         assert_eq!(unclipped, policy::DetBudget::from_ticks(2_048).sub_ticks());
         let bounded = super::compute_tree_heur_budget(
             &view,
             super::ledger::RuleFamily::Rins.slot(),
             Some(wu(1_500_000)),
-        );
+        )
+        .expect("funded tree budget");
         assert_eq!(bounded, wu(1_500_000));
 
         let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");

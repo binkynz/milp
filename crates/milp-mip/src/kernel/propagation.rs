@@ -334,6 +334,8 @@ pub struct Propagation {
     card_queue: BTreeSet<usize>,
     col_struct_queue: BTreeSet<column::Id>,
     objective_cache: Option<ObjectiveCutoffCache>,
+    /// Two watched member positions per exactly-one clique index; hints only.
+    clique_watches: Vec<[usize; 2]>,
     setup_ops: u64,
     pending_propagation_ops: u64,
     pending_scan_ops: u64,
@@ -409,6 +411,7 @@ impl Propagation {
             card_queue: BTreeSet::new(),
             col_struct_queue: BTreeSet::new(),
             objective_cache: None,
+            clique_watches: Vec::new(),
             setup_ops: usize_ops(touched),
             pending_propagation_ops: 0,
             pending_scan_ops: 0,
@@ -431,6 +434,14 @@ impl Propagation {
         let queued = rows.saturating_add(model.num_cols());
 
         Self::idle_setup_ops_for(model).saturating_add(usize_ops(queued))
+    }
+
+    /// Propagation operations of one fixpoint sweep from the full root queue on `model`
+    /// (`rows + cols + 2 * nnz`), from model sizes alone.
+    #[must_use]
+    pub fn sweep_ops_for(model: &model::Model) -> u64 {
+        Self::row_and_column_count(model)
+            .saturating_add(usize_ops(model.total_nnz()).saturating_mul(2))
     }
 
     /// Returns, from model sizes alone, an upper estimate of the Propagation operations of one
@@ -1357,21 +1368,25 @@ impl Propagation {
                 let Some(rec) = st.cliques.records().get(clique_idx) else {
                     continue;
                 };
-                if rec.sense == structure::CliqueSense::AtMostOne {
-                    let col_holds = rec
-                        .members
-                        .binary_search_by_key(&col, |m| m.column)
-                        .ok()
-                        .is_some_and(|hit| {
-                            let start = hit.saturating_sub(1);
-                            let end = hit.saturating_add(2).min(rec.members.len());
-                            rec.members
-                                .get(start..end)
-                                .unwrap_or(&[])
-                                .iter()
-                                .any(|m| m.column == col && m.to_trail_literal().holds_in(cbox))
-                        });
-                    if !col_holds {
+                let col_holds = rec
+                    .members
+                    .binary_search_by_key(&col, |m| m.column)
+                    .ok()
+                    .is_some_and(|hit| {
+                        let start = hit.saturating_sub(1);
+                        let end = hit.saturating_add(2).min(rec.members.len());
+                        rec.members
+                            .get(start..end)
+                            .unwrap_or(&[])
+                            .iter()
+                            .any(|m| m.column == col && m.to_trail_literal().holds_in(cbox))
+                    });
+                if !col_holds {
+                    // A falsified member propagates nothing in an at-most-one clique, and in
+                    // an exactly-one clique only once a single member is left open.
+                    if rec.sense == structure::CliqueSense::AtMostOne
+                        || self.exactly_one_watches_open(clique_idx, &rec.members, clock)
+                    {
                         continue;
                     }
                 }
@@ -1386,7 +1401,9 @@ impl Propagation {
                 let mut true_count = 0_usize;
                 let mut non_false = 0_usize;
                 let mut unique_non_false = None;
-                for &member in &rec.members {
+                let mut first_true = None;
+                let mut open_pos = [None, None];
+                for (pos, &member) in rec.members.iter().enumerate() {
                     let lit = member.to_trail_literal();
                     let Some(&mbox) = self.boxes_cache.get(member.column.slot()) else {
                         non_false = non_false.saturating_add(1);
@@ -1394,11 +1411,23 @@ impl Propagation {
                     };
                     if lit.holds_in(mbox) {
                         true_count = true_count.saturating_add(1);
+                        first_true = first_true.or(Some(pos));
                     }
                     if !lit.falsified_by(mbox) {
                         non_false = non_false.saturating_add(1);
                         unique_non_false = Some(member);
+                        if open_pos[0].is_none() {
+                            open_pos[0] = Some(pos);
+                        } else if open_pos[1].is_none() {
+                            open_pos[1] = Some(pos);
+                        }
                     }
+                }
+                if rec.sense == structure::CliqueSense::ExactlyOne
+                    && let Some(w0) = first_true.or(open_pos[0])
+                {
+                    let w1 = open_pos[1].filter(|_| first_true.is_none()).unwrap_or(w0);
+                    self.set_clique_watches(clique_idx, [w0, w1]);
                 }
                 if true_count > 1 {
                     return StepOutcome::Conflict(rec.support);
@@ -1444,6 +1473,101 @@ impl Propagation {
 
         StepOutcome::Ok(added)
     }
+
+    /// Returns `true` when the watches of exactly-one clique `clique_idx` show that one more
+    /// falsified member cannot propagate (a watch is true, or two distinct watches are open);
+    /// `false` sends the caller to the full scan. Watches are re-verified hints, so rollback
+    /// needs no undo, and a falsified watch is replaced by a cyclic scan after it.
+    ///
+    /// Moskewicz, Madigan, Zhao, Zhang and Malik (2001). Chaff: Engineering an Efficient SAT
+    /// Solver. DAC.
+    fn exactly_one_watches_open(
+        &mut self,
+        clique_idx: usize,
+        members: &[structure::BinaryLiteral],
+        clock: &mut clock::DetClock,
+    ) -> bool {
+        let len = members.len();
+        if len < 2 {
+            return false;
+        }
+        let state = |boxes: &[trail::ColBox], pos: usize| -> Option<WatchState> {
+            let member = members.get(pos)?;
+            let mbox = boxes.get(member.column.slot())?;
+            let lit = member.to_trail_literal();
+            Some(if lit.holds_in(*mbox) {
+                WatchState::True
+            } else if lit.falsified_by(*mbox) {
+                WatchState::False
+            } else {
+                WatchState::Open
+            })
+        };
+        let [w0, w1] = self
+            .clique_watches
+            .get(clique_idx)
+            .copied()
+            .unwrap_or([0, 1]);
+        let s0 = state(&self.boxes_cache, w0);
+        let s1 = state(&self.boxes_cache, w1);
+        clock.record(clock::CounterFamily::Propagation, 2);
+        if s0 == Some(WatchState::True) || s1 == Some(WatchState::True) {
+            return true;
+        }
+        let (bad, good) = match (s0, s1) {
+            _ if w0 == w1 => return false,
+            (Some(WatchState::Open), Some(WatchState::Open)) => return true,
+            (Some(WatchState::False), Some(WatchState::Open)) => (w0, w1),
+            (Some(WatchState::Open), Some(WatchState::False)) => (w1, w0),
+            _ => return false,
+        };
+        let mut scanned = 0_u64;
+        let mut replacement = None;
+        for step in 1..len {
+            let pos = bad.saturating_add(step) % len;
+            if pos == good {
+                continue;
+            }
+            scanned = scanned.saturating_add(1);
+            if matches!(
+                state(&self.boxes_cache, pos),
+                Some(WatchState::Open | WatchState::True)
+            ) {
+                replacement = Some(pos);
+                break;
+            }
+        }
+        clock.record(clock::CounterFamily::Propagation, scanned);
+        match replacement {
+            Some(pos) => {
+                self.set_clique_watches(clique_idx, [pos, good]);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stores the watches of clique `clique_idx`, growing the table (charged as Scan).
+    fn set_clique_watches(&mut self, clique_idx: usize, watches: [usize; 2]) {
+        if clique_idx >= self.clique_watches.len()
+            && let Some(len) = clique_idx.checked_add(1)
+        {
+            let grown = len.saturating_sub(self.clique_watches.len());
+            self.clique_watches.resize(len, [0, 1]);
+            self.add_pending_scan(usize_ops(grown));
+        }
+        if let Some(slot) = self.clique_watches.get_mut(clique_idx) {
+            *slot = watches;
+        }
+    }
+}
+
+/// Truth state of a watched clique member under the current boxes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchState {
+    True,
+    False,
+    Open,
 }
 
 fn compute_row_max_spread(terms: &[model::CsrTerm], boxes: &[trail::ColBox]) -> Option<i128> {
@@ -1837,6 +1961,324 @@ mod tests {
         tr.undo_decision().unwrap();
         assert_eq!(tr.box_of(sw).unwrap().fixed_value(), None);
         assert_eq!(tr.box_of(b1).unwrap().fixed_value(), None);
+    }
+
+    /// Falsifies the members of an exactly-one clique of `n` binaries in `order`; returns the
+    /// work of all but the last, the last member's box, and the outcome of falsifying all.
+    fn falsify_exactly_one_members(
+        n: usize,
+        order: &[usize],
+    ) -> (u64, trail::ColBox, propagation::PropagateOutcome) {
+        let mut mb = builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_linear_domain(
+            cols.iter().map(|&c| (c, 1_i64)).collect(),
+            domain::Range::Equal(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        assert!(
+            st.cliques
+                .records()
+                .iter()
+                .any(|r| r.sense == structure::CliqueSense::ExactlyOne && r.members.len() == n)
+        );
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        let level0 = objective::LevelId::new(0);
+        assert!(matches!(
+            prop.propagate(&mut tr, &st, level0, None, &mut clk),
+            propagation::PropagateOutcome::Consistent { .. }
+        ));
+        let (last, prefix) = order.split_last().unwrap();
+        let t0 = clk.spent_sub_ticks();
+        for &pos in prefix {
+            let col = *cols.get(pos).unwrap();
+            if tr.box_of(col).unwrap().fixed_value().is_some() {
+                continue;
+            }
+            let _ = tr.push_decision(trail::Literal::upper(col, 0)).unwrap();
+            assert!(matches!(
+                prop.propagate(&mut tr, &st, level0, None, &mut clk),
+                propagation::PropagateOutcome::Consistent { .. }
+            ));
+        }
+        let spent = clk.spent_sub_ticks().saturating_sub(t0);
+        let last_col = *cols.get(*last).unwrap();
+        let last_box = tr.box_of(last_col).unwrap();
+        // Falsifying every member must conflict.
+        let mut tr2 = trail::Trail::from_model(&km);
+        let mut prop2 = propagation::Propagation::new(Arc::clone(&km));
+        let _ = prop2.propagate(&mut tr2, &st, level0, None, &mut clk);
+        for &pos in order {
+            let _ = tr2
+                .push_decision(trail::Literal::upper(*cols.get(pos).unwrap(), 0))
+                .unwrap();
+        }
+        let out = prop2.propagate(&mut tr2, &st, level0, None, &mut clk);
+        (spent, last_box, out)
+    }
+
+    #[test]
+    fn exactly_one_clique_falsifications_cost_constant_work_per_member() {
+        // Per-member falsification work must not grow with the clique size, in any order.
+        let mut per_member_costs = Vec::new();
+        for n in [8_usize, 32, 128, 512, 2_048] {
+            let ascending: Vec<usize> = (0..n).collect();
+            let descending: Vec<usize> = (0..n).rev().collect();
+            let strided: Vec<usize> = (0..n).map(|i| i.saturating_mul(7) % n).collect();
+            for order in [ascending, descending, strided] {
+                let (spent, last_box, out) = falsify_exactly_one_members(n, &order);
+                assert_eq!(last_box.fixed_value(), Some(1), "n = {n}");
+                assert!(
+                    matches!(out, propagation::PropagateOutcome::Conflict { .. }),
+                    "n = {n}"
+                );
+                per_member_costs.push((n, spent / u64::try_from(n).unwrap()));
+            }
+        }
+        let smallest = per_member_costs.iter().map(|&(_, c)| c).min().unwrap();
+        for &(n, cost) in &per_member_costs {
+            assert!(
+                cost <= smallest.saturating_mul(4),
+                "per-member work must not grow with the clique size: n = {n}, {cost} vs {smallest}"
+            );
+        }
+    }
+
+    #[test]
+    fn exactly_one_clique_watches_stay_sound_across_rollbacks() {
+        // After rollbacks move the watches, the last open member must still be forced.
+        let n = 64_usize;
+        let mut mb = builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| mb.add_binary().unwrap()).collect();
+        mb.add_linear_domain(
+            cols.iter().map(|&c| (c, 1_i64)).collect(),
+            domain::Range::Equal(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let km = Arc::new(model::Model::from_problem(&mb.build().unwrap()).unwrap());
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+        let st = structure::Structure::extract_from_model(&km, &mut clk);
+        let mut tr = trail::Trail::from_model(&km);
+        let mut prop = propagation::Propagation::new(Arc::clone(&km));
+        let level0 = objective::LevelId::new(0);
+        let _ = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+        for keep in [n - 1, 0, n / 2, 1] {
+            let mark = tr.mark();
+            let prop_mark = prop.mark();
+            for (pos, &col) in cols.iter().enumerate() {
+                if pos == keep || tr.box_of(col).unwrap().fixed_value().is_some() {
+                    continue;
+                }
+                let _ = tr.push_decision(trail::Literal::upper(col, 0)).unwrap();
+                assert!(matches!(
+                    prop.propagate(&mut tr, &st, level0, None, &mut clk),
+                    propagation::PropagateOutcome::Consistent { .. }
+                ));
+            }
+            let kept = *cols.get(keep).unwrap();
+            assert_eq!(
+                tr.box_of(kept).unwrap().fixed_value(),
+                Some(1),
+                "keep {keep}"
+            );
+            tr.rollback_to(mark);
+            prop.rollback_to(prop_mark, &tr);
+            assert_eq!(tr.box_of(kept).unwrap().fixed_value(), None);
+        }
+    }
+
+    /// Full-scan clique and implication fixpoint on `tr`; `false` on a conflict.
+    fn reference_structure_fixpoint(st: &structure::Structure, tr: &mut trail::Trail) -> bool {
+        let level0 = objective::LevelId::new(0);
+        loop {
+            let before = tr.len();
+            for rec in st.cliques.records() {
+                if !structure::is_valid_at(rec.validity, level0, None) {
+                    continue;
+                }
+                let boxes = tr.boxes();
+                let state = |m: &structure::BinaryLiteral| {
+                    let l = m.to_trail_literal();
+                    let b = boxes.get(l.column.slot()).copied();
+                    (
+                        b.is_some_and(|b| l.holds_in(b)),
+                        b.is_some_and(|b| l.falsified_by(b)),
+                    )
+                };
+                let trues = rec.members.iter().filter(|m| state(m).0).count();
+                let open: Vec<_> = rec
+                    .members
+                    .iter()
+                    .filter(|m| state(m) == (false, false))
+                    .copied()
+                    .collect();
+                let exactly_one = rec.sense == structure::CliqueSense::ExactlyOne;
+                if trues > 1 || (exactly_one && trues == 0 && open.is_empty()) {
+                    return false;
+                }
+                let forced: Vec<_> = if trues == 1 {
+                    open.iter()
+                        .map(|m| m.negated().to_trail_literal())
+                        .collect()
+                } else if exactly_one && open.len() == 1 {
+                    open.iter().map(|m| m.to_trail_literal()).collect()
+                } else {
+                    Vec::new()
+                };
+                for lit in forced {
+                    if tr.propagate(lit, trail::TrailReason::Decision)
+                        == Ok(trail::TightenOutcome::Conflict)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for edge in st.implications.edges() {
+                let trig = tr
+                    .box_of(edge.trigger.column)
+                    .is_some_and(|b| edge.trigger.holds_in(b));
+                if trig
+                    && structure::is_valid_at(edge.validity, level0, None)
+                    && tr.propagate(edge.implied, trail::TrailReason::Decision)
+                        == Ok(trail::TightenOutcome::Conflict)
+                {
+                    return false;
+                }
+            }
+            if tr.len() == before {
+                return true;
+            }
+        }
+    }
+
+    #[test]
+    fn clique_propagation_matches_a_reference_fixpoint_on_random_walks() {
+        // Structure comes from the clique rows, propagation runs on a row-free copy, so only
+        // clique and implication propagation act; random walks with rollbacks must match.
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % u64::try_from(bound.max(1)).unwrap()).unwrap()
+        };
+        let level0 = objective::LevelId::new(0);
+        let mut exactly_one_seen = 0_usize;
+        for (n, cliques, max_len) in [(6_usize, 3_usize, 4_usize), (24, 8, 10), (96, 24, 40)] {
+            for _ in 0..12 {
+                let mut with_rows = builder::Builder::new();
+                let mut bare = builder::Builder::new();
+                let cols: Vec<_> = (0..n).map(|_| with_rows.add_binary().unwrap()).collect();
+                for _ in 0..n {
+                    let _ = bare.add_binary().unwrap();
+                }
+                for k in 0..u32::try_from(cliques).unwrap() {
+                    let len = 2 + next(max_len - 1);
+                    let mut members: Vec<usize> = (0..len).map(|_| next(n)).collect();
+                    members.sort_unstable();
+                    members.dedup();
+                    if members.len() < 2 {
+                        continue;
+                    }
+                    let negated = usize::from(next(4) == 0);
+                    let terms = members
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            (*cols.get(c).unwrap(), if i < negated { -1_i64 } else { 1 })
+                        })
+                        .collect();
+                    let rhs = 1 - i64::try_from(negated).unwrap();
+                    let range = if next(3) == 0 {
+                        domain::Range::AtMost(rhs)
+                    } else {
+                        domain::Range::Equal(rhs)
+                    };
+                    with_rows
+                        .add_linear_domain(
+                            terms,
+                            range,
+                            constraint::Origin::Model(constraint::Tag::new(k)),
+                        )
+                        .unwrap();
+                }
+                let km_rows = model::Model::from_problem(&with_rows.build().unwrap()).unwrap();
+                let km = Arc::new(model::Model::from_problem(&bare.build().unwrap()).unwrap());
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let st = structure::Structure::extract_from_model(&km_rows, &mut clk);
+                exactly_one_seen = exactly_one_seen.saturating_add(
+                    st.cliques
+                        .records()
+                        .iter()
+                        .filter(|r| r.sense == structure::CliqueSense::ExactlyOne)
+                        .count(),
+                );
+                let mut tr = trail::Trail::from_model(&km);
+                let mut prop = propagation::Propagation::new(Arc::clone(&km));
+                let mut reference = trail::Trail::from_model(&km);
+                let root_ok = reference_structure_fixpoint(&st, &mut reference);
+                let root = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+                assert_eq!(
+                    root_ok,
+                    matches!(root, propagation::PropagateOutcome::Consistent { .. })
+                );
+                if !root_ok {
+                    continue;
+                }
+                assert_eq!(tr.boxes(), reference.boxes());
+                let mut decisions: Vec<(trail::TrailMark, usize, trail::Literal)> = Vec::new();
+                for _ in 0..4 * n {
+                    let free: Vec<_> = cols
+                        .iter()
+                        .filter(|&&c| tr.box_of(c).unwrap().fixed_value().is_none())
+                        .copied()
+                        .collect();
+                    if free.is_empty() || next(5) == 0 {
+                        let keep = next(decisions.len().saturating_add(1));
+                        if let Some(&(mark, prop_mark, _)) = decisions.get(keep) {
+                            tr.rollback_to(mark);
+                            prop.rollback_to(prop_mark, &tr);
+                            decisions.truncate(keep);
+                        }
+                        continue;
+                    }
+                    let col = *free.get(next(free.len())).unwrap();
+                    let lit = if next(2) == 0 {
+                        trail::Literal::upper(col, 0)
+                    } else {
+                        trail::Literal::lower(col, 1)
+                    };
+                    let (mark, prop_mark) = (tr.mark(), prop.mark());
+                    let _ = tr.push_decision(lit).unwrap();
+                    let out = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+                    let mut reference = trail::Trail::from_model(&km);
+                    let ok = decisions.iter().map(|d| d.2).chain([lit]).all(|d| {
+                        reference.propagate(d, trail::TrailReason::Decision)
+                            != Ok(trail::TightenOutcome::Conflict)
+                    }) && reference_structure_fixpoint(&st, &mut reference);
+                    assert_eq!(
+                        ok,
+                        matches!(out, propagation::PropagateOutcome::Consistent { .. }),
+                        "n = {n}"
+                    );
+                    if ok {
+                        assert_eq!(tr.boxes(), reference.boxes(), "n = {n}");
+                        decisions.push((mark, prop_mark, lit));
+                    } else {
+                        tr.rollback_to(mark);
+                        prop.rollback_to(prop_mark, &tr);
+                    }
+                }
+            }
+        }
+        assert!(exactly_one_seen > 0);
     }
 
     #[test]

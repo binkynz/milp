@@ -6,6 +6,8 @@
 //! tight-row priority orders using incremental [`propagation::Propagation`]
 //! and bounded `PropFrame` chronological backtracking before final sweep and
 //! exact continuous completion.
+//! Each order draws at most one priced fixing pass
+//! ([`propagation::Propagation::fixing_pass_ops_for`]) from the remaining job budget.
 
 use std::sync::Arc;
 
@@ -46,8 +48,6 @@ pub(crate) struct LockFixingSuiteOpts<'a> {
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
-    /// Number of fixing orders (attempts) to try; `None` tries every applicable order.
-    pub(crate) max_orders: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,7 +167,6 @@ pub(crate) fn run_lock_fixing_in_frame(
         frame_budget_sub_ticks,
         defer_completion: false,
         active_slot: 0,
-        max_orders: None,
     };
     let res = run_lock_fixing_in_suite(km, st_opt, lp_policy, opts, cancel, clock)?;
     if let Some(cand) = res.candidate {
@@ -413,19 +412,14 @@ pub(crate) fn run_lock_fixing_in_suite(
         return Ok(LockFixingSuiteResult::default());
     }
     let mut best_cand: Option<heur::PrimalCandidate> = None;
-    let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(1);
-    let per_order_cap = nnz_u64.saturating_mul(2_048).clamp(1_048_576, 268_435_456);
-    let active_orders: Vec<OrderConfig> = ORDER_CONFIGS
-        .into_iter()
-        .filter(|cfg| {
-            !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
-        })
-        .take(opts.max_orders.unwrap_or(usize::MAX))
-        .collect();
-    let total_orders = active_orders.len();
+    // Priced cost of one complete fixing pass.
+    let pass_cost = verify::initial_propagation_cap_sub_ticks(clock, km);
+    let active_orders = ORDER_CONFIGS.into_iter().filter(|cfg| {
+        !matches!(cfg.order, FixingOrder::ObjectiveWeighted) || metrics.has_nonzero_int_cost
+    });
     let total_search_cap = mixed_split.map(|(cap, _)| cap).or(frame_budget_sub_ticks);
 
-    for (order_idx, cfg) in active_orders.into_iter().enumerate() {
+    for cfg in active_orders {
         let order_rem = total_search_cap
             .map(|cap| cap.saturating_sub(clock.spent_sub_ticks().saturating_sub(frame_start)));
         if clock.is_frame_expired()
@@ -434,9 +428,6 @@ pub(crate) fn run_lock_fixing_in_suite(
         {
             break;
         }
-        let remaining_orders = u64::try_from(total_orders.saturating_sub(order_idx))
-            .unwrap_or(1)
-            .max(1);
 
         let mut ranked = rank_free_integers(km, st, &base_trail, &metrics, cfg.order, clock);
         if ranked.is_empty() || clock.is_frame_expired() {
@@ -452,11 +443,8 @@ pub(crate) fn run_lock_fixing_in_suite(
         prop.rollback_to(base_prop_mark, &base_trail);
         let mut cur_trail = base_trail.clone();
         let guard_ops = guard_tracker.reset_and_sync(&cur_trail);
-        let prop_budget_sub_ticks = per_order_cap.max(
-            u64::try_from(ranked.len().clamp(512, 4_096))
-                .unwrap_or(512)
-                .saturating_mul(2_048),
-        );
+        let order_cap = order_budget_cap(order_rem, pass_cost);
+        let prop_budget_sub_ticks = order_cap;
         let mut prop_spent_sub_ticks = 0_u64;
         let mut prop_active = initial_prop_ok;
 
@@ -464,22 +452,21 @@ pub(crate) fn run_lock_fixing_in_suite(
         let mut backtracks = 0_usize;
         let mut pos = 0_usize;
         let mut deepest_pos = 0_usize;
-        let mut deepest_boxes = cur_trail.boxes().to_vec();
+        // Deepest-state boxes are copied only when a backtrack drops below their mark.
+        let mut deepest_mark = cur_trail.mark();
+        let mut deepest_boxes: Option<Vec<trail::ColBox>> = None;
         // Per-order setup: the dense position map (`ncols` fill plus one store per
-        // ranked column), the trail copy, the guard reset, and the deepest-box snapshot.
+        // ranked column), the trail copy, and the guard reset.
         let ncols_ops = u64::try_from(ncols).unwrap_or(u64::MAX);
         clock.record(
             clock::CounterFamily::Scan,
             ncols_ops
                 .saturating_add(u64::try_from(ranked.len()).unwrap_or(u64::MAX))
                 .saturating_add(verify::trail_clone_ops(&base_trail))
-                .saturating_add(guard_ops)
-                .saturating_add(u64::try_from(deepest_boxes.len()).unwrap_or(u64::MAX)),
+                .saturating_add(guard_ops),
         );
 
         {
-            let order_cap =
-                compute_order_budget_cap(order_rem, per_order_cap, order_idx, remaining_orders);
             let mut order_frame = clock.push_frame_sub_ticks(order_cap);
             let o_clk = order_frame.clock_mut();
 
@@ -489,7 +476,8 @@ pub(crate) fn run_lock_fixing_in_suite(
                 }
                 if pos > deepest_pos {
                     deepest_pos = pos;
-                    deepest_boxes = cur_trail.boxes().to_vec();
+                    deepest_mark = cur_trail.mark();
+                    deepest_boxes = None;
                 }
 
                 guard_tracker.sync_from_trail(&cur_trail);
@@ -630,6 +618,11 @@ pub(crate) fn run_lock_fixing_in_suite(
 
                         let mut unwound = false;
                         while let Some(prev) = stack.pop() {
+                            if prev.pos < deepest_pos && deepest_boxes.is_none() {
+                                cur_trail.rollback_to(deepest_mark);
+                                deepest_boxes = Some(cur_trail.boxes().to_vec());
+                                o_clk.record(clock::CounterFamily::Scan, ncols_ops);
+                            }
                             cur_trail.rollback_to(prev.trail_mark);
                             prop.rollback_to(prev.prop_mark, &cur_trail);
                             backtracks = backtracks.saturating_add(1);
@@ -687,10 +680,9 @@ pub(crate) fn run_lock_fixing_in_suite(
         let frame_stopped = clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel);
 
         let _ = prop_active;
-        let eval_boxes = if pos >= deepest_pos {
-            cur_trail.boxes()
-        } else {
-            &deepest_boxes
+        let eval_boxes = match deepest_boxes.as_deref() {
+            Some(boxes) if pos < deepest_pos => boxes,
+            _ => cur_trail.boxes(),
         };
         let free_integers = ranked.len();
         let mut fixed_pairs = Vec::new();
@@ -1791,20 +1783,9 @@ impl GuardCoverTracker {
     }
 }
 
-fn compute_order_budget_cap(
-    order_rem: Option<u64>,
-    per_order_cap: u64,
-    order_idx: usize,
-    remaining_orders: u64,
-) -> u64 {
-    order_rem.map_or(per_order_cap, |rem| {
-        let slice = if order_idx == 0 && remaining_orders > 1 {
-            (rem.saturating_mul(2) / 5).max(1)
-        } else {
-            (rem / remaining_orders.max(1)).max(1)
-        };
-        per_order_cap.min(slice).max(1)
-    })
+/// Work budget of one fixing order: one priced pass, capped by the remaining job budget.
+fn order_budget_cap(order_rem: Option<u64>, pass_cost: u64) -> u64 {
+    order_rem.map_or(pass_cost, |rem| rem.min(pass_cost)).max(1)
 }
 
 fn evaluate_five_box_corners(
@@ -2120,6 +2101,7 @@ fn seed_vals_from_boxes(
 mod tests {
     use milp_core::{clock, problem};
 
+    use crate::heur::verify;
     use crate::kernel::model;
     use crate::policy;
 
@@ -2200,47 +2182,118 @@ mod tests {
         model::Model::from_problem(&b.build().expect("prob")).expect("km")
     }
 
+    /// Spend of one lock-fixing run on `km` under an explicit job frame budget.
+    fn lock_fixing_spend(
+        km: &model::Model,
+        frame_budget_sub_ticks: u64,
+    ) -> (u64, super::LockFixingSuiteResult) {
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame_sub_ticks(frame_budget_sub_ticks);
+        let res = super::run_lock_fixing_in_suite(
+            km,
+            None,
+            &policy::LpBridgePolicy::default(),
+            super::LockFixingSuiteOpts {
+                shared_model: None,
+                local_boxes: None,
+                frame_budget_sub_ticks: Some(frame_budget_sub_ticks),
+                defer_completion: false,
+                active_slot: 0,
+            },
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        (clk.spent_sub_ticks(), res)
+    }
+
     #[test]
-    fn max_orders_limits_fixing_attempts_on_failing_models() {
+    fn orders_share_the_job_budget_without_an_up_front_split() {
+        // Infeasible models try every order; a larger job budget never buys less work.
         for (pigeons, holes) in [(3_usize, 2_usize), (5, 4), (8, 7)] {
             let km = pigeonhole_model(pigeons, holes);
-            let spent_for = |max_orders: Option<usize>| {
-                let mut clk =
-                    clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
-                let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
-                let res = super::run_lock_fixing_in_suite(
-                    &km,
-                    None,
-                    &policy::LpBridgePolicy::default(),
-                    super::LockFixingSuiteOpts {
-                        shared_model: None,
-                        local_boxes: None,
-                        frame_budget_sub_ticks: None,
-                        defer_completion: false,
-                        active_slot: 0,
-                        max_orders,
-                    },
-                    None,
-                    frame.clock_mut(),
-                )
-                .expect("ok");
-                let _ = frame.finish();
+            let clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let pass = verify::initial_propagation_cap_sub_ticks(&clk, &km);
+            let mut prev = 0_u64;
+            for passes in [1_u64, 2, 4, 8] {
+                let budget = pass.saturating_mul(passes);
+                let (spent, res) = lock_fixing_spend(&km, budget);
                 assert!(
                     res.candidate.is_none(),
                     "pigeonhole instances are infeasible"
                 );
-                clk.spent_sub_ticks()
-            };
-            let one = spent_for(Some(1));
-            let two = spent_for(Some(2));
-            let all = spent_for(None);
+                assert!(spent >= prev, "{pigeons}x{holes}: {spent} < {prev}");
+                prev = spent;
+            }
+        }
+        assert_eq!(super::order_budget_cap(Some(10_000), 4_000), 4_000);
+        assert_eq!(super::order_budget_cap(Some(3_000), 4_000), 3_000);
+        assert_eq!(super::order_budget_cap(None, 4_000), 4_000);
+        assert_eq!(super::order_budget_cap(Some(0), 4_000), 1);
+    }
+
+    /// `groups` exactly-one rows of `width` binaries plus one capacity row over all columns.
+    fn assignment_model(groups: usize, width: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<Vec<_>> = (0..groups)
+            .map(|_| (0..width).map(|_| b.add_binary().expect("x")).collect())
+            .collect();
+        let origin = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+        for row in &x {
+            b.add_linear(
+                row.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::eq(1_i64),
+                origin,
+            )
+            .expect("assign");
+        }
+        b.add_linear(
+            x.iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from(i % width).unwrap_or(0) + 1)),
+            problem::scalar::LinearRange::le(i64::try_from(groups.saturating_mul(width)).unwrap()),
+            origin,
+        )
+        .expect("capacity");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            x.iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, &c)| (c, i64::try_from((i * 7) % 11).unwrap_or(0))),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        model::Model::from_problem(&b.build().expect("prob")).expect("km")
+    }
+
+    #[test]
+    fn one_order_completes_a_full_pass_within_the_stage_job_budget_across_sizes() {
+        // Under the pre-LP job budget, the first order completes a full pass at every size.
+        let gate = policy::BeforeLpGatePolicy::default();
+        for (groups, width) in [(8_usize, 4_usize), (64, 16), (512, 32), (2_048, 64)] {
+            let km = assignment_model(groups, width);
+            let nnz = u64::try_from(km.total_nnz()).unwrap();
+            let ints = u64::try_from(km.num_integer_cols()).unwrap();
+            let job_budget = gate.fix_propagate.sub_ticks(nnz, ints) / 2;
+            let clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let pass = verify::initial_propagation_cap_sub_ticks(&clk, &km);
             assert!(
-                one < two,
-                "a second attempt must cost work ({pigeons}x{holes})"
+                job_budget > pass,
+                "{groups}x{width}: the job must afford one priced pass"
             );
+            let (spent, res) = lock_fixing_spend(&km, job_budget);
+            let cand = res.candidate.expect("one full fixing pass yields a point");
+            assert_eq!(cand.values.len(), km.num_cols());
             assert!(
-                two <= all,
-                "attempt limit must bound work ({pigeons}x{holes})"
+                spent <= job_budget,
+                "{groups}x{width}: {spent} > {job_budget}"
             );
         }
     }
@@ -2538,18 +2591,7 @@ mod tests {
     }
 
     #[test]
-    fn five_corner_unwidened_sweep_and_order0_forty_percent_budget_work() {
-        let rem = 10_000_u64;
-        let big_cap = 100_000_u64;
-        assert_eq!(
-            super::compute_order_budget_cap(Some(rem), big_cap, 0, 5),
-            4_000
-        );
-        assert_eq!(
-            super::compute_order_budget_cap(Some(rem), big_cap, 1, 4),
-            2_500
-        );
-
+    fn five_corner_unwidened_sweep_repairs_a_bounded_integer_model() {
         // Two-variable bounded integer model where midpoint (5, 5) is immediately feasible
         // (lower=(0,0), upper=(10,10) both violate x0 + x1 == 10 or x0 - x1 == 0? No:
         // x0 + x1 == 10, x0 <= 6, x1 <= 6, min 0: obj-min=(0,0), lower=(0,0), upper=(6,6),

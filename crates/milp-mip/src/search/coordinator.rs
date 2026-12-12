@@ -1330,6 +1330,10 @@ fn run_tree_search_loop(
             has_fresh_tree_frac_snapshot: tree.coord.last_frac_snapshot_rev
                 > tree.coord.last_rens_frac_snapshot_rev,
             mip_policy,
+            rule_costs: epoch::TreeRuleCosts::for_model(
+                &tree.ctx_arc.problems.kernel_model,
+                mip_policy.execution.family_weights(),
+            ),
         });
         if plan.assignments.is_empty() {
             break;

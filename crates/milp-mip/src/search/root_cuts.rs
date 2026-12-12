@@ -154,9 +154,7 @@ pub(crate) fn run_root_cut_loop(
                 mip_policy.cuts.root_rounds.get(),
                 req_in.is_restart,
             );
-            let measured_lp = req_in
-                .root_lp_sub_ticks
-                .max(lp_sub_ticks_from_clock(det_clock));
+            let measured_lp = measured_root_lp_sub_ticks(req_in.root_lp_sub_ticks, det_clock);
             let mut need_initial_lp_reseed = false;
             let root_lp_seed = if measured_lp > 0 {
                 measured_lp.min(max_lp_seed).max(1)
@@ -1358,6 +1356,15 @@ fn compute_regime_round_cap(
     base.min(round_cap).max(1)
 }
 
+/// The measured root LP cost; the clock's LP families also hold heuristic re-solves, so they
+/// only stand in when the root LP was not measured.
+fn measured_root_lp_sub_ticks(root_lp_sub_ticks: u64, det_clock: &clock::DetClock) -> u64 {
+    match root_lp_sub_ticks {
+        0 => lp_sub_ticks_from_clock(det_clock),
+        measured => measured,
+    }
+}
+
 fn lp_sub_ticks_from_clock(det_clock: &clock::DetClock) -> u64 {
     let stats = det_clock.stats();
     let weights = det_clock.weights();
@@ -1593,6 +1600,21 @@ mod tests {
             cut::CombinedProof::new(Vec::new(), Vec::new(), 1, cut::RoundMode::Exact),
         );
         cut::Cut::new(cut::SeparatorSlot::Mir, terms, upper, proof).expect("cut")
+    }
+
+    #[test]
+    fn root_lp_seed_ignores_heuristic_lp_work_on_the_clock() {
+        for heur_lp in [1_u64, 1_000, 1_000_000] {
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            clk.record(clock::CounterFamily::Engine, heur_lp);
+            let on_clock = super::lp_sub_ticks_from_clock(&clk);
+            assert!(on_clock > 0);
+            for root_lp in [1_u64, 1_000, 1_000_000] {
+                assert_eq!(super::measured_root_lp_sub_ticks(root_lp, &clk), root_lp);
+            }
+            assert_eq!(super::measured_root_lp_sub_ticks(0, &clk), on_clock);
+        }
     }
 
     #[test]

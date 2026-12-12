@@ -11,7 +11,7 @@
 //! 15:365-388, with our changes for native widened continuous bounds,
 //! indicator/cardinality dispatch, and multi-seed initialization.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use milp_core::{clock, domain, problem, space};
 
@@ -23,7 +23,8 @@ const JUMP_LARGEST_VIOL: i128 = 1_i128 << 50;
 const JUMP_LARGEST_COEFF: i128 = 1_i128 << 40;
 const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 const JUMP_SAMPLE_SIZE: usize = 35;
-const JUMP_IDLE_TICKS: u64 = 1_024;
+/// Default number of sweeps without progress that ends one walk pass (see [`IdleRule`]).
+const JUMP_IDLE_SWEEPS: u64 = 4;
 const JUMP_POLISH_TICKS: u64 = 32;
 
 /// Operating regime governing [`run_walk_sat`].
@@ -54,8 +55,8 @@ pub struct WalkSatConfig {
     pub mode: WalkSatMode,
     /// Random noise flip probability in per-mille units (`0..=1_000`).
     pub noise_per_mille: u32,
-    /// Maximum outer iterations scaled with problem dimension.
-    pub step_multiplier: usize,
+    /// Sweeps (one step per movable column) without progress that end one walk pass.
+    pub idle_sweeps: u64,
     /// Number of consecutive non-improving moves triggering breakout weights.
     pub breakout_patience: usize,
     /// Maximum coupled two-opt equality moves examined per stall step.
@@ -85,12 +86,52 @@ impl Default for WalkSatConfig {
         Self {
             mode: WalkSatMode::Feasibility,
             noise_per_mille: 0,
-            step_multiplier: 6,
+            idle_sweeps: JUMP_IDLE_SWEEPS,
             breakout_patience: 16,
             max_eq_two_opt_pairs: 24,
             frame_budget_sub_ticks: None,
             lp_cost_hint_sub_ticks: None,
         }
+    }
+}
+
+/// Sweep-relative stopping rule of one walk pass: the pass ends after `idle_sweeps` sweeps
+/// (plus one plateau's escape schedule, `2 * breakout_patience` steps) without a new pass-best
+/// violated count or a 10% drop of the weighted penalty. Hub restarts wait a quarter of that.
+/// Stagnation criteria in sweeps follow Hoos and Stützle (2004), *Stochastic Local Search:
+/// Foundations and Applications*, Morgan Kaufmann; Luteberget and Sartor (2023), *Feasibility
+/// Jump: an LP-free Lagrangian MIP heuristic*, Mathematical Programming Computation
+/// 15:365-388, measure effort in the same per-column steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleRule {
+    idle_steps: u64,
+    restart_interval_steps: u64,
+}
+
+impl IdleRule {
+    fn new(movable_count: usize, cfg: &WalkSatConfig) -> Self {
+        let sweep_steps = u64::try_from(movable_count.max(1)).unwrap_or(u64::MAX);
+        let escape_horizon =
+            u64::try_from(cfg.breakout_patience.saturating_mul(2)).unwrap_or(u64::MAX);
+        let idle_steps = sweep_steps
+            .saturating_mul(cfg.idle_sweeps.max(1))
+            .saturating_add(escape_horizon);
+
+        Self {
+            idle_steps,
+            restart_interval_steps: (idle_steps / 4).max(1),
+        }
+    }
+
+    /// Idle in steps, or in work since progress (completions included) priced at the mean
+    /// walk step cost, so failed completions use up the allowance too.
+    fn is_idle(self, step: u64, steps_since: u64, work_since: u64, walk_work: u64) -> bool {
+        if steps_since >= self.idle_steps {
+            return true;
+        }
+        walk_work > 0
+            && u128::from(work_since).saturating_mul(u128::from(step))
+                >= u128::from(self.idle_steps).saturating_mul(u128::from(walk_work))
     }
 }
 
@@ -262,6 +303,7 @@ impl WalkRows {
 
 struct JumpScores {
     movable: Vec<bool>,
+    movable_count: usize,
     touches_ind_or_card: Vec<bool>,
     landings: Vec<Option<i128>>,
     scores: Vec<i128>,
@@ -278,6 +320,7 @@ impl JumpScores {
     ) -> Self {
         let ncols = km.num_cols();
         let mut movable = vec![false; ncols];
+        let mut movable_count = 0_usize;
         let mut touches_ind_or_card = vec![false; ncols];
         let mut scan_ops = 0_u64;
         for (slot, spec) in km.columns().iter().enumerate() {
@@ -300,6 +343,7 @@ impl JumpScores {
                 && let Some(m) = movable.get_mut(slot)
             {
                 *m = true;
+                movable_count = movable_count.saturating_add(1);
             }
             let touches = !km.literal_indicator_slots(spec.id).is_empty()
                 || !km.col_indicator_payload_entries(spec.id).is_empty()
@@ -315,6 +359,7 @@ impl JumpScores {
 
         Self {
             movable,
+            movable_count,
             touches_ind_or_card,
             landings: vec![None; ncols],
             scores: vec![0; ncols],
@@ -779,11 +824,32 @@ struct WalkSatState<'a> {
     cutoff: Option<CutoffRow>,
     scores: JumpScores,
     eq_zeros: Option<EqZeroTable>,
-    guard_edges: Vec<Vec<ImpliedGuardEdge>>,
-    col_struct_prio: Vec<u64>,
-    hub_guarded_rows: Vec<Vec<usize>>,
+    guard: &'a GuardGraph,
     hub_fail_penalties: Vec<u64>,
+    hub_cover: HubCover,
     visited: StampSet,
+}
+
+/// Per hub, the weight of violated long rows reached through its guard partners.
+struct HubCover {
+    weight: Vec<u64>,
+    /// Last row (plus one) counted for each hub, so a row counts once per hub.
+    last_row: Vec<usize>,
+    touched: Vec<usize>,
+}
+
+impl HubCover {
+    fn new(ncols: usize) -> Self {
+        Self {
+            weight: vec![0; ncols],
+            last_row: vec![0; ncols],
+            touched: Vec::new(),
+        }
+    }
+
+    fn get(&self, col: usize) -> u64 {
+        self.weight.get(col).copied().unwrap_or(0)
+    }
 }
 
 impl<'a> WalkSatState<'a> {
@@ -1114,27 +1180,58 @@ impl<'a> WalkSatState<'a> {
         work.saturating_add(self.reland_col(col))
     }
 
-    fn partner_viol_cover_weight(&self, partner: usize, frame: &mut clock::ClockFrame<'_>) -> u64 {
-        let Some(rows) = self.hub_guarded_rows.get(partner) else {
-            frame.record(clock::CounterFamily::Polish, 1);
-            return 0;
-        };
-        if rows.is_empty() {
-            frame.record(clock::CounterFamily::Polish, 1);
-            return 0;
-        }
-        frame.record(
-            clock::CounterFamily::Polish,
-            u64::try_from(rows.len().div_ceil(16).max(1)).unwrap_or(1),
-        );
-        let mut weight = 0_u64;
-        for &r in rows {
-            if self.inc.linear_row_violation(r) > 0 {
-                weight = weight.saturating_add(self.lin_weights.get(r).copied().unwrap_or(1));
+    /// Recomputes [`HubCover`] in `O(violated row terms + guard in-edges)`, priced like the
+    /// walk's other list scans (one Polish operation per 16 entries).
+    fn refresh_hub_cover(&mut self, frame: &mut clock::ClockFrame<'_>) {
+        let cover = &mut self.hub_cover;
+        let mut ops = u64::try_from(cover.touched.len()).unwrap_or(u64::MAX);
+        for &p in &cover.touched {
+            if let (Some(w), Some(l)) = (cover.weight.get_mut(p), cover.last_row.get_mut(p)) {
+                *w = 0;
+                *l = 0;
             }
         }
-
-        weight
+        cover.touched.clear();
+        for &r in self.inc.violated_linear_rows() {
+            if frame.is_expired() {
+                break;
+            }
+            let terms = self.km.linear_terms(r);
+            ops = ops.saturating_add(1);
+            if terms.len() <= 2 {
+                continue;
+            }
+            let w = self.lin_weights.get(r).copied().unwrap_or(1);
+            let mark = r.saturating_add(1);
+            for term in terms {
+                let ins = self
+                    .guard
+                    .reverse
+                    .get(term.column.slot())
+                    .map_or(&[][..], Vec::as_slice);
+                ops = ops.saturating_add(u64::try_from(ins.len()).unwrap_or(0).saturating_add(1));
+                for &p in ins {
+                    if !self.guard.is_hub.get(p).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if let (Some(cw), Some(cl)) =
+                        (cover.weight.get_mut(p), cover.last_row.get_mut(p))
+                        && *cl != mark
+                    {
+                        if *cl == 0 {
+                            cover.touched.push(p);
+                        }
+                        *cl = mark;
+                        *cw = cw.saturating_add(w);
+                    }
+                }
+            }
+            if ops >= 1_024 {
+                frame.record(clock::CounterFamily::Polish, ops / 16);
+                ops %= 16;
+            }
+        }
+        frame.record(clock::CounterFamily::Polish, ops.div_ceil(16).max(1));
     }
 
     fn reset_to_seed(
@@ -1326,7 +1423,7 @@ impl<'a> WalkSatState<'a> {
                     }
                     let c = term.column.slot();
                     if self.scores.is_movable(c)
-                        && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                        && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
                         && self.visited.insert(c)
                     {
                         row_cols.push(c);
@@ -1350,7 +1447,7 @@ impl<'a> WalkSatState<'a> {
                         }
                         let c = term.column.slot();
                         if self.scores.is_movable(c)
-                            && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                            && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
                             && self.visited.insert(c)
                         {
                             row_cols.push(c);
@@ -1364,7 +1461,7 @@ impl<'a> WalkSatState<'a> {
                     let _ = record_scan(&mut scan_ops, &mut escape_frame);
                     let lc = ind.literal.slot();
                     if self.scores.is_movable(lc)
-                        && !self.guard_edges.get(lc).is_none_or(Vec::is_empty)
+                        && !self.guard.edges.get(lc).is_none_or(Vec::is_empty)
                         && self.visited.insert(lc)
                     {
                         row_cols.push(lc);
@@ -1375,7 +1472,7 @@ impl<'a> WalkSatState<'a> {
                         }
                         let c = term.column.slot();
                         if self.scores.is_movable(c)
-                            && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                            && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
                             && self.visited.insert(c)
                         {
                             row_cols.push(c);
@@ -1393,7 +1490,7 @@ impl<'a> WalkSatState<'a> {
                     }
                     let c = cid.slot();
                     if self.scores.is_movable(c)
-                        && !self.guard_edges.get(c).is_none_or(Vec::is_empty)
+                        && !self.guard.edges.get(c).is_none_or(Vec::is_empty)
                         && self.visited.insert(c)
                     {
                         row_cols.push(c);
@@ -1408,27 +1505,20 @@ impl<'a> WalkSatState<'a> {
             let _ = escape_frame.finish();
             return false;
         }
+        self.refresh_hub_cover(&mut escape_frame);
         let mut best_cov_for_col: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(row_cols.len());
-        let mut partner_cache: BTreeMap<usize, u64> = BTreeMap::new();
         for c in row_cols {
             if escape_frame.is_expired() {
                 break;
             }
             let mut best_cov = 0_u64;
-            if let Some(edges) = self.guard_edges.get(c) {
+            if let Some(edges) = self.guard.edges.get(c) {
+                escape_frame.record(
+                    clock::CounterFamily::Polish,
+                    u64::try_from(edges.len().div_ceil(16).max(1)).unwrap_or(1),
+                );
                 for edge in edges {
-                    if escape_frame.is_expired() {
-                        break;
-                    }
-                    let raw_cov = if let Some(&cached) = partner_cache.get(&edge.partner) {
-                        escape_frame.record(clock::CounterFamily::Polish, 1);
-                        cached
-                    } else {
-                        let computed =
-                            self.partner_viol_cover_weight(edge.partner, &mut escape_frame);
-                        partner_cache.insert(edge.partner, computed);
-                        computed
-                    };
+                    let raw_cov = self.hub_cover.get(edge.partner);
                     let fail_pen = self
                         .hub_fail_penalties
                         .get(edge.partner)
@@ -1440,7 +1530,7 @@ impl<'a> WalkSatState<'a> {
                     }
                 }
             }
-            let prio = self.col_struct_prio.get(c).copied().unwrap_or(0);
+            let prio = self.guard.prio.get(c).copied().unwrap_or(0);
             let tie = rng.next_u64();
             best_cov_for_col.push((c, best_cov, prio, tie));
         }
@@ -1477,35 +1567,34 @@ impl<'a> WalkSatState<'a> {
                     (old_a > lo_a).then_some(old_a.saturating_sub(1)),
                 ]
             };
-            let edges_len = self.guard_edges.get(c_a).map_or(0, Vec::len);
+            let edges_len = self.guard.edges.get(c_a).map_or(0, Vec::len);
 
-            for e_idx in 0..edges_len {
-                if escape_frame.is_expired() {
-                    break;
-                }
-                escape_frame.record(clock::CounterFamily::Polish, 1);
-                let Some(edge) = self
-                    .guard_edges
-                    .get(c_a)
-                    .and_then(|v| v.get(e_idx))
-                    .copied()
-                else {
-                    break;
-                };
-                let c_b = edge.partner;
-                if c_b == c_a || !self.scores.is_movable(c_b) {
-                    continue;
-                }
-                let Some(cbox_b) = self.boxes.get(c_b) else {
-                    continue;
-                };
-                let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
-                let old_b = self.vals.get(c_b).copied().unwrap_or(0);
-
-                for new_a_opt in cand_a_vals {
-                    let Some(new_a) = new_a_opt else {
+            // `c_a` moves once per candidate value; each partner is scored on the moved state.
+            for new_a in cand_a_vals.into_iter().flatten() {
+                let mut dv_a: Option<i128> = None;
+                for e_idx in 0..edges_len {
+                    if escape_frame.is_expired() {
+                        break;
+                    }
+                    escape_frame.record(clock::CounterFamily::Polish, 1);
+                    let Some(edge) = self
+                        .guard
+                        .edges
+                        .get(c_a)
+                        .and_then(|v| v.get(e_idx))
+                        .copied()
+                    else {
+                        break;
+                    };
+                    let c_b = edge.partner;
+                    if c_b == c_a || !self.scores.is_movable(c_b) {
+                        continue;
+                    }
+                    let Some(cbox_b) = self.boxes.get(c_b) else {
                         continue;
                     };
+                    let (lo_b, hi_b) = verify::box_bounds_i64(cbox_b);
+                    let old_b = self.vals.get(c_b).copied().unwrap_or(0);
                     let Some(new_b) =
                         implied_partner_target(edge, (c_a, new_a), (old_b, lo_b, hi_b))
                     else {
@@ -1514,29 +1603,34 @@ impl<'a> WalkSatState<'a> {
                     if new_b == old_b {
                         continue;
                     }
-                    escape_frame.record(
-                        clock::CounterFamily::Polish,
-                        column_touches(self.km, c_a).saturating_add(column_touches(self.km, c_b)),
-                    );
-
-                    let dv_a = self.inc.delta_weighted_violation(
-                        self.km,
-                        c_a,
-                        old_a,
-                        new_a,
-                        &self.lin_weights,
-                    );
-                    if let Some(sa) = self.vals.get_mut(c_a) {
-                        *sa = new_a;
-                    }
-                    self.inc.update_column(
-                        self.km,
-                        c_a,
-                        old_a,
-                        new_a,
-                        &self.vals,
-                        &mut escape_frame,
-                    );
+                    let dv_a = match dv_a {
+                        Some(d) => d,
+                        None => {
+                            escape_frame
+                                .record(clock::CounterFamily::Polish, column_touches(self.km, c_a));
+                            let d = self.inc.delta_weighted_violation(
+                                self.km,
+                                c_a,
+                                old_a,
+                                new_a,
+                                &self.lin_weights,
+                            );
+                            if let Some(sa) = self.vals.get_mut(c_a) {
+                                *sa = new_a;
+                            }
+                            self.inc.update_column(
+                                self.km,
+                                c_a,
+                                old_a,
+                                new_a,
+                                &self.vals,
+                                &mut escape_frame,
+                            );
+                            dv_a = Some(d);
+                            d
+                        }
+                    };
+                    escape_frame.record(clock::CounterFamily::Polish, column_touches(self.km, c_b));
                     let dv_b = self.inc.delta_weighted_violation(
                         self.km,
                         c_b,
@@ -1560,34 +1654,18 @@ impl<'a> WalkSatState<'a> {
                         saving =
                             saving.saturating_add(w.saturating_mul(now_v.saturating_sub(aft_v)));
                     }
-                    if let Some(sa) = self.vals.get_mut(c_a) {
-                        *sa = old_a;
-                    }
-                    self.inc.update_column(
-                        self.km,
-                        c_a,
-                        new_a,
-                        old_a,
-                        &self.vals,
-                        &mut escape_frame,
-                    );
 
                     let accept = saving > 0 || (allow_zero_gain && saving == 0);
                     if accept {
-                        let b_cov = if let Some(&cached) = partner_cache.get(&c_b) {
-                            escape_frame.record(clock::CounterFamily::Polish, 1);
-                            cached
-                        } else {
-                            let computed = self.partner_viol_cover_weight(c_b, &mut escape_frame);
-                            partner_cache.insert(c_b, computed);
-                            computed
-                        };
+                        escape_frame.record(clock::CounterFamily::Polish, 1);
+                        let b_cov = self.hub_cover.get(c_b);
                         let prio = self
-                            .col_struct_prio
+                            .guard
+                            .prio
                             .get(c_a)
                             .copied()
                             .unwrap_or(0)
-                            .saturating_add(self.col_struct_prio.get(c_b).copied().unwrap_or(0));
+                            .saturating_add(self.guard.prio.get(c_b).copied().unwrap_or(0));
                         let better = best.is_none_or(|(bs, bc_cov, bp, ba, _, bb, _)| {
                             saving > bs
                                 || (saving == bs
@@ -1600,6 +1678,19 @@ impl<'a> WalkSatState<'a> {
                             best = Some((saving, b_cov, prio, c_a, new_a, c_b, new_b));
                         }
                     }
+                }
+                if dv_a.is_some() {
+                    if let Some(sa) = self.vals.get_mut(c_a) {
+                        *sa = old_a;
+                    }
+                    self.inc.update_column(
+                        self.km,
+                        c_a,
+                        new_a,
+                        old_a,
+                        &self.vals,
+                        &mut escape_frame,
+                    );
                 }
             }
         }
@@ -1775,7 +1866,7 @@ impl<'a> WalkSatState<'a> {
             }
             if self.scores.landings.get(c).copied().flatten().is_some() {
                 let s = self.scores.scores.get(c).copied().unwrap_or(0);
-                let prio = self.col_struct_prio.get(c).copied().unwrap_or(0);
+                let prio = self.guard.prio.get(c).copied().unwrap_or(0);
                 update_best_jump_candidate(&mut best, &mut best_ties, (s, prio, c), rng);
             }
         }
@@ -2067,12 +2158,13 @@ impl<'a> WalkSatState<'a> {
     ) {
         charge_dense_scan(
             frame,
-            self.hub_guarded_rows
+            self.guard
+                .is_hub
                 .len()
                 .saturating_add(self.inc.violated_linear_rows().len()),
         );
-        for (h, guarded) in self.hub_guarded_rows.iter().enumerate() {
-            if !guarded.is_empty()
+        for (h, &hub) in self.guard.is_hub.iter().enumerate() {
+            if hub
                 && self.vals.get(h).copied() != seed_vals.get(h).copied()
                 && let Some(pen) = self.hub_fail_penalties.get_mut(h)
             {
@@ -2589,7 +2681,6 @@ struct WalkPassContext<'a> {
     cfg: WalkSatConfig,
     row_mode: WalkRowMode,
     pass_cap_sub_ticks: u64,
-    idle_limit_sub_ticks: u64,
     has_completion_reserve: bool,
     rng_salt: u64,
 }
@@ -2612,6 +2703,7 @@ fn run_walk_sat_pass_with_completion(
     ctx: &WalkPassContext<'_>,
     seed_vals: Vec<i64>,
     in_loop_completion: Option<InLoopCompletion<'_>>,
+    memo: &mut RunMemo,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<WalkPassOutcome, heur::HeurError> {
@@ -2748,8 +2840,25 @@ fn run_walk_sat_pass_with_completion(
     }
 
     let init_seed_vals = seed_vals.clone();
-    let (guard_edges, col_struct_prio, hub_guarded_rows) =
-        build_guard_graph_and_prios(km, ctx.st, &scores, &mut frame);
+    let mask = usize::from(allow_continuous);
+    let mut local_guard = None;
+    if memo.guards.get(mask).is_none_or(Option::is_none) {
+        let built = build_guard_graph_and_prios(km, ctx.st, &scores, &mut frame);
+        // A graph cut short by the frame serves this pass only.
+        if frame.is_expired() {
+            local_guard = Some(built);
+        } else if let Some(slot) = memo.guards.get_mut(mask) {
+            *slot = Some(built);
+        }
+    }
+    let empty_guard;
+    let guard = match (&local_guard, memo.guards.get(mask)) {
+        (Some(g), _) | (None, Some(Some(g))) => g,
+        _ => {
+            empty_guard = GuardGraph::empty(ncols);
+            &empty_guard
+        }
+    };
 
     let mut state = WalkSatState {
         km,
@@ -2762,10 +2871,9 @@ fn run_walk_sat_pass_with_completion(
         cutoff,
         scores,
         eq_zeros: None,
-        guard_edges,
-        col_struct_prio,
-        hub_guarded_rows,
+        guard,
         hub_fail_penalties: vec![0_u64; ncols],
+        hub_cover: HubCover::new(ncols),
         visited: StampSet::new(ncols),
     };
 
@@ -2777,7 +2885,7 @@ fn run_walk_sat_pass_with_completion(
     );
 
     // Dense pass-local setup: linear weight table, cutoff activity, seed copy, two stamp sets,
-    // hub penalty table, and the hub scan below.
+    // and the hub penalty and two hub cover tables.
     charge_dense_scan(
         &mut frame,
         km.num_linear().saturating_add(ncols.saturating_mul(6)),
@@ -2789,29 +2897,50 @@ fn run_walk_sat_pass_with_completion(
             Some(state.polished_feasible_copy(ctx.cfg.max_eq_two_opt_pairs, cancel, &mut frame));
     }
 
-    let mut tried_int_hashes: BTreeSet<u64> = BTreeSet::new();
     let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
+    // `best_viols` is restart-local; `pass_best_viols` and `reference_penalty` only decrease,
+    // so the idle rule measures real progress and every pass terminates.
     let mut best_viols = state.total_violated();
+    let mut pass_best_viols = best_viols;
     let mut reference_penalty = state.weighted_penalty(&mut frame);
-    let mut last_progress_sub_ticks = frame.elapsed_sub_ticks();
-    let mut last_viols_improve_sub_ticks = last_progress_sub_ticks;
-    let mut last_restart_sub_ticks = last_progress_sub_ticks;
+    let idle = IdleRule::new(state.scores.movable_count, &ctx.cfg);
+    let mut step = 0_u64;
+    let mut completion_work = 0_u64;
+    let mut last_progress_step = 0_u64;
+    let loop_start_work = frame.elapsed_sub_ticks();
+    let mut last_progress_work = loop_start_work;
+    let mut last_viols_improve_step = 0_u64;
+    let mut last_restart_step = 0_u64;
     let mut stall_steps = 0_usize;
-    let restart_interval_sub_ticks = (ctx.idle_limit_sub_ticks / 4)
-        .max(clock::DetClock::work_units_to_sub_ticks(8_192).min(ctx.idle_limit_sub_ticks))
-        .max(1);
-    let has_hubs = state.hub_guarded_rows.iter().any(|r| !r.is_empty());
-    let max_iters = ncols
-        .saturating_mul(ctx.cfg.step_multiplier.max(1))
-        .max(64)
-        .saturating_mul(32);
+    let has_hubs = state.guard.is_hub.iter().any(|&h| h);
+    let mut ended_idle = false;
 
-    for iter in 0..max_iters {
+    loop {
         if best_feasible.is_some() {
             break;
         }
+        // Checked before the zero-violation branch, so completion/perturbation cycles end too.
+        let elapsed_now = frame.elapsed_sub_ticks();
+        if idle.is_idle(
+            step,
+            step.saturating_sub(last_progress_step),
+            elapsed_now.saturating_sub(last_progress_work),
+            elapsed_now
+                .saturating_sub(loop_start_work)
+                .saturating_sub(completion_work),
+        ) {
+            ended_idle = true;
+            break;
+        }
+        step = step.saturating_add(1);
         let cur_viols = state.total_violated();
         if cur_viols == 0 {
+            if pass_best_viols > 0 {
+                pass_best_viols = 0;
+                reference_penalty = 0;
+                last_progress_step = step;
+                last_progress_work = frame.elapsed_sub_ticks();
+            }
             if let Some(comp) = in_loop_completion {
                 if matches!(ctx.cfg.mode, WalkSatMode::Feasibility) {
                     state.polish_feasible_objective(cancel, &mut frame);
@@ -2821,10 +2950,16 @@ fn run_walk_sat_pass_with_completion(
                 {
                     charge_dense_scan(&mut frame, ncols);
                     let skel_hash = verify::hash_int_columns(km, &state.vals);
-                    if !tried_int_hashes.contains(&skel_hash) {
+                    if !memo.tried_int_hashes.contains(&skel_hash) {
                         if frame.is_expired() {
                             break;
                         }
+                        let target = verify::CompletionTarget {
+                            source: comp.source,
+                            slot: comp.slot,
+                            defer_completion: false,
+                            active_slot: comp.active_slot,
+                        };
                         let skel_sub = walk_sat_completion_cap_sub(
                             km.total_nnz(),
                             ncols,
@@ -2832,21 +2967,16 @@ fn run_walk_sat_pass_with_completion(
                             ctx.cfg.lp_cost_hint_sub_ticks,
                         );
                         let mut cframe = frame.push_frame_sub_ticks(skel_sub);
-                        let lp_res = verify::complete_and_verify_target(
+                        let lp_res = verify_then_complete(
                             km,
                             &state.vals,
                             comp.lp_policy,
-                            verify::CompletionTarget {
-                                source: comp.source,
-                                slot: comp.slot,
-                                defer_completion: false,
-                                active_slot: comp.active_slot,
-                            },
+                            target,
                             cancel,
                             cframe.clock_mut(),
                         );
                         let cframe_expired = cframe.is_expired();
-                        let _ = cframe.finish();
+                        completion_work = completion_work.saturating_add(cframe.finish());
                         match lp_res? {
                             Some(cand) => {
                                 let _ = frame.finish();
@@ -2860,8 +2990,7 @@ fn run_walk_sat_pass_with_completion(
                                     let _ = frame.finish();
                                     return Ok(WalkPassOutcome::Skeleton(state.vals));
                                 }
-                                tried_int_hashes.insert(skel_hash);
-                                last_progress_sub_ticks = frame.elapsed_sub_ticks();
+                                memo.tried_int_hashes.insert(skel_hash);
                             }
                         }
                     }
@@ -2874,7 +3003,7 @@ fn run_walk_sat_pass_with_completion(
                     }
                     best_viols = state.total_violated();
                     stall_steps = 0;
-                    last_viols_improve_sub_ticks = frame.elapsed_sub_ticks();
+                    last_viols_improve_step = step;
                     continue;
                 }
             } else {
@@ -2893,32 +3022,32 @@ fn run_walk_sat_pass_with_completion(
         }
         if cur_viols < best_viols {
             best_viols = cur_viols;
-            last_viols_improve_sub_ticks = frame.elapsed_sub_ticks();
-            last_progress_sub_ticks = last_viols_improve_sub_ticks;
-        } else if iter.is_multiple_of(64) {
+            last_viols_improve_step = step;
+        }
+        if cur_viols < pass_best_viols {
+            pass_best_viols = cur_viols;
+            last_progress_step = step;
+            last_progress_work = frame.elapsed_sub_ticks();
+        } else if step.is_multiple_of(64) {
             let new_p = state.weighted_penalty(&mut frame);
             if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
                 reference_penalty = new_p;
-                last_progress_sub_ticks = frame.elapsed_sub_ticks();
+                last_progress_step = step;
+                last_progress_work = frame.elapsed_sub_ticks();
             }
         }
-        let elapsed_now = frame.elapsed_sub_ticks();
-        if elapsed_now.saturating_sub(last_progress_sub_ticks) >= ctx.idle_limit_sub_ticks {
-            break;
-        }
-
-        let since_viols_improve_sub = elapsed_now.saturating_sub(last_viols_improve_sub_ticks);
-        let since_restart_sub = elapsed_now.saturating_sub(last_restart_sub_ticks);
+        let since_viols_improve = step.saturating_sub(last_viols_improve_step);
+        let since_restart = step.saturating_sub(last_restart_step);
         if best_feasible.is_none()
             && has_hubs
-            && since_viols_improve_sub >= restart_interval_sub_ticks
-            && since_restart_sub >= restart_interval_sub_ticks
+            && since_viols_improve >= idle.restart_interval_steps
+            && since_restart >= idle.restart_interval_steps
         {
             state.restart_with_hub_penalty(&init_seed_vals, cancel, &mut frame);
             best_viols = state.total_violated();
-            last_viols_improve_sub_ticks = frame.elapsed_sub_ticks();
+            last_viols_improve_step = step;
             stall_steps = 0;
-            last_restart_sub_ticks = last_viols_improve_sub_ticks;
+            last_restart_step = step;
             continue;
         }
 
@@ -2929,7 +3058,7 @@ fn run_walk_sat_pass_with_completion(
             if good_len <= JUMP_SAMPLE_SIZE {
                 for &c in &state.scores.good_cols {
                     let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                    let prio = state.col_struct_prio.get(c).copied().unwrap_or(0);
+                    let prio = state.guard.prio.get(c).copied().unwrap_or(0);
                     update_best_jump_candidate(
                         &mut best_pick,
                         &mut best_ties,
@@ -2942,7 +3071,7 @@ fn run_walk_sat_pass_with_completion(
                     let pick = usize::try_from(rng.next_bounded(good_len as u64)).unwrap_or(0);
                     if let Some(&c) = state.scores.good_cols.get(pick) {
                         let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                        let prio = state.col_struct_prio.get(c).copied().unwrap_or(0);
+                        let prio = state.guard.prio.get(c).copied().unwrap_or(0);
                         update_best_jump_candidate(
                             &mut best_pick,
                             &mut best_ties,
@@ -2977,20 +3106,18 @@ fn run_walk_sat_pass_with_completion(
             stall_steps = 0;
         } else {
             stall_steps = stall_steps.saturating_add(1);
-            let since_restart = frame
-                .elapsed_sub_ticks()
-                .saturating_sub(last_restart_sub_ticks);
+            let since_restart = step.saturating_sub(last_restart_step);
             if best_feasible.is_none()
                 && stall_steps >= ctx.cfg.breakout_patience
-                && since_restart >= restart_interval_sub_ticks
-                && !state.guard_edges.is_empty()
+                && since_restart >= idle.restart_interval_steps
+                && !state.guard.edges.is_empty()
                 && has_hubs
             {
                 state.restart_with_hub_penalty(&init_seed_vals, cancel, &mut frame);
                 best_viols = state.total_violated();
-                last_viols_improve_sub_ticks = frame.elapsed_sub_ticks();
+                last_viols_improve_step = step;
                 stall_steps = 0;
-                last_restart_sub_ticks = last_viols_improve_sub_ticks;
+                last_restart_step = step;
             } else if stall_steps >= ctx.cfg.breakout_patience
                 && (state.try_implied_guard_escape(true, &mut rng, &mut frame)
                     || state.try_two_opt_escape(ctx.cfg.max_eq_two_opt_pairs, &mut frame))
@@ -2998,11 +3125,11 @@ fn run_walk_sat_pass_with_completion(
                 stall_steps = 0;
             } else if best_feasible.is_none()
                 && stall_steps >= ctx.cfg.breakout_patience.saturating_mul(2)
-                && since_restart >= restart_interval_sub_ticks
+                && since_restart >= idle.restart_interval_steps
             {
                 state.reset_to_seed(&init_seed_vals, &[], cancel, &mut frame);
                 stall_steps = 0;
-                last_restart_sub_ticks = frame.elapsed_sub_ticks();
+                last_restart_step = step;
             }
         }
     }
@@ -3018,6 +3145,11 @@ fn run_walk_sat_pass_with_completion(
         }
     }
 
+    // An idle pass at zero violations would have completed in the loop had it not stalled.
+    if ended_idle && state.total_violated() == 0 {
+        let _ = frame.finish();
+        return Ok(WalkPassOutcome::None);
+    }
     let mut fallback = state.vals;
     if !frame.is_expired() {
         state
@@ -3040,7 +3172,8 @@ fn run_walk_sat_pass_with_completion(
                 clock::CounterFamily::Scan,
                 u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(u64::MAX),
             );
-            tried_int_hashes.contains(&verify::hash_int_columns(km, &fallback))
+            memo.tried_int_hashes
+                .contains(&verify::hash_int_columns(km, &fallback))
         } else {
             false
         };
@@ -3052,6 +3185,56 @@ fn run_walk_sat_pass_with_completion(
     } else {
         Ok(WalkPassOutcome::None)
     }
+}
+
+/// Certifies the full walk point first; the LP completion then only improves the objective,
+/// so a capped completion cannot discard a feasible point.
+fn verify_then_complete(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    target: verify::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
+    let direct = verify::verify_full_i64_point_at(km, vals, target, clock)?;
+    if direct.is_some() && clock.is_frame_expired() {
+        return Ok(direct);
+    }
+    let completed = verify::complete_and_verify_target(km, vals, lp_policy, target, cancel, clock)?;
+
+    Ok(match (direct, completed) {
+        (Some(d), Some(c)) => Some(if c.objective < d.objective { c } else { d }),
+        (Some(d), None) => Some(d),
+        (None, c) => c,
+    })
+}
+
+/// Completes or defers a walk skeleton (see [`verify_then_complete`]).
+fn complete_walk_skeleton(
+    km: &model::Model,
+    vals: &[i64],
+    lp_policy: &policy::LpBridgePolicy,
+    target: verify::CompletionTarget,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Result<verify::RuleOutcome, heur::HeurError> {
+    if !verify::has_continuous_columns(km) {
+        return verify::complete_or_defer_i64(km, vals, lp_policy, target, cancel, clock);
+    }
+    if target.defer_completion {
+        if let Some(direct) = verify::verify_full_i64_point_at(km, vals, target, clock)? {
+            return Ok(verify::RuleOutcome::Candidate(direct));
+        }
+        return verify::complete_or_defer_i64(km, vals, lp_policy, target, cancel, clock);
+    }
+
+    Ok(
+        match verify_then_complete(km, vals, lp_policy, target, cancel, clock)? {
+            Some(cand) => verify::RuleOutcome::Candidate(cand),
+            None => verify::RuleOutcome::None,
+        },
+    )
 }
 
 fn walk_sat_completion_cap_sub(
@@ -3244,21 +3427,19 @@ fn run_walk_sat_inner(
     } else {
         None
     };
-    let mixed_split = if opts.defer_completion {
+    let completion_reserve = if opts.defer_completion {
         None
     } else {
-        suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks)
+        walk_completion_reserve_sub(km, lp_policy, cfg)
     };
-    let search_cap_sub_ticks = if opts.defer_completion {
-        cfg.frame_budget_sub_ticks.filter(|&b| b > 0)
-    } else {
-        mixed_split
-            .map(|(cap, _)| cap)
-            .or_else(|| cfg.frame_budget_sub_ticks.filter(|&b| b > 0))
+    let search_cap_sub_ticks = match (
+        cfg.frame_budget_sub_ticks.filter(|&b| b > 0),
+        completion_reserve,
+    ) {
+        (Some(total), Some(reserve)) => Some(total.saturating_sub(reserve).max(1)),
+        (total, _) => total,
     };
-    let has_completion_reserve = mixed_split.is_some() || opts.defer_completion;
-    let max_idle_sub_ticks = policy::DetBudget::from_ticks(JUMP_IDLE_TICKS).sub_ticks();
-    let nnz_u64 = u64::try_from(km.total_nnz().max(1)).unwrap_or(u64::MAX);
+    let has_completion_reserve = completion_reserve.is_some() || opts.defer_completion;
 
     let seed_vals = match seed {
         WalkSatSeed::Explicit(explicit) if explicit.len() == ncols => explicit
@@ -3313,130 +3494,70 @@ fn run_walk_sat_inner(
 
     let is_mixed_feas = is_mixed && matches!(mode, WalkSatMode::Feasibility);
     let is_feas = matches!(mode, WalkSatMode::Feasibility);
-    let p1_cap = match remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
-        Some(rem) => {
-            if is_mixed_feas {
-                (rem.saturating_mul(2) / 5).max(1)
-            } else if is_feas && rem > 4 {
-                (rem.saturating_mul(4) / 5).max(1)
-            } else {
-                rem.max(1)
-            }
-        }
-        None => u64::MAX / 4,
+    // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
+    // stops the schedule. Mixed feasibility runs walk (a) widened rows from the seed, (b) all
+    // rows from the zero seed, and (c) pure-integer rows, LP completion deciding the rest.
+    let schedule: &[(WalkRowMode, PassSeed, u64)] = if is_mixed_feas {
+        &[
+            (WalkRowMode::WidenedContinuous, PassSeed::Walk, 0),
+            (
+                WalkRowMode::UnwidenedAllColumns,
+                PassSeed::Zero,
+                0x0002_0002,
+            ),
+            (WalkRowMode::PureIntegerRows, PassSeed::Walk, 0x0003_0003),
+        ]
+    } else {
+        &[(WalkRowMode::WidenedContinuous, PassSeed::Walk, 0)]
     };
-    let widened_idle =
-        clock::DetClock::work_units_to_sub_ticks(nnz_u64.saturating_mul(32).clamp(32_768, 524_288))
-            .min(max_idle_sub_ticks)
-            .min(p1_cap);
 
     let mut pending_skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    let p1_ctx = WalkPassContext {
-        km,
-        st,
-        active_slot: opts.active_slot,
-        boxes: &boxes,
-        obj_coeffs: &obj_coeffs,
-        cfg,
-        row_mode: WalkRowMode::WidenedContinuous,
-        pass_cap_sub_ticks: p1_cap,
-        idle_limit_sub_ticks: widened_idle,
-        has_completion_reserve,
-        rng_salt: 0,
-    };
-    match run_walk_sat_pass_with_completion(
-        &p1_ctx,
-        seed_vals.clone(),
-        in_loop_completion,
-        cancel,
-        clock,
-    )? {
-        WalkPassOutcome::Candidate(cand) => return Ok(verify::RuleOutcome::Candidate(cand)),
-        WalkPassOutcome::Skeleton(vals) => {
-            match verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)? {
-                verify::RuleOutcome::Candidate(cand) => {
-                    return Ok(verify::RuleOutcome::Candidate(cand));
-                }
-                verify::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::push_unique_skeleton(&mut pending_skeletons, skel);
-                    }
-                }
-                verify::RuleOutcome::None => {}
+    let mut memo = RunMemo::default();
+    for &(row_mode, pass_seed, rng_salt) in schedule {
+        if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        let pass_cap_sub_ticks =
+            match remaining_search_budget(search_cap_sub_ticks, frame_start, clock) {
+                Some(0) => break,
+                Some(rem) => rem,
+                None => u64::MAX / 4,
+            };
+        let pass_vals = match pass_seed {
+            PassSeed::Walk => seed_vals.clone(),
+            PassSeed::Zero => {
+                charge_clock_dense_scan(clock, ncols);
+                boxes
+                    .iter()
+                    .map(|b| verify::clamp_i64_to_box(b.lower, b.upper, 0))
+                    .collect()
             }
-        }
-        WalkPassOutcome::None => {}
-    }
-
-    if !is_mixed_feas {
-        if !pending_skeletons.is_empty() {
-            return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
-        }
-        if is_feas
-            && !clock.is_frame_expired()
-            && !clock::CancelToken::any_cancelled(cancel)
-            && let Some(b_cap) = remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
-                .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
-            && let Some(repaired) =
-                run_breakout_repair(km, &boxes, &obj_coeffs, &seed_vals, b_cap, cancel, clock)
-        {
-            match verify::complete_or_defer_i64(km, &repaired, lp_policy, target, cancel, clock)? {
-                verify::RuleOutcome::Candidate(cand) => {
-                    return Ok(verify::RuleOutcome::Candidate(cand));
-                }
-                verify::RuleOutcome::PendingSkeletons(list) => {
-                    for skel in list {
-                        verify::push_unique_skeleton(&mut pending_skeletons, skel);
-                    }
-                }
-                verify::RuleOutcome::None => {}
-            }
-        }
-        if !pending_skeletons.is_empty() {
-            return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
-        }
-        return Ok(verify::RuleOutcome::None);
-    }
-
-    // Fallback (a): step both integer and continuous columns on unwidened exact rows from zero seed.
-    let rem_p2 = remaining_search_budget(search_cap_sub_ticks, frame_start, clock);
-    if rem_p2.is_none_or(|r| r > 0) {
-        let p2_cap = match rem_p2 {
-            Some(r) => (r.saturating_mul(7) / 12).max(1),
-            None => u64::MAX / 4,
         };
-        let zero_seed: Vec<i64> = boxes
-            .iter()
-            .map(|b| verify::clamp_i64_to_box(b.lower, b.upper, 0))
-            .collect();
-        let uw_idle = clock::DetClock::work_units_to_sub_ticks(
-            nnz_u64.saturating_mul(64).clamp(65_536, 524_288),
-        )
-        .min(max_idle_sub_ticks)
-        .min(p2_cap);
-        let p2_ctx = WalkPassContext {
+        let ctx = WalkPassContext {
             km,
             st,
             active_slot: opts.active_slot,
             boxes: &boxes,
             obj_coeffs: &obj_coeffs,
             cfg,
-            row_mode: WalkRowMode::UnwidenedAllColumns,
-            pass_cap_sub_ticks: p2_cap,
-            idle_limit_sub_ticks: uw_idle,
+            row_mode,
+            pass_cap_sub_ticks,
             has_completion_reserve,
-            rng_salt: 0x0002_0002,
+            rng_salt,
         };
         match run_walk_sat_pass_with_completion(
-            &p2_ctx,
-            zero_seed,
+            &ctx,
+            pass_vals,
             in_loop_completion,
+            &mut memo,
             cancel,
             clock,
         )? {
             WalkPassOutcome::Candidate(cand) => return Ok(verify::RuleOutcome::Candidate(cand)),
-            WalkPassOutcome::Skeleton(vals) => {
-                match verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)? {
+            WalkPassOutcome::Skeleton(vals)
+                if first_try(km, &vals, &mut memo.tried_int_hashes, clock) =>
+            {
+                match complete_walk_skeleton(km, &vals, lp_policy, target, cancel, clock)? {
                     verify::RuleOutcome::Candidate(cand) => {
                         return Ok(verify::RuleOutcome::Candidate(cand));
                     }
@@ -3448,66 +3569,10 @@ fn run_walk_sat_inner(
                     verify::RuleOutcome::None => {}
                 }
             }
-            WalkPassOutcome::None => {}
+            WalkPassOutcome::Skeleton(_) | WalkPassOutcome::None => {}
         }
-    }
-
-    if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
-        if !pending_skeletons.is_empty() {
-            verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons);
+        if !is_mixed_feas && !pending_skeletons.is_empty() {
             return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
-        }
-        return Ok(verify::RuleOutcome::None);
-    }
-
-    // Fallback (b): walk pure-integer rows only and delegate continuous columns to LP completion.
-    let rem_p3 = remaining_search_budget(search_cap_sub_ticks, frame_start, clock);
-    if rem_p3.is_none_or(|r| r > 0) {
-        let p3_cap = match rem_p3 {
-            Some(r) if r > 4 => (r.saturating_mul(3) / 4).max(1),
-            Some(r) => r.max(1),
-            None => u64::MAX / 4,
-        };
-        let pure_idle = clock::DetClock::work_units_to_sub_ticks(
-            nnz_u64.saturating_mul(64).clamp(65_536, 524_288),
-        )
-        .min(max_idle_sub_ticks)
-        .min(p3_cap);
-        let p3_ctx = WalkPassContext {
-            km,
-            st,
-            active_slot: opts.active_slot,
-            boxes: &boxes,
-            obj_coeffs: &obj_coeffs,
-            cfg,
-            row_mode: WalkRowMode::PureIntegerRows,
-            pass_cap_sub_ticks: p3_cap,
-            idle_limit_sub_ticks: pure_idle,
-            has_completion_reserve,
-            rng_salt: 0x0003_0003,
-        };
-        match run_walk_sat_pass_with_completion(
-            &p3_ctx,
-            seed_vals.clone(),
-            in_loop_completion,
-            cancel,
-            clock,
-        )? {
-            WalkPassOutcome::Candidate(cand) => return Ok(verify::RuleOutcome::Candidate(cand)),
-            WalkPassOutcome::Skeleton(vals) => {
-                match verify::complete_or_defer_i64(km, &vals, lp_policy, target, cancel, clock)? {
-                    verify::RuleOutcome::Candidate(cand) => {
-                        return Ok(verify::RuleOutcome::Candidate(cand));
-                    }
-                    verify::RuleOutcome::PendingSkeletons(list) => {
-                        for skel in list {
-                            verify::push_unique_skeleton(&mut pending_skeletons, skel);
-                        }
-                    }
-                    verify::RuleOutcome::None => {}
-                }
-            }
-            WalkPassOutcome::None => {}
         }
     }
 
@@ -3519,8 +3584,9 @@ fn run_walk_sat_inner(
             .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
         && let Some(repaired) =
             run_breakout_repair(km, &boxes, &obj_coeffs, &seed_vals, b_cap, cancel, clock)
+        && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
-        match verify::complete_or_defer_i64(km, &repaired, lp_policy, target, cancel, clock)? {
+        match complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
             verify::RuleOutcome::Candidate(cand) => {
                 return Ok(verify::RuleOutcome::Candidate(cand));
             }
@@ -3534,11 +3600,62 @@ fn run_walk_sat_inner(
     }
 
     if !pending_skeletons.is_empty() {
-        verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons);
+        if is_mixed_feas {
+            verify::rank_skeletons_by_int_obj(km, opts.active_slot, &mut pending_skeletons);
+        }
         return Ok(verify::RuleOutcome::PendingSkeletons(pending_skeletons));
     }
 
     Ok(verify::RuleOutcome::None)
+}
+
+/// Records the integer assignment of `vals` and reports whether it is new to this run.
+fn first_try(
+    km: &model::Model,
+    vals: &[i64],
+    tried_int_hashes: &mut BTreeSet<u64>,
+    clock: &mut clock::DetClock,
+) -> bool {
+    charge_clock_dense_scan(clock, vals.len());
+    tried_int_hashes.insert(verify::hash_int_columns(km, vals))
+}
+
+/// Start point of one walk pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassSeed {
+    /// The call's seed (explicit, relaxation-rounded, or box/lock seed).
+    Walk,
+    /// Every column at the value of its box closest to zero.
+    Zero,
+}
+
+/// Work held back for the final LP completion of a mixed-integer walk: one priced completion,
+/// at most half the frame. Pure-integer models and unbudgeted calls hold nothing back.
+fn walk_completion_reserve_sub(
+    km: &model::Model,
+    lp_policy: &policy::LpBridgePolicy,
+    cfg: WalkSatConfig,
+) -> Option<u64> {
+    let total = cfg.frame_budget_sub_ticks.filter(|&b| b > 0)?;
+    if !verify::has_continuous_columns(km) {
+        return None;
+    }
+    let one_completion = walk_sat_completion_cap_sub(
+        km.total_nnz(),
+        km.num_cols(),
+        lp_policy.node_work_cap.sub_ticks(),
+        cfg.lp_cost_hint_sub_ticks,
+    );
+
+    Some(one_completion.min(total / 2).max(1))
+}
+
+/// Charges one dense pass over `len` entries directly on `clock` (see [`charge_dense_scan`]).
+fn charge_clock_dense_scan(clock: &mut clock::DetClock, len: usize) {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX),
+    );
 }
 
 fn breakout_weighted_penalty(inc: &row_eval::IncrementalRows, lin_weights: &[u64]) -> u128 {
@@ -3964,12 +4081,41 @@ fn run_breakout_repair_with_rows(
     }
 }
 
+/// Guard edges between movable columns, with structural column priorities.
+struct GuardGraph {
+    edges: Vec<Vec<ImpliedGuardEdge>>,
+    prio: Vec<u64>,
+    /// `reverse[x]` lists the columns with a guard edge to `x`.
+    reverse: Vec<Vec<usize>>,
+    is_hub: Vec<bool>,
+}
+
+impl GuardGraph {
+    fn empty(ncols: usize) -> Self {
+        Self {
+            edges: vec![Vec::new(); ncols],
+            prio: vec![0; ncols],
+            reverse: vec![Vec::new(); ncols],
+            is_hub: vec![false; ncols],
+        }
+    }
+}
+
+/// State shared by the passes of one walk run.
+#[derive(Default)]
+struct RunMemo {
+    /// Integer assignments already sent to completion.
+    tried_int_hashes: BTreeSet<u64>,
+    /// Guard graphs by movable mask (integer columns, all columns), fixed for a run.
+    guards: [Option<GuardGraph>; 2],
+}
+
 fn build_guard_graph_and_prios(
     km: &model::Model,
     st: &structure::Structure,
     scores: &JumpScores,
     frame: &mut clock::ClockFrame<'_>,
-) -> (Vec<Vec<ImpliedGuardEdge>>, Vec<u64>, Vec<Vec<usize>>) {
+) -> GuardGraph {
     let ncols = km.num_cols();
     let cols = km.columns();
     let mut guard_edges = vec![Vec::new(); ncols];
@@ -4200,69 +4346,53 @@ fn build_guard_graph_and_prios(
         }
     }
 
+    // A hub has two or more guard partners, one of them in a linear row of more than two terms.
+    let mut in_long_row = vec![false; ncols];
+    for (r, _) in km.linear_rows().iter().enumerate() {
+        if frame.is_expired() {
+            break;
+        }
+        let terms = km.linear_terms(r);
+        scan_ops = scan_ops.saturating_add(u64::try_from(terms.len().max(1)).unwrap_or(1));
+        if terms.len() > 2 {
+            for term in terms {
+                if let Some(flag) = in_long_row.get_mut(term.column.slot()) {
+                    *flag = true;
+                }
+            }
+        }
+        if scan_ops >= 256 {
+            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
+            scan_ops = 0;
+        }
+    }
     let mut col_struct_prio = base_prio.clone();
-    let mut hub_guarded_rows = vec![Vec::new(); ncols];
+    let mut is_hub = vec![false; ncols];
+    let mut guard_in: Vec<Vec<usize>> = vec![Vec::new(); ncols];
     for (u, edges) in guard_edges.iter().enumerate() {
         if frame.is_expired() {
             break;
         }
-        scan_ops = scan_ops.saturating_add(1);
-        if edges.len() >= 2 {
-            let mut rows = Vec::new();
-            for edge in edges {
-                if frame.is_expired() {
-                    break;
-                }
-                scan_ops = scan_ops.saturating_add(1);
-                let x = edge.partner;
-                if let Some(spec) = cols.get(x) {
-                    for entry in km.col_linear_entries(spec.id) {
-                        scan_ops = scan_ops.saturating_add(1);
-                        if km.linear_terms(entry.row_slot).len() > 2 {
-                            rows.push(entry.row_slot);
-                        }
-                        if scan_ops >= 64 {
-                            frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                            scan_ops = 0;
-                            if frame.is_expired() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if scan_ops >= 64 {
-                    frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                    scan_ops = 0;
-                }
-            }
-            if rows.len() > 1 && !frame.is_expired() {
-                scan_ops = scan_ops.saturating_add(u64::try_from(rows.len()).unwrap_or(1));
-                rows.sort_unstable();
-                rows.dedup();
-            }
-            if let Some(slot) = hub_guarded_rows.get_mut(u) {
-                *slot = rows;
+        scan_ops = scan_ops.saturating_add(u64::try_from(edges.len().max(1)).unwrap_or(1));
+        let mut max_partner = 0_u64;
+        let mut long_partner = false;
+        for edge in edges {
+            let x = edge.partner;
+            max_partner = max_partner.max(base_prio.get(x).copied().unwrap_or(0));
+            long_partner |= in_long_row.get(x).copied().unwrap_or(false);
+            if let Some(list) = guard_in.get_mut(x)
+                && list.last() != Some(&u)
+            {
+                list.push(u);
             }
         }
-        let mut max_partner = 0_u64;
-        for edge in edges {
-            if frame.is_expired() {
-                break;
-            }
-            scan_ops = scan_ops.saturating_add(1);
-            let bp = base_prio.get(edge.partner).copied().unwrap_or(0);
-            if bp > max_partner {
-                max_partner = bp;
-            }
-            if scan_ops >= 64 {
-                frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
-                scan_ops = 0;
-            }
+        if let Some(h) = is_hub.get_mut(u) {
+            *h = edges.len() >= 2 && long_partner;
         }
         if let Some(p) = col_struct_prio.get_mut(u) {
             *p = p.saturating_add(max_partner);
         }
-        if scan_ops >= 64 {
+        if scan_ops >= 256 {
             frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8));
             scan_ops = 0;
         }
@@ -4293,7 +4423,12 @@ fn build_guard_graph_and_prios(
         frame.record(clock::CounterFamily::Scan, scan_ops.div_ceil(8).max(1));
     }
 
-    (guard_edges, col_struct_prio, hub_guarded_rows)
+    GuardGraph {
+        edges: guard_edges,
+        prio: col_struct_prio,
+        reverse: guard_in,
+        is_hub,
+    }
 }
 
 fn implied_partner_target(
@@ -4418,7 +4553,7 @@ fn column_touches(km: &model::Model, col: usize) -> u64 {
 mod tests {
     use milp_core::{clock, domain, problem};
 
-    use crate::heur::row_eval;
+    use crate::heur::{row_eval, verify};
     use crate::kernel::{model, structure};
     use crate::policy;
 
@@ -4428,7 +4563,10 @@ mod tests {
         cancel: Option<&clock::CancelToken>,
         clock: &mut clock::DetClock,
     ) -> Option<Vec<i64>> {
-        match super::run_walk_sat_pass_with_completion(ctx, seed_vals, None, cancel, clock) {
+        let mut memo = super::RunMemo::default();
+        match super::run_walk_sat_pass_with_completion(
+            ctx, seed_vals, None, &mut memo, cancel, clock,
+        ) {
             Ok(super::WalkPassOutcome::Skeleton(vals)) => Some(vals),
             Ok(super::WalkPassOutcome::Candidate(_) | super::WalkPassOutcome::None) | Err(_) => {
                 None
@@ -4906,7 +5044,6 @@ mod tests {
             cfg: super::WalkSatConfig::default(),
             row_mode: super::WalkRowMode::UnwidenedAllColumns,
             pass_cap_sub_ticks: budget1,
-            idle_limit_sub_ticks: budget1,
             has_completion_reserve: false,
             rng_salt: 1,
         };
@@ -4969,13 +5106,12 @@ mod tests {
     }
 
     #[test]
-    fn walk_sat_idle_ticks_is_1024_and_deferred_mixed_feas_yields_to_fallbacks() {
-        assert_eq!(super::JUMP_IDLE_TICKS, 1_024);
-
+    fn walk_sat_deferred_mixed_feas_yields_to_fallbacks() {
         // Coupled mixed model where `x0 + x1 == 2` and `x0 - 2*z == 0` requires
         // PureIntegerRows (or UnwidenedAllColumns) + LP completion, and running via
-        // `run_walk_sat_in_suite` with `defer_completion: true` must honor the 40% Pass-1
-        // cap and return a valid pending skeleton that completes to obj == 6.
+        // `run_walk_sat_in_suite` with `defer_completion: true` must roll the budget the
+        // widened pass leaves forward and return a valid pending skeleton that completes to
+        // obj == 6.
         let mut b = problem::builder::Builder::new();
         let x0 = b.add_binary().expect("x0");
         let x1 = b.add_binary().expect("x1");
@@ -5032,12 +5168,17 @@ mod tests {
         let cand = crate::heur::verify::complete_pending_skeleton(
             &km,
             first,
-            &lp_pol,
-            clock::QuantizedCap::from_ticks(1_000),
-            None,
+            crate::heur::verify::SkeletonCompletionCtx {
+                lp_policy: &lp_pol,
+                live_lp: None,
+                warm: None,
+                work_cap: clock::QuantizedCap::from_ticks(1_000),
+                cancel: None,
+            },
             comp_frame.clock_mut(),
         )
         .expect("complete ok")
+        .candidate
         .expect("completed candidate");
         let _ = comp_frame.finish();
         assert_eq!(cand.objective, milp_exact::number::Rational::from(6_i64));
@@ -5111,7 +5252,6 @@ mod tests {
             cfg: super::WalkSatConfig::default().with_frame_budget(Some(budget)),
             row_mode: super::WalkRowMode::PureIntegerRows,
             pass_cap_sub_ticks: budget,
-            idle_limit_sub_ticks: budget,
             has_completion_reserve: false,
             rng_salt: 7,
         };
@@ -5126,6 +5266,7 @@ mod tests {
             &pass_ctx,
             vec![1, 0, 0],
             Some(comp),
+            &mut super::RunMemo::default(),
             None,
             frame.clock_mut(),
         )
@@ -5259,6 +5400,7 @@ mod tests {
                 let _ = scores.reland(&init_view, c, 0, bx);
             }
         }
+        let guard = super::GuardGraph::empty(n);
         let mut state = super::WalkSatState {
             km: &km,
             active_slot: 0,
@@ -5270,10 +5412,9 @@ mod tests {
             cutoff: None,
             scores,
             eq_zeros: None,
-            guard_edges: vec![Vec::new(); n],
-            col_struct_prio: vec![0_u64; n],
-            hub_guarded_rows: vec![Vec::new(); n],
+            guard: &guard,
             hub_fail_penalties: vec![0_u64; n],
+            hub_cover: super::HubCover::new(n),
             visited: super::StampSet::new(n),
         };
         let moved = state.apply_jump_move(0, &mut frame);
@@ -5584,7 +5725,6 @@ mod tests {
                 },
                 row_mode: super::WalkRowMode::WidenedContinuous,
                 pass_cap_sub_ticks: huge,
-                idle_limit_sub_ticks: huge,
                 has_completion_reserve: false,
                 rng_salt: 0,
             };
@@ -5612,6 +5752,439 @@ mod tests {
                 "n={n}: pass charged {spent} sub-ticks, expected O(n) work"
             );
             assert!(spent < huge, "n={n}");
+        }
+    }
+
+    /// Builds `n` VUB blocks `c_i <= 5 y_i` (binary `y_i`, continuous `c_i` in `[0, 10]`) with
+    /// a demand row `sum c_i >= 3`, minimizing `sum (y_i + c_i)`.
+    fn vub_demand_model(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let mut ys = Vec::with_capacity(n);
+        let mut cs = Vec::with_capacity(n);
+        for i in 0..n {
+            let y = b.add_binary().expect("y");
+            let c = b.add_continuous(0_i64, 10_i64).expect("c");
+            b.add_linear(
+                [(c, 1_i64), (y, -5_i64)],
+                problem::scalar::LinearRange::le(0_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("vub");
+            ys.push(y);
+            cs.push(c);
+        }
+        b.add_linear(
+            cs.iter().map(|&c| (c, 1_i64)),
+            problem::scalar::LinearRange::ge(3_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                u32::try_from(n).unwrap_or(0),
+            )),
+        )
+        .expect("demand");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            ys.iter().chain(cs.iter()).map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        model::Model::from_problem(&prob).expect("km")
+    }
+
+    #[test]
+    fn hub_cover_matches_violated_long_rows_reached_through_partners_across_ladder() {
+        for &n in &[2_usize, 5, 17, 60] {
+            let mut b = problem::builder::Builder::new();
+            let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let ys: Vec<_> = (0..n).map(|_| b.add_binary().expect("y")).collect();
+            let mut xs = Vec::new();
+            for (k, &y) in ys.iter().enumerate() {
+                // Hub `k` has `1 + k % 3` clique partners, so some columns are not hubs.
+                for _ in 0..=(k % 3) {
+                    let x = b.add_binary().expect("x");
+                    b.add_linear(
+                        [(x, 1_i64), (y, 1_i64)],
+                        problem::scalar::LinearRange::le(1_i64),
+                        tag,
+                    )
+                    .expect("pair");
+                    xs.push(x);
+                }
+            }
+            // Long rows over consecutive triples, all violated at zero; one violated short row.
+            for t in xs.chunks_exact(3) {
+                b.add_linear(
+                    t.iter().map(|&x| (x, 1_i64)),
+                    problem::scalar::LinearRange::ge(2_i64),
+                    tag,
+                )
+                .expect("long");
+            }
+            let (Some(&x0), Some(&x1)) = (xs.first(), xs.get(1)) else {
+                continue;
+            };
+            b.add_linear(
+                [(x0, 1_i64), (x1, 1_i64)],
+                problem::scalar::LinearRange::ge(1_i64),
+                tag,
+            )
+            .expect("short");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                ys.iter().map(|&y| (y, 0_i64)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let ncols = km.num_cols();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+            let boxes: Vec<_> = km
+                .columns()
+                .iter()
+                .map(|c| crate::kernel::trail::ColBox {
+                    lower: c.lower,
+                    upper: c.upper,
+                    integrality: c.integrality,
+                })
+                .collect();
+            let obj = vec![0_i64; ncols];
+            let vals = vec![0_i64; ncols];
+            let inc = super::WalkRows::from_mode(
+                &km,
+                &vals,
+                super::WalkRowMode::WidenedContinuous,
+                &mut frame,
+            )
+            .expect("inc");
+            let scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
+            let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+            let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
+            let mut state = super::WalkSatState {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                vals,
+                inc,
+                lin_weights,
+                cutoff: None,
+                scores,
+                eq_zeros: None,
+                guard: &guard,
+                hub_fail_penalties: vec![0_u64; ncols],
+                hub_cover: super::HubCover::new(ncols),
+                visited: super::StampSet::new(ncols),
+            };
+            for round in 0..2_u64 {
+                state.refresh_hub_cover(&mut frame);
+                let long_violated: Vec<usize> = state
+                    .inc
+                    .violated_linear_rows()
+                    .iter()
+                    .copied()
+                    .filter(|&r| km.linear_terms(r).len() > 2)
+                    .collect();
+                let in_long = |x: usize| {
+                    (0..km.num_linear()).any(|r| {
+                        km.linear_terms(r).len() > 2
+                            && km.linear_terms(r).iter().any(|t| t.column.slot() == x)
+                    })
+                };
+                let mut hubs = 0;
+                for (p, edges) in guard.edges.iter().enumerate() {
+                    let hub = edges.len() >= 2 && edges.iter().any(|e| in_long(e.partner));
+                    assert_eq!(guard.is_hub.get(p).copied(), Some(hub), "n={n} p={p}");
+                    let expect: u64 = if hub {
+                        long_violated
+                            .iter()
+                            .filter(|&&r| {
+                                km.linear_terms(r)
+                                    .iter()
+                                    .any(|t| edges.iter().any(|e| e.partner == t.column.slot()))
+                            })
+                            .map(|&r| state.lin_weights.get(r).copied().unwrap_or(1))
+                            .sum()
+                    } else {
+                        0
+                    };
+                    assert_eq!(state.hub_cover.get(p), expect, "n={n} p={p} round={round}");
+                    hubs += usize::from(expect > 0);
+                }
+                assert!(hubs > 0, "n={n}: no hub reaches a violated long row");
+                // A weight change must be reflected after the next refresh.
+                if let Some(w) = state.lin_weights.iter_mut().rev().find(|w| **w > 0) {
+                    *w += 7;
+                }
+            }
+            let _ = frame.finish();
+        }
+    }
+
+    #[test]
+    fn full_point_screen_rejects_any_violated_row_and_certifies_feasible_points() {
+        for &n in &[1_usize, 4, 33] {
+            let km = vub_demand_model(n);
+            let target = verify::CompletionTarget {
+                source: crate::heur::CandidateSource::Rounding,
+                slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                defer_completion: false,
+                active_slot: 0,
+            };
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            // Every y at 1 and three units of demand on the continuous columns: feasible.
+            let mut feasible = vec![0_i64; 2 * n];
+            for i in 0..n {
+                if let Some(y) = feasible.get_mut(2 * i) {
+                    *y = 1;
+                }
+            }
+            let mut left = 3_i64;
+            for i in 0..n {
+                if let Some(c) = feasible.get_mut(2 * i + 1) {
+                    *c = left.min(5);
+                    left -= *c;
+                }
+            }
+            let ok = verify::verify_full_i64_point_at(&km, &feasible, target, &mut clk);
+            assert_eq!(ok.expect("verify").is_some(), left == 0, "n={n}");
+            // Breaking the demand row, or a single VUB row, is rejected by the screen.
+            let mut short = feasible.clone();
+            short.iter_mut().skip(1).step_by(2).for_each(|c| *c = 0);
+            assert!(
+                verify::verify_full_i64_point_at(&km, &short, target, &mut clk)
+                    .expect("verify")
+                    .is_none()
+            );
+            let mut vub_broken = feasible.clone();
+            if let Some(y) = vub_broken.first_mut() {
+                *y = 0;
+            }
+            if vub_broken.get(1).copied().unwrap_or(0) > 0 {
+                assert!(
+                    verify::verify_full_i64_point_at(&km, &vub_broken, target, &mut clk)
+                        .expect("verify")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_try_admits_each_integer_assignment_once_per_run_across_ladder() {
+        for &n in &[1_usize, 4, 33] {
+            let km = vub_demand_model(n);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut memo = super::RunMemo::default();
+            let mut vals = vec![0_i64; 2 * n];
+            assert!(super::first_try(
+                &km,
+                &vals,
+                &mut memo.tried_int_hashes,
+                &mut clk
+            ));
+            // Same integer part, different continuous values: already tried.
+            if let Some(c) = vals.get_mut(1) {
+                *c = 3;
+            }
+            assert!(!super::first_try(
+                &km,
+                &vals,
+                &mut memo.tried_int_hashes,
+                &mut clk
+            ));
+            if let Some(y) = vals.first_mut() {
+                *y = 1;
+            }
+            assert!(super::first_try(
+                &km,
+                &vals,
+                &mut memo.tried_int_hashes,
+                &mut clk
+            ));
+            assert_eq!(memo.tried_int_hashes.len(), 2, "n={n}");
+        }
+    }
+
+    #[test]
+    fn idle_rule_counts_sweeps_of_movable_columns_across_ladder() {
+        for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
+            for &sweeps in &[1_u64, 2, 4, 9] {
+                let cfg = super::WalkSatConfig {
+                    idle_sweeps: sweeps,
+                    ..Default::default()
+                };
+                let rule = super::IdleRule::new(movable, &cfg);
+                let horizon = u64::try_from(cfg.breakout_patience * 2).unwrap_or(0);
+                let steps = u64::try_from(movable).unwrap_or(u64::MAX) * sweeps + horizon;
+                assert_eq!(rule.idle_steps, steps, "movable={movable} sweeps={sweeps}");
+                assert_eq!(rule.restart_interval_steps, (steps / 4).max(1));
+                // Step clause: idle exactly after `sweeps` sweeps without progress.
+                assert!(!rule.is_idle(steps, steps - 1, 0, 0));
+                assert!(rule.is_idle(steps, steps, 0, 0));
+                // Work clause: with a measured mean step cost `c`, work since progress worth
+                // `steps` steps (for example spent in exact completions) also ends the pass.
+                for &cost in &[1_u64, 13, 4_096] {
+                    let step = 2 * steps;
+                    let walk_work = step * cost;
+                    assert!(rule.is_idle(step, 0, steps * cost, walk_work));
+                    assert!(!rule.is_idle(step, 0, steps * cost - 1, walk_work));
+                }
+            }
+        }
+        // A zero idle-sweep setting still stops after one sweep instead of never stopping.
+        let zero = super::WalkSatConfig {
+            idle_sweeps: 0,
+            breakout_patience: 0,
+            ..Default::default()
+        };
+        assert_eq!(super::IdleRule::new(5, &zero).idle_steps, 5);
+        assert_eq!(
+            super::WalkSatConfig::default().idle_sweeps,
+            super::JUMP_IDLE_SWEEPS
+        );
+    }
+
+    #[test]
+    fn walk_completion_reserve_is_one_priced_completion_bounded_by_half_frame() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        for &n in &[1_usize, 4, 32, 256] {
+            let km = vub_demand_model(n);
+            let one = super::walk_sat_completion_cap_sub(
+                km.total_nnz(),
+                km.num_cols(),
+                lp_pol.node_work_cap.sub_ticks(),
+                None,
+            );
+            for &total in &[wu(1), wu(1_024), wu(1 << 20), wu(1 << 30)] {
+                let cfg = super::WalkSatConfig::default().with_frame_budget(Some(total));
+                let reserve =
+                    super::walk_completion_reserve_sub(&km, &lp_pol, cfg).expect("mixed model");
+                assert_eq!(reserve, one.min(total / 2).max(1), "n={n} total={total}");
+                assert!(reserve <= total.max(2) / 2 + 1);
+                // A measured LP cost replaces the size estimate.
+                let hinted = cfg.with_lp_cost_hint(Some(wu(100)));
+                let hinted_one = super::walk_sat_completion_cap_sub(
+                    km.total_nnz(),
+                    km.num_cols(),
+                    lp_pol.node_work_cap.sub_ticks(),
+                    Some(wu(100)),
+                );
+                assert_eq!(
+                    super::walk_completion_reserve_sub(&km, &lp_pol, hinted),
+                    Some(hinted_one.min(total / 2).max(1))
+                );
+            }
+            assert_eq!(
+                super::walk_completion_reserve_sub(&km, &lp_pol, super::WalkSatConfig::default()),
+                None,
+                "no frame budget, nothing held back"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_violation_point_is_certified_directly_and_lp_completion_only_improves_it() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        for &n in &[1_usize, 2, 3, 8] {
+            let km = vub_demand_model(n);
+            // Integral walk point: y_0 = 1, c_0 = 4 (feasible; LP completion lowers c_0 to 3).
+            let mut vals = vec![0_i64; km.num_cols()];
+            if let Some(v) = vals.get_mut(0) {
+                *v = 1;
+            }
+            if let Some(v) = vals.get_mut(1) {
+                *v = 4;
+            }
+            let target = crate::heur::verify::CompletionTarget {
+                source: crate::heur::CandidateSource::Rounding,
+                slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                defer_completion: false,
+                active_slot: 0,
+            };
+
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+            let improved =
+                super::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+                    .expect("ok")
+                    .expect("feasible point");
+            let _ = f.finish();
+            assert_eq!(
+                improved.objective,
+                milp_exact::number::Rational::from(4_i64)
+            );
+
+            // A frame too small for any LP completion still returns the certified point.
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut f = clk.push_frame_sub_ticks(1);
+            let direct =
+                super::verify_then_complete(&km, &vals, &lp_pol, target, None, f.clock_mut())
+                    .expect("ok")
+                    .expect("certified without completion");
+            let _ = f.finish();
+            assert_eq!(direct.objective, milp_exact::number::Rational::from(5_i64));
+            assert_eq!(clk.family_count(clock::CounterFamily::Engine), 0, "n={n}");
+
+            // An infeasible full point (demand unmet) still falls back to the LP completion.
+            let mut short = vals.clone();
+            if let Some(v) = short.get_mut(1) {
+                *v = 0;
+            }
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut f = clk.push_frame(clock::QuantizedCap::from_ticks(1_000));
+            let completed =
+                super::verify_then_complete(&km, &short, &lp_pol, target, None, f.clock_mut())
+                    .expect("ok")
+                    .expect("LP completion repairs the continuous part");
+            let _ = f.finish();
+            assert_eq!(
+                completed.objective,
+                milp_exact::number::Rational::from(4_i64)
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_walk_rolls_budget_forward_to_fallback_passes_across_ladder() {
+        // The widened pass from the zero seed sees every VUB row relaxed and cannot satisfy the
+        // demand row through integer moves alone; the later passes inherit what it leaves.
+        for &n in &[1_usize, 2, 4, 16] {
+            let km = vub_demand_model(n);
+            let budget = clock::DetClock::work_units_to_sub_ticks(262_144);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut f = clk.push_frame_sub_ticks(budget);
+            let cand = super::run_walk_sat(
+                &km,
+                None,
+                None,
+                &policy::LpBridgePolicy::default(),
+                super::WalkSatConfig::default().with_frame_budget(Some(budget)),
+                None,
+                f.clock_mut(),
+            )
+            .expect("ok")
+            .unwrap_or_else(|| panic!("n={n}: mixed VUB/demand model is solved within the frame"));
+            let spent = f.finish();
+            assert!(spent <= budget, "n={n}");
+            assert!(
+                cand.objective >= milp_exact::number::Rational::from(4_i64),
+                "n={n}: at least one open VUB plus 3 units of flow"
+            );
         }
     }
 }

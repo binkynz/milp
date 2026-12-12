@@ -267,6 +267,10 @@ pub struct SlotStats {
     pub best_improvement_ppm: u64,
     /// Cumulative `NodeLp` work (in sub-ticks) recorded at the most recent tree attempt.
     pub tree_lp_checkpoint_sub_ticks: u64,
+    /// Tree-stage invocations of this slot (a subset of `calls`).
+    pub tree_calls: u64,
+    /// Work of the tree-stage invocations in sub-ticks (a subset of `work_spent_sub_ticks`).
+    pub tree_work_spent_sub_ticks: u64,
 }
 
 impl SlotStats {
@@ -341,6 +345,8 @@ impl HeuristicLedger {
                 work_spent_sub_ticks: 0,
                 best_improvement_ppm: 0,
                 tree_lp_checkpoint_sub_ticks: 0,
+                tree_calls: 0,
+                tree_work_spent_sub_ticks: 0,
             }; policy::HEURISTIC_SLOT_COUNT],
         }
     }
@@ -385,6 +391,10 @@ impl HeuristicLedger {
             dst.tree_lp_checkpoint_sub_ticks = dst
                 .tree_lp_checkpoint_sub_ticks
                 .max(src.tree_lp_checkpoint_sub_ticks);
+            dst.tree_calls = dst.tree_calls.saturating_add(src.tree_calls);
+            dst.tree_work_spent_sub_ticks = dst
+                .tree_work_spent_sub_ticks
+                .saturating_add(src.tree_work_spent_sub_ticks);
         }
     }
 
