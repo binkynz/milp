@@ -667,17 +667,14 @@ fn lift_cover(
         && f1.len() <= max_f1
         && (f1.is_empty() || minimal.len() < dp_len)
     {
-        let dp_step_cost = u64::try_from(dp_len.div_ceil(8).max(1)).unwrap_or(1);
-        let mut dp: Vec<Option<i128>> = vec![None; dp_len];
-        if let Some(zero) = dp.first_mut() {
-            *zero = Some(0);
-        }
+        // The table holds only the reachable lifted-activity range (`<= dp_len`), so an insert
+        // costs its live length rather than the configured cap.
+        let mut dp: Vec<Option<i128>> = vec![Some(0); dp_len.min(1)];
         for &(_, w) in &minimal {
             if env.is_cancelled() || *work >= env.control.budget {
                 return None;
             }
-            *work = work.saturating_add(dp_step_cost);
-            dp_insert(&mut dp, 1, w);
+            *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, 1, w));
         }
         for (lit, w) in rem_cand.into_iter().chain(f0_sorted) {
             if env.is_cancelled() {
@@ -699,8 +696,7 @@ fn lift_cover(
                     if *work >= env.control.budget {
                         break;
                     }
-                    *work = work.saturating_add(dp_step_cost);
-                    dp_insert(&mut dp, step, w);
+                    *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, step, w));
                 }
             }
         }
@@ -708,12 +704,12 @@ fn lift_cover(
             if env.is_cancelled() || *work >= env.control.budget {
                 return None;
             }
-            *work = work.saturating_add(dp_step_cost);
+            *work = work.saturating_add(dp_scan_ops(dp.len()));
             cap_cur = cap_cur.checked_add(w)?;
-            if dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
+            if dp.len() == dp_len && dp.last().copied().flatten().is_some_and(|dw| dw <= cap_cur) {
                 return None;
             }
-            let m_max = (0..dp_len)
+            let m_max = (0..dp.len())
                 .rfind(|&k| dp.get(k).copied().flatten().is_some_and(|dw| dw <= cap_cur))?;
             let beta = i128::try_from(m_max).ok()?.saturating_sub(rhs).max(0);
             rhs = rhs.checked_add(beta)?;
@@ -723,8 +719,7 @@ fn lift_cover(
                     if *work >= env.control.budget {
                         return None;
                     }
-                    *work = work.saturating_add(dp_step_cost);
-                    dp_insert(&mut dp, step, w);
+                    *work = work.saturating_add(dp_insert_grow(&mut dp, dp_len, step, w));
                 }
             }
         }
@@ -856,6 +851,25 @@ pub(super) fn dp_up_lift(
     let k_i128 = i128::try_from(k_max).ok()?;
 
     rhs.checked_sub(k_i128)
+}
+
+// One op per 8 table slots swept, the rate of the other plain sweeps in the separators.
+fn dp_scan_ops(len: usize) -> u64 {
+    u64::try_from(len.div_ceil(8).max(1)).unwrap_or(u64::MAX)
+}
+
+// Inserts an item of lifted coefficient `step` into a table that stores only reachable indices,
+// growing it by at most `step` slots up to `cap_len`, and returns the ops of the sweep.
+fn dp_insert_grow(dp: &mut Vec<Option<i128>>, cap_len: usize, step: usize, weight: i128) -> u64 {
+    if step == 0 || step >= cap_len {
+        return dp_scan_ops(dp.len());
+    }
+    let grown = dp.len().saturating_add(step).min(cap_len);
+    if grown > dp.len() {
+        dp.resize(grown, None);
+    }
+    dp_insert(dp, step, weight);
+    dp_scan_ops(dp.len())
 }
 
 pub(super) fn dp_insert(dp: &mut [Option<i128>], step: usize, weight: i128) {

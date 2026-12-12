@@ -492,6 +492,60 @@ fn all_nine_families_separate_valid_inequalities_with_vipr_metadata() {
 }
 
 #[test]
+fn knapsack_lifting_work_tracks_reachable_table_not_configured_cap() {
+    // Equal-weight knapsacks `10 * sum x <= 10 n - 5` with `n - 2` columns at one and two at
+    // 0.75: the fixed-at-one lifting path must price its table by the lifted range it reaches,
+    // so raising the configured table cap changes neither the cuts nor the charged work.
+    let mut dummy_clk = make_clock();
+    let _guard = dummy_clk.enter_dummy();
+    let lvl = objective::LevelId::new(0);
+    let scope = separate::SeparationScope::root(structure::global_validity(), lvl);
+    for n in [4_usize, 8, 16, 32] {
+        let mut mb = builder::Builder::new();
+        let cols: Vec<column::Id> = (0..n).map(|_| mb.add_binary().unwrap()).collect();
+        let cap = 10 * i64::try_from(n).unwrap() - 5;
+        mb.add_linear_domain(
+            cols.iter().map(|&c| (c, 10)).collect(),
+            domain::Range::AtMost(cap),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        let prob = mb.build().unwrap();
+        let (st, col_sides, row_sides, bases) = build_bases_and_sides(&prob);
+        let lp: Vec<f64> = (0..n).map(|i| if i + 2 < n { 1.0 } else { 0.75 }).collect();
+        let run = |dp_cap: u32| {
+            let mut cfg = settings::CutSettings::default();
+            cfg.knapsack.max_dp_rhs = settings::PositiveCount::new(dp_cap);
+            let env = separate::SeparationEnv::new(
+                separate::ModelContext::new(&prob, &st),
+                separate::RelaxationState::new(&col_sides, &row_sides, &lp),
+                scope,
+            )
+            .with_control(separate::PassControl::new(cfg, u64::MAX, None));
+            knapsack::separate(&env, &bases)
+        };
+        let base = run(256);
+        let wide = run(65_536);
+        let feasible: Vec<Vec<i64>> = (0..n)
+            .map(|skip| (0..n).map(|i| i64::from(i != skip)).collect())
+            .collect();
+        verify_cuts_exact("knapsack", &prob, &base.cuts, &lp, &feasible);
+        let terms = |r: &separate::SeparationResult| -> Vec<(Vec<(column::Id, i64)>, i64)> {
+            r.cuts
+                .iter()
+                .map(|c| (c.terms().to_vec(), c.upper()))
+                .collect()
+        };
+        assert_eq!(
+            terms(&base),
+            terms(&wide),
+            "n={n}: cuts depend on the table cap"
+        );
+        assert_eq!(base.work, wide.work, "n={n}: work depends on the table cap");
+    }
+}
+
+#[test]
 fn zerohalf_overlapping_slacks_recompute_mod2_soundly() {
     let lvl = objective::LevelId::new(0);
     let val = structure::global_validity();
