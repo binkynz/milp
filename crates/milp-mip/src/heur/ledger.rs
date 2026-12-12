@@ -12,7 +12,7 @@ use milp_core::clock;
 use milp_exact::number;
 
 use crate::heur::{submip, verify};
-use crate::kernel::{model, propagation};
+use crate::kernel::{metrics, model, propagation};
 use crate::{heur, policy};
 
 /// Number of concrete solver heuristic rules tracked in [`RULE_DESCRIPTORS`].
@@ -362,6 +362,11 @@ pub fn compute_stage_allowance(
         .copied()
         .unwrap_or_default();
     let stat = slots.get(slot_idx).copied().unwrap_or_default();
+    let lns_useful = if req.lns_class == heur::LnsClass::Lns {
+        capped_lns_useful(req.lns_useful_sub_ticks, submip)
+    } else {
+        0
+    };
 
     let inv_cap = req
         .cumulative_lp_work_sub_ticks
@@ -402,17 +407,8 @@ pub fn compute_stage_allowance(
                 .checked_div(decay_den.max(1))
                 .unwrap_or(0);
             let decayed_u64 = u64::try_from(decayed).unwrap_or(u64::MAX);
-            let lns_floor = if req.lns_class == heur::LnsClass::Lns {
-                if req.gap == heur::GapStatus::NoIncumbent {
-                    clock::DetClock::work_units_to_sub_ticks(LNS_NO_INC_FLOOR_WU)
-                } else {
-                    clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU)
-                }
-            } else {
-                0
-            };
             let unboosted = decayed_u64.max(if req.lns_class == heur::LnsClass::Lns {
-                lns_floor
+                lns_useful
             } else {
                 cfg.root_base_budget.sub_ticks() / 4
             });
@@ -428,7 +424,7 @@ pub fn compute_stage_allowance(
                         .max(cfg.first_call_min_surplus.sub_ticks())
                         .max(no_inc_floor),
                 )
-                .max(lns_floor)
+                .max(lns_useful)
         }
         heur::ExecutionStage::Polish => cfg
             .root_base_budget
@@ -468,20 +464,11 @@ pub fn compute_stage_allowance(
         scaled = scaled.saturating_mul(3) / 4;
     }
 
-    let lns_inv_floor = if req.lns_class == heur::LnsClass::Lns {
-        if req.gap == heur::GapStatus::NoIncumbent {
-            clock::DetClock::work_units_to_sub_ticks(LNS_NO_INC_FLOOR_WU)
-        } else {
-            clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU)
-        }
-    } else {
-        0
-    };
     let capped = if inv_cap > 0 && req.stage == heur::ExecutionStage::Tree {
         scaled.min(
             inv_cap
                 .max(cfg.first_call_min_surplus.sub_ticks())
-                .max(lns_inv_floor),
+                .max(lns_useful),
         )
     } else {
         scaled
@@ -495,16 +482,17 @@ pub fn compute_stage_allowance(
     let shift = stat.consecutive_misses.min(max_shift);
 
     let shifted = capped >> shift;
-    let min_tree_lns = min_tree_lns_budget_sub_ticks(submip);
+    // A due tree LNS call gets one useful call; the LP since its last call, on the checkpoint
+    // axis, must cover that cost doubled per miss.
     let lp_since_last = req
-        .cumulative_lp_work_sub_ticks
+        .tree_lp_axis_sub_ticks
         .saturating_sub(stat.tree_lp_checkpoint_sub_ticks);
-    let min_lns_due_lp = min_tree_lns.checked_shl(shift).unwrap_or(u64::MAX);
+    let lns_due_lp = lns_useful.checked_shl(shift).unwrap_or(u64::MAX);
     let lns_allowance = if req.stage == heur::ExecutionStage::Tree
         && req.lns_class == heur::LnsClass::Lns
-        && (stat.calls == 0 || lp_since_last >= min_lns_due_lp)
+        && (stat.calls == 0 || lp_since_last >= lns_due_lp)
     {
-        shifted.max(min_tree_lns)
+        shifted.max(lns_useful)
     } else {
         shifted
     };
@@ -521,25 +509,34 @@ pub fn compute_stage_allowance(
 const TREE_COOLDOWN_SHALLOW_WU: u64 = 8_192;
 const TREE_COOLDOWN_MEDIUM_WU: u64 = 16_384;
 const TREE_COOLDOWN_HEAVY_WU: u64 = 32_768;
-const LNS_WITH_INC_FLOOR_WU: u64 = 32_768;
-const LNS_NO_INC_FLOOR_WU: u64 = 131_072;
 const MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 const MAX_COOLDOWN_SHIFT: u32 = 16;
 const DEFERRED_ROOT_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(47);
 const TREE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(48);
 
-/// Returns the unified minimum deterministic work threshold (in sub-ticks) required before
-/// launching an LNS sub-MIP pass in tree search or Stage 4.
+/// One useful LNS call, `useful_sub_ticks`, within the per-call `submip_work_cap`.
 #[must_use]
-pub(crate) const fn min_tree_lns_budget_sub_ticks(submip: &policy::SubMipPolicy) -> u64 {
-    let floor = clock::DetClock::work_units_to_sub_ticks(LNS_WITH_INC_FLOOR_WU);
+pub(crate) const fn capped_lns_useful(useful_sub_ticks: u64, submip: &policy::SubMipPolicy) -> u64 {
     let cap = submip.submip_work_cap.sub_ticks();
-    if cap == 0 {
-        1
-    } else if floor < cap {
-        floor
-    } else {
+    if cap > 0 && cap < useful_sub_ticks {
         cap
+    } else {
+        useful_sub_ticks
+    }
+}
+
+/// LP-work axis (sub-ticks) used identically for tree slot readiness and checkpoints; LNS rules
+/// also count half the root LP.
+#[must_use]
+pub(crate) const fn tree_lp_axis_sub_ticks(
+    is_lns: bool,
+    node_lp_sub: u64,
+    root_lp_sub: u64,
+) -> u64 {
+    if is_lns {
+        node_lp_sub.saturating_add(root_lp_sub / 2)
+    } else {
+        node_lp_sub
     }
 }
 
@@ -669,8 +666,10 @@ pub fn base_tree_cooldown_sub_ticks(slot: policy::HeuristicSlot, has_incumbent: 
 pub(crate) struct LnsCostPrior {
     /// Model-size setup (sub-model build, LP session, propagator and trail), priced as Scan work.
     pub(crate) setup_sub_ticks: u64,
-    /// Root LP work: a restricted sub-LP needs at most about as much.
-    pub(crate) root_lp_sub_ticks: u64,
+    /// The cold sub-root LP: a restricted sub-LP needs at most about one root LP.
+    pub(crate) lp_sub_ticks: u64,
+    /// The dive from the sub-root LP to a first sub-incumbent.
+    pub(crate) dive_sub_ticks: u64,
 }
 
 impl LnsCostPrior {
@@ -685,30 +684,66 @@ impl LnsCostPrior {
             .saturating_add(verify::trail_setup_ops(km, None));
         Self {
             setup_sub_ticks: weights.charge_for(clock::CounterFamily::Scan, ops),
-            root_lp_sub_ticks,
+            lp_sub_ticks: root_lp_sub_ticks,
+            dive_sub_ticks: root_lp_sub_ticks,
+        }
+    }
+
+    /// Tree prior: the sub-root LP costs at most one cold root solve (measured, scaled to `nnz`;
+    /// else the root LP work) and the dive starts at one warm re-solve, the mean node LP. A call
+    /// that misses the estimate doubles it.
+    pub(crate) fn for_tree(
+        setup_sub_ticks: u64,
+        nnz: usize,
+        search_metrics: &metrics::Metrics,
+    ) -> Self {
+        let lp_sub_ticks = search_metrics
+            .lp_cost()
+            .cold_root_sub_ticks(nnz)
+            .unwrap_or_else(|| search_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+        let dive_sub_ticks = search_metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp)
+            .checked_div(search_metrics.nodes_processed())
+            .filter(|&mean| mean > 0)
+            .unwrap_or(lp_sub_ticks);
+        Self {
+            setup_sub_ticks,
+            lp_sub_ticks,
+            dive_sub_ticks,
         }
     }
 }
 
 impl super::HeuristicLedger {
     /// Work one useful call of `rule` needs: its mean measured entry (call start to sub-root LP
-    /// optimum) plus its mean measured dive (sub-root LP to first sub-incumbent). Before samples
-    /// the entry is the priced setup plus one root LP, and the dive one more root LP.
+    /// optimum) plus its mean measured dive (sub-root LP to first sub-incumbent). A rule without
+    /// entry samples takes the pooled entry of all LNS rules, as setup and sub-root LP scale with
+    /// the model; before any sample the entry is the priced setup plus one LP, and a dive without
+    /// samples is the prior's.
     #[must_use]
     pub(crate) fn lns_useful_cost_sub_ticks(&self, rule: RuleFamily, prior: LnsCostPrior) -> u64 {
         let stat = self.slot(rule.slot());
         let entry = stat
             .entry_sum_sub_ticks
             .checked_div(stat.entry_samples)
-            .unwrap_or_else(|| {
-                prior
-                    .setup_sub_ticks
-                    .saturating_add(prior.root_lp_sub_ticks)
-            });
+            .or_else(|| {
+                let (sum, n) = RULE_DESCRIPTORS
+                    .iter()
+                    .filter(|d| d.lns_class == heur::LnsClass::Lns)
+                    .map(|d| self.slot(d.slot))
+                    .fold((0_u64, 0_u64), |(s, c), d| {
+                        (
+                            s.saturating_add(d.entry_sum_sub_ticks),
+                            c.saturating_add(d.entry_samples),
+                        )
+                    });
+                sum.checked_div(n)
+            })
+            .unwrap_or_else(|| prior.setup_sub_ticks.saturating_add(prior.lp_sub_ticks));
         let dive = stat
             .dive_sum_sub_ticks
             .checked_div(stat.dive_samples)
-            .unwrap_or(prior.root_lp_sub_ticks);
+            .unwrap_or(prior.dive_sub_ticks);
 
         entry.saturating_add(dive).max(1)
     }
@@ -747,6 +782,25 @@ impl super::HeuristicLedger {
         if let Some(d) = dive {
             stat.dive_sum_sub_ticks = stat.dive_sum_sub_ticks.saturating_add(d);
             stat.dive_samples = stat.dive_samples.saturating_add(1);
+        }
+    }
+
+    /// Adds the sub-MIP cost samples `after` gained over `before`, so a barrier delta carries
+    /// what a tree call measured.
+    pub(crate) fn absorb_cost_samples(&mut self, before: &Self, after: &Self) {
+        for ((dst, b), a) in self.slots.iter_mut().zip(&before.slots).zip(&after.slots) {
+            dst.entry_sum_sub_ticks = dst
+                .entry_sum_sub_ticks
+                .saturating_add(a.entry_sum_sub_ticks.saturating_sub(b.entry_sum_sub_ticks));
+            dst.entry_samples = dst
+                .entry_samples
+                .saturating_add(a.entry_samples.saturating_sub(b.entry_samples));
+            dst.dive_sum_sub_ticks = dst
+                .dive_sum_sub_ticks
+                .saturating_add(a.dive_sum_sub_ticks.saturating_sub(b.dive_sum_sub_ticks));
+            dst.dive_samples = dst
+                .dive_samples
+                .saturating_add(a.dive_samples.saturating_sub(b.dive_samples));
         }
     }
 
@@ -1170,6 +1224,7 @@ impl CandidatePool {
 mod tests {
     use milp_exact::number;
 
+    use crate::kernel::metrics;
     use crate::{heur, policy};
 
     #[test]
@@ -1181,7 +1236,8 @@ mod tests {
             for root_lp in [1_024_u64, 16_384, 131_072, 1_048_576] {
                 let prior = super::LnsCostPrior {
                     setup_sub_ticks: setup,
-                    root_lp_sub_ticks: root_lp,
+                    lp_sub_ticks: root_lp,
+                    dive_sub_ticks: root_lp,
                 };
                 let useful = empty.lns_useful_cost_sub_ticks(rens, prior);
                 assert_eq!(useful, setup + 2 * root_lp);
@@ -1192,7 +1248,8 @@ mod tests {
 
         let prior = super::LnsCostPrior {
             setup_sub_ticks: 1 << 30,
-            root_lp_sub_ticks: 1 << 30,
+            lp_sub_ticks: 1 << 30,
+            dive_sub_ticks: 1 << 30,
         };
         let mut ledger = heur::HeuristicLedger::new();
         ledger.record_submip_reach(rens.slot(), 9_999, super::submip::SubMipReach::NotRun);
@@ -1241,10 +1298,111 @@ mod tests {
     }
 
     #[test]
+    fn unmeasured_lns_rule_takes_pooled_entry_and_tree_prior_prices_cold_entry_warm_dive() {
+        let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
+        let solved = |after, leaf| super::submip::SubMipReach::RootSolved {
+            after_root_sub_ticks: after,
+            to_first_leaf_sub_ticks: Some(leaf),
+            expired: false,
+        };
+        let dins = super::RuleFamily::Dins;
+        // Ladder over root LP work, measured cold solve (absent or present), model nonzeros, mean
+        // node LP and K measured rules.
+        for root_lp in [wu(1_000), wu(64_000), wu(4_000_000)] {
+            for cold in [None, Some(root_lp / 8)] {
+                for (nnz, node_lp) in [(100_usize, 0), (10_000, wu(10)), (1_000_000, wu(50_000))] {
+                    let mut m = metrics::Metrics::new();
+                    m.merge_delta(&metrics::MetricsDelta {
+                        nodes_processed: 10,
+                        ..Default::default()
+                    });
+                    m.record_phase(metrics::Phase::RootLp, root_lp);
+                    m.record_phase(metrics::Phase::NodeLp, node_lp * 10);
+                    if let Some(c) = cold {
+                        m.merge_lp_cost(crate::kernel::lp_cost::LpCostRecord::measured(c, 10_000));
+                    }
+                    let prior = super::LnsCostPrior::for_tree(wu(100), nnz, &m);
+                    let lp = cold.map_or(root_lp, |c| (c * nnz as u64 / 10_000).max(1));
+                    let dive = if node_lp > 0 { node_lp } else { lp };
+                    assert_eq!((prior.lp_sub_ticks, prior.dive_sub_ticks), (lp, dive));
+                    let empty = heur::HeuristicLedger::new();
+                    assert_eq!(
+                        empty.lns_useful_cost_sub_ticks(dins, prior),
+                        wu(100) + lp + dive
+                    );
+
+                    let measured = [
+                        super::RuleFamily::Rens,
+                        super::RuleFamily::Rins,
+                        super::RuleFamily::Crossover,
+                    ];
+                    for k in 1..=measured.len() {
+                        let mut ledger = heur::HeuristicLedger::new();
+                        let mut entry_sum = 0_u64;
+                        for (i, rule) in measured.iter().take(k).enumerate() {
+                            let scale = u64::try_from(i + 1).unwrap_or(1);
+                            let (entry, leaf) = (root_lp / 4 * scale, root_lp / 8 * scale);
+                            ledger.record_submip_reach(
+                                rule.slot(),
+                                entry + leaf,
+                                solved(leaf, leaf),
+                            );
+                            entry_sum += entry;
+                        }
+                        let n = u64::try_from(k).unwrap_or(1);
+                        // Entry pools across rules; the dive is rule-specific.
+                        assert_eq!(
+                            ledger.lns_useful_cost_sub_ticks(dins, prior),
+                            entry_sum / n + dive
+                        );
+                        assert_eq!(
+                            ledger.lns_useful_cost_sub_ticks(super::RuleFamily::Rens, prior),
+                            (root_lp / 4 + root_lp / 8).max(1)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tree_cost_samples_reach_the_barrier_delta() {
+        let rins = super::RuleFamily::Rins.slot();
+        let mut worker = heur::HeuristicLedger::new();
+        worker.record_submip_reach(
+            rins,
+            900,
+            super::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: 400,
+                to_first_leaf_sub_ticks: Some(100),
+                expired: false,
+            },
+        );
+        let before = worker;
+        worker.record_submip_reach(
+            rins,
+            700,
+            super::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: 300,
+                to_first_leaf_sub_ticks: Some(200),
+                expired: false,
+            },
+        );
+        let mut delta = heur::HeuristicLedger::new();
+        delta.absorb_cost_samples(&before, &worker);
+        let mut shared = before;
+        shared.merge_barrier_delta(&delta);
+        assert_eq!(shared, worker);
+        assert_eq!(delta.slot(rins).entry_samples, 1);
+        assert_eq!(delta.slot(rins).entry_sum_sub_ticks, 400);
+    }
+
+    #[test]
     fn lns_rules_rank_by_success_per_useful_work_with_canonical_ties() {
         let prior = super::LnsCostPrior {
             setup_sub_ticks: 1_000,
-            root_lp_sub_ticks: 1_000,
+            lp_sub_ticks: 1_000,
+            dive_sub_ticks: 1_000,
         };
         let all = [
             super::RuleFamily::Proximity,
@@ -1267,6 +1425,7 @@ mod tests {
             expired: false,
         };
         ledger.record_submip_reach(super::RuleFamily::Proximity.slot(), 200, solved(100));
+        ledger.record_submip_reach(super::RuleFamily::Rins.slot(), 2_000, solved(1_000));
         let mut rules = all.to_vec();
         ledger.rank_lns_rules(&mut rules, prior);
         assert_eq!(rules.first(), Some(&super::RuleFamily::Proximity));
@@ -1432,6 +1591,7 @@ mod tests {
             entry.work_spent_sub_ticks = 9_000;
         }
         let heur_pol = policy::HeurPolicy::default();
+        let useful = wu(32_768);
         let allowance = super::compute_stage_allowance(
             &slots,
             heur::AllowanceRequest {
@@ -1444,14 +1604,16 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(500),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: useful,
+                tree_lp_axis_sub_ticks: 0,
             },
             &heur_pol.ledger,
             &heur_pol.submip,
         );
-        let expected_floor = wu(super::LNS_WITH_INC_FLOOR_WU) >> super::MAX_LNS_BACKOFF_SHIFT;
+        let expected_floor = useful >> super::MAX_LNS_BACKOFF_SHIFT;
         assert_eq!(
             allowance, expected_floor,
-            "LNS allowance must back off smoothly and stay floored at lns_floor >> MAX_LNS_BACKOFF_SHIFT"
+            "LNS allowance must back off smoothly and stay floored at one useful call >> MAX_LNS_BACKOFF_SHIFT until due"
         );
     }
 
@@ -1627,6 +1789,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(500),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: 0,
+                tree_lp_axis_sub_ticks: 0,
             },
             &heur_pol.ledger,
             &heur_pol.submip,
@@ -1646,10 +1810,7 @@ mod tests {
         let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
         let base_cooldown = super::base_tree_cooldown_sub_ticks(rins_slot, true);
 
-        assert_eq!(
-            super::min_tree_lns_budget_sub_ticks(&submip),
-            wu(super::LNS_WITH_INC_FLOOR_WU)
-        );
+        let useful = wu(32_768);
 
         // Misses of all sizes (1_024, 8_192, 10_240 WU) back off smoothly up to 8x.
         ledger.record(heur::LedgerDelta::new(
@@ -1701,11 +1862,13 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(500),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: useful,
+                tree_lp_axis_sub_ticks: 0,
             },
             &cfg,
             &submip,
         );
-        assert!(shifted_allowance >= wu(super::LNS_WITH_INC_FLOOR_WU) >> 3);
+        assert!(shifted_allowance >= useful >> 3);
 
         // Reset misses to 0 to compare shifted vs unshifted allowance cleanly.
         if let Some(entry) = slots.get_mut(rins_slot.index()) {
@@ -1723,6 +1886,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(500),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: useful,
+                tree_lp_axis_sub_ticks: 0,
             },
             &cfg,
             &submip,
@@ -1768,6 +1933,8 @@ mod tests {
             integer_density_per_mille: policy::PerMille::const_clamped(500),
             dual_stagnated: heur::DualStagnationState::Nominal,
             lns_class: heur::LnsClass::Lns,
+            lns_useful_sub_ticks: wu(131_072),
+            tree_lp_axis_sub_ticks: 0,
         };
         let allowance_unstarved = ledger.stage_allowance(req_with_inc, &heur_pol);
         assert!(
@@ -1776,13 +1943,13 @@ mod tests {
             allowance_unstarved.sub_ticks()
         );
 
-        // Once Tree-stage work itself exhausts global_cap, lns_floor (32,768 WU with incumbent,
-        // 131,072 WU without incumbent) must still survive the first_call_min_surplus clamp.
+        // Once Tree-stage work itself exhausts global_cap, one useful call must still survive the
+        // first_call_min_surplus clamp, with or without an incumbent.
         ledger.record_tree_work(wu(1_000_000));
         let allowance_at_tree_cap_inc = ledger.stage_allowance(req_with_inc, &heur_pol);
         assert!(
-            allowance_at_tree_cap_inc.sub_ticks() >= wu(32_768),
-            "with-incumbent lns_floor must survive remaining_global == 0 (got {})",
+            allowance_at_tree_cap_inc.sub_ticks() >= wu(131_072),
+            "with-incumbent useful call must survive remaining_global == 0 (got {})",
             allowance_at_tree_cap_inc.sub_ticks()
         );
 
@@ -1793,7 +1960,7 @@ mod tests {
         let allowance_at_tree_cap_no_inc = ledger.stage_allowance(req_no_inc, &heur_pol);
         assert!(
             allowance_at_tree_cap_no_inc.sub_ticks() >= wu(131_072),
-            "no-incumbent lns_floor must survive remaining_global == 0 (got {})",
+            "no-incumbent useful call must survive remaining_global == 0 (got {})",
             allowance_at_tree_cap_no_inc.sub_ticks()
         );
     }
@@ -1802,7 +1969,7 @@ mod tests {
     fn tree_lns_nominal_gap_after_first_miss_waits_for_lp_and_meets_min_budget() {
         let wu = milp_core::clock::DetClock::work_units_to_sub_ticks;
         let heur_pol = policy::HeurPolicy::default();
-        let min_lns = super::min_tree_lns_budget_sub_ticks(&heur_pol.submip);
+        let min_lns = wu(32_768);
         let mut ledger = heur::HeuristicLedger::new();
         let rins_slot = super::RuleFamily::Rins.slot();
 
@@ -1824,7 +1991,7 @@ mod tests {
         ));
 
         // Once lp_since_last accrues to 65,536 WU (total LP = 75,536 WU), slot becomes due AND
-        // Nominal-gap allowance meets min_tree_lns_budget_sub_ticks without lockout.
+        // Nominal-gap allowance meets one useful call without lockout.
         let due_lp = wu(10_000) + wu(65_536);
         assert!(ledger.is_tree_slot_due(rins_slot, due_lp, true, &heur_pol.ledger));
         let allowance = ledger.stage_allowance(
@@ -1838,12 +2005,14 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(500),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: min_lns,
+                tree_lp_axis_sub_ticks: due_lp,
             },
             &heur_pol,
         );
         assert!(
             allowance.sub_ticks() >= min_lns,
-            "due Tree LNS under GapStatus::Nominal after 1st miss must meet min_tree_lns_budget_sub_ticks ({min_lns}), got {}",
+            "due Tree LNS under GapStatus::Nominal after 1st miss must meet one useful call ({min_lns}), got {}",
             allowance.sub_ticks()
         );
     }

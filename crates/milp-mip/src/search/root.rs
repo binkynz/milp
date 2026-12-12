@@ -3335,7 +3335,8 @@ mod tests {
 
     const ZERO_LNS_PRIOR: crate::heur::ledger::LnsCostPrior = crate::heur::ledger::LnsCostPrior {
         setup_sub_ticks: 0,
-        root_lp_sub_ticks: 0,
+        lp_sub_ticks: 0,
+        dive_sub_ticks: 0,
     };
 
     #[test]

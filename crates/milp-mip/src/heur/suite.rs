@@ -132,23 +132,9 @@ fn cap_submip_policy(mut base: policy::HeurPolicy, cap_sub_ticks: u64) -> policy
     base
 }
 
-fn compute_root_lns_cap_sub_ticks(
-    rule: ledger::RuleFamily,
-    root_lp_sub: u64,
-    nnz_u64: u64,
-) -> Option<u64> {
-    if rule.lns_class() != heur::LnsClass::Lns {
-        return None;
-    }
-    if root_lp_sub > 0 {
-        let nnz_lns_floor = clock::DetClock::work_units_to_sub_ticks(
-            nnz_u64.saturating_mul(2).clamp(4_096, 32_768),
-        );
-        Some(root_lp_sub.saturating_mul(2).max(nnz_lns_floor))
-    } else {
-        let nnz_sub = nnz_u64.saturating_mul(8_192).max(524_288);
-        Some(nnz_sub.saturating_mul(2))
-    }
+/// Root LNS call cap: twice the root LP, never below one useful call; none before a root LP.
+fn root_lns_cap_sub_ticks(root_lp_sub: u64, useful_sub: u64) -> Option<u64> {
+    (root_lp_sub > 0).then(|| root_lp_sub.saturating_mul(2).max(useful_sub))
 }
 
 /// Per-rule [`heur::PrimalHeuristic`] adapter dispatching any [`ledger::RuleFamily`].
@@ -1069,6 +1055,16 @@ impl HeurSuite {
             .map_or(root_lp_sub, |h| root_lp_sub.max(h));
         let lns_prior =
             ledger::LnsCostPrior::for_model(&clock.weights(), req.model, eff_root_lp_sub);
+        let lns_prior = if req.stage == heur::ExecutionStage::Tree {
+            ledger::LnsCostPrior::for_tree(
+                lns_prior.setup_sub_ticks,
+                req.model.total_nnz(),
+                req.metrics,
+            )
+        } else {
+            lns_prior
+        };
+        let node_lp_sub = req.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
         if req.stage == heur::ExecutionStage::Root {
             self.rank_root_lns_rules(&mut rules, lns_prior);
         }
@@ -1136,20 +1132,29 @@ impl HeurSuite {
             let has_incumbent = has_local_inc
                 || (req.stage == heur::ExecutionStage::Tree
                     && req.gap != heur::GapStatus::NoIncumbent);
+            let is_lns_rule = rule.lns_class() == heur::LnsClass::Lns;
+            let lns_useful = if is_lns_rule {
+                self.ledger.lns_useful_cost_sub_ticks(rule, lns_prior)
+            } else {
+                0
+            };
             let raw_allowance = self.ledger.stage_allowance(
                 heur::AllowanceRequest {
                     slot: rule.slot(),
                     stage: req.stage,
                     gap: req.gap,
                     total_node_work_sub_ticks: req.metrics.search_phase_sub_ticks(),
-                    cumulative_lp_work_sub_ticks: req
-                        .metrics
-                        .phase_sub_ticks(metrics::Phase::RootLp)
-                        .saturating_add(req.metrics.phase_sub_ticks(metrics::Phase::NodeLp)),
+                    cumulative_lp_work_sub_ticks: root_lp_sub.saturating_add(node_lp_sub),
                     tree_nodes_explored: req.tree_nodes_explored,
                     integer_density_per_mille: int_density,
                     dual_stagnated: req.dual_stagnated,
                     lns_class: rule.lns_class(),
+                    lns_useful_sub_ticks: lns_useful,
+                    tree_lp_axis_sub_ticks: ledger::tree_lp_axis_sub_ticks(
+                        is_lns_rule,
+                        node_lp_sub,
+                        root_lp_sub,
+                    ),
                 },
                 &self.heur_policy,
             );
@@ -1165,22 +1170,17 @@ impl HeurSuite {
             } else {
                 None
             };
-            // Scale root LNS sub-MIP calls continuously from RootLp and problem NNZ.
-            let root_lns_cap = if req.stage == heur::ExecutionStage::Root {
-                compute_root_lns_cap_sub_ticks(rule, eff_root_lp_sub, nnz_u64)
+            // Scale root LNS sub-MIP calls continuously from RootLp and one useful call.
+            let root_lns_cap = if req.stage == heur::ExecutionStage::Root && is_lns_rule {
+                root_lns_cap_sub_ticks(eff_root_lp_sub, lns_useful)
             } else {
                 None
             };
-            let min_tree_lns_sub = ledger::min_tree_lns_budget_sub_ticks(&self.heur_policy.submip);
+            // One useful call within the per-call cap; the tree scheduler admitted it on this.
+            let tree_lns_need = ledger::capped_lns_useful(lns_useful, &self.heur_policy.submip);
             let rem_stage_budget = req
                 .stage_budget_sub_ticks
                 .map(|cap| cap.saturating_sub(search_spent));
-            if req.stage == heur::ExecutionStage::Tree
-                && rule.lns_class() == heur::LnsClass::Lns
-                && rem_stage_budget.is_some_and(|rem| rem < min_tree_lns_sub)
-            {
-                continue;
-            }
             let allowance = if let Some(rem_stage) = rem_stage_budget {
                 if rem_stage == 0 {
                     break;
@@ -1208,12 +1208,10 @@ impl HeurSuite {
                     && rule.lns_class() == heur::LnsClass::Lns
                     && raw_allowance.sub_ticks() > 0
                 {
-                    let lns_elastic = bounded_elastic.max(min_tree_lns_sub).min(rem_stage);
-
                     raw_allowance
                         .sub_ticks()
-                        .max(min_tree_lns_sub)
-                        .min(lns_elastic)
+                        .max(tree_lns_need)
+                        .min(bounded_elastic.max(tree_lns_need).min(rem_stage))
                 } else if req.stage == heur::ExecutionStage::Tree
                     && rule.lns_class() == heur::LnsClass::Standard
                 {
@@ -1223,14 +1221,11 @@ impl HeurSuite {
                     raw_allowance.sub_ticks().min(bounded_elastic)
                 };
                 // A root sub-MIP gets at least one useful call or passes its share on.
-                let effective = if req.stage == heur::ExecutionStage::Root
-                    && rule.lns_class() == heur::LnsClass::Lns
-                {
-                    let useful = self.ledger.lns_useful_cost_sub_ticks(rule, lns_prior);
-                    if useful > rem_stage {
+                let effective = if req.stage == heur::ExecutionStage::Root && is_lns_rule {
+                    if lns_useful > rem_stage {
                         continue;
                     }
-                    effective.max(useful)
+                    effective.max(lns_useful)
                 } else {
                     effective
                 };
@@ -1241,7 +1236,7 @@ impl HeurSuite {
                 && rule.lns_class() == heur::LnsClass::Lns
                 && raw_allowance.sub_ticks() > 0
             {
-                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().max(min_tree_lns_sub))
+                policy::DetBudget::from_sub_ticks(raw_allowance.sub_ticks().max(tree_lns_need))
             } else {
                 raw_allowance
             };
@@ -2446,6 +2441,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::const_clamped(667),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: 0,
+                tree_lp_axis_sub_ticks: 0,
             },
             &suite.heur_policy,
         );
@@ -2602,23 +2599,21 @@ mod tests {
     }
 
     #[test]
-    fn root_lns_budget_scales_continuously_with_root_lp_and_nnz() {
+    fn root_lns_budget_scales_continuously_with_root_lp_and_useful_call() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
 
-        // Tight RootLp caps single SubMip calls proportionally for Rins and Rens alike.
-        let rins_cap = super::compute_root_lns_cap_sub_ticks(
-            heur::ledger::RuleFamily::Rins,
-            wu(12_000),
-            10_000,
-        );
-        assert_eq!(rins_cap, Some(wu(24_000)));
-
-        let rens_cap = super::compute_root_lns_cap_sub_ticks(
-            heur::ledger::RuleFamily::Rens,
-            wu(100_000),
-            100_000,
-        );
-        assert_eq!(rens_cap, Some(wu(200_000)));
+        // Twice the root LP, raised to one useful call; no cap before a root LP.
+        let mut prev = 0;
+        for root_lp in [1_u64, 1_000, 12_000, 100_000, 4_000_000] {
+            for useful in [1_u64, 5_000, 50_000, 9_000_000] {
+                let cap = super::root_lns_cap_sub_ticks(wu(root_lp), wu(useful));
+                assert_eq!(cap, Some(wu((2 * root_lp).max(useful))));
+            }
+            let cap = super::root_lns_cap_sub_ticks(wu(root_lp), 0).unwrap_or(0);
+            assert!(cap > prev);
+            prev = cap;
+        }
+        assert_eq!(super::root_lns_cap_sub_ticks(0, wu(5_000)), None);
 
         let mut base_pol = policy::HeurPolicy::default();
         base_pol.submip.submip_work_cap = policy::DetBudget::from_ticks(4_096);
@@ -2767,7 +2762,7 @@ mod tests {
     }
 
     #[test]
-    fn suite_records_honest_lns_slot_under_8k_wu_and_skips_tree_lns_under_32k_wu() {
+    fn suite_records_honest_lns_slots_and_runs_scheduled_tree_lns_without_floor() {
         let mut b = problem::builder::Builder::new();
         let x0 = b.add_binary().expect("x0");
         let x1 = b.add_binary().expect("x1");
@@ -2811,7 +2806,7 @@ mod tests {
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
 
-        // Tree LNS under 32_768 WU (24_576 WU) is skipped without calling Rins.
+        // The tree scheduler priced the call, so a small scheduled tree LNS runs: no fixed floor.
         let _ = suite
             .run_stage(
                 super::SuiteStageRequest {
@@ -2823,15 +2818,15 @@ mod tests {
                     dual_stagnated: heur::DualStagnationState::Nominal,
                     tree_nodes_explored: 16,
                     metrics: &m,
-                    stage_budget_sub_ticks: Some(wu(24_576)),
+                    stage_budget_sub_ticks: Some(wu(2_048)),
                     cancel: None,
                     selected_rules: Some(&[heur::ledger::RuleFamily::Rins]),
                     active_slot: 0,
                 },
                 &mut clk,
             )
-            .expect("tree skip ok");
-        assert_eq!(suite.ledger.slot(rins_slot).calls, 0);
+            .expect("tree run ok");
+        assert_eq!(suite.ledger.slot(rins_slot).calls, 1);
 
         // Root LNS miss spending < 8_192 WU records honestly on RuleFamily::Rins.slot().
         let _ = suite
@@ -2853,10 +2848,10 @@ mod tests {
                 &mut clk,
             )
             .expect("root miss ok");
-        assert_eq!(suite.ledger.slot(rins_slot).calls, 1);
-        assert_eq!(suite.ledger.slot(rins_slot).consecutive_misses, 1);
+        assert_eq!(suite.ledger.slot(rins_slot).calls, 2);
+        assert_eq!(suite.ledger.slot(rins_slot).consecutive_misses, 2);
 
-        // Tree LNS at >= 32_768 WU is NOT skipped and records on RuleFamily::Rins.slot().
+        // A larger tree LNS also records on RuleFamily::Rins.slot().
         let _ = suite
             .run_stage(
                 super::SuiteStageRequest {
@@ -2876,7 +2871,7 @@ mod tests {
                 &mut clk,
             )
             .expect("tree run ok");
-        assert_eq!(suite.ledger.slot(rins_slot).calls, 2);
+        assert_eq!(suite.ledger.slot(rins_slot).calls, 3);
     }
 
     #[test]
@@ -2920,7 +2915,7 @@ mod tests {
         );
 
         // Simulate 1st miss at checkpoint 16,384 WU.
-        let min_lns = heur::ledger::min_tree_lns_budget_sub_ticks(&suite.heur_policy.submip);
+        let min_lns = wu(32_768);
         suite.ledger.record(heur::LedgerDelta::new(
             rins_slot,
             min_lns,
@@ -2952,6 +2947,8 @@ mod tests {
                 integer_density_per_mille: km.integer_density_per_mille(),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: min_lns,
+                tree_lp_axis_sub_ticks: wu(81_920),
             },
             &suite.heur_policy,
         );

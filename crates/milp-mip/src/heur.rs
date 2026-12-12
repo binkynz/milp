@@ -249,6 +249,10 @@ pub struct AllowanceRequest {
     pub dual_stagnated: DualStagnationState,
     /// Whether the candidate rule belongs to the LNS sub-MIP class.
     pub lns_class: LnsClass,
+    /// Work one useful call of an LNS rule needs (`0` for Standard rules).
+    pub lns_useful_sub_ticks: u64,
+    /// LP work on the tree checkpoint axis (see the slot's `tree_lp_checkpoint_sub_ticks`).
+    pub tree_lp_axis_sub_ticks: u64,
 }
 
 /// Cumulative deterministic ROI counters tracked per slot in [`HeuristicLedger`].
@@ -719,6 +723,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::default(),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class: heur::LnsClass::Standard,
+                lns_useful_sub_ticks: 0,
+                tree_lp_axis_sub_ticks: 0,
             },
             &heur_pol,
         );
@@ -735,6 +741,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::default(),
                 dual_stagnated: heur::DualStagnationState::Stagnated,
                 lns_class: heur::LnsClass::Standard,
+                lns_useful_sub_ticks: 0,
+                tree_lp_axis_sub_ticks: 0,
             },
             &heur_pol,
         );
@@ -751,6 +759,8 @@ mod tests {
                 integer_density_per_mille: policy::PerMille::default(),
                 dual_stagnated: heur::DualStagnationState::Stagnated,
                 lns_class: heur::LnsClass::Lns,
+                lns_useful_sub_ticks: 0,
+                tree_lp_axis_sub_ticks: 0,
             },
             &heur_pol,
         );

@@ -1029,6 +1029,8 @@ fn run_deferred_root_pass(
     let sw = slot.heur_suite.last_stage_work();
     // The one-shot pass is deferred root work, so the tree pools never pay for it.
     record_tree_heur_metrics(slot, metrics::Phase::RootHeuristics, spent, sw);
+    out.ledger
+        .absorb_cost_samples(&ledger_before, &slot.heur_suite.ledger);
     out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
 
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
@@ -1108,18 +1110,20 @@ fn dispatch_worker_tree_heur(
     let Some(heur_slot) = assignment.tree_heur else {
         return Ok(empty_out);
     };
-    let min_tree_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&view.mip_policy.heur.submip);
-    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
-        && assignment
-            .tree_heur_cap_sub_ticks
-            .is_some_and(|cap| cap < min_tree_lns_sub)
+    let lns_need = tree_lns_need(view, heur_slot);
+    if assignment
+        .tree_heur_cap_sub_ticks
+        .is_some_and(|cap| cap < lns_need)
     {
         return Ok(empty_out);
     }
 
-    let Some(tree_budget) =
-        compute_tree_heur_budget(view, heur_slot, assignment.tree_heur_cap_sub_ticks)
-    else {
+    let Some(tree_budget) = compute_tree_heur_budget(
+        view,
+        heur_slot,
+        lns_need,
+        assignment.tree_heur_cap_sub_ticks,
+    ) else {
         return Ok(empty_out);
     };
     if ledger::rule_for_slot(heur_slot) == Some(ledger::RuleFamily::Rens) {
@@ -1127,6 +1131,24 @@ fn dispatch_worker_tree_heur(
     }
 
     run_tree_heur_pass(slot, view, heur_slot, node_ctx, tree_budget, cancel)
+}
+
+/// One useful tree call of the LNS rule in `heur_slot`; `0` for Standard slots.
+fn tree_lns_need(view: &EpochSharedView, heur_slot: policy::HeuristicSlot) -> u64 {
+    ledger::rule_for_slot(heur_slot)
+        .filter(|r| r.lns_class() == heur::LnsClass::Lns)
+        .map_or(0, |rule| {
+            epoch::tree_lns_need_sub_ticks(
+                rule,
+                epoch::TreeRuleCosts::for_model(
+                    &view.ctx.problems.kernel_model,
+                    view.mip_policy.execution.family_weights(),
+                ),
+                &view.metrics,
+                &view.heur_ledger,
+                &view.mip_policy.heur.submip,
+            )
+        })
 }
 
 fn run_tree_heur_pass(
@@ -1141,12 +1163,6 @@ fn run_tree_heur_pass(
         ledger: heur::HeuristicLedger::new(),
         candidates: Vec::new(),
     };
-    let min_tree_lns_sub = epoch::min_tree_lns_budget_sub_ticks(&view.mip_policy.heur.submip);
-    if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns
-        && budget_sub_ticks < min_tree_lns_sub
-    {
-        return Ok(out);
-    }
     let (relaxed, dual_bound_f64) = resolve_tree_heur_relaxation(view, slot, &node_ctx);
     let gap = classify_real_gap_status(
         view.incumbent_bound.as_ref(),
@@ -1182,6 +1198,7 @@ fn run_tree_heur_pass(
         LiveLpAccess::ReuseWorkerLp => Some(&mut slot.state.relaxation.lp),
         LiveLpAccess::Detached => None,
     };
+    let ledger_before = slot.heur_suite.ledger;
     let cands = slot.heur_suite.run_rules_with_live_lp(
         req,
         dive::DiveHints::new()
@@ -1192,6 +1209,8 @@ fn run_tree_heur_pass(
         h_frame.clock_mut(),
     )?;
     let _ = h_frame.finish();
+    out.ledger
+        .absorb_cost_samples(&ledger_before, &slot.heur_suite.ledger);
     let spent = slot
         .state
         .runtime
@@ -1223,23 +1242,22 @@ fn run_tree_heur_pass(
 fn compute_tree_heur_budget(
     view: &EpochSharedView,
     heur_slot: policy::HeuristicSlot,
+    lns_need_sub_ticks: u64,
     phase_rem_cap_sub_ticks: Option<u64>,
 ) -> Option<u64> {
     let node_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
     if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
-        let nnz = u64::try_from(view.ctx.problems.kernel_model.total_nnz().max(1)).unwrap_or(1);
+        // A quarter of the LP reference (half again without an incumbent), never below one
+        // useful call.
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let warmup_floor =
-            clock::DetClock::work_units_to_sub_ticks(nnz.saturating_mul(32).clamp(4_096, 65_536))
-                .min(lns_cap);
-        let base_lns = (lp_ref / 4).max(warmup_floor).min(lns_cap);
-        let raw = if view.incumbent_bound.is_none() {
-            (base_lns.saturating_mul(3) / 2).min(lns_cap)
+        let share = if view.incumbent_bound.is_none() {
+            (lp_ref / 4).saturating_mul(3) / 2
         } else {
-            base_lns
+            lp_ref / 4
         };
+        let raw = share.max(lns_need_sub_ticks).min(lns_cap);
         return Some(phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1)));
     }
 
@@ -1887,19 +1905,18 @@ mod tests {
             vipr_snapshot: None,
         };
 
+        // Without samples, a cold solve or a node mean, one useful call is setup plus two root LPs.
+        let rins = super::ledger::RuleFamily::Rins.slot();
+        let need = super::tree_lns_need(&view, rins);
+        assert!(need >= wu(800_000) && need < wu(801_000), "{need}");
         let rins_budget =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None)
-                .expect("funded tree budget");
-        assert!(
-            rins_budget >= wu(4_096) && rins_budget <= wu(16_384),
-            "tiny model early tree LNS must get nnz-scaled warmup floor, not 524k ({rins_budget})"
+            super::compute_tree_heur_budget(&view, rins, need, None).expect("funded tree budget");
+        assert_eq!(
+            rins_budget, need,
+            "a low node-LP share is raised to one useful call"
         );
-        let clamped_budget = super::compute_tree_heur_budget(
-            &view,
-            super::ledger::RuleFamily::Rins.slot(),
-            Some(wu(2_048)),
-        )
-        .expect("funded tree budget");
+        let clamped_budget = super::compute_tree_heur_budget(&view, rins, need, Some(wu(2_048)))
+            .expect("funded tree budget");
         assert_eq!(
             clamped_budget,
             wu(2_048),
@@ -1908,6 +1925,7 @@ mod tests {
         let round_budget = super::compute_tree_heur_budget(
             &view,
             super::ledger::RuleFamily::Rounding.slot(),
+            0,
             None,
         )
         .expect("funded tree budget");
@@ -1930,6 +1948,7 @@ mod tests {
         let dive_budget = super::compute_tree_heur_budget(
             &high_view,
             super::ledger::RuleFamily::Dive(super::ledger::DiveArm::Fractional).slot(),
+            0,
             None,
         )
         .expect("funded tree budget");
@@ -1941,6 +1960,7 @@ mod tests {
         let pump_budget = super::compute_tree_heur_budget(
             &high_view,
             super::ledger::RuleFamily::FeasibilityPump.slot(),
+            0,
             None,
         )
         .expect("funded tree budget");
@@ -1948,6 +1968,7 @@ mod tests {
         let lp_free_budget = super::compute_tree_heur_budget(
             &high_view,
             super::ledger::RuleFamily::Rounding.slot(),
+            0,
             None,
         )
         .expect("funded tree budget");
@@ -1961,11 +1982,11 @@ mod tests {
         let (dive_floor, _) = super::standard_rule_bounds(&high_view, dive_slot);
         assert!(dive_floor > wu(10_000).saturating_mul(4));
         assert_eq!(
-            super::compute_tree_heur_budget(&high_view, dive_slot, Some(dive_floor - 1)),
+            super::compute_tree_heur_budget(&high_view, dive_slot, 0, Some(dive_floor - 1)),
             None
         );
         assert_eq!(
-            super::compute_tree_heur_budget(&high_view, dive_slot, Some(dive_floor)),
+            super::compute_tree_heur_budget(&high_view, dive_slot, 0, Some(dive_floor)),
             Some(dive_floor)
         );
     }
@@ -2335,12 +2356,13 @@ mod tests {
 
         // 12M lp_ref / 4 * 3/2 = 4.5M WU, clamped at 2,048 ticks (2,097,152 WU) or phase rem cap.
         let unclipped =
-            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), None)
+            super::compute_tree_heur_budget(&view, super::ledger::RuleFamily::Rins.slot(), 0, None)
                 .expect("funded tree budget");
         assert_eq!(unclipped, policy::DetBudget::from_ticks(2_048).sub_ticks());
         let bounded = super::compute_tree_heur_budget(
             &view,
             super::ledger::RuleFamily::Rins.slot(),
+            0,
             Some(wu(1_500_000)),
         )
         .expect("funded tree budget");

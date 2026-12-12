@@ -10,26 +10,22 @@ use crate::kernel::{metrics, model, propagation};
 use crate::policy;
 use crate::search;
 
-/// Returns the unified minimum deterministic work threshold (in sub-ticks) required before
-/// launching an LNS sub-MIP pass in tree search or Stage 4.
-#[must_use]
-pub(crate) const fn min_tree_lns_budget_sub_ticks(submip: &policy::SubMipPolicy) -> u64 {
-    heur::ledger::min_tree_lns_budget_sub_ticks(submip)
-}
+pub(crate) use heur::ledger::tree_lp_axis_sub_ticks;
 
-/// Returns the deterministic LP-work axis (in sub-ticks) used identically for both tree slot
-/// readiness checks and post-execution checkpoint recording.
+/// Work (sub-ticks) of one useful tree call of the LNS `rule`, within the per-call cap: the
+/// ledger's measured entry and dive, priced before samples by [`heur::ledger::LnsCostPrior::for_tree`].
 #[must_use]
-pub(crate) const fn tree_lp_axis_sub_ticks(
-    is_lns: bool,
-    node_lp_sub: u64,
-    root_lp_sub: u64,
+pub(crate) fn tree_lns_need_sub_ticks(
+    rule: heur::ledger::RuleFamily,
+    costs: TreeRuleCosts,
+    search_metrics: &metrics::Metrics,
+    ledger: &heur::HeuristicLedger,
+    submip: &policy::SubMipPolicy,
 ) -> u64 {
-    if is_lns {
-        node_lp_sub.saturating_add(root_lp_sub / 2)
-    } else {
-        node_lp_sub
-    }
+    let prior =
+        heur::ledger::LnsCostPrior::for_tree(costs.lns_setup_sub_ticks, costs.nnz, search_metrics);
+
+    heur::ledger::capped_lns_useful(ledger.lns_useful_cost_sub_ticks(rule, prior), submip)
 }
 
 /// Model-size prices (in sub-ticks) of one tree heuristic call's fixed setup and step.
@@ -41,6 +37,10 @@ pub(crate) struct TreeRuleCosts {
     pass_sub_ticks: u64,
     /// Percent of an LP-backed frame left to search after the completion reserve.
     search_share_percent: u64,
+    /// Sub-MIP setup (sub-model build, LP session, propagator and trail; Scan work).
+    lns_setup_sub_ticks: u64,
+    /// Model nonzeros, to scale the measured cold root LP to the model.
+    nnz: usize,
 }
 
 impl TreeRuleCosts {
@@ -62,6 +62,9 @@ impl TreeRuleCosts {
                 propagation::Propagation::sweep_ops_for(km),
             ),
             search_share_percent,
+            lns_setup_sub_ticks: heur::ledger::LnsCostPrior::for_model(&weights, km, 0)
+                .setup_sub_ticks,
+            nnz: km.total_nnz(),
         }
     }
 
@@ -570,6 +573,11 @@ fn select_due_tree_slot(
         {
             continue;
         }
+        let lns_need = if lns_class == heur::LnsClass::Lns {
+            tree_lns_need_sub_ticks(rule, input.rule_costs, metrics, ledger, &heur_pol.submip)
+        } else {
+            0
+        };
         let allowance = ledger.stage_allowance(
             heur::AllowanceRequest {
                 slot,
@@ -581,14 +589,15 @@ fn select_due_tree_slot(
                 integer_density_per_mille: policy::PerMille::default(),
                 dual_stagnated: heur::DualStagnationState::Nominal,
                 lns_class,
+                lns_useful_sub_ticks: lns_need,
+                tree_lp_axis_sub_ticks: due_lp_sub,
             },
             heur_pol,
         );
         match lns_class {
             heur::LnsClass::Lns => {
                 let remaining_cap = max_lns_heur.saturating_sub(tree_sub_mip_sub);
-                let min_cap_required = min_tree_lns_budget_sub_ticks(&heur_pol.submip);
-                if allowance.sub_ticks() >= min_cap_required && remaining_cap >= min_cap_required {
+                if allowance.sub_ticks() >= lns_need && remaining_cap >= lns_need {
                     lns_pick = Some((offset, slot, remaining_cap));
                 }
             }
@@ -1351,6 +1360,16 @@ mod tests {
         );
 
         let rens_slot = h_ledger::RuleFamily::Rens.slot();
+        // A root-stage sample prices one useful call well inside the tree LNS pool.
+        ledger.record_submip_reach(
+            rens_slot,
+            wu(64_000),
+            heur::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: wu(32_000),
+                to_first_leaf_sub_ticks: Some(wu(32_000)),
+                expired: false,
+            },
+        );
         // Without a fresh tree relaxation snapshot, tree Rens is skipped to avoid duplicating Stage 4.
         let plan_stale = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
@@ -1545,6 +1564,110 @@ mod tests {
         assert_eq!(h_ledger::slot_lns_class(w0_heur), heur::LnsClass::Standard);
     }
 
+    /// Tree LNS admission follows one measured useful call with no fixed floor: across sub-MIP
+    /// costs from far below to far above the old floor and node LP scales, the planner admits an
+    /// LNS slot exactly when the LNS pool covers the cheapest due rule's call, and grants at least it.
+    #[test]
+    fn tree_lns_admission_tracks_measured_useful_call_across_a_ladder() {
+        let mip_policy = policy::MipPolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::from(200_i128),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            Vec::new(),
+        );
+        let lb = number::Rational::from(100_i128);
+        let lns_rules = [
+            h_ledger::RuleFamily::Rins,
+            h_ledger::RuleFamily::Crossover,
+            h_ledger::RuleFamily::Dins,
+            h_ledger::RuleFamily::LocalBranching,
+            h_ledger::RuleFamily::Proximity,
+        ];
+        let mut admitted = [false; 2];
+        for call_wu in [500_u64, 4_000, 32_768, 250_000, 2_000_000] {
+            for node_lp_wu in [10_000_u64, 100_000, 4_000_000] {
+                let mut ledger = heur::HeuristicLedger::new();
+                ledger.mark_deferred_root_fired();
+                for rule in lns_rules {
+                    ledger.record_submip_reach(
+                        rule.slot(),
+                        wu(call_wu),
+                        heur::submip::SubMipReach::RootSolved {
+                            after_root_sub_ticks: wu(call_wu / 2),
+                            to_first_leaf_sub_ticks: Some(wu(call_wu / 2)),
+                            expired: false,
+                        },
+                    );
+                }
+                let mut m = metrics::Metrics::new();
+                m.record_phase(metrics::Phase::RootLp, wu(node_lp_wu));
+                m.record_phase(metrics::Phase::NodeLp, wu(node_lp_wu));
+                let need = lns_rules
+                    .iter()
+                    .map(|&r| {
+                        super::tree_lns_need_sub_ticks(
+                            r,
+                            super::TreeRuleCosts::default(),
+                            &m,
+                            &ledger,
+                            &mip_policy.heur.submip,
+                        )
+                    })
+                    .min()
+                    .unwrap_or(0);
+                assert_eq!(need, wu(call_wu));
+                let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+                frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+                let mut paused = Vec::new();
+                let input = super::EpochPlanInput {
+                    epoch_index: 2,
+                    num_workers: 1,
+                    frontier: &mut frontier,
+                    paused_tasks: &mut paused,
+                    best_incumbent: Some(&inc),
+                    best_dual_bound: Some(&lb),
+                    search_metrics: &m,
+                    heur_ledger: &ledger,
+                    root_sub_mip_sub_ticks: 0,
+                    has_fresh_tree_frac_snapshot: true,
+                    mip_policy: &mip_policy,
+                    rule_costs: super::TreeRuleCosts::default(),
+                };
+                let lns = super::select_due_tree_slot(&input, Some(heur::LnsClass::Lns));
+                // Wide gap: the pool is 15% of the LP reference plus its seed.
+                let lp_ref = wu(node_lp_wu) + wu(node_lp_wu) / 2;
+                let pool = lp_ref * 15 / 100 + wu(131_072);
+                match lns {
+                    Some((_, cap)) => {
+                        assert!(
+                            pool >= need,
+                            "admitted beyond the pool ({call_wu}, {node_lp_wu})"
+                        );
+                        assert!(cap >= need);
+                        admitted[0] = true;
+                    }
+                    None => {
+                        assert!(
+                            pool < need,
+                            "starved an affordable call ({call_wu}, {node_lp_wu})"
+                        );
+                        admitted[1] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            admitted,
+            [true, true],
+            "the ladder covers both sides of the rule"
+        );
+    }
+
     #[test]
     fn tree_lns_nominal_gap_respects_min_floor_before_and_after_first_miss() {
         let mip_policy = policy::MipPolicy::default();
@@ -1555,7 +1678,16 @@ mod tests {
         ledger.mark_deferred_root_fired();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let min_lns = super::min_tree_lns_budget_sub_ticks(&mip_policy.heur.submip);
+        let rins = h_ledger::RuleFamily::Rins;
+        let need = |m: &metrics::Metrics, l: &heur::HeuristicLedger| {
+            super::tree_lns_need_sub_ticks(
+                rins,
+                super::TreeRuleCosts::default(),
+                m,
+                l,
+                &mip_policy.heur.submip,
+            )
+        };
 
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
@@ -1571,9 +1703,21 @@ mod tests {
             Vec::new(),
         );
         let lb = number::Rational::from(100_i128);
-        let rins_slot = h_ledger::RuleFamily::Rins.slot();
+        let rins_slot = rins.slot();
+        // Root-stage samples seed the tree's useful-call cost.
+        ledger.record_submip_reach(
+            rins_slot,
+            wu(48_000),
+            heur::submip::SubMipReach::RootSolved {
+                after_root_sub_ticks: wu(16_000),
+                to_first_leaf_sub_ticks: Some(wu(16_000)),
+                expired: false,
+            },
+        );
+        let min_lns = need(&m, &ledger);
+        assert_eq!(min_lns, wu(48_000));
 
-        // Initial Nominal-gap attempt must select Rins with at least min_lns budget.
+        // Initial Nominal-gap attempt must select Rins with at least one useful call.
         let plan_initial = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
             num_workers: 1,
@@ -1612,6 +1756,12 @@ mod tests {
             integer_density_per_mille: policy::PerMille::default(),
             dual_stagnated: heur::DualStagnationState::Nominal,
             lns_class: heur::LnsClass::Lns,
+            lns_useful_sub_ticks: need(&m, &ledger),
+            tree_lp_axis_sub_ticks: super::tree_lp_axis_sub_ticks(
+                true,
+                m.phase_sub_ticks(metrics::Phase::NodeLp),
+                m.phase_sub_ticks(metrics::Phase::RootLp),
+            ),
         };
         let rins_allowance = ledger.stage_allowance(rins_req, &mip_policy.heur);
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
@@ -1634,11 +1784,11 @@ mod tests {
             .first()
             .expect("w0_after")
             .tree_heur;
-        if rins_allowance.sub_ticks() < min_lns {
+        if rins_allowance.sub_ticks() < need(&m, &ledger) {
             assert_ne!(
                 picked_after,
                 Some(rins_slot),
-                "epoch planner must never schedule a Nominal LNS slot below min_tree_lns"
+                "epoch planner must never schedule a Nominal LNS slot below one useful call"
             );
         } else {
             assert_eq!(picked_after, Some(rins_slot));
