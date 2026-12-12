@@ -380,10 +380,10 @@ def check_import_groups(
 
 
 def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
-    """Return `(crate_dirs, include_benches, include_fuzz)` from `Cargo.toml`."""
+    """Return `(crate_dirs, include_microbench, include_fuzz)` from `Cargo.toml`."""
     manifest = tomllib.loads((WORKSPACE_ROOT / "Cargo.toml").read_text())
     ws = manifest.get("workspace", {})
-    members = ws.get("members", ["crates/*", "benches"])
+    members = ws.get("members", ["crates/*", "microbench"])
     excludes = ws.get("exclude", ["fuzz"])
 
     excluded: set[pathlib.Path] = set()
@@ -404,10 +404,10 @@ def active_workspace_paths() -> tuple[list[pathlib.Path], bool, bool]:
         for p in included
         if (p.parent == crates_root or p == bench_dir) and (p / "Cargo.toml").is_file()
     )
-    include_benches = (WORKSPACE_ROOT / "benches").resolve() in included
+    include_microbench = (WORKSPACE_ROOT / "microbench").resolve() in included
     fuzz_resolved = (WORKSPACE_ROOT / "fuzz").resolve()
     include_fuzz = fuzz_resolved in included and fuzz_resolved not in excluded
-    return crate_dirs, include_benches, include_fuzz
+    return crate_dirs, include_microbench, include_fuzz
 
 
 def build_workspace_trees() -> tuple[
@@ -420,11 +420,11 @@ def build_workspace_trees() -> tuple[
     reexports: dict[str, dict[tuple[str, ...], tuple[str, list[str]]]] = {}
     wildcards: dict[str, list[tuple[tuple[str, ...], str]]] = {}
 
-    crate_dirs, include_benches, include_fuzz = active_workspace_paths()
+    crate_dirs, include_microbench, include_fuzz = active_workspace_paths()
     all_roots: list[tuple[str, pathlib.Path]] = [(p.name, p) for p in crate_dirs]
-    benches_dir = WORKSPACE_ROOT / "benches"
-    if include_benches and benches_dir.is_dir():
-        all_roots.append(("milp-benches", benches_dir))
+    microbench_dir = WORKSPACE_ROOT / "microbench"
+    if include_microbench and microbench_dir.is_dir():
+        all_roots.append(("milp-microbench", microbench_dir))
     fuzz_dir = WORKSPACE_ROOT / "fuzz"
     if include_fuzz and (fuzz_dir / "fuzz_targets").is_dir():
         all_roots.append(("milp-fuzz", fuzz_dir))
@@ -536,7 +536,7 @@ def main() -> int:
     trees, reexports, wildcards = build_workspace_trees()
 
     files_to_check: list[tuple[str, list[str], pathlib.Path]] = []
-    crate_dirs, include_benches, include_fuzz = active_workspace_paths()
+    crate_dirs, include_microbench, include_fuzz = active_workspace_paths()
     for crate_dir in crate_dirs:
         src_dir = crate_dir / "src"
         if src_dir.is_dir():
@@ -549,10 +549,10 @@ def main() -> int:
                     tkey, mod_path = test_target_for_file(crate_dir, rs_file)
                     files_to_check.append((tkey, mod_path, rs_file))
 
-    benches_dir = WORKSPACE_ROOT / "benches"
-    if include_benches and benches_dir.is_dir():
-        for rs_file in sorted(benches_dir.glob("*.rs")):
-            files_to_check.append((f"milp-benches::{rs_file.stem}", [], rs_file))
+    microbench_dir = WORKSPACE_ROOT / "microbench"
+    if include_microbench and microbench_dir.is_dir():
+        for rs_file in sorted(microbench_dir.glob("*.rs")):
+            files_to_check.append((f"milp-microbench::{rs_file.stem}", [], rs_file))
 
     fuzz_targets_dir = WORKSPACE_ROOT / "fuzz" / "fuzz_targets"
     if include_fuzz and fuzz_targets_dir.is_dir():

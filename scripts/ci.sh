@@ -161,7 +161,7 @@ test "$(cargo tree -p milp-exact -e normal --locked | wc -l)" -eq 1
 ! cargo tree --workspace --locked | grep -Eq '\b(milp-lp|milp-presolve|milp-cuts|milp-testkit|milp-search)\b'
 ! cargo tree \
   -p milp-exact -p milp-core -p milp-simplex -p milp-format -p milp-mip -p milp \
-  -e normal --locked | grep -Eq '\b(milp-cli|milp-bench|milp-benches)\b'
+  -e normal --locked | grep -Eq '\b(milp-cli|milp-bench|milp-microbench)\b'
 
 step "Published crate tarball hygiene"
 for crate in "${PUBLISHED_CRATES[@]}"; do

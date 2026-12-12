@@ -14,7 +14,7 @@ All 6 published workspace crates release together at a single workspace version 
 5. `milp-mip`
 6. `milp`
 
-`milp-cli`, `milp-bench` (`bench/`), and `milp-benches` (`benches/`) have `publish = false` and are
+`milp-cli`, `milp-bench` (`bench/`), and `milp-microbench` (`microbench/`) have `publish = false` and are
 never published to crates.io.
 
 ## 1. Pre-Release Checklist

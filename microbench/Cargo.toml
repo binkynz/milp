@@ -1,5 +1,5 @@
 [package]
-name = "milp-benches"
+name = "milp-microbench"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -17,10 +17,10 @@ Published crates (6):
                     └──▶ milp (facade over `milp-exact`, `milp-core`, `milp-simplex`, `milp-mip`; optional `mps`, `vipr`, `num-rational-interop`)
 
 Unpublished workspace packages (`publish = false`):
-  milp-cli (`crates/milp-cli`) ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-exact/bigint, milp-format/vipr, clap, serde_json
-  milp-bench (`bench/`)        ──▶ milp (`mps`, `num-rational-interop`), milp-core/bigint, milp-exact/bigint, milp-format/vipr, clap, flate2, serde*
-  milp-benches (`benches/`)    ──▶ Criterion microbenchmarks over exact math, simplex kernels, and cut separation
-  fuzz/ (excluded workspace)   ──▶ 8 structure-aware `libFuzzer` targets (`mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`, `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`)
+  milp-cli (`crates/milp-cli`)    ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-exact/bigint, milp-format/vipr, clap, serde_json
+  milp-bench (`bench/`)           ──▶ milp (`mps`, `num-rational-interop`), milp-core/bigint, milp-exact/bigint, milp-format/vipr, clap, flate2, serde*
+  milp-microbench (`microbench/`) ──▶ Criterion microbenchmarks over exact math, simplex kernels, and cut separation
+  fuzz/ (excluded workspace)      ──▶ 8 structure-aware `libFuzzer` targets (`mps_parse`, `lp_exact`, `milp_exact`, `cut_validity`, `vipr_verify`, `presolve_replay`, `parallel_determinism`, `anytime_contract`)
 ```
 
 Published crates share one workspace version with exact `=` internal pins and release in dependency
@@ -137,7 +137,7 @@ Local and CI checks run in tiers via `scripts/ci.sh`:
   `multilevel` OR (`22`), and Tier-1 `canary` (`~25`) with exact rational checking, 12-phase
   `--phases-out` telemetry, and paired regression gates.
 - Continuous fuzzing & microbenchmarks: eight `libFuzzer` targets (`fuzz/`) and Criterion kernels
-  (`benches/exact_math.rs`, `benches/simplex_kernels.rs`, `benches/cut_separation.rs`).
+  (`microbench/exact_math.rs`, `microbench/simplex_kernels.rs`, `microbench/cut_separation.rs`).
 - Lockstep publishing: all six published crates share the workspace version and publish in
   dependency order (`milp-exact` → `milp-core` → `milp-simplex` → `milp-format` → `milp-mip` →
   `milp`).

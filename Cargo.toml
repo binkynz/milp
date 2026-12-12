@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-format", "crates/milp-mip", "crates/milp", "crates/milp-cli", "bench", "benches"]
+members = ["crates/milp-exact", "crates/milp-core", "crates/milp-simplex", "crates/milp-format", "crates/milp-mip", "crates/milp", "crates/milp-cli", "bench", "microbench"]
 exclude = ["fuzz"]
 resolver = "3"
 

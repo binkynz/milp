@@ -17,6 +17,7 @@ crates/
   milp/          Clean public facade, integration tests, and exact oracles
   milp-cli/      Thin `milp` binary (`solve`, `check`, `verify`)
 bench/           Standalone benchmark runner, suite manifests, multilevel generator, and diff gates
+microbench/      Criterion microbenchmarks over exact math, simplex kernels, and cut separation
 specs/           TLC-verified TLA+ specifications (`ClockStackPrefix`, `PoolExecutionLifecycle`,
                  `EpochCoordinator`, `LexHoldAndValidity`, `ViprTreeStitching`)
 fuzz/            Structure-aware `libFuzzer` targets and committed corpus seeds
