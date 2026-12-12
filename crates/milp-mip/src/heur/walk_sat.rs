@@ -57,7 +57,7 @@ pub struct WalkSatConfig {
     pub noise_per_mille: u32,
     /// Sweeps (one step per movable column) without progress that end one walk pass.
     pub idle_sweeps: u64,
-    /// Number of consecutive non-improving moves triggering breakout weights.
+    /// Plateau allowance: a pass also idles `2 * breakout_patience` steps past its sweeps.
     pub breakout_patience: usize,
     /// Maximum coupled two-opt equality moves examined per stall step.
     pub max_eq_two_opt_pairs: usize,
@@ -97,7 +97,7 @@ impl Default for WalkSatConfig {
 
 /// Sweep-relative stopping rule of one walk pass: the pass ends after `idle_sweeps` sweeps
 /// (plus one plateau's escape schedule, `2 * breakout_patience` steps) without a new pass-best
-/// violated count or a 10% drop of the weighted penalty. Hub restarts wait a quarter of that.
+/// violated count or a 10% drop of the weighted penalty.
 /// Stagnation criteria in sweeps follow Hoos and Stützle (2004), *Stochastic Local Search:
 /// Foundations and Applications*, Morgan Kaufmann; Luteberget and Sartor (2023), *Feasibility
 /// Jump: an LP-free Lagrangian MIP heuristic*, Mathematical Programming Computation
@@ -105,7 +105,6 @@ impl Default for WalkSatConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IdleRule {
     idle_steps: u64,
-    restart_interval_steps: u64,
 }
 
 impl IdleRule {
@@ -117,20 +116,20 @@ impl IdleRule {
             .saturating_mul(cfg.idle_sweeps.max(1))
             .saturating_add(escape_horizon);
 
-        Self {
-            idle_steps,
-            restart_interval_steps: (idle_steps / 4).max(1),
-        }
+        Self { idle_steps }
     }
 
-    /// Idle in steps, or in work since progress (completions included) priced at the mean
-    /// walk step cost, so failed completions use up the allowance too.
-    fn is_idle(self, step: u64, steps_since: u64, work_since: u64, walk_work: u64) -> bool {
+    /// Idle once the steps since progress, plus the completion work since progress counted
+    /// as steps at the mean walk step cost, reach the allowance: failed completions use it up
+    /// too, while expensive escape steps still count as single steps.
+    fn is_idle(self, step: u64, steps_since: u64, completion_since: u64, walk_work: u64) -> bool {
         if steps_since >= self.idle_steps {
             return true;
         }
         walk_work > 0
-            && u128::from(work_since).saturating_mul(u128::from(step))
+            && u128::from(steps_since)
+                .saturating_mul(u128::from(walk_work))
+                .saturating_add(u128::from(completion_since).saturating_mul(u128::from(step)))
                 >= u128::from(self.idle_steps).saturating_mul(u128::from(walk_work))
     }
 }
@@ -825,7 +824,6 @@ struct WalkSatState<'a> {
     scores: JumpScores,
     eq_zeros: Option<EqZeroTable>,
     guard: &'a GuardGraph,
-    hub_fail_penalties: Vec<u64>,
     hub_cover: HubCover,
     visited: StampSet,
 }
@@ -914,6 +912,18 @@ impl<'a> WalkSatState<'a> {
             self.scores.set_score(col, None, 0);
             return false;
         }
+        self.apply_value_move(col, cur_val, new_val, frame)
+    }
+
+    /// Moves `col` from `cur_val` to `new_val`, updating row activities and every neighbour's
+    /// jump score incrementally, then relands `col` and its indicator/cardinality neighbours.
+    fn apply_value_move(
+        &mut self,
+        col: usize,
+        cur_val: i64,
+        new_val: i64,
+        frame: &mut clock::ClockFrame<'_>,
+    ) -> bool {
         let exact_shift = i128::from(new_val) - i128::from(cur_val);
         let Some(col_id) = self.km.columns().get(col).map(|s| s.id) else {
             return false;
@@ -1234,141 +1244,8 @@ impl<'a> WalkSatState<'a> {
         frame.record(clock::CounterFamily::Polish, ops.div_ceil(16).max(1));
     }
 
-    fn reset_to_seed(
-        &mut self,
-        seed_vals: &[i64],
-        boosted_rows: &[usize],
-        cancel: Option<&clock::CancelToken>,
-        frame: &mut clock::ClockFrame<'_>,
-    ) {
-        let ncols = self.km.num_cols();
-        // Seed comparison, dirty-table allocation, and the final dirty sweep: three dense passes.
-        charge_dense_scan(frame, ncols.saturating_mul(3));
-        let mut dirty = vec![false; ncols];
-        let mut changed_cols = Vec::new();
-        for (col, &target) in seed_vals.iter().enumerate() {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            let cur = self.vals.get(col).copied().unwrap_or(0);
-            if cur == target {
-                continue;
-            }
-            if let Some(slot) = self.vals.get_mut(col) {
-                *slot = target;
-            }
-            self.inc
-                .update_column(self.km, col, cur, target, &self.vals, frame);
-            changed_cols.push(col);
-            if let Some(d) = dirty.get_mut(col) {
-                *d = true;
-            }
-        }
-        for col in changed_cols {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            if let Some(spec) = self.km.columns().get(col) {
-                for entry in self.km.col_linear_entries(spec.id) {
-                    if frame.is_expired() {
-                        break;
-                    }
-                    let r = entry.row_slot;
-                    let terms = self.km.linear_terms(r);
-                    let mut chunk = 0_u64;
-                    for t in terms {
-                        chunk = chunk.saturating_add(1);
-                        if let Some(d) = dirty.get_mut(t.column.slot()) {
-                            *d = true;
-                        }
-                        if chunk >= 1_024 {
-                            frame.record(clock::CounterFamily::Scan, 128);
-                            chunk = 0;
-                            if frame.is_expired() {
-                                break;
-                            }
-                        }
-                    }
-                    if chunk > 0 {
-                        frame.record(clock::CounterFamily::Scan, chunk.div_ceil(8).max(1));
-                    }
-                }
-                for &ind_slot in self.km.literal_indicator_slots(spec.id) {
-                    for t in self.km.indicator_terms(ind_slot) {
-                        if let Some(d) = dirty.get_mut(t.column.slot()) {
-                            *d = true;
-                        }
-                    }
-                }
-                for entry in self.km.col_indicator_payload_entries(spec.id) {
-                    let ind_slot = entry.row_slot;
-                    if let Some(ind) = self.km.indicators().get(ind_slot)
-                        && let Some(d) = dirty.get_mut(ind.literal.slot())
-                    {
-                        *d = true;
-                    }
-                    for t in self.km.indicator_terms(ind_slot) {
-                        if let Some(d) = dirty.get_mut(t.column.slot()) {
-                            *d = true;
-                        }
-                    }
-                }
-                for &card_slot in self.km.col_cardinality_slots(spec.id) {
-                    for cid in self.km.cardinality_columns(card_slot) {
-                        if let Some(d) = dirty.get_mut(cid.slot()) {
-                            *d = true;
-                        }
-                    }
-                }
-            }
-        }
-        for &r in boosted_rows {
-            if frame.is_expired() {
-                break;
-            }
-            let terms = self.km.linear_terms(r);
-            let mut chunk = 0_u64;
-            for t in terms {
-                chunk = chunk.saturating_add(1);
-                if let Some(d) = dirty.get_mut(t.column.slot()) {
-                    *d = true;
-                }
-                if chunk >= 1_024 {
-                    frame.record(clock::CounterFamily::Scan, 128);
-                    chunk = 0;
-                    if frame.is_expired() {
-                        break;
-                    }
-                }
-            }
-            if chunk > 0 {
-                frame.record(clock::CounterFamily::Scan, chunk.div_ceil(8).max(1));
-            }
-        }
-        if let Some(ref mut cut) = self.cutoff {
-            cut.act = evaluate_i64_obj_charged(self.obj_coeffs, &self.vals, frame);
-        }
-        let mut work = 0_u64;
-        for (col, &is_dirty) in dirty.iter().enumerate() {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
-            }
-            if is_dirty && self.scores.is_movable(col) {
-                work = work.saturating_add(self.reland_col(col));
-                if work >= 64 {
-                    frame.record(clock::CounterFamily::Polish, work);
-                    work = 0;
-                }
-            }
-        }
-        if work > 0 {
-            frame.record(clock::CounterFamily::Polish, work);
-        }
-    }
-
     fn try_implied_guard_escape(
         &mut self,
-        allow_zero_gain: bool,
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
@@ -1518,15 +1395,9 @@ impl<'a> WalkSatState<'a> {
                     u64::try_from(edges.len().div_ceil(16).max(1)).unwrap_or(1),
                 );
                 for edge in edges {
-                    let raw_cov = self.hub_cover.get(edge.partner);
-                    let fail_pen = self
-                        .hub_fail_penalties
-                        .get(edge.partner)
-                        .copied()
-                        .unwrap_or(0);
-                    let eff_cov = raw_cov / fail_pen.saturating_add(1);
-                    if eff_cov > best_cov {
-                        best_cov = eff_cov;
+                    let cov = self.hub_cover.get(edge.partner);
+                    if cov > best_cov {
+                        best_cov = cov;
                     }
                 }
             }
@@ -1544,14 +1415,13 @@ impl<'a> WalkSatState<'a> {
 
         let mut best: Option<(i128, u64, u64, usize, i64, usize, i64)> = None;
 
-        for &(c_a, col_cov, _, _) in &best_cov_for_col {
+        for &(c_a, _, _, _) in &best_cov_for_col {
             if escape_frame.is_expired() {
                 break;
             }
-            if let Some((bs, bc_cov, ..)) = best
-                && bs > 0
-                && col_cov < bc_cov
-            {
+            // First improvement: the best pair of the first column (in cover order) that has
+            // one is taken, so a call costs what it takes to find an improving pair.
+            if best.is_some() {
                 break;
             }
             let Some(cbox_a) = self.boxes.get(c_a) else {
@@ -1655,8 +1525,7 @@ impl<'a> WalkSatState<'a> {
                             saving.saturating_add(w.saturating_mul(now_v.saturating_sub(aft_v)));
                     }
 
-                    let accept = saving > 0 || (allow_zero_gain && saving == 0);
-                    if accept {
+                    if saving > 0 {
                         escape_frame.record(clock::CounterFamily::Polish, 1);
                         let b_cov = self.hub_cover.get(c_b);
                         let prio = self
@@ -1700,35 +1569,13 @@ impl<'a> WalkSatState<'a> {
             frame.record(clock::CounterFamily::Polish, 1);
             return false;
         };
+        // Both halves keep every neighbour's jump score current, like a single jump.
         let old_a = self.vals.get(c_a).copied().unwrap_or(0);
+        let moved_a = self.apply_value_move(c_a, old_a, new_a, frame);
         let old_b = self.vals.get(c_b).copied().unwrap_or(0);
-        if let Some(sa) = self.vals.get_mut(c_a) {
-            *sa = new_a;
-        }
-        self.inc
-            .update_column(self.km, c_a, old_a, new_a, &self.vals, frame);
-        if let Some(sb) = self.vals.get_mut(c_b) {
-            *sb = new_b;
-        }
-        self.inc
-            .update_column(self.km, c_b, old_b, new_b, &self.vals, frame);
-        if let Some(ref mut cut) = self.cutoff {
-            let oc_a = self.obj_coeffs.get(c_a).copied().unwrap_or(0);
-            let oc_b = self.obj_coeffs.get(c_b).copied().unwrap_or(0);
-            cut.act = cut
-                .act
-                .saturating_add(
-                    i128::from(oc_a).saturating_mul(i128::from(new_a) - i128::from(old_a)),
-                )
-                .saturating_add(
-                    i128::from(oc_b).saturating_mul(i128::from(new_b) - i128::from(old_b)),
-                );
-        }
-        let w_a = self.reland_after_move(c_a, frame);
-        let w_b = self.reland_after_move(c_b, frame);
-        frame.record(clock::CounterFamily::Polish, w_a.saturating_add(w_b).max(1));
+        let moved_b = self.apply_value_move(c_b, old_b, new_b, frame);
 
-        true
+        moved_a || moved_b
     }
 
     fn escape_broken_row(
@@ -1852,8 +1699,7 @@ impl<'a> WalkSatState<'a> {
             }
         }
 
-        let mut best: Option<(i128, u64, usize)> = None;
-        let mut best_ties = 0_u64;
+        let mut best: Option<(i128, usize)> = None;
         let mut rel_work = 0_u64;
         for c in row_cols {
             if frame.is_expired() {
@@ -1866,8 +1712,9 @@ impl<'a> WalkSatState<'a> {
             }
             if self.scores.landings.get(c).copied().flatten().is_some() {
                 let s = self.scores.scores.get(c).copied().unwrap_or(0);
-                let prio = self.guard.prio.get(c).copied().unwrap_or(0);
-                update_best_jump_candidate(&mut best, &mut best_ties, (s, prio, c), rng);
+                if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
+                    best = Some((s, c));
+                }
             }
         }
         if rel_work > 0 {
@@ -1875,9 +1722,35 @@ impl<'a> WalkSatState<'a> {
         }
 
         match best {
-            Some((_, _, chosen)) => self.apply_jump_move(chosen, frame),
+            Some((_, chosen)) => self.apply_jump_move(chosen, frame),
             None => false,
         }
+    }
+
+    /// Best of up to [`JUMP_SAMPLE_SIZE`] uniform draws from the positive-score pool (all of
+    /// it when smaller), ties to the lower column index, as in feasibility jump.
+    fn sample_good_column(&self, rng: &mut clock::DeterministicRng) -> Option<usize> {
+        let pool = &self.scores.good_cols;
+        let mut best: Option<(i128, usize)> = None;
+        let mut consider = |c: usize| {
+            let s = self.scores.scores.get(c).copied().unwrap_or(0);
+            if best.is_none_or(|(bs, bc)| s > bs || (s == bs && c < bc)) {
+                best = Some((s, c));
+            }
+        };
+        if pool.len() <= JUMP_SAMPLE_SIZE {
+            pool.iter().copied().for_each(&mut consider);
+        } else {
+            let len = u64::try_from(pool.len()).unwrap_or(u64::MAX);
+            for _ in 0..JUMP_SAMPLE_SIZE {
+                let pick = usize::try_from(rng.next_bounded(len)).unwrap_or(0);
+                if let Some(&c) = pool.get(pick) {
+                    consider(c);
+                }
+            }
+        }
+
+        best.map(|(_, c)| c)
     }
 
     fn try_two_opt_escape(&mut self, max_pairs: usize, frame: &mut clock::ClockFrame<'_>) -> bool {
@@ -2150,36 +2023,6 @@ impl<'a> WalkSatState<'a> {
         let _ = p_frame.finish();
     }
 
-    fn restart_with_hub_penalty(
-        &mut self,
-        seed_vals: &[i64],
-        cancel: Option<&clock::CancelToken>,
-        frame: &mut clock::ClockFrame<'_>,
-    ) {
-        charge_dense_scan(
-            frame,
-            self.guard
-                .is_hub
-                .len()
-                .saturating_add(self.inc.violated_linear_rows().len()),
-        );
-        for (h, &hub) in self.guard.is_hub.iter().enumerate() {
-            if hub
-                && self.vals.get(h).copied() != seed_vals.get(h).copied()
-                && let Some(pen) = self.hub_fail_penalties.get_mut(h)
-            {
-                *pen = pen.saturating_add(1);
-            }
-        }
-        let boosted: Vec<usize> = self.inc.violated_linear_rows().to_vec();
-        for &r in &boosted {
-            if let Some(w) = self.lin_weights.get_mut(r) {
-                *w = (*w).saturating_add(8).min(JUMP_WEIGHT_CAP);
-            }
-        }
-        self.reset_to_seed(seed_vals, &boosted, cancel, frame);
-    }
-
     fn perturb_out_of_int_assignment(
         &mut self,
         mixed_int_cols_cache: &mut Option<Vec<usize>>,
@@ -2255,21 +2098,7 @@ impl<'a> WalkSatState<'a> {
             if new_val == old_val {
                 continue;
             }
-            if let Some(slot_ref) = self.vals.get_mut(c) {
-                *slot_ref = new_val;
-            }
-            self.inc
-                .update_column(self.km, c, old_val, new_val, &self.vals, &mut pframe);
-            if let Some(ref mut cut) = self.cutoff {
-                let oc = self.obj_coeffs.get(c).copied().unwrap_or(0);
-                if oc != 0 {
-                    let shift = i128::from(new_val) - i128::from(old_val);
-                    cut.act = cut.act.saturating_add(i128::from(oc).saturating_mul(shift));
-                }
-            }
-            let w = self.reland_after_move(c, &mut pframe);
-            pframe.record(clock::CounterFamily::Polish, w.max(1));
-            moved_any = true;
+            moved_any |= self.apply_value_move(c, old_val, new_val, &mut pframe);
         }
         let _ = pframe.finish();
         if moved_any && self.total_violated() > 0 && !frame.is_expired() {
@@ -2374,33 +2203,6 @@ fn collect_mixed_int_columns(
     }
 
     out
-}
-
-fn update_best_jump_candidate(
-    best: &mut Option<(i128, u64, usize)>,
-    ties: &mut u64,
-    cand: (i128, u64, usize),
-    rng: &mut clock::DeterministicRng,
-) {
-    let (s, prio, _) = cand;
-    let replace = match *best {
-        None => {
-            *ties = 1;
-            true
-        }
-        Some((bs, bp, _)) if s > bs || (s == bs && prio > bp) => {
-            *ties = 1;
-            true
-        }
-        Some((bs, bp, _)) if s == bs && prio == bp => {
-            *ties = ties.saturating_add(1);
-            rng.next_bounded(*ties) == 0
-        }
-        Some(_) => false,
-    };
-    if replace {
-        *best = Some(cand);
-    }
 }
 
 fn gather_ind_neighbors(
@@ -2672,6 +2474,39 @@ fn collect_eq_zeros(
     EqZeroTable { entries, rows }
 }
 
+/// Walk work of one pass, split into moves and failed compound-escape searches.
+#[derive(Clone, Copy, Debug, Default)]
+struct EscapeWork {
+    /// Jumps, breakout bumps, violated-row escapes, and successful compound escapes.
+    moves: u64,
+    /// Implied-guard escape searches that found no improving pair.
+    failed_guard: u64,
+}
+
+impl EscapeWork {
+    /// A failed compound search is overhead; it may cost at most what the moves have.
+    const fn guard_affordable(self) -> bool {
+        self.failed_guard <= self.moves
+    }
+
+    const fn add_moves(&mut self, sub_ticks: u64) {
+        self.moves = self.moves.saturating_add(sub_ticks);
+    }
+
+    const fn add_failed_guard(&mut self, sub_ticks: u64) {
+        self.failed_guard = self.failed_guard.saturating_add(sub_ticks);
+    }
+}
+
+/// What a pass does after an LP completion of a zero-violation point fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedCompletion {
+    /// Perturb out of the integer assignment and keep walking.
+    Perturb,
+    /// End the pass: the next pass of the schedule models the continuous columns more exactly.
+    EndPass,
+}
+
 struct WalkPassContext<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
@@ -2683,6 +2518,7 @@ struct WalkPassContext<'a> {
     pass_cap_sub_ticks: u64,
     has_completion_reserve: bool,
     rng_salt: u64,
+    on_failed_completion: FailedCompletion,
 }
 
 #[derive(Clone, Copy)]
@@ -2736,8 +2572,9 @@ fn run_walk_sat_pass_with_completion(
         obj_coeffs: ctx.obj_coeffs,
         cutoff,
     };
-    // Seed good_cols lazily from violated rows and cutoff terms only: columns with zero
-    // incident violations cannot yield a strictly positive jump score.
+    // Every movable column needs a landing: incremental score updates skip columns without
+    // one, so a column first relanded only when its rows break would never re-enter the pool.
+    // Columns of violated rows go first, as they hold every initially positive score.
     let mut seed_visited = StampSet::new(ncols);
     seed_visited.reset();
     let mut seed_work = 0_u64;
@@ -2835,11 +2672,23 @@ fn run_walk_sat_pass_with_completion(
             );
         }
     }
+    charge_dense_scan(&mut frame, ncols);
+    for c in 0..ncols {
+        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            break;
+        }
+        seed_col(
+            c,
+            &mut scores,
+            &mut seed_visited,
+            &mut seed_work,
+            &mut frame,
+        );
+    }
     if seed_work > 0 {
         frame.record(clock::CounterFamily::Polish, seed_work);
     }
 
-    let init_seed_vals = seed_vals.clone();
     let mask = usize::from(allow_continuous);
     let mut local_guard = None;
     if memo.guards.get(mask).is_none_or(Option::is_none) {
@@ -2872,7 +2721,6 @@ fn run_walk_sat_pass_with_completion(
         scores,
         eq_zeros: None,
         guard,
-        hub_fail_penalties: vec![0_u64; ncols],
         hub_cover: HubCover::new(ncols),
         visited: StampSet::new(ncols),
     };
@@ -2884,11 +2732,11 @@ fn run_walk_sat_pass_with_completion(
         frame.clock_mut().worker(),
     );
 
-    // Dense pass-local setup: linear weight table, cutoff activity, seed copy, two stamp sets,
-    // and the hub penalty and two hub cover tables.
+    // Dense pass-local setup: linear weight table, cutoff activity, two stamp sets, and the
+    // two hub cover tables.
     charge_dense_scan(
         &mut frame,
-        km.num_linear().saturating_add(ncols.saturating_mul(6)),
+        km.num_linear().saturating_add(ncols.saturating_mul(4)),
     );
 
     let mut best_feasible: Option<Vec<i64>> = None;
@@ -2898,21 +2746,17 @@ fn run_walk_sat_pass_with_completion(
     }
 
     let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
-    // `best_viols` is restart-local; `pass_best_viols` and `reference_penalty` only decrease,
-    // so the idle rule measures real progress and every pass terminates.
-    let mut best_viols = state.total_violated();
-    let mut pass_best_viols = best_viols;
+    // `pass_best_viols` and `reference_penalty` only decrease, so the idle rule measures real
+    // progress and every pass terminates.
+    let mut pass_best_viols = state.total_violated();
     let mut reference_penalty = state.weighted_penalty(&mut frame);
     let idle = IdleRule::new(state.scores.movable_count, &ctx.cfg);
     let mut step = 0_u64;
     let mut completion_work = 0_u64;
     let mut last_progress_step = 0_u64;
     let loop_start_work = frame.elapsed_sub_ticks();
-    let mut last_progress_work = loop_start_work;
-    let mut last_viols_improve_step = 0_u64;
-    let mut last_restart_step = 0_u64;
-    let mut stall_steps = 0_usize;
-    let has_hubs = state.guard.is_hub.iter().any(|&h| h);
+    let mut last_progress_completion = 0_u64;
+    let mut escape_work = EscapeWork::default();
     let mut ended_idle = false;
 
     loop {
@@ -2924,7 +2768,7 @@ fn run_walk_sat_pass_with_completion(
         if idle.is_idle(
             step,
             step.saturating_sub(last_progress_step),
-            elapsed_now.saturating_sub(last_progress_work),
+            completion_work.saturating_sub(last_progress_completion),
             elapsed_now
                 .saturating_sub(loop_start_work)
                 .saturating_sub(completion_work),
@@ -2939,7 +2783,7 @@ fn run_walk_sat_pass_with_completion(
                 pass_best_viols = 0;
                 reference_penalty = 0;
                 last_progress_step = step;
-                last_progress_work = frame.elapsed_sub_ticks();
+                last_progress_completion = completion_work;
             }
             if let Some(comp) = in_loop_completion {
                 if matches!(ctx.cfg.mode, WalkSatMode::Feasibility) {
@@ -2994,16 +2838,15 @@ fn run_walk_sat_pass_with_completion(
                             }
                         }
                     }
-                    if !state.perturb_out_of_int_assignment(
-                        &mut mixed_int_cols_cache,
-                        &mut rng,
-                        &mut frame,
-                    ) {
+                    if ctx.on_failed_completion == FailedCompletion::EndPass
+                        || !state.perturb_out_of_int_assignment(
+                            &mut mixed_int_cols_cache,
+                            &mut rng,
+                            &mut frame,
+                        )
+                    {
                         break;
                     }
-                    best_viols = state.total_violated();
-                    stall_steps = 0;
-                    last_viols_improve_step = step;
                     continue;
                 }
             } else {
@@ -3020,118 +2863,41 @@ fn run_walk_sat_pass_with_completion(
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        if cur_viols < best_viols {
-            best_viols = cur_viols;
-            last_viols_improve_step = step;
-        }
         if cur_viols < pass_best_viols {
             pass_best_viols = cur_viols;
             last_progress_step = step;
-            last_progress_work = frame.elapsed_sub_ticks();
+            last_progress_completion = completion_work;
         } else if step.is_multiple_of(64) {
             let new_p = state.weighted_penalty(&mut frame);
             if new_p.saturating_mul(10) <= reference_penalty.saturating_mul(9) {
                 reference_penalty = new_p;
                 last_progress_step = step;
-                last_progress_work = frame.elapsed_sub_ticks();
+                last_progress_completion = completion_work;
             }
         }
-        let since_viols_improve = step.saturating_sub(last_viols_improve_step);
-        let since_restart = step.saturating_sub(last_restart_step);
-        if best_feasible.is_none()
-            && has_hubs
-            && since_viols_improve >= idle.restart_interval_steps
-            && since_restart >= idle.restart_interval_steps
-        {
-            state.restart_with_hub_penalty(&init_seed_vals, cancel, &mut frame);
-            best_viols = state.total_violated();
-            last_viols_improve_step = step;
-            stall_steps = 0;
-            last_restart_step = step;
+        let before = frame.elapsed_sub_ticks();
+        if let Some(chosen) = state.sample_good_column(&mut rng) {
+            let _ = state.apply_jump_move(chosen, &mut frame);
+            escape_work.add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
             continue;
         }
 
-        let good_len = state.scores.good_cols.len();
-        if good_len > 0 {
-            let mut best_pick: Option<(i128, u64, usize)> = None;
-            let mut best_ties = 0_u64;
-            if good_len <= JUMP_SAMPLE_SIZE {
-                for &c in &state.scores.good_cols {
-                    let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                    let prio = state.guard.prio.get(c).copied().unwrap_or(0);
-                    update_best_jump_candidate(
-                        &mut best_pick,
-                        &mut best_ties,
-                        (s, prio, c),
-                        &mut rng,
-                    );
-                }
-            } else {
-                for _ in 0..JUMP_SAMPLE_SIZE {
-                    let pick = usize::try_from(rng.next_bounded(good_len as u64)).unwrap_or(0);
-                    if let Some(&c) = state.scores.good_cols.get(pick) {
-                        let s = state.scores.scores.get(c).copied().unwrap_or(0);
-                        let prio = state.guard.prio.get(c).copied().unwrap_or(0);
-                        update_best_jump_candidate(
-                            &mut best_pick,
-                            &mut best_ties,
-                            (s, prio, c),
-                            &mut rng,
-                        );
-                    }
-                }
-            }
-
-            if let Some((_, _, chosen)) = best_pick {
-                let rel_w = state.reland_col(chosen);
-                frame.record(clock::CounterFamily::Polish, rel_w);
-                if state.scores.scores.get(chosen).copied().unwrap_or(0) > 0
-                    && state.apply_jump_move(chosen, &mut frame)
-                {
-                    stall_steps = 0;
-                }
+        // Local minimum: try an improving implied-guard pair while failed searches for one
+        // have cost no more than the moves; otherwise bump the breakout weights and move the
+        // best column of a random violated row.
+        if escape_work.guard_affordable() {
+            let moved = state.try_implied_guard_escape(&mut rng, &mut frame);
+            let spent = frame.elapsed_sub_ticks().saturating_sub(before);
+            if moved {
+                escape_work.add_moves(spent);
                 continue;
             }
+            escape_work.add_failed_guard(spent);
         }
-
-        if stall_steps.is_multiple_of(8)
-            && state.try_implied_guard_escape(false, &mut rng, &mut frame)
-        {
-            stall_steps = 0;
-            continue;
-        }
+        let before = frame.elapsed_sub_ticks();
         state.bump_violated_weights(&mut frame);
-        let moved = state.escape_broken_row(ctx.cfg.noise_per_mille, &mut rng, &mut frame);
-        if moved {
-            stall_steps = 0;
-        } else {
-            stall_steps = stall_steps.saturating_add(1);
-            let since_restart = step.saturating_sub(last_restart_step);
-            if best_feasible.is_none()
-                && stall_steps >= ctx.cfg.breakout_patience
-                && since_restart >= idle.restart_interval_steps
-                && !state.guard.edges.is_empty()
-                && has_hubs
-            {
-                state.restart_with_hub_penalty(&init_seed_vals, cancel, &mut frame);
-                best_viols = state.total_violated();
-                last_viols_improve_step = step;
-                stall_steps = 0;
-                last_restart_step = step;
-            } else if stall_steps >= ctx.cfg.breakout_patience
-                && (state.try_implied_guard_escape(true, &mut rng, &mut frame)
-                    || state.try_two_opt_escape(ctx.cfg.max_eq_two_opt_pairs, &mut frame))
-            {
-                stall_steps = 0;
-            } else if best_feasible.is_none()
-                && stall_steps >= ctx.cfg.breakout_patience.saturating_mul(2)
-                && since_restart >= idle.restart_interval_steps
-            {
-                state.reset_to_seed(&init_seed_vals, &[], cancel, &mut frame);
-                stall_steps = 0;
-                last_restart_step = step;
-            }
-        }
+        let _ = state.escape_broken_row(ctx.cfg.noise_per_mille, &mut rng, &mut frame);
+        escape_work.add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
     }
 
     if in_loop_completion.is_none() {
@@ -3496,24 +3262,42 @@ fn run_walk_sat_inner(
     let is_feas = matches!(mode, WalkSatMode::Feasibility);
     // Each pass gets the unspent search budget and ends on its idle rule; the first candidate
     // stops the schedule. Mixed feasibility runs walk (a) widened rows from the seed, (b) all
-    // rows from the zero seed, and (c) pure-integer rows, LP completion deciding the rest.
-    let schedule: &[(WalkRowMode, PassSeed, u64)] = if is_mixed_feas {
+    // rows from the zero seed, and (c) pure-integer rows, LP completion deciding the rest. A
+    // failed completion of a widened point shows the widened rows miss the joint continuous
+    // feasibility, so pass (a) then hands its budget to (b), which models it exactly.
+    let schedule: &[(WalkRowMode, PassSeed, u64, FailedCompletion)] = if is_mixed_feas {
         &[
-            (WalkRowMode::WidenedContinuous, PassSeed::Walk, 0),
+            (
+                WalkRowMode::WidenedContinuous,
+                PassSeed::Walk,
+                0,
+                FailedCompletion::EndPass,
+            ),
             (
                 WalkRowMode::UnwidenedAllColumns,
                 PassSeed::Zero,
                 0x0002_0002,
+                FailedCompletion::Perturb,
             ),
-            (WalkRowMode::PureIntegerRows, PassSeed::Walk, 0x0003_0003),
+            (
+                WalkRowMode::PureIntegerRows,
+                PassSeed::Walk,
+                0x0003_0003,
+                FailedCompletion::Perturb,
+            ),
         ]
     } else {
-        &[(WalkRowMode::WidenedContinuous, PassSeed::Walk, 0)]
+        &[(
+            WalkRowMode::WidenedContinuous,
+            PassSeed::Walk,
+            0,
+            FailedCompletion::Perturb,
+        )]
     };
 
     let mut pending_skeletons: Vec<verify::PendingSkeleton> = Vec::new();
     let mut memo = RunMemo::default();
-    for &(row_mode, pass_seed, rng_salt) in schedule {
+    for &(row_mode, pass_seed, rng_salt, on_failed_completion) in schedule {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -3544,6 +3328,7 @@ fn run_walk_sat_inner(
             pass_cap_sub_ticks,
             has_completion_reserve,
             rng_salt,
+            on_failed_completion,
         };
         match run_walk_sat_pass_with_completion(
             &ctx,
@@ -4523,16 +4308,6 @@ fn charge_scan_backlog(frame: &mut clock::ClockFrame<'_>, backlog: &mut usize) -
     frame.is_expired()
 }
 
-/// Evaluates the dense integer objective `obj_coeffs . vals` and charges the `O(ncols)` pass.
-fn evaluate_i64_obj_charged(
-    obj_coeffs: &[i64],
-    vals: &[i64],
-    frame: &mut clock::ClockFrame<'_>,
-) -> i128 {
-    charge_dense_scan(frame, obj_coeffs.len());
-    evaluate_i64_obj(obj_coeffs, vals)
-}
-
 /// Number of linear, indicator, and cardinality incidences of `col`: the exact entry count
 /// touched by one `IncrementalRows::delta_weighted_violation` or `update_column` call.
 fn column_touches(km: &model::Model, col: usize) -> u64 {
@@ -5046,6 +4821,7 @@ mod tests {
             pass_cap_sub_ticks: budget1,
             has_completion_reserve: false,
             rng_salt: 1,
+            on_failed_completion: super::FailedCompletion::Perturb,
         };
         let uw_vals = run_walk_sat_pass(&pass1_ctx, vec![0, 0, 0, 0], None, f1.clock_mut())
             .expect("UnwidenedAllColumns must find feasible coupled point from zero seed");
@@ -5254,6 +5030,7 @@ mod tests {
             pass_cap_sub_ticks: budget,
             has_completion_reserve: false,
             rng_salt: 7,
+            on_failed_completion: super::FailedCompletion::Perturb,
         };
         let comp = super::InLoopCompletion {
             lp_policy: &lp_pol,
@@ -5413,7 +5190,6 @@ mod tests {
             scores,
             eq_zeros: None,
             guard: &guard,
-            hub_fail_penalties: vec![0_u64; n],
             hub_cover: super::HubCover::new(n),
             visited: super::StampSet::new(n),
         };
@@ -5727,6 +5503,7 @@ mod tests {
                 pass_cap_sub_ticks: huge,
                 has_completion_reserve: false,
                 rng_salt: 0,
+                on_failed_completion: super::FailedCompletion::Perturb,
             };
             let before = f.elapsed_sub_ticks();
             let vals = run_walk_sat_pass(&ctx, vec![0_i64; n], None, f.clock_mut())
@@ -5879,7 +5656,6 @@ mod tests {
                 scores,
                 eq_zeros: None,
                 guard: &guard,
-                hub_fail_penalties: vec![0_u64; ncols],
                 hub_cover: super::HubCover::new(ncols),
                 visited: super::StampSet::new(ncols),
             };
@@ -6027,17 +5803,19 @@ mod tests {
                 let horizon = u64::try_from(cfg.breakout_patience * 2).unwrap_or(0);
                 let steps = u64::try_from(movable).unwrap_or(u64::MAX) * sweeps + horizon;
                 assert_eq!(rule.idle_steps, steps, "movable={movable} sweeps={sweeps}");
-                assert_eq!(rule.restart_interval_steps, (steps / 4).max(1));
                 // Step clause: idle exactly after `sweeps` sweeps without progress.
                 assert!(!rule.is_idle(steps, steps - 1, 0, 0));
                 assert!(rule.is_idle(steps, steps, 0, 0));
-                // Work clause: with a measured mean step cost `c`, work since progress worth
-                // `steps` steps (for example spent in exact completions) also ends the pass.
+                // Completion clause: at a measured mean step cost `c`, completion work worth
+                // the missing steps also ends the pass; walk steps count once however costly.
                 for &cost in &[1_u64, 13, 4_096] {
                     let step = 2 * steps;
                     let walk_work = step * cost;
                     assert!(rule.is_idle(step, 0, steps * cost, walk_work));
                     assert!(!rule.is_idle(step, 0, steps * cost - 1, walk_work));
+                    let half = steps / 2;
+                    assert!(rule.is_idle(step, half, (steps - half) * cost, walk_work));
+                    assert!(!rule.is_idle(step, steps - 1, 0, walk_work));
                 }
             }
         }
@@ -6185,6 +5963,203 @@ mod tests {
                 cand.objective >= milp_exact::number::Rational::from(4_i64),
                 "n={n}: at least one open VUB plus 3 units of flow"
             );
+        }
+    }
+
+    fn model_boxes(km: &model::Model) -> Vec<crate::kernel::trail::ColBox> {
+        km.columns()
+            .iter()
+            .map(|c| crate::kernel::trail::ColBox {
+                lower: c.lower,
+                upper: c.upper,
+                integrality: c.integrality,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn value_moves_keep_every_landed_score_exact_across_ladder() {
+        // Covering triples and packing pairs over binaries; flips applied one or two at a time
+        // (as jumps and compound escapes do) must leave each column's score equal to the
+        // weighted saving of its landing, recomputed from scratch.
+        for &n in &[3_usize, 8, 31, 90] {
+            let mut b = problem::builder::Builder::new();
+            let tag = problem::constraint::Origin::Model(problem::constraint::Tag::new(0));
+            let xs: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+            for (i, w) in xs.windows(3).enumerate() {
+                b.add_linear(
+                    w.iter().map(|&x| (x, 1_i64)),
+                    problem::scalar::LinearRange::ge(1 + i64::from(i % 2 == 0)),
+                    tag,
+                )
+                .expect("cover");
+            }
+            for w in xs.windows(2).step_by(2) {
+                b.add_linear(
+                    w.iter().map(|&x| (x, 1_i64)),
+                    problem::scalar::LinearRange::le(1_i64),
+                    tag,
+                )
+                .expect("pack");
+            }
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                xs.iter().map(|&x| (x, 0_i64)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let km = model::Model::from_problem(&b.build().expect("prob")).expect("km");
+            let ncols = km.num_cols();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(1_000_000));
+            let boxes = model_boxes(&km);
+            let obj = vec![0_i64; ncols];
+            let vals = vec![0_i64; ncols];
+            let inc = super::WalkRows::from_mode(
+                &km,
+                &vals,
+                super::WalkRowMode::WidenedContinuous,
+                &mut frame,
+            )
+            .expect("inc");
+            let mut scores = super::JumpScores::new(&km, &boxes, false, &mut frame);
+            let lin_weights: Vec<u64> = (0..km.num_linear()).map(|r| 1 + (r as u64 % 4)).collect();
+            {
+                let view = super::ScoreView {
+                    km: &km,
+                    inc: &inc,
+                    lin_weights: &lin_weights,
+                    obj_coeffs: &obj,
+                    cutoff: None,
+                };
+                for (c, cbox) in boxes.iter().enumerate() {
+                    let _ = scores.reland(&view, c, 0, cbox);
+                }
+            }
+            let guard = super::build_guard_graph_and_prios(&km, &st, &scores, &mut frame);
+            let mut state = super::WalkSatState {
+                km: &km,
+                active_slot: 0,
+                boxes: &boxes,
+                obj_coeffs: &obj,
+                vals,
+                inc,
+                lin_weights,
+                cutoff: None,
+                scores,
+                eq_zeros: None,
+                guard: &guard,
+                hub_cover: super::HubCover::new(ncols),
+                visited: super::StampSet::new(ncols),
+            };
+            let check = |state: &super::WalkSatState<'_>, step: usize| {
+                for (c, spec) in km.columns().iter().enumerate() {
+                    let Some(shift) = state.scores.landings.get(c).copied().flatten() else {
+                        continue;
+                    };
+                    let expect: i128 = km
+                        .col_linear_entries(spec.id)
+                        .iter()
+                        .map(|e| {
+                            let act = state.inc.linear_activity(e.row_slot).unwrap_or(0);
+                            let w = state.lin_weights.get(e.row_slot).copied().unwrap_or(1);
+                            let range = state.inc.linear_range(e.row_slot);
+                            super::linear_row_saving(range, w, act, e.coeff, shift)
+                        })
+                        .sum();
+                    let got = state.scores.scores.get(c).copied().unwrap_or(0);
+                    assert_eq!(got, expect, "n={n} step={step} c={c}");
+                    let pooled = state.scores.good_pos.get(c).copied().flatten().is_some();
+                    assert_eq!(pooled, got > 0, "n={n} step={step} c={c}");
+                }
+            };
+            check(&state, 0);
+            for step in 1..=(2 * n) {
+                // A single flip on odd steps, a compound pair flip on even steps.
+                let picks = [(step * 7) % n, (step * 13 + 1) % n];
+                let take = if step % 2 == 1 { 1 } else { 2 };
+                for &c in picks.iter().take(take) {
+                    let cur = state.vals.get(c).copied().unwrap_or(0);
+                    let _ = state.apply_value_move(c, cur, 1 - cur, &mut frame);
+                }
+                check(&state, step);
+            }
+            let _ = frame.finish();
+        }
+    }
+
+    #[test]
+    fn failed_completion_policy_ends_or_continues_the_pass_across_ladder() {
+        // At the zero seed every relaxed VUB row and the widened demand row hold, but no VUB
+        // is open, so the LP completion fails. `EndPass` stops there; `Perturb` walks on to an
+        // open VUB that completes.
+        for &n in &[1_usize, 2, 4, 16] {
+            let km = vub_demand_model(n);
+            let boxes = model_boxes(&km);
+            // A zero walk objective, or polishing would close the opened VUB again.
+            let obj = vec![0_i64; km.num_cols()];
+            let lp_policy = policy::LpBridgePolicy::default();
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let budget = clock::DetClock::work_units_to_sub_ticks(262_144);
+            let mut run = |policy: super::FailedCompletion| {
+                let ctx = super::WalkPassContext {
+                    km: &km,
+                    st: &st,
+                    active_slot: 0,
+                    boxes: &boxes,
+                    obj_coeffs: &obj,
+                    cfg: super::WalkSatConfig::default(),
+                    row_mode: super::WalkRowMode::WidenedContinuous,
+                    pass_cap_sub_ticks: budget,
+                    has_completion_reserve: false,
+                    rng_salt: 0,
+                    on_failed_completion: policy,
+                };
+                let completion = super::InLoopCompletion {
+                    lp_policy: &lp_policy,
+                    source: crate::heur::CandidateSource::Rounding,
+                    slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                    active_slot: 0,
+                };
+                let mut memo = super::RunMemo::default();
+                let outcome = super::run_walk_sat_pass_with_completion(
+                    &ctx,
+                    vec![0_i64; km.num_cols()],
+                    Some(completion),
+                    &mut memo,
+                    None,
+                    &mut clk,
+                );
+                (
+                    matches!(outcome, Ok(super::WalkPassOutcome::Candidate(_))),
+                    memo.tried_int_hashes.len(),
+                )
+            };
+            assert_eq!(run(super::FailedCompletion::EndPass), (false, 1), "n={n}");
+            // The memo records failed completions only: the zero seed, then the success.
+            assert_eq!(run(super::FailedCompletion::Perturb), (true, 1), "n={n}");
+        }
+    }
+
+    #[test]
+    fn failed_guard_searches_cost_at_most_the_walk_moves() {
+        for &unit in &[1_u64, 64, 1_024, 1 << 20] {
+            let mut work = super::EscapeWork::default();
+            assert!(work.guard_affordable());
+            work.add_failed_guard(unit);
+            assert!(!work.guard_affordable(), "unit={unit}");
+            work.add_moves(unit - 1);
+            assert!(!work.guard_affordable(), "unit={unit}");
+            work.add_moves(1);
+            assert!(work.guard_affordable(), "unit={unit}");
+            work.add_failed_guard(u64::MAX);
+            work.add_moves(u64::MAX);
+            assert!(work.guard_affordable(), "saturates without wrapping");
         }
     }
 }

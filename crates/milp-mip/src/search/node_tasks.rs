@@ -740,13 +740,20 @@ fn tree_comp_headroom(view: &EpochSharedView, suite_ref: &suite::HeurSuite) -> u
     }
 }
 
-fn record_tree_heur_metrics(slot: &mut WorkerSlot, spent: u64, sw: suite::StageWorkSummary) {
+/// Records heuristic work of a tree epoch slot: sub-MIP work under [`metrics::Phase::SubMip`],
+/// the rest under `heur_phase`.
+fn record_tree_heur_metrics(
+    slot: &mut WorkerSlot,
+    heur_phase: metrics::Phase,
+    spent: u64,
+    sw: suite::StageWorkSummary,
+) {
     let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent);
-    let tree_heur_ticks = spent.saturating_sub(sub_mip_ticks);
+    let heur_ticks = spent.saturating_sub(sub_mip_ticks);
     slot.state
         .pending
         .metrics
-        .add_phase_sub_ticks(metrics::Phase::TreeHeuristics, tree_heur_ticks);
+        .add_phase_sub_ticks(heur_phase, heur_ticks);
     if sub_mip_ticks > 0 {
         slot.state
             .pending
@@ -906,7 +913,8 @@ fn run_deferred_root_pass(
         .spent_sub_ticks()
         .saturating_sub(t0);
     let sw = slot.heur_suite.last_stage_work();
-    record_tree_heur_metrics(slot, spent, sw);
+    // The one-shot pass is deferred root work, so the tree pools never pay for it.
+    record_tree_heur_metrics(slot, metrics::Phase::RootHeuristics, spent, sw);
     out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
 
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
@@ -1077,7 +1085,7 @@ fn run_tree_heur_pass(
         .spent_sub_ticks()
         .saturating_sub(t0);
     let sw = slot.heur_suite.last_stage_work();
-    record_tree_heur_metrics(slot, spent, sw);
+    record_tree_heur_metrics(slot, metrics::Phase::TreeHeuristics, spent, sw);
     out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
 
     let node_lp_sub = cumulative_node_lp_sub(slot, view);

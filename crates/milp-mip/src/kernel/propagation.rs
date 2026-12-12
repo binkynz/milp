@@ -326,6 +326,8 @@ pub struct Propagation {
     synced_trail_len: usize,
     undo_log: Vec<(column::Id, trail::ColBox)>,
     linear_act: Vec<RowActivity>,
+    /// Upper bound on each linear row's largest current term spread (`None`: unbounded);
+    /// a row whose slack is at least this bound cannot tighten any term and is not scanned.
     linear_max_spreads: Vec<Option<i128>>,
     ind_act: Vec<RowActivity>,
     card_act: Vec<CardActivity>,
@@ -990,6 +992,10 @@ impl Propagation {
                     self.linear_queue.insert(entry.row_slot);
                 }
             }
+            // Tightening only shrinks spreads, so only a widening can raise the bound.
+            if let Some(ub) = self.linear_max_spreads.get_mut(entry.row_slot) {
+                *ub = max_spread_bound(*ub, term_spread(entry.coeff, new_box));
+            }
         }
 
         if enqueue {
@@ -1127,6 +1133,9 @@ impl Propagation {
         );
         let terms_len = spec.len;
         let mut added = 0_usize;
+        // The scan also measures the row's current maximum term spread, so the gate above
+        // stays exact until a fixed column or a widening makes it stale again.
+        let mut scanned_spread = Some(0_i128);
         for idx in 0..terms_len {
             let Some(&term) = self.model.linear_terms(row_slot).get(idx) else {
                 continue;
@@ -1148,6 +1157,14 @@ impl Propagation {
                     Err(()) => return StepOutcome::Conflict(Some(spec.id)),
                 }
             }
+            let after = self.boxes_cache.get(term.column.slot()).copied();
+            scanned_spread = max_spread_bound(
+                scanned_spread,
+                after.and_then(|b| term_spread(term.coeff, b)),
+            );
+        }
+        if let Some(ub) = self.linear_max_spreads.get_mut(row_slot) {
+            *ub = scanned_spread;
         }
 
         StepOutcome::Ok(added)
@@ -1571,23 +1588,24 @@ enum WatchState {
 }
 
 fn compute_row_max_spread(terms: &[model::CsrTerm], boxes: &[trail::ColBox]) -> Option<i128> {
-    let mut max_spread = 0_i128;
-    for term in terms {
-        if term.coeff == 0 {
-            continue;
-        }
+    terms.iter().try_fold(0_i128, |acc, term| {
         let cbox = boxes.get(term.column.slot())?;
-        let lo = cbox.lower.finite()?;
-        let hi = cbox.upper.finite()?;
-        let width = i128::from(hi).checked_sub(i128::from(lo))?;
-        let abs_c = i128::from(term.coeff).checked_abs()?;
-        let spread = abs_c.checked_mul(width)?;
-        if spread > max_spread {
-            max_spread = spread;
-        }
-    }
+        Some(acc.max(term_spread(term.coeff, *cbox)?))
+    })
+}
 
-    Some(max_spread)
+/// `|coeff| * (upper - lower)` of one row term, `None` when unbounded or overflowing.
+fn term_spread(coeff: i64, cbox: trail::ColBox) -> Option<i128> {
+    if coeff == 0 {
+        return Some(0);
+    }
+    let width = i128::from(cbox.upper.finite()?).checked_sub(i128::from(cbox.lower.finite()?))?;
+    i128::from(coeff).checked_abs()?.checked_mul(width)
+}
+
+/// Maximum of two spread bounds, where `None` is an unbounded spread.
+fn max_spread_bound(a: Option<i128>, b: Option<i128>) -> Option<i128> {
+    Some(a?.max(b?))
 }
 
 enum StepOutcome {
@@ -2687,5 +2705,250 @@ mod tests {
             propagation::PropagateOutcome::Consistent { applied: 0 }
         ));
         assert!(third_cost < first_cost);
+    }
+
+    /// Greatest bound-propagation fixpoint of `rows` from `tr`, recomputing every activity
+    /// from scratch on each sweep; `false` on an empty box or an infeasible row.
+    fn reference_linear_fixpoint(
+        rows: &[(Vec<(column::Id, i64)>, domain::Range)],
+        tr: &mut trail::Trail,
+    ) -> bool {
+        let ends = |tr: &trail::Trail, c: column::Id, k: i64| {
+            let b = tr.box_of(c).unwrap();
+            let (l, u) = (b.lower.finite().unwrap(), b.upper.finite().unwrap());
+            let (x, y) = (i128::from(k) * i128::from(l), i128::from(k) * i128::from(u));
+            (x.min(y), x.max(y))
+        };
+        loop {
+            let before = tr.len();
+            for (terms, range) in rows {
+                let (row_lo, row_hi) = range.bounds();
+                // Activities are recomputed from scratch after every tightening.
+                'row: loop {
+                    let (total_min, total_max) = terms
+                        .iter()
+                        .map(|&(c, k)| ends(tr, c, k))
+                        .fold((0_i128, 0_i128), |acc, e| (acc.0 + e.0, acc.1 + e.1));
+                    for &(col, a) in terms {
+                        let (own_min, own_max) = ends(tr, col, a);
+                        let a128 = i128::from(a);
+                        // a * x lies in [row_lo - rest_max, row_hi - rest_min].
+                        let lo_ax = row_lo.map(|l| i128::from(l) - (total_max - own_max));
+                        let hi_ax = row_hi.map(|u| i128::from(u) - (total_min - own_min));
+                        let ceil =
+                            |v: i128, d: i128| v.div_euclid(d) + i128::from(v.rem_euclid(d) != 0);
+                        let (lo_x, hi_x) = if a > 0 {
+                            (
+                                lo_ax.map(|v| ceil(v, a128)),
+                                hi_ax.map(|v| v.div_euclid(a128)),
+                            )
+                        } else {
+                            (
+                                hi_ax.map(|v| ceil(-v, -a128)),
+                                lo_ax.map(|v| (-v).div_euclid(-a128)),
+                            )
+                        };
+                        let b = tr.box_of(col).unwrap();
+                        let (l, u) = (b.lower.finite().unwrap(), b.upper.finite().unwrap());
+                        let lit = match (lo_x, hi_x) {
+                            (Some(v), _) if v > i128::from(l) => {
+                                trail::Literal::lower(col, i64::try_from(v).unwrap())
+                            }
+                            (_, Some(v)) if v < i128::from(u) => {
+                                trail::Literal::upper(col, i64::try_from(v).unwrap())
+                            }
+                            _ => continue,
+                        };
+                        if tr.propagate(lit, trail::TrailReason::Decision)
+                            == Ok(trail::TightenOutcome::Conflict)
+                        {
+                            return false;
+                        }
+                        continue 'row;
+                    }
+                    break;
+                }
+            }
+            if tr.len() == before {
+                return true;
+            }
+        }
+    }
+
+    #[test]
+    fn linear_propagation_matches_a_full_scan_fixpoint_on_random_walks() {
+        // Mixed-coefficient integer rows; random bound decisions with rollbacks must reach the
+        // same boxes (and the same conflicts) as a from-scratch full-scan fixpoint.
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % u64::try_from(bound.max(1)).unwrap()).unwrap()
+        };
+        let level0 = objective::LevelId::new(0);
+        let st = structure::Structure::default();
+        let mut tightened_by_rows = 0_usize;
+        for (n, nrows, max_len) in [(8_usize, 4_usize, 6_usize), (32, 12, 24), (128, 24, 128)] {
+            for _ in 0..10 {
+                let mut b = builder::Builder::new();
+                let cols: Vec<_> = (0..n)
+                    .map(|_| {
+                        let ub = [1_i64, 3, 7].get(next(3)).copied().unwrap();
+                        b.add_integer(0, ub).unwrap()
+                    })
+                    .collect();
+                let mut rows = Vec::new();
+                for k in 0..u32::try_from(nrows).unwrap() {
+                    let len = 2 + next(max_len - 1);
+                    let mut members: Vec<usize> = (0..len).map(|_| next(n)).collect();
+                    members.sort_unstable();
+                    members.dedup();
+                    let terms: Vec<(column::Id, i64)> = members
+                        .iter()
+                        .map(|&c| {
+                            let mag = 1 + i64::try_from(next(9)).unwrap();
+                            let sign = if next(4) == 0 { -1 } else { 1 };
+                            (*cols.get(c).unwrap(), sign * mag)
+                        })
+                        .collect();
+                    let span: i64 = terms.iter().map(|t| t.1.abs()).sum();
+                    let rhs = i64::try_from(next(usize::try_from(span).unwrap())).unwrap();
+                    let range = match next(4) {
+                        0 => domain::Range::AtLeast(rhs / 2),
+                        1 => domain::Range::Equal(rhs / 3),
+                        2 => domain::Range::between(-rhs / 4, rhs).unwrap(),
+                        _ => domain::Range::AtMost(rhs),
+                    };
+                    // The builder rejects rows no point in the bounds can satisfy.
+                    if b.add_linear_domain(
+                        terms.clone(),
+                        range,
+                        constraint::Origin::Model(constraint::Tag::new(k)),
+                    )
+                    .is_ok()
+                    {
+                        rows.push((terms, range));
+                    }
+                }
+                let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+                let mut clk =
+                    clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+                let mut tr = trail::Trail::from_model(&km);
+                let mut prop = propagation::Propagation::new(Arc::clone(&km));
+                let mut reference = trail::Trail::from_model(&km);
+                let root_ok = reference_linear_fixpoint(&rows, &mut reference);
+                let root = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+                assert_eq!(
+                    root_ok,
+                    matches!(root, propagation::PropagateOutcome::Consistent { .. })
+                );
+                if !root_ok {
+                    continue;
+                }
+                assert_eq!(tr.boxes(), reference.boxes(), "n = {n} root");
+                let mut decisions: Vec<(trail::TrailMark, usize, trail::Literal)> = Vec::new();
+                for _ in 0..3 * n {
+                    let free: Vec<_> = cols
+                        .iter()
+                        .filter(|&&c| tr.box_of(c).unwrap().fixed_value().is_none())
+                        .copied()
+                        .collect();
+                    if free.is_empty() || next(5) == 0 {
+                        let keep = next(decisions.len().saturating_add(1));
+                        if let Some(&(mark, prop_mark, _)) = decisions.get(keep) {
+                            tr.rollback_to(mark);
+                            prop.rollback_to(prop_mark, &tr);
+                            decisions.truncate(keep);
+                        }
+                        continue;
+                    }
+                    let col = *free.get(next(free.len())).unwrap();
+                    let cbox = tr.box_of(col).unwrap();
+                    let (lo, hi) = (cbox.lower.finite().unwrap(), cbox.upper.finite().unwrap());
+                    let cut = lo + i64::try_from(next(usize::try_from(hi - lo).unwrap())).unwrap();
+                    let lit = if next(2) == 0 {
+                        trail::Literal::upper(col, cut)
+                    } else {
+                        trail::Literal::lower(col, cut + 1)
+                    };
+                    let (mark, prop_mark) = (tr.mark(), prop.mark());
+                    let _ = tr.push_decision(lit).unwrap();
+                    let len_before = tr.len();
+                    let out = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+                    let mut reference = trail::Trail::from_model(&km);
+                    let ok = decisions.iter().map(|d| d.2).chain([lit]).all(|d| {
+                        reference.propagate(d, trail::TrailReason::Decision)
+                            != Ok(trail::TightenOutcome::Conflict)
+                    }) && reference_linear_fixpoint(&rows, &mut reference);
+                    assert_eq!(
+                        ok,
+                        matches!(out, propagation::PropagateOutcome::Consistent { .. }),
+                        "n = {n}"
+                    );
+                    if ok {
+                        assert_eq!(tr.boxes(), reference.boxes(), "n = {n}");
+                        tightened_by_rows =
+                            tightened_by_rows.saturating_add(tr.len().saturating_sub(len_before));
+                        decisions.push((mark, prop_mark, lit));
+                    } else {
+                        tr.rollback_to(mark);
+                        prop.rollback_to(prop_mark, &tr);
+                    }
+                }
+            }
+        }
+        assert!(
+            tightened_by_rows > 0,
+            "the walks must exercise row propagation"
+        );
+    }
+
+    #[test]
+    fn slack_rows_cost_constant_work_per_decision_across_row_lengths() {
+        // `sum_i i * x_i <= len / 2` over binaries: the root fixes every `x_i` with `i > len / 2`,
+        // after which fixing an open column to zero leaves the slack at least every remaining
+        // spread, so the row must not be rescanned whatever its length.
+        let mut per_decision = Vec::new();
+        for len in [16_usize, 64, 256, 1_024, 4_096] {
+            let mut b = builder::Builder::new();
+            let cols: Vec<_> = (0..len).map(|_| b.add_binary().unwrap()).collect();
+            let cap = i64::try_from(len / 2).unwrap();
+            b.add_linear_domain(
+                cols.iter()
+                    .enumerate()
+                    .map(|(i, &c)| (c, i64::try_from(i).unwrap() + 1))
+                    .collect(),
+                domain::Range::AtMost(cap),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            let km = Arc::new(model::Model::from_problem(&b.build().unwrap()).unwrap());
+            let st = structure::Structure::default();
+            let level0 = objective::LevelId::new(0);
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let mut tr = trail::Trail::from_model(&km);
+            let mut prop = propagation::Propagation::new(Arc::clone(&km));
+            let _ = prop.propagate(&mut tr, &st, level0, None, &mut clk);
+            let open: Vec<_> = cols
+                .iter()
+                .filter(|&&c| tr.box_of(c).unwrap().fixed_value().is_none())
+                .copied()
+                .collect();
+            assert_eq!(open.len(), len / 2);
+            let t0 = clk.spent_sub_ticks();
+            for &col in open.iter().rev() {
+                let _ = tr.push_decision(trail::Literal::upper(col, 0)).unwrap();
+                assert!(matches!(
+                    prop.propagate(&mut tr, &st, level0, None, &mut clk),
+                    propagation::PropagateOutcome::Consistent { applied: 0 }
+                ));
+            }
+            let spent = clk.spent_sub_ticks().saturating_sub(t0);
+            per_decision.push(spent / u64::try_from(open.len()).unwrap());
+        }
+        let (first, rest) = per_decision.split_first().unwrap();
+        assert!(rest.iter().all(|c| c <= first), "{per_decision:?}");
     }
 }

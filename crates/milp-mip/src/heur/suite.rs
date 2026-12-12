@@ -922,6 +922,33 @@ impl HeurSuite {
             .max(1)
     }
 
+    /// Budget of the pre-LP partial-fixing sub-MIP that follows a lock-fixing rule fixing at
+    /// least half of its free integers, or `None` when that sub-MIP does not run.
+    fn lock_fixing_submip_budget(
+        &self,
+        req: &SuiteStageRequest<'_>,
+        rule: ledger::RuleFamily,
+        partial: Option<&LockFixingPartialFixing>,
+        search_spent: u64,
+    ) -> Option<u64> {
+        let pf = partial?;
+        if req.stage != heur::ExecutionStage::PreLp
+            || rule != ledger::RuleFamily::LockFixing
+            || pf.free_integers == 0
+            || pf.fixed.is_empty()
+            || pf.fixed.len().saturating_mul(2) < pf.free_integers
+            || self.heur_policy.submip.enabled != policy::Switch::On
+        {
+            return None;
+        }
+        let raw = pre_lp_fixing_submip_cap_sub(req.model, &self.heur_policy.submip);
+        let avail = req
+            .stage_budget_sub_ticks
+            .map_or(raw, |cap| raw.min(cap.saturating_sub(search_spent)));
+
+        (avail >= clock::DetClock::work_units_to_sub_ticks(16_384)).then_some(avail)
+    }
+
     /// Notifies the 49-slot ledger of a global dual-bound improvement, halving
     /// standard miss backoff while uniformly skipping all LNS slots when configured.
     pub fn notify_dual_bound_improved(&mut self) {
@@ -1268,9 +1295,20 @@ impl HeurSuite {
                 // Keep one attempt in reserve for each later rule of the stage.
                 let later_rules = u64::try_from(total_rules.saturating_sub(idx).saturating_sub(1))
                     .unwrap_or(u64::MAX);
+                // The completion leaves the following fixing sub-MIP the budget it is owed.
+                let submip_owed = self.lock_fixing_submip_budget(
+                    &req,
+                    rule,
+                    run_res.lock_fixing_partial.as_ref(),
+                    search_spent,
+                );
+                let headroom = clock
+                    .frame_budget_remaining_sub_ticks()
+                    .map_or(u64::MAX, |rem| rem.saturating_sub(submip_owed.unwrap_or(0)));
                 let comp_cap = rem_comp
                     .saturating_sub(attempt_comp_cap.saturating_mul(later_rules))
-                    .max(attempt_comp_cap.min(rem_comp));
+                    .max(attempt_comp_cap.min(rem_comp))
+                    .min(headroom);
                 if comp_cap > 0 {
                     let comp_mark = HeurClockMark::start(clock);
                     let mut comp_frame = clock.push_frame_sub_ticks(comp_cap);
@@ -1342,20 +1380,14 @@ impl HeurSuite {
             {
                 self.pre_lp_seed = Some(seed);
             }
-            let fix_gate_min = clock::DetClock::work_units_to_sub_ticks(16_384);
-            let raw_fix_budget = pre_lp_fixing_submip_cap_sub(req.model, &self.heur_policy.submip);
-            let avail_fix_budget = req.stage_budget_sub_ticks.map_or(raw_fix_budget, |cap| {
-                raw_fix_budget.min(cap.saturating_sub(search_spent))
-            });
             if cand.is_none()
-                && req.stage == heur::ExecutionStage::PreLp
-                && rule == ledger::RuleFamily::LockFixing
-                && avail_fix_budget >= fix_gate_min
+                && let Some(avail_fix_budget) = self.lock_fixing_submip_budget(
+                    &req,
+                    rule,
+                    lock_partial_fixing.as_ref(),
+                    search_spent,
+                )
                 && let Some(pf) = lock_partial_fixing
-                && pf.free_integers > 0
-                && pf.fixed.len().saturating_mul(2) >= pf.free_integers
-                && !pf.fixed.is_empty()
-                && self.heur_policy.submip.enabled == policy::Switch::On
                 && !clock.is_frame_expired()
                 && !clock::CancelToken::any_cancelled(req.cancel)
             {
@@ -3057,5 +3089,63 @@ mod tests {
             super::sibling_completion_cap_sub(&km, &m, None, &lp_pol),
             node_cap
         );
+    }
+
+    #[test]
+    fn lock_fixing_submip_budget_is_reserved_only_for_its_qualifying_pre_lp_partial() {
+        // The completion before the sub-MIP must leave it the same budget it then receives.
+        let suite = super::HeurSuite::new(
+            policy::HeurPolicy::default(),
+            policy::LpBridgePolicy::default(),
+        );
+        let m = metrics::Metrics::default();
+        let gate = clock::DetClock::work_units_to_sub_ticks(16_384);
+        for n in [4_usize, 16, 64] {
+            let km = facility_model(n);
+            let ids: Vec<_> = km.columns().iter().map(|c| c.id).collect();
+            let partial = |fixed: usize| super::LockFixingPartialFixing {
+                seed: None,
+                fixed: ids.iter().take(fixed).map(|&c| (c, 0_i64)).collect(),
+                free_integers: n,
+            };
+            let raw = super::pre_lp_fixing_submip_cap_sub(&km, &suite.heur_policy.submip);
+            for (stage_budget, spent) in [(None, 0_u64), (Some(raw * 2), raw), (Some(gate), 1)] {
+                let req = |stage| super::SuiteStageRequest {
+                    stage,
+                    model: &km,
+                    relaxation: None,
+                    structure: None,
+                    gap: heur::GapStatus::NoIncumbent,
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    tree_nodes_explored: 0,
+                    metrics: &m,
+                    stage_budget_sub_ticks: stage_budget,
+                    cancel: None,
+                    selected_rules: None,
+                    active_slot: 0,
+                };
+                let half = partial(n.div_ceil(2));
+                let pre = req(heur::ExecutionStage::PreLp);
+                let lock = heur::ledger::RuleFamily::LockFixing;
+                let got = suite.lock_fixing_submip_budget(&pre, lock, Some(&half), spent);
+                let avail = stage_budget.map_or(raw, |sb| raw.min(sb.saturating_sub(spent)));
+                assert_eq!(got, (avail >= gate).then_some(avail), "n = {n}");
+                let root = req(heur::ExecutionStage::Root);
+                assert_eq!(
+                    suite.lock_fixing_submip_budget(&root, lock, Some(&half), spent),
+                    None
+                );
+                let rounding = heur::ledger::RuleFamily::Rounding;
+                assert_eq!(
+                    suite.lock_fixing_submip_budget(&pre, rounding, Some(&half), spent),
+                    None
+                );
+                let few = partial(n / 2 - 1);
+                assert_eq!(
+                    suite.lock_fixing_submip_budget(&pre, lock, Some(&few), spent),
+                    None
+                );
+            }
+        }
     }
 }

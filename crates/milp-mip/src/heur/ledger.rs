@@ -1266,6 +1266,40 @@ mod tests {
     }
 
     #[test]
+    fn tree_cooldown_backs_off_across_single_call_epoch_deltas() {
+        let cfg = policy::LedgerPolicy::default();
+        let slot = super::RuleFamily::Rounding.slot();
+        let base = super::base_tree_cooldown_sub_ticks(slot, false);
+        let max_shift = u32::from(cfg.miss_backoff_max_shift.get()).min(super::MAX_COOLDOWN_SHIFT);
+        let mut ledger = heur::HeuristicLedger::new();
+        // Each tree epoch contributes a fresh one-call delta; the merged run must keep growing.
+        for misses in 1_u32..=max_shift.saturating_add(2) {
+            let mut epoch = heur::HeuristicLedger::new();
+            epoch.record(heur::LedgerDelta::new(
+                slot,
+                1_024,
+                heur::SlotOutcome::NoSolution,
+                0,
+            ));
+            ledger.merge_barrier_delta(&epoch);
+            assert_eq!(ledger.slot(slot).consecutive_misses, misses);
+            assert_eq!(
+                ledger.tree_cooldown_sub_ticks(slot, false, &cfg),
+                base << misses.min(max_shift)
+            );
+        }
+        let mut hit = heur::HeuristicLedger::new();
+        hit.record(heur::LedgerDelta::new(
+            slot,
+            1_024,
+            heur::SlotOutcome::FoundSolution,
+            1,
+        ));
+        ledger.merge_barrier_delta(&hit);
+        assert_eq!(ledger.tree_cooldown_sub_ticks(slot, false, &cfg), base);
+    }
+
+    #[test]
     fn tree_lns_miss_records_honest_slot_and_paces_via_lp_checkpoint() {
         let mut ledger = heur::HeuristicLedger::new();
         let cfg = policy::LedgerPolicy::default();

@@ -377,13 +377,19 @@ impl HeuristicLedger {
         }
     }
 
-    /// Merges barrier worker statistics deterministically, taking `.max()` on
-    /// `consecutive_misses` to avoid artificial parallel miss inflation.
+    /// Merges a barrier delta `peer` (calls recorded since the last merge) into `self`. Misses
+    /// keep accumulating across deltas; a delta with a success restarts the run at its trailing
+    /// misses.
     pub fn merge_barrier_delta(&mut self, peer: &Self) {
         for (dst, src) in self.slots.iter_mut().zip(peer.slots.iter()) {
             dst.calls = dst.calls.saturating_add(src.calls);
             dst.successes = dst.successes.saturating_add(src.successes);
-            dst.consecutive_misses = dst.consecutive_misses.max(src.consecutive_misses);
+            dst.consecutive_misses = if src.successes > 0 {
+                src.consecutive_misses
+            } else {
+                dst.consecutive_misses
+                    .saturating_add(src.consecutive_misses)
+            };
             dst.work_spent_sub_ticks = dst
                 .work_spent_sub_ticks
                 .saturating_add(src.work_spent_sub_ticks);
@@ -601,7 +607,7 @@ mod tests {
     use crate::{heur, policy};
 
     #[test]
-    fn forty_nine_slot_ledger_accounts_globally_and_merges_misses_with_max() {
+    fn forty_nine_slot_ledger_accounts_globally_and_accumulates_misses_across_deltas() {
         let mut ledger = heur::HeuristicLedger::new();
         let slot = policy::HeuristicSlot::const_clamped(7);
 
@@ -632,8 +638,27 @@ mod tests {
 
         ledger.merge_barrier_delta(&peer);
         assert_eq!(ledger.slot(slot).calls, 3);
-        assert_eq!(ledger.slot(slot).consecutive_misses, 2);
+        assert_eq!(ledger.slot(slot).consecutive_misses, 3);
         assert_eq!(ledger.global().work_spent_sub_ticks, 2_048);
+
+        // A delta holding a success restarts the run at the misses recorded after it.
+        let mut hit = heur::HeuristicLedger::new();
+        for outcome in [
+            heur::SlotOutcome::NoSolution,
+            heur::SlotOutcome::FoundSolution,
+            heur::SlotOutcome::NoSolution,
+        ] {
+            hit.record(heur::LedgerDelta {
+                slot,
+                work_spent_sub_ticks: 64,
+                outcome,
+                improvement_ppm: 0,
+            });
+        }
+        let mut reset = ledger;
+        reset.merge_barrier_delta(&hit);
+        assert_eq!(reset.slot(slot).consecutive_misses, 1);
+        assert_eq!(reset.slot(slot).successes, 1);
 
         ledger.record(heur::LedgerDelta {
             slot,

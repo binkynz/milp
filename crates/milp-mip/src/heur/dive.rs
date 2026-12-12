@@ -548,6 +548,7 @@ fn run_dive_with_session(
         let mut backtrack_work_used = 0_u64;
         let mut search_frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
         let s_clk = search_frame.clock_mut();
+        let mut open_cols = open_integer_columns(km, &cur_trail, s_clk);
 
         for depth in 0_usize.. {
             if let Some(limit) = explicit_max_depth
@@ -575,7 +576,7 @@ fn run_dive_with_session(
                 down_pc: &down_pseudocosts,
                 has_seeded_pseudocosts,
             };
-            let mut choices = collect_branch_candidates(&score_ctx, s_clk);
+            let mut choices = collect_branch_candidates(&score_ctx, &mut open_cols, s_clk);
             if choices.is_empty() {
                 break;
             }
@@ -1209,25 +1210,61 @@ struct BranchScoreInput<'a> {
     has_seeded_pseudocosts: bool,
 }
 
+/// Integer columns still open (`lower < upper`) in `cur_trail`, in column order, for one Scan op
+/// per column. A dive only tightens its committed trail, so [`collect_branch_candidates`] compacts
+/// this list instead of rescanning every column per step.
+fn open_integer_columns(
+    km: &model::Model,
+    cur_trail: &trail::Trail,
+    clock: &mut clock::DetClock,
+) -> Vec<usize> {
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_cols().max(1)).unwrap_or(u64::MAX),
+    );
+    km.columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| {
+            spec.integrality == problem::column::Integrality::Integer
+                && is_open_in(cur_trail, spec.id)
+        })
+        .map(|(c, _)| c)
+        .collect()
+}
+
+fn is_open_in(cur_trail: &trail::Trail, col: problem::column::Id) -> bool {
+    cur_trail.box_of(col).is_some_and(|cbox| {
+        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        lo < hi
+    })
+}
+
+/// Scores the fractional columns of `open`, first dropping those the trail has since fixed, for
+/// one Scan op per open column plus one per candidate.
 fn collect_branch_candidates(
     inp: &BranchScoreInput<'_>,
+    open: &mut Vec<usize>,
     clock: &mut clock::DetClock,
 ) -> Vec<BranchChoice> {
     let mut choices = Vec::new();
-    let ncols = inp.km.num_cols();
+    let inspected = open.len();
+    let columns = inp.km.columns();
 
-    for (c, spec) in inp.km.columns().iter().enumerate() {
-        if spec.integrality != problem::column::Integrality::Integer {
+    open.retain(|&c| {
+        columns
+            .get(c)
+            .is_some_and(|spec| is_open_in(inp.cur_trail, spec.id))
+    });
+    for &c in open.iter() {
+        let Some(spec) = columns.get(c) else {
             continue;
-        }
+        };
         let x = inp.primal.get(c).copied().unwrap_or(0.0);
         let Some(cbox) = inp.cur_trail.box_of(spec.id) else {
             continue;
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
-        if lo >= hi {
-            continue;
-        }
         let nearest = verify::round_f64_in_box(cbox.lower, cbox.upper, x);
         let frac = (x - (nearest as f64)).abs();
         if frac <= 1e-6 {
@@ -1338,11 +1375,11 @@ fn collect_branch_candidates(
             alt_val,
         });
     }
-    // One op per column inspected (integrality, box and fractionality test) plus one
-    // per fractional candidate scored and pushed.
+    // One op per open column inspected (box and fractionality test) plus one per fractional
+    // candidate scored and pushed.
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(ncols.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
+        u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
     );
 
     choices
@@ -1841,6 +1878,7 @@ mod tests {
         // Without incumbent or root_point, Linesearch falls back to fractionality (not constant 1.0).
         let primal = [0.4, 0.1, 0.3];
         let obj_coeffs = [1.0, 5.0, 9.0];
+        let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
         let mut no_ray_choices = super::collect_branch_candidates(
             &super::BranchScoreInput {
                 km: &km,
@@ -1855,6 +1893,7 @@ mod tests {
                 down_pc: &down_pc,
                 has_seeded_pseudocosts: true,
             },
+            &mut open,
             &mut clk,
         );
         super::order_top_choices(&mut no_ray_choices, 1);
@@ -1877,6 +1916,7 @@ mod tests {
                 down_pc: &down_pc,
                 has_seeded_pseudocosts: true,
             },
+            &mut open,
             &mut clk,
         );
         super::order_top_choices(&mut ray_choices, 1);
@@ -2208,6 +2248,7 @@ mod tests {
         let up_pc = vec![1.0; n];
         let down_pc = vec![1.0; n];
 
+        let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
         let before_polish = clk.family_count(clock::CounterFamily::Polish);
         let before_scan = clk.family_count(clock::CounterFamily::Scan);
         let choices = super::collect_branch_candidates(
@@ -2224,6 +2265,7 @@ mod tests {
                 down_pc: &down_pc,
                 has_seeded_pseudocosts: false,
             },
+            &mut open,
             &mut clk,
         );
         assert_eq!(choices.len(), n);
@@ -2235,6 +2277,70 @@ mod tests {
             clk.family_count(clock::CounterFamily::Scan) - before_scan,
             u64::try_from(n.saturating_add(choices.len())).unwrap_or(u64::MAX)
         );
+    }
+
+    #[test]
+    fn collect_branch_candidates_charges_only_columns_still_open_across_scaling_ladder() {
+        for n in [16_usize, 64, 256] {
+            let mut b = problem::builder::Builder::new();
+            let vars: Vec<_> = (0..n).map(|_| b.add_binary().expect("bin")).collect();
+            b.add_linear(
+                vars.iter().map(|&c| (c, 1_i64)),
+                problem::scalar::LinearRange::ge(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("cov");
+            let prob = b.build().expect("prob");
+            let km = model::Model::from_problem(&prob).expect("km");
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let mut cur_trail = trail::Trail::from_model(&km);
+            let primal = vec![0.5; n];
+            let ones = vec![1.0; n];
+            let mut open = super::open_integer_columns(&km, &cur_trail, &mut clk);
+            assert_eq!(open.len(), n);
+
+            // Fix the first three quarters, as a dive committing decisions would.
+            let fixed = n / 4 * 3;
+            for spec in km.columns().iter().take(fixed) {
+                let outcome = cur_trail.push_decision(trail::Literal {
+                    column: spec.id,
+                    side: domain::Side::Upper,
+                    value: 0,
+                });
+                assert_eq!(outcome, Ok(trail::TightenOutcome::Tightened));
+            }
+            let inp = super::BranchScoreInput {
+                km: &km,
+                st: &st,
+                arm: ledger::DiveArm::Fractional,
+                cur_trail: &cur_trail,
+                primal: &primal,
+                root_point: None,
+                incumbent: None,
+                obj_coeffs: &ones,
+                up_pc: &ones,
+                down_pc: &ones,
+                has_seeded_pseudocosts: false,
+            };
+            let scan = |c: &clock::DetClock| c.family_count(clock::CounterFamily::Scan);
+
+            // The first step after the fixes still inspects the stale list once and compacts it.
+            let before = scan(&clk);
+            let first = super::collect_branch_candidates(&inp, &mut open, &mut clk);
+            assert_eq!(first.len(), n - fixed);
+            assert_eq!(open.len(), n - fixed);
+            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+            let open_u64 = u64::try_from(n - fixed).unwrap_or(u64::MAX);
+            assert_eq!(scan(&clk) - before, n_u64 + open_u64);
+
+            // Later steps pay for the open columns only, never the full column count.
+            let before = scan(&clk);
+            let second = super::collect_branch_candidates(&inp, &mut open, &mut clk);
+            assert_eq!(second.len(), n - fixed);
+            assert_eq!(scan(&clk) - before, 2 * open_u64);
+        }
     }
 
     #[test]

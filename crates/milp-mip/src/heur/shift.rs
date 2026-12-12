@@ -467,7 +467,14 @@ pub(crate) fn run_shift_in_suite(
         {
             break;
         }
-        let mut frame = clock.push_frame_sub_ticks(search_rem.unwrap_or(u64::MAX / 4));
+        // Each remaining start gets an equal slice of what is left; unused work flows forward.
+        let starts_left = u64::try_from(starts.saturating_sub(start_idx).max(1)).unwrap_or(1);
+        let avail = match (search_rem, clock.frame_budget_remaining_sub_ticks()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let slice = avail.map_or(u64::MAX / 4, |a| (a / starts_left).max(1));
+        let mut frame = clock.push_frame_sub_ticks(slice);
         frame.record(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.div_ceil(16).max(1)).unwrap_or(1),
@@ -574,6 +581,13 @@ pub(crate) fn run_shift_in_suite(
             row_eval::IncrementalRows::from_model_widened_continuous(km, &vals, &mut frame)
         else {
             let _ = frame.finish();
+            // A start whose slice ran out leaves the rest of the rule frame to later starts.
+            if start_idx.saturating_add(1) < starts
+                && !clock.is_frame_expired()
+                && !clock::CancelToken::any_cancelled(cancel)
+            {
+                continue;
+            }
             if !clock::CancelToken::any_cancelled(cancel) {
                 let emitted = emit_shift_partial_or_current(
                     km,
@@ -782,6 +796,25 @@ struct ShiftBacktrackFrame {
     remaining: Vec<i64>,
 }
 
+/// Outcome of fixing one column to one value inside a fixing pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixStep {
+    /// The value holds (propagation reached a fixpoint, or paused with its queue kept for the
+    /// next step).
+    Holds,
+    /// Propagation proved the value infeasible.
+    Conflict,
+    /// The start's slice is spent.
+    Expired,
+}
+
+/// Mutable walk state shared by every fixing step of one pass.
+struct FixWalk<'a, 'f> {
+    work_vals: &'a mut Vec<i64>,
+    undo_log: Vec<(usize, i64)>,
+    frame: &'a mut clock::ClockFrame<'f>,
+}
+
 fn apply_shift_val(
     work_vals: &mut [i64],
     undo_log: &mut Vec<(usize, i64)>,
@@ -806,22 +839,18 @@ fn rollback_shift_vals(work_vals: &mut [i64], undo_log: &mut Vec<(usize, i64)>, 
     }
 }
 
+/// Fixes `col_slot` to `val` and propagates to a fixpoint inside the start's slice. A
+/// propagation pass that pauses without exhausting the slice keeps the decision and leaves
+/// its queue for the next step; an exhausted slice ends the start.
 fn try_fix_shift_col(
     ctx: &ShiftPropCtx<'_>,
-    col_id: problem::column::Id,
-    col_slot: usize,
-    val: i64,
+    (col_id, col_slot, val): (problem::column::Id, usize, i64),
     cur_trail: &mut trail::Trail,
     prop: &mut propagation::Propagation,
-    state: &mut (
-        &mut Vec<i64>,
-        &mut Vec<(usize, i64)>,
-        &mut clock::ClockFrame<'_>,
-    ),
-) -> Option<bool> {
-    let (work_vals, undo_log, frame) = state;
+    walk: &mut FixWalk<'_, '_>,
+) -> FixStep {
     let prev_entries = cur_trail.entries().len();
-    apply_shift_val(work_vals, undo_log, col_slot, val);
+    apply_shift_val(walk.work_vals, &mut walk.undo_log, col_slot, val);
     let ok_lo = cur_trail.push_decision(trail::Literal::lower(col_id, val))
         != Ok(trail::TightenOutcome::Conflict);
     let ok_hi = ok_lo
@@ -830,43 +859,86 @@ fn try_fix_shift_col(
             trail::TrailReason::Decision,
         ) != Ok(trail::TightenOutcome::Conflict);
     if !ok_hi {
-        return Some(false);
+        return FixStep::Conflict;
     }
-    let step_cap = clock::DetClock::work_units_to_sub_ticks(2_048);
-    let mut pframe = frame.push_frame_sub_ticks(step_cap);
-    let out = prop.propagate(cur_trail, ctx.st, ctx.level_id, None, pframe.clock_mut());
-    let _ = pframe.finish();
+    let out = prop.propagate(
+        cur_trail,
+        ctx.st,
+        ctx.level_id,
+        None,
+        walk.frame.clock_mut(),
+    );
     match out {
-        propagation::PropagateOutcome::Consistent { .. } => {
+        propagation::PropagateOutcome::Conflict { .. } => FixStep::Conflict,
+        propagation::PropagateOutcome::BudgetExpired { .. } if walk.frame.is_expired() => {
+            FixStep::Expired
+        }
+        propagation::PropagateOutcome::Consistent { .. }
+        | propagation::PropagateOutcome::BudgetExpired { .. } => {
             for entry in cur_trail.entries().get(prev_entries..).unwrap_or(&[]) {
                 let eslot = entry.column.slot();
                 if let Some(nb) = cur_trail.box_of(entry.column)
-                    && let Some(&cur_v) = work_vals.get(eslot)
+                    && let Some(&cur_v) = walk.work_vals.get(eslot)
                 {
                     let clamped = verify::clamp_i64_to_box(nb.lower, nb.upper, cur_v);
-                    apply_shift_val(work_vals, undo_log, eslot, clamped);
+                    apply_shift_val(walk.work_vals, &mut walk.undo_log, eslot, clamped);
                 }
             }
-            Some(true)
+            FixStep::Holds
         }
-        propagation::PropagateOutcome::Conflict { .. } => Some(false),
-        propagation::PropagateOutcome::BudgetExpired { .. } => None,
     }
 }
 
-fn run_prop_fixing_pass(
-    ctx: &mut ShiftPropCtx<'_>,
-    cur_trail: &mut trail::Trail,
-    prop: &mut propagation::Propagation,
-    work_vals: &mut Vec<i64>,
-    cancel: Option<&clock::CancelToken>,
+/// Candidate values for `col` ordered by distance from the current value, then objective
+/// change, then value.
+fn shift_candidates(
+    ctx: &ShiftPropCtx<'_>,
+    col: usize,
+    cbox: &trail::ColBox,
+    cur: i64,
+    out: &mut Vec<i64>,
+) {
+    let (lo, hi) = verify::box_bounds_i64(cbox);
+    let lp_val = ctx.relaxed.get(col).copied().unwrap_or(cur as f64);
+    out.clear();
+    out.push(cur);
+    if lp_val.is_finite() {
+        out.push(verify::round_f64_in_box(
+            cbox.lower,
+            cbox.upper,
+            lp_val.floor(),
+        ));
+        out.push(verify::round_f64_in_box(
+            cbox.lower,
+            cbox.upper,
+            lp_val.ceil(),
+        ));
+    }
+    out.push(lo);
+    out.push(hi);
+    let col_cost = i128::from(ctx.obj_coeffs.get(col).copied().unwrap_or(0));
+    out.sort_by(|&a, &b| {
+        let da = a.abs_diff(cur);
+        let db = b.abs_diff(cur);
+        let ca = col_cost.saturating_mul(i128::from(a) - i128::from(cur));
+        let cb = col_cost.saturating_mul(i128::from(b) - i128::from(cur));
+        da.cmp(&db)
+            .then_with(|| ca.cmp(&cb))
+            .then_with(|| a.cmp(&b))
+    });
+    out.dedup();
+}
+
+/// Column order of one fixing pass: LP fractionality first (least fractional first in
+/// confidence order, most fractional first otherwise), then the smallest domain first
+/// (Haralick and Elliott's first-fail principle), then column index.
+fn fixing_order(
+    ctx: &ShiftPropCtx<'_>,
+    cur_trail: &trail::Trail,
     frame: &mut clock::ClockFrame<'_>,
-) -> bool {
+) -> Vec<usize> {
     let mut ordered: Vec<(u64, u128, usize)> = Vec::new();
     for (c, spec) in ctx.km.columns().iter().enumerate() {
-        if frame.is_expired() {
-            return false;
-        }
         if spec.integrality != problem::column::Integrality::Integer {
             continue;
         }
@@ -884,43 +956,121 @@ fn run_prop_fixing_pass(
             0.5
         };
         let frac_q = ((frac.clamp(0.0, 1.0) * 1_000_000.0).round() as u64).min(1_000_000);
-        let width = hi.abs_diff(lo);
-        ordered.push((frac_q, u128::from(width), c));
+        ordered.push((frac_q, u128::from(hi.abs_diff(lo)), c));
     }
-    if ordered.is_empty() {
+    frame.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.num_cols().max(1)).unwrap_or(u64::MAX),
+    );
+    let confidence = ctx.confidence_order;
+    ordered.sort_unstable_by(|a, b| {
+        let by_frac = if confidence {
+            a.0.cmp(&b.0)
+        } else {
+            b.0.cmp(&a.0)
+        };
+        by_frac
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    ordered.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// How one descent of a fixing pass ended.
+enum Descent {
+    /// Every integer column is fixed consistently.
+    Complete,
+    /// The slice is spent or the run was cancelled.
+    Stopped,
+    /// Every branch within the discrepancy depth hit a dead end; `deeper` reports whether a
+    /// choice point with untried values lay below that depth.
+    Exhausted { deeper: bool },
+}
+
+/// Fix-and-propagate with depth-bounded discrepancy search: descent `d` may revise only the
+/// first `d` choice points and follows the value order below them, and `d` grows by one after
+/// each exhausted descent until the start's slice is spent. Revising early decisions first
+/// avoids the thrashing of unbounded chronological backtracking deep in the order. Walsh
+/// (1997). Depth-bounded discrepancy search. IJCAI.
+fn run_prop_fixing_pass(
+    ctx: &mut ShiftPropCtx<'_>,
+    cur_trail: &mut trail::Trail,
+    prop: &mut propagation::Propagation,
+    work_vals: &mut Vec<i64>,
+    cancel: Option<&clock::CancelToken>,
+    frame: &mut clock::ClockFrame<'_>,
+) -> bool {
+    let col_order = fixing_order(ctx, cur_trail, frame);
+    if col_order.is_empty() {
         return true;
     }
-
-    if ctx.confidence_order {
-        ordered.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-    } else {
-        ordered.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-    }
-    let col_order: Vec<usize> = ordered.into_iter().map(|(_, _, c)| c).collect();
-
-    let mut stack: Vec<ShiftBacktrackFrame> = Vec::new();
-    let mut undo_log: Vec<(usize, i64)> = Vec::new();
-    let mut pos = 0_usize;
+    let base_trail = cur_trail.mark();
+    let base_prop = prop.mark();
+    let mut walk = FixWalk {
+        work_vals,
+        undo_log: Vec::new(),
+        frame,
+    };
     let mut deepest_pos = 0_usize;
     let mut deepest_vals: Vec<i64> = Vec::new();
-    let mut candidates: Vec<i64> = Vec::with_capacity(8);
+    let mut depth_limit = 0_usize;
+    let mut complete = false;
+    loop {
+        let descent = run_fixing_descent(
+            ctx,
+            &col_order,
+            depth_limit,
+            (cur_trail, &mut *prop),
+            &mut walk,
+            (&mut deepest_pos, &mut deepest_vals),
+            cancel,
+        );
+        match descent {
+            Descent::Complete => {
+                complete = true;
+                break;
+            }
+            Descent::Stopped | Descent::Exhausted { deeper: false } => break,
+            Descent::Exhausted { deeper: true } => {
+                cur_trail.rollback_to(base_trail);
+                prop.rollback_to(base_prop, cur_trail);
+                rollback_shift_vals(walk.work_vals, &mut walk.undo_log, 0);
+                depth_limit = depth_limit.saturating_add(1);
+            }
+        }
+    }
+    if complete {
+        return true;
+    }
+    if deepest_pos > 0 && !deepest_vals.is_empty() {
+        *walk.work_vals = deepest_vals;
+    }
 
+    false
+}
+
+fn run_fixing_descent(
+    ctx: &ShiftPropCtx<'_>,
+    col_order: &[usize],
+    depth_limit: usize,
+    (cur_trail, prop): (&mut trail::Trail, &mut propagation::Propagation),
+    walk: &mut FixWalk<'_, '_>,
+    (deepest_pos, deepest_vals): (&mut usize, &mut Vec<i64>),
+    cancel: Option<&clock::CancelToken>,
+) -> Descent {
+    let mut stack: Vec<ShiftBacktrackFrame> = Vec::new();
+    let mut candidates: Vec<i64> = Vec::with_capacity(8);
+    let mut deeper = false;
+    let mut pos = 0_usize;
     while pos < col_order.len() {
-        if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-            break;
+        if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+            return Descent::Stopped;
         }
         let Some(&col) = col_order.get(pos) else {
             break;
         };
-        frame.record(clock::CounterFamily::Scan, 1);
+        walk.frame.record(clock::CounterFamily::Scan, 1);
         let Some(spec) = ctx.km.columns().get(col) else {
             pos = pos.saturating_add(1);
             continue;
@@ -931,162 +1081,129 @@ fn run_prop_fixing_pass(
         };
         let (lo, hi) = verify::box_bounds_i64(&cbox);
         if lo > hi {
-            break;
+            return Descent::Stopped;
         }
         if lo == hi {
-            apply_shift_val(work_vals, &mut undo_log, col, lo);
+            apply_shift_val(walk.work_vals, &mut walk.undo_log, col, lo);
             pos = pos.saturating_add(1);
             continue;
         }
 
-        let cur = work_vals.get(col).copied().unwrap_or(lo).clamp(lo, hi);
-        let lp_val = ctx.relaxed.get(col).copied().unwrap_or(cur as f64);
-        candidates.clear();
-        candidates.push(cur);
-        if lp_val.is_finite() {
-            candidates.push(verify::round_f64_in_box(
-                cbox.lower,
-                cbox.upper,
-                lp_val.floor(),
-            ));
-            candidates.push(verify::round_f64_in_box(
-                cbox.lower,
-                cbox.upper,
-                lp_val.ceil(),
-            ));
-        }
-        candidates.push(lo);
-        candidates.push(hi);
-        let col_cost = i128::from(ctx.obj_coeffs.get(col).copied().unwrap_or(0));
-        candidates.sort_by(|&a, &b| {
-            let da = a.abs_diff(cur);
-            let db = b.abs_diff(cur);
-            let ca = col_cost.saturating_mul(i128::from(a) - i128::from(cur));
-            let cb = col_cost.saturating_mul(i128::from(b) - i128::from(cur));
-            da.cmp(&db)
-                .then_with(|| ca.cmp(&cb))
-                .then_with(|| a.cmp(&b))
-        });
-        candidates.dedup();
-
+        let cur = walk.work_vals.get(col).copied().unwrap_or(lo).clamp(lo, hi);
+        shift_candidates(ctx, col, &cbox, cur, &mut candidates);
         let mut fixed_ok = false;
-        let mut budget_hit = false;
         let mut idx = 0_usize;
         while let Some(&val) = candidates.get(idx) {
             idx = idx.saturating_add(1);
             let t_mark = cur_trail.mark();
             let p_mark = prop.mark();
-            let undo_len = undo_log.len();
-            let mut state = (&mut *work_vals, &mut undo_log, &mut *frame);
-            match try_fix_shift_col(ctx, spec.id, col, val, cur_trail, prop, &mut state) {
-                Some(true) => {
+            let undo_len = walk.undo_log.len();
+            match try_fix_shift_col(ctx, (spec.id, col, val), cur_trail, prop, walk) {
+                FixStep::Holds => {
                     if idx < candidates.len() {
-                        stack.push(ShiftBacktrackFrame {
-                            pos,
-                            col_id: spec.id,
-                            col_slot: col,
-                            trail_mark: t_mark,
-                            prop_mark: p_mark,
-                            undo_len,
-                            remaining: candidates.get(idx..).unwrap_or(&[]).to_vec(),
-                        });
+                        if stack.len() < depth_limit {
+                            stack.push(ShiftBacktrackFrame {
+                                pos,
+                                col_id: spec.id,
+                                col_slot: col,
+                                trail_mark: t_mark,
+                                prop_mark: p_mark,
+                                undo_len,
+                                remaining: candidates.get(idx..).unwrap_or(&[]).to_vec(),
+                            });
+                        } else {
+                            deeper = true;
+                        }
                     }
                     fixed_ok = true;
                     break;
                 }
-                Some(false) => {
+                FixStep::Conflict => {
                     cur_trail.rollback_to(t_mark);
                     prop.rollback_to(p_mark, cur_trail);
-                    rollback_shift_vals(work_vals, &mut undo_log, undo_len);
+                    rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                 }
-                None => {
+                FixStep::Expired => {
                     cur_trail.rollback_to(t_mark);
                     prop.rollback_to(p_mark, cur_trail);
-                    rollback_shift_vals(work_vals, &mut undo_log, undo_len);
-                    budget_hit = true;
-                    break;
+                    rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
+                    return Descent::Stopped;
                 }
             }
-        }
-        if budget_hit {
-            break;
         }
         if fixed_ok {
             pos = pos.saturating_add(1);
             continue;
         }
 
-        if pos > deepest_pos {
-            deepest_pos = pos;
-            deepest_vals.clone_from(work_vals);
+        if pos > *deepest_pos {
+            *deepest_pos = pos;
+            deepest_vals.clone_from(walk.work_vals);
+            walk.frame.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(deepest_vals.len().max(1)).unwrap_or(u64::MAX),
+            );
         }
-        let mut popped_ok = false;
+        let mut resumed = false;
         while let Some(top) = stack.pop() {
-            if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
-                break;
+            if walk.frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
+                return Descent::Stopped;
             }
             cur_trail.rollback_to(top.trail_mark);
             prop.rollback_to(top.prop_mark, cur_trail);
-            rollback_shift_vals(work_vals, &mut undo_log, top.undo_len);
-            if let Some(&next_val) = top.remaining.first() {
-                let rest = top.remaining.get(1..).unwrap_or(&[]).to_vec();
-                let t_mark2 = cur_trail.mark();
-                let p_mark2 = prop.mark();
-                let undo_len2 = undo_log.len();
-                let mut state = (&mut *work_vals, &mut undo_log, &mut *frame);
+            rollback_shift_vals(walk.work_vals, &mut walk.undo_log, top.undo_len);
+            let mut rest = top.remaining.iter().copied();
+            while let Some(next_val) = rest.next() {
+                let t_mark = cur_trail.mark();
+                let p_mark = prop.mark();
+                let undo_len = walk.undo_log.len();
                 match try_fix_shift_col(
                     ctx,
-                    top.col_id,
-                    top.col_slot,
-                    next_val,
+                    (top.col_id, top.col_slot, next_val),
                     cur_trail,
                     prop,
-                    &mut state,
+                    walk,
                 ) {
-                    Some(true) => {
-                        if !rest.is_empty() {
+                    FixStep::Holds => {
+                        let tail: Vec<i64> = rest.collect();
+                        if !tail.is_empty() {
                             stack.push(ShiftBacktrackFrame {
                                 pos: top.pos,
                                 col_id: top.col_id,
                                 col_slot: top.col_slot,
-                                trail_mark: t_mark2,
-                                prop_mark: p_mark2,
-                                undo_len: undo_len2,
-                                remaining: rest,
+                                trail_mark: t_mark,
+                                prop_mark: p_mark,
+                                undo_len,
+                                remaining: tail,
                             });
                         }
                         pos = top.pos.saturating_add(1);
-                        popped_ok = true;
+                        resumed = true;
                         break;
                     }
-                    Some(false) => {
-                        cur_trail.rollback_to(t_mark2);
-                        prop.rollback_to(p_mark2, cur_trail);
-                        rollback_shift_vals(work_vals, &mut undo_log, undo_len2);
+                    FixStep::Conflict => {
+                        cur_trail.rollback_to(t_mark);
+                        prop.rollback_to(p_mark, cur_trail);
+                        rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
                     }
-                    None => {
-                        cur_trail.rollback_to(t_mark2);
-                        prop.rollback_to(p_mark2, cur_trail);
-                        rollback_shift_vals(work_vals, &mut undo_log, undo_len2);
-                        budget_hit = true;
-                        break;
+                    FixStep::Expired => {
+                        cur_trail.rollback_to(t_mark);
+                        prop.rollback_to(p_mark, cur_trail);
+                        rollback_shift_vals(walk.work_vals, &mut walk.undo_log, undo_len);
+                        return Descent::Stopped;
                     }
                 }
             }
+            if resumed {
+                break;
+            }
         }
-        if budget_hit || !popped_ok {
-            break;
+        if !resumed {
+            return Descent::Exhausted { deeper };
         }
     }
 
-    if pos >= col_order.len() && !frame.is_expired() {
-        return true;
-    }
-    if pos <= deepest_pos && deepest_pos > 0 && !deepest_vals.is_empty() {
-        *work_vals = deepest_vals;
-    }
-
-    false
+    Descent::Complete
 }
 
 fn emit_shift_partial_or_current(
@@ -1321,6 +1438,63 @@ mod tests {
             out,
             crate::heur::verify::RuleOutcome::PendingSkeletons(_)
         ));
+    }
+
+    /// `x + 2 * sum(z) = 2k + 1` with `x` first in the fixing order: fixing `x = 0` is
+    /// refuted by bound propagation only after every `z` is fixed, so the pass must revise
+    /// its first choice point rather than thrash over the late ones.
+    fn build_parity_chain(n: usize) -> model::Model {
+        let mut b = problem::builder::Builder::new();
+        let x = b.add_binary().expect("x");
+        let mut terms = vec![(x, 1_i64)];
+        for _ in 0..n {
+            terms.push((b.add_binary().expect("z"), 2_i64));
+        }
+        let rhs = i64::try_from(n).unwrap_or(0) + 1;
+        b.add_linear(
+            terms.clone(),
+            problem::scalar::LinearRange::between(rhs, rhs).expect("range"),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("parity row");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            terms,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("level");
+        let prob = b.build().expect("prob");
+        model::Model::from_problem(&prob).expect("km")
+    }
+
+    #[test]
+    fn shift_revises_early_decision_across_parity_ladder() {
+        let lp_pol = policy::LpBridgePolicy::default();
+        for &n in &[8_usize, 64, 512] {
+            let km = build_parity_chain(n);
+            let mut setup_clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut setup_clk);
+            let budget = clock::DetClock::work_units_to_sub_ticks(
+                u64::try_from(n).unwrap_or(1).saturating_mul(4_096),
+            );
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+            let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(budget));
+            let cand = super::run_shift(
+                &km,
+                Some(&st),
+                None,
+                &lp_pol,
+                super::ShiftConfig::default().with_frame_budget(Some(budget)),
+                None,
+                frame.clock_mut(),
+            )
+            .expect("ok");
+            let _ = frame.finish();
+            assert!(cand.is_some(), "parity chain must be solved for n={n}");
+        }
     }
 
     #[test]

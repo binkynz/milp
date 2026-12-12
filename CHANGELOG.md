@@ -128,6 +128,17 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   pay their smallest useful call, failing rules get doubling budgets at lower frequency (served
   least-recently-run first), and per-call ceilings derive from LP share and dive planning horizon
   instead of fixed 131,072 / 1,048,576 / 2,048 WU constants.
+- **Spread-gated row propagation (`milp-mip`):** linear rows keep an upper bound on their largest
+  term spread, refreshed by scans and raised by widenings, so rows that cannot tighten are no longer
+  rescanned per fixing; pre-LP completion leaves the following partial-fixing sub-MIP its budget.
+- **Feasibility walk kernel (`milp-mip`):** every movable column gets a jump landing, all moves keep
+  neighbour scores incremental, picks and escapes follow the feasibility-jump kernel, and failed
+  guard-escape searches may cost at most what the moves have.
+- **Shift-and-propagate starts (`milp-mip`):** starts split the remaining budget evenly with unused
+  work flowing forward, and fixing uses depth-bounded discrepancy search instead of a fixed
+  per-step propagation cap.
+- **Tree heuristic accounting (`milp-mip`):** dive steps scan only still-open columns, miss backoff
+  accumulates across tree epochs, and the deferred root heuristic pass is charged as root work.
 
 ### Fixed
 
