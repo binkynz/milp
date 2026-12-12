@@ -399,3 +399,110 @@ fn levels_whose_objective_activity_passes_the_bound_limit_lower_and_solve() {
         }
     }
 }
+
+#[test]
+fn epoch_committed_carries_level_and_unscaled_dual_bounds_across_senses_and_scaling() {
+    // Level 0 Minimize (with rational coefficients + offset) and Level 1 Maximize (with rational
+    // coefficients + offset) under SearchOnly so both levels branch into EpochCommitted.
+    let opts = options::Options::new().with_effort(options::Effort::SearchOnly);
+    let mut epoch_levels_seen = BTreeSet::new();
+    for n in [12_usize, 18, 24] {
+        let mut m = model::Model::new();
+        let xs: Vec<model::Var> = (0..n).map(|_| m.bin_var().unwrap()).collect();
+        let cap = i64::try_from(4 * n + 1).unwrap();
+        let r0: model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(3 + (i * 5) % 13).unwrap()))
+            .collect();
+        let r1: model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(2 + (i * 7) % 11).unwrap()))
+            .collect();
+        m.constrain(r0.ge(cap)).unwrap();
+        m.constrain(r1.le(cap + 25)).unwrap();
+
+        let third = exact::Rational::new(1, 3).unwrap();
+        let fifth = exact::Rational::new(2, 5).unwrap();
+        let mut obj0 = model::LinearExpr::constant(exact::Rational::from(100));
+        let mut obj1 = model::LinearExpr::constant(exact::Rational::from(-50));
+        for (i, &v) in xs.iter().enumerate() {
+            let c0 = exact::Rational::from(i64::try_from(4 + (i * 3) % 9).unwrap()) * &third;
+            let c1 = exact::Rational::from(i64::try_from(3 + (i * 5) % 7).unwrap()) * &fifth;
+            obj0 += c0 * v;
+            obj1 += c1 * v;
+        }
+        let l0 = m
+            .minimize_held(
+                obj0,
+                model::HoldRule::Absolute(
+                    options::AbsoluteTolerance::new(exact::Rational::from(4)).unwrap(),
+                ),
+            )
+            .unwrap();
+        let l1 = m
+            .add_level(model::Sense::Maximize, obj1, model::HoldRule::Exact)
+            .unwrap();
+        let built = m.build().unwrap();
+
+        let mut l0_epochs = Vec::new();
+        let mut l1_epochs = Vec::new();
+        let mut obs = outcome::FnObserver::new(|ev| {
+            if let outcome::ProgressEvent::EpochCommitted {
+                level,
+                epoch,
+                dual_bound,
+                ..
+            } = ev
+            {
+                assert!(*epoch >= 1, "epoch ordinals are 1-based");
+                if *level == l0 {
+                    l0_epochs.push(dual_bound.clone());
+                } else if *level == l1 {
+                    l1_epochs.push(dual_bound.clone());
+                }
+            }
+        });
+
+        let out = built.solve_with(&opts, &[], None, Some(&mut obs)).unwrap();
+        let outcome::Outcome::Optimal(opt) = &out else {
+            panic!("n={n}: expected Optimal, got {out:?}");
+        };
+        check::check_outcome(&built, &out).unwrap();
+        let opt0 = opt.objectives().first().unwrap();
+        let opt1 = opt.objectives().get(1).unwrap();
+
+        if !l0_epochs.is_empty() {
+            epoch_levels_seen.insert(l0);
+            let vals: Vec<_> = l0_epochs.into_iter().flatten().collect();
+            // Level 0 is Minimize: every committed dual bound must be <= opt0 and non-decreasing.
+            assert!(
+                vals.iter().all(|b| b <= opt0),
+                "n={n}: l0 bound above opt0={opt0}: {vals:?}"
+            );
+            assert!(
+                vals.windows(2).all(|w| w.first() <= w.get(1)),
+                "n={n}: l0 bounds not monotone: {vals:?}"
+            );
+        }
+        if !l1_epochs.is_empty() {
+            epoch_levels_seen.insert(l1);
+            let vals: Vec<_> = l1_epochs.into_iter().flatten().collect();
+            // Level 1 is Maximize: every committed dual bound must be >= opt1 and non-increasing.
+            assert!(
+                vals.iter().all(|b| b >= opt1),
+                "n={n}: l1 bound below opt1={opt1}: {vals:?}"
+            );
+            assert!(
+                vals.windows(2).all(|w| w.first() >= w.get(1)),
+                "n={n}: l1 bounds not monotone: {vals:?}"
+            );
+        }
+    }
+    assert_eq!(
+        epoch_levels_seen.len(),
+        2,
+        "expected EpochCommitted events on both level 0 and level 1 across the ladder"
+    );
+}

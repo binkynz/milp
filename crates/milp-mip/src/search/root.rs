@@ -540,6 +540,20 @@ pub(crate) fn run_root_stage(
                                 let merged_inc =
                                     merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
                                 let merged_lb = merge_best_bound(resumed_lb, best_dual_bound);
+                                if reason != clock::StopReason::WorkLimit
+                                    || matches!(
+                                        search::check_budget(mip_policy, global_clock, cancel),
+                                        clock::CheckOutcome::Continue
+                                    )
+                                {
+                                    search::report_dual_bound(
+                                        observer,
+                                        active_level,
+                                        merged_lb.as_ref(),
+                                        merged_inc.as_ref().map(|i| &i.point.objective),
+                                        global_clock.cumulative_sub_ticks(),
+                                    );
+                                }
                                 let partial_basis = primary_lp
                                     .capture_basis(mip_policy.search.lex_hold.carry_warm_basis);
                                 let suspended = Some(Box::new(SuspendedRootStage {

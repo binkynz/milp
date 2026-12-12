@@ -278,6 +278,23 @@ pub(crate) fn solve_single_level_with_control(
             &mut global_clock,
             &mut global_metrics,
         )?;
+        let stopped_by_work_limit = matches!(
+            lp_res.outcome.status,
+            search::SolveStatus::FeasibleStopped {
+                reason: clock::StopReason::WorkLimit
+            } | search::SolveStatus::UnsettledStopped {
+                reason: clock::StopReason::WorkLimit
+            }
+        );
+        if !stopped_by_work_limit {
+            search::report_dual_bound(
+                observer,
+                active_level,
+                lp_res.outcome.best_dual_bound.as_ref(),
+                lp_res.incumbent.as_ref().map(|i| &i.point.objective),
+                global_clock.cumulative_sub_ticks(),
+            );
+        }
         if let Some(inc) = lp_res.incumbent.as_ref() {
             commit::announce_incumbent(
                 observer,

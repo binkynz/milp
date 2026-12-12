@@ -848,7 +848,9 @@ pub enum ProgressEvent {
     },
     /// Committed one parallel or sequential tree barrier epoch.
     EpochCommitted {
-        /// Zero-based epoch ordinal.
+        /// Priority level the epoch ran on.
+        level: model::LevelId,
+        /// One-based epoch ordinal.
         epoch: u64,
         /// Total nodes explored so far.
         nodes_explored: u64,

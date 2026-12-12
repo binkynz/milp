@@ -554,7 +554,9 @@ pub enum SearchEvent {
     },
     /// Barrier epoch committed cleanly with monotonic dual bound and node counts.
     EpochCommitted {
-        /// Zero-based committed epoch ordinal.
+        /// Active objective level.
+        level: problem::objective::LevelId,
+        /// One-based committed epoch ordinal.
         epoch: u64,
         /// Total nodes explored so far.
         nodes_explored: u64,
@@ -562,7 +564,7 @@ pub enum SearchEvent {
         best_dual_bound: Option<number::Rational>,
         /// Cumulative deterministic solve sub-ticks after the commit.
         cumulative_sub_ticks: u64,
-        /// Closed tree weight and estimated remaining tree work after the commit.
+        /// Forecast progress, closed tree weight, and estimated remaining tree work after the commit.
         tree_progress: estimate::TreeProgress,
     },
     /// Lexicographic level finished execution and recorded hold transition state.

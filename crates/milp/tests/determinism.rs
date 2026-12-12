@@ -297,3 +297,92 @@ fn prefix_determinism_holds_for_budget_l_vs_2l_sequential_parallel_and_lazy() {
 
     let _ = exact::Rational::ZERO;
 }
+
+fn build_wide_lp(fixed_int: bool) -> model::BuiltModel {
+    let mut m = model::Model::new();
+    if fixed_int {
+        let _ = m.int_var(1..=1).unwrap();
+    }
+    let vars: Vec<model::Var> = (0..120).map(|_| m.real_var(0.0..=10.0).unwrap()).collect();
+    for r in 0..80 {
+        let row: model::LinearExpr = vars
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| (j + r) % 7 == 0)
+            .map(|(j, &v)| (v, i64::try_from(1 + (j * 3 + r * 5) % 11).unwrap()))
+            .collect();
+        m.constrain(row.le(40)).unwrap();
+    }
+    let obj: model::LinearExpr = vars
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| (v, i64::try_from(2 + (j * 5) % 13).unwrap()))
+        .collect();
+    m.maximize(obj).unwrap();
+    m.build().unwrap()
+}
+
+#[test]
+fn pure_lp_and_fixed_mip_preserve_l_vs_2l_prefix_determinism() {
+    for (label, fixed_int, budget_l) in [
+        ("pure_lp", false, 3_703_u64),
+        ("fixed_mip_pure_lp", true, 1_300_u64),
+    ] {
+        let built = build_wide_lp(fixed_int);
+        let o_l = options::Options::new().with_budget(options::Budget::Work(
+            options::WorkUnits::new(budget_l).unwrap(),
+        ));
+        let o_2l = options::Options::new().with_budget(options::Budget::Work(
+            options::WorkUnits::new(budget_l * 2).unwrap(),
+        ));
+        let o_unlim = options::Options::new();
+
+        let (res_l, ev_l) = record_trace(&built, &o_l);
+        let (res_2l, ev_2l) = record_trace(&built, &o_2l);
+        let (res_u, ev_u) = record_trace(&built, &o_unlim);
+        support::assert_outcome_valid(label, &built, &res_l);
+        support::assert_outcome_valid(label, &built, &res_2l);
+        support::assert_outcome_valid(label, &built, &res_u);
+
+        let p_l = non_terminal_prefix(&ev_l);
+        let p_2l = non_terminal_prefix(&ev_2l);
+        let p_u = non_terminal_prefix(&ev_u);
+        assert!(
+            p_2l.starts_with(&p_l),
+            "{label}: 2*L did not extend L prefix:\nL={p_l:?}\n2L={p_2l:?}"
+        );
+        assert!(
+            p_u.starts_with(&p_2l),
+            "{label}: Unlimited did not extend 2*L prefix:\n2L={p_2l:?}\nU={p_u:?}"
+        );
+    }
+}
+
+#[test]
+fn multi_block_mip_unlimited_and_large_finite_work_match_non_terminal_prefix() {
+    let mut m = model::Model::new();
+    let mut obj = model::LinearExpr::zero();
+    for b in 0..2_usize {
+        let xs: Vec<model::Var> = (0..10).map(|_| m.bin_var().unwrap()).collect();
+        let row: model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(3 + (i * 5 + b) % 11).unwrap()))
+            .collect();
+        m.constrain(row.le(25)).unwrap();
+        for (i, &v) in xs.iter().enumerate() {
+            obj += i64::try_from(4 + (i * 7 + b) % 13).unwrap() * v;
+        }
+    }
+    m.maximize(obj).unwrap();
+    let built = m.build().unwrap();
+
+    let (out_u, ev_u) = record_trace(&built, &options::Options::new());
+    let (out_b, ev_b) = record_trace(
+        &built,
+        &options::Options::new().with_budget(options::Budget::Work(milp::work_units!(1_000_000))),
+    );
+    assert!(out_u.is_optimal());
+    assert!(out_b.is_optimal());
+    assert_eq!(non_terminal_prefix(&ev_u), non_terminal_prefix(&ev_b));
+}

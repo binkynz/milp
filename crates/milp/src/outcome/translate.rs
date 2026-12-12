@@ -74,17 +74,19 @@ pub(crate) fn translate_event(
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
         }),
         mip_search::SearchEvent::EpochCommitted {
+            level,
             epoch,
             nodes_explored,
             best_dual_bound,
             cumulative_sub_ticks,
             tree_progress,
         } => Some(outcome::ProgressEvent::EpochCommitted {
+            level: model::LevelId::from_slot(level.get()),
             epoch: *epoch,
             nodes_explored: *nodes_explored,
             dual_bound: best_dual_bound
                 .as_ref()
-                .map(|b| unscale_objective(b, 0, senses, rescale)),
+                .map(|b| unscale_objective(b, level.slot(), senses, rescale)),
             work_units: clock::DetClock::sub_ticks_to_work_units(*cumulative_sub_ticks),
             tree_progress_ppm: tree_progress.ppm(),
             tree_remaining_work_units: tree_progress

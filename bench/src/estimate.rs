@@ -104,11 +104,13 @@ impl TreeRecorder {
 impl outcome::Observer for TreeRecorder {
     fn on_event(&mut self, event: &outcome::ProgressEvent) {
         if let outcome::ProgressEvent::EpochCommitted {
+            level,
             work_units,
             tree_progress_ppm,
             tree_remaining_work_units,
             ..
         } = event
+            && level.index() == 0
         {
             self.samples.push(Sample {
                 work: *work_units,
@@ -125,10 +127,17 @@ mod tests {
 
     use crate::estimate;
 
+    fn first_level() -> milp::model::LevelId {
+        let mut m = milp::model::Model::new();
+        let x = m.bin_var().unwrap();
+        m.minimize(x).unwrap()
+    }
+
     fn commit(rec: &mut estimate::TreeRecorder, work: u64, ppm: u32, remaining: Option<u64>) {
         outcome::Observer::on_event(
             rec,
             &outcome::ProgressEvent::EpochCommitted {
+                level: first_level(),
                 epoch: 0,
                 nodes_explored: 0,
                 dual_bound: None,
@@ -264,5 +273,69 @@ mod tests {
         commit(&mut skew, 400, 1_000_000, Some(0));
         let err = skew.finish(1_000_000, 400).error.unwrap_or(f64::NAN);
         assert!((err - 0.75).abs() < 1e-12, "{err}");
+    }
+
+    #[test]
+    fn closed_block_with_open_final_ppm_has_no_error_and_ignores_secondary_levels() {
+        let mut open_multiblock = estimate::TreeRecorder::new();
+        commit(&mut open_multiblock, 100, 500_000, Some(100));
+        commit(&mut open_multiblock, 200, 1_000_000, Some(0));
+        let est = open_multiblock.finish(0, 200);
+        assert_eq!(est.progress_final, Some(0.0));
+        assert_eq!(est.error, None);
+
+        let mut m = milp::model::Model::new();
+        let x = m.bin_var().unwrap();
+        let y = m.bin_var().unwrap();
+        let l0 = m.minimize(x).unwrap();
+        let l1 = m
+            .add_level(
+                milp::model::Sense::Minimize,
+                y,
+                milp::model::HoldRule::Exact,
+            )
+            .unwrap();
+        let _ = m.build().unwrap();
+
+        let mut multi = estimate::TreeRecorder::new();
+        outcome::Observer::on_event(
+            &mut multi,
+            &outcome::ProgressEvent::EpochCommitted {
+                level: l0,
+                epoch: 1,
+                nodes_explored: 1,
+                dual_bound: None,
+                work_units: 100,
+                tree_progress_ppm: 500_000,
+                tree_remaining_work_units: Some(100),
+            },
+        );
+        outcome::Observer::on_event(
+            &mut multi,
+            &outcome::ProgressEvent::EpochCommitted {
+                level: l0,
+                epoch: 2,
+                nodes_explored: 2,
+                dual_bound: None,
+                work_units: 200,
+                tree_progress_ppm: 1_000_000,
+                tree_remaining_work_units: Some(0),
+            },
+        );
+        outcome::Observer::on_event(
+            &mut multi,
+            &outcome::ProgressEvent::EpochCommitted {
+                level: l1,
+                epoch: 1,
+                nodes_explored: 1,
+                dual_bound: None,
+                work_units: 300,
+                tree_progress_ppm: 250_000,
+                tree_remaining_work_units: Some(900),
+            },
+        );
+        let summary = multi.finish(1_000_000, 200);
+        assert_eq!(summary.progress_final, Some(1.0));
+        assert!(summary.error.is_some_and(|e| e < 1e-12), "{summary:?}");
     }
 }

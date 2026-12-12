@@ -168,6 +168,19 @@ pub(crate) fn solve(
     };
 
     if let Some(obs) = observer {
+        let stopped_by_work_limit = matches!(
+            &out,
+            outcome::Outcome::Unknown(u) if u.reason() == outcome::StopReason::WorkLimit
+        );
+        if !stopped_by_work_limit
+            && let Some(bound) = out.levels().first().and_then(|lvl| lvl.dual_bound.as_ref())
+        {
+            obs.on_event(&outcome::ProgressEvent::DualBoundImproved {
+                level,
+                dual_bound: bound.clone(),
+                work_units,
+            });
+        }
         if let Some(obj) = out.objective() {
             obs.on_event(&outcome::ProgressEvent::IncumbentAccepted {
                 level,

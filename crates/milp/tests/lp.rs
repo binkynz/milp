@@ -566,6 +566,14 @@ fn pure_lps_through_the_mip_entry_point_keep_options_and_outcome_semantics() {
     );
     assert!(events.iter().any(|ev| matches!(
         ev,
+        outcome::ProgressEvent::DualBoundImproved {
+            level: ev_lvl,
+            dual_bound,
+            work_units,
+        } if *ev_lvl == level && dual_bound == opt.objective() && *work_units == opt.stats().work_units
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
         outcome::ProgressEvent::IncumbentAccepted { objective, work_units, .. }
             if objective == opt.objective() && *work_units == opt.stats().work_units
     )));

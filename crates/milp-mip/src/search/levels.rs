@@ -10,7 +10,7 @@ use milp_exact::number;
 use crate::branch::reduced_costs;
 use crate::cuts::pool;
 use crate::heur;
-use crate::kernel::{conflict, metrics};
+use crate::kernel::{conflict, estimate, metrics};
 use crate::policy;
 use crate::presolve::{component, postsolve};
 use crate::search;
@@ -275,6 +275,8 @@ pub(crate) fn solve_all_levels_with_overrides(
             &SINGLE_BLOCK_PASSES
         };
 
+        let mut closed_tree_progress: Option<estimate::TreeProgress> = None;
+
         for &pass in passes {
             let mut fatal_stop = false;
 
@@ -389,7 +391,28 @@ pub(crate) fn solve_all_levels_with_overrides(
                 )?;
                 block.resumable = controlled.resumable;
                 let res = controlled.result;
-                level_events.record_bound(b_idx, res.outcome.best_dual_bound.as_ref());
+                let hard_reached =
+                    search::execution_limit_reached(mip_policy, res.cumulative_sub_ticks)
+                        || search::execution_limit_reached(level_policy, res.cumulative_sub_ticks)
+                        || level_cap_sub.is_some_and(|cap| res.cumulative_sub_ticks >= cap);
+                let stopped_by_hard_limit = matches!(
+                    res.outcome.status,
+                    search::SolveStatus::FeasibleStopped {
+                        reason: clock::StopReason::WorkLimit
+                    } | search::SolveStatus::UnsettledStopped {
+                        reason: clock::StopReason::WorkLimit
+                    }
+                ) && hard_reached;
+                if stopped_by_hard_limit {
+                    level_events.record_bound_quiet(b_idx, res.outcome.best_dual_bound.as_ref());
+                } else {
+                    level_events.record_bound(
+                        b_idx,
+                        res.outcome.best_dual_bound.as_ref(),
+                        observer,
+                        res.cumulative_sub_ticks,
+                    );
+                }
                 cumulative_sub_ticks = res.cumulative_sub_ticks;
                 cumulative_stats = res.cumulative_stats;
                 let delta = metrics::MetricsDelta {
@@ -405,7 +428,12 @@ pub(crate) fn solve_all_levels_with_overrides(
                     restarts: res.metrics.restarts(),
                 };
                 total_metrics.merge_delta(&delta);
-                total_metrics.record_tree_progress(res.metrics.tree_progress());
+                let tp = res.metrics.tree_progress();
+                if tp.is_closed() {
+                    closed_tree_progress = Some(tp);
+                } else {
+                    total_metrics.record_tree_progress(tp);
+                }
                 total_heur.merge_barrier_delta(&res.heuristics);
                 level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
                 level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);
@@ -509,6 +537,11 @@ pub(crate) fn solve_all_levels_with_overrides(
             || !blocks.iter().all(|b| b.settled_optimal)
         {
             level_all_optimal = false;
+        }
+        if (level_all_optimal || level_infeasible)
+            && let Some(tp) = closed_tree_progress
+        {
+            total_metrics.record_tree_progress(tp);
         }
 
         let comb_inc =

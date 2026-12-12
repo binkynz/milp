@@ -271,3 +271,58 @@ fn component_values_are_lifted_to_the_level_across_ladder() {
         assert_eq!(trace.incumbents.last(), Some(&optimum), "k={k}");
     }
 }
+
+#[test]
+fn partial_multi_block_stop_never_reports_closed_tree_progress() {
+    // Block 0 is small and closes Optimal; Block 1 is large and stays open under a tight budget.
+    let mut m = model::Model::new();
+    let b0_vars: Vec<model::Var> = (0..8).map(|_| m.bin_var().unwrap()).collect();
+    let r0: model::LinearExpr = b0_vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(3 + i % 5).unwrap()))
+        .collect();
+    m.constrain(r0.le(17)).unwrap();
+    let obj0: model::LinearExpr = b0_vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(5 + i % 7).unwrap()))
+        .collect();
+
+    let b1_vars: Vec<model::Var> = (0..36).map(|_| m.bin_var().unwrap()).collect();
+    let r1_a: model::LinearExpr = b1_vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(4 + (i * 7) % 23).unwrap()))
+        .collect();
+    let r1_b: model::LinearExpr = b1_vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(3 + (i * 11) % 23).unwrap()))
+        .collect();
+    m.constrain(r1_a.le(181)).unwrap();
+    m.constrain(r1_b.le(181)).unwrap();
+    let obj1: model::LinearExpr = b1_vars
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (v, i64::try_from(9 + (i * 5) % 19).unwrap()))
+        .collect();
+
+    m.maximize(obj0 + obj1).unwrap();
+    let built = m.build().unwrap();
+
+    for budget in [150_u64, 400, 900] {
+        let opts = options::Options::new()
+            .with_effort(options::Effort::SearchOnly)
+            .with_budget(options::Budget::Work(
+                options::WorkUnits::new(budget).unwrap(),
+            ));
+        let out = built.solve(&opts).unwrap();
+        if !out.is_optimal() {
+            assert!(
+                out.stats().tree_progress_ppm < 1_000_000,
+                "budget={budget}: open multi-block MIP falsely reported closed tree_progress_ppm"
+            );
+        }
+    }
+}

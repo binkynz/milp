@@ -25,6 +25,7 @@ pub(crate) struct LevelEvents {
     incumbents: BlockSums,
     bounds: BlockSums,
     announced: Option<number::Rational>,
+    announced_bound: Option<number::Rational>,
     last_sub_ticks: u64,
 }
 
@@ -37,6 +38,7 @@ impl LevelEvents {
             incumbents: BlockSums::new(blocks),
             bounds: BlockSums::new(blocks),
             announced: None,
+            announced_bound: None,
             last_sub_ticks: 0,
         }
     }
@@ -54,20 +56,39 @@ impl LevelEvents {
         }
     }
 
-    /// Folds a block slice's final dual bound in; root-settled blocks commit no epochs.
-    pub(crate) fn record_bound(&mut self, block: usize, bound: Option<&number::Rational>) {
+    /// Folds a block slice's final dual bound in without emitting a `DualBoundImproved` event
+    /// (used when a slice stops at an outer work limit so `L` vs `2*L` prefix determinism holds).
+    pub(crate) fn record_bound_quiet(&mut self, block: usize, bound: Option<&number::Rational>) {
         if let Some(b) = bound {
             let _ = self.bounds.raise(block, b);
         }
     }
 
-    /// Announces the incumbent of a level whose columns were all fixed before any block split.
+    /// Folds a block slice's final dual bound in and announces the level dual bound when the
+    /// last missing block settles or the level bound improves.
+    pub(crate) fn record_bound(
+        &mut self,
+        block: usize,
+        bound: Option<&number::Rational>,
+        observer: &mut dyn search::SearchObserver,
+        cumulative_sub_ticks: u64,
+    ) {
+        if let Some(b) = bound
+            && self.bounds.raise(block, b)
+        {
+            self.announce_bound(observer, cumulative_sub_ticks);
+        }
+    }
+
+    /// Announces the incumbent and dual bound of a level whose columns were all fixed before any
+    /// block split.
     pub(crate) fn settle_fixed(
         &mut self,
         observer: &mut dyn search::SearchObserver,
         cumulative_sub_ticks: u64,
     ) {
         if self.incumbents.blocks() == 0 {
+            self.announce_bound(observer, cumulative_sub_ticks);
             self.announce(
                 observer,
                 heur::CandidateSource::PreLpTrivial,
@@ -79,6 +100,30 @@ impl LevelEvents {
     fn stamp(&mut self, cumulative_sub_ticks: u64) -> u64 {
         self.last_sub_ticks = self.last_sub_ticks.max(cumulative_sub_ticks);
         self.last_sub_ticks
+    }
+
+    fn announce_bound(
+        &mut self,
+        observer: &mut dyn search::SearchObserver,
+        cumulative_sub_ticks: u64,
+    ) {
+        let Some(total) = self.bounds.total(&self.offset) else {
+            return;
+        };
+        let capped = match self.announced.as_ref() {
+            Some(inc) if inc < &total => inc.clone(),
+            _ => total,
+        };
+        if self.announced_bound.as_ref().is_some_and(|a| capped <= *a) {
+            return;
+        }
+        self.announced_bound = Some(capped.clone());
+        let stamp = self.stamp(cumulative_sub_ticks);
+        observer.on_event(&search::SearchEvent::DualBoundImproved {
+            level: self.level,
+            bound: capped,
+            cumulative_sub_ticks: stamp,
+        });
     }
 
     fn announce(
@@ -131,6 +176,7 @@ impl search::SearchObserver for BlockEvents<'_> {
                 best_dual_bound,
                 cumulative_sub_ticks,
                 tree_progress,
+                ..
             } => {
                 if let Some(b) = best_dual_bound {
                     let _ = self.level.bounds.raise(self.block, b);
@@ -138,6 +184,7 @@ impl search::SearchObserver for BlockEvents<'_> {
                 let stamp = self.level.stamp(*cumulative_sub_ticks);
                 self.observer
                     .on_event(&search::SearchEvent::EpochCommitted {
+                        level: self.level.level,
                         epoch: *epoch,
                         nodes_explored: *nodes_explored,
                         best_dual_bound: self.level.bounds.total(&self.level.offset),
@@ -150,19 +197,10 @@ impl search::SearchObserver for BlockEvents<'_> {
                 cumulative_sub_ticks,
                 ..
             } => {
-                if !self.level.bounds.raise(self.block, bound) {
-                    return;
+                if self.level.bounds.raise(self.block, bound) {
+                    self.level
+                        .announce_bound(self.observer, *cumulative_sub_ticks);
                 }
-                let Some(total) = self.level.bounds.total(&self.level.offset) else {
-                    return;
-                };
-                let stamp = self.level.stamp(*cumulative_sub_ticks);
-                self.observer
-                    .on_event(&search::SearchEvent::DualBoundImproved {
-                        level: self.level.level,
-                        bound: total,
-                        cumulative_sub_ticks: stamp,
-                    });
             }
             other => self.observer.on_event(other),
         }
@@ -265,6 +303,7 @@ mod tests {
 
     fn epoch(bound: i64, ticks: u64) -> search::SearchEvent {
         search::SearchEvent::EpochCommitted {
+            level: level(),
             epoch: 0,
             nodes_explored: 1,
             best_dual_bound: Some(number::Rational::from(bound)),
@@ -331,10 +370,11 @@ mod tests {
         let mut rec = Recorder::default();
         let mut lvl = level_events::LevelEvents::new(level(), -3, 2);
         search::SearchObserver::on_event(&mut lvl.scope(&mut rec, 1), &epoch(5, 10));
-        lvl.record_bound(0, Some(&q(2)));
+        lvl.record_bound(0, Some(&q(2)), &mut rec, 15);
         search::SearchObserver::on_event(&mut lvl.scope(&mut rec, 1), &epoch(6, 20));
         search::SearchObserver::on_event(&mut lvl.scope(&mut rec, 1), &epoch(4, 30));
         assert_eq!(bounds(&rec), vec![None, Some(q(5)), Some(q(5))]);
+        assert_eq!(root_bounds(&rec), vec![(q(4), 15)]);
     }
 
     #[test]
@@ -344,10 +384,12 @@ mod tests {
         lvl.settle_fixed(&mut rec, 9);
         lvl.settle_fixed(&mut rec, 11);
         assert_eq!(incumbents(&rec), vec![(q(12), 9)]);
+        assert_eq!(root_bounds(&rec), vec![(q(12), 9)]);
 
         let mut with_block = level_events::LevelEvents::new(level(), 12, 1);
         with_block.settle_fixed(&mut rec, 13);
         assert_eq!(incumbents(&rec).len(), 1);
+        assert_eq!(root_bounds(&rec).len(), 1);
     }
 
     fn root_bound(bound: i64, ticks: u64) -> search::SearchEvent {

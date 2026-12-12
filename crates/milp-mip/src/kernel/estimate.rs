@@ -113,13 +113,60 @@ impl TreeDelta {
     }
 }
 
+/// Exact `2^(-shift)` scaling factor for `BoundSum` overflow avoidance (`shift <= 1022`).
+fn pow2_neg(shift: u16) -> f64 {
+    let s = u64::from(shift.min(1022));
+    f64::from_bits((1023 - s) << 52)
+}
+
+/// Scales `value` up by `2^shift`.
+fn scale_up(value: f64, shift: u16) -> f64 {
+    let mut rem = shift;
+    let mut out = value;
+    while rem > 0 {
+        let step = u64::from(rem.min(1023));
+        out *= f64::from_bits((1023 + step) << 52);
+        rem = rem.saturating_sub(1023);
+    }
+    out
+}
+
 /// Open-node count and compensated sum of open lower bounds, maintained in `O(1)` per change.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BoundSum {
     bounded: u64,
     unbounded: u64,
+    anchor: Option<f64>,
+    shift: u16,
     sum: f64,
     compensation: f64,
+}
+
+impl PartialEq for BoundSum {
+    fn eq(&self, other: &Self) -> bool {
+        if self.bounded != other.bounded || self.unbounded != other.unbounded {
+            return false;
+        }
+        match (self.anchor, other.anchor) {
+            (None, None) => self.sum == other.sum && self.compensation == other.compensation,
+            (Some(a), Some(b)) if a == b && self.shift == other.shift => {
+                self.sum == other.sum && self.compensation == other.compensation
+            }
+            (Some(a), Some(b)) => {
+                let out_shift = if self.shift == 0 && other.shift == 0 && (a - b).is_finite() {
+                    0
+                } else {
+                    self.shift.max(other.shift).max(1)
+                };
+                let s = pow2_neg(out_shift);
+                let mid = 0.5 * a + 0.5 * b;
+                let left = self.scaled_gap_sum(mid, out_shift, s);
+                let right = other.scaled_gap_sum(mid, out_shift, s);
+                left == right
+            }
+            _ => false,
+        }
+    }
 }
 
 impl BoundSum {
@@ -127,8 +174,9 @@ impl BoundSum {
     pub(crate) fn insert(&mut self, lower: Option<f64>) {
         match lower.filter(|z| z.is_finite()) {
             Some(z) => {
+                let _ = self.anchor.get_or_insert(z);
                 self.bounded = self.bounded.saturating_add(1);
-                self.add(z);
+                self.add_diff(z, 1.0);
             }
             None => self.unbounded = self.unbounded.saturating_add(1),
         }
@@ -140,10 +188,12 @@ impl BoundSum {
             Some(z) => {
                 self.bounded = self.bounded.saturating_sub(1);
                 if self.bounded == 0 {
+                    self.anchor = None;
+                    self.shift = 0;
                     self.sum = 0.0;
                     self.compensation = 0.0;
                 } else {
-                    self.add(-z);
+                    self.add_diff(z, -1.0);
                 }
             }
             None => self.unbounded = self.unbounded.saturating_sub(1),
@@ -155,23 +205,56 @@ impl BoundSum {
         self.bounded.saturating_add(self.unbounded)
     }
 
-    /// Neumaier's compensated addition.
-    fn add(&mut self, x: f64) {
-        let t = self.sum + x;
-        self.compensation += if self.sum.abs() >= x.abs() {
-            (self.sum - t) + x
-        } else {
-            (x - t) + self.sum
+    /// Neumaier's compensated addition of `sign * (z - anchor)`, dynamically scaling down by
+    /// powers of two whenever a span or running sum would overflow `f64::MAX`.
+    fn add_diff(&mut self, z: f64, sign: f64) {
+        let Some(anchor) = self.anchor else {
+            return;
         };
-        self.sum = t;
+        loop {
+            let s = pow2_neg(self.shift);
+            let x = sign * (z * s - anchor * s);
+            if x.is_finite() {
+                let t = self.sum + x;
+                if t.is_finite() {
+                    let c = if self.sum.abs() >= x.abs() {
+                        (self.sum - t) + x
+                    } else {
+                        (x - t) + self.sum
+                    };
+                    let next_comp = self.compensation + c;
+                    if next_comp.is_finite() {
+                        self.sum = t;
+                        self.compensation = next_comp;
+                        return;
+                    }
+                }
+            }
+            if self.shift >= 1022 {
+                return;
+            }
+            self.shift += 1;
+            self.sum *= 0.5;
+            self.compensation *= 0.5;
+        }
+    }
+
+    /// `Σ_bounded (target - z_v) * 2^(-out_shift)` for `out_shift >= self.shift` with `s = 2^(-out_shift)`.
+    fn scaled_gap_sum(&self, target: f64, out_shift: u16, s: f64) -> Option<f64> {
+        let anchor = self.anchor?;
+        let n = self.bounded as f64;
+        let s_diff = pow2_neg(out_shift.saturating_sub(self.shift));
+        let delta = target * s - anchor * s;
+        let product = n * delta;
+        let rounding = n.mul_add(delta, -product);
+        Some((product - self.sum * s_diff) + (rounding - self.compensation * s_diff))
     }
 
     /// `Σ_open (incumbent - z_v)`, counting unbounded nodes at the `root` bound.
     fn gap_sum(&self, incumbent: f64, root: f64) -> f64 {
-        let n = self.bounded as f64;
-        let product = n * incumbent;
-        let rounding = n.mul_add(incumbent, -product);
-        let bounded = (product - self.sum) + (rounding - self.compensation);
+        let bounded = self
+            .scaled_gap_sum(incumbent, self.shift, pow2_neg(self.shift))
+            .map_or(0.0, |v| scale_up(v, self.shift));
 
         bounded + self.unbounded as f64 * (incumbent - root)
     }
@@ -202,6 +285,7 @@ impl FrontierView {
 pub struct TreeProgress {
     closed: u128,
     open: u128,
+    open_nodes: u64,
     ppm: u32,
     remaining_sub_ticks: Option<u64>,
 }
@@ -234,7 +318,13 @@ impl TreeProgress {
     /// `true` once a tree search has committed at least one barrier.
     #[must_use]
     pub const fn is_started(&self) -> bool {
-        self.closed > 0 || self.open > 0
+        self.closed > 0 || self.open > 0 || self.open_nodes > 0 || self.ppm > 0
+    }
+
+    /// `true` once the tree has closed (`ppm == 1_000_000`).
+    #[must_use]
+    pub(crate) const fn is_closed(&self) -> bool {
+        self.ppm == CLOSED_PPM
     }
 }
 
@@ -304,6 +394,7 @@ impl TreeEstimator {
         let mut progress = TreeProgress {
             closed: self.delta.closed,
             open: frontier.weight,
+            open_nodes: frontier.bounds.len(),
             ppm: 0,
             remaining_sub_ticks: None,
         };
@@ -312,7 +403,7 @@ impl TreeEstimator {
         if elapsed > 0 {
             self.observe(elapsed, progress.tree_weight(), frontier);
         }
-        if frontier.weight == 0 {
+        if frontier.bounds.len() == 0 {
             progress.ppm = CLOSED_PPM;
             progress.remaining_sub_ticks = Some(0);
             return progress;
@@ -344,7 +435,7 @@ impl TreeEstimator {
         let settled = if self.delta.closed == 0 && frontier.weight == 0 {
             TreeDelta {
                 closed: node_weight(0),
-                leaves: 1,
+                leaves: frontier.bounds.len().max(1),
                 splits: 0,
             }
         } else {
@@ -370,21 +461,44 @@ impl TreeEstimator {
         }
         if let (Some(incumbent), Some(root)) = (frontier.incumbent, self.root_bound) {
             let root_gap = incumbent - root;
-            if root_gap > 0.0 {
-                let gaps = frontier.bounds.gap_sum(incumbent, root).max(0.0);
-                self.gap_sum.observe(elapsed, gaps / root_gap);
+            if root_gap.is_finite() && root_gap > 0.0 {
+                let gaps = frontier.bounds.gap_sum(incumbent, root);
+                if gaps.is_finite() {
+                    let ratio = gaps / root_gap;
+                    if ratio.is_finite() {
+                        self.gap_sum.observe(elapsed, ratio.max(0.0));
+                    }
+                }
             }
         }
     }
 
-    /// The measure forecast with the smallest finite revision; ties go to the first in the
-    /// order gap sum, tree weight, leaf frequency.
+    /// The trend forecast with the smallest finite revision, or the first fallback forecast when
+    /// no measure has a trend; ties go to the first in the order gap sum, tree weight, leaf
+    /// frequency.
     fn best_forecast(&self) -> Option<forecast::Forecast> {
-        [&self.gap_sum, &self.weight, &self.leaf_frequency]
+        let mut best_trend: Option<forecast::Forecast> = None;
+        let mut fallback: Option<forecast::Forecast> = None;
+        for f in [&self.gap_sum, &self.weight, &self.leaf_frequency]
             .into_iter()
             .filter_map(forecast::Series::forecast)
             .filter(|f| f.revision.is_finite())
-            .min_by(|a, b| a.revision.total_cmp(&b.revision))
+        {
+            match f.kind {
+                forecast::ForecastKind::Trend => {
+                    if best_trend.is_none_or(|b| f.revision < b.revision) {
+                        best_trend = Some(f);
+                    }
+                }
+                forecast::ForecastKind::Fallback => {
+                    if fallback.is_none() {
+                        fallback = Some(f);
+                    }
+                }
+            }
+        }
+
+        best_trend.or(fallback)
     }
 }
 
@@ -784,5 +898,117 @@ mod tests {
         assert_eq!(after.tree_weight(), 0.0);
         assert_eq!(after.remaining_work_sub_ticks(), None);
         assert_eq!(after.ppm(), 0);
+    }
+
+    #[test]
+    fn open_frontier_beyond_weight_bits_stays_open_across_depths() {
+        for depth in [121_u32, 125, 160, 200] {
+            let mut est = estimate::TreeEstimator::default();
+            est.begin_barrier(0, 100, Some(0.0));
+            let mut view = estimate::FrontierView {
+                incumbent: Some(10.0),
+                ..estimate::FrontierView::default()
+            };
+            view.insert(depth, Some(2.0));
+            assert_eq!(view.weight, 0, "depth={depth}");
+            let snap = est.end_barrier(200, &view);
+            assert!(snap.is_started(), "depth={depth}");
+            assert!(snap.ppm() < 1_000_000, "depth={depth}: {snap:?}");
+            assert!(
+                snap.remaining_work_sub_ticks().is_some(),
+                "depth={depth}: {snap:?}"
+            );
+
+            let closed = est.close_by_proof(0, 250, &view);
+            assert_eq!(closed.ppm(), 1_000_000, "depth={depth}");
+            assert_eq!(closed.remaining_work_sub_ticks(), Some(0), "depth={depth}");
+        }
+    }
+
+    #[test]
+    fn bound_sum_preserves_unit_gap_across_large_offset_scales() {
+        for scale in [1e9_f64, 1e12, 1e15] {
+            for n in [1_u32, 16, 256] {
+                let mut bounds = estimate::BoundSum::default();
+                let mut exact_sum = 0.0_f64;
+                for i in 0..n {
+                    let offset = f64::from(i % 4) * 0.25;
+                    bounds.insert(Some(scale + offset));
+                    exact_sum += 1.0 - offset;
+                }
+                let got = bounds.gap_sum(scale + 1.0, scale);
+                assert!(
+                    (got - exact_sum).abs() < 1e-6 * f64::from(n),
+                    "scale={scale} n={n}: got {got}, expected {exact_sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_gap_sum_never_becomes_zero() {
+        let mut est = estimate::TreeEstimator::default();
+        est.begin_barrier(0, 0, Some(-f64::MAX));
+        let mut view = estimate::FrontierView {
+            incumbent: Some(f64::MAX),
+            ..estimate::FrontierView::default()
+        };
+        view.insert(1, Some(0.0));
+        let _ = est.end_barrier(100, &view);
+        let _ = est.end_barrier(200, &view);
+        assert!(est.gap_sum.forecast().is_none());
+    }
+
+    #[test]
+    fn trend_forecast_beats_fallback_immediately_after_late_series_starts() {
+        let mut est = estimate::TreeEstimator::default();
+        est.begin_barrier(0, 0, Some(0.0));
+        let mut delta = estimate::TreeDelta::default();
+        delta.record_step(0, [1, 1]);
+        delta.record_step(1, []);
+        est.merge_barrier_delta(delta);
+
+        // Stalled weight series from 1M..5M sub-ticks sits on Fallback (`revision = 1.0`).
+        let mut view = estimate::FrontierView::default();
+        view.insert(1, Some(0.0));
+        for w in [1_000_000_u64, 3_000_000, 5_000_000] {
+            let _ = est.end_barrier(w, &view);
+        }
+        assert_eq!(
+            est.weight.forecast().map(|f| f.kind),
+            Some(crate::kernel::forecast::ForecastKind::Fallback)
+        );
+
+        // Incumbent arrives late at 5M; gap_sum starts over a small span (high early revision),
+        // yet its Trend forecast must still beat weight's Fallback.
+        view.incumbent = Some(10.0);
+        let _ = est.end_barrier(5_000_000, &view);
+        view.bounds.remove(Some(0.0));
+        view.bounds.insert(Some(2.0));
+        let _ = est.end_barrier(5_100_000, &view);
+        view.bounds.remove(Some(2.0));
+        view.bounds.insert(Some(4.5));
+        let _ = est.end_barrier(5_200_000, &view);
+
+        let chosen = est.best_forecast().expect("chosen forecast");
+        assert_eq!(chosen.kind, crate::kernel::forecast::ForecastKind::Trend);
+    }
+
+    #[test]
+    fn bound_sum_recovers_cleanly_after_extreme_span_insertion_and_removal() {
+        let mut bounds = estimate::BoundSum::default();
+        bounds.insert(Some(-f64::MAX));
+        bounds.insert(Some(f64::MAX));
+        assert_eq!(bounds, bounds, "BoundSum must stay reflexive without NaN");
+        bounds.remove(Some(f64::MAX));
+        assert_eq!(bounds, bounds, "BoundSum must not remain poisoned");
+        let got = bounds.gap_sum(0.0, 0.0);
+        assert!(got.is_finite(), "got={got}");
+        assert!((got - f64::MAX).abs() <= f64::MAX * 1e-12, "got={got}");
+
+        let mut other = estimate::BoundSum::default();
+        other.insert(Some(-f64::MAX));
+        assert_eq!(bounds, other);
+        assert_eq!(other, bounds);
     }
 }

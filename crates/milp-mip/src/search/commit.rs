@@ -517,11 +517,28 @@ pub(crate) fn commit_barrier_epoch(
         let pruned = coord
             .frontier
             .prune_dominated(&inc.point.objective, strict_eq_cutoff);
+        let mut pruned_weight = open_before.saturating_sub(coord.frontier.open_weight());
+        let mut pruned_count = pruned;
+        let mut kept_paused = Vec::with_capacity(coord.paused_tasks.len());
+        for p in coord.paused_tasks.drain(..) {
+            let dominated = p.node.bound.lower.as_ref().is_some_and(|lb| {
+                if strict_eq_cutoff {
+                    *lb >= inc.point.objective
+                } else {
+                    *lb > inc.point.objective
+                }
+            });
+            if dominated {
+                pruned_weight =
+                    pruned_weight.saturating_add(estimate::node_weight(p.node.tree.depth));
+                pruned_count = pruned_count.saturating_add(1);
+            } else {
+                kept_paused.push(p);
+            }
+        }
+        coord.paused_tasks = kept_paused;
         let mut fathomed = estimate::TreeDelta::default();
-        fathomed.record_pruned(
-            open_before.saturating_sub(coord.frontier.open_weight()),
-            pruned,
-        );
+        fathomed.record_pruned(pruned_weight, pruned_count);
         coord.tree_estimate.merge_barrier_delta(fathomed);
     }
     let frontier = coord.open_frontier();
@@ -558,6 +575,7 @@ pub(crate) fn commit_barrier_epoch(
     targets
         .observer
         .on_event(&search::SearchEvent::EpochCommitted {
+            level: ctx.objective.active_level,
             epoch: coord.epoch_index,
             nodes_explored: targets.global_metrics.nodes_processed(),
             best_dual_bound: coord.best_dual_bound.clone(),
@@ -1422,6 +1440,123 @@ mod tests {
             let proven = coord.close_tree_by_proof(20);
             assert_eq!(proven.ppm(), 1_000_000, "n={n}");
             assert_eq!(proven.remaining_work_sub_ticks(), Some(0), "n={n}");
+        }
+    }
+
+    #[test]
+    fn commit_prunes_dominated_paused_tasks_and_conserves_weight() {
+        use crate::kernel::estimate;
+        use crate::search::{epoch, node_tasks};
+
+        for paused_count in [1_usize, 3, 6] {
+            let mut b = problem::builder::Builder::new();
+            let x0 = b.add_binary().expect("x0");
+            b.add_linear_domain(
+                vec![(x0, 1)],
+                domain::Range::AtLeast(0),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                vec![(x0, 1)],
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = Arc::new(b.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+            let mip = policy::MipPolicy::default();
+
+            let mut coord = super::CoordinatorState::new(super::CoordinatorInit {
+                mip_policy: mip,
+                frontier: store::FrontierQueue::new(mip.branch.node_selection),
+                cut_pool: pool::CutPool::with_capacity(4),
+                fixings: reduced_costs::GlobalFixingTable::new(),
+                incumbent: Some(search::IncumbentRecord::for_test(
+                    heur::PrimalCandidate {
+                        values: vec![number::Rational::from(1_i64)],
+                        objective: number::Rational::from(10_i64),
+                        source: heur::CandidateSource::Rounding,
+                        slot: policy::HeuristicSlot::GLOBAL,
+                    },
+                    vec![number::Rational::from(10_i64)],
+                )),
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::from(2_i64)),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            for i in 0..paused_count {
+                let mut node = store::StoredNode::root(
+                    space::node::NodeId::new(0, u64::try_from(i + 1).unwrap_or(1)),
+                    0,
+                );
+                node.tree.depth = 2;
+                // Half have lower bound >= incumbent (dominated), half < incumbent (open).
+                let lb = if i % 2 == 0 { 12_i64 } else { 4_i64 };
+                node.bound.lower = Some(number::Rational::from(lb));
+                coord.paused_tasks.push(epoch::PausedNodeRecord {
+                    task: store::PausedTask::new(
+                        clock::WorkerId::new(0),
+                        node.id,
+                        node.bound.lower.clone(),
+                        node.tree.depth,
+                        0,
+                        store::PausedTaskKind::NodeLp,
+                    ),
+                    node,
+                });
+            }
+
+            let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+            let mut metrics = crate::kernel::metrics::Metrics::new();
+            let mut ledger = heur::HeuristicLedger::new();
+            let mut obs = search::NullObserver;
+            let worker = node_tasks::WorkerTaskResult {
+                worker_id: clock::WorkerId::new(0),
+                epoch_delta: crate::branch::worker::WorkerEpochDelta::default(),
+                spawned: Vec::new(),
+                paused_task: None,
+                candidates: Vec::new(),
+                separated_cuts: Vec::new(),
+                heur_ledger: heur::HeuristicLedger::new(),
+                tree_delta: estimate::TreeDelta::default(),
+                last_primals: None,
+                frac_snapshot: None,
+                clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(0)),
+                #[cfg(feature = "vipr")]
+                vipr_fragment: None,
+            };
+
+            super::commit_barrier_epoch(
+                &mut coord,
+                &ctx,
+                &mip,
+                vec![worker],
+                super::CommitTargets {
+                    global_clock: &mut gclk,
+                    global_metrics: &mut metrics,
+                    heur_ledger: &mut ledger,
+                    #[cfg(feature = "vipr")]
+                    vipr_rec: None,
+                    observer: &mut obs,
+                },
+            )
+            .expect("commit");
+
+            assert!(
+                coord.paused_tasks.iter().all(|p| {
+                    p.node
+                        .bound
+                        .lower
+                        .as_ref()
+                        .is_none_or(|lb| *lb < number::Rational::from(10_i64))
+                }),
+                "paused_count={paused_count}"
+            );
+            assert_eq!(coord.paused_tasks.len(), paused_count / 2);
         }
     }
 }

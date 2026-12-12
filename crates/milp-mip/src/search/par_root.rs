@@ -139,6 +139,13 @@ pub(crate) fn run_par_root(
                 let lb = ctx.objective.bound_from_safe(safe_bound.value());
                 if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
                     best_safe_bound = Some(lb);
+                    search::report_dual_bound(
+                        observer,
+                        ctx.objective.active_level,
+                        best_safe_bound.as_ref(),
+                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                        global_clock.cumulative_sub_ticks(),
+                    );
                 }
                 last_lp_outcome = Some(out);
             }
@@ -149,6 +156,13 @@ pub(crate) fn run_par_root(
             } => {
                 if let Some(sb) = safe_bound {
                     best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+                    search::report_dual_bound(
+                        observer,
+                        ctx.objective.active_level,
+                        best_safe_bound.as_ref(),
+                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                        global_clock.cumulative_sub_ticks(),
+                    );
                 } else if !prob.boxed()
                     && let Some(ray) = pure_lp::detect_unbounded_ray(
                         prob,
@@ -185,6 +199,20 @@ pub(crate) fn run_par_root(
                     let r = ctx.objective.bound_from_safe(sb.value());
                     if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                         best_safe_bound = Some(r);
+                        if cause != milp_simplex::solve::Cause::Cancelled
+                            && matches!(
+                                search::check_budget(mip_policy, global_clock, cancel),
+                                clock::CheckOutcome::Continue
+                            )
+                        {
+                            search::report_dual_bound(
+                                observer,
+                                ctx.objective.active_level,
+                                best_safe_bound.as_ref(),
+                                best_incumbent.as_ref().map(|i| &i.point.objective),
+                                global_clock.cumulative_sub_ticks(),
+                            );
+                        }
                     }
                 }
                 if cause == milp_simplex::solve::Cause::Cancelled {
@@ -253,6 +281,13 @@ pub(crate) fn run_par_root(
                             let lb = ctx.objective.bound_from_safe(safe_bound.value());
                             if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
                                 best_safe_bound = Some(lb);
+                                search::report_dual_bound(
+                                    observer,
+                                    ctx.objective.active_level,
+                                    best_safe_bound.as_ref(),
+                                    best_incumbent.as_ref().map(|i| &i.point.objective),
+                                    global_clock.cumulative_sub_ticks(),
+                                );
                             }
                             last_lp_outcome = Some(out2);
                         }
@@ -263,6 +298,13 @@ pub(crate) fn run_par_root(
                         } => {
                             if let Some(sb) = safe_bound {
                                 best_safe_bound = Some(ctx.objective.bound_from_safe(sb.value()));
+                                search::report_dual_bound(
+                                    observer,
+                                    ctx.objective.active_level,
+                                    best_safe_bound.as_ref(),
+                                    best_incumbent.as_ref().map(|i| &i.point.objective),
+                                    global_clock.cumulative_sub_ticks(),
+                                );
                             }
                             if let Some(rc) = primary_lp.take_reduced_costs() {
                                 best_reduced_costs = Some(rc);
@@ -411,7 +453,14 @@ pub(crate) fn run_par_root(
             worker_outputs.sort_by_key(|o| o.worker_id);
         }
 
-        let mut clock_deltas = Vec::with_capacity(worker_outputs.len());
+        let clock_deltas: Vec<clock::ClockDelta> =
+            worker_outputs.iter().map(|w| w.clock_delta).collect();
+        global_clock.merge_deltas(clock_deltas);
+        let round_budget_ok = matches!(
+            search::check_budget(mip_policy, global_clock, cancel),
+            clock::CheckOutcome::Continue
+        );
+
         let mut aux_settlement: Option<(
             basis::AuxSettlement,
             Option<verify::RawReducedCostBundle>,
@@ -419,7 +468,6 @@ pub(crate) fn run_par_root(
         let mut round_cut_loop_settled = false;
 
         for wout in worker_outputs {
-            clock_deltas.push(wout.clock_delta);
             add_metrics_delta(delta, &wout.metrics_delta);
             // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds.
             let unsettled_dive_lns_miss = !primary_already_settled
@@ -457,12 +505,14 @@ pub(crate) fn run_par_root(
                         .as_ref()
                         .is_none_or(|prev| rec.point.objective < prev.point.objective);
                     if replace {
-                        commit::announce_incumbent(
-                            observer,
-                            ctx.objective.active_level,
-                            &rec,
-                            global_clock.cumulative_sub_ticks(),
-                        );
+                        if round_budget_ok {
+                            commit::announce_incumbent(
+                                observer,
+                                ctx.objective.active_level,
+                                &rec,
+                                global_clock.cumulative_sub_ticks(),
+                            );
+                        }
                         search::adopt_incumbent(&mut best_incumbent, rec);
                     }
                 }
@@ -482,10 +532,26 @@ pub(crate) fn run_par_root(
                             let r = ctx.objective.bound_from_safe(sb.value());
                             if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                 best_safe_bound = Some(r);
+                                if round_budget_ok
+                                    && !matches!(
+                                        out,
+                                        session::LpOutcome::Unsolved {
+                                            cause: milp_simplex::solve::Cause::Cancelled,
+                                            ..
+                                        }
+                                    )
+                                {
+                                    search::report_dual_bound(
+                                        observer,
+                                        ctx.objective.active_level,
+                                        best_safe_bound.as_ref(),
+                                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                                        global_clock.cumulative_sub_ticks(),
+                                    );
+                                }
                             }
                         }
                         if matches!(out, session::LpOutcome::Infeasible { .. }) {
-                            global_clock.merge_deltas(clock_deltas);
                             if let clock::CheckOutcome::Stop(reason) =
                                 search::check_budget(mip_policy, global_clock, cancel)
                             {
@@ -537,7 +603,6 @@ pub(crate) fn run_par_root(
                 search::RootTaskRole::DiveWorker => {}
             }
         }
-        global_clock.merge_deltas(clock_deltas);
         if let clock::CheckOutcome::Stop(reason) =
             search::check_budget(mip_policy, global_clock, cancel)
         {
@@ -606,6 +671,13 @@ pub(crate) fn run_par_root(
                             let r = ctx.objective.bound_from_safe(bound.value());
                             if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                 best_safe_bound = Some(r);
+                                search::report_dual_bound(
+                                    observer,
+                                    ctx.objective.active_level,
+                                    best_safe_bound.as_ref(),
+                                    best_incumbent.as_ref().map(|i| &i.point.objective),
+                                    global_clock.cumulative_sub_ticks(),
+                                );
                             }
                             last_lp_outcome =
                                 Some(session::LpOutcome::Cutoff { safe_bound: bound });
@@ -619,6 +691,13 @@ pub(crate) fn run_par_root(
                                 let r = ctx.objective.bound_from_safe(sb.value());
                                 if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                                     best_safe_bound = Some(r);
+                                    search::report_dual_bound(
+                                        observer,
+                                        ctx.objective.active_level,
+                                        best_safe_bound.as_ref(),
+                                        best_incumbent.as_ref().map(|i| &i.point.objective),
+                                        global_clock.cumulative_sub_ticks(),
+                                    );
                                 }
                             }
                             let mut dense_p = vec![0.0_f64; prob.columns().len()];
@@ -647,6 +726,13 @@ pub(crate) fn run_par_root(
                         let r = ctx.objective.bound_from_safe(sb.value());
                         if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                             best_safe_bound = Some(r);
+                            search::report_dual_bound(
+                                observer,
+                                ctx.objective.active_level,
+                                best_safe_bound.as_ref(),
+                                best_incumbent.as_ref().map(|i| &i.point.objective),
+                                global_clock.cumulative_sub_ticks(),
+                            );
                         }
                     }
                     if let Some(rc) = primary_lp.take_reduced_costs() {
@@ -673,6 +759,13 @@ pub(crate) fn run_par_root(
                     let r = ctx.objective.bound_from_safe(safe_bound.value());
                     if best_safe_bound.as_ref().is_none_or(|old| r > *old) {
                         best_safe_bound = Some(r);
+                        search::report_dual_bound(
+                            observer,
+                            ctx.objective.active_level,
+                            best_safe_bound.as_ref(),
+                            best_incumbent.as_ref().map(|i| &i.point.objective),
+                            global_clock.cumulative_sub_ticks(),
+                        );
                     }
                     last_lp_outcome = Some(session::LpOutcome::Cutoff { safe_bound });
                     cut_loop_lp = None;
@@ -1097,5 +1190,105 @@ mod tests {
             super::ROOT_PARALLEL_THRESHOLD_TICKS,
             super::SINGLE_THREAD_LP_BURST_TICKS
         );
+    }
+
+    #[test]
+    fn par_root_stamps_worker_incumbents_with_merged_worker_deltas_and_emits_dual_bound() {
+        #[derive(Default)]
+        struct Recorder {
+            incumbents: Vec<u64>,
+            bounds: Vec<u64>,
+        }
+        impl search::SearchObserver for Recorder {
+            fn on_event(&mut self, event: &search::SearchEvent) {
+                match event {
+                    search::SearchEvent::IncumbentAccepted {
+                        cumulative_sub_ticks,
+                        ..
+                    } => self.incumbents.push(*cumulative_sub_ticks),
+                    search::SearchEvent::DualBoundImproved {
+                        cumulative_sub_ticks,
+                        ..
+                    } => self.bounds.push(*cumulative_sub_ticks),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..12).map(|_| mb.add_binary().expect("x")).collect();
+        let lhs: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(2 + i % 5).unwrap_or(2)))
+            .collect();
+        mb.add_linear_domain(
+            lhs,
+            domain::Range::AtLeast(15),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .expect("row");
+        let obj: Vec<_> = vars
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(3 + i % 7).unwrap_or(3)))
+            .collect();
+        mb.add_level(
+            objective::Sense::Minimize,
+            obj,
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .expect("obj");
+        let prob = Arc::new(mb.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mut mip_policy = policy::MipPolicy::default();
+        mip_policy.search.par_root.initial_lp_before_spawn = policy::Switch::Off;
+        let lowered =
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("low"));
+        let mut primary_lp = session::LpSession::from_lowered(lowered, mip_policy.lp_bridge);
+
+        let mut cut_pool = pool::CutPool::with_capacity(16);
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
+        let mut det_clock =
+            clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+        let mut delta = metrics::MetricsDelta::new();
+        let mut ledger = heur::HeuristicLedger::new();
+        let mut rec = Recorder::default();
+        let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
+
+        let out = super::run_par_root(
+            super::ParRootRequest {
+                ctx: &ctx,
+                mip_policy: &mip_policy,
+                execution: &execution,
+                carried_incumbent: None,
+                exact_held: &[],
+                cancel: None,
+            },
+            super::ParRootTargets {
+                primary_lp: &mut primary_lp,
+                cut_pool: &mut cut_pool,
+                fixings: &mut fixings,
+                global_clock: &mut global_clock,
+                det_clock: &mut det_clock,
+                delta: &mut delta,
+                ledger: &mut ledger,
+                observer: &mut rec,
+            },
+        )
+        .expect("par_root");
+
+        assert!(matches!(out, super::ParRootOutcome::ContinueToCuts(_)));
+        assert!(
+            !rec.bounds.is_empty(),
+            "expected DualBoundImproved in par_root"
+        );
+        if let Some(&stamp) = rec.incumbents.last() {
+            assert!(stamp > 0);
+            assert_eq!(stamp, global_clock.cumulative_sub_ticks());
+        }
     }
 }

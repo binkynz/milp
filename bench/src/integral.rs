@@ -271,10 +271,11 @@ impl outcome::Observer for GapRecorder {
                 }
             }
             outcome::ProgressEvent::EpochCommitted {
+                level,
                 dual_bound,
                 work_units,
                 ..
-            } => {
+            } if level.index() == 0 => {
                 self.advance(*work_units);
                 if self.within_horizon(*work_units) {
                     let bound = dual_bound.as_ref().map(milp::exact::Rational::to_big);
@@ -314,6 +315,7 @@ mod tests {
         outcome::Observer::on_event(
             rec,
             &outcome::ProgressEvent::EpochCommitted {
+                level: first_level(),
                 epoch: 0,
                 nodes_explored: 0,
                 dual_bound: Some(exact::Rational::from(bound)),
