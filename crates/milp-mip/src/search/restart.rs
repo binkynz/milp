@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use milp_core::{clock, domain, problem, space};
+use milp_core::{clock, domain, problem, proof, space};
 use milp_exact::number;
 
 use crate::branch::{reduced_costs, state, store, trail};
@@ -982,10 +982,54 @@ pub(crate) struct TreeFinalizeInput<'a> {
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
     pub(crate) proved_infeasible: bool,
     pub(crate) stop_reason: Option<clock::StopReason>,
+    /// Safe dual bound of the root relaxation the tree searched, `None` if none was proven.
+    pub(crate) root_dual_bound: Option<number::Rational>,
     #[cfg(not(feature = "vipr"))]
     pub(crate) is_vipr: bool,
     pub(crate) table_retention: TableRetention,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
+}
+
+/// Confirms an optimum the exhausted tree claims. Its leaves closed on relaxations that steer
+/// unboxed sides through 2^53 stand-ins, so without a safe root bound they prove nothing unless
+/// the level's recession LP proves the relaxation bounded; a verified ray makes the level
+/// unbounded, and neither proof stops it with the recession LP's reason and no dual bound.
+fn settle_exhausted_tree(
+    input: &TreeFinalizeInput<'_>,
+    status: search::SolveStatus,
+    incumbent: Option<&search::IncumbentRecord>,
+    coord: &mut commit::CoordinatorState,
+    global_clock: &mut clock::GlobalClock,
+) -> (search::SolveStatus, Option<proof::Ray>) {
+    if status != search::SolveStatus::Optimal
+        || input.root_dual_bound.is_some()
+        || input.ctx.problems.problem.boxed()
+    {
+        return (status, None);
+    }
+    let mut clk = clock::DetClock::new(
+        clock::WorkerId::MAIN,
+        input.mip_policy.execution.family_weights(),
+    );
+    let recession = search::recession::settle(
+        &input.ctx.problems.original_problem,
+        input.active_level,
+        input.mip_policy,
+        input.cancel,
+        &mut clk,
+    );
+    global_clock.merge_deltas([clk.take_delta()]);
+    match recession {
+        search::recession::Recession::Bounded => (status, None),
+        search::recession::Recession::Ray(ray) => {
+            coord.best_dual_bound = None;
+            (search::SolveStatus::Unbounded, Some(ray))
+        }
+        search::recession::Recession::Undecided { reason } => {
+            coord.best_dual_bound = None;
+            (commit::strict_anytime_stop_status(incumbent, reason), None)
+        }
+    }
 }
 
 /// Polishes final incumbent, builds optimality/VIPR witnesses, and constructs [`coordinator::SingleLevelResult`].
@@ -1021,6 +1065,13 @@ pub(crate) fn finalize_tree_search(
     } else {
         search::SolveStatus::Infeasible
     };
+    let (final_status, ray) = settle_exhausted_tree(
+        &input,
+        final_status,
+        polished_inc.as_ref(),
+        &mut coord,
+        &mut global_clock,
+    );
 
     if matches!(
         final_status,
@@ -1112,7 +1163,7 @@ pub(crate) fn finalize_tree_search(
             incumbent_trail: search::IncumbentTrail::default(),
         },
         incumbent: polished_inc,
-        ray: None,
+        ray,
         optimality: opt_witness,
         final_basis,
         surviving_cuts,

@@ -713,8 +713,9 @@ pub(crate) fn solve_single_level_with_control(
                 }
                 root::RootStageOutcome::Unbounded { ray } => {
                     // The root's ray lives in the presolved columns; the result's in this block's.
+                    // Without one verified there, the level stops rather than claim unboundedness.
                     let ray = if ctx_arc.problems.postsolve.is_identity() {
-                        ray
+                        ray.ok_or(clock::StopReason::Fault)
                     } else {
                         let mut ray_clock = clock::DetClock::new(
                             clock::WorkerId::MAIN,
@@ -731,11 +732,17 @@ pub(crate) fn solve_single_level_with_control(
                         global_clock.merge_deltas([ray_clock.take_delta()]);
                         ray
                     };
+                    let status = match ray {
+                        Ok(_) => search::SolveStatus::Unbounded,
+                        Err(reason) => {
+                            commit::strict_anytime_stop_status(initial_incumbent.as_ref(), reason)
+                        }
+                    };
                     return Ok(ControlledSliceResult {
                         result: SingleLevelResult {
                             outcome: search::LevelOutcome {
                                 level: active_level,
-                                status: search::SolveStatus::Unbounded,
+                                status,
                                 best_dual_bound: None,
                                 best_incumbent: initial_incumbent
                                     .as_ref()
@@ -746,7 +753,7 @@ pub(crate) fn solve_single_level_with_control(
                                 incumbent_trail: search::IncumbentTrail::default(),
                             },
                             incumbent: initial_incumbent,
-                            ray,
+                            ray: ray.ok(),
                             optimality: None,
                             final_basis: input.clone_state.carried_basis,
                             surviving_cuts: input.clone_state.carried_cuts,
@@ -1704,6 +1711,7 @@ fn run_tree_search_loop(
             root_postsolve: Some(tree.initial_postsolve),
             proved_infeasible: proved_infeasible_during_search,
             stop_reason: stop_reason_opt,
+            root_dual_bound: tree.initial_root_dual,
             #[cfg(not(feature = "vipr"))]
             is_vipr,
             table_retention: env.table_retention,

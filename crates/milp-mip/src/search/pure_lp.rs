@@ -595,7 +595,8 @@ pub(crate) fn detect_unbounded_ray(
 }
 
 /// Certifies `ray`, found on a presolved form of `original`, against `original`'s own columns;
-/// one that does not verify there is derived again from `original`'s recession LP.
+/// one that does not verify there is derived again from `original`'s recession LP, whose stop
+/// reason is returned when it proves no ray.
 pub(crate) fn original_ray(
     ray: Option<proof::Ray>,
     original: &problem::Problem,
@@ -603,13 +604,18 @@ pub(crate) fn original_ray(
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
-) -> Option<proof::Ray> {
+) -> Result<proof::Ray, clock::StopReason> {
     if let Some(ray) = ray
         && ray.check(original, active_level, &[], &[]).is_ok()
     {
-        return Some(ray);
+        return Ok(ray);
     }
-    search::recession::ray(original, active_level, mip_policy, cancel, clock)
+    match search::recession::settle(original, active_level, mip_policy, cancel, clock) {
+        search::recession::Recession::Ray(ray) => Ok(ray),
+        // The presolved relaxation recedes where the original provably does not.
+        search::recession::Recession::Bounded => Err(clock::StopReason::Fault),
+        search::recession::Recession::Undecided { reason } => Err(reason),
+    }
 }
 
 /// Work shared by the LP solve and its exact verification.
