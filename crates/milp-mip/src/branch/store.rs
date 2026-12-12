@@ -12,6 +12,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::branch::{self, trail};
+use crate::kernel::estimate;
 use crate::lp_bridge::basis;
 use crate::policy;
 
@@ -362,6 +363,7 @@ pub struct FrontierQueue {
     last_popped_id: Option<space_node::NodeId>,
     last_children: [Option<space_node::NodeId>; 2],
     last_sibling: Option<space_node::NodeId>,
+    open_weight: u128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,6 +406,7 @@ impl FrontierQueue {
             last_popped_id: None,
             last_children: [None, None],
             last_sibling: None,
+            open_weight: 0,
         }
     }
 
@@ -446,6 +449,13 @@ impl FrontierQueue {
         self.nodes.is_empty()
     }
 
+    /// Exact fixed-point tree weight of all open nodes ([`estimate`]), maintained in `O(1)` per
+    /// insertion and removal.
+    #[must_use]
+    pub(crate) const fn open_weight(&self) -> u128 {
+        self.open_weight
+    }
+
     /// Exact minimum verified lower bound across all open nodes in `O(1)`.
     #[must_use]
     pub fn min_dual_bound(&self) -> Option<number::Rational> {
@@ -483,6 +493,9 @@ impl FrontierQueue {
             id,
         });
         self.dfs_seqs.insert(id, seq);
+        self.open_weight = self
+            .open_weight
+            .saturating_add(estimate::node_weight(node.tree.depth));
         if node.tree.parent.is_some() && node.tree.parent == self.last_popped_id {
             if self.last_children[0].is_none() {
                 self.last_children[0] = Some(id);
@@ -636,6 +649,9 @@ impl FrontierQueue {
     }
 
     fn remove_index_entries(&mut self, node: &StoredNode) {
+        self.open_weight = self
+            .open_weight
+            .saturating_sub(estimate::node_weight(node.tree.depth));
         let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         let lower = ExactBoundOrd(node.bound.lower.clone());
         self.by_lower.remove(&LowerKey {
@@ -727,6 +743,29 @@ mod tests {
             },
             Vec::new(),
         )
+    }
+
+    #[test]
+    fn open_weight_tracks_push_pop_replace_and_prune_across_sizes() {
+        use crate::kernel::estimate;
+        for n in [1_u32, 8, 64] {
+            let mut q = store::FrontierQueue::new(policy::NodeSelectionPolicy::default());
+            let mut expected = 0_u128;
+            for i in 0..n {
+                q.push(sample_node(i, i % 5 + 1, i128::from(i), 0));
+                expected += estimate::node_weight(i % 5 + 1);
+            }
+            // Re-pushing an id replaces the node and its weight.
+            q.push(sample_node(0, 2, 0, 0));
+            expected = expected - estimate::node_weight(1) + estimate::node_weight(2);
+            assert_eq!(q.open_weight(), expected);
+            let _ = q.prune_dominated(&number::Rational::from(i128::from(n / 2)), true);
+            let rest: u128 = std::iter::from_fn(|| q.pop_next())
+                .map(|node| estimate::node_weight(node.tree.depth))
+                .sum();
+            assert_eq!(q.open_weight(), 0);
+            assert!(rest <= expected);
+        }
     }
 
     #[test]

@@ -12,6 +12,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `ProgressEvent::IncumbentAccepted` / `EpochCommitted` (and the matching `SearchEvent` variants)
   carry the cumulative deterministic work at the event; `milp-bench run --out` appends
   `gap_integral` and `primal_integral` columns (Berthold 2013), normalized by the work budget.
+- **Online tree-size estimate (`milp-mip`, `milp`):** the coordinator tracks the closed `2^-depth`
+  tree weight exactly in fixed point and extrapolates remaining tree work from the progress rate
+  over the last half of tree work (Hendel et al. 2022); `Stats` reports `tree_progress_ppm` and
+  `tree_remaining_work_units`. Telemetry only; no search decision reads it.
 - **Incumbent attribution telemetry:** Every solve records the producer (node LP, warm start,
   caller, or heuristic rule), search stage, and cumulative work of its first and final incumbent
   (`milp_mip::search::LevelOutcome::incumbent_trail`, `milp::outcome::Stats::first_incumbent` /

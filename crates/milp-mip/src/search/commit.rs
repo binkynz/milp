@@ -11,7 +11,7 @@ use crate::branch::{self, candidate, learn, pseudocost, reduced_costs, state, st
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur::{self, ledger, polish, verify};
-use crate::kernel::{conflict, metrics};
+use crate::kernel::{conflict, estimate, metrics};
 use crate::policy;
 use crate::search;
 use crate::search::{epoch, node_tasks};
@@ -60,6 +60,7 @@ pub(crate) struct CoordinatorState {
     pub(crate) node_lp_at_restart: u64,
     pub(crate) fixings_at_restart: usize,
     pub(crate) solutions_found: u32,
+    pub(crate) tree_estimate: estimate::TreeEstimator,
 }
 
 impl CoordinatorState {
@@ -108,6 +109,7 @@ impl CoordinatorState {
             node_lp_at_restart: 0,
             fixings_at_restart: 0,
             solutions_found: 0,
+            tree_estimate: estimate::TreeEstimator::default(),
         }
     }
 
@@ -260,6 +262,10 @@ pub(crate) fn commit_barrier_epoch(
         targets.global_clock.cumulative_sub_ticks(),
         u64::saturating_add,
     );
+    coord.tree_estimate.begin_barrier(
+        coord.generation,
+        targets.global_clock.cumulative_sub_ticks(),
+    );
     #[cfg(debug_assertions)]
     let unattributed_before = targets
         .global_clock
@@ -267,6 +273,7 @@ pub(crate) fn commit_barrier_epoch(
         .checked_sub(targets.global_metrics.total_phase_sub_ticks());
     for res in results {
         record_node_overhead(targets.global_metrics, &res);
+        coord.tree_estimate.merge_barrier_delta(res.closed_weight);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
         let rens_calls = res.heur_ledger.slot(ledger::RuleFamily::Rens.slot()).calls;
@@ -474,10 +481,23 @@ pub(crate) fn commit_barrier_epoch(
     let strict_eq_cutoff = ctx.objective.position == milp_core::problem::objective::Position::Last
         && ctx.problems.problem.tie().entries().is_empty();
     if let Some(ref inc) = coord.incumbent {
+        let open_before = coord.frontier.open_weight();
         let _pruned_ids = coord
             .frontier
             .prune_dominated(&inc.point.objective, strict_eq_cutoff);
+        let mut fathomed = estimate::ClosedWeight::default();
+        fathomed.record_fathomed(open_before.saturating_sub(coord.frontier.open_weight()));
+        coord.tree_estimate.merge_barrier_delta(fathomed);
     }
+    let open_weight = coord
+        .paused_tasks
+        .iter()
+        .map(|p| estimate::node_weight(p.node.tree.depth))
+        .fold(coord.frontier.open_weight(), u128::saturating_add);
+    let progress = coord
+        .tree_estimate
+        .end_barrier(targets.global_clock.cumulative_sub_ticks(), open_weight);
+    targets.global_metrics.record_tree_progress(progress);
 
     let mut candidate_lb = coord.frontier.min_dual_bound();
     if coord.frontier.is_empty()
@@ -1181,6 +1201,7 @@ mod tests {
                 candidates: Vec::new(),
                 separated_cuts: Vec::new(),
                 heur_ledger: wl,
+                closed_weight: super::estimate::ClosedWeight::default(),
                 last_primals: None,
                 frac_snapshot: None,
                 clock_delta: clock::ClockDelta::zero(clock::WorkerId::new(wid)),

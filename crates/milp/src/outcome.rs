@@ -739,6 +739,12 @@ pub struct Stats {
     pub work_units: u64,
     /// Per-phase deterministic work-unit breakdown across all 12 canonical search phases.
     pub phases: PhaseWork,
+    /// Closed fraction of the latest branch-and-bound tree, in parts per million: the summed
+    /// `2^-depth` weight of its settled nodes (`0` when no tree was searched).
+    pub tree_progress_ppm: u32,
+    /// Estimated work units the latest tree still needs, extrapolated from its progress rate
+    /// over the last half of its work; `None` until that rate is measured.
+    pub tree_remaining_work_units: Option<u64>,
     /// Attribution of the first verified incumbent of the solve, if any.
     pub first_incumbent: Option<IncumbentAttribution>,
     /// Attribution of the final reported incumbent of the solve, if any.

@@ -389,6 +389,7 @@ fn translate_ray(
 
 fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
     let trail = out.incumbent_trail();
+    let tree = out.metrics.tree_progress();
     let phase_wu = |p: mip_metrics::Phase| {
         clock::DetClock::sub_ticks_to_work_units(out.metrics.phase_sub_ticks(p))
     };
@@ -422,6 +423,10 @@ fn translate_stats(out: &mip_search::SolveOutcome) -> outcome::Stats {
                 out.metrics.node_lp_sub_ticks(),
             ),
         },
+        tree_progress_ppm: tree.ppm(),
+        tree_remaining_work_units: tree
+            .remaining_work_sub_ticks()
+            .map(clock::DetClock::sub_ticks_to_work_units),
         first_incumbent: trail.first.map(translate_attribution),
         final_incumbent: trail.last.map(translate_attribution),
     }

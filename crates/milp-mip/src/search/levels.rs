@@ -401,6 +401,7 @@ pub(crate) fn solve_all_levels_with_overrides(
                     restarts: res.metrics.restarts(),
                 };
                 total_metrics.merge_delta(&delta);
+                total_metrics.record_tree_progress(res.metrics.tree_progress());
                 total_heur.merge_barrier_delta(&res.heuristics);
                 level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
                 level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);

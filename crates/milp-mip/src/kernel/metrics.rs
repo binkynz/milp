@@ -3,7 +3,7 @@
 
 use milp_core::clock;
 
-use crate::kernel::lp_cost;
+use crate::kernel::{estimate, lp_cost};
 
 /// Canonical 12-phase search work attribution categories.
 #[non_exhaustive]
@@ -171,6 +171,7 @@ pub struct Metrics {
     tightenings: u64,
     restarts: u64,
     lp_cost: lp_cost::LpCostRecord,
+    tree_progress: estimate::TreeProgress,
 }
 
 impl Metrics {
@@ -219,6 +220,19 @@ impl Metrics {
     /// Folds `record` (a measurement or a carried record) into the cold root LP cost.
     pub(crate) fn merge_lp_cost(&mut self, record: lp_cost::LpCostRecord) {
         self.lp_cost.merge(record);
+    }
+
+    /// Progress of the latest tree search, as of its last committed barrier.
+    #[must_use]
+    pub const fn tree_progress(&self) -> estimate::TreeProgress {
+        self.tree_progress
+    }
+
+    /// Replaces the tree progress snapshot with `progress` when it comes from a started tree.
+    pub(crate) const fn record_tree_progress(&mut self, progress: estimate::TreeProgress) {
+        if progress.is_started() {
+            self.tree_progress = progress;
+        }
     }
 
     /// Directly accumulates `sub_ticks` onto heuristic LP work.

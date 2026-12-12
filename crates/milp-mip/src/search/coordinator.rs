@@ -1717,6 +1717,7 @@ pub(crate) fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metr
     };
     dst.merge_delta(&delta);
     dst.merge_lp_cost(src.lp_cost());
+    dst.record_tree_progress(src.tree_progress());
 }
 
 fn retain_tables(retention: restart::TableRetention, ctx: &state::LevelContext) -> bool {

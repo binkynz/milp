@@ -14,7 +14,7 @@ use crate::branch::{self, candidate, reduced_costs, state, store, worker};
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool};
 use crate::heur::{self, dive, ledger, suite};
-use crate::kernel::{conflict, metrics, model, trail};
+use crate::kernel::{conflict, estimate, metrics, model, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
@@ -175,6 +175,7 @@ pub(crate) struct WorkerTaskResult {
     pub(crate) candidates: Vec<search::IncumbentRecord>,
     pub(crate) separated_cuts: Vec<cut::Cut>,
     pub(crate) heur_ledger: heur::HeuristicLedger,
+    pub(crate) closed_weight: estimate::ClosedWeight,
     pub(crate) last_primals: Option<Vec<f64>>,
     pub(crate) frac_snapshot: Option<FractionalNodeSnapshot>,
     pub(crate) clock_delta: clock::ClockDelta,
@@ -306,6 +307,7 @@ pub(crate) fn execute_worker_assignment(
     slot.state.runtime.node_allocator.reset_epoch(epoch_gen, 1);
 
     let mut heur_ledger = heur::HeuristicLedger::new();
+    let mut closed_weight = estimate::ClosedWeight::default();
     let mut spawned = Vec::new();
     let mut paused_task = None;
     let mut candidates = Vec::new();
@@ -454,14 +456,23 @@ pub(crate) fn execute_worker_assignment(
                                 candidates.push(rec);
                                 found_candidate = true;
                             }
+                            closed_weight.record_step(
+                                node.tree.depth,
+                                children.iter().map(|c| c.tree.depth),
+                            );
                             for child in children.into_iter().rev() {
                                 local_queue.push(child);
                             }
                         }
+                        // The re-solve stands in for the same node: nothing closes.
                         worker::NodeStepKind::LazyReenqueue { child } => {
                             local_queue.push(child);
                         }
                         worker::NodeStepKind::Branched { children, .. } => {
+                            closed_weight.record_step(
+                                node.tree.depth,
+                                children.iter().map(|c| c.tree.depth),
+                            );
                             for child in children.into_iter().rev() {
                                 local_queue.push(child);
                             }
@@ -482,7 +493,9 @@ pub(crate) fn execute_worker_assignment(
                         | worker::NodeStepKind::ClosedInfeasible
                         | worker::NodeStepKind::ClosedCutoff
                         | worker::NodeStepKind::ClosedDominated
-                        | worker::NodeStepKind::IntegralRejected => {}
+                        | worker::NodeStepKind::IntegralRejected => {
+                            closed_weight.record_step(node.tree.depth, []);
+                        }
                     }
 
                     if let Some(ref lb) = node.bound.lower {
@@ -621,6 +634,7 @@ pub(crate) fn execute_worker_assignment(
         candidates,
         separated_cuts,
         heur_ledger,
+        closed_weight,
         last_primals,
         frac_snapshot,
         clock_delta,
