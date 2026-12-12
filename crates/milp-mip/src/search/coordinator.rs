@@ -70,6 +70,8 @@ pub(crate) struct ResumableTreeState {
     pub(crate) prior_metrics: metrics::Metrics,
     pub(crate) prior_heur: heur::HeuristicLedger,
     pub(crate) root_sub_mip_sub_ticks: u64,
+    /// Restarted root stage a slice budget stopped, resumed before the next tree epoch.
+    pub(crate) pending_root: Option<restart::SuspendedRestartRoot>,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_recorder: Option<cert::ViprRecorder>,
 }
@@ -306,7 +308,7 @@ pub(crate) fn solve_single_level_with_control(
     let mut pre_clk =
         clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
     let mut fixings_table = reduced_costs::GlobalFixingTable::new();
-    let (mut ctx_arc, carried_pseudocost_table, carried_orig_fixings) = if let Some(cached) =
+    let (ctx_arc, carried_pseudocost_table, carried_orig_fixings) = if let Some(cached) =
         control.cached_reduced
     {
         let _ = fixings_table.merge_fixings(&input.clone_state.carried_fixings);
@@ -1006,11 +1008,11 @@ pub(crate) fn solve_single_level_with_control(
 
     let lowered = ready.lowered;
     let frontier = ready.frontier;
-    let mut root_basis = ready.root_basis;
+    let root_basis = ready.root_basis;
     let root_primals = ready.root_primals;
     let root_lb = ready.best_dual_bound;
     let root_inc = ready.incumbent;
-    let mut root_reduced_costs = ready.root_reduced_costs;
+    let root_reduced_costs = ready.root_reduced_costs;
     let should_restart_root = ready.should_restart_root;
     let zero_root_flags = ready.zero_root_flags;
     let initial_worker0_lp = ready.initial_worker0_lp;
@@ -1094,40 +1096,13 @@ pub(crate) fn solve_single_level_with_control(
     let mut steering = pseudocost::SteeringTable::new();
     steering.apply_pending(&coord.pseudocosts);
 
-    let mut restarts_done = 0_u32;
     let initial_root_dual = root_lb;
-    let mut proved_infeasible_during_search = false;
-
-    if should_restart_root
-        && mip_policy.cert.mode != policy::CertifiedMode::Vipr
-        && mip_policy.search.epoch.restarts_max.get() > 0
-        && let Some(res) = restart::apply_root_restart(
-            &mut coord,
-            &mut ctx_arc,
-            &mut barrier_runner,
-            mip_policy,
-            cancel,
-            (&mut global_clock, &mut global_metrics),
-        )?
-    {
-        if res {
-            restarts_done = restarts_done.saturating_add(1);
-            coord.nodes_processed_at_restart = prior_metrics
-                .nodes_processed()
-                .saturating_add(global_metrics.nodes_processed());
-            root_basis = None;
-            root_reduced_costs = None;
-            steering = pseudocost::SteeringTable::new();
-        } else {
-            proved_infeasible_during_search = true;
-        }
-    }
     barrier_runner.sync_steering(&mut steering);
 
     let root_sub_mip_sub_ticks = prior_metrics
         .phase_sub_ticks(metrics::Phase::SubMip)
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::SubMip));
-    let tree_state = ResumableTreeState {
+    let mut tree_state = ResumableTreeState {
         ctx_arc,
         coord,
         barrier_runner,
@@ -1135,36 +1110,149 @@ pub(crate) fn solve_single_level_with_control(
         root_basis,
         initial_postsolve,
         root_reduced_costs,
-        restarts_done,
+        restarts_done: 0,
         initial_root_dual,
         symmetry_first_branch_done: false,
         symmetry_next_periodic_nodes: 0,
         prior_metrics,
         prior_heur,
         root_sub_mip_sub_ticks,
+        pending_root: None,
         #[cfg(feature = "vipr")]
         vipr_recorder,
     };
+    let env = TreeResumeEnv {
+        #[cfg(feature = "vipr")]
+        prob: &prob,
+        active_level,
+        mode: control.mode,
+        table_retention: control.table_retention,
+        mip_policy,
+        cancel,
+        #[cfg(not(feature = "vipr"))]
+        is_vipr,
+    };
+
+    let proved_infeasible_during_search = should_restart_root
+        && mip_policy.cert.mode != policy::CertifiedMode::Vipr
+        && mip_policy.search.epoch.restarts_max.get() > 0
+        && run_root_restart(
+            &mut tree_state,
+            None,
+            &env,
+            (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+            observer,
+        )? == RestartStep::Infeasible;
 
     run_tree_search_loop(
         tree_state,
         proved_infeasible_during_search,
-        TreeResumeEnv {
-            #[cfg(feature = "vipr")]
-            prob: &prob,
-            active_level,
-            mode: control.mode,
-            table_retention: control.table_retention,
-            mip_policy,
-            cancel,
-            #[cfg(not(feature = "vipr"))]
-            is_vipr,
-        },
+        env,
         global_clock,
         global_metrics,
         heur_ledger,
         observer,
     )
+}
+
+/// Effect of [`run_root_restart`] on the tree loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestartStep {
+    Continue,
+    Infeasible,
+}
+
+/// Restarts the root on the committed global fixings, or resumes the restarted root stage a
+/// previous slice suspended, and resets the tree's root-derived state to the result.
+fn run_root_restart(
+    tree: &mut ResumableTreeState,
+    resume: Option<restart::SuspendedRestartRoot>,
+    env: &TreeResumeEnv<'_>,
+    accounting: (
+        &mut clock::GlobalClock,
+        &mut metrics::Metrics,
+        &mut heur::HeuristicLedger,
+    ),
+    observer: &mut dyn search::SearchObserver,
+) -> Result<RestartStep, search::SearchError> {
+    let (global_clock, global_metrics, heur_ledger) = accounting;
+    let cut_schedule = if env.mode == SolvePhaseMode::TreeQuantum {
+        root::RootCutSchedule::RunInStage3Resumable
+    } else {
+        root::RootCutSchedule::RunInStage3
+    };
+    let fresh = resume.is_none();
+    let hooks = restart::RootRestartHooks {
+        global_clock: &mut *global_clock,
+        global_metrics: &mut *global_metrics,
+        heur_ledger,
+        observer,
+    };
+    let outcome = match resume {
+        None => restart::apply_root_restart(
+            &mut tree.coord,
+            &mut tree.ctx_arc,
+            &mut tree.barrier_runner,
+            env.mip_policy,
+            env.cancel,
+            hooks,
+            cut_schedule,
+        )?,
+        Some(pending) => restart::run_restarted_root(
+            &mut tree.coord,
+            &tree.ctx_arc,
+            &mut tree.barrier_runner,
+            env.mip_policy,
+            env.cancel,
+            hooks,
+            (Some(pending), cut_schedule),
+        )?,
+    };
+    let restarted = match outcome {
+        restart::RootRestartOutcome::Skipped | restart::RootRestartOutcome::Closed => {
+            return Ok(RestartStep::Continue);
+        }
+        restart::RootRestartOutcome::Infeasible => return Ok(RestartStep::Infeasible),
+        restart::RootRestartOutcome::Restarted(restarted) => Some(restarted),
+        restart::RootRestartOutcome::Suspended(pending) => {
+            // Only a stop the loop's own budget check repeats is resumed; any other leaves the
+            // bare restarted root on the frontier.
+            if matches!(
+                search::check_budget(env.mip_policy, global_clock, env.cancel),
+                clock::CheckOutcome::Stop(_)
+            ) {
+                tree.pending_root = Some(pending);
+            }
+            None
+        }
+    };
+
+    let nodes = tree
+        .prior_metrics
+        .nodes_processed()
+        .saturating_add(global_metrics.nodes_processed());
+    if fresh {
+        tree.restarts_done = tree.restarts_done.saturating_add(1);
+        tree.symmetry_first_branch_done = false;
+        tree.symmetry_next_periodic_nodes = nodes;
+    }
+    tree.coord.nodes_processed_at_restart = nodes;
+    tree.coord.node_lp_at_restart = tree
+        .prior_metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp)
+        .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+    tree.initial_root_dual = tree.coord.best_dual_bound.clone();
+    tree.root_basis = None;
+    tree.root_reduced_costs = None;
+    if let Some(r) = restarted {
+        tree.root_basis = r.root_basis;
+        tree.root_reduced_costs = r.root_reduced_costs;
+    }
+    tree.steering = pseudocost::SteeringTable::new();
+    tree.steering.apply_pending(&tree.coord.pseudocosts);
+    tree.barrier_runner.sync_steering(&mut tree.steering);
+
+    Ok(RestartStep::Continue)
 }
 
 struct TreeResumeEnv<'a> {
@@ -1248,6 +1336,20 @@ fn run_tree_search_loop(
         {
             stop_reason_opt = Some(reason);
             break;
+        }
+        if let Some(pending) = tree.pending_root.take() {
+            if run_root_restart(
+                &mut tree,
+                Some(pending),
+                &env,
+                (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+                observer,
+            )? == RestartStep::Infeasible
+            {
+                proved_infeasible_during_search = true;
+                break;
+            }
+            continue;
         }
         let est_mem = (tree.coord.frontier.len() as u64).saturating_mul(2_048);
         if est_mem >= mip_policy.search.epoch.tree_memory_limit.get() {
@@ -1430,37 +1532,16 @@ fn run_tree_search_loop(
                 }
             }
             restart::RestartDecision::RestartRoot => {
-                if let Some(applied) = restart::apply_root_restart(
-                    &mut tree.coord,
-                    &mut tree.ctx_arc,
-                    &mut tree.barrier_runner,
-                    mip_policy,
-                    cancel,
-                    (&mut global_clock, &mut global_metrics),
-                )? {
-                    if applied {
-                        tree.restarts_done = tree.restarts_done.saturating_add(1);
-                        tree.coord.nodes_processed_at_restart = tree
-                            .prior_metrics
-                            .nodes_processed()
-                            .saturating_add(global_metrics.nodes_processed());
-                        tree.coord.node_lp_at_restart = tree
-                            .prior_metrics
-                            .phase_sub_ticks(metrics::Phase::NodeLp)
-                            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
-                        tree.initial_root_dual = tree.coord.best_dual_bound.clone();
-                        tree.root_basis = None;
-                        tree.root_reduced_costs = None;
-                        tree.steering = pseudocost::SteeringTable::new();
-                        tree.symmetry_first_branch_done = false;
-                        tree.symmetry_next_periodic_nodes = tree
-                            .prior_metrics
-                            .nodes_processed()
-                            .saturating_add(global_metrics.nodes_processed());
-                    } else {
-                        proved_infeasible_during_search = true;
-                        break;
-                    }
+                if run_root_restart(
+                    &mut tree,
+                    None,
+                    &env,
+                    (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+                    observer,
+                )? == RestartStep::Infeasible
+                {
+                    proved_infeasible_during_search = true;
+                    break;
                 }
             }
         }
@@ -1533,8 +1614,12 @@ fn run_tree_search_loop(
             active_level,
             mip_policy,
             root_basis: tree.root_basis,
+            // After a root restart the table prices the fixed formulation, whose cutoff fixings
+            // exclude the optimal face, so it is not handed to the next level.
+            root_reduced_costs: tree
+                .root_reduced_costs
+                .filter(|_| Arc::ptr_eq(&tree.ctx_arc.problems.postsolve, &tree.initial_postsolve)),
             root_postsolve: Some(tree.initial_postsolve),
-            root_reduced_costs: tree.root_reduced_costs,
             proved_infeasible: proved_infeasible_during_search,
             stop_reason: stop_reason_opt,
             #[cfg(not(feature = "vipr"))]
@@ -1557,7 +1642,7 @@ fn run_tree_search_loop(
     })
 }
 
-fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metrics) {
+pub(crate) fn merge_into_metrics(dst: &mut metrics::Metrics, src: &metrics::Metrics) {
     let delta = metrics::MetricsDelta {
         phase_sub_ticks: *src.all_phase_sub_ticks(),
         heur_lp_sub_ticks: src.heur_lp_sub_ticks(),

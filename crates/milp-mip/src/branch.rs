@@ -365,6 +365,27 @@ impl PseudocostTable {
         self.seed
     }
 
+    /// Carries the table onto a re-presolved column space: entries follow `remap`, those it drops
+    /// are discarded, and the global directional priors are kept.
+    #[must_use]
+    pub(crate) fn remapped(&self, mut remap: impl FnMut(column::Id) -> Option<column::Id>) -> Self {
+        let entries = self
+            .entries
+            .iter()
+            .filter_map(|(&col, entry)| Some((remap(col)?, *entry)))
+            .collect();
+        Self {
+            seed: self.seed,
+            entries,
+            global_down_sum_ppm: self.global_down_sum_ppm,
+            global_up_sum_ppm: self.global_up_sum_ppm,
+            global_down_obs: self.global_down_obs,
+            global_up_obs: self.global_up_obs,
+            consecutive_sb_zero_gain: self.consecutive_sb_zero_gain,
+            sb_cooldown_remaining_nodes: self.sb_cooldown_remaining_nodes,
+        }
+    }
+
     /// Looks up pseudocost entry for `col`, if observed.
     #[must_use]
     pub fn entry(&self, col: column::Id) -> Option<&PseudocostEntry> {

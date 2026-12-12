@@ -14,7 +14,7 @@ use crate::lp_bridge::basis;
 use crate::policy;
 use crate::presolve::{self, postsolve, record as presolve_record};
 use crate::search;
-use crate::search::{barrier, commit, coordinator};
+use crate::search::{barrier, commit, coordinator, root};
 
 /// Deterministic decision evaluated at epoch barriers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,82 +388,346 @@ fn integer_sqrt(n: u64) -> u64 {
     }
 }
 
-/// Applies a global fixing restart cleanly across coordinator frontier and barrier worker slots.
+/// Search-loop accounting the restarted root stage charges and reports into.
+pub(crate) struct RootRestartHooks<'a> {
+    pub(crate) global_clock: &'a mut clock::GlobalClock,
+    pub(crate) global_metrics: &'a mut metrics::Metrics,
+    pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) observer: &'a mut dyn search::SearchObserver,
+}
+
+/// Outcome of [`apply_root_restart`].
+pub(crate) enum RootRestartOutcome {
+    /// No committed fixing mapped to the original space; nothing changed.
+    Skipped,
+    /// The fixed formulation is infeasible and no incumbent exists.
+    Infeasible,
+    /// The fixed formulation is infeasible, so the incumbent is optimal and the frontier closed.
+    Closed,
+    /// The tree continues on the restarted formulation from its re-solved root.
+    Restarted(Box<RestartedRoot>),
+    /// The slice budget stopped the restarted root stage; the next slice resumes it.
+    Suspended(SuspendedRestartRoot),
+}
+
+/// A restarted root stage stopped by a slice budget, with the root LP work it measured.
+pub(crate) struct SuspendedRestartRoot {
+    stage: Box<root::SuspendedRootStage>,
+    root_lp_sub_ticks: u64,
+}
+
+/// Root state of the restarted formulation that the tree loop adopts.
+pub(crate) struct RestartedRoot {
+    pub(crate) root_basis: Option<basis::BasisState>,
+    pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+}
+
+/// Re-presolves the original problem under the committed global fixings and re-runs the root
+/// stage on it, so the tree resumes from a cut root relaxation rather than a bare node.
+///
+/// Cuts and clauses are dropped: they were derived on the previous reduced formulation, whose
+/// dual reductions the new presolve need not repeat. Pseudocosts only steer, so they carry over
+/// on every column both formulations keep unmerged.
 pub(crate) fn apply_root_restart(
     coord: &mut commit::CoordinatorState,
     ctx_arc: &mut Arc<state::LevelContext>,
     barrier_runner: &mut barrier::BarrierRunner,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
-    clocks: (&mut clock::GlobalClock, &mut metrics::Metrics),
-) -> Result<Option<bool>, search::SearchError> {
-    let (global_clock, global_metrics) = clocks;
-    match execute_restart(
+    hooks: RootRestartHooks<'_>,
+    cut_schedule: root::RootCutSchedule,
+) -> Result<RootRestartOutcome, search::SearchError> {
+    let new_ctx = match execute_restart(
         coord,
         ctx_arc,
         mip_policy,
         cancel,
-        global_clock,
-        global_metrics,
+        hooks.global_clock,
+        hooks.global_metrics,
     )? {
-        ExecuteRestartOutcome::Infeasible => Ok(Some(false)),
-        ExecuteRestartOutcome::Skipped => Ok(None),
-        ExecuteRestartOutcome::Restarted {
-            ctx: new_ctx,
-            orig_fixings,
+        ExecuteRestartOutcome::Infeasible => return Ok(close_under_cutoff(coord, mip_policy)),
+        ExecuteRestartOutcome::Skipped => return Ok(RootRestartOutcome::Skipped),
+        ExecuteRestartOutcome::Restarted { ctx, orig_fixings } => {
+            coord.orig_fixings = orig_fixings;
+            ctx
+        }
+    };
+    let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
+    coord.pseudocost_table = Arc::new(coord.pseudocost_table.remapped(col_map));
+    coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
+    coord.pseudocosts =
+        coordinator::remap_pending_pseudocosts(std::mem::take(&mut coord.pseudocosts), col_map)
+            .unwrap_or_default();
+    *ctx_arc = new_ctx;
+
+    coord.global_fixings = reduced_costs::GlobalFixingTable::new();
+    coord.pool_rev = coord.pool_rev.saturating_add(1);
+    coord.conflict_store = Arc::new(crate::kernel::conflict::ConflictStore::from_policy(
+        &mip_policy.kernel,
+    ));
+    coord.clauses_rev = coord.clauses_rev.saturating_add(1);
+    coord.paused_tasks.clear();
+    coord.last_primals = None;
+    coord.last_frac_snapshot = None;
+    coord.last_frac_snapshot_rev = 0;
+    coord.last_rens_frac_snapshot_rev = 0;
+    coord.fixings_at_restart = 0;
+    coord.cut_pool = Arc::new(pool::CutPool::with_capacity(
+        usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
+    ));
+
+    run_restarted_root(
+        coord,
+        ctx_arc,
+        barrier_runner,
+        mip_policy,
+        cancel,
+        hooks,
+        (None, cut_schedule),
+    )
+}
+
+/// Runs, or resumes from `resume.0`, the root stage of a restarted formulation and adopts its
+/// outcome: the frontier, worker slots, cut pool, incumbent and dual bound.
+pub(crate) fn run_restarted_root(
+    coord: &mut commit::CoordinatorState,
+    ctx_arc: &Arc<state::LevelContext>,
+    barrier_runner: &mut barrier::BarrierRunner,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    hooks: RootRestartHooks<'_>,
+    resume: (Option<SuspendedRestartRoot>, root::RootCutSchedule),
+) -> Result<RootRestartOutcome, search::SearchError> {
+    let (suspended, cut_schedule) = resume;
+    let (stage, prior_root_lp_sub_ticks) =
+        suspended.map_or((None, 0), |s| (Some(s.stage), s.root_lp_sub_ticks));
+    let epoch_gen = u32::try_from(coord.generation).unwrap_or(u32::MAX);
+    let mut cut_pool = std::mem::replace(
+        &mut coord.cut_pool,
+        Arc::new(pool::CutPool::with_capacity(0)),
+    );
+    let mut root_metrics = metrics::Metrics::new();
+    let clock_before = hooks.global_clock.cumulative_sub_ticks();
+    let execution = barrier_runner.execution().clone();
+    let held_limits = coord.held_limits.clone();
+    let root_out = root::run_root_stage(
+        root::RootStageRequest {
+            ctx: ctx_arc,
+            mip_policy,
+            execution: &execution,
+            carried_incumbent: coord.incumbent.clone(),
+            exact_held: &held_limits,
+            warm_basis: None,
+            is_restart: true,
+            cancel,
+            resume: stage,
+            prior_root_lp_sub_ticks,
+            prior_lp_cost: hooks.global_metrics.lp_cost(),
+            cut_schedule,
+            pre_lp_cap: mip_policy.search.budgets.root_stage_cap,
+        },
+        root::RootStageTargets {
+            cut_pool: Arc::make_mut(&mut cut_pool),
+            fixings: &mut coord.global_fixings,
+            global_clock: hooks.global_clock,
+            global_metrics: &mut root_metrics,
+            heur_ledger: hooks.heur_ledger,
+            observer: hooks.observer,
+        },
+    )?;
+    let root_lp_sub_ticks = prior_root_lp_sub_ticks
+        .saturating_add(root_metrics.phase_sub_ticks(metrics::Phase::RootLp));
+    // Root-stage setup no phase window covers (lowering, propagation setup) is restart overhead.
+    let unattributed = hooks
+        .global_clock
+        .cumulative_sub_ticks()
+        .saturating_sub(clock_before)
+        .saturating_sub(root_metrics.total_phase_sub_ticks());
+    root_metrics.record_phase(metrics::Phase::RestartLexHandoff, unattributed);
+    coordinator::merge_into_metrics(hooks.global_metrics, &root_metrics);
+    coord.cut_pool = cut_pool;
+
+    let (incumbents, root_dual, next) = match root_out {
+        root::RootStageOutcome::Infeasible => {
+            // The formulation changed, so the tree still adopts the (empty) restarted root.
+            return Ok(match close_under_cutoff(coord, mip_policy) {
+                RootRestartOutcome::Closed => {
+                    RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+                        root_basis: None,
+                        root_reduced_costs: None,
+                    }))
+                }
+                other => other,
+            });
+        }
+        root::RootStageOutcome::Optimal {
+            incumbent,
+            dual_bound,
+            root_reduced_costs,
         } => {
-            *ctx_arc = new_ctx;
+            coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            (
+                vec![incumbent],
+                Some(dual_bound),
+                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+                    root_basis: None,
+                    root_reduced_costs,
+                })),
+            )
+        }
+        root::RootStageOutcome::Unbounded { .. } => {
+            reset_bare_root(coord, None, mip_policy);
+            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            (
+                Vec::new(),
+                None,
+                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+                    root_basis: None,
+                    root_reduced_costs: None,
+                })),
+            )
+        }
+        root::RootStageOutcome::Stopped {
+            best_dual_bound,
+            incumbent,
+            root_reduced_costs,
+            suspended,
+            ..
+        } => {
+            reset_bare_root(coord, best_dual_bound.clone(), mip_policy);
+            barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            let next = match suspended {
+                Some(stage) if cut_schedule == root::RootCutSchedule::RunInStage3Resumable => {
+                    RootRestartOutcome::Suspended(SuspendedRestartRoot {
+                        stage,
+                        root_lp_sub_ticks,
+                    })
+                }
+                _ => RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+                    root_basis: None,
+                    root_reduced_costs,
+                })),
+            };
+            (incumbent.into_iter().collect(), best_dual_bound, next)
+        }
+        root::RootStageOutcome::ReadyForTree(ready) => {
+            let ready = *ready;
+            let mut frontier = ready.frontier;
             let mut restarted_frontier =
                 store::FrontierQueue::new(mip_policy.branch.node_selection);
-            restarted_frontier.set_incumbent_present(if coord.incumbent.is_some() {
-                policy::Switch::On
-            } else {
-                policy::Switch::Off
-            });
-            let mut r_node =
-                store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
-            r_node.bound.lower = coord.best_dual_bound.clone();
-            restarted_frontier.push(r_node);
-            coord.frontier = restarted_frontier;
-            coord.global_fixings = reduced_costs::GlobalFixingTable::new();
-            coord.orig_fixings = orig_fixings;
-            coord.cut_pool = Arc::new(pool::CutPool::with_capacity(
-                usize::try_from(mip_policy.cuts.pool_capacity.get()).unwrap_or(4_096),
-            ));
-            coord.pool_rev = coord.pool_rev.saturating_add(1);
-            coord.conflict_store = Arc::new(crate::kernel::conflict::ConflictStore::from_policy(
-                &mip_policy.kernel,
-            ));
-            coord.clauses_rev = coord.clauses_rev.saturating_add(1);
-            coord.pseudocost_table =
-                Arc::new(crate::branch::PseudocostTable::new(0x9e37_79b9_7f4a_7c15));
-            coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
-            coord.pseudocosts = crate::branch::pseudocost::PendingPseudocostUpdates::new();
-            coord.incumbent_kernel_pool.clear();
-            if let Some(crushed) = coord
-                .incumbent
-                .as_ref()
-                .and_then(|inc| commit::crush_incumbent_for_pool(ctx_arc, inc))
-            {
-                let _ =
-                    commit::push_incumbent_kernel_pool(&mut coord.incumbent_kernel_pool, crushed);
+            while let Some(node) = frontier.pop_next() {
+                let mut fresh =
+                    store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
+                fresh.bound = node.bound;
+                fresh.payload = node.payload;
+                restarted_frontier.push(fresh);
             }
-            coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
-            coord.paused_tasks.clear();
-            coord.last_primals = None;
-            coord.last_frac_snapshot = None;
-            coord.last_frac_snapshot_rev = 0;
-            coord.last_rens_frac_snapshot_rev = 0;
-            coord.fixings_at_restart = 0;
-            barrier_runner.rebuild_slots(
+            coord.frontier = restarted_frontier;
+            barrier_runner.reseed_from_root(
                 ctx_arc,
+                barrier::RootSeed {
+                    lowered: ready.lowered,
+                    root_basis: ready.root_basis.clone(),
+                    worker0_lp: ready.initial_worker0_lp,
+                    completion: ready.completion,
+                    zero_root_flags: ready.zero_root_flags,
+                },
                 mip_policy,
-                u32::try_from(coord.generation).unwrap_or(u32::MAX),
+                epoch_gen,
             )?;
-
-            Ok(Some(true))
+            coord.last_primals = ready.root_primals.map(Arc::new);
+            let mut incumbents = ready.verified_incumbents;
+            incumbents.extend(ready.incumbent);
+            (
+                incumbents,
+                ready.best_dual_bound,
+                RootRestartOutcome::Restarted(Box::new(RestartedRoot {
+                    root_basis: ready.root_basis,
+                    root_reduced_costs: ready.root_reduced_costs,
+                })),
+            )
         }
+    };
+
+    if let Some(d) = root_dual
+        && coord.best_dual_bound.as_ref().is_none_or(|cur| d > *cur)
+    {
+        coord.best_dual_bound = Some(d);
     }
+    let mut merged = coord.incumbent.take();
+    for inc in incumbents {
+        merged = commit::merge_inc(merged, Some(inc));
+    }
+    coord.incumbent = merged;
+    coord
+        .frontier
+        .set_incumbent_present(if coord.incumbent.is_some() {
+            policy::Switch::On
+        } else {
+            policy::Switch::Off
+        });
+    coord.incumbent_kernel_pool.clear();
+    if let Some(crushed) = coord
+        .incumbent
+        .as_ref()
+        .and_then(|inc| commit::crush_incumbent_for_pool(ctx_arc, inc))
+    {
+        let _ = commit::push_incumbent_kernel_pool(&mut coord.incumbent_kernel_pool, crushed);
+    }
+    coord.incumbent_rev = coord.incumbent_rev.saturating_add(1);
+
+    Ok(next)
+}
+
+/// Settles a fixed formulation proven infeasible: the fixings only exclude solutions no better
+/// than the incumbent, so an incumbent is optimal; without one the level is infeasible.
+fn close_under_cutoff(
+    coord: &mut commit::CoordinatorState,
+    mip_policy: &policy::MipPolicy,
+) -> RootRestartOutcome {
+    let Some(inc) = coord.incumbent.as_ref() else {
+        return RootRestartOutcome::Infeasible;
+    };
+    coord.best_dual_bound = Some(inc.point.objective.clone());
+    coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+    coord.paused_tasks.clear();
+    RootRestartOutcome::Closed
+}
+
+/// Replaces the frontier with one bare root node carrying `bound` (or the global bound).
+fn reset_bare_root(
+    coord: &mut commit::CoordinatorState,
+    bound: Option<number::Rational>,
+    mip_policy: &policy::MipPolicy,
+) {
+    let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+    let mut r_node = store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
+    r_node.bound.lower = match (bound, coord.best_dual_bound.clone()) {
+        (Some(b), Some(cur)) => Some(if b > cur { b } else { cur }),
+        (b, cur) => b.or(cur),
+    };
+    frontier.push(r_node);
+    coord.frontier = frontier;
+}
+
+/// Maps a column of the pre-restart reduced space onto the restarted one when both keep it as
+/// the same unmerged original column.
+fn restarted_column(
+    old: &state::LevelContext,
+    new: &state::LevelContext,
+    old_col: problem::column::Id,
+) -> Option<problem::column::Id> {
+    let orig = old.problems.postsolve.unmerged_original_column(old_col)?;
+    let new_ps = &new.problems.postsolve;
+    let new_col = match new_ps.column_fates() {
+        None => orig,
+        Some(fates) => match fates.get(orig.slot())? {
+            postsolve::Fate::Kept(col) => *col,
+            _ => return None,
+        },
+    };
+    (new_ps.unmerged_original_column(new_col) == Some(orig)).then_some(new_col)
 }
 
 /// Applies a clean-frontier mid-tree restart: preserves cuts, clauses, pseudocosts, global
@@ -837,15 +1101,210 @@ pub(crate) fn finalize_tree_search(
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::{clock, domain, problem, space};
+    use milp_core::{clock, domain, exec, problem, space};
     use milp_exact::number;
 
-    use crate::branch::{reduced_costs, state, store};
+    use crate::branch::{self, reduced_costs, state, store};
     use crate::cuts::{cut, pool};
     use crate::heur;
-    use crate::kernel::metrics;
+    use crate::kernel::{metrics, structure};
+    use crate::lp_bridge::direct;
     use crate::policy;
-    use crate::search::{self, commit};
+    use crate::search::{self, barrier, commit, root};
+
+    struct RestartFixture {
+        ctx: Arc<state::LevelContext>,
+        coord: commit::CoordinatorState,
+        runner: barrier::BarrierRunner,
+        cols: Vec<problem::column::Id>,
+    }
+
+    /// Covering model `sum x >= n / 4` with costs `1..=n`, an all-ones incumbent and an observed
+    /// pseudocost on every column; `fix` lists the committed global fixings.
+    fn restart_fixture(
+        n: usize,
+        fix: impl Fn(&[problem::column::Id]) -> Vec<reduced_costs::GlobalFixing>,
+    ) -> RestartFixture {
+        let mut b = problem::builder::Builder::new();
+        let cols: Vec<_> = (0..n).map(|_| b.add_binary().expect("x")).collect();
+        let need = i64::try_from(n / 4).expect("need").max(1);
+        b.add_linear_domain(
+            cols.iter().map(|&c| (c, 1)).collect(),
+            domain::Range::AtLeast(need),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("cover");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            cols.iter().zip(1_i64..).map(|(&c, w)| (c, w)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let _ = fixings.merge_fixings(&fix(&cols));
+        let total: i64 = (1_i64..).take(n).sum();
+        let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier,
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings,
+            incumbent: Some(search::IncumbentRecord::for_test(
+                heur::PrimalCandidate {
+                    values: vec![number::Rational::from(1_i64); n],
+                    objective: number::Rational::from(total),
+                    source: heur::CandidateSource::Rounding,
+                    slot: policy::HeuristicSlot::GLOBAL,
+                },
+                vec![number::Rational::from(total)],
+            )),
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: Some(number::Rational::zero()),
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+        let table = Arc::make_mut(&mut coord.pseudocost_table);
+        for &c in &cols {
+            table.record_observation(c, branch::BranchDirection::Up, 1_000, 1, mip.branch.scoring);
+        }
+        let lowered =
+            Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model).expect("lowered"));
+        let runner = barrier::BarrierRunner::new_with_lowered(
+            exec::Execution::Dedicated(exec::WorkerCount::new(1).expect("workers")),
+            exec::SolveId::new(1),
+            &ctx,
+            lowered,
+            None,
+            &mip,
+            0,
+        )
+        .expect("runner");
+
+        RestartFixture {
+            ctx,
+            coord,
+            runner,
+            cols,
+        }
+    }
+
+    fn run_restart(fx: &mut RestartFixture) -> super::RootRestartOutcome {
+        let mip = policy::MipPolicy::default();
+        let mut clock = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut metrics = metrics::Metrics::new();
+        let mut ledger = heur::HeuristicLedger::new();
+        let mut observer = search::NullObserver;
+        super::apply_root_restart(
+            &mut fx.coord,
+            &mut fx.ctx,
+            &mut fx.runner,
+            &mip,
+            None,
+            super::RootRestartHooks {
+                global_clock: &mut clock,
+                global_metrics: &mut metrics,
+                heur_ledger: &mut ledger,
+                observer: &mut observer,
+            },
+            root::RootCutSchedule::RunInStage3,
+        )
+        .expect("restart")
+    }
+
+    #[test]
+    fn root_restart_resolves_the_fixed_root_and_carries_kept_pseudocosts_across_ladder() {
+        for n in [8_usize, 24, 64] {
+            // Fixing the costliest half to zero leaves the cheap half for the restarted root.
+            let mut fx = restart_fixture(n, |cols| {
+                cols.iter()
+                    .skip(n / 2)
+                    .map(|&c| {
+                        reduced_costs::GlobalFixing::new(
+                            c,
+                            domain::Side::Upper,
+                            0,
+                            structure::global_validity(),
+                        )
+                    })
+                    .collect()
+            });
+            let old_ctx = Arc::clone(&fx.ctx);
+            let old_inc = fx
+                .coord
+                .incumbent
+                .as_ref()
+                .map(|i| i.point.objective.clone());
+
+            let outcome = run_restart(&mut fx);
+            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+            assert!(!Arc::ptr_eq(&old_ctx, &fx.ctx));
+            assert_eq!(fx.coord.generation, 1);
+            let inc = fx
+                .coord
+                .incumbent
+                .as_ref()
+                .map(|i| i.point.objective.clone());
+            assert!(inc.is_some() && inc <= old_inc);
+            // The re-solved root either closes the level or opens the restarted generation.
+            if fx.coord.frontier.is_empty() {
+                assert!(fx.coord.best_dual_bound.is_some() && fx.coord.best_dual_bound >= inc);
+            }
+            while let Some(node) = fx.coord.frontier.pop_next() {
+                assert_eq!(node.tree.generation, 1);
+            }
+            for (i, &c) in fx.cols.iter().enumerate() {
+                let mapped = super::restarted_column(&old_ctx, &fx.ctx, c);
+                // A fixed column either leaves the formulation or keeps its fixed bound.
+                if i >= n / 2
+                    && let Some(m) = mapped
+                {
+                    let col = fx.ctx.problems.problem.columns().get(m).expect("col");
+                    assert_eq!(col.upper(), problem::column::Side::Finite(0));
+                }
+                let carried = mapped.and_then(|m| fx.coord.pseudocost_table.entry(m));
+                assert_eq!(carried.is_some(), mapped.is_some());
+            }
+            assert_eq!(fx.coord.pseudocost_table.global_up_mean_ppm(), Some(1_000));
+        }
+    }
+
+    #[test]
+    fn root_restart_on_contradictory_fixings_settles_the_incumbent_across_ladder() {
+        for n in [8_usize, 24, 64] {
+            let mut fx = restart_fixture(n, |cols| {
+                let v = structure::global_validity();
+                cols.first().map_or_else(Vec::new, |&c| {
+                    vec![
+                        reduced_costs::GlobalFixing::new(c, domain::Side::Lower, 1, v),
+                        reduced_costs::GlobalFixing::new(c, domain::Side::Upper, 0, v),
+                    ]
+                })
+            });
+            let inc = fx
+                .coord
+                .incumbent
+                .as_ref()
+                .map(|i| i.point.objective.clone());
+
+            let outcome = run_restart(&mut fx);
+            assert!(matches!(outcome, super::RootRestartOutcome::Closed));
+            assert!(fx.coord.frontier.is_empty());
+            assert_eq!(fx.coord.best_dual_bound, inc);
+
+            fx.coord.incumbent = None;
+            assert!(matches!(
+                run_restart(&mut fx),
+                super::RootRestartOutcome::Infeasible
+            ));
+        }
+    }
 
     #[test]
     fn clean_frontier_restart_preserves_tables_and_requires_high_or_eq_fixings() {

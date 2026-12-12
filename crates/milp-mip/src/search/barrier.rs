@@ -32,6 +32,15 @@ pub(crate) struct EpochViewInput<'a> {
     pub(crate) vipr_rec: Option<&'a cert::ViprRecorder>,
 }
 
+/// Solved root-stage state that seeds worker slots after a root restart.
+pub(crate) struct RootSeed {
+    pub(crate) lowered: Arc<direct::LoweredModel>,
+    pub(crate) root_basis: Option<basis::BasisState>,
+    pub(crate) worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
+    pub(crate) completion: heur::ledger::CompletionAccount,
+    pub(crate) zero_root_flags: bool,
+}
+
 /// Persistent worker pool and slot owner coordinating barrier epochs deterministically.
 pub(crate) struct BarrierRunner {
     execution: exec::Execution,
@@ -82,6 +91,11 @@ impl BarrierRunner {
         lp: Box<session::LpSession>,
         cuts: Vec<pool::WorkerCutRecord>,
     ) -> Self {
+        self.install_worker0_lp(lp, cuts);
+        self
+    }
+
+    fn install_worker0_lp(&self, lp: Box<session::LpSession>, cuts: Vec<pool::WorkerCutRecord>) {
         if let Some(slot_arc) = self.slots.first() {
             let mut slot = slot_arc
                 .lock()
@@ -90,21 +104,22 @@ impl BarrierRunner {
             slot.state.on_lp_rebuilt();
             slot.worker_cuts = cuts;
         }
-
-        self
     }
 
     /// Hands the root heuristics' completion account (measured cost and parked attempt) to
     /// Worker 0, the slot that inherits the root LP.
     pub(crate) fn with_root_completion(self, account: heur::ledger::CompletionAccount) -> Self {
+        self.install_root_completion(account);
+        self
+    }
+
+    fn install_root_completion(&self, account: heur::ledger::CompletionAccount) {
         if let Some(slot_arc) = self.slots.first() {
             let mut slot = slot_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.heur_suite.adopt_completion_account(account);
         }
-
-        self
     }
 
     /// Re-initializes worker slots on a fresh formulation after a root restart.
@@ -115,6 +130,44 @@ impl BarrierRunner {
         epoch_gen: u32,
     ) -> Result<(), search::SearchError> {
         let lowered = Arc::new(direct::lower_kernel_model(&ctx.problems.kernel_model)?);
+        self.reseed_slots(ctx, lowered, None, mip_policy, epoch_gen)
+    }
+
+    /// Re-initializes worker slots from a restarted formulation's solved root stage, so Worker 0
+    /// inherits the root LP and its cuts as on first entry to the tree.
+    pub(crate) fn reseed_from_root(
+        &mut self,
+        ctx: &Arc<state::LevelContext>,
+        seed: RootSeed,
+        mip_policy: &policy::MipPolicy,
+        epoch_gen: u32,
+    ) -> Result<(), search::SearchError> {
+        self.reseed_slots(
+            ctx,
+            seed.lowered,
+            seed.root_basis.as_ref(),
+            mip_policy,
+            epoch_gen,
+        )?;
+        if let Some((lp, cuts)) = seed.worker0_lp {
+            self.install_worker0_lp(lp, cuts);
+        }
+        self.install_root_completion(seed.completion);
+        if seed.zero_root_flags {
+            self.reset_root_cut_flags(mip_policy.cuts.strategy);
+        }
+
+        Ok(())
+    }
+
+    fn reseed_slots(
+        &mut self,
+        ctx: &Arc<state::LevelContext>,
+        lowered: Arc<direct::LoweredModel>,
+        warm_basis: Option<&basis::BasisState>,
+        mip_policy: &policy::MipPolicy,
+        epoch_gen: u32,
+    ) -> Result<(), search::SearchError> {
         let num_workers = self.slots.len().max(1);
         let mut fresh = Vec::with_capacity(num_workers);
         for w in 0..num_workers {
@@ -123,7 +176,7 @@ impl BarrierRunner {
                 wid,
                 ctx,
                 Arc::clone(&lowered),
-                None,
+                warm_basis,
                 mip_policy,
                 epoch_gen,
             )?;
@@ -133,6 +186,11 @@ impl BarrierRunner {
         self.steering_rev.store(1, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    /// The execution context the worker slots run on.
+    pub(crate) const fn execution(&self) -> &exec::Execution {
+        &self.execution
     }
 
     /// Synchronizes worker node allocators for a `CleanFrontier` restart while preserving
