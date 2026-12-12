@@ -121,7 +121,7 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
     }
     let header = lines.first().unwrap();
     assert!(header.ends_with(
-        "final_inc_source\tgap_integral\tprimal_integral\ttree_weight_final\ttree_estimate_error"
+        "final_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error"
     ));
     let legacy: Vec<&str> = lines.get(1).unwrap().split('\t').take(21).collect();
     let legacy_row = milp_bench::BenchRow::parse_tsv_line(&legacy.join("\t"), 2).unwrap();
@@ -133,7 +133,7 @@ fn multilevel_run_cli_and_low_budget_diff_gate_work_end_to_end() {
     assert!(milp_bench::BenchRow::parse_tsv_line(&odd.join("\t"), 2).is_err());
     let pre_tree: Vec<&str> = lines.get(1).unwrap().split('\t').take(27).collect();
     let pre_tree_row = milp_bench::BenchRow::parse_tsv_line(&pre_tree.join("\t"), 2).unwrap();
-    assert_eq!(pre_tree_row.anytime.tree_weight_final, None);
+    assert_eq!(pre_tree_row.anytime.tree_progress_final, None);
     let odd_tree: Vec<&str> = lines.get(1).unwrap().split('\t').take(28).collect();
     assert!(milp_bench::BenchRow::parse_tsv_line(&odd_tree.join("\t"), 2).is_err());
 

@@ -400,8 +400,8 @@ pub struct BenchAnytime {
     pub gap_integral: Option<f64>,
     /// Primal gap integral against the published value ([`integral::Integrals::primal`]).
     pub primal_integral: Option<f64>,
-    /// Final closed tree weight ([`estimate::TreeEstimate::weight_final`]).
-    pub tree_weight_final: Option<f64>,
+    /// Final estimated tree progress ([`estimate::TreeEstimate::progress_final`]).
+    pub tree_progress_final: Option<f64>,
     /// Tree-size estimate error ([`estimate::TreeEstimate::error`]).
     pub tree_estimate_error: Option<f64>,
 }
@@ -479,7 +479,7 @@ pub struct BenchRow {
 
 impl BenchRow {
     /// Tab-separated header line for the unified benchmark schema.
-    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source\tgap_integral\tprimal_integral\ttree_weight_final\ttree_estimate_error";
+    pub const HEADER: &'static str = "suite\tinstance\tgroup\trows\tcols\tstatus\tverdict\tobjective\tbound\tpublished\tcheck\twork\tnodes\tpivots\twall_ms\tdetail\tlevels_done\thas_incumbent\troot_heur_pct\troot_lp_pct\trel_gap\tfirst_inc_source\tfirst_inc_stage\tfirst_inc_work\tfinal_inc_source\tgap_integral\tprimal_integral\ttree_progress_final\ttree_estimate_error";
 
     /// Constructs a new empty [`BenchRow`] with default fields.
     #[must_use]
@@ -541,7 +541,7 @@ impl BenchRow {
             fmt_label(trail.final_inc_source.as_ref()),
             fmt_integral(self.anytime.gap_integral),
             fmt_integral(self.anytime.primal_integral),
-            fmt_tree(self.anytime.tree_weight_final),
+            fmt_tree(self.anytime.tree_progress_final),
             fmt_tree(self.anytime.tree_estimate_error),
         )
     }
@@ -763,9 +763,9 @@ impl BenchRow {
             ),
             None => (None, None),
         };
-        let (tree_weight_final, tree_estimate_error) = match tree_cols {
-            Some((weight_s, error_s)) => (
-                parse_opt_f64(weight_s, "tree_weight_final")?,
+        let (tree_progress_final, tree_estimate_error) = match tree_cols {
+            Some((progress_s, error_s)) => (
+                parse_opt_f64(progress_s, "tree_progress_final")?,
                 parse_opt_f64(error_s, "tree_estimate_error")?,
             ),
             None => (None, None),
@@ -790,7 +790,7 @@ impl BenchRow {
                     incumbent_trail,
                     gap_integral,
                     primal_integral,
-                    tree_weight_final,
+                    tree_progress_final,
                     tree_estimate_error,
                 }
             }
@@ -803,7 +803,7 @@ impl BenchRow {
                 incumbent_trail,
                 gap_integral,
                 primal_integral,
-                tree_weight_final,
+                tree_progress_final,
                 tree_estimate_error,
             },
         };

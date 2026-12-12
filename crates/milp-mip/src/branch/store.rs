@@ -364,6 +364,7 @@ pub struct FrontierQueue {
     last_children: [Option<space_node::NodeId>; 2],
     last_sibling: Option<space_node::NodeId>,
     open_weight: u128,
+    open_bounds: estimate::BoundSum,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,6 +408,7 @@ impl FrontierQueue {
             last_children: [None, None],
             last_sibling: None,
             open_weight: 0,
+            open_bounds: estimate::BoundSum::default(),
         }
     }
 
@@ -456,6 +458,13 @@ impl FrontierQueue {
         self.open_weight
     }
 
+    /// Open-node count and compensated sum of open lower bounds ([`estimate`]), maintained in
+    /// `O(1)` per insertion and removal.
+    #[must_use]
+    pub(crate) const fn open_bounds(&self) -> estimate::BoundSum {
+        self.open_bounds
+    }
+
     /// Exact minimum verified lower bound across all open nodes in `O(1)`.
     #[must_use]
     pub fn min_dual_bound(&self) -> Option<number::Rational> {
@@ -496,6 +505,8 @@ impl FrontierQueue {
         self.open_weight = self
             .open_weight
             .saturating_add(estimate::node_weight(node.tree.depth));
+        self.open_bounds
+            .insert(estimate::bound_value(node.bound.lower.as_ref()));
         if node.tree.parent.is_some() && node.tree.parent == self.last_popped_id {
             if self.last_children[0].is_none() {
                 self.last_children[0] = Some(id);
@@ -652,6 +663,8 @@ impl FrontierQueue {
         self.open_weight = self
             .open_weight
             .saturating_sub(estimate::node_weight(node.tree.depth));
+        self.open_bounds
+            .remove(estimate::bound_value(node.bound.lower.as_ref()));
         let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
         let lower = ExactBoundOrd(node.bound.lower.clone());
         self.by_lower.remove(&LowerKey {
@@ -746,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn open_weight_tracks_push_pop_replace_and_prune_across_sizes() {
+    fn open_weight_and_bounds_track_push_pop_replace_and_prune_across_sizes() {
         use crate::kernel::estimate;
         for n in [1_u32, 8, 64] {
             let mut q = store::FrontierQueue::new(policy::NodeSelectionPolicy::default());
@@ -759,11 +772,18 @@ mod tests {
             q.push(sample_node(0, 2, 0, 0));
             expected = expected - estimate::node_weight(1) + estimate::node_weight(2);
             assert_eq!(q.open_weight(), expected);
+            let mut bounds = estimate::BoundSum::default();
+            for i in 1..n {
+                bounds.insert(Some(f64::from(i)));
+            }
+            bounds.insert(Some(0.0));
+            assert_eq!(q.open_bounds(), bounds);
             let _ = q.prune_dominated(&number::Rational::from(i128::from(n / 2)), true);
             let rest: u128 = std::iter::from_fn(|| q.pop_next())
                 .map(|node| estimate::node_weight(node.tree.depth))
                 .sum();
             assert_eq!(q.open_weight(), 0);
+            assert_eq!(q.open_bounds(), estimate::BoundSum::default());
             assert!(rest <= expected);
         }
     }

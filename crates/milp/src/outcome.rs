@@ -739,11 +739,12 @@ pub struct Stats {
     pub work_units: u64,
     /// Per-phase deterministic work-unit breakdown across all 12 canonical search phases.
     pub phases: PhaseWork,
-    /// Closed fraction of the latest branch-and-bound tree, in parts per million: the summed
-    /// `2^-depth` weight of its settled nodes (`0` when no tree was searched).
+    /// Estimated progress of the latest branch-and-bound tree, in parts per million: its work
+    /// so far over its forecast total work, exactly `1_000_000` only once the tree closed (`0`
+    /// when no tree was searched).
     pub tree_progress_ppm: u32,
-    /// Estimated work units the latest tree still needs, extrapolated from its progress rate
-    /// over the last half of its work; `None` until that rate is measured.
+    /// Estimated work units the latest tree still needs, forecast from its tree weight, sum of
+    /// subtree gaps, and leaf frequency; `None` until the tree has measured work.
     pub tree_remaining_work_units: Option<u64>,
     /// Attribution of the first verified incumbent of the solve, if any.
     pub first_incumbent: Option<IncumbentAttribution>,
@@ -855,7 +856,7 @@ pub enum ProgressEvent {
         dual_bound: Option<exact::Rational>,
         /// Cumulative deterministic work units spent at the commit.
         work_units: u64,
-        /// Closed fraction of the tree after the commit, in parts per million (see
+        /// Estimated tree progress after the commit, in parts per million (see
         /// [`Stats::tree_progress_ppm`]).
         tree_progress_ppm: u32,
         /// Estimated work units the tree still needs after the commit (see

@@ -1,23 +1,23 @@
 //! Accuracy of the solver's online tree-size estimate, recorded from epoch progress events.
 //!
-//! Each `EpochCommitted` event carries the closed `2^-depth` tree weight and, once a progress rate
-//! is measured, the estimated remaining tree work `R`. At work `w` the implied total is `w + R`.
+//! Each `EpochCommitted` event carries the estimated tree progress and, once the tree has measured
+//! work, the estimated remaining tree work `R`. At work `w` the implied total is `w + R`.
 //! When the tree closes (the last commit, or the final statistics after a proof that prunes the
-//! open nodes, report weight `1`), its true total `W*` is the work of the last commit, and the
+//! open nodes, report progress `1`), its true total `W*` is the work of the last commit, and the
 //! error is the work-weighted mean of `|log2((w + R) / W*)|`, each prediction
 //! holding until the next commit. A perfect estimator scores `0`; a factor-two miss throughout
 //! scores `1`. Open trees have no ground truth and report no error. Single-objective runs only.
 
 use milp::outcome;
 
-/// Closed tree weight reported when a tree is fully closed, in parts per million.
+/// Progress reported when a tree is fully closed, in parts per million.
 const CLOSED_PPM: u32 = 1_000_000;
 
 /// Tree-estimate summary of one run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TreeEstimate {
-    /// Final closed tree weight in `[0, 1]` (`None` when no tree epoch was committed).
-    pub weight_final: Option<f64>,
+    /// Final estimated tree progress in `[0, 1]` (`None` when no tree epoch was committed).
+    pub progress_final: Option<f64>,
     /// Work-weighted mean `|log2(predicted / actual total work)|` (`None` unless the tree closed
     /// after at least one prediction).
     pub error: Option<f64>,
@@ -48,10 +48,10 @@ impl TreeRecorder {
     /// Summarizes the run, taking the final closed weight `final_ppm` from the solve statistics.
     #[must_use]
     pub fn finish(&self, final_ppm: u32) -> TreeEstimate {
-        let weight_final =
+        let progress_final =
             (!self.samples.is_empty()).then(|| f64::from(final_ppm) / f64::from(CLOSED_PPM));
         TreeEstimate {
-            weight_final,
+            progress_final,
             error: self.error(final_ppm),
         }
     }
@@ -137,7 +137,7 @@ mod tests {
         assert_eq!(
             rec.finish(0),
             estimate::TreeEstimate {
-                weight_final: None,
+                progress_final: None,
                 error: None
             }
         );
@@ -148,7 +148,7 @@ mod tests {
         for epochs in [2_u64, 3, 10, 100, 1000] {
             for total in [1_000_u64, 1_000_000, 1_000_000_000] {
                 let exact = ladder(epochs, total, 1.0);
-                assert_eq!(exact.weight_final, Some(1.0));
+                assert_eq!(exact.progress_final, Some(1.0));
                 assert!(exact.error.is_some_and(|e| e < 1e-6), "{epochs} {total}");
                 let doubled = ladder(epochs, total, 2.0);
                 assert!(
@@ -170,7 +170,7 @@ mod tests {
         commit(&mut open, 10, 100_000, Some(90));
         commit(&mut open, 20, 200_000, Some(80));
         let est = open.finish(200_000);
-        assert_eq!(est.weight_final, Some(0.2));
+        assert_eq!(est.progress_final, Some(0.2));
         assert_eq!(est.error, None);
 
         let mut no_rate = estimate::TreeRecorder::new();
@@ -191,7 +191,7 @@ mod tests {
             let open = rec.finish(500_000);
             assert_eq!(open.error, None, "{epochs}");
             let proven = rec.finish(1_000_000);
-            assert_eq!(proven.weight_final, Some(1.0));
+            assert_eq!(proven.progress_final, Some(1.0));
             assert!(
                 proven.error.is_some_and(|e| e < 1e-9),
                 "{epochs} {proven:?}"

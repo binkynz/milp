@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Tree progress telemetry: searched trees report a closed weight fraction and remaining-work
+//! Tree progress telemetry: searched trees report a progress fraction and remaining-work
 //! estimate across a size ladder, and the reported values are deterministic.
 
 use milp::{exact, model, options, outcome};
@@ -108,6 +108,14 @@ fn epoch_events_carry_the_tree_estimate_across_ladder() {
         };
         traced += 1;
         assert!(trace.0.iter().all(|&(_, ppm, _)| ppm <= 1_000_000), "n={n}");
+        // Only a closed tree reports full progress, and it has nothing left.
+        assert!(
+            trace
+                .0
+                .iter()
+                .all(|&(_, ppm, rest)| ppm < 1_000_000 || rest == Some(0)),
+            "n={n}"
+        );
         // A proof after the last commit closes the open weight, so statistics end at one.
         assert!(out.is_optimal(), "n={n}");
         assert!(last_ppm <= out.stats().tree_progress_ppm, "n={n}");

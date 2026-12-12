@@ -9,6 +9,7 @@
 pub mod conflict;
 pub(crate) mod conflict_watch;
 pub mod estimate;
+pub(crate) mod forecast;
 pub(crate) mod lp_cost;
 pub mod metrics;
 pub mod model;
