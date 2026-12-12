@@ -1,5 +1,5 @@
 //! Exact, deterministic linear programming (LP) and mixed-integer linear programming (MILP)
-//! solver (**Kernel v3**).
+//! solver.
 //!
 //! `milp` solves pure linear programs, single-objective MILPs, and lexicographic multi-objective
 //! MILPs using exact integer and rational arithmetic for every feasibility check, dual bound, cut,

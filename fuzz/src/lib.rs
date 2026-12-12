@@ -1,4 +1,4 @@
-//! Shared Kernel v3 structure-aware fuzz harnesses and exact differential oracles.
+//! Shared structure-aware fuzz harnesses and exact differential oracles.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]

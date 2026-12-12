@@ -1,6 +1,6 @@
 ---
 name: extend-solver
-description: Checklist for adding a new option, cutting-plane family, primal heuristic, or presolve reduction cleanly to Kernel v3.
+description: Checklist for adding a new option, cutting-plane family, primal heuristic, or presolve reduction cleanly to the solver.
 ---
 
 # Extending the `milp` Solver

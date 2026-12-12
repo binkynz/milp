@@ -14,7 +14,7 @@ crates/
   milp-format/   MPS, SOL, and VIPR parsing/writing, lowering directly to `milp_core::Problem`
   milp-mip/      Unified MIP engine (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`,
                  `cuts`, `branch`, `heur`, `search`, `cert`)
-  milp/          Clean v3 public facade, integration tests, and exact oracles
+  milp/          Clean public facade, integration tests, and exact oracles
   milp-cli/      Thin `milp` binary (`solve`, `check`, `verify`)
 bench/           Standalone benchmark runner, suite manifests, multilevel generator, and diff gates
 specs/           TLC-verified TLA+ specifications (`ClockStackPrefix`, `PoolExecutionLifecycle`,

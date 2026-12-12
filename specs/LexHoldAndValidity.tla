@@ -1,6 +1,6 @@
 ------------------------ MODULE LexHoldAndValidity ------------------------
 (*
- * Formal model of Kernel v3 persistent original-space LexWorkingClone,
+ * Formal model of the persistent original-space LexWorkingClone,
  * lexicographic objective holding, Validity lattice joins, filtering across
  * CutPool, Structure, ConflictClauseStore, and IndicatorConstraints,
  * BasisSnapshot / CrossoverSnapshot handoff, and multi-parent cancel safety.

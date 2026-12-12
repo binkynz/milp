@@ -14,7 +14,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `final_incumbent`). Bookkeeping is `O(1)` per incumbent, charges no work, and never steers
   search. `milp-bench run --out` appends `first_inc_source`, `first_inc_stage`, `first_inc_work`,
   and `final_inc_source` columns.
-- **Kernel v3 solver engine (`milp-mip`):** Unified mixed-integer programming engine across ten
+- **Solver engine (`milp-mip`):** Unified mixed-integer programming engine across ten
   two-level subsystems (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`, `cuts`, `branch`,
   `heur`, `search`, `cert`), enforcing `#![deny(dead_code)]` on `policy::MipPolicy`, six-phase
   native indicator/disjunctive presolve (`Indicator` + `Cardinality` + `Postsolve`/`Replay`),
@@ -32,7 +32,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `--gate-miplib`, `--gate-panel`, `--gate-low-budget`).
 - **Tiered CI verification (`scripts/ci.sh`, `.github/workflows/ci.yml`):** Added `--fast`
   inner-loop mode alongside `--docs-only`, full CI, `--with-tla`, and `--with-nix` verification
-  tiers, plus curated v3 facade examples (`quickstart`, `indicators`, `multi_objective`,
+  tiers, plus curated facade examples (`quickstart`, `indicators`, `multi_objective`,
   `incremental_lp`, `parallel`, `lazy_constraints`, `vipr_proof`, `mps_solve`) and five
   TLC-verified TLA+ specifications under `specs/`.
 
@@ -90,7 +90,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   changed since the last refresh, not the whole trail) and charges long heap drains and forced
   literal cascades in chunks so it observes its frame deadline.
 
-- **Breaking v3 public facade (`crates/milp`):** Rebuilt `milp` as a thin zero-engine-leak facade
+- **Breaking public facade (`crates/milp`):** Rebuilt `milp` as a thin zero-engine-leak facade
   over `model`, `options`, `outcome`, `lp`, `exact`, `exec`, `lazy`, `check`, `certificate`, and
   optional `mps`/`vipr`/`num-rational-interop`. Replaced legacy builders with operator-overloaded
   `model::Model`, `milp::constraint!`, native `Trigger`/`IndicatorMode`/`CardinalitySense` rows,
@@ -106,7 +106,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `src/<subsystem>/<module>.rs` (zero `mod.rs`, zero 3rd-level nesting) and 4-group module-level
   imports workspace-wide via `scripts/check_imports.py`.
 - **Lean `milp-cli`:** Updated the `milp` binary (`solve`, `check`, `verify`) directly onto the
-  v3 `milp` facade API.
+  `milp` facade API.
 - **Staged pre-LP primal pipeline (`milp-mip`, breaking policy):** The pre-LP block runs only
   while no incumbent exists, executes box/lock rounding with one-opt repair, fix-and-propagate,
   rapid constructive search, and jump/walk repair in canonical order, and stops at the first

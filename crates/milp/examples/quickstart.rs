@@ -1,4 +1,4 @@
-//! Quickstart example for `milp` Kernel v3.
+//! Quickstart example for `milp`.
 
 use std::str::FromStr as _;
 

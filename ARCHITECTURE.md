@@ -14,7 +14,7 @@ Published crates (6):
              ├──▶ milp-simplex (depends on `milp-exact`, `milp-core` default, `thiserror`)
              ├──▶ milp-format (depends on `milp-exact/bigint`, `milp-core/bigint`, `flate2`; optional `vipr`)
              └──▶ milp-mip (depends on `milp-exact/bigint`, `milp-core/bigint`, `milp-simplex`; optional `serde`, `vipr` -> `milp-format/vipr`)
-                    └──▶ milp (v3 facade over `milp-exact`, `milp-core`, `milp-simplex`, `milp-mip`; optional `mps`, `vipr`, `num-rational-interop`)
+                    └──▶ milp (facade over `milp-exact`, `milp-core`, `milp-simplex`, `milp-mip`; optional `mps`, `vipr`, `num-rational-interop`)
 
 Unpublished workspace packages (`publish = false`):
   milp-cli (`crates/milp-cli`) ──▶ milp (`mps`, `vipr`, `num-rational-interop`), milp-exact/bigint, milp-format/vipr, clap, serde_json
@@ -45,7 +45,7 @@ order: `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `mi
 - **`milp-mip`**: Unified MILP engine organizing `policy`, `kernel`, `lp_bridge`, `presolve`,
   `symmetry`, `cuts`, `branch`, `heur`, `search`, and `cert` without `milp-format` in default
   features.
-- **`milp`**: Thin caller-facing v3 facade exposing `model`, `options`, `outcome`, `lp`, `exact`,
+- **`milp`**: Thin caller-facing facade exposing `model`, `options`, `outcome`, `lp`, `exact`,
   `exec`, `lazy`, `check`, `certificate`, and optional `mps`/`vipr`/`num-rational-interop`. Pure LPs
   dispatch straight to `milp-simplex` with zero branch-and-bound overhead. Default features exclude
   `milp-format`, `flate2`, `serde`, `clap`, `rayon`, and `tokio`.
@@ -54,7 +54,7 @@ order: `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `mi
   `miplib`), deterministic `multilevel` OR generator, curated `canary` suite, `--phases-out`
   telemetry, and paired regression gates.
 
-## Kernel v3 Architecture
+## Kernel Architecture
 
 - **Uniform 2-level module layout:** Every crate uses `src/<subsystem>.rs` plus
   `src/<subsystem>/<module>.rs` with zero `mod.rs` files and zero 3rd-level nesting. Imports follow
@@ -71,7 +71,7 @@ order: `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `mi
   (`ActiveOn::{Zero, One}`, `IndicatorMode::{If, OnlyIf, Iff}`), and native `Cardinality` rows
   end-to-end from `milp-format` and `milp::model` through `kernel`, `presolve`, `symmetry`,
   propagation, and exact checking, eliminating downstream pattern-matching heuristics.
-- **Thin v3 facade (`derive_policies`):** Minimal user-intent `options::Options` and
+- **Thin facade (`derive_policies`):** Minimal user-intent `options::Options` and
   `CertifiedOptions` map purely through exhaustive `#![deny(dead_code)]` `derive_policies` onto
   validated `MipPolicy` (`#![deny(dead_code)]`) and `SimplexPolicy` (`#![deny(dead_code)]`).
 - **Consolidated `milp-simplex` & `lp_bridge`:** Sparse and L1-tiled dense LU factorization,

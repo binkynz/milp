@@ -59,7 +59,7 @@ fn replays_existing_and_v3_fuzz_corpora_across_all_8_targets() {
         failures.join("\n")
     );
 
-    // Encode and replay curated v3 seeds through all MILP/v3 fuzz harnesses directly.
+    // Encode and replay curated seeds through all MILP fuzz harnesses directly.
     for (name, fuzz_spec) in &generator::curated_v3_milp_seeds() {
         let encoded = fuzz_spec.encode();
         generator::check_milp_exact(&encoded)

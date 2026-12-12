@@ -69,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `milp-simplex` | Consolidated bounded-variable dual simplex LP engine with exact certificates |
 | `milp-format` | Decimal-preserving `.mps`/`.mps.gz` IR lowering, `.sol`/`.json` codecs, optional `vipr` |
 | `milp-mip` | Unified MILP engine (`policy`, `kernel`, `lp_bridge`, `presolve`, `symmetry`, `cuts`, `branch`, `heur`, `search`, `cert`) |
-| `milp` | Public v3 solver facade (`model`, `lp`, `options`, `outcome`, `check`, optional `mps`/`vipr`) |
+| `milp` | Public solver facade (`model`, `lp`, `options`, `outcome`, `check`, optional `mps`/`vipr`) |
 | `milp-cli` | Standalone `milp` binary (`solve`, `check`, `verify`) *(unpublished)* |
 
 See [ARCHITECTURE.md](https://github.com/binkynz/milp/blob/main/ARCHITECTURE.md) for crate boundaries, `DetClock` invariants, and `bench/` suites.

@@ -1,6 +1,6 @@
 ----------------------- MODULE PoolExecutionLifecycle -----------------------
 (*
- * Formal model of the concurrent v3 solver execution pool and unified
+ * Formal model of the concurrent solver execution pool and unified
  * SolveDriver lifecycle across BeforeLpRace, ParRoot, BranchAndCut, and
  * persistent multi-level LexWorkingClone continuation.
  *
