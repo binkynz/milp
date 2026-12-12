@@ -433,8 +433,8 @@ fn pure_lps_through_the_mip_entry_point_match_the_lp_path() {
     assert!(out_unb.is_unbounded(), "{out_unb:?}");
     support::assert_outcome_valid("unbounded_odd_lp", &built_unb, &out_unb);
 
-    // An LP the simplex engine cannot settle reports the engine's own stop, as the LP path does,
-    // never an unlimited work budget as exhausted.
+    // An optimum resting on stand-ins whose basic values no f64 iterate holds settles as
+    // unbounded on both paths.
     let mut hard_m = model::Model::new();
     let h1 = hard_m.real_var(0.0..).unwrap();
     let h2 = hard_m.real_var(0.0..).unwrap();
@@ -444,16 +444,10 @@ fn pure_lps_through_the_mip_entry_point_match_the_lp_path() {
     hard_m.maximize(2 * h1 + 3 * h2).unwrap();
     let built_hard = hard_m.build().unwrap();
     let lp_hard = built_hard.to_lp().unwrap().solve().unwrap();
+    assert_eq!(lp_hard.status(), lp::Status::Unbounded);
     let out_hard = built_hard.solve(&options::Options::default()).unwrap();
-    if let Some(unknown) = out_hard.as_unknown() {
-        assert_eq!(
-            Some(unknown.reason()),
-            lp_hard.stop_reason(),
-            "{out_hard:?}"
-        );
-    } else {
-        assert!(out_hard.is_unbounded(), "{out_hard:?}");
-    }
+    assert!(out_hard.is_unbounded(), "{out_hard:?}");
+    support::assert_outcome_valid("unbounded_stand_in_lp", &built_hard, &out_hard);
 }
 
 #[test]

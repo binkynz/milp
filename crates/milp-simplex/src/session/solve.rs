@@ -708,51 +708,62 @@ pub(in crate::session) mod run {
                 // checks pass keeps the path it always had.
                 iteration::Exit::Optimal => {
                     let scope = self.dual.scope();
-                    match self
-                        .proof
-                        .confirm(model, scaling, self.state, self.counters, scope)?
-                    {
-                        vertex::Fit::Within => match self.dual.check(self.state, scaling)? {
-                            unscaled::Ruling::Optimal => Step::Optimal,
-                            unscaled::Ruling::Recheck => Step::Continue,
-                            unscaled::Ruling::Retry(exponent) => {
-                                // The first rejected optimum's bound is kept: weak duality makes it
-                                // a bound whatever the retry's pivots reach.
-                                if !self.dual.retrying() {
-                                    let value = self.proof.leaving(
-                                        model,
-                                        scaling,
+                    let fit =
+                        self.proof
+                            .confirm(model, scaling, self.state, self.counters, scope)?;
+                    let settled = match fit {
+                        vertex::Fit::Within => dual::session::Settlement::Settled,
+                        vertex::Fit::Outside => self.dual.unconfirmed(
+                            model,
+                            self.state,
+                            scaling,
+                            self.counters,
+                            cancel,
+                        )?,
+                    };
+                    match settled {
+                        dual::session::Settlement::Settled => {
+                            match self.dual.check(self.state, scaling)? {
+                                unscaled::Ruling::Optimal => Step::Optimal,
+                                unscaled::Ruling::Recheck => Step::Continue,
+                                unscaled::Ruling::Retry(exponent) => {
+                                    // The first rejected optimum's bound is kept: weak duality makes it
+                                    // a bound whatever the retry's pivots reach.
+                                    if !self.dual.retrying() {
+                                        let value = self.proof.leaving(
+                                            model,
+                                            scaling,
+                                            self.state,
+                                            self.counters,
+                                        )?;
+                                        self.dual
+                                            .hold(value.map(|value| {
+                                                retry::Held::new(value, self.binding)
+                                            }));
+                                    }
+                                    match self.dual.retry(
                                         self.state,
+                                        scaling,
                                         self.counters,
-                                    )?;
-                                    self.dual.hold(
-                                        value.map(|value| retry::Held::new(value, self.binding)),
-                                    );
-                                }
-                                match self.dual.retry(
-                                    self.state,
-                                    scaling,
-                                    self.counters,
-                                    exponent,
-                                    cutoff,
-                                    cancel,
-                                )? {
-                                    dual::StartOutcome::Started => Step::Continue,
-                                    dual::StartOutcome::Cancelled => {
-                                        Step::Stop(solve::Cause::Cancelled)
+                                        exponent,
+                                        cutoff,
+                                        cancel,
+                                    )? {
+                                        dual::StartOutcome::Started => Step::Continue,
+                                        dual::StartOutcome::Cancelled => {
+                                            Step::Stop(solve::Cause::Cancelled)
+                                        }
                                     }
                                 }
+                                // Stopped here rather than in the dual simplex, so distrusted here.
+                                unscaled::Ruling::Exhausted => {
+                                    self.dual.distrust();
+                                    Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
+                                }
                             }
-                            // Stopped here rather than in the dual simplex, so distrusted here.
-                            unscaled::Ruling::Exhausted => {
-                                self.dual.distrust();
-                                Step::Stop(solve::Cause::Numerical(solve::Trouble::Dual))
-                            }
-                        },
-                        vertex::Fit::Outside => self
-                            .dual
-                            .unconfirmed(model, self.state, scaling, self.counters, cancel)?
-                            .map_or(Step::Continue, Step::Stop),
+                        }
+                        dual::session::Settlement::Continue => Step::Continue,
+                        dual::session::Settlement::Stop(cause) => Step::Stop(cause),
                     }
                 }
                 iteration::Exit::Budget => Step::Stop(solve::Cause::Budget),

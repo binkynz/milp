@@ -484,6 +484,44 @@ mod tests {
         assert_eq!(ray.entries(), &[(x, 1)]);
     }
 
+    // `min -2x - 3y` over `3x - 7y <= 5`, `x, y >= 0` with steered upper sides: the optimum rests
+    // on `x`'s stand-in and the row's, with `y = 4·2^53/7` basic, which no f64 iterate holds to the
+    // vertex check's tolerance. It is settled, not numerical trouble, and `x`'s edge is the ray.
+    #[test]
+    fn optimum_resting_on_outward_stand_ins_settles_with_an_exact_edge_ray() {
+        let mut build = builder::Builder::new();
+        let steered = column::Steering {
+            lower: column::SideRole::Owned,
+            upper: column::SideRole::Steering,
+        };
+        let x = build.steered(fixture::bounds(0, 1 << 53), steered).unwrap();
+        let y = build.steered(fixture::bounds(0, 1 << 53), steered).unwrap();
+        build
+            .row(fixture::terms([(x, 3), (y, -7)]), row::Range::AtMost(5))
+            .unwrap();
+        let (build, _) = build.objective(fixture::terms([(x, -2), (y, -3)])).unwrap();
+        let mut solver =
+            session::Session::new(Arc::new(build.build()), policy::SimplexPolicy::default());
+        let outcome = solver
+            .solve(solve::Request {
+                budget: solve::Budget::new(solve::Pivots::new(100)),
+                cutoff: None,
+                bound: solve::Bound::Asked,
+            })
+            .unwrap();
+        let solve::Outcome::Optimal(view) = outcome else {
+            panic!("expected a settled optimum, got {outcome:?}");
+        };
+        let rays: Vec<_> = view
+            .ray_candidates()
+            .filter_map(|(column, _)| view.ray(column))
+            .collect();
+        assert!(
+            rays.iter().any(|ray| ray.entries() == [(x, 7), (y, 3)]),
+            "{rays:?}"
+        );
+    }
+
     #[test]
     fn primal_dual_verification_pauses_det_clock() {
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());

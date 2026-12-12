@@ -3068,7 +3068,7 @@ mod tests_remedies {
         assert_eq!(
             dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
-            None
+            dual::session::Settlement::Continue
         );
         assert_eq!(
             state.partition().status(v0).unwrap(),
@@ -3079,7 +3079,7 @@ mod tests_remedies {
         assert_eq!(
             dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
-            None
+            dual::session::Settlement::Continue
         );
         assert_eq!(
             state.partition().status(v0).unwrap(),
@@ -3096,7 +3096,7 @@ mod tests_remedies {
         assert_eq!(
             dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
-            Some(solve::Cause::Numerical(solve::Trouble::Vertex))
+            dual::session::Settlement::Stop(solve::Cause::Numerical(solve::Trouble::Vertex))
         );
 
         // If the bound was narrowed away from the built steering bound, it is not retreated.
@@ -3125,13 +3125,13 @@ mod tests_remedies {
             dual2
                 .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
                 .unwrap(),
-            None
+            dual::session::Settlement::Continue
         );
         assert_eq!(
             dual2
                 .unconfirmed(&model, &mut narrowed, &scaling, &mut counters, None)
                 .unwrap(),
-            Some(solve::Cause::Numerical(solve::Trouble::Vertex))
+            dual::session::Settlement::Stop(solve::Cause::Numerical(solve::Trouble::Vertex))
         );
     }
 
@@ -3188,7 +3188,7 @@ mod tests_remedies {
         assert_eq!(
             dual.unconfirmed(&model, &mut state, &scaling, &mut counters, None)
                 .unwrap(),
-            None
+            dual::session::Settlement::Continue
         );
         assert_eq!(dual.basis.pricing().mode(), pricing::Mode::Dse);
         assert_ne!(
@@ -3248,7 +3248,7 @@ mod tests_remedies {
             dual2
                 .unconfirmed(&model, &mut state2, &scaling, &mut counters, None)
                 .unwrap(),
-            None
+            dual::session::Settlement::Continue
         );
         assert_eq!(dual2.basis.pricing().mode(), pricing::Mode::Dse);
         assert_eq!(
@@ -3586,7 +3586,7 @@ mod tests_remedies {
         let outcome = dual
             .unconfirmed(&model, &mut state, &scaling, &mut counters, None)
             .unwrap();
-        assert!(outcome.is_none());
+        assert_eq!(outcome, dual::session::Settlement::Continue);
         assert!(!dual.basis.inverse().stale());
         assert_eq!(
             dual.session.strictness,

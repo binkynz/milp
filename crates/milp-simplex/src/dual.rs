@@ -714,6 +714,16 @@ pub(crate) mod session {
         Retreated,
     }
 
+    // Where an optimum's exact vertex check leads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Settlement {
+        // Pivot on from the recomputed iterate.
+        Continue,
+        // Settle the optimum: its vertex passed, or rests on a stand-in pushed outward.
+        Settled,
+        Stop(solve::Cause),
+    }
+
     impl Strictness {
         pub(super) fn allowance(self, tolerance: f64) -> domain::Allowance {
             match self {
@@ -876,7 +886,10 @@ pub(crate) mod session {
         // were judged under the loose one. If strict tolerances still fail and nonbasics rest on a
         // single steering stand-in side with dual-feasible opposite reduced costs, retreat them to
         // their finite bounds and recompute x_B once so 53-bit stand-in cancellation does not mask a
-        // valid vertex. Any further failure is numerical trouble.
+        // valid vertex. A vertex that still fails while a nonbasic rests on a stand-in its reduced
+        // cost pushes outward is settled: its values are spanned by 2^53 stand-ins no f64 iterate
+        // resolves to the check's tolerance, and the caller certifies that basis's exact edge ray
+        // or verifies it exactly. Any other failure is numerical trouble.
         pub(crate) fn unconfirmed(
             &mut self,
             model: &model::Model,
@@ -884,7 +897,7 @@ pub(crate) mod session {
             scaling: &scale::Scaling,
             counters: &mut counter::Counters,
             cancel: Option<&AtomicBool>,
-        ) -> Result<Option<solve::Cause>, crate::session::InvariantError> {
+        ) -> Result<Settlement, crate::session::InvariantError> {
             match self.session.strictness {
                 Strictness::Loose => {
                     self.session.strictness = Strictness::Strict;
@@ -898,19 +911,19 @@ pub(crate) mod session {
                             .basis
                             .refactor(state, scaling, counters, None, cancel)?
                         else {
-                            return Ok(Some(solve::Cause::Cancelled));
+                            return Ok(Settlement::Stop(solve::Cause::Cancelled));
                         };
                         self.step.budget.charge(work);
                     }
                     state.lose_moved();
                     self.basis.primal(state, scaling)?;
-                    Ok(None)
+                    Ok(Settlement::Continue)
                 }
                 Strictness::Strict => {
                     let tolerance = self.basis.tolerances().numerical.feasibility.dual;
                     let retreated = Self::retreat_steering(model, state, tolerance)?;
                     if retreated == 0 {
-                        return Ok(Some(solve::Cause::Numerical(solve::Trouble::Vertex)));
+                        return Self::settle_steered(model, state, tolerance);
                     }
 
                     self.session.strictness = Strictness::Retreated;
@@ -922,16 +935,55 @@ pub(crate) mod session {
                             .basis
                             .refactor(state, scaling, counters, None, cancel)?
                         else {
-                            return Ok(Some(solve::Cause::Cancelled));
+                            return Ok(Settlement::Stop(solve::Cause::Cancelled));
                         };
                         self.step.budget.charge(work);
                     }
                     state.lose_moved();
                     self.basis.primal(state, scaling)?;
-                    Ok(None)
+                    Ok(Settlement::Continue)
                 }
-                Strictness::Retreated => Ok(Some(solve::Cause::Numerical(solve::Trouble::Vertex))),
+                Strictness::Retreated => {
+                    let tolerance = self.basis.tolerances().numerical.feasibility.dual;
+                    Self::settle_steered(model, state, tolerance)
+                }
             }
+        }
+
+        // Settles a failed vertex if some nonbasic rests on a stand-in side in force whose reduced
+        // cost pushes it outward beyond the dual tolerance; otherwise it is numerical trouble.
+        fn settle_steered(
+            model: &model::Model,
+            state: &state::State,
+            dual_tolerance: f64,
+        ) -> Result<Settlement, crate::session::InvariantError> {
+            if model.steered() {
+                for slot in 0..state.partition().vars() {
+                    let var = slot::Var::from_slot(slot);
+                    let steering = match model.bounds(var) {
+                        Some(built) => model
+                            .steering_of(var)
+                            .in_force(built, state.domain().bounds(var)?),
+                        None => model.steering_of(var),
+                    };
+                    let reduced = state.price().reduced(var)?;
+                    let outward = match state.partition().status(var)? {
+                        partition::Status::Lower => {
+                            steering.lower.is_steering() && reduced > dual_tolerance
+                        }
+                        partition::Status::Upper => {
+                            steering.upper.is_steering() && reduced < -dual_tolerance
+                        }
+                        partition::Status::Basic(_) => false,
+                    };
+                    if outward {
+                        return Ok(Settlement::Settled);
+                    }
+                }
+            }
+            Ok(Settlement::Stop(solve::Cause::Numerical(
+                solve::Trouble::Vertex,
+            )))
         }
 
         fn retreat_steering(
