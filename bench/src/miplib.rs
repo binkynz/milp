@@ -238,8 +238,12 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
         .with_parallelism(parallelism);
 
     let mut recorder = RunRecorder {
-        gap: integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned())),
+        gap: integral::GapRecorder::new(
+            reference_bound(entry, parsed.sense()),
+            integral::Horizon::from_budget(work_limit),
+        ),
         tree: estimate::TreeRecorder::new(),
+        last_event_work: 0,
     };
     let cancel = exec::CancelToken::new();
     let timed = runner::run_with_timeout(req.timeout, &cancel, || {
@@ -284,12 +288,49 @@ pub fn run_instance(entry: &manifest::MiplibEntry, req: &MiplibRunRequest<'_>) -
 struct RunRecorder {
     gap: integral::GapRecorder,
     tree: estimate::TreeRecorder,
+    last_event_work: u64,
 }
 
 impl outcome::Observer for RunRecorder {
     fn on_event(&mut self, event: &outcome::ProgressEvent) {
+        if let outcome::ProgressEvent::IncumbentAccepted { work_units, .. }
+        | outcome::ProgressEvent::DualBoundImproved { work_units, .. }
+        | outcome::ProgressEvent::EpochCommitted { work_units, .. } = event
+        {
+            self.last_event_work = self.last_event_work.max(*work_units);
+        }
         self.gap.on_event(event);
         self.tree.on_event(event);
+    }
+}
+
+fn reference_bound(
+    entry: &manifest::MiplibEntry,
+    sense: fmt_mps::Sense,
+) -> Option<integral::ReferenceBound> {
+    let integral_sense = match sense {
+        fmt_mps::Sense::Minimise => integral::Sense::Minimize,
+        fmt_mps::Sense::Maximise => integral::Sense::Maximize,
+    };
+    match entry.published_bound()? {
+        manifest::published::PublishedBound::Optimal(v) => {
+            Some(integral::ReferenceBound::Optimal(v))
+        }
+        manifest::published::PublishedBound::Best(v) => Some(integral::ReferenceBound::BestKnown {
+            value: v,
+            sense: integral_sense,
+        }),
+        manifest::published::PublishedBound::Infeasible
+        | manifest::published::PublishedBound::Unbounded
+        | manifest::published::PublishedBound::Unknown => None,
+    }
+}
+
+fn closure_for_status(status: &str) -> integral::Closure {
+    if matches!(status, "optimal" | "infeasible" | "unbounded") {
+        integral::Closure::Proven
+    } else {
+        integral::Closure::Open
     }
 }
 
@@ -403,23 +444,32 @@ fn evaluate_miplib_outcome(
     };
 
     let stats = out.stats();
-    let tree = recorder.tree.finish(stats.tree_progress_ppm);
+    let clock_work = out
+        .levels()
+        .first()
+        .map_or(stats.work_units, |lvl| lvl.work_units)
+        .max(stats.work_units)
+        .max(recorder.last_event_work);
+    let detail = if detail == "-" {
+        runner::stop_detail(out, status, clock_work, budget)
+    } else {
+        detail
+    };
+    let closure = closure_for_status(status);
+    let tree = recorder.tree.finish(stats.tree_progress_ppm, clock_work);
+    let tree_estimate_error = if closure == integral::Closure::Proven {
+        tree.error
+    } else {
+        None
+    };
     let integrals = recorder.gap.finish(&integral::Terminal {
         objective: objective.as_ref(),
         bound: bound.as_ref(),
-        closure: if matches!(
-            status,
-            "optimal" | "infeasible" | "unbounded" | "infeasible-or-unbounded"
-        ) {
-            integral::Closure::Proven
-        } else {
-            integral::Closure::Open
-        },
-        work_used: stats.work_units,
-        budget,
+        closure,
+        work_used: clock_work,
     });
     let phases = crate::BenchPhases::from_stats(stats);
-    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(stats.work_units);
+    let (root_heur_pct, root_lp_pct) = phases.root_shares_pct(clock_work);
     crate::BenchRow {
         id: crate::BenchIdentity {
             suite: "miplib".to_owned(),
@@ -438,7 +488,7 @@ fn evaluate_miplib_outcome(
             detail,
         },
         stats: crate::BenchStats {
-            work: stats.work_units,
+            work: clock_work,
             nodes: stats.nodes,
             pivots: stats.simplex_pivots,
             wall_ms: started.elapsed().as_millis(),
@@ -453,7 +503,7 @@ fn evaluate_miplib_outcome(
             gap_integral: Some(integrals.gap),
             primal_integral: integrals.primal,
             tree_progress_final: tree.progress_final,
-            tree_estimate_error: tree.error,
+            tree_estimate_error,
         },
         phases: Some(phases),
     }
@@ -502,13 +552,12 @@ fn judge_trivial_infeasible(
     started: Instant,
 ) -> crate::BenchRow {
     let trivial =
-        integral::GapRecorder::new(entry.published_bound().and_then(|b| b.value().cloned()))
+        integral::GapRecorder::new(reference_bound(entry, sense), integral::Horizon::WorkUsed)
             .finish(&integral::Terminal {
                 objective: None,
                 bound: None,
                 closure: integral::Closure::Proven,
                 work_used: 0,
-                budget: 0,
             });
     let (verdict, detail) = match entry.published_bound() {
         Some(pub_bound) => match pub_bound.judge(sense, "infeasible", None, None) {
@@ -599,5 +648,163 @@ fn error_row(
         },
         anytime: crate::BenchAnytime::default(),
         phases: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    use milp_format::mps as fmt_mps;
+
+    use crate::{integral, manifest};
+
+    fn synthetic_entry(status: &str, value: Option<&str>) -> manifest::MiplibEntry {
+        manifest::MiplibEntry {
+            name: "synthetic_case".to_owned(),
+            sha256: String::new(),
+            status: status.to_owned(),
+            value: value.map(ToOwned::to_owned),
+            class: "core".to_owned(),
+            panel: None,
+        }
+    }
+
+    #[test]
+    fn infeasible_or_unbounded_maps_to_open_closure() {
+        assert_eq!(
+            super::closure_for_status("optimal"),
+            integral::Closure::Proven
+        );
+        assert_eq!(
+            super::closure_for_status("infeasible"),
+            integral::Closure::Proven
+        );
+        assert_eq!(
+            super::closure_for_status("unbounded"),
+            integral::Closure::Proven
+        );
+        assert_eq!(
+            super::closure_for_status("infeasible-or-unbounded"),
+            integral::Closure::Open
+        );
+        assert_eq!(
+            super::closure_for_status("feasible"),
+            integral::Closure::Open
+        );
+        assert_eq!(
+            super::closure_for_status("unknown"),
+            integral::Closure::Open
+        );
+        assert_eq!(
+            super::closure_for_status("timeout"),
+            integral::Closure::Open
+        );
+
+        // Verify an `infeasible-or-unbounded` run with no incumbent keeps gap_integral == 1.0.
+        let rec = integral::GapRecorder::new(None, integral::Horizon::from_budget(100));
+        let integrals = rec.finish(&integral::Terminal {
+            objective: None,
+            bound: None,
+            closure: super::closure_for_status("infeasible-or-unbounded"),
+            work_used: 25,
+        });
+        assert!((integrals.gap - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stop_detail_encodes_work_limit_memory_limit_and_post_budget_overrun() {
+        let mut m = milp::model::Model::new();
+        let x = m.bin_var().unwrap();
+        m.minimize(x).unwrap();
+        let built = m.build().unwrap();
+        let out = built.solve(&milp::options::Options::default()).unwrap();
+
+        assert_eq!(
+            crate::runner::stop_detail(&out, "optimal", 50_000, 100_000),
+            "-"
+        );
+        assert_eq!(
+            crate::runner::stop_detail(&out, "optimal", 120_000, 100_000),
+            "budget:100000"
+        );
+        assert_eq!(
+            crate::runner::stop_detail(&out, "timeout", 50_000, 100_000),
+            "wall-clock timeout"
+        );
+
+        // Two-row knapsack with tiny work budget stops with `StopReason::WorkLimit`.
+        let mut km = milp::model::Model::new();
+        let xs: Vec<milp::model::Var> = (0..20).map(|_| km.bin_var().unwrap()).collect();
+        let row1: milp::model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(4 + (i * 7) % 23).unwrap()))
+            .collect();
+        let row2: milp::model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(3 + (i * 11) % 23).unwrap()))
+            .collect();
+        let obj: milp::model::LinearExpr = xs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, i64::try_from(9 + (i * 5) % 19).unwrap()))
+            .collect();
+        km.constrain(row1.le(101)).unwrap();
+        km.constrain(row2.le(101)).unwrap();
+        km.maximize(obj).unwrap();
+        let kbuilt = km.build().unwrap();
+        let kopts = milp::options::Options::new().with_budget(milp::options::Budget::Work(
+            milp::options::WorkUnits::new(50).unwrap(),
+        ));
+        let kout = kbuilt.solve(&kopts).unwrap();
+        if matches!(
+            kout,
+            milp::outcome::Outcome::Feasible(_) | milp::outcome::Outcome::Unknown(_)
+        ) {
+            let level_work = kout
+                .levels()
+                .first()
+                .map_or(kout.stats().work_units, |l| l.work_units);
+            let cw = level_work.max(kout.stats().work_units);
+            assert_eq!(
+                crate::runner::stop_detail(&kout, "feasible", cw, 50),
+                "work_limit:50"
+            );
+        }
+    }
+
+    #[test]
+    fn reference_bound_preserves_best_vs_optimal_and_sense() {
+        let hundred = BigRational::from_integer(BigInt::from(100));
+        let best_entry = synthetic_entry("best", Some("100"));
+        assert_eq!(
+            super::reference_bound(&best_entry, fmt_mps::Sense::Minimise),
+            Some(integral::ReferenceBound::BestKnown {
+                value: hundred.clone(),
+                sense: integral::Sense::Minimize,
+            })
+        );
+        assert_eq!(
+            super::reference_bound(&best_entry, fmt_mps::Sense::Maximise),
+            Some(integral::ReferenceBound::BestKnown {
+                value: hundred.clone(),
+                sense: integral::Sense::Maximize,
+            })
+        );
+
+        let opt_entry = synthetic_entry("opt", Some("100"));
+        assert_eq!(
+            super::reference_bound(&opt_entry, fmt_mps::Sense::Maximise),
+            Some(integral::ReferenceBound::Optimal(hundred))
+        );
+
+        let inf_entry = synthetic_entry("inf", None);
+        assert_eq!(
+            super::reference_bound(&inf_entry, fmt_mps::Sense::Minimise),
+            None
+        );
     }
 }

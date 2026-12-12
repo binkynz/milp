@@ -2,11 +2,13 @@
 //!
 //! Each `EpochCommitted` event carries the estimated tree progress and, once the tree has measured
 //! work, the estimated remaining tree work `R`. At work `w` the implied total is `w + R`.
-//! When the tree closes (the last commit, or the final statistics after a proof that prunes the
-//! open nodes, report progress `1`), its true total `W*` is the work of the last commit, and the
-//! error is the work-weighted mean of `|log2((w + R) / W*)|`, each prediction
-//! holding until the next commit. A perfect estimator scores `0`; a factor-two miss throughout
-//! scores `1`. Open trees have no ground truth and report no error. Single-objective runs only.
+//! When the tree closes, its true total `W*` is the last commit's work if that commit closed the
+//! tree (`ppm == 1_000_000`), or the final proof work (`final_work.max(last.work)`) when a proof
+//! prunes the open nodes after the last commit. The error is the work-weighted mean of
+//! `|log2((w + R) / W*)|`, each prediction holding until the next commit (or until `W*` for the
+//! last commit when proof closes afterward). A perfect estimator scores `0`; a factor-two miss
+//! throughout scores `1`. Open trees have no ground truth and report no error. Single-objective
+//! runs only.
 
 use milp::outcome;
 
@@ -45,23 +47,32 @@ impl TreeRecorder {
         }
     }
 
-    /// Summarizes the run, taking the final closed weight `final_ppm` from the solve statistics.
+    /// Summarizes the run, taking the final closed weight `final_ppm` and final clock work
+    /// `final_work` from the solve outcome.
     #[must_use]
-    pub fn finish(&self, final_ppm: u32) -> TreeEstimate {
+    pub fn finish(&self, final_ppm: u32, final_work: u64) -> TreeEstimate {
         let progress_final =
             (!self.samples.is_empty()).then(|| f64::from(final_ppm) / f64::from(CLOSED_PPM));
         TreeEstimate {
             progress_final,
-            error: self.error(final_ppm),
+            error: self.error(final_ppm, final_work),
         }
     }
 
-    fn error(&self, final_ppm: u32) -> Option<f64> {
+    fn error(&self, final_ppm: u32, final_work: u64) -> Option<f64> {
         let last = self.samples.last()?;
-        if (last.ppm != CLOSED_PPM && final_ppm != CLOSED_PPM) || last.work == 0 {
+        if final_ppm != CLOSED_PPM {
             return None;
         }
-        let actual = last.work as f64;
+        let actual_work = if last.ppm == CLOSED_PPM {
+            last.work
+        } else {
+            final_work.max(last.work)
+        };
+        if actual_work == 0 {
+            return None;
+        }
+        let actual = actual_work as f64;
         let mut area = 0.0;
         let mut span = 0_u64;
         for (cur, next) in self.samples.iter().zip(self.samples.iter().skip(1)) {
@@ -75,6 +86,16 @@ impl TreeRecorder {
             let predicted = cur.work.saturating_add(remaining).max(1) as f64;
             area += (predicted / actual).log2().abs() * dw as f64;
             span = span.saturating_add(dw);
+        }
+        if last.ppm != CLOSED_PPM
+            && let Some(remaining) = last.remaining
+        {
+            let dw = actual_work.saturating_sub(last.work);
+            if dw > 0 {
+                let predicted = last.work.saturating_add(remaining).max(1) as f64;
+                area += (predicted / actual).log2().abs() * dw as f64;
+                span = span.saturating_add(dw);
+            }
         }
         (span > 0).then(|| area / span as f64)
     }
@@ -128,14 +149,14 @@ mod tests {
             let predicted = (factor * total as f64) as u64;
             commit(&mut rec, work, ppm, Some(predicted.saturating_sub(work)));
         }
-        rec.finish(1_000_000)
+        rec.finish(1_000_000, total)
     }
 
     #[test]
     fn no_epoch_reports_nothing() {
         let rec = estimate::TreeRecorder::new();
         assert_eq!(
-            rec.finish(0),
+            rec.finish(0, 0),
             estimate::TreeEstimate {
                 progress_final: None,
                 error: None
@@ -169,14 +190,14 @@ mod tests {
         let mut open = estimate::TreeRecorder::new();
         commit(&mut open, 10, 100_000, Some(90));
         commit(&mut open, 20, 200_000, Some(80));
-        let est = open.finish(200_000);
+        let est = open.finish(200_000, 100);
         assert_eq!(est.progress_final, Some(0.2));
         assert_eq!(est.error, None);
 
         let mut no_rate = estimate::TreeRecorder::new();
         commit(&mut no_rate, 10, 500_000, None);
         commit(&mut no_rate, 20, 1_000_000, Some(0));
-        assert_eq!(no_rate.finish(1_000_000).error, None);
+        assert_eq!(no_rate.finish(1_000_000, 20).error, None);
     }
 
     #[test]
@@ -188,9 +209,9 @@ mod tests {
                 let ppm = u32::try_from(500_000 * i / epochs).unwrap_or(u32::MAX);
                 commit(&mut rec, 100 * i, ppm, Some(100 * (epochs - i)));
             }
-            let open = rec.finish(500_000);
+            let open = rec.finish(500_000, 100 * epochs);
             assert_eq!(open.error, None, "{epochs}");
-            let proven = rec.finish(1_000_000);
+            let proven = rec.finish(1_000_000, 100 * epochs);
             assert_eq!(proven.progress_final, Some(1.0));
             assert!(
                 proven.error.is_some_and(|e| e < 1e-9),
@@ -200,19 +221,48 @@ mod tests {
     }
 
     #[test]
+    fn post_commit_proof_work_is_included_in_actual_and_final_interval() {
+        // Single epoch at work 100 predicting total 400 (remaining=300); proof closes at 400.
+        let mut single = estimate::TreeRecorder::new();
+        commit(&mut single, 100, 250_000, Some(300));
+        let est = single.finish(1_000_000, 400);
+        assert_eq!(est.progress_final, Some(1.0));
+        assert!(est.error.is_some_and(|e| e < 1e-12), "{est:?}");
+
+        // Two epochs at 100 and 200, proof closes at 400:
+        // [100, 200] predicts 800 (log2 = 1.0, weight 100), [200, 400] predicts 400 (log2 = 0.0, weight 200).
+        // Weighted mean = 100 / 300 = 1/3.
+        let mut two = estimate::TreeRecorder::new();
+        commit(&mut two, 100, 250_000, Some(700));
+        commit(&mut two, 200, 500_000, Some(200));
+        let est_two = two.finish(1_000_000, 400);
+        assert!(
+            est_two
+                .error
+                .is_some_and(|e| (e - (1.0 / 3.0)).abs() < 1e-12),
+            "{est_two:?}"
+        );
+
+        // Open run never scores error even if `final_work` exceeds last commit.
+        let open_two = two.finish(500_000, 400);
+        assert_eq!(open_two.progress_final, Some(0.5));
+        assert_eq!(open_two.error, None);
+    }
+
+    #[test]
     fn predictions_are_weighted_by_the_work_they_cover() {
         let mut rec = estimate::TreeRecorder::new();
         commit(&mut rec, 0, 0, Some(400));
         commit(&mut rec, 300, 500_000, Some(100));
         commit(&mut rec, 400, 1_000_000, Some(0));
-        let err = rec.finish(1_000_000).error.unwrap_or(f64::NAN);
+        let err = rec.finish(1_000_000, 400).error.unwrap_or(f64::NAN);
         assert!((err - 0.0).abs() < 1e-12, "{err}");
 
         let mut skew = estimate::TreeRecorder::new();
         commit(&mut skew, 0, 0, Some(800));
         commit(&mut skew, 300, 500_000, Some(100));
         commit(&mut skew, 400, 1_000_000, Some(0));
-        let err = skew.finish(1_000_000).error.unwrap_or(f64::NAN);
+        let err = skew.finish(1_000_000, 400).error.unwrap_or(f64::NAN);
         assert!((err - 0.75).abs() < 1e-12, "{err}");
     }
 }

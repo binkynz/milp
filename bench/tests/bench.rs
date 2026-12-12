@@ -333,3 +333,120 @@ fn bench_diff_gates_pass_and_detect_regressions_and_flips() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bench_diff_reports_integrals_tree_estimates_and_budget_overruns() {
+    let dir = temp_dir("integrals_overrun");
+    let header = milp_bench::BenchRow::HEADER;
+    // 29-column rows:
+    // synth_a: gap_integral 0.40 -> 0.20 (better), primal_integral 0.50 -> 0.25 (better),
+    //          tree_progress 0.50 -> 1.00, tree_error - -> -
+    // synth_b: gap_integral 0.10 -> 0.10 (same), primal_integral 0.10 -> 0.20 (worse),
+    //          tree_progress 1.00 -> 1.00, tree_error 0.40 -> 0.20 (better)
+    //          cand has work 250_000 (> 1.05 * 100_000, nodes=12) => flagged overrun
+    // synth_c: pure root LP overrun (nodes=0, root_lp_pct=98.0) => NOT flagged
+    // synth_d: non-root-LP overrun (nodes=0, root_lp_pct=30.0) => flagged overrun
+    let base_tsv = format!(
+        "{header}\n\
+         miplib\tsynth_a\tcore\t10\t20\tfeasible\topen\t120\t80\topt:100\tmet\t100000\t5\t10\t50\t-\t0\t1\t10.00\t20.00\t0.333333\theur\troot_heuristics\t1000\theur\t0.400000000\t0.500000000\t0.500000\t-\n\
+         miplib\tsynth_b\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t80000\t10\t20\t40\t-\t1\t1\t5.00\t15.00\t0.000000\troot_lp\troot_lp\t500\troot_lp\t0.100000000\t0.100000000\t1.000000\t0.400000\n\
+         miplib\tsynth_c\tcore\t10\t20\tfeasible\topen\t110\t90\topt:100\tmet\t100000\t0\t10\t30\t-\t0\t1\t1.00\t98.00\t0.181818\troot_lp\troot_lp\t99000\troot_lp\t0.600000000\t0.600000000\t-\t-\n\
+         miplib\tsynth_d\tcore\t10\t20\tfeasible\topen\t110\t90\topt:100\tmet\t102000\t0\t10\t30\t-\t0\t1\t30.00\t30.00\t0.181818\theur\troot_heuristics\t50000\theur\t0.600000000\t0.600000000\t-\t-\n"
+    );
+    let cand_tsv = format!(
+        "{header}\n\
+         miplib\tsynth_a\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t90000\t4\t10\t40\t-\t1\t1\t10.00\t20.00\t0.000000\theur\troot_heuristics\t1000\theur\t0.200000000\t0.250000000\t1.000000\t-\n\
+         miplib\tsynth_b\tcore\t10\t20\toptimal\tpass\t100\t100\topt:100\tmet\t250000\t12\t20\t60\tbudget:100000\t1\t1\t5.00\t15.00\t0.000000\troot_lp\troot_lp\t500\troot_lp\t0.100000000\t0.200000000\t1.000000\t0.200000\n\
+         miplib\tsynth_c\tcore\t10\t20\tfeasible\topen\t110\t90\topt:100\tmet\t150000\t0\t10\t35\twork_limit:100000\t0\t1\t1.00\t98.00\t0.181818\troot_lp\troot_lp\t140000\troot_lp\t0.600000000\t0.600000000\t-\t-\n\
+         miplib\tsynth_d\tcore\t10\t20\tfeasible\topen\t110\t90\topt:100\tmet\t150000\t0\t10\t35\twork_limit:100000\t0\t1\t30.00\t30.00\t0.181818\theur\troot_heuristics\t50000\theur\t0.600000000\t0.600000000\t-\t-\n"
+    );
+
+    let base_p = dir.join("base_29.tsv");
+    let cand_p = dir.join("cand_29.tsv");
+    fs::write(&base_p, &base_tsv).unwrap();
+    fs::write(&cand_p, &cand_tsv).unwrap();
+
+    // Check library API with explicit budget and inferred budget.
+    let base_rows = milp_bench::diff::read_tsv(&base_p).unwrap();
+    let cand_rows = milp_bench::diff::read_tsv(&cand_p).unwrap();
+    let summary = milp_bench::diff::evaluate_diff_with_budget(
+        &base_rows,
+        &cand_rows,
+        milp_bench::diff::Gate::None,
+        Some(100_000),
+    )
+    .unwrap();
+
+    let gi = &summary.anytime.gap_integral;
+    assert_eq!(gi.common, 4);
+    assert_eq!(gi.better, 1);
+    assert_eq!(gi.same, 3);
+    assert_eq!(gi.worse, 0);
+    let expected_gi_geo = (((0.201_f64 / 0.401_f64).ln()) / 4.0).exp();
+    assert!((gi.geomean_ratio - expected_gi_geo).abs() < 1e-12);
+
+    let pi = &summary.anytime.primal_integral;
+    assert_eq!(pi.common, 4);
+    assert_eq!(pi.better, 1);
+    assert_eq!(pi.same, 2);
+    assert_eq!(pi.worse, 1);
+    let expected_pi_geo =
+        (((0.251_f64 / 0.501_f64).ln() + (0.201_f64 / 0.101_f64).ln()) / 4.0).exp();
+    assert!((pi.geomean_ratio - expected_pi_geo).abs() < 1e-12);
+
+    let te = &summary.anytime.tree_estimate;
+    assert_eq!(te.progress_common, 2);
+    assert!((te.mean_base_progress - 0.75).abs() < 1e-12);
+    assert!((te.mean_cand_progress - 1.0).abs() < 1e-12);
+    assert_eq!(te.error_common, 1);
+    assert_eq!(te.error_better, 1);
+    assert_eq!(te.error_same, 0);
+    assert_eq!(te.error_worse, 0);
+
+    // Budget overruns: synth_b [cand] and synth_d [cand] flagged; synth_c (root LP) not flagged;
+    // synth_d [base] (102_000 <= 105_000) not flagged.
+    assert_eq!(summary.findings.budget_overruns.len(), 2);
+    assert!(
+        summary
+            .findings
+            .budget_overruns
+            .first()
+            .unwrap()
+            .contains("synth_b [cand]")
+    );
+    assert!(
+        summary
+            .findings
+            .budget_overruns
+            .get(1)
+            .unwrap()
+            .contains("synth_d [cand]")
+    );
+
+    // Verify CLI output surfaces all new sections (both with explicit --raw-work-limit and inferred).
+    let cli_explicit = run_bench_cli(&[
+        "diff",
+        base_p.to_str().unwrap(),
+        cand_p.to_str().unwrap(),
+        "--raw-work-limit",
+        "100000",
+    ]);
+    assert!(cli_explicit.status.success());
+    let stdout = String::from_utf8(cli_explicit.stdout).unwrap();
+    assert!(stdout.contains("gap_integral: n=4"));
+    assert!(stdout.contains("better/same/worse=1/3/0"));
+    assert!(stdout.contains("primal_integral: n=4"));
+    assert!(stdout.contains("better/same/worse=1/2/1"));
+    assert!(stdout.contains("tree_progress_final: n=2"));
+    assert!(stdout.contains("tree_estimate_error: n=1"));
+    assert!(stdout.contains("budget_overruns (2):"));
+    assert!(stdout.contains("synth_b [cand]"));
+    assert!(stdout.contains("synth_d [cand]"));
+
+    let cli_inferred = run_bench_cli(&["diff", base_p.to_str().unwrap(), cand_p.to_str().unwrap()]);
+    assert!(cli_inferred.status.success());
+    let stdout_inf = String::from_utf8(cli_inferred.stdout).unwrap();
+    assert!(stdout_inf.contains("budget_overruns (2):"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

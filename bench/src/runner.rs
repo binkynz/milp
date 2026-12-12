@@ -10,9 +10,37 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use milp::{exec, options};
+use milp::{exec, options, outcome};
 
 use crate::{canary, manifest, miplib, multilevel, netlib};
+
+pub(crate) fn stop_detail(
+    out: &outcome::Outcome,
+    status: &str,
+    clock_work: u64,
+    budget: u64,
+) -> String {
+    if status == "timeout" {
+        return "wall-clock timeout".to_owned();
+    }
+    let reason = match out {
+        outcome::Outcome::Feasible(f) => Some(f.reason()),
+        outcome::Outcome::Unknown(u) => Some(u.reason()),
+        _ => None,
+    };
+    match reason {
+        Some(outcome::StopReason::WorkLimit) if budget > 0 => format!("work_limit:{budget}"),
+        Some(outcome::StopReason::MemoryLimit) => "memory_limit".to_owned(),
+        Some(outcome::StopReason::NodeLimit) => "node_limit".to_owned(),
+        Some(outcome::StopReason::SolutionLimit) => "solution_limit".to_owned(),
+        Some(outcome::StopReason::TimeLimit) => "time_limit".to_owned(),
+        Some(outcome::StopReason::Aborted) => "aborted".to_owned(),
+        _ if budget > 0 && clock_work > budget.saturating_add((budget / 20).max(1)) => {
+            format!("budget:{budget}")
+        }
+        _ => "-".to_owned(),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimeoutOutcome {

@@ -763,4 +763,106 @@ mod tests {
         let slow_fail = diff::evaluate_diff(&base, &cand_slow, diff::Gate::LowBudget).unwrap();
         assert!(!slow_fail.findings.gate_failures.is_empty());
     }
+
+    #[test]
+    fn budget_overrun_detection_is_free_of_masking_count_cliffs_and_memory_limit_poisoning() {
+        let make =
+            |name: &str, verdict: &str, status: &str, work: u64, nodes: u64, detail: &str| {
+                let mut r = miplib_row(name, status, verdict, "100", "90", "opt:95", 50);
+                r.stats.work = work;
+                r.stats.nodes = nodes;
+                r.outcome.detail = detail.to_owned();
+                r
+            };
+
+        // 1. Single base overrun (5x) alongside 9 pass rows and 2 cand overruns (3x) must flag all 3.
+        let mut base1: Vec<crate::BenchRow> = (0..9)
+            .map(|i| make(&format!("p{i}"), "pass", "optimal", 40_000, 10, "-"))
+            .collect();
+        base1.push(make(
+            "over_b",
+            "open",
+            "feasible",
+            500_000,
+            50,
+            "work_limit:100000",
+        ));
+        let mut cand1: Vec<crate::BenchRow> = (0..7)
+            .map(|i| make(&format!("p{i}"), "pass", "optimal", 40_000, 10, "-"))
+            .collect();
+        cand1.push(make(
+            "p7",
+            "open",
+            "feasible",
+            300_000,
+            30,
+            "work_limit:100000",
+        ));
+        cand1.push(make(
+            "p8",
+            "open",
+            "feasible",
+            300_000,
+            30,
+            "work_limit:100000",
+        ));
+        cand1.push(make("over_b", "pass", "optimal", 50_000, 10, "-"));
+
+        for budget in [None, Some(100_000)] {
+            let s1 =
+                diff::evaluate_diff_with_budget(&base1, &cand1, diff::Gate::None, budget).unwrap();
+            assert_eq!(s1.findings.budget_overruns.len(), 3, "{budget:?}");
+            assert!(
+                s1.findings
+                    .budget_overruns
+                    .iter()
+                    .any(|m| m.contains("over_b [base]"))
+            );
+            assert!(
+                s1.findings
+                    .budget_overruns
+                    .iter()
+                    .any(|m| m.contains("p7 [cand]"))
+            );
+            assert!(
+                s1.findings
+                    .budget_overruns
+                    .iter()
+                    .any(|m| m.contains("p8 [cand]"))
+            );
+        }
+
+        // 2. Two cand-only open overruns when all base rows pass: no count cliff at 2.
+        let base2 = vec![
+            make("a", "pass", "optimal", 40_000, 5, "-"),
+            make("b", "pass", "optimal", 60_000, 8, "-"),
+        ];
+        let cand2 = vec![
+            make("a", "open", "feasible", 500_000, 20, "work_limit:100000"),
+            make("b", "open", "feasible", 500_000, 20, "work_limit:100000"),
+        ];
+        for budget in [None, Some(100_000)] {
+            let s2 =
+                diff::evaluate_diff_with_budget(&base2, &cand2, diff::Gate::None, budget).unwrap();
+            assert_eq!(s2.findings.budget_overruns.len(), 2, "{budget:?}");
+        }
+
+        // 3. Early-stop MemoryLimit open rows (work = 10_000) never poison pass rows (work = 50_000).
+        let base3 = vec![
+            make("m1", "open", "feasible", 10_000, 5, "memory_limit"),
+            make("m2", "open", "feasible", 10_000, 5, "memory_limit"),
+            make("w1", "open", "feasible", 100_000, 25, "work_limit:100000"),
+            make("p1", "pass", "optimal", 50_000, 10, "-"),
+        ];
+        let cand3 = base3.clone();
+        for budget in [None, Some(100_000)] {
+            let s3 =
+                diff::evaluate_diff_with_budget(&base3, &cand3, diff::Gate::None, budget).unwrap();
+            assert!(
+                s3.findings.budget_overruns.is_empty(),
+                "{budget:?}: {:?}",
+                s3.findings.budget_overruns
+            );
+        }
+    }
 }

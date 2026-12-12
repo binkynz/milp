@@ -83,6 +83,26 @@ pub(super) fn print_diff_summary(
         root_heur_str,
         root_lp_str,
     );
+    print_integral_line("gap_integral", &summary.anytime.gap_integral);
+    print_integral_line("primal_integral", &summary.anytime.primal_integral);
+    let te = &summary.anytime.tree_estimate;
+    if te.progress_common > 0 {
+        println!(
+            "tree_progress_final: n={} mean_base={:.4} mean_cand={:.4}",
+            te.progress_common, te.mean_base_progress, te.mean_cand_progress
+        );
+    }
+    if te.error_common > 0 {
+        println!(
+            "tree_estimate_error: n={} mean_base={:.4} mean_cand={:.4} better/same/worse={}/{}/{}",
+            te.error_common,
+            te.mean_base_error,
+            te.mean_cand_error,
+            te.error_better,
+            te.error_same,
+            te.error_worse
+        );
+    }
 
     if !summary.permutation_summary.is_empty() {
         let n_inst = summary.permutation_summary.len();
@@ -150,4 +170,29 @@ pub(super) fn print_diff_summary(
             println!("{line}");
         }
     }
+    if !summary.findings.budget_overruns.is_empty() {
+        println!(
+            "budget_overruns ({}):",
+            summary.findings.budget_overruns.len()
+        );
+        for line in &summary.findings.budget_overruns {
+            println!("{line}");
+        }
+    }
+}
+
+fn print_integral_line(label: &str, cmp: &super::IntegralComparison) {
+    if cmp.common == 0 {
+        return;
+    }
+    println!(
+        "{label}: n={} mean_base={:.6} mean_cand={:.6} geomean_ratio(+1e-3)={:.4}x better/same/worse={}/{}/{}",
+        cmp.common,
+        cmp.mean_base,
+        cmp.mean_cand,
+        cmp.geomean_ratio,
+        cmp.better,
+        cmp.same,
+        cmp.worse
+    );
 }

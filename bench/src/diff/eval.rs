@@ -25,7 +25,128 @@ enum ComparisonOutcome {
 }
 
 #[derive(Default)]
+struct IntegralAcc {
+    count: usize,
+    base_sum: f64,
+    cand_sum: f64,
+    log_sum: f64,
+    better: usize,
+    same: usize,
+    worse: usize,
+}
+
+impl IntegralAcc {
+    fn record(&mut self, base: Option<f64>, cand: Option<f64>) {
+        const SHIFT: f64 = 1e-3;
+        const TIE_TOL: f64 = 1e-8;
+        let (Some(b), Some(c)) = (base, cand) else {
+            return;
+        };
+        self.count += 1;
+        self.base_sum += b;
+        self.cand_sum += c;
+        self.log_sum += ((c + SHIFT) / (b + SHIFT)).ln();
+        if c + TIE_TOL < b {
+            self.better += 1;
+        } else if c > b + TIE_TOL {
+            self.worse += 1;
+        } else {
+            self.same += 1;
+        }
+    }
+
+    fn finish(&self) -> super::IntegralComparison {
+        if self.count == 0 {
+            return super::IntegralComparison {
+                common: 0,
+                mean_base: 0.0,
+                mean_cand: 0.0,
+                geomean_ratio: 1.0,
+                better: 0,
+                same: 0,
+                worse: 0,
+            };
+        }
+        let n = self.count as f64;
+        super::IntegralComparison {
+            common: self.count,
+            mean_base: self.base_sum / n,
+            mean_cand: self.cand_sum / n,
+            geomean_ratio: (self.log_sum / n).exp(),
+            better: self.better,
+            same: self.same,
+            worse: self.worse,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TreeAcc {
+    progress_count: usize,
+    base_progress_sum: f64,
+    cand_progress_sum: f64,
+    error_count: usize,
+    base_error_sum: f64,
+    cand_error_sum: f64,
+    error_better: usize,
+    error_same: usize,
+    error_worse: usize,
+}
+
+impl TreeAcc {
+    fn record(&mut self, b: &crate::BenchRow, c: &crate::BenchRow) {
+        const TIE_TOL: f64 = 1e-8;
+        if let (Some(bp), Some(cp)) = (b.anytime.tree_progress_final, c.anytime.tree_progress_final)
+        {
+            self.progress_count += 1;
+            self.base_progress_sum += bp;
+            self.cand_progress_sum += cp;
+        }
+        if let (Some(be), Some(ce)) = (b.anytime.tree_estimate_error, c.anytime.tree_estimate_error)
+        {
+            self.error_count += 1;
+            self.base_error_sum += be;
+            self.cand_error_sum += ce;
+            if ce + TIE_TOL < be {
+                self.error_better += 1;
+            } else if ce > be + TIE_TOL {
+                self.error_worse += 1;
+            } else {
+                self.error_same += 1;
+            }
+        }
+    }
+
+    fn finish(&self) -> super::TreeEstimateComparison {
+        let (mean_base_progress, mean_cand_progress) = if self.progress_count > 0 {
+            let n = self.progress_count as f64;
+            (self.base_progress_sum / n, self.cand_progress_sum / n)
+        } else {
+            (0.0, 0.0)
+        };
+        let (mean_base_error, mean_cand_error) = if self.error_count > 0 {
+            let n = self.error_count as f64;
+            (self.base_error_sum / n, self.cand_error_sum / n)
+        } else {
+            (0.0, 0.0)
+        };
+        super::TreeEstimateComparison {
+            progress_common: self.progress_count,
+            mean_base_progress,
+            mean_cand_progress,
+            error_common: self.error_count,
+            mean_base_error,
+            mean_cand_error,
+            error_better: self.error_better,
+            error_same: self.error_same,
+            error_worse: self.error_worse,
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PairAccumulator<'a> {
+    pub(super) paired_labels: Vec<String>,
     pub(super) paired_base: Vec<&'a crate::BenchRow>,
     pub(super) paired_cand: Vec<&'a crate::BenchRow>,
     pub(super) gains: Vec<String>,
@@ -53,6 +174,9 @@ pub(super) struct PairAccumulator<'a> {
     pub(super) cand_root_heur_count: usize,
     pub(super) cand_root_lp_sum: f64,
     pub(super) cand_root_lp_count: usize,
+    gap_integral: IntegralAcc,
+    primal_integral: IntegralAcc,
+    tree_acc: TreeAcc,
     pub(super) saw_perm_suffix: bool,
     pub(super) perm_groups:
         BTreeMap<(String, String), Vec<(&'a crate::BenchRow, &'a crate::BenchRow)>>,
@@ -62,6 +186,7 @@ pub(super) fn evaluate_diff_impl(
     base_rows: &[crate::BenchRow],
     cand_rows: &[crate::BenchRow],
     gate_kind: super::Gate,
+    explicit_budget: Option<u64>,
 ) -> Result<super::DiffSummary, crate::BenchError> {
     let base_idx = index_rows(base_rows);
     let cand_idx = index_rows(cand_rows);
@@ -142,7 +267,17 @@ pub(super) fn evaluate_diff_impl(
             .then(|| acc.cand_root_heur_sum / (acc.cand_root_heur_count as f64)),
         cand_mean_root_lp_pct: (acc.cand_root_lp_count > 0)
             .then(|| acc.cand_root_lp_sum / (acc.cand_root_lp_count as f64)),
+        gap_integral: acc.gap_integral.finish(),
+        primal_integral: acc.primal_integral.finish(),
+        tree_estimate: acc.tree_acc.finish(),
     };
+
+    let budget_overruns = collect_budget_overruns(
+        &acc.paired_labels,
+        &acc.paired_base,
+        &acc.paired_cand,
+        explicit_budget,
+    );
 
     let all_cand_wrong = cand_rows.iter().filter(|r| r.is_wrong()).count();
     let all_cand_timeout = cand_rows
@@ -179,6 +314,7 @@ pub(super) fn evaluate_diff_impl(
             gains: acc.gains,
             losses: acc.losses,
             flips: acc.flips,
+            budget_overruns,
             gate_failures,
         },
     })
@@ -192,6 +328,7 @@ pub(super) fn compute_relative_gap_str(obj_str: &str, bnd_str: &str) -> Option<f
 
 impl<'a> PairAccumulator<'a> {
     fn record_pair(&mut self, label: &str, b: &'a crate::BenchRow, c: &'a crate::BenchRow) {
+        self.paired_labels.push(label.to_owned());
         self.paired_base.push(b);
         self.paired_cand.push(c);
 
@@ -266,6 +403,11 @@ impl<'a> PairAccumulator<'a> {
             self.cand_root_lp_sum += p;
             self.cand_root_lp_count += 1;
         }
+        self.gap_integral
+            .record(b.anytime.gap_integral, c.anytime.gap_integral);
+        self.primal_integral
+            .record(b.anytime.primal_integral, c.anytime.primal_integral);
+        self.tree_acc.record(b, c);
 
         if let Some(flip_msg) = detect_flip(label, b, c) {
             self.flips.push(flip_msg);
@@ -594,4 +736,65 @@ fn row_rank(row: &crate::BenchRow) -> i32 {
         "timeout" => -1,
         _ => 0,
     }
+}
+
+fn parse_detail_budget(detail: &str) -> Option<u64> {
+    let trimmed = detail.trim();
+    for prefix in ["work_limit:", "budget:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .filter(|&b| b > 0);
+        }
+    }
+    None
+}
+
+fn is_budget_overrun(row: &crate::BenchRow, budget: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let allowance = (budget / 20).max(1);
+    if row.stats.work <= budget.saturating_add(allowance) {
+        return false;
+    }
+    let non_root_lp_overrun = row.anytime.root_lp_pct.is_some_and(|pct| pct < 95.0);
+    row.stats.nodes > 0 || non_root_lp_overrun
+}
+
+fn format_overrun(label: &str, side: &str, row: &crate::BenchRow, budget: u64) -> String {
+    let ratio = (row.stats.work as f64) / (budget as f64);
+    let root_lp = row
+        .anytime
+        .root_lp_pct
+        .map_or_else(|| "-".to_owned(), |p| format!("{p:.1}%"));
+    format!(
+        "  ! {label} [{side}]: work={} > budget={} ({ratio:.2}x, nodes={}, root_lp={root_lp})",
+        row.stats.work, budget, row.stats.nodes
+    )
+}
+
+fn collect_budget_overruns(
+    labels: &[String],
+    base: &[&crate::BenchRow],
+    cand: &[&crate::BenchRow],
+    explicit_budget: Option<u64>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ((label, b), c) in labels.iter().zip(base).zip(cand) {
+        if let Some(b_budget) = explicit_budget.or_else(|| parse_detail_budget(&b.outcome.detail))
+            && is_budget_overrun(b, b_budget)
+        {
+            out.push(format_overrun(label, "base", b, b_budget));
+        }
+        if let Some(c_budget) = explicit_budget.or_else(|| parse_detail_budget(&c.outcome.detail))
+            && is_budget_overrun(c, c_budget)
+        {
+            out.push(format_overrun(label, "cand", c, c_budget));
+        }
+    }
+    out
 }

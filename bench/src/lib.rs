@@ -221,6 +221,12 @@ pub struct DiffArgs {
     /// (default 1).
     #[arg(long, conflicts_with_all = ["gate_netlib", "gate_low_budget"])]
     pub max_inc_drop: Option<usize>,
+    /// Optional calibrated work-budget multiplier used to flag work-budget overruns.
+    #[arg(long, conflicts_with = "raw_work_limit")]
+    pub budget: Option<u32>,
+    /// Optional direct deterministic work-unit limit used to flag work-budget overruns.
+    #[arg(long, conflicts_with = "budget")]
+    pub raw_work_limit: Option<u64>,
 }
 
 /// Optional solver configuration parsed from `--settings <path>`.
@@ -472,7 +478,7 @@ pub struct BenchRow {
     /// Anytime level progress, incumbent flag, root phase percentages, and optimality gap.
     #[serde(flatten)]
     pub anytime: BenchAnytime,
-    /// Optional per-phase work breakdown for `--phases-out` (omitted from 25-column TSV/JSON).
+    /// Optional per-phase work breakdown for `--phases-out` (omitted from 29-column TSV/JSON).
     #[serde(skip)]
     pub phases: Option<BenchPhases>,
 }

@@ -177,7 +177,52 @@ pub struct GapComparison {
     pub geomean_gap_ratio: f64,
 }
 
-/// Aggregate deterministic work, level-adjusted gap, and root phase-share comparison.
+/// Paired comparison of an anytime integral (`gap_integral` or `primal_integral`) over `[0, 1]`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IntegralComparison {
+    /// Number of paired rows where both base and candidate reported the integral.
+    pub common: usize,
+    /// Arithmetic mean across baseline pairs.
+    pub mean_base: f64,
+    /// Arithmetic mean across candidate pairs.
+    pub mean_cand: f64,
+    /// Shifted geometric mean ratio `(cand + 1e-3) / (base + 1e-3)` across common pairs.
+    pub geomean_ratio: f64,
+    /// Count of pairs where candidate strictly improved (lower integral by `> 1e-8`).
+    pub better: usize,
+    /// Count of pairs within tie tolerance (`<= 1e-8`).
+    pub same: usize,
+    /// Count of pairs where candidate strictly regressed (higher integral by `> 1e-8`).
+    pub worse: usize,
+}
+
+/// Paired comparison of online tree-size estimate progress and error when present.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeEstimateComparison {
+    /// Number of paired rows where both base and candidate reported `tree_progress_final`.
+    pub progress_common: usize,
+    /// Arithmetic mean `tree_progress_final` across baseline pairs.
+    pub mean_base_progress: f64,
+    /// Arithmetic mean `tree_progress_final` across candidate pairs.
+    pub mean_cand_progress: f64,
+    /// Number of paired rows where both base and candidate reported `tree_estimate_error`.
+    pub error_common: usize,
+    /// Arithmetic mean `tree_estimate_error` across baseline pairs.
+    pub mean_base_error: f64,
+    /// Arithmetic mean `tree_estimate_error` across candidate pairs.
+    pub mean_cand_error: f64,
+    /// Count of pairs where candidate reduced `tree_estimate_error` by `> 1e-8`.
+    pub error_better: usize,
+    /// Count of pairs with `tree_estimate_error` within tie tolerance (`<= 1e-8`).
+    pub error_same: usize,
+    /// Count of pairs where candidate increased `tree_estimate_error` by `> 1e-8`.
+    pub error_worse: usize,
+}
+
+/// Aggregate deterministic work, level-adjusted gap, anytime integrals, tree estimate, and root
+/// phase-share comparison.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AnytimeComparison {
@@ -195,6 +240,12 @@ pub struct AnytimeComparison {
     pub cand_mean_root_heur_pct: Option<f64>,
     /// Mean root LP work share (%) on candidate rows with phase telemetry.
     pub cand_mean_root_lp_pct: Option<f64>,
+    /// Paired primal-dual gap integral comparison when present.
+    pub gap_integral: IntegralComparison,
+    /// Paired primal integral comparison when present.
+    pub primal_integral: IntegralComparison,
+    /// Paired tree-size estimate progress and error comparison when present.
+    pub tree_estimate: TreeEstimateComparison,
 }
 
 /// Per-instance aggregation across multi-permutation paired rows.
@@ -229,7 +280,8 @@ pub struct PermutationInstanceAggregate {
     pub cand_mean_gap: Option<f64>,
 }
 
-/// Gains, losses, objective/feasibility flips, and gate violations collected by [`evaluate_diff`].
+/// Gains, losses, objective/feasibility flips, budget overruns, and gate violations collected by
+/// [`evaluate_diff`].
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiffFindings {
@@ -239,6 +291,8 @@ pub struct DiffFindings {
     pub losses: Vec<String>,
     /// Formatted objective/status flips detected between base and candidate.
     pub flips: Vec<String>,
+    /// Formatted work-budget overrun warnings surfaced during diff evaluation.
+    pub budget_overruns: Vec<String>,
     /// Descriptions of violated gate assertions, empty when passing.
     pub gate_failures: Vec<String>,
 }
@@ -277,7 +331,18 @@ pub fn evaluate_diff(
     cand_rows: &[crate::BenchRow],
     gate: Gate,
 ) -> Result<DiffSummary, crate::BenchError> {
-    eval::evaluate_diff_impl(base_rows, cand_rows, gate)
+    eval::evaluate_diff_impl(base_rows, cand_rows, gate, None)
+}
+
+/// Evaluates paired benchmark rows and optional regression gate checks against an explicit
+/// deterministic work-unit `budget` (or `None` to use per-row `work_limit:`/`budget:` metadata).
+pub fn evaluate_diff_with_budget(
+    base_rows: &[crate::BenchRow],
+    cand_rows: &[crate::BenchRow],
+    gate: Gate,
+    budget: Option<u64>,
+) -> Result<DiffSummary, crate::BenchError> {
+    eval::evaluate_diff_impl(base_rows, cand_rows, gate, budget)
 }
 
 /// Executes `milp-bench diff <base.tsv> <cand.tsv> [--gate-netlib|--gate-miplib|--gate-panel|--gate-low-budget]`.
@@ -287,6 +352,16 @@ pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
             "--max-inc-drop requires --gate-miplib or --gate-panel".to_owned(),
         ));
     }
+    if args.raw_work_limit == Some(0) {
+        return Err(crate::BenchError::InvalidArg(
+            "--raw-work-limit must be at least 1".to_owned(),
+        ));
+    }
+    let explicit_budget = if let Some(raw) = args.raw_work_limit {
+        Some(raw)
+    } else {
+        args.budget.map(|b| crate::work_unit_budget(b.max(1)))
+    };
 
     let base_rows = read_tsv(&args.base)?;
     let cand_rows = read_tsv(&args.cand)?;
@@ -306,7 +381,7 @@ pub fn run_diff(args: crate::DiffArgs) -> Result<ExitCode, crate::BenchError> {
     } else {
         Gate::None
     };
-    let summary = evaluate_diff(&base_rows, &cand_rows, gate)?;
+    let summary = evaluate_diff_with_budget(&base_rows, &cand_rows, gate, explicit_budget)?;
 
     report::print_diff_summary(&summary, base_rows.len(), cand_rows.len());
 

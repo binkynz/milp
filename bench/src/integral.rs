@@ -4,16 +4,71 @@
 //! 41(6). The gap function is `γ(p, d) = 0` if `p = d`, `1` if either side is missing or
 //! `p · d < 0`, and `|p − d| / max(|p|, |d|)` otherwise. The gap integral pairs the incumbent `p`
 //! with the committed dual bound `d`; the primal integral pairs it with the published reference
-//! value. Both run over `[0, W]` with `W = max(budget, work used)` and are divided by `W`: the
-//! state at stop holds until `W`, except that a proof (optimal, infeasible, unbounded) sets the
-//! gap to `0` from the stop onward. Dual bounds arrive with root bound improvements (root LP, cut
-//! rounds, restarts) and epoch commits. Each `γ` is exact; only the area accumulates in `f64`,
-//! which is fine for a report that never steers the solver. Single-objective runs only.
+//! value (treating incumbents equal to or better than a `best` bound in the objective's sense as
+//! zero gap). When `budget > 0`, both run over `[0, budget]` and are divided by `budget`, clamping
+//! any work overrun so post-budget work cannot dilute or earn credit; when `budget == 0`, they run
+//! over `[0, work used]`. The state at stop holds until `W`, except that a proof (optimal,
+//! infeasible, unbounded) sets the gap to `0` from the stop onward. Dual bounds arrive with root
+//! bound improvements (root LP, cut rounds, restarts) and epoch commits. Each `γ` is exact; only
+//! the area accumulates in `f64`, which is fine for a report that never steers the solver.
+//! Single-objective runs only.
+
+use std::num::NonZeroU64;
 
 use num_rational::BigRational;
 use num_traits::{Signed as _, ToPrimitive as _, Zero as _};
 
 use milp::outcome;
+
+/// Work-axis horizon over which gap and primal integrals are integrated and normalized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Horizon {
+    /// Fixed deterministic work budget; post-budget events and overruns are clamped to this cap.
+    Budget(NonZeroU64),
+    /// Unbounded run; the integral spans `[0, max(work_used, 1)]`.
+    WorkUsed,
+}
+
+impl Horizon {
+    /// Constructs [`Horizon::Budget`] when `budget > 0`, or [`Horizon::WorkUsed`] when `budget == 0`.
+    #[must_use]
+    pub const fn from_budget(budget: u64) -> Self {
+        match NonZeroU64::new(budget) {
+            Some(cap) => Self::Budget(cap),
+            None => Self::WorkUsed,
+        }
+    }
+
+    const fn cap(self) -> Option<u64> {
+        match self {
+            Self::Budget(cap) => Some(cap.get()),
+            Self::WorkUsed => None,
+        }
+    }
+}
+
+/// Optimization sense used when comparing an incumbent against a [`ReferenceBound::BestKnown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sense {
+    /// Lower objective values are better.
+    Minimize,
+    /// Higher objective values are better.
+    Maximize,
+}
+
+/// Published reference objective for computing the primal integral.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceBound {
+    /// Proven optimal objective; any deviation uses the symmetric Berthold gap.
+    Optimal(BigRational),
+    /// Best known feasible objective in `sense`; incumbents equal to or better than `value` score `0`.
+    BestKnown {
+        /// Reference objective value in original problem coordinates.
+        value: BigRational,
+        /// Optimization sense of the primary objective.
+        sense: Sense,
+    },
+}
 
 /// Whether the run ended with a proof that closes the primal-dual gap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +79,7 @@ pub enum Closure {
     Open,
 }
 
-/// Final state of a run, applied at `work_used` before extending to the budget.
+/// Final state of a run, applied at `work_used` before extending to the [`Horizon`].
 #[derive(Clone, Copy, Debug)]
 pub struct Terminal<'a> {
     /// Reported incumbent objective, if any.
@@ -35,8 +90,6 @@ pub struct Terminal<'a> {
     pub closure: Closure,
     /// Deterministic work units used by the run.
     pub work_used: u64,
-    /// Deterministic work-unit budget.
-    pub budget: u64,
 }
 
 /// Normalized integrals of one run.
@@ -67,10 +120,37 @@ pub fn gap_function(primal: Option<&BigRational>, dual: Option<&BigRational>) ->
     ((p - d).abs() / denom).to_f64().unwrap_or(1.0)
 }
 
+/// Primal gap against a [`ReferenceBound`], returning `0.0` when meeting or beating a
+/// [`ReferenceBound::BestKnown`] bound in the problem's optimization sense.
+#[must_use]
+pub fn primal_gap_function(
+    primal: Option<&BigRational>,
+    reference: Option<&ReferenceBound>,
+) -> f64 {
+    let (Some(p), Some(ref_bnd)) = (primal, reference) else {
+        return 1.0;
+    };
+    match ref_bnd {
+        ReferenceBound::Optimal(v) => gap_function(Some(p), Some(v)),
+        ReferenceBound::BestKnown { value, sense } => {
+            let beats_or_meets = match sense {
+                Sense::Minimize => p <= value,
+                Sense::Maximize => p >= value,
+            };
+            if beats_or_meets {
+                0.0
+            } else {
+                gap_function(Some(p), Some(value))
+            }
+        }
+    }
+}
+
 /// [`outcome::Observer`] accumulating both integrals online in `O(1)` memory per run.
 #[derive(Clone, Debug)]
 pub struct GapRecorder {
-    reference: Option<BigRational>,
+    reference: Option<ReferenceBound>,
+    horizon: Horizon,
     work: u64,
     primal: Option<BigRational>,
     dual: Option<BigRational>,
@@ -81,11 +161,12 @@ pub struct GapRecorder {
 }
 
 impl GapRecorder {
-    /// Starts at work `0` with no incumbent and no bound, against optional `reference`.
+    /// Starts at work `0` with no incumbent and no bound, against optional `reference` and `horizon`.
     #[must_use]
-    pub const fn new(reference: Option<BigRational>) -> Self {
+    pub const fn new(reference: Option<ReferenceBound>, horizon: Horizon) -> Self {
         Self {
             reference,
+            horizon,
             work: 0,
             primal: None,
             dual: None,
@@ -96,18 +177,33 @@ impl GapRecorder {
         }
     }
 
+    const fn clamp_work(&self, work: u64) -> u64 {
+        match self.horizon.cap() {
+            Some(cap) if work > cap => cap,
+            _ => work,
+        }
+    }
+
+    const fn within_horizon(&self, work: u64) -> bool {
+        match self.horizon.cap() {
+            Some(cap) => work <= cap,
+            None => true,
+        }
+    }
+
     fn advance(&mut self, work: u64) {
-        if let Some(dw) = work.checked_sub(self.work).filter(|dw| *dw > 0) {
+        let target = self.clamp_work(work);
+        if let Some(dw) = target.checked_sub(self.work).filter(|dw| *dw > 0) {
             let dw = dw as f64;
             self.gap_area += self.gap * dw;
             self.primal_area += self.primal_gap * dw;
-            self.work = work;
+            self.work = target;
         }
     }
 
     fn refresh(&mut self) {
         self.gap = gap_function(self.primal.as_ref(), self.dual.as_ref());
-        self.primal_gap = gap_function(self.primal.as_ref(), self.reference.as_ref());
+        self.primal_gap = primal_gap_function(self.primal.as_ref(), self.reference.as_ref());
     }
 
     fn set(&mut self, primal: Option<&BigRational>, dual: Option<&BigRational>) {
@@ -125,15 +221,20 @@ impl GapRecorder {
         }
     }
 
-    /// Applies `end` at its work, extends to `W = max(budget, work used)`, and normalizes.
+    /// Applies `end` at its clamped work, extends to the [`Horizon`], and normalizes.
     #[must_use]
     pub fn finish(mut self, end: &Terminal<'_>) -> Integrals {
         self.advance(end.work_used);
-        self.set(end.objective, end.bound);
-        if end.closure == Closure::Proven {
-            self.gap = 0.0;
+        if self.within_horizon(end.work_used) {
+            self.set(end.objective, end.bound);
+            if end.closure == Closure::Proven {
+                self.gap = 0.0;
+            }
         }
-        let horizon = end.budget.max(end.work_used).max(self.work).max(1);
+        let horizon = match self.horizon.cap() {
+            Some(cap) => cap,
+            None => end.work_used.max(self.work).max(1),
+        };
         self.advance(horizon);
         let w = horizon as f64;
         Integrals {
@@ -155,7 +256,9 @@ impl outcome::Observer for GapRecorder {
                 work_units,
             } if level.index() == 0 => {
                 self.advance(*work_units);
-                self.set(Some(&objective.to_big()), None);
+                if self.within_horizon(*work_units) {
+                    self.set(Some(&objective.to_big()), None);
+                }
             }
             outcome::ProgressEvent::DualBoundImproved {
                 level,
@@ -163,7 +266,9 @@ impl outcome::Observer for GapRecorder {
                 work_units,
             } if level.index() == 0 => {
                 self.advance(*work_units);
-                self.set(None, Some(&dual_bound.to_big()));
+                if self.within_horizon(*work_units) {
+                    self.set(None, Some(&dual_bound.to_big()));
+                }
             }
             outcome::ProgressEvent::EpochCommitted {
                 dual_bound,
@@ -171,8 +276,10 @@ impl outcome::Observer for GapRecorder {
                 ..
             } => {
                 self.advance(*work_units);
-                let bound = dual_bound.as_ref().map(milp::exact::Rational::to_big);
-                self.set(None, bound.as_ref());
+                if self.within_horizon(*work_units) {
+                    let bound = dual_bound.as_ref().map(milp::exact::Rational::to_big);
+                    self.set(None, bound.as_ref());
+                }
             }
             _ => {}
         }
@@ -234,13 +341,12 @@ mod tests {
         m.minimize(x).unwrap()
     }
 
-    fn open_end(work_used: u64, budget: u64) -> integral::Terminal<'static> {
+    fn open_end(work_used: u64) -> integral::Terminal<'static> {
         integral::Terminal {
             objective: None,
             bound: None,
             closure: integral::Closure::Open,
             work_used,
-            budget,
         }
     }
 
@@ -256,9 +362,12 @@ mod tests {
 
     #[test]
     fn no_incumbent_integrates_to_one() {
-        let mut rec = integral::GapRecorder::new(Some(q(7)));
+        let mut rec = integral::GapRecorder::new(
+            Some(integral::ReferenceBound::Optimal(q(7))),
+            integral::Horizon::from_budget(100),
+        );
         epoch(&mut rec, 3, 40);
-        let got = rec.finish(&open_end(100, 100));
+        let got = rec.finish(&open_end(100));
         assert!((got.gap - 1.0).abs() < 1e-12);
         assert_eq!(got.primal.map(|p| (p - 1.0).abs() < 1e-12), Some(true));
     }
@@ -266,7 +375,10 @@ mod tests {
     #[test]
     fn incumbent_then_proof_closes_gap_until_budget() {
         // Incumbent 10 at 20, bound 8 at 40 (γ = 0.2), proof at 60 of budget 100.
-        let mut rec = integral::GapRecorder::new(Some(q(10)));
+        let mut rec = integral::GapRecorder::new(
+            Some(integral::ReferenceBound::Optimal(q(10))),
+            integral::Horizon::from_budget(100),
+        );
         inc(&mut rec, 10, 20);
         epoch(&mut rec, 8, 40);
         let ten = q(10);
@@ -275,7 +387,6 @@ mod tests {
             bound: Some(&ten),
             closure: integral::Closure::Proven,
             work_used: 60,
-            budget: 100,
         });
         let expect_gap = (20.0 + 20.0 + 20.0 * 0.2) / 100.0;
         assert!((got.gap - expect_gap).abs() < 1e-12, "{got:?}");
@@ -286,12 +397,15 @@ mod tests {
     fn sign_change_and_zero_objective() {
         // Bound -4 from work 10, incumbent 6 at 30 (signs differ, γ = 1), incumbent 0 at 50
         // (|0 − (−4)| / 4 = 1), bound 0 at 70 closes; reference 0.
-        let mut rec = integral::GapRecorder::new(Some(q(0)));
+        let mut rec = integral::GapRecorder::new(
+            Some(integral::ReferenceBound::Optimal(q(0))),
+            integral::Horizon::from_budget(100),
+        );
         epoch(&mut rec, -4, 10);
         inc(&mut rec, 6, 30);
         inc(&mut rec, 0, 50);
         epoch(&mut rec, 0, 70);
-        let got = rec.finish(&open_end(100, 100));
+        let got = rec.finish(&open_end(100));
         assert!((got.gap - 0.7).abs() < 1e-12, "{got:?}");
         assert_eq!(got.primal.map(|p| (p - 0.5).abs() < 1e-12), Some(true));
     }
@@ -301,7 +415,7 @@ mod tests {
         // Incumbent 10 at 10 %, root bounds 5 then 8 at 20 % and 40 %, proof at 60 %, no epoch.
         for budget in [10_u64, 1_000, 1_000_000] {
             let at = |pct: u64| budget * pct / 100;
-            let mut rec = integral::GapRecorder::new(None);
+            let mut rec = integral::GapRecorder::new(None, integral::Horizon::from_budget(budget));
             inc(&mut rec, 10, at(10));
             root_bound(&mut rec, first_level(), 5, at(20));
             root_bound(&mut rec, first_level(), 8, at(40));
@@ -311,7 +425,6 @@ mod tests {
                 bound: Some(&ten),
                 closure: integral::Closure::Proven,
                 work_used: at(60),
-                budget,
             });
             let expect = 0.2 + 0.2 * 0.5 + 0.2 * 0.2;
             assert!((got.gap - expect).abs() < 1e-12, "{budget}: {got:?}");
@@ -326,19 +439,19 @@ mod tests {
         let second = m
             .add_level(model::Sense::Minimize, x, model::HoldRule::Exact)
             .unwrap();
-        let mut rec = integral::GapRecorder::new(None);
+        let mut rec = integral::GapRecorder::new(None, integral::Horizon::from_budget(100));
         inc(&mut rec, 10, 0);
         root_bound(&mut rec, second, 10, 0);
-        let got = rec.finish(&open_end(100, 100));
+        let got = rec.finish(&open_end(100));
         assert!((got.gap - 1.0).abs() < 1e-12, "{got:?}");
     }
 
     #[test]
-    fn overshoot_normalizes_by_work_used_and_missing_reference_is_none() {
-        let mut rec = integral::GapRecorder::new(None);
+    fn unbounded_run_normalizes_by_work_used_and_missing_reference_is_none() {
+        let mut rec = integral::GapRecorder::new(None, integral::Horizon::WorkUsed);
         inc(&mut rec, 2, 50);
         epoch(&mut rec, 1, 150);
-        let got = rec.finish(&open_end(200, 100));
+        let got = rec.finish(&open_end(200));
         assert!(
             (got.gap - (150.0 + 50.0 * 0.5) / 200.0).abs() < 1e-12,
             "{got:?}"
@@ -347,16 +460,113 @@ mod tests {
     }
 
     #[test]
+    fn budget_overrun_cannot_improve_gap_integral_over_stopping_at_budget() {
+        // Exact post-budget proof clamp check: inc(10) at 20, epoch(8) at 150 > budget 100 => 1.0,
+        // and inc(10) at 20, epoch(8) at 40, post-budget proof at 150 => 0.4 + 0.6*0.2 = 0.52.
+        let mut post_epoch = integral::GapRecorder::new(None, integral::Horizon::from_budget(100));
+        inc(&mut post_epoch, 10, 20);
+        epoch(&mut post_epoch, 8, 150);
+        let got_post_epoch = post_epoch.finish(&integral::Terminal {
+            objective: Some(&q(8)),
+            bound: Some(&q(8)),
+            closure: integral::Closure::Proven,
+            work_used: 200,
+        });
+        assert!(
+            (got_post_epoch.gap - 1.0).abs() < 1e-12,
+            "{got_post_epoch:?}"
+        );
+
+        for budget in [100_u64, 10_000, 1_000_000] {
+            let at = |pct: u64| budget * pct / 100;
+            let ref_bnd = Some(integral::ReferenceBound::Optimal(q(8)));
+            let horizon = integral::Horizon::from_budget(budget);
+
+            // Baseline run that stops cleanly at `budget` while still open at gap = 0.2.
+            let mut stopped = integral::GapRecorder::new(ref_bnd.clone(), horizon);
+            inc(&mut stopped, 10, at(20));
+            epoch(&mut stopped, 8, at(40));
+            let stopped_res = stopped.finish(&open_end(budget));
+            let expected_gap = 0.4 + 0.6 * 0.2;
+            assert!((stopped_res.gap - expected_gap).abs() < 1e-12);
+
+            // 5x overrun run with post-budget incumbent improvement & proof must not score better.
+            let mut overrun = integral::GapRecorder::new(ref_bnd, horizon);
+            inc(&mut overrun, 10, at(20));
+            epoch(&mut overrun, 8, at(40));
+            inc(&mut overrun, 8, budget.saturating_mul(2));
+            let eight = q(8);
+            let overrun_res = overrun.finish(&integral::Terminal {
+                objective: Some(&eight),
+                bound: Some(&eight),
+                closure: integral::Closure::Proven,
+                work_used: budget.saturating_mul(5),
+            });
+            assert!((overrun_res.gap - stopped_res.gap).abs() < 1e-12);
+            assert_eq!(
+                overrun_res
+                    .primal
+                    .map(|p| (p - stopped_res.primal.unwrap()).abs() < 1e-12),
+                Some(true)
+            );
+
+            // 5x overrun before finding any incumbent at all still scores gap == 1.0.
+            let mut late_inc = integral::GapRecorder::new(None, horizon);
+            inc(&mut late_inc, 10, budget.saturating_add(budget / 2));
+            epoch(&mut late_inc, 10, budget.saturating_mul(2));
+            let ten = q(10);
+            let late_res = late_inc.finish(&integral::Terminal {
+                objective: Some(&ten),
+                bound: Some(&ten),
+                closure: integral::Closure::Proven,
+                work_used: budget.saturating_mul(5),
+            });
+            assert!((late_res.gap - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn best_known_reference_scores_zero_when_equal_or_better_in_either_sense() {
+        let min_best = integral::ReferenceBound::BestKnown {
+            value: q(100),
+            sense: integral::Sense::Minimize,
+        };
+        assert!((integral::primal_gap_function(Some(&q(90)), Some(&min_best))).abs() < 1e-15);
+        assert!((integral::primal_gap_function(Some(&q(100)), Some(&min_best))).abs() < 1e-15);
+        assert!(
+            (integral::primal_gap_function(Some(&q(125)), Some(&min_best)) - 0.2).abs() < 1e-15
+        );
+
+        let max_best = integral::ReferenceBound::BestKnown {
+            value: q(100),
+            sense: integral::Sense::Maximize,
+        };
+        assert!((integral::primal_gap_function(Some(&q(120)), Some(&max_best))).abs() < 1e-15);
+        assert!((integral::primal_gap_function(Some(&q(100)), Some(&max_best))).abs() < 1e-15);
+        assert!((integral::primal_gap_function(Some(&q(80)), Some(&max_best)) - 0.2).abs() < 1e-15);
+
+        // End-to-end recorder: beating a `BestKnown` bound from work 25 of 100 yields primal 0.25.
+        let mut rec =
+            integral::GapRecorder::new(Some(min_best), integral::Horizon::from_budget(100));
+        inc(&mut rec, 80, 25);
+        let got = rec.finish(&open_end(100));
+        assert!((got.primal.unwrap() - 0.25).abs() < 1e-12, "{got:?}");
+    }
+
+    #[test]
     fn integrals_are_deterministic_and_continuous_across_budget_ladder() {
         for budget in [1_u64, 10, 1_000, 1_000_000] {
             let run = || {
-                let mut rec = integral::GapRecorder::new(Some(q(100)));
+                let mut rec = integral::GapRecorder::new(
+                    Some(integral::ReferenceBound::Optimal(q(100))),
+                    integral::Horizon::from_budget(budget),
+                );
                 for k in 1..=budget.min(64) {
                     let w = k * budget / 64;
                     inc(&mut rec, 200 - i64::try_from(k).unwrap_or(0), w);
                     epoch(&mut rec, i64::try_from(k).unwrap_or(0), w);
                 }
-                rec.finish(&open_end(budget, budget))
+                rec.finish(&open_end(budget))
             };
             let a = run();
             assert_eq!(a, run());
