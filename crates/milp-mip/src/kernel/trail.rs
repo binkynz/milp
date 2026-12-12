@@ -203,6 +203,20 @@ impl ColBox {
     /// Tightens `side` to `value` without mutating self when unchanged.
     #[must_use]
     pub fn tighten(self, side: domain::Side, value: i64) -> TightenBoxOutcome {
+        // A value past `BOUND_LIMIT` never becomes a finite endpoint: it can only cross the
+        // finite opposite side, and otherwise dropping it is a valid relaxation.
+        if !domain::Bounds::admits(i128::from(value)) {
+            let crosses = match (side, self.upper, self.lower) {
+                (domain::Side::Lower, domain::Endpoint::Finite(hi), _) => value > hi,
+                (domain::Side::Upper, _, domain::Endpoint::Finite(lo)) => value < lo,
+                _ => false,
+            };
+            return if crosses {
+                TightenBoxOutcome::Conflict
+            } else {
+                TightenBoxOutcome::Unchanged
+            };
+        }
         let mut next = self;
         let previous = match side {
             domain::Side::Lower => self.lower,
@@ -768,6 +782,45 @@ mod tests {
     use milp_core::problem::{builder, column, objective};
 
     use crate::kernel::{model, trail};
+
+    #[test]
+    fn tighten_never_stores_an_endpoint_past_the_bound_limit() {
+        let limit = domain::BOUND_LIMIT;
+        let half_open = trail::ColBox {
+            lower: domain::Endpoint::Finite(0),
+            upper: domain::Endpoint::Free,
+            integrality: column::Integrality::Integer,
+        };
+        // The limit itself is representable; anything past it is dropped from a free side.
+        assert!(matches!(
+            half_open.tighten(domain::Side::Upper, limit),
+            trail::TightenBoxOutcome::Tightened { next, .. }
+                if next.upper == domain::Endpoint::Finite(limit)
+        ));
+        for past in [limit + 1, limit.saturating_mul(2), i64::MAX] {
+            assert_eq!(
+                half_open.tighten(domain::Side::Upper, past),
+                trail::TightenBoxOutcome::Unchanged
+            );
+            assert_eq!(
+                half_open.tighten(domain::Side::Lower, -past),
+                trail::TightenBoxOutcome::Unchanged
+            );
+            // Past the finite opposite side it is still a conflict.
+            assert_eq!(
+                half_open.tighten(domain::Side::Upper, -past),
+                trail::TightenBoxOutcome::Conflict
+            );
+            let capped = trail::ColBox {
+                upper: domain::Endpoint::Finite(limit),
+                ..half_open
+            };
+            assert_eq!(
+                capped.tighten(domain::Side::Lower, past),
+                trail::TightenBoxOutcome::Conflict
+            );
+        }
+    }
 
     #[test]
     fn trail_push_propagate_and_rollback_restores_exact_state() {

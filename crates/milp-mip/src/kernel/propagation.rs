@@ -2376,6 +2376,61 @@ mod tests {
     }
 
     #[test]
+    fn implied_bounds_past_the_bound_limit_leave_a_free_side_open() {
+        // `x >= 2^46 * y` implies `x >= 2^46 * lo(y)`, which leaves the representable range once
+        // `lo(y) > 2^7`.
+        for (y_lower, implied) in [(1, Some(1_i64 << 46)), (1 << 7, Some(1 << 53))]
+            .into_iter()
+            .chain([(1 << 8, None), (1 << 10, None)])
+        {
+            let mut mb = builder::Builder::new();
+            let x = mb
+                .add_column(
+                    column::Column::sided(
+                        column::Side::Finite(0),
+                        column::Side::Free,
+                        column::Integrality::Integer,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let y = mb.add_integer(y_lower, 1 << 20).unwrap();
+            mb.add_linear_domain(
+                vec![(x, 1), (y, -domain::COEFFICIENT_LIMIT)],
+                domain::Range::AtLeast(0),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            mb.add_level(
+                objective::Sense::Minimize,
+                vec![(x, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = mb.build().unwrap();
+            let km = Arc::new(model::Model::from_problem(&prob).unwrap());
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::uniform());
+            let st = structure::Structure::extract_from_model(&km, &mut clk);
+            let mut tr = trail::Trail::from_model(&km);
+            let mut prop = propagation::Propagation::new(Arc::clone(&km));
+
+            let out = prop.propagate(&mut tr, &st, objective::LevelId::new(0), None, &mut clk);
+            assert!(matches!(
+                out,
+                propagation::PropagateOutcome::Consistent { .. }
+            ));
+            let lower = tr.box_of(x).unwrap().lower;
+            assert_eq!(
+                lower,
+                domain::Endpoint::Finite(implied.unwrap_or(0)),
+                "lo(y) = {y_lower}"
+            );
+        }
+    }
+
+    #[test]
     fn continuous_fbbt_cycle_converges_without_trail_explosion() {
         let mut mb = builder::Builder::new();
         let hi_bound = 1_000_000_000_i64;

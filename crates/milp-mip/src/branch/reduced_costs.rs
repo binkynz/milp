@@ -305,7 +305,7 @@ impl SafeReducedCostTable {
             match entry.anchor_side {
                 domain::Side::Lower => {
                     let target = BigInt::from(entry.anchor_value) + k_max;
-                    if let Ok(hi) = i64::try_from(&target)
+                    if let Some(hi) = representable_bound(&target)
                         && entry.opposite_bound.is_none_or(|opp| hi < opp)
                     {
                         out.push((entry.column, domain::Side::Upper, hi));
@@ -313,7 +313,7 @@ impl SafeReducedCostTable {
                 }
                 domain::Side::Upper => {
                     let target = BigInt::from(entry.anchor_value) - k_max;
-                    if let Ok(lo) = i64::try_from(&target)
+                    if let Some(lo) = representable_bound(&target)
                         && entry.opposite_bound.is_none_or(|opp| lo > opp)
                     {
                         out.push((entry.column, domain::Side::Lower, lo));
@@ -421,6 +421,14 @@ impl ReducedCostFixer {
     }
 }
 
+/// A free side's far endpoint is unrepresentable past `BOUND_LIMIT`; dropping it is a valid
+/// relaxation, while keeping it would break the finite-endpoint invariant.
+fn representable_bound(target: &BigInt) -> Option<i64> {
+    i64::try_from(target)
+        .ok()
+        .filter(|&value| domain::Bounds::admits(i128::from(value)))
+}
+
 fn compute_safe_gap_f64(
     lp_lower_bound: &number::Rational,
     incumbent_cutoff: &number::Rational,
@@ -521,11 +529,12 @@ fn promote_reach(
 mod tests {
     use milp_core::clock;
     use milp_core::domain;
-    use milp_core::problem::{builder, objective};
-    use milp_exact::number;
+    use milp_core::problem::{builder, column, objective};
+    use milp_exact::{number, value};
 
     use crate::branch::{reduced_costs, trail};
     use crate::kernel::structure;
+    use crate::lp_bridge::verify;
 
     #[test]
     fn reduced_cost_fixer_deduces_and_merges_valid_global_bounds() {
@@ -567,6 +576,82 @@ mod tests {
         let mut table = reduced_costs::GlobalFixingTable::new();
         assert_eq!(table.merge_fixings(&fixings), 2);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn optimal_face_fixings_skip_bounds_past_the_limit_on_a_free_side() {
+        let mut mb = builder::Builder::new();
+        let up = mb
+            .sided(
+                column::Column::sided(
+                    column::Side::Finite(0),
+                    column::Side::Free,
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let down = mb
+            .sided(
+                column::Column::sided(
+                    column::Side::Free,
+                    column::Side::Finite(0),
+                    column::Integrality::Integer,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let _ = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(up, 1), (down, -1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+        let entry = |col, anchor_side| verify::RawReducedCost {
+            column: col,
+            anchor_side,
+            session_lower: -domain::BOUND_LIMIT,
+            session_upper: domain::BOUND_LIMIT,
+            abs_rc: number::Rational::from(1_i64),
+        };
+        let raw = verify::RawReducedCostBundle {
+            lp_bound: value::Value::from_i128(0),
+            entries: vec![
+                entry(up, domain::Side::Lower),
+                entry(down, domain::Side::Upper),
+            ],
+        };
+        let (level, _) = prob.objectives().levels().next().unwrap();
+        let table = reduced_costs::SafeReducedCostTable::from_root_outcome(
+            level,
+            prob.validity(),
+            0,
+            &prob,
+            &raw,
+            &[],
+        )
+        .unwrap();
+
+        // With `|rc| = 1` the gap is the implied distance from the anchor.
+        let limit = i128::from(domain::BOUND_LIMIT);
+        for gap in [limit - 1, limit, limit + 1, limit * 4] {
+            let fixings = table.exact_optimal_face_fixings(&number::Rational::from(gap));
+            if gap <= limit {
+                let bound = i64::try_from(gap).unwrap();
+                assert_eq!(
+                    fixings,
+                    vec![
+                        (up, domain::Side::Upper, bound),
+                        (down, domain::Side::Lower, -bound)
+                    ]
+                );
+            } else {
+                assert!(fixings.is_empty(), "gap {gap} emitted {fixings:?}");
+            }
+        }
     }
 
     #[test]
