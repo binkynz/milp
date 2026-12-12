@@ -424,7 +424,9 @@ pub(crate) fn detect_unbounded_ray(
         }
     }
 
+    let mut steered = false;
     for (scol, _) in view.ray_candidates() {
+        steered = true;
         if let Some(s_ray) = view.ray(scol) {
             let mut mapped: Vec<(problem::column::Id, i128)> = Vec::new();
             for &(rc_col, step) in s_ray.entries() {
@@ -441,8 +443,33 @@ pub(crate) fn detect_unbounded_ray(
             }
         }
     }
+    // No single edge may carry the ray: the recession LP decides an optimum resting on outward
+    // stand-ins.
+    steered |= view.row_ray_candidates().next().is_some();
+    if !steered {
+        return None;
+    }
+    let _ = view;
 
-    None
+    search::recession::ray(problem, active_level, mip_policy, cancel, clock)
+}
+
+/// Certifies `ray`, found on a presolved form of `original`, against `original`'s own columns;
+/// one that does not verify there is derived again from `original`'s recession LP.
+pub(crate) fn original_ray(
+    ray: Option<proof::Ray>,
+    original: &problem::Problem,
+    active_level: problem::objective::LevelId,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    clock: &mut clock::DetClock,
+) -> Option<proof::Ray> {
+    if let Some(ray) = ray
+        && ray.check(original, active_level, &[], &[]).is_ok()
+    {
+        return Some(ray);
+    }
+    search::recession::ray(original, active_level, mip_policy, cancel, clock)
 }
 
 /// Work shared by the LP solve and its exact verification.

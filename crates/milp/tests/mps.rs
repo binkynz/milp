@@ -194,3 +194,33 @@ ENDATA
         Err(mps::MpsError::Parse { .. })
     ));
 }
+
+#[test]
+fn mps_unbounded_lp_and_milp_carry_exact_rays() {
+    // max 2x + 3y over 3x - 7y <= 5, x, y >= 0: continuous and integral, the improving ray is
+    // (7, 3), which needs the row and x's stand-in to move together.
+    for (label, marker) in [("lp", false), ("milp", true)] {
+        let (open, close) = if marker {
+            (
+                "    INTORG    'MARKER'                 'INTORG'\n",
+                "    INTEND    'MARKER'                 'INTEND'\n",
+            )
+        } else {
+            ("", "")
+        };
+        let text = format!(
+            "NAME          UNBSTAND\nOBJSENSE\n MAX\nROWS\n N  OBJ\n L  R\nCOLUMNS\n{open}    \
+             X         OBJ       2              R         3\n    \
+             Y         OBJ       3              R         -7\n{close}RHS\n    \
+             RHS       R         5\nBOUNDS\n PL BND       X\n PL BND       Y\nENDATA\n"
+        );
+        let loaded = mps::load_str(&text).unwrap();
+        let out = loaded.solve(&options::Options::default()).unwrap();
+        check::check_mps(&loaded, &out).unwrap();
+        assert!(out.is_unbounded(), "{label}: {out:?}");
+        let ray = out.ray().unwrap();
+        let (x, y) = (loaded.var("X").unwrap(), loaded.var("Y").unwrap());
+        assert!(3 * ray.step(x) - 7 * ray.step(y) <= 0, "{label}: {ray:?}");
+        assert!(2 * ray.step(x) + 3 * ray.step(y) > 0, "{label}: {ray:?}");
+    }
+}

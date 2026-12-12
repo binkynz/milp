@@ -8,6 +8,7 @@
 
 mod build;
 mod presolve;
+mod recession;
 mod session;
 mod verify;
 mod verify_exact;

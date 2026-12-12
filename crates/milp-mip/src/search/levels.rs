@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use milp_core::{check, clock, domain, exec, problem, space};
+use milp_core::{check, clock, domain, exec, problem, proof, space};
 use milp_exact::number;
 
 use crate::branch::reduced_costs;
@@ -454,13 +454,13 @@ pub(crate) fn solve_all_levels_with_overrides(
                     }
                     search::SolveStatus::Unbounded => {
                         level_unbounded = true;
-                        final_ray = res.ray;
+                        final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
                         fatal_stop = true;
                         break;
                     }
                     search::SolveStatus::InfeasibleOrUnbounded => {
                         level_inf_or_unb = true;
-                        final_ray = res.ray;
+                        final_ray = parent_ray(res.ray, block.orig_col_map.as_deref());
                         fatal_stop = true;
                         break;
                     }
@@ -1778,6 +1778,24 @@ fn collect_parent_tie_fixings(
     }
 
     best.into_iter().map(|((c, s), v)| (c, s, v)).collect()
+}
+
+// A block's ray in its parent problem's columns; `None` if a column has no parent.
+fn parent_ray(
+    ray: Option<proof::Ray>,
+    orig_col_map: Option<&[problem::column::Id]>,
+) -> Option<proof::Ray> {
+    let ray = ray?;
+    let Some(map) = orig_col_map else {
+        return Some(ray);
+    };
+    let mut entries = ray
+        .entries()
+        .iter()
+        .map(|&(column, step)| map.get(column.slot()).map(|&parent| (parent, step)))
+        .collect::<Option<Vec<_>>>()?;
+    entries.sort_by_key(|&(column, _)| column);
+    Some(proof::Ray::new(entries))
 }
 
 fn merge_transition_clock(

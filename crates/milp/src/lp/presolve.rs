@@ -263,8 +263,11 @@ pub(crate) fn try_solve_presolved(
                     col_scales: &red_col_scales,
                     col_ids: &red_col_ids,
                 };
-                found_unbounded_ray =
-                    lp::session::extract_unbounded_ray_mirror(&red_mirror, &view).is_some();
+                // An optimum resting on outward stand-ins with no edge ray is left to the full
+                // solve, whose recession LP certifies the ray.
+                found_unbounded_ray = lp::session::extract_unbounded_ray_mirror(&red_mirror, &view)
+                    .is_some()
+                    || lp::recession::rests_outward(&view);
             }
             let _ = view;
             if found_unbounded_ray {

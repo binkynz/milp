@@ -287,6 +287,12 @@ impl LpSolver {
             .work_sub_ticks
             .saturating_add(work_clock.spent_sub_ticks());
         let work_units = clock::DetClock::sub_ticks_to_work_units(self.work_sub_ticks);
+        // A recession LP, if one runs, gets what the work limit leaves.
+        let ray_budget = opts.work_limit.map_or(Some(budget), |work_units| {
+            let left = clock::DetClock::work_units_to_sub_ticks(work_units.get())
+                .saturating_sub(work_clock.spent_sub_ticks());
+            (left > 0).then(|| budget.with_work(clock::QuantizedCap::from_sub_ticks(left)))
+        });
 
         match outcome_raw {
             simplex_solve::Outcome::Optimal(view) => {
@@ -302,7 +308,29 @@ impl LpSolver {
                         col_scales: &self.col_scales,
                         col_ids: &self.col_ids,
                     };
-                    if let Some(ray) = extract_unbounded_ray_mirror(&mirror, &view) {
+                    // No single edge may carry the ray: the recession LP decides an optimum
+                    // resting on outward stand-ins.
+                    let mut ray_clock = clock::DetClock::new(
+                        clock::WorkerId::MAIN,
+                        clock::FamilyWeights::default(),
+                    );
+                    let ray = extract_unbounded_ray_mirror(&mirror, &view).or_else(|| {
+                        ray_budget
+                            .filter(|_| lp::recession::rests_outward(&view))
+                            .and_then(|budget| {
+                                lp::recession::ray(
+                                    &mirror,
+                                    self.policy,
+                                    budget,
+                                    cancel_atomic,
+                                    &mut ray_clock,
+                                )
+                            })
+                    });
+                    self.work_sub_ticks = self
+                        .work_sub_ticks
+                        .saturating_add(ray_clock.spent_sub_ticks());
+                    if let Some(ray) = ray {
                         return Ok(lp::LpSolution {
                             status: lp::Status::Unbounded,
                             stop_reason: Some(outcome::StopReason::Completed),
@@ -315,7 +343,7 @@ impl LpSolver {
                             farkas: None,
                             ray: Some(ray),
                             pivots: self.pivots(),
-                            work_units,
+                            work_units: self.work_units(),
                         });
                     }
                 }
@@ -1068,7 +1096,16 @@ fn validate_and_unscale_ray_mirror(
             *dst = step;
         }
     }
-    if steps.iter().all(|&s| s == 0) {
+    validate_steps_mirror(mirror, steps)
+}
+
+/// Unscales `steps`, given in the mirror's columns, into an [`lp::LpRay`] if they form an exact
+/// improving recession ray of the mirror.
+pub(crate) fn validate_steps_mirror(
+    mirror: &MirrorView<'_>,
+    steps: Vec<i128>,
+) -> Option<lp::LpRay> {
+    if steps.len() != mirror.prime_bounds.len() || steps.iter().all(|&s| s == 0) {
         return None;
     }
     for (&step, &(lo, hi)) in steps.iter().zip(mirror.prime_bounds) {

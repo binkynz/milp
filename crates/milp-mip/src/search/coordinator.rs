@@ -703,6 +703,25 @@ pub(crate) fn solve_single_level_with_control(
                     });
                 }
                 root::RootStageOutcome::Unbounded { ray } => {
+                    // The root's ray lives in the presolved columns; the result's in this block's.
+                    let ray = if ctx_arc.problems.postsolve.is_identity() {
+                        ray
+                    } else {
+                        let mut ray_clock = clock::DetClock::new(
+                            clock::WorkerId::MAIN,
+                            mip_policy.execution.family_weights(),
+                        );
+                        let ray = pure_lp::original_ray(
+                            ray,
+                            &ctx_arc.problems.original_problem,
+                            active_level,
+                            mip_policy,
+                            cancel,
+                            &mut ray_clock,
+                        );
+                        global_clock.merge_deltas([ray_clock.take_delta()]);
+                        ray
+                    };
                     return Ok(ControlledSliceResult {
                         result: SingleLevelResult {
                             outcome: search::LevelOutcome {
