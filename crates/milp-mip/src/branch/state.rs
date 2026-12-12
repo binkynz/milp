@@ -86,7 +86,8 @@ pub struct ObjectiveState {
     pub hold_rule: objective::HoldRule,
     /// Constant objective offset `c0` such that original objective equals `c^T x + offset`.
     pub offset: i128,
-    /// Base validity scope anchored at `active_level`.
+    /// Base validity of claims derived at `active_level`: global at the first level, otherwise
+    /// valid after the previous held level, so they hold at `active_level` and carry forward.
     pub base_validity: validity::Validity,
     /// `true` iff every nonzero objective term at this level lies on an integer column.
     pub all_integer_objective: bool,
@@ -144,10 +145,13 @@ impl ObjectiveState {
             position,
             hold_rule,
             offset,
-            base_validity: if active_slot == 0 {
-                prob.validity()
-            } else {
-                objective::View::new(active_level, position).after()
+            base_validity: match active_slot.checked_sub(1) {
+                None => prob.validity(),
+                Some(held_slot) => objective::View::new(
+                    objective::LevelId::new(u32::try_from(held_slot).unwrap_or(0)),
+                    objective::Position::Earlier,
+                )
+                .after(),
             },
             all_integer_objective: obj_terms_all_int,
             objective_grid,
@@ -410,6 +414,46 @@ mod tests {
     use milp_exact::number;
 
     use crate::branch::state;
+
+    #[test]
+    fn base_validity_holds_at_its_own_level_and_joins_its_cutoff_across_level_ladder() {
+        for levels in 1_u32..=4 {
+            let mut mb = builder::Builder::new();
+            let xs: Vec<_> = (0..levels).map(|_| mb.add_binary().unwrap()).collect();
+            mb.add_linear_domain(
+                xs.iter().map(|&x| (x, 1)).collect(),
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+            for (k, &x) in xs.iter().enumerate() {
+                mb.add_level(
+                    objective::Sense::Minimize,
+                    vec![(x, i64::from(u32::try_from(k).unwrap()) + 1)],
+                    0_i64,
+                    objective::HoldRule::exact(),
+                )
+                .unwrap();
+            }
+            let prob = Arc::new(mb.build().unwrap());
+            for slot in 0..usize::try_from(levels).unwrap() {
+                let obj = state::ObjectiveState::from_problem(&prob, slot);
+                let reach = obj.base_validity.reach();
+                assert!(reach.holds_at(obj.active_level), "slot {slot} of {levels}");
+                for later in obj.active_level.get()..levels.saturating_add(2) {
+                    assert!(reach.holds_at(objective::LevelId::new(later)));
+                }
+                assert_eq!(
+                    obj.base_validity.join(obj.cutoff_validity()),
+                    Some(obj.cutoff_validity()),
+                    "cutoff claims at slot {slot} of {levels}"
+                );
+                if let Some(prev) = obj.active_level.get().checked_sub(1) {
+                    assert!(!reach.holds_at(objective::LevelId::new(prev)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn objective_state_computes_conservative_integer_cutoff() {
