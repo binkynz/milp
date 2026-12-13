@@ -27,6 +27,15 @@ pub enum Guard {
     Protected,
 }
 
+/// Controls whether affine column substitution rejects protected or indicator-shadow rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenGuardPolicy {
+    /// Abort without mutating `Working` if any incident live row is protected or an indicator shadow.
+    EnforceOpen,
+    /// Rewrite all live incident rows regardless of protection or indicator-shadow status.
+    IgnoreGuards,
+}
+
 /// Exact affine elimination formula `denom * column = rhs + sum c_j x_j` (`denom >= 1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Formula {
@@ -865,7 +874,7 @@ impl Working {
 
     /// Substitutes `target_col = at_zero + delta * rep_col` across all live incident linear rows.
     ///
-    /// When `enforce_open_guards` is true, protected or indicator-shadow rows abort cleanly
+    /// Under [`OpenGuardPolicy::EnforceOpen`], protected or indicator-shadow rows abort cleanly
     /// without mutating `self`.
     pub fn substitute_affine_column_in_rows(
         &mut self,
@@ -873,7 +882,7 @@ impl Working {
         rep_col: u32,
         at_zero: i64,
         delta: i64,
-        enforce_open_guards: bool,
+        guard_policy: OpenGuardPolicy,
         clock: &mut clock::DetClock,
     ) -> bool {
         let Ok(t_idx) = usize::try_from(target_col) else {
@@ -892,7 +901,7 @@ impl Working {
                 clock::CounterFamily::Detection,
                 u64::try_from(row.terms.len().div_ceil(8).max(1)).unwrap_or(1),
             );
-            if enforce_open_guards
+            if matches!(guard_policy, OpenGuardPolicy::EnforceOpen)
                 && (row.guard == Guard::Protected || row.shadow_of_indicator.is_some())
             {
                 return false;

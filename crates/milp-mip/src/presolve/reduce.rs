@@ -2313,8 +2313,13 @@ fn dominator_headroom_ok(
     let Some(target_sum) = target_sum else {
         return Some(false);
     };
-    let both_int = matches!(k_i, problem::column::Integrality::Integer)
-        && matches!(k_j, problem::column::Integrality::Integer);
+    let pair_integrality = if matches!(k_i, problem::column::Integrality::Integer)
+        && matches!(k_j, problem::column::Integrality::Integer)
+    {
+        DominancePairIntegrality::BothInteger
+    } else {
+        DominancePairIntegrality::Mixed
+    };
 
     let (Some(inc_i), Some(inc_j)) = (ws.row_inc.get(c_i), ws.row_inc.get(c_j)) else {
         return Some(false);
@@ -2364,7 +2369,7 @@ fn dominator_headroom_ok(
                         a_i,
                         col_j,
                         a_j,
-                        both_int,
+                        pair_integrality,
                         target_sum,
                     },
                     row_span_cache,
@@ -2382,6 +2387,12 @@ fn dominator_headroom_ok(
     Some(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DominancePairIntegrality {
+    BothInteger,
+    Mixed,
+}
+
 struct HeadroomRowCtx {
     shift: DominanceShift,
     r_idx: usize,
@@ -2389,7 +2400,7 @@ struct HeadroomRowCtx {
     a_i: i64,
     col_j: u32,
     a_j: i64,
-    both_int: bool,
+    pair_integrality: DominancePairIntegrality,
     target_sum: i128,
 }
 
@@ -2406,23 +2417,26 @@ fn headroom_row_proves(
         a_i,
         col_j,
         a_j,
-        both_int,
+        pair_integrality,
         target_sum,
     } = *ctx;
     let Some(row) = ws.rows.get(r_idx) else {
         return false;
     };
-    let check_bound = |rhs: i128, m_i: i128, is_upper_check: bool| -> bool {
-        if both_int {
-            if is_upper_check {
+    let check_bound = |rhs: i128, m_i: i128, side: domain::Side| -> bool {
+        match (pair_integrality, side) {
+            (DominancePairIntegrality::BothInteger, domain::Side::Upper) => {
                 math::RowMath::floor_div(rhs, m_i).is_some_and(|bound| bound <= target_sum)
-            } else {
+            }
+            (DominancePairIntegrality::BothInteger, domain::Side::Lower) => {
                 math::RowMath::ceil_div(rhs, m_i).is_some_and(|bound| bound >= target_sum)
             }
-        } else if is_upper_check {
-            target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
-        } else {
-            target_sum.checked_mul(m_i).is_some_and(|lim| rhs >= lim)
+            (DominancePairIntegrality::Mixed, domain::Side::Upper) => {
+                target_sum.checked_mul(m_i).is_some_and(|lim| rhs <= lim)
+            }
+            (DominancePairIntegrality::Mixed, domain::Side::Lower) => {
+                target_sum.checked_mul(m_i).is_some_and(|lim| rhs >= lim)
+            }
         }
     };
 
@@ -2437,7 +2451,7 @@ fn headroom_row_proves(
                 if let Some(rem_min) =
                     remainder_min_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
                     && let Some(rhs) = u.checked_sub(rem_min)
-                    && check_bound(rhs, i128::from(m), true)
+                    && check_bound(rhs, i128::from(m), domain::Side::Upper)
                 {
                     return true;
                 }
@@ -2453,7 +2467,7 @@ fn headroom_row_proves(
                 if let Some(rem_max) =
                     remainder_max_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
                     && let Some(rhs) = rem_max.checked_sub(l)
-                    && check_bound(rhs, i128::from(m), true)
+                    && check_bound(rhs, i128::from(m), domain::Side::Upper)
                 {
                     return true;
                 }
@@ -2469,7 +2483,7 @@ fn headroom_row_proves(
                 if let Some(rem_max) =
                     remainder_max_activity(ws, &row.terms, span, col_i, a_i - m, col_j, a_j - m)
                     && let Some(lhs) = l.checked_sub(rem_max)
-                    && check_bound(lhs, i128::from(m), false)
+                    && check_bound(lhs, i128::from(m), domain::Side::Lower)
                 {
                     return true;
                 }
@@ -2485,7 +2499,7 @@ fn headroom_row_proves(
                 if let Some(rem_min) =
                     remainder_min_activity(ws, &row.terms, span, col_i, a_i + m, col_j, a_j + m)
                     && let Some(lhs) = rem_min.checked_sub(u)
-                    && check_bound(lhs, i128::from(m), false)
+                    && check_bound(lhs, i128::from(m), domain::Side::Lower)
                 {
                     return true;
                 }

@@ -205,9 +205,14 @@ pub fn verify_replay(
                 let Some(delta) = at_one.checked_sub(*at_zero) else {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 };
-                if !ws
-                    .substitute_affine_column_in_rows(slot, rep_slot, *at_zero, delta, false, clock)
-                {
+                if !ws.substitute_affine_column_in_rows(
+                    slot,
+                    rep_slot,
+                    *at_zero,
+                    delta,
+                    working::OpenGuardPolicy::IgnoreGuards,
+                    clock,
+                ) {
                     return Err(ReplayError::InvalidRecord { index: idx });
                 }
                 if let Some(elim) = ws.eliminated.get_mut(slot as usize) {
@@ -365,11 +370,46 @@ pub fn verify_replay(
                     });
                 }
             }
-            record::Record::ColumnDominated { .. }
-            | record::Record::IndicatorReduced { .. }
+            record::Record::ColumnDominated { column, value } => {
+                let slot = u32::try_from(column.slot()).unwrap_or(u32::MAX);
+                match ws.fix_column(slot, *value, record::Fixing::Dual, None) {
+                    working::BoundUpdate::Infeasible => {
+                        if let Some(c) = contradiction
+                            && is_same_contradiction_column(c, *column)
+                        {
+                            return Ok(ReplayReport {
+                                records_checked: idx.saturating_add(1),
+                                minimal_dependency: extract_dependency(records, idx, c),
+                                contradiction_confirmed: true,
+                            });
+                        }
+                        return Err(ReplayError::InconsistentBound {
+                            index: idx,
+                            column: slot,
+                        });
+                    }
+                    working::BoundUpdate::Updated | working::BoundUpdate::Unchanged => {}
+                }
+            }
+            record::Record::ImpliedInteger { column } => {
+                let col_idx = column.slot();
+                if let Some(kind) = ws.kinds.get_mut(col_idx) {
+                    *kind = problem::column::Integrality::Integer;
+                    if let (Some(&b), Some(&o)) = (ws.boxes.get(col_idx), ws.opens.get(col_idx))
+                        && o.both_bounded()
+                        && b.lower() >= 0
+                        && b.upper() <= 1
+                    {
+                        ws.binary_dirty = true;
+                    }
+                    if let Ok(slot) = u32::try_from(col_idx) {
+                        ws.mark_col_rows_dirty(slot);
+                    }
+                }
+            }
+            record::Record::IndicatorReduced { .. }
             | record::Record::CardinalityReduced { .. }
-            | record::Record::ShadowMaterialized { .. }
-            | record::Record::ImpliedInteger { .. } => {}
+            | record::Record::ShadowMaterialized { .. } => {}
         }
         checked = checked.saturating_add(1);
     }
@@ -499,7 +539,19 @@ fn confirm_contradiction(
                 return true;
             }
 
-            clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err()
+            if clean::run(ws, milp_core::space::Acceptance::Every, None, clock).is_err() {
+                return true;
+            }
+            let decomp = super::component::decompose(ws, clock);
+            super::trivial::solve_trivial_components(
+                ws,
+                orig_problem,
+                &decomp,
+                milp_core::space::Acceptance::Every,
+                None,
+                clock,
+            )
+            .is_err()
         }
         record::Contradiction::Cardinality { constraint, .. } => ws
             .cardinalities

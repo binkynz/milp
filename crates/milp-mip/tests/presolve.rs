@@ -2221,14 +2221,158 @@ proptest! {
             )
             .unwrap();
 
-        prop_assert_eq!(res_off.status, res_on.status);
-        if res_on.status == search::SolveStatus::Optimal {
+        let work_stopped = |st: search::SolveStatus| {
+            matches!(
+                st,
+                search::SolveStatus::FeasibleStopped {
+                    reason: clock::StopReason::WorkLimit
+                } | search::SolveStatus::UnsettledStopped {
+                    reason: clock::StopReason::WorkLimit
+                }
+            )
+        };
+        if !work_stopped(res_off.status) && !work_stopped(res_on.status) {
+            prop_assert_eq!(res_off.status, res_on.status);
+        } else {
+            prop_assert!(
+                res_off.status != search::SolveStatus::Infeasible
+                    && res_on.status != search::SolveStatus::Infeasible,
+                "WorkLimit stop must not coexist with Infeasible: off={:?}, on={:?}",
+                res_off.status,
+                res_on.status
+            );
+        }
+        if let Some(inc_off) = res_off.incumbent.as_ref() {
+            check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral)
+                .unwrap();
+        }
+        if let Some(inc_on) = res_on.incumbent.as_ref() {
+            check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
+        }
+        if res_off.status == search::SolveStatus::Optimal
+            && res_on.status == search::SolveStatus::Optimal
+        {
             let inc_off = res_off.incumbent.as_ref().unwrap();
             let inc_on = res_on.incumbent.as_ref().unwrap();
             prop_assert_eq!(&inc_off.point.objective, &inc_on.point.objective);
-            let rank_on = check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral).unwrap();
-            let rank_off = check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral).unwrap();
+            let rank_on =
+                check::check_problem(&prob, &inc_on.point.values, check::CheckMode::Integral)
+                    .unwrap();
+            let rank_off =
+                check::check_problem(&prob, &inc_off.point.values, check::CheckMode::Integral)
+                    .unwrap();
             prop_assert_eq!(rank_on, rank_off);
         }
     }
+}
+
+#[test]
+fn replay_applies_column_dominated_and_implied_integer() {
+    let mut pb = problem::builder::Builder::new();
+    let x = pb.add_integer(0, 3).unwrap();
+    let y = pb.add_continuous(0, 3).unwrap();
+    let c_dom = pb
+        .add_linear_domain(
+            vec![(x, 1), (y, 1)],
+            domain::Range::AtMost(10),
+            model_origin(0),
+        )
+        .unwrap();
+    let o_id = pb.objective(vec![(x, 1), (y, 2)]).unwrap();
+    pb.level(problem::objective::Level::new(
+        o_id,
+        0,
+        None,
+        problem::objective::HoldRule::Exact,
+        None,
+        problem::objective::Position::Last,
+    ))
+    .unwrap();
+    let prob = pb.build().unwrap();
+
+    // 1. ColumnDominated followed by contradictory ColumnFixed must confirm contradiction.
+    let recs = vec![
+        presolve::record::Record::ColumnDominated {
+            column: x,
+            value: 0,
+        },
+        presolve::record::Record::ColumnFixed {
+            column: x,
+            value: 1,
+            fixing: presolve::record::Fixing::Activity,
+            witness: Some(c_dom),
+        },
+    ];
+    let mut clk = test_clock();
+    let report = presolve::replay::verify_replay(
+        &prob,
+        &recs,
+        Some(&presolve::record::Contradiction::Column {
+            column: x,
+            row: Some(c_dom),
+        }),
+        &mut clk,
+    )
+    .expect("ColumnDominated + contradictory ColumnFixed should confirm contradiction");
+    assert!(report.contradiction_confirmed);
+    assert_eq!(report.records_checked, 2);
+
+    // 2. ImpliedInteger enables integer GCD rounding in subsequent RowScaled replay (`2x + 2y <= 3`
+    // scales to `x + y <= 1` when both are integers, refuting `x, y in [1, 3]` where `least = 2 > 1`;
+    // without ImpliedInteger, continuous scaling keeps `x + y <= 2`, which would not refute `[1, 3]^2`).
+    let mut pb_scale = problem::builder::Builder::new();
+    let sx = pb_scale.add_integer(0, 3).unwrap();
+    let sy = pb_scale.add_continuous(0, 3).unwrap();
+    let sc_ineq = pb_scale
+        .add_linear_domain(
+            vec![(sx, 2), (sy, 2)],
+            domain::Range::AtMost(3),
+            model_origin(0),
+        )
+        .unwrap();
+    let so_id = pb_scale.objective(vec![(sx, 1), (sy, 2)]).unwrap();
+    pb_scale
+        .level(problem::objective::Level::new(
+            so_id,
+            0,
+            None,
+            problem::objective::HoldRule::Exact,
+            None,
+            problem::objective::Position::Last,
+        ))
+        .unwrap();
+    let prob_scale = pb_scale.build().unwrap();
+    let recs_scale = vec![
+        presolve::record::Record::ImpliedInteger { column: sy },
+        presolve::record::Record::RowScaled {
+            row: sc_ineq,
+            gcd: 2,
+        },
+        presolve::record::Record::BoundTightened {
+            column: sx,
+            lower: 1,
+            upper: 3,
+            fixing: presolve::record::Fixing::Activity,
+        },
+        presolve::record::Record::BoundTightened {
+            column: sy,
+            lower: 1,
+            upper: 3,
+            fixing: presolve::record::Fixing::Activity,
+        },
+    ];
+    let mut clk2 = test_clock();
+    let scale_rep = presolve::replay::verify_replay(
+        &prob_scale,
+        &recs_scale,
+        Some(&presolve::record::Contradiction::Row {
+            row: sc_ineq,
+            least: 2,
+            most: 6,
+        }),
+        &mut clk2,
+    )
+    .expect("ImpliedInteger + RowScaled rounding must confirm contradiction");
+    assert!(scale_rep.contradiction_confirmed);
+    assert_eq!(scale_rep.records_checked, 4);
 }

@@ -1237,7 +1237,14 @@ fn apply_probing_aggregation(
         }
     }
 
-    if !ws.substitute_affine_column_in_rows(target_col, probe_col, at_zero, delta, true, clock) {
+    if !ws.substitute_affine_column_in_rows(
+        target_col,
+        probe_col,
+        at_zero,
+        delta,
+        working::OpenGuardPolicy::EnforceOpen,
+        clock,
+    ) {
         return false;
     }
     for (o_idx, probe_add, const_delta) in pending_obj_updates {
