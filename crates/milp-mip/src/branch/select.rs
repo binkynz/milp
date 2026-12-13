@@ -10,7 +10,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::branch::{self, probe, pseudocost, state, strong_cache, trail};
-use crate::kernel::{metrics, structure};
+use crate::kernel::{metrics, regime, structure};
 use crate::lp_bridge::session;
 use crate::policy;
 
@@ -165,6 +165,7 @@ pub struct ReliabilitySelector {
     steering: pseudocost::SteeringTable,
     steering_delta: pseudocost::SteeringDelta,
     probe_cache: strong_cache::NodeProbeCache,
+    search_regime: regime::SearchRegime,
     fallback_restart_epoch: u64,
     last_fallback_node_epoch: Option<u32>,
     zero_gain_streak: u32,
@@ -182,6 +183,7 @@ impl ReliabilitySelector {
             steering: pseudocost::SteeringTable::new(),
             steering_delta: pseudocost::SteeringDelta::new(),
             probe_cache: strong_cache::NodeProbeCache::with_defaults(),
+            search_regime: regime::SearchRegime::default(),
             fallback_restart_epoch: 0,
             last_fallback_node_epoch: None,
             zero_gain_streak: 0,
@@ -268,6 +270,11 @@ impl ReliabilitySelector {
     /// Replaces the synchronized steering table from coordinator barrier state.
     pub(crate) fn sync_steering(&mut self, steering: &pseudocost::SteeringTable) {
         self.steering = steering.clone();
+    }
+
+    /// Replaces the synchronized deterministic search regime snapshot from coordinator barriers.
+    pub(crate) const fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.search_regime = search_regime;
     }
 
     /// Drains epoch-local steering updates accumulated since the last barrier sync.
@@ -374,7 +381,14 @@ impl ReliabilitySelector {
             input.metrics,
             input.policy.scoring.reliability_threshold.get(),
         );
-        let inc_presence = lp_ctx.incumbent_presence();
+        let inc_presence =
+            if lp_ctx.cutoff.is_some() || self.search_regime.incumbent_state().is_present() {
+                IncumbentPresence::Present
+            } else {
+                lp_ctx.incumbent_presence()
+            };
+        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
+        let primal_urgency = self.search_regime.steering().primal_urgency;
         let pseudo_cap = self.pseudo_cutoff_cap(lp_ctx.parent_obj, lp_ctx.cutoff);
 
         let global_priors = self.table.global_directional_means_ppm();
@@ -397,8 +411,9 @@ impl ReliabilitySelector {
                     UnprobedScoreEnv {
                         table: &self.table,
                         steering: &self.steering,
-                        scoring: &input.policy.scoring,
+                        scoring: &eff_scoring,
                         inc_presence,
+                        primal_urgency,
                         pseudo_cap,
                     },
                 )
@@ -523,7 +538,8 @@ impl ReliabilitySelector {
                     parent_obj: lp_ctx.parent_obj,
                     pseudo_cap,
                     inc_presence,
-                    scoring: &input.policy.scoring,
+                    primal_urgency,
+                    scoring: &eff_scoring,
                 };
                 let (evaluated, from_cache) = if let Some(hit) =
                     self.probe_cache
@@ -752,8 +768,9 @@ impl ReliabilitySelector {
             CandidateSelectionEnv {
                 table: &self.table,
                 steering: &self.steering,
-                scoring: &input.policy.scoring,
+                scoring: &eff_scoring,
                 inc_presence,
+                primal_urgency,
                 pseudo_cap,
                 lock_table,
             },
@@ -821,14 +838,21 @@ impl branch::BranchSelector for ReliabilitySelector {
         );
 
         let eligible = collect_eligible_candidates(&input);
+        let eff_scoring = regime_adjusted_scoring(&input.policy.scoring, &self.search_regime);
+        let inc_presence = if self.search_regime.incumbent_state().is_present() {
+            IncumbentPresence::Present
+        } else {
+            IncumbentPresence::Absent
+        };
         let Some(winner) = select_near_best_candidate(
             &eligible,
             &[],
             CandidateSelectionEnv {
                 table: &self.table,
                 steering: &self.steering,
-                scoring: &input.policy.scoring,
-                inc_presence: IncumbentPresence::Present,
+                scoring: &eff_scoring,
+                inc_presence,
+                primal_urgency: self.search_regime.steering().primal_urgency,
                 pseudo_cap: None,
                 lock_table: None,
             },
@@ -959,6 +983,7 @@ struct ProbeEvalContext<'a> {
     parent_obj: f64,
     pseudo_cap: Option<f64>,
     inc_presence: IncumbentPresence,
+    primal_urgency: f64,
     scoring: &'a policy::BranchScoringPolicy,
 }
 
@@ -967,6 +992,7 @@ struct CandidateSelectionEnv<'a> {
     steering: &'a pseudocost::SteeringTable,
     scoring: &'a policy::BranchScoringPolicy,
     inc_presence: IncumbentPresence,
+    primal_urgency: f64,
     pseudo_cap: Option<f64>,
     lock_table: Option<&'a structure::LockTable>,
 }
@@ -977,7 +1003,39 @@ struct UnprobedScoreEnv<'a> {
     steering: &'a pseudocost::SteeringTable,
     scoring: &'a policy::BranchScoringPolicy,
     inc_presence: IncumbentPresence,
+    primal_urgency: f64,
     pseudo_cap: Option<f64>,
+}
+
+fn regime_adjusted_scoring(
+    base: &policy::BranchScoringPolicy,
+    search_regime: &regime::SearchRegime,
+) -> policy::BranchScoringPolicy {
+    if matches!(base.mode, policy::HybridBranchMode::Pseudocost)
+        || search_regime.incumbent_state().is_absent()
+    {
+        return *base;
+    }
+    let w = search_regime.steering();
+    let scale_pm = |pm: policy::PerMille, factor: f64| -> policy::PerMille {
+        let scaled = (f64::from(pm.get()) * factor)
+            .round()
+            .clamp(0.0, f64::from(policy::PerMille::MAX));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "scaled is explicitly clamped to [0, PerMille::MAX]"
+        )]
+        let raw = scaled as u32;
+        policy::PerMille::const_clamped(raw)
+    };
+    let mut adj = *base;
+    adj.conflict_weight_per_mille =
+        scale_pm(base.conflict_weight_per_mille, 0.75 + 0.50 * w.dual_weight);
+    adj.inference_weight_per_mille = scale_pm(
+        base.inference_weight_per_mille,
+        0.75 + 0.50 * w.primal_weight,
+    );
+    adj
 }
 
 struct SelectedCandidate<'a> {
@@ -1150,6 +1208,7 @@ fn evaluate_probe_arms(
         Some(tables.1),
         ctx.scoring.mode,
         ctx.inc_presence,
+        ctx.primal_urgency,
     );
 
     EvaluatedProbe {
@@ -1208,8 +1267,7 @@ fn conditioned_cached_arm_gain(
         }
         strong_cache::CachedArmOutcome::Unsolved { .. } => {
             let est = pseudocost::estimate(tables.0, Some(tables.1), cand.col, dir, step);
-            let floor = tables.0.global_fallback_mean(dir) * step;
-            condition_pre_incumbent_gain(est.max(floor), ctx.pseudo_cap)
+            condition_pre_incumbent_gain(est, ctx.pseudo_cap)
         }
     }
 }
@@ -1269,6 +1327,7 @@ fn score_unprobed_conditioned(
         Some(env.steering),
         env.scoring.mode,
         env.inc_presence,
+        env.primal_urgency,
     );
 
     (score, origin)
@@ -1280,6 +1339,7 @@ fn apply_pre_incumbent_nudge(
     steering: Option<&pseudocost::SteeringTable>,
     scoring_mode: policy::HybridBranchMode,
     inc_presence: IncumbentPresence,
+    primal_urgency: f64,
 ) -> f64 {
     if !base_score.is_finite() || base_score < 0.0 {
         return 0.0;
@@ -1298,8 +1358,13 @@ fn apply_pre_incumbent_nudge(
                 Some(st) if st.has_inferences() => st.inference_norm(cand.col).max(cand_infer),
                 _ => cand_infer,
             };
-            let rel_nudge = PRE_INCUMBENT_FRAC_NUDGE * frac_bal;
-            let abs_nudge = PRE_INCUMBENT_ABS_NUDGE * (frac_bal + 0.5 * infer_norm);
+            let urgency = if primal_urgency.is_finite() {
+                primal_urgency.clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+            let rel_nudge = PRE_INCUMBENT_FRAC_NUDGE * urgency * frac_bal;
+            let abs_nudge = PRE_INCUMBENT_ABS_NUDGE * urgency * (frac_bal + 0.5 * infer_norm);
             base_score * (1.0 + rel_nudge) + abs_nudge
         }
     }
@@ -1348,6 +1413,7 @@ fn select_near_best_candidate<'a>(
                     steering: env.steering,
                     scoring: env.scoring,
                     inc_presence: env.inc_presence,
+                    primal_urgency: env.primal_urgency,
                     pseudo_cap: env.pseudo_cap,
                 },
             )
@@ -1413,9 +1479,22 @@ fn compute_near_best_tie_score(
         0.0
     };
 
-    TIE_WEIGHT_INFER * infer_norm
-        + TIE_WEIGHT_CONFLICT * conflict_norm
-        + TIE_WEIGHT_LOCK * lock_norm
+    let (tie_infer, tie_conflict) = match env.inc_presence {
+        IncumbentPresence::Absent => (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT),
+        IncumbentPresence::Present => {
+            let w_inf = f64::from(env.scoring.inference_weight_per_mille.get());
+            let w_conf = f64::from(env.scoring.conflict_weight_per_mille.get());
+            let w_sum = w_inf + w_conf;
+            if w_sum > 0.0 {
+                let share = TIE_WEIGHT_INFER + TIE_WEIGHT_CONFLICT;
+                (share * (w_inf / w_sum), share * (w_conf / w_sum))
+            } else {
+                (TIE_WEIGHT_INFER, TIE_WEIGHT_CONFLICT)
+            }
+        }
+    };
+
+    tie_infer * infer_norm + tie_conflict * conflict_norm + TIE_WEIGHT_LOCK * lock_norm
 }
 
 #[cfg(test)]
@@ -3391,6 +3470,7 @@ mod tests {
                 steering: sel.steering(),
                 scoring: &pol.scoring,
                 inc_presence: select::IncumbentPresence::Present,
+                primal_urgency: 1.0,
                 pseudo_cap: None,
                 lock_table: Some(&extracted_struct.locks),
             },
@@ -3452,6 +3532,7 @@ mod tests {
             parent_obj: 1.0,
             pseudo_cap: cap,
             inc_presence: select::IncumbentPresence::Absent,
+            primal_urgency: 1.0,
             scoring: &pol.scoring,
         };
         let tables = (sel.table(), sel.steering());
@@ -3540,6 +3621,7 @@ mod tests {
                 steering: sym_sel.steering(),
                 scoring: &pol.scoring,
                 inc_presence: select::IncumbentPresence::Absent,
+                primal_urgency: 1.0,
                 pseudo_cap: cap,
                 lock_table: None,
             },
@@ -3692,5 +3774,150 @@ mod tests {
         assert_eq!(r_l, r_2l);
         assert_eq!(t_l, t_2l);
         assert_eq!(tab_l, tab_2l);
+    }
+
+    #[test]
+    fn cached_unsolved_arm_does_not_inflate_zero_pseudocost_or_override_steering_global_mean() {
+        let pol = policy::BranchPolicy::default();
+        let cand = make_test_cand(column::Id::new(0), 0.5, 0, 0);
+        let other = column::Id::new(1);
+
+        // Case 1: observed 0.0 pseudocost on `cand.col` while `other` gives large global mean (200.0).
+        // `CachedArmOutcome::Unsolved` must return `0.0` (the direct `pseudocost::estimate`),
+        // never inflated to `global_fallback_mean * step`.
+        let mut table_obs = branch::PseudocostTable::new(1);
+        table_obs.record_observation(cand.col, branch::BranchDirection::Down, 0, 1, pol.scoring);
+        table_obs.record_observation(
+            other,
+            branch::BranchDirection::Down,
+            200_000_000,
+            1,
+            pol.scoring,
+        );
+        let mut steering_obs = pseudocost::SteeringTable::new();
+        steering_obs.observe_per_unit(cand.col, branch::BranchDirection::Down, 0.0);
+        steering_obs.observe_per_unit(other, branch::BranchDirection::Down, 200.0);
+
+        let unsolved = strong_cache::CachedArmOutcome::Unsolved {
+            partial_bound: None,
+        };
+        let ctx_present = select::ProbeEvalContext {
+            parent_obj: 10.0,
+            pseudo_cap: None,
+            inc_presence: select::IncumbentPresence::Present,
+            primal_urgency: 0.5,
+            scoring: &pol.scoring,
+        };
+        let gain_zero = select::conditioned_cached_arm_gain(
+            &unsolved,
+            None,
+            &cand,
+            branch::BranchDirection::Down,
+            (&table_obs, &steering_obs),
+            ctx_present,
+        );
+        assert!(
+            gain_zero.abs() < 1e-12,
+            "observed 0.0 pseudocost must not be inflated to global mean, got {gain_zero}"
+        );
+
+        // Case 2: empty `PseudocostTable` while `SteeringTable::global_mean` is smaller (`0.25`)
+        // than `PseudocostTable::global_fallback_mean` (`1.0`). Must respect `SteeringTable::global_mean`.
+        let empty_table = branch::PseudocostTable::new(2);
+        let mut small_steering = pseudocost::SteeringTable::new();
+        small_steering.observe_per_unit(other, branch::BranchDirection::Down, 0.25);
+
+        let gain_steering = select::conditioned_cached_arm_gain(
+            &unsolved,
+            None,
+            &cand,
+            branch::BranchDirection::Down,
+            (&empty_table, &small_steering),
+            ctx_present,
+        );
+        let expected = 0.25 * 0.5;
+        assert!(
+            (gain_steering - expected).abs() < 1e-12,
+            "empty table must respect SteeringTable::global_mean * step ({expected}), got {gain_steering}"
+        );
+    }
+
+    #[test]
+    fn sync_regime_steers_branch_scoring_between_absent_and_tight_gap() {
+        let pol = policy::BranchPolicy::default();
+        let metrics = crate::kernel::metrics::Metrics::new();
+        let ledger = crate::heur::HeuristicLedger::new();
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+
+        // Candidate 0 has high conflict score; Candidate 1 has high inference gain.
+        let c_conf = make_test_cand(column::Id::new(0), 0.5, 900_000, 100_000);
+        let c_infer = make_test_cand(column::Id::new(1), 0.5, 100_000, 900_000);
+
+        let mut sel = select::ReliabilitySelector::new(7);
+        // Equal observed pseudocosts so hybrid conflict vs inference weights decide the winner.
+        for col in [c_conf.col, c_infer.col] {
+            for dir in [branch::BranchDirection::Down, branch::BranchDirection::Up] {
+                sel.record_observation_f64(col, dir, 1.0);
+                sel.table_mut()
+                    .record_observation(col, dir, 1_000_000, 1, pol.scoring);
+            }
+        }
+
+        // Tight gap -> higher dual_weight -> favors conflict-heavy candidate 0.
+        let r_tight = crate::kernel::regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(101.0),
+            Some(0),
+            Some(100.0),
+            &metrics,
+            &ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        );
+        sel.sync_regime(r_tight);
+        let branch::BranchDecision::Branch(step_tight) = sel
+            .select_branch(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 1),
+                    depth: 1,
+                    policy: &pol,
+                    candidates: &[c_conf.clone(), c_infer.clone()],
+                    metrics: &metrics,
+                },
+                &mut clk,
+            )
+            .unwrap()
+        else {
+            panic!("expected Branch");
+        };
+        assert_eq!(step_tight.selected_col, c_conf.col);
+
+        // Wide gap with equal conflict vs inference policy weights -> higher primal_weight -> favors inference-heavy candidate 1.
+        let mut equal_pol = pol;
+        equal_pol.scoring.conflict_weight_per_mille = policy::PerMille::const_clamped(200);
+        equal_pol.scoring.inference_weight_per_mille = policy::PerMille::const_clamped(200);
+        let r_wide = crate::kernel::regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(10_000.0),
+            Some(0),
+            Some(100.0),
+            &metrics,
+            &ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        );
+        sel.sync_regime(r_wide);
+        let branch::BranchDecision::Branch(step_wide) = sel
+            .select_branch(
+                branch::BranchInput {
+                    node_id: space_node::NodeId::new(0, 2),
+                    depth: 1,
+                    policy: &equal_pol,
+                    candidates: &[c_conf, c_infer.clone()],
+                    metrics: &metrics,
+                },
+                &mut clk,
+            )
+            .unwrap()
+        else {
+            panic!("expected Branch");
+        };
+        assert_eq!(step_wide.selected_col, c_infer.col);
     }
 }

@@ -35,8 +35,8 @@
 //! Workers record their node steps per epoch; the coordinator merges the per-worker deltas at
 //! each barrier in `WorkerId` order and credits frontier nodes it prunes, so every quantity is a
 //! pure function of the committed search. A proof that ends the search with nodes still open prunes
-//! them all by bound, so their weight closes and final progress is exactly `1`. Estimates are
-//! telemetry: no search decision reads them.
+//! them all by bound, so their weight closes and final progress is exactly `1`. Estimates provide
+//! progress telemetry and also inform clairvoyant stall-restart gating in [`crate::search`].
 
 use milp_exact::number;
 
@@ -279,7 +279,7 @@ impl FrontierView {
     }
 }
 
-/// Tree progress snapshot carried on [`crate::kernel::metrics::Metrics`] (telemetry only).
+/// Deterministic tree-progress snapshot carried on [`crate::kernel::metrics::Metrics`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeProgress {

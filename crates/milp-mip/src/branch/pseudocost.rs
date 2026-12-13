@@ -610,6 +610,7 @@ pub(crate) fn merge_capped_ppm_side(
 impl branch::PseudocostTable {
     /// Returns the global directional fallback average in float units, floored at
     /// `GLOBAL_FALLBACK_FLOOR` (or `1.0` prior to any global observations).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn global_fallback_mean(&self, dir: branch::BranchDirection) -> f64 {
         let observed = match dir {

@@ -8,6 +8,26 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **Dynamic barrier-synchronized search control (`milp-mip`):** Added `kernel::regime::SearchRegime`
+  continuous normalized-gap and search-steering weights synced deterministically at coordinator
+  barriers into heuristics, tree cuts, strong-branching selection, node frontier scoring, and
+  restarts.
+- **Work-credit tree heuristic scheduler & isolated live diving (`milp-mip`):** Added
+  `heur::scheduler::HeurScheduler` replacing hard miss/node cutoffs with continuous LP-work
+  credits, ROI EMA scoring, incumbent-pool `Crossover` gating, and isolated live-node dive work
+  accounting with unused-budget refunds.
+- **Per-node strong-branching cache & S/L ramp (`milp-mip`):** Added `branch::strong_cache::NodeProbeCache`
+  for deterministic single-side/full probe cache reuse, exponential pseudocost forgetting, and
+  continuous `S/L` depth/node reliability ramping.
+- **Adaptive tree-node cutting-plane policy (`milp-mip`, breaking):** Added
+  `cuts::tree_policy::TreeCutPolicy` replacing hard depth walls (`CutsPolicy::node_max_depth`)
+  with bound-distance horizon curves, work-budget shares, density/ROI backoff, and zero scan
+  overhead on dominated/disabled nodes.
+- **Continuous gap-aware node selection & clairvoyant restarts (`milp-mip`):** Scaled frontier
+  plunge/projection scoring smoothly with relative gap and primal stall EMA, and added stall-EMA
+  and remaining-work (`tree_progress()`) clairvoyant restart triggers in
+  `search::restart::RestartMonitor`.
+
 - **Work-stamped progress events and gap integrals (`milp`, `milp-mip`, `bench/`, breaking):**
   `ProgressEvent::IncumbentAccepted` / `EpochCommitted` (and the matching `SearchEvent` variants)
   carry the cumulative deterministic work at the event; `milp-bench run --out` appends
@@ -18,8 +38,9 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   and uses the forecast revised least over the last doubling of work (Hendel et al. 2022);
   `Stats` reports `tree_progress_ppm` as `w / (w + R)`, exactly `1,000,000` only once the tree
   closes (a proof with open nodes closes them), and `tree_remaining_work_units`.
-  `TreeProgress::fraction()` is renamed `tree_weight()`. Telemetry only; no search decision reads
-  it.
+  `TreeProgress::fraction()` is renamed `tree_weight()`. Computed deterministically from
+  committed frontier and phase work (and consulted by `search::restart` clairvoyant restart
+  gating).
 - **Root dual-bound events (`milp`, `milp-mip`, `bench/`, breaking):**
   `ProgressEvent::DualBoundImproved` (and `SearchEvent::DualBoundImproved`) reports work-stamped
   root bounds after the root LP, each root cut round, root proofs and restarts, capped at the
@@ -319,5 +340,7 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Removed
 
+- Removed `policy::CutsPolicy::node_max_depth` (`milp-mip`, breaking); replaced by continuous
+  bound-distance and work-budget gating in `cuts::tree_policy::TreeCutPolicy`.
 - Consolidated and retired legacy transitional crates (`milp-lp`, `milp-presolve`, `milp-cuts`,
   `milp-testkit`, `milp-search`) into `milp-mip`, `milp`, and standalone `bench/`.

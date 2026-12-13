@@ -18,7 +18,9 @@ use crate::branch::{
 };
 use crate::cuts::{cut, pool, scheduler};
 use crate::heur::{ledger, verify};
-use crate::kernel::{conflict, metrics, model, propagation, structure, trail as kernel_trail};
+use crate::kernel::{
+    conflict, metrics, model, propagation, regime, structure, trail as kernel_trail,
+};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::symmetry::propagate as sym_prop;
@@ -503,6 +505,13 @@ impl WorkerState {
     /// Synchronizes coordinator best global dual bound into worker-local tree cut controller.
     pub(crate) fn set_tree_cut_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
         self.tree_cuts.set_global_dual_bound(bound);
+    }
+
+    /// Synchronizes coordinator [`regime::SearchRegime`] snapshot into worker-local
+    /// branching and tree-cut controllers.
+    pub(crate) fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.tree_cuts.set_regime(search_regime);
+        self.policies.branch_selector.sync_regime(search_regime);
     }
 
     /// Synchronizes worker-local normalized steering table from coordinator barrier state.

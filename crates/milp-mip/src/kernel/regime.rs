@@ -104,7 +104,7 @@ pub struct SteeringWeights {
     pub dual_urgency: f64,
     /// Smooth aggressiveness multiplier in `[min_aggressiveness, max_aggressiveness]`.
     pub aggressiveness: f64,
-    /// Continuous normalized gap `rel / (1 + rel)` in `[0.0, 1.0]` (`1.0` when open).
+    /// Continuous normalized gap `rel / (0.15 + rel)` in `[0.0, 1.0]` (`1.0` when open).
     pub normalized_gap: f64,
 }
 
@@ -255,7 +255,7 @@ impl SearchRegime {
         self.relative_gap
     }
 
-    /// Smooth normalized gap `rel / (1 + rel)` in `[0.0, 1.0]` (`1.0` when open).
+    /// Smooth normalized gap `rel / (0.15 + rel)` in `[0.0, 1.0]` (`1.0` when open).
     #[must_use]
     pub const fn normalized_gap(&self) -> f64 {
         self.normalized_gap
@@ -493,5 +493,130 @@ mod tests {
             assert!(rk.primal_stall_ema() > prev_stall);
             prev_stall = rk.primal_stall_ema();
         }
+    }
+
+    #[test]
+    fn non_default_regime_config_fields_all_steer_outputs() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let ledger = heur::HeuristicLedger::new();
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::NodeLp, wu(32_768));
+
+        // 1. `stall_half_life_sub_ticks` controls how quickly `primal_stall_ema` rises.
+        let fast_cfg = regime::RegimeConfig {
+            stall_half_life_sub_ticks: wu(8_192),
+            ..regime::RegimeConfig::default()
+        };
+        let slow_cfg = regime::RegimeConfig {
+            stall_half_life_sub_ticks: wu(262_144),
+            ..regime::RegimeConfig::default()
+        };
+        let r_fast = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(200.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            fast_cfg,
+        );
+        let r_slow = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(200.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            slow_cfg,
+        );
+        assert!(r_fast.primal_stall_ema() > r_slow.primal_stall_ema());
+
+        // 2. `min_aggressiveness` and `max_aggressiveness` bound steering aggressiveness cleanly.
+        let aggr_cfg = regime::RegimeConfig {
+            min_aggressiveness: 0.65,
+            max_aggressiveness: 3.50,
+            ..regime::RegimeConfig::default()
+        };
+        let r_closed = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(100.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            aggr_cfg,
+        );
+        let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(100_000.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            aggr_cfg,
+        );
+        let r_wide_def = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(100_000.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            regime::RegimeConfig::default(),
+        );
+        assert!((r_closed.steering().aggressiveness - 0.65).abs() < 1e-12);
+        assert!(r_wide.steering().aggressiveness > r_wide_def.steering().aggressiveness);
+        assert!(r_wide.steering().aggressiveness > 2.20);
+        assert!(r_wide.steering().aggressiveness <= 3.50 + 1e-12);
+
+        // 3. `primal_urgency_absent_floor` sets the minimum primal urgency when Absent.
+        let m_zero = metrics::Metrics::new();
+        let low_floor = regime::RegimeConfig {
+            primal_urgency_absent_floor: 0.45,
+            ..regime::RegimeConfig::default()
+        };
+        let high_floor = regime::RegimeConfig {
+            primal_urgency_absent_floor: 0.96,
+            ..regime::RegimeConfig::default()
+        };
+        let r_low = regime::SearchRegime::from_f64_bounds_and_metrics(
+            None,
+            None,
+            Some(10.0),
+            &m_zero,
+            &ledger,
+            low_floor,
+        );
+        let r_high = regime::SearchRegime::from_f64_bounds_and_metrics(
+            None,
+            None,
+            Some(10.0),
+            &m_zero,
+            &ledger,
+            high_floor,
+        );
+        assert!((r_low.steering().primal_urgency - 0.45).abs() < 1e-12);
+        assert!((r_high.steering().primal_urgency - 0.96).abs() < 1e-12);
+
+        // 4. `weight_floor` clamps `[primal_weight, dual_weight]` to `[weight_floor, 1 - weight_floor]`.
+        let wf_cfg = regime::RegimeConfig {
+            weight_floor: 0.35,
+            ..regime::RegimeConfig::default()
+        };
+        let r_wf_closed = regime::SearchRegime::from_f64_bounds_and_metrics(
+            Some(100.0),
+            Some(0),
+            Some(100.0),
+            &m,
+            &ledger,
+            wf_cfg,
+        );
+        let r_wf_absent = regime::SearchRegime::from_f64_bounds_and_metrics(
+            None,
+            None,
+            Some(10.0),
+            &m,
+            &ledger,
+            wf_cfg,
+        );
+        assert!((r_wf_closed.steering().primal_weight - 0.35).abs() < 1e-12);
+        assert!((r_wf_closed.steering().dual_weight - 0.65).abs() < 1e-12);
+        assert!((r_wf_absent.steering().primal_weight - 0.65).abs() < 1e-12);
+        assert!((r_wf_absent.steering().dual_weight - 0.35).abs() < 1e-12);
     }
 }

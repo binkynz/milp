@@ -197,6 +197,8 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) paused_tasks: &'a mut Vec<PausedNodeRecord>,
     pub(crate) best_incumbent: Option<&'a search::IncumbentRecord>,
     pub(crate) best_dual_bound: Option<&'a number::Rational>,
+    pub(crate) incumbent_pool_len: usize,
+    pub(crate) search_regime: regime::SearchRegime,
     pub(crate) search_metrics: &'a metrics::Metrics,
     pub(crate) heur_ledger: &'a heur::HeuristicLedger,
     pub(crate) root_sub_mip_sub_ticks: u64,
@@ -205,9 +207,22 @@ pub(crate) struct EpochPlanInput<'a> {
     pub(crate) rule_costs: TreeRuleCosts,
 }
 
+/// Evaluates cumulative tree-cut work share eligibility via [`cuts::tree_policy::TreeCutPolicy`]
+/// (replacing legacy hardcoded `/ 8 + 16_384` walls).
+#[cfg(test)]
 pub(crate) fn tree_cuts_budget_allows(
     search_metrics: &metrics::Metrics,
     cuts_policy: &policy::CutsPolicy,
+) -> bool {
+    tree_cuts_budget_allows_with_regime(search_metrics, cuts_policy, None)
+}
+
+/// Evaluates cumulative tree-cut work share eligibility modulated continuously by
+/// [`regime::SearchRegime`].
+pub(crate) fn tree_cuts_budget_allows_with_regime(
+    search_metrics: &metrics::Metrics,
+    cuts_policy: &policy::CutsPolicy,
+    search_regime: Option<&regime::SearchRegime>,
 ) -> bool {
     let node_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
     let root_lp_sub = search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
@@ -215,11 +230,27 @@ pub(crate) fn tree_cuts_budget_allows(
         return false;
     }
     let tree_cuts_sub = search_metrics.phase_sub_ticks(metrics::Phase::TreeCuts);
-    let lp_floor = clock::DetClock::work_units_to_sub_ticks(16_384);
-    let work_floor = clock::DetClock::work_units_to_sub_ticks(16_384);
-    let _ = cuts_policy;
+    let allowance = cuts::tree_policy::TreeCutPolicy::from_policy(*cuts_policy)
+        .total_work_allowance_with_regime(node_lp_sub, search_regime);
 
-    tree_cuts_sub <= (node_lp_sub.max(lp_floor) / 8).saturating_add(work_floor)
+    tree_cuts_sub < allowance
+}
+
+fn is_tree_node_eligible(input: &EpochPlanInput<'_>, node: &store::StoredNode) -> bool {
+    let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
+    let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+    let tree_cuts_sub = input
+        .search_metrics
+        .phase_sub_ticks(metrics::Phase::TreeCuts);
+    let tracker = cuts::tree_policy::TreeFamilyTracker::new();
+    let elig_in =
+        cuts::tree_policy::TreeCutEligibilityInput::new(input.mip_policy.cuts, node.tree.depth, 0)
+            .with_bounds(node.bound.lower.as_ref(), input.best_dual_bound, inc_bound)
+            .with_domination_mode(cuts::tree_policy::IncumbentDominationMode::StrictOnly)
+            .with_work(node_lp_sub, tree_cuts_sub)
+            .with_regime(Some(input.search_regime));
+
+    cuts::scheduler::CutLoopController::is_node_eligible(&elig_in, &tracker).is_eligible()
 }
 
 /// Plans one epoch purely from deterministic coordinator state (`FrontierQueue`, `PausedTasks`,
@@ -245,13 +276,13 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 
     let cuts_enabled_in_tree = input.mip_policy.cuts.enabled.is_on()
         && input.mip_policy.cuts.node_rounds.get() > 0
-        && tree_cuts_budget_allows(input.search_metrics, &input.mip_policy.cuts);
+        && tree_cuts_budget_allows_with_regime(
+            input.search_metrics,
+            &input.mip_policy.cuts,
+            Some(&input.search_regime),
+        );
 
     let node_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let tree_cuts_sub = input
-        .search_metrics
-        .phase_sub_ticks(metrics::Phase::TreeCuts);
-    let inc_bound = input.best_incumbent.map(|i| &i.point.objective);
     let root_lp_sub = input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let deferred_gate_sub = (root_lp_sub / 4).max(clock::DetClock::work_units_to_sub_ticks(16_384));
     let deferred_root_pass = if input.mip_policy.heur.enabled.is_on()
@@ -305,17 +336,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
             })
         {
             let paused = input.paused_tasks.remove(pos);
-            let apply_cuts = cuts_enabled_in_tree
-                && cuts::scheduler::CutLoopController::evaluate_node_eligibility(
-                    input.mip_policy.cuts,
-                    paused.node.tree.depth,
-                    paused.node.bound.lower.as_ref(),
-                    input.best_dual_bound,
-                    inc_bound,
-                    node_lp_sub,
-                    tree_cuts_sub,
-                )
-                .is_eligible();
+            let apply_cuts = cuts_enabled_in_tree && is_tree_node_eligible(&input, &paused.node);
             assignments.push(WorkerEpochAssignment {
                 worker_id: wid,
                 kind: search::EpochTaskKind::NodeBatch,
@@ -362,17 +383,7 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
 
         // 3. Pop next frontier node deterministically for NodeBatch / shallow strong-branch probe.
         if let Some(node) = input.frontier.pop_next() {
-            let apply_cuts = cuts_enabled_in_tree
-                && cuts::scheduler::CutLoopController::evaluate_node_eligibility(
-                    input.mip_policy.cuts,
-                    node.tree.depth,
-                    node.bound.lower.as_ref(),
-                    input.best_dual_bound,
-                    inc_bound,
-                    node_lp_sub,
-                    tree_cuts_sub,
-                )
-                .is_eligible();
+            let apply_cuts = cuts_enabled_in_tree && is_tree_node_eligible(&input, &node);
             let task_kind = if workers > 1 && input.frontier.is_empty() && node.tree.depth < 2 {
                 search::EpochTaskKind::StrongBranchProbe
             } else {
@@ -476,13 +487,7 @@ fn select_due_tree_slot(
     input: &EpochPlanInput<'_>,
     class_filter: Option<heur::LnsClass>,
 ) -> Option<(policy::HeuristicSlot, u64)> {
-    let search_regime = regime::SearchRegime::from_epoch_state(
-        input.best_incumbent,
-        input.best_dual_bound,
-        input.search_metrics,
-        input.heur_ledger,
-        regime::RegimeConfig::default(),
-    );
+    let search_regime = input.search_regime;
     if search_regime.is_gap_closed() {
         return None;
     }
@@ -496,6 +501,8 @@ fn select_due_tree_slot(
             heur_policy: heur_pol,
             root_sub_mip_sub_ticks: input.root_sub_mip_sub_ticks,
             live_dive_spent_sub_ticks: 0,
+            incumbent_pool_len: input.incumbent_pool_len,
+            num_workers: input.num_workers.max(1),
         },
         scheduler::SchedulerConfig::default(),
     );
@@ -523,6 +530,7 @@ fn select_due_tree_slot(
         ledger: input.heur_ledger,
         heur_policy: heur_pol,
         cost_model: &cost_model,
+        incumbent_pool_len: input.incumbent_pool_len,
     };
 
     heur_sched
@@ -603,10 +611,27 @@ mod tests {
                 heur_policy: &mip_policy.heur,
                 root_sub_mip_sub_ticks: 0,
                 live_dive_spent_sub_ticks: 0,
+                incumbent_pool_len: 0,
+                num_workers: 1,
             },
             crate::heur::scheduler::SchedulerConfig::default(),
         )
         .std_pool_credit_sub_ticks()
+    }
+
+    fn test_regime(
+        inc: Option<&search::IncumbentRecord>,
+        lb: Option<&number::Rational>,
+        m: &metrics::Metrics,
+        ledger: &heur::HeuristicLedger,
+    ) -> crate::kernel::regime::SearchRegime {
+        crate::kernel::regime::SearchRegime::from_epoch_state(
+            inc,
+            lb,
+            m,
+            ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        )
     }
 
     /// Ledger past its one-shot deferred root pass, so plans use the periodic tree slots.
@@ -632,6 +657,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, m, ledger),
             search_metrics: m,
             heur_ledger: ledger,
             root_sub_mip_sub_ticks: 0,
@@ -890,6 +917,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -927,6 +956,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -969,6 +1000,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1018,6 +1051,8 @@ mod tests {
                 heur_policy: &mip_policy.heur,
                 root_sub_mip_sub_ticks: 0,
                 live_dive_spent_sub_ticks: 0,
+                incumbent_pool_len: 0,
+                num_workers: 1,
             },
             crate::heur::scheduler::SchedulerConfig::default(),
         )
@@ -1030,6 +1065,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1055,6 +1092,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1119,6 +1158,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1174,6 +1215,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1196,6 +1239,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1217,6 +1262,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1258,6 +1305,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1315,6 +1364,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1347,6 +1398,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1370,6 +1423,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1413,6 +1468,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1447,6 +1504,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1496,6 +1555,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1579,6 +1640,8 @@ mod tests {
                     paused_tasks: &mut paused,
                     best_incumbent: Some(&inc),
                     best_dual_bound: Some(&lb),
+                    incumbent_pool_len: 1,
+                    search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
                     search_metrics: &m,
                     heur_ledger: &ledger,
                     root_sub_mip_sub_ticks: 0,
@@ -1602,6 +1665,8 @@ mod tests {
                         heur_policy: &mip_policy.heur,
                         root_sub_mip_sub_ticks: 0,
                         live_dive_spent_sub_ticks: 0,
+                        incumbent_pool_len: 1,
+                        num_workers: 1,
                     },
                     crate::heur::scheduler::SchedulerConfig::default(),
                 )
@@ -1689,6 +1754,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1752,6 +1819,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1785,6 +1854,8 @@ mod tests {
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
             best_dual_bound: Some(&lb),
+            incumbent_pool_len: 1,
+            search_regime: test_regime(Some(&inc), Some(&lb), &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1843,6 +1914,8 @@ mod tests {
             paused_tasks: &mut p1,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1866,6 +1939,8 @@ mod tests {
             paused_tasks: &mut p2,
             best_incumbent: None,
             best_dual_bound: None,
+            incumbent_pool_len: 0,
+            search_regime: test_regime(None, None, &m, &ledger),
             search_metrics: &m,
             heur_ledger: &ledger,
             root_sub_mip_sub_ticks: 0,
@@ -1874,5 +1949,347 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(plan1.assignments, plan2.assignments);
+    }
+
+    #[test]
+    fn tree_cuts_budget_honors_cut_strategy_and_custom_work_cap_floor_in_plan_epoch() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::RootLp, wu(100_000));
+        m.record_phase(metrics::Phase::NodeLp, wu(400_000));
+        // 70,000 WU spent with 400,000 WU NodeLp and Balanced/Conservative/Aggressive:
+        // Conservative (10% + 16,384 = 56,384) -> denied;
+        // Aggressive (20% + 16,384 = 96,384) -> allowed;
+        // Conservative + custom work_cap_floor (256 ticks => 65,536 WU floor) -> allowed.
+        m.record_phase(metrics::Phase::TreeCuts, wu(70_000));
+        let ledger = tree_ledger();
+        let lb = number::Rational::from(100_i128);
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::from(200_i128),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            Vec::new(),
+        );
+        let reg = test_regime(Some(&inc), Some(&lb), &m, &ledger);
+
+        let plan_with_policy = |cuts: policy::CutsPolicy, depth: u32| {
+            let mip_policy = policy::MipPolicy {
+                cuts,
+                ..policy::MipPolicy::default()
+            };
+            let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+            node.tree.depth = depth;
+            node.bound.lower = Some(lb.clone());
+            frontier.push(node);
+            let mut paused = Vec::new();
+            let plan = super::plan_epoch(super::EpochPlanInput {
+                epoch_index: 2,
+                num_workers: 1,
+                frontier: &mut frontier,
+                paused_tasks: &mut paused,
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: 1,
+                search_regime: reg,
+                search_metrics: &m,
+                heur_ledger: &ledger,
+                root_sub_mip_sub_ticks: 0,
+                has_fresh_tree_frac_snapshot: false,
+                mip_policy: &mip_policy,
+                rule_costs: super::TreeRuleCosts::default(),
+            });
+            plan.assignments.first().expect("w0").apply_tree_cuts
+        };
+
+        let cons = policy::CutsPolicy {
+            strategy: policy::CutStrategy::Conservative,
+            ..policy::CutsPolicy::default()
+        };
+        let aggr = policy::CutsPolicy {
+            strategy: policy::CutStrategy::Aggressive,
+            ..policy::CutsPolicy::default()
+        };
+        let custom_floor = policy::CutsPolicy {
+            work_cap_floor: policy::DetBudget::from_ticks(256),
+            ..cons
+        };
+
+        assert!(!plan_with_policy(cons, 12));
+        assert!(plan_with_policy(aggr, 12));
+        assert!(plan_with_policy(custom_floor, 12));
+        assert!(plan_with_policy(aggr, 24));
+    }
+
+    #[test]
+    fn crossover_is_gated_by_incumbent_pool_len_in_plan_epoch() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mip_policy = policy::MipPolicy::default();
+        let mut ledger = tree_ledger();
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::RootLp, wu(100_000));
+        m.record_phase(metrics::Phase::NodeLp, wu(100_000));
+        let lb = number::Rational::from(100_i128);
+        let inc = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: number::Rational::from(150_i128),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            Vec::new(),
+        );
+        let reg = test_regime(Some(&inc), Some(&lb), &m, &ledger);
+
+        for desc in h_ledger::RULE_DESCRIPTORS {
+            if desc.lns_class == heur::LnsClass::Lns && desc.rule != h_ledger::RuleFamily::Crossover
+            {
+                ledger.record_tree_lp_checkpoint(desc.slot, wu(150_000));
+            }
+        }
+
+        let plan_for_pool = |pool_len: usize| {
+            let mut frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
+            frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+            let mut paused = Vec::new();
+            let plan = super::plan_epoch(super::EpochPlanInput {
+                epoch_index: 2,
+                num_workers: 2,
+                frontier: &mut frontier,
+                paused_tasks: &mut paused,
+                best_incumbent: Some(&inc),
+                best_dual_bound: Some(&lb),
+                incumbent_pool_len: pool_len,
+                search_regime: reg,
+                search_metrics: &m,
+                heur_ledger: &ledger,
+                root_sub_mip_sub_ticks: 0,
+                has_fresh_tree_frac_snapshot: true,
+                mip_policy: &mip_policy,
+                rule_costs: super::TreeRuleCosts::default(),
+            });
+            plan.assignments.last().and_then(|a| a.tree_heur)
+        };
+
+        let xover_slot = h_ledger::RuleFamily::Crossover.slot();
+        assert_ne!(plan_for_pool(0), Some(xover_slot));
+        assert_ne!(plan_for_pool(1), Some(xover_slot));
+        assert_eq!(plan_for_pool(2), Some(xover_slot));
+    }
+
+    #[test]
+    fn heur_scheduler_credit_continuity_and_non_default_configs() {
+        use crate::heur::scheduler;
+        use crate::kernel::regime;
+
+        struct StaticCostModel(u64, u64);
+
+        impl scheduler::TreeCostModel for StaticCostModel {
+            fn min_useful_sub_ticks(&self, _rule: h_ledger::RuleFamily) -> u64 {
+                self.0
+            }
+
+            fn lns_need_sub_ticks(&self, _rule: h_ledger::RuleFamily) -> u64 {
+                self.1
+            }
+        }
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let cfg = scheduler::SchedulerConfig::default();
+        let hp = policy::HeurPolicy::default();
+        let hl = heur::HeuristicLedger::new();
+        let r_open = regime::SearchRegime::default();
+
+        // 1. Prefix determinism and proportional LP replenishment.
+        for l_wu in [4_096_u64, 16_384, 65_536] {
+            let mut two = scheduler::HeurScheduler::new(cfg);
+            let _ = two.grant_live_dive_credit(wu(l_wu), &r_open, &hp);
+            let g_two = two.grant_live_dive_credit(wu(l_wu.saturating_mul(2)), &r_open, &hp);
+
+            let mut one = scheduler::HeurScheduler::new(cfg);
+            let _ = one.grant_live_dive_credit(0, &r_open, &hp);
+            let g_one = one.grant_live_dive_credit(wu(l_wu.saturating_mul(2)), &r_open, &hp);
+            assert_eq!(g_two.map(|g| g.arm), g_one.map(|g| g.arm));
+
+            let mut m = metrics::Metrics::new();
+            m.record_phase(metrics::Phase::NodeLp, wu(l_wu));
+            let s = scheduler::HeurScheduler::from_ledger_and_metrics(
+                scheduler::SchedulerSeed {
+                    ledger: &hl,
+                    search_metrics: &m,
+                    regime: &r_open,
+                    heur_policy: &hp,
+                    root_sub_mip_sub_ticks: 0,
+                    live_dive_spent_sub_ticks: 0,
+                    incumbent_pool_len: 0,
+                    num_workers: 1,
+                },
+                cfg,
+            );
+            assert!(s.std_pool_credit_sub_ticks() > cfg.std_initial_credit_sub_ticks);
+            assert!(s.lns_pool_credit_sub_ticks() > cfg.lns_initial_credit_sub_ticks);
+        }
+
+        // 2. Smooth miss throttling without zeroing out past K calls.
+        let mut sched_m = scheduler::HeurScheduler::default();
+        let r_abs = regime::SearchRegime::from_f64_bounds_and_metrics(
+            None,
+            None,
+            Some(10.0),
+            &metrics::Metrics::new(),
+            &hl,
+            regime::RegimeConfig::default(),
+        );
+        let rule = h_ledger::RuleFamily::FeasibilityJump;
+        let ctx_at = |lp_wu: u64| scheduler::RuleScoreContext {
+            lp_axis_sub_ticks: wu(lp_wu),
+            cooldown_sub_ticks: wu(16_384),
+            expected_cost_sub_ticks: wu(1_024),
+        };
+        let mut prev_score = sched_m.score_rule(rule, &r_abs, ctx_at(16_384));
+        for k in 1_u64..=12 {
+            sched_m.record_outcome(scheduler::HeuristicOutcome::new(
+                rule.slot(),
+                scheduler::IncumbentOutcome::NoImprovement,
+                0.0,
+                wu(1_024),
+                wu(16_384 * k),
+            ));
+            let score = sched_m.score_rule(rule, &r_abs, ctx_at(16_384 * k));
+            assert!(score > 0.0 && score < prev_score);
+            prev_score = score;
+        }
+
+        // 3. Continuous pool credits across Absent -> Wide -> Tight gap transition.
+        let mut m_gap = metrics::Metrics::new();
+        m_gap.record_phase(metrics::Phase::RootLp, wu(32_768));
+        m_gap.record_phase(metrics::Phase::NodeLp, wu(32_768));
+        let mk_sched = |ub: Option<f64>, c: scheduler::SchedulerConfig| {
+            let r = regime::SearchRegime::from_f64_bounds_and_metrics(
+                ub,
+                ub.map(|_| 0),
+                Some(100.0),
+                &m_gap,
+                &hl,
+                regime::RegimeConfig::default(),
+            );
+            let s = scheduler::HeurScheduler::from_ledger_and_metrics(
+                scheduler::SchedulerSeed {
+                    ledger: &hl,
+                    search_metrics: &m_gap,
+                    regime: &r,
+                    heur_policy: &hp,
+                    root_sub_mip_sub_ticks: 0,
+                    live_dive_spent_sub_ticks: 0,
+                    incumbent_pool_len: 1,
+                    num_workers: 1,
+                },
+                c,
+            );
+            (r, s)
+        };
+        let (_, s_absent) = mk_sched(None, cfg);
+        let (_, s_wide) = mk_sched(Some(10_000.0), cfg);
+        assert!(
+            s_wide.lns_pool_credit_sub_ticks() * 10 >= s_absent.lns_pool_credit_sub_ticks() * 9
+        );
+        let cost_model = StaticCostModel(wu(1_024), wu(16_384));
+        let mut prev_lns = s_absent.lns_pool_credit_sub_ticks();
+        for ub in [10_000.0_f64, 500.0, 200.0, 120.0, 102.0, 100.1] {
+            let (r, s) = mk_sched(Some(ub), cfg);
+            assert!(s.lns_pool_credit_sub_ticks() <= prev_lns);
+            prev_lns = s.lns_pool_credit_sub_ticks();
+            let picked = s.select_best_tree_rule(&scheduler::TreeSelectionRequest {
+                epoch_index: 2,
+                class_filter: Some(heur::LnsClass::Lns),
+                node_lp_sub_ticks: wu(32_768),
+                root_lp_sub_ticks: wu(32_768),
+                total_search_work_sub_ticks: wu(65_536),
+                tree_nodes_explored: 16,
+                frac_snapshot_freshness: scheduler::SnapshotFreshness::Fresh,
+                regime: &r,
+                ledger: &hl,
+                heur_policy: &hp,
+                cost_model: &cost_model,
+                incumbent_pool_len: 1,
+            });
+            assert!(picked.is_some());
+        }
+
+        // 4. Non-default SchedulerConfig exercise across ALL 13 fields.
+        let cfg_hi = scheduler::SchedulerConfig {
+            std_lp_share_min: 0.15,
+            std_lp_share_max: 0.45,
+            lns_lp_share_min: 0.25,
+            lns_lp_share_max: 0.55,
+            std_initial_credit_sub_ticks: wu(50_000),
+            lns_initial_credit_sub_ticks: wu(400_000),
+            live_dive_lp_share: 0.40,
+            live_dive_min_sub_ticks: wu(4_096),
+            live_dive_max_sub_ticks: wu(12_000),
+            roi_ema_alpha: 0.90,
+            gap_decay_rate: 4.00,
+            max_miss_backoff_shift: 1,
+            max_lns_backoff_shift: 1,
+        };
+        let (_, s_def_o) = mk_sched(None, cfg);
+        let (_, s_hi_o) = mk_sched(None, cfg_hi);
+        let (r_tight, s_def_t) = mk_sched(Some(101.0), cfg);
+        let (_, s_hi_t) = mk_sched(Some(101.0), cfg_hi);
+        assert!(s_hi_o.std_pool_credit_sub_ticks() > s_def_o.std_pool_credit_sub_ticks());
+        assert!(s_hi_o.lns_pool_credit_sub_ticks() > s_def_o.lns_pool_credit_sub_ticks());
+        assert!(s_hi_t.std_pool_credit_sub_ticks() > s_def_t.std_pool_credit_sub_ticks());
+        assert!(s_hi_t.lns_pool_credit_sub_ticks() > s_def_t.lns_pool_credit_sub_ticks());
+
+        let mut s_dive = s_hi_o;
+        let gd = s_dive
+            .grant_live_dive_credit(wu(200_000), &r_abs, &hp)
+            .expect("gd");
+        assert!(
+            (cfg_hi.live_dive_min_sub_ticks..=cfg_hi.live_dive_max_sub_ticks)
+                .contains(&gd.budget_sub_ticks)
+        );
+
+        let rule_lns = h_ledger::RuleFamily::Rins;
+        let mut s_fast = scheduler::HeurScheduler::new(cfg_hi);
+        let mut s_slow = scheduler::HeurScheduler::new(scheduler::SchedulerConfig {
+            roi_ema_alpha: 0.05,
+            gap_decay_rate: 0.25,
+            max_miss_backoff_shift: 6,
+            max_lns_backoff_shift: 5,
+            ..cfg
+        });
+        let hit = scheduler::HeuristicOutcome::new(
+            rule.slot(),
+            scheduler::IncumbentOutcome::FoundIncumbent,
+            1.0,
+            wu(1_024),
+            wu(1_024),
+        );
+        s_fast.record_outcome(hit);
+        s_slow.record_outcome(hit);
+        assert!(s_fast.account(rule.slot()).ema_roi > s_slow.account(rule.slot()).ema_roi);
+        let ctx = ctx_at(10_000);
+        assert!(s_slow.score_rule(rule, &r_tight, ctx) > s_fast.score_rule(rule, &r_tight, ctx));
+        for _ in 0..5 {
+            for r in [rule, rule_lns] {
+                let miss = scheduler::HeuristicOutcome::new(
+                    r.slot(),
+                    scheduler::IncumbentOutcome::NoImprovement,
+                    0.0,
+                    wu(1_024),
+                    wu(10_000),
+                );
+                s_fast.record_outcome(miss);
+                s_slow.record_outcome(miss);
+            }
+        }
+        assert!(s_fast.score_rule(rule, &r_abs, ctx) > s_slow.score_rule(rule, &r_abs, ctx));
+        assert!(
+            s_fast.score_rule(rule_lns, &r_tight, ctx) > s_slow.score_rule(rule_lns, &r_tight, ctx)
+        );
     }
 }

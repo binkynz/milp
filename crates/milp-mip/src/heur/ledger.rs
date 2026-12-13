@@ -513,6 +513,20 @@ const MAX_LNS_BACKOFF_SHIFT: u32 = 3;
 const MAX_COOLDOWN_SHIFT: u32 = 16;
 const DEFERRED_ROOT_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(47);
 const TREE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(48);
+const LIVE_DIVE_BASE_SLOT: u8 = 30;
+const LIVE_DIVE_GLOBAL_SLOT: policy::HeuristicSlot = policy::HeuristicSlot::const_clamped(38);
+
+/// Isolated ledger slot (`30..=37`) for inline live-node diving arm `arm`, keeping
+/// periodic `RuleFamily::Dive(arm)` slots (`11..=18`) and checkpoints untouched.
+#[must_use]
+pub(crate) const fn live_dive_slot(arm: DiveArm) -> policy::HeuristicSlot {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "DiveArm::index() is strictly in 0..8"
+    )]
+    let idx = LIVE_DIVE_BASE_SLOT + (arm.index() as u8);
+    policy::HeuristicSlot::const_clamped(idx)
+}
 
 /// One useful LNS call, `useful_sub_ticks`, within the per-call `submip_work_cap`.
 #[must_use]
@@ -836,6 +850,22 @@ impl super::HeuristicLedger {
     pub fn tree_work_spent_sub_ticks(&self) -> u64 {
         self.slots
             .get(TREE_GLOBAL_SLOT.index())
+            .map_or(0, |s| s.work_spent_sub_ticks)
+    }
+
+    /// Accumulates inline live-node diving work separately from periodic tree heuristics so
+    /// live-dive spend never consumes periodic `std_pool` or `lns_pool` credits.
+    pub fn record_live_dive_work(&mut self, work_sub_ticks: u64) {
+        if let Some(entry) = self.slots.get_mut(LIVE_DIVE_GLOBAL_SLOT.index()) {
+            entry.work_spent_sub_ticks = entry.work_spent_sub_ticks.saturating_add(work_sub_ticks);
+        }
+    }
+
+    /// Returns cumulative inline live-node diving work recorded via [`Self::record_live_dive_work`].
+    #[must_use]
+    pub fn live_dive_work_spent_sub_ticks(&self) -> u64 {
+        self.slots
+            .get(LIVE_DIVE_GLOBAL_SLOT.index())
             .map_or(0, |s| s.work_spent_sub_ticks)
     }
 

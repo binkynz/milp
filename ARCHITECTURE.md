@@ -87,14 +87,17 @@ order: `milp-exact`, `milp-core`, `milp-simplex`, `milp-format`, `milp-mip`, `mi
     orbitopal, static `Omega`-lex, and work-capped dynamic orbital fixing, guarding 1-UIP learning
     against symmetry taint.
   - *`cuts`*: Nine exact cut families (`Knapsack`, `Mir`, `Clique`, `ZeroHalf`, `Flow`, `StrongCg`,
-    `Gomory`, `Implied`, `Cglp`), smooth `CutLoopController` ROI scheduling, orthogonal `CutPool`,
-    copy-on-write worker deltas, and derivation metadata.
+    `Gomory`, `Implied`, `Cglp`), smooth `CutLoopController` ROI scheduling, adaptive
+    `TreeCutPolicy` bound-distance and regime gating, orthogonal `CutPool`, copy-on-write worker
+    deltas, and derivation metadata.
   - *`heur`, `branch`, `search`, & `cert`*: 49-slot `HeuristicLedger` across 25 rules (including
-    8-arm UCB diving, Feasibility Pump 2.0, WalkSAT jump, set cover, and LNS sub-MIPs), 1-UIP
-    conflict clauses over reversible `Trail`s, reliability/strong-branching with zero-gain cooldown,
-    and barrier-synchronized `LexLevelCoordinator`. Multi-level solves decompose independent blocks,
-    chain `Exact`/`Relative`/`Absolute`/`DropHold` rules, collapse optimal faces, and resolve
-    trailing tie-breaks in exact arithmetic.
+    8-arm UCB diving, live-node diving, Feasibility Pump 2.0, WalkSAT jump, set cover, and LNS
+    sub-MIPs) steered by `HeurScheduler` and barrier `SearchRegime` weights, 1-UIP conflict
+    clauses over reversible `Trail`s, per-node `NodeProbeCache` strong-branching reuse with S/L
+    ramp and forgetting pseudocosts, gap-scaled `FrontierQueue` / `RestartMonitor` clairvoyant
+    restarts, and barrier-synchronized `LexLevelCoordinator`. Multi-level solves decompose
+    independent blocks, chain `Exact`/`Relative`/`Absolute`/`DropHold` rules, collapse optimal
+    faces, and resolve trailing tie-breaks in exact arithmetic.
   - *Execution pools & parallel VIPR (`milp_core::exec`, `milp_mip::cert`)*: `ThreadPool` partitions
     work across persistent OS threads by `SolveId` with inline `WorkerId::MAIN` work-helping,
     `catch_unwind` isolation, and full task drain. Under `vipr`, workers record self-contained

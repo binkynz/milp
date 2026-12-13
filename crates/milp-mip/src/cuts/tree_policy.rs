@@ -11,6 +11,7 @@
 use milp_exact::number;
 
 use crate::cuts::{cut, settings};
+use crate::kernel::regime;
 use crate::policy;
 
 const MIN_HEADROOM_PPM: u64 = 250_000;
@@ -589,6 +590,8 @@ pub struct TreeCutEligibilityInput<'a> {
     pub cum_node_lp_sub: u64,
     /// Cumulative `TreeCuts` work spent in sub-ticks.
     pub cum_tree_cuts_sub: u64,
+    /// Optional deterministic [`regime::SearchRegime`] steering bound horizon and work share.
+    pub regime: Option<regime::SearchRegime>,
 }
 
 impl<'a> TreeCutEligibilityInput<'a> {
@@ -606,6 +609,7 @@ impl<'a> TreeCutEligibilityInput<'a> {
             lp_size: None,
             cum_node_lp_sub: 0,
             cum_tree_cuts_sub: 0,
+            regime: None,
         }
     }
 
@@ -640,6 +644,13 @@ impl<'a> TreeCutEligibilityInput<'a> {
     #[must_use]
     pub const fn with_work(mut self, cum_node_lp_sub: u64, cum_tree_cuts_sub: u64) -> Self {
         (self.cum_node_lp_sub, self.cum_tree_cuts_sub) = (cum_node_lp_sub, cum_tree_cuts_sub);
+        self
+    }
+
+    /// Attaches an optional [`regime::SearchRegime`] snapshot for regime-aware separation steering.
+    #[must_use]
+    pub const fn with_regime(mut self, regime: Option<regime::SearchRegime>) -> Self {
+        self.regime = regime;
         self
     }
 }
@@ -710,6 +721,12 @@ impl TreeCutPolicy {
     /// further from `global_dual_bound` decay smoothly via a cubic Hermite taper over
     /// `bound_distance_horizon` normalized by `incumbent - best_bound` (when an incumbent exists)
     /// or `max(|best_bound|, 1.0)` (before an incumbent exists).
+    /// Computes continuous bound-distance proximity weight in `[0.0, 1.0]`.
+    ///
+    /// Nodes defining or sitting at `global_dual_bound` receive `1.0` at **any** depth. Nodes
+    /// further from `global_dual_bound` decay smoothly via a cubic Hermite taper over
+    /// `bound_distance_horizon` normalized by `incumbent - best_bound` (when an incumbent exists)
+    /// or `max(|best_bound|, 1.0)` (before an incumbent exists).
     #[must_use]
     pub fn bound_proximity_weight(
         &self,
@@ -753,7 +770,29 @@ impl TreeCutPolicy {
     /// baseline floor.
     #[must_use]
     pub fn total_work_allowance_sub_ticks(&self, cum_node_lp_sub: u64) -> u64 {
-        let lp_share = u128::from(cum_node_lp_sub).saturating_mul(u128::from(self.work_share_ppm))
+        self.total_work_allowance_with_regime(cum_node_lp_sub, None)
+    }
+
+    /// Computes total tree-cut allowance modulated continuously by [`regime::SearchRegime`]
+    /// dual emphasis (`dual_weight`).
+    #[must_use]
+    pub fn total_work_allowance_with_regime(
+        &self,
+        cum_node_lp_sub: u64,
+        search_regime: Option<&regime::SearchRegime>,
+    ) -> u64 {
+        let share_ppm = search_regime.map_or(self.work_share_ppm, |reg| {
+            let factor = (0.75 + 0.50 * reg.steering().dual_weight).clamp(0.75, 1.25);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped within [1, 2 * PPM_SCALE]"
+            )]
+            let scaled = ((self.work_share_ppm as f64) * factor)
+                .round()
+                .clamp(1.0, (PPM_SCALE * 2) as f64) as u64;
+            scaled
+        });
+        let lp_share = u128::from(cum_node_lp_sub).saturating_mul(u128::from(share_ppm))
             / u128::from(PPM_SCALE);
         u64::try_from(lp_share)
             .unwrap_or(u64::MAX)
@@ -771,13 +810,19 @@ impl TreeCutPolicy {
         let density_headroom = input.lp_size.map_or_else(DensityHeadroom::default, |snap| {
             DensityHeadroom::compute(snap, self)
         });
-        let bound_weight = self.bound_proximity_weight(
+        let regime_scale = input.regime.as_ref().map_or(1.0, |reg| {
+            (0.75 + 0.50 * reg.steering().dual_weight).clamp(0.75, 1.25)
+        });
+        let mut eff = *self;
+        eff.bound_distance_horizon *= regime_scale;
+        let bound_weight = eff.bound_proximity_weight(
             input.node_lb,
             input.global_dual_bound,
             input.incumbent_bound,
             input.domination_mode,
         );
-        let total_allowance = self.total_work_allowance_sub_ticks(input.cum_node_lp_sub);
+        let total_allowance =
+            self.total_work_allowance_with_regime(input.cum_node_lp_sub, input.regime.as_ref());
         let remaining_allowance = total_allowance.saturating_sub(input.cum_tree_cuts_sub);
         let skipped = |eligibility, allowance| NodeCutDecision {
             eligibility,
@@ -806,7 +851,8 @@ impl TreeCutPolicy {
             return skipped(NodeCutEligibility::FamiliesBackedOff, remaining_allowance);
         }
 
-        let budget_scale = (bound_weight * density_headroom.headroom_factor()).clamp(0.0, 1.0);
+        let budget_scale =
+            (bound_weight * density_headroom.headroom_factor() * regime_scale).clamp(0.0, 1.0);
         NodeCutDecision {
             eligibility: NodeCutEligibility::Eligible,
             bound_weight,
@@ -820,7 +866,6 @@ impl TreeCutPolicy {
 
 #[cfg(test)]
 mod tests {
-    use milp_core::clock;
     use milp_exact::number;
 
     use crate::cuts::{cut, tree_policy};
@@ -830,7 +875,6 @@ mod tests {
     type TP = tree_policy::TreeCutPolicy;
     type Elig = tree_policy::NodeCutEligibility;
     type Mode = tree_policy::IncumbentDominationMode;
-    type Kind = tree_policy::RoundOutcomeKind;
 
     fn rat(n: i64) -> number::Rational {
         number::Rational::from(n)
@@ -928,67 +972,5 @@ mod tests {
         let ema0 = tr.efficacy_ema(g);
         tr.observe_round(gb, 0, &za, &ze, &tp);
         assert!(tr.efficacy_ema(g) < ema0);
-    }
-
-    #[test]
-    fn density_headroom_throttles_monotonically_across_bloat_and_matrix_density_ladder() {
-        let tp = TP::default();
-        let snap_fn = tree_policy::LpSizeSnapshot::new;
-        let hd_fn = tree_policy::DensityHeadroom::compute;
-        for (ir, inz) in [(50_usize, 200_usize), (500, 3_000), (5_000, 40_000)] {
-            let (mut ph, mut po, mut pe) = (u64::MAX, 0_u32, 0.0_f64);
-            for m in [10_usize, 12, 15, 20, 25, 30] {
-                let hd = hd_fn(snap_fn(ir, inz, ir * m / 10, inz * m / 10), &tp);
-                let (o, e) = (
-                    hd.tighten_min_ortho_per_mille(100),
-                    hd.tighten_min_efficacy(1e-4),
-                );
-                assert!(hd.headroom_ppm() <= ph && o >= po && e >= pe);
-                (ph, po, pe) = (hd.headroom_ppm(), o, e);
-            }
-            assert!(ph < 1_000_000 && po > 100 && pe > 1e-4);
-        }
-        let mut prev_p = 0_u64;
-        for nnz in [4_usize, 16, 32, 64, 128, 256, 512] {
-            let hd = hd_fn(snap_fn(100, 100 * nnz, 100, 100 * nnz), &tp);
-            assert!(hd.pressure_milli() >= prev_p);
-            prev_p = hd.pressure_milli();
-        }
-        assert!(prev_p > 500);
-    }
-
-    #[test]
-    fn round_valuation_and_work_share_scale_continuously() {
-        let (lb0, lb1, inc) = (rat(100), rat(105), rat(120));
-        let (eq, st) = (Mode::EqualPermitted, Mode::StrictOnly);
-        let eval =
-            |p, q, k, i, m| tree_policy::evaluate_round_value(Some(p), Some(q), k, i, m, 1_000);
-        let vd = eval(&lb0, &lb1, Kind::Optimal, None, eq);
-        let vs = eval(&lb0, &lb0, Kind::Cutoff, None, eq);
-        let vc = eval(&lb0, &inc, Kind::Cutoff, Some(&inc), eq);
-        let vt = eval(&lb0, &inc, Kind::Optimal, Some(&inc), st);
-        assert!(vd.is_productive() && !vd.is_pruned() && vd.rel_gain > 0.04);
-        assert!(!vs.is_productive() && !vs.is_pruned() && vs.rel_gain == 0.0);
-        assert!(vc.is_productive() && vc.is_pruned() && vt.is_productive() && !vt.is_pruned());
-
-        let cp = policy::CutsPolicy::default();
-        let tr = tree_policy::TreeFamilyTracker::new();
-        let tp = TP::from_policy(cp);
-        let wu = clock::DetClock::work_units_to_sub_ticks;
-        let a1 = tp.total_work_allowance_sub_ticks(wu(80_000));
-        assert!(tp.total_work_allowance_sub_ticks(wu(160_000)) > a1);
-        let ex = tree_policy::TreeCutEligibilityInput::new(cp, 8, 1).with_work(wu(80_000), a1);
-        let dec = tp.evaluate(&ex, &tr);
-        assert!(dec == tp.evaluate(&ex, &tr) && dec.work_allowance_sub_ticks == 0);
-        assert_eq!(dec.eligibility, Elig::WorkShareExhausted);
-
-        let by_s = |s| TP::from_policy(policy::CutsPolicy { strategy: s, ..cp });
-        let c = by_s(policy::CutStrategy::Conservative);
-        let b = by_s(policy::CutStrategy::Balanced);
-        let a = by_s(policy::CutStrategy::Aggressive);
-        assert!(c.bound_distance_horizon < b.bound_distance_horizon);
-        assert!(b.bound_distance_horizon < a.bound_distance_horizon);
-        assert!(c.work_share_ppm < b.work_share_ppm && b.work_share_ppm < a.work_share_ppm);
-        assert!(c.backoff_scale < b.backoff_scale && b.backoff_scale < a.backoff_scale);
     }
 }

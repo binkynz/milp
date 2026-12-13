@@ -12,6 +12,7 @@ use crate::branch::{pseudocost, state, worker};
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur;
+use crate::kernel::regime;
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
@@ -25,6 +26,7 @@ pub(crate) struct EpochViewInput<'a> {
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) metrics: &'a crate::kernel::metrics::Metrics,
     pub(crate) heur_ledger: &'a heur::HeuristicLedger,
+    pub(crate) search_regime: regime::SearchRegime,
     pub(crate) global_clock: &'a clock::GlobalClock,
     #[cfg(feature = "vipr")]
     pub(crate) plan: &'a epoch::EpochPlan,
@@ -296,6 +298,16 @@ impl BarrierRunner {
         }
     }
 
+    /// Synchronizes coordinator [`regime::SearchRegime`] snapshot across every worker slot.
+    pub(crate) fn sync_regime(&self, search_regime: regime::SearchRegime) {
+        for slot_arc in &self.slots {
+            let mut slot = slot_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.state.sync_regime(search_regime);
+        }
+    }
+
     /// Constructs the shared immutable [`node_tasks::EpochSharedView`] for one planned epoch.
     pub(crate) fn build_epoch_view(
         &self,
@@ -379,6 +391,7 @@ impl BarrierRunner {
             held_limits: Arc::new(input.coord.held_limits.clone()),
             heur_ledger: Arc::new(*input.heur_ledger),
             heur_ledger_rev: input.coord.heur_ledger_rev,
+            search_regime: input.search_regime,
             topology,
             root_primals: input.coord.last_primals.clone(),
             frac_snapshot: input.coord.last_frac_snapshot.clone(),

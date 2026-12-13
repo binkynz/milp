@@ -1139,3 +1139,120 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
         "VIPR checker rejected CGLP DisjunctiveUnsplit cut derivation:\n{cglp_text}"
     );
 }
+
+#[test]
+fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
+    use milp_mip::cuts::tree_policy;
+    use milp_mip::heur;
+    use milp_mip::kernel::{metrics, regime};
+
+    let tp = tree_policy::TreeCutPolicy::default();
+    let snap_fn = tree_policy::LpSizeSnapshot::new;
+    let hd_fn = tree_policy::DensityHeadroom::compute;
+    for (ir, inz) in [(50_usize, 200_usize), (500, 3_000), (5_000, 40_000)] {
+        let (mut ph, mut po, mut pe) = (u64::MAX, 0_u32, 0.0_f64);
+        for m in [10_usize, 12, 15, 20, 25, 30] {
+            let hd = hd_fn(snap_fn(ir, inz, ir * m / 10, inz * m / 10), &tp);
+            let (o, e) = (
+                hd.tighten_min_ortho_per_mille(100),
+                hd.tighten_min_efficacy(1e-4),
+            );
+            assert!(hd.headroom_ppm() <= ph && o >= po && e >= pe);
+            (ph, po, pe) = (hd.headroom_ppm(), o, e);
+        }
+        assert!(ph < 1_000_000 && po > 100 && pe > 1e-4);
+    }
+    let mut prev_p = 0_u64;
+    for nnz in [4_usize, 16, 32, 64, 128, 256, 512] {
+        let hd = hd_fn(snap_fn(100, 100 * nnz, 100, 100 * nnz), &tp);
+        assert!(hd.pressure_milli() >= prev_p);
+        prev_p = hd.pressure_milli();
+    }
+    assert!(prev_p > 500);
+
+    let (lb0, lb1, inc) = (
+        number::Rational::from(100_i64),
+        number::Rational::from(105_i64),
+        number::Rational::from(120_i64),
+    );
+    let eval = |p, q, k, i, m| tree_policy::evaluate_round_value(Some(p), Some(q), k, i, m, 1_000);
+    let vd = eval(
+        &lb0,
+        &lb1,
+        tree_policy::RoundOutcomeKind::Optimal,
+        None,
+        tree_policy::IncumbentDominationMode::EqualPermitted,
+    );
+    let vs = eval(
+        &lb0,
+        &lb0,
+        tree_policy::RoundOutcomeKind::Cutoff,
+        None,
+        tree_policy::IncumbentDominationMode::EqualPermitted,
+    );
+    let vc = eval(
+        &lb0,
+        &inc,
+        tree_policy::RoundOutcomeKind::Cutoff,
+        Some(&inc),
+        tree_policy::IncumbentDominationMode::EqualPermitted,
+    );
+    let vt = eval(
+        &lb0,
+        &inc,
+        tree_policy::RoundOutcomeKind::Optimal,
+        Some(&inc),
+        tree_policy::IncumbentDominationMode::StrictOnly,
+    );
+    assert!(vd.is_productive() && !vd.is_pruned() && vd.rel_gain > 0.04);
+    assert!(!vs.is_productive() && !vs.is_pruned() && vs.rel_gain == 0.0);
+    assert!(vc.is_productive() && vc.is_pruned() && vt.is_productive() && !vt.is_pruned());
+
+    let cp = policy::CutsPolicy::default();
+    let tr = tree_policy::TreeFamilyTracker::new();
+    let tp_cp = tree_policy::TreeCutPolicy::from_policy(cp);
+    let wu = clock::DetClock::work_units_to_sub_ticks;
+    let a1 = tp_cp.total_work_allowance_sub_ticks(wu(80_000));
+    assert!(tp_cp.total_work_allowance_sub_ticks(wu(160_000)) > a1);
+    let ex = tree_policy::TreeCutEligibilityInput::new(cp, 8, 1).with_work(wu(80_000), a1);
+    let dec = tp_cp.evaluate(&ex, &tr);
+    assert!(dec == tp_cp.evaluate(&ex, &tr) && dec.work_allowance_sub_ticks == 0);
+    assert_eq!(
+        dec.eligibility,
+        tree_policy::NodeCutEligibility::WorkShareExhausted
+    );
+
+    let r_tight = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(101.0),
+        Some(0),
+        Some(100.0),
+        &metrics::Metrics::new(),
+        &heur::HeuristicLedger::new(),
+        regime::RegimeConfig::default(),
+    );
+    let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
+        Some(10_000.0),
+        Some(0),
+        Some(100.0),
+        &metrics::Metrics::new(),
+        &heur::HeuristicLedger::new(),
+        regime::RegimeConfig::default(),
+    );
+    assert!(
+        tp_cp.total_work_allowance_with_regime(wu(200_000), Some(&r_tight))
+            > tp_cp.total_work_allowance_with_regime(wu(200_000), Some(&r_wide))
+    );
+
+    let by_s = |s| {
+        let mut p = cp;
+        p.strategy = s;
+        tree_policy::TreeCutPolicy::from_policy(p)
+    };
+    let c = by_s(policy::CutStrategy::Conservative);
+    let b = by_s(policy::CutStrategy::Balanced);
+    let a = by_s(policy::CutStrategy::Aggressive);
+    assert!(c.bound_distance_horizon < b.bound_distance_horizon);
+    assert!(b.bound_distance_horizon < a.bound_distance_horizon);
+    assert!(c.work_share_ppm < b.work_share_ppm && b.work_share_ppm < a.work_share_ppm);
+    assert!(c.backoff_scale < b.backoff_scale && b.backoff_scale < a.backoff_scale);
+}

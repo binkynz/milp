@@ -15,7 +15,7 @@ use milp_core::space::node as space_node;
 use milp_exact::number;
 
 use crate::branch::{self, trail};
-use crate::kernel::estimate;
+use crate::kernel::{estimate, regime};
 use crate::lp_bridge::basis;
 use crate::policy;
 
@@ -386,6 +386,7 @@ pub struct FrontierQueue {
     policy: policy::NodeSelectionPolicy,
     incumbent_state: IncumbentState,
     selection_ctx: SelectionContext,
+    regime: Option<regime::SearchRegime>,
     nodes: BTreeMap<space_node::NodeId, StoredNode>,
     by_lower: BTreeSet<LowerKey>,
     by_estimate: BTreeSet<EstimateKey>,
@@ -438,6 +439,7 @@ impl FrontierQueue {
             policy,
             incumbent_state: IncumbentState::Absent,
             selection_ctx: SelectionContext::default(),
+            regime: None,
             nodes: BTreeMap::new(),
             by_lower: BTreeSet::new(),
             by_estimate: BTreeSet::new(),
@@ -484,6 +486,12 @@ impl FrontierQueue {
             IncumbentState::Absent
         };
         self.selection_ctx = ctx;
+    }
+
+    /// Synchronizes deterministic [`regime::SearchRegime`] snapshot for regime-scaled
+    /// projection weighting and stall-sensitive plunge tolerances.
+    pub(crate) const fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.regime = Some(search_regime);
     }
 
     /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
@@ -774,7 +782,11 @@ impl FrontierQueue {
 
     fn stall_factor(&self) -> f64 {
         let s = f64::from(self.selection_ctx.dual_stall_epochs);
-        (s / (s + 4.0)).clamp(0.0, 1.0)
+        let dual_stall = (s / (s + 4.0)).clamp(0.0, 1.0);
+        match self.regime {
+            Some(reg) => dual_stall.max(0.5 * reg.primal_stall_ema()).clamp(0.0, 1.0),
+            None => dual_stall,
+        }
     }
 
     fn queue_pressure(&self) -> f64 {
@@ -886,7 +898,11 @@ impl FrontierQueue {
             OpenPickReason::PeriodicDip => 0.5,
             OpenPickReason::Backtrack => 1.0,
         };
-        let proj_weight = (0.05 + 0.80 * gap) * stall_decay * dip_scale;
+        let regime_scale = match self.regime {
+            Some(reg) => (0.50 + reg.steering().primal_weight).clamp(0.50, 1.35),
+            None => 1.0,
+        };
+        let proj_weight = (0.05 + 0.80 * gap) * stall_decay * dip_scale * regime_scale;
         let weighted = lb + proj_weight * deg;
         if weighted.is_finite() { weighted } else { lb }
     }

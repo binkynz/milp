@@ -9,7 +9,7 @@ use crate::branch::{self, pseudocost, reduced_costs, state, store};
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur;
-use crate::kernel::{conflict, metrics};
+use crate::kernel::{conflict, metrics, regime};
 use crate::lp_bridge::basis;
 use crate::policy;
 use crate::presolve::{postsolve, record as presolve_record};
@@ -1645,6 +1645,15 @@ fn run_tree_search_loop(
         let fix_rev_before_epoch = tree.coord.global_fixings_rev;
         let pool_rev_before_epoch = tree.coord.pool_rev;
 
+        let barrier_regime = regime::SearchRegime::from_epoch_state(
+            tree.coord.incumbent.as_ref(),
+            tree.coord.best_dual_bound.as_ref(),
+            &combined_metrics,
+            &combined_heur,
+            regime::RegimeConfig::default(),
+        );
+        tree.coord.frontier.sync_regime(barrier_regime);
+        tree.barrier_runner.sync_regime(barrier_regime);
         tree.coord
             .frontier
             .sync_selection_context(store::SelectionContext {
@@ -1669,6 +1678,8 @@ fn run_tree_search_loop(
             paused_tasks: &mut tree.coord.paused_tasks,
             best_incumbent: tree.coord.incumbent.as_ref(),
             best_dual_bound: tree.coord.best_dual_bound.as_ref(),
+            incumbent_pool_len: tree.coord.incumbent_kernel_pool.len(),
+            search_regime: barrier_regime,
             search_metrics: &combined_metrics,
             heur_ledger: &combined_heur,
             root_sub_mip_sub_ticks: tree.root_sub_mip_sub_ticks,
@@ -1692,6 +1703,7 @@ fn run_tree_search_loop(
                 mip_policy,
                 metrics: &combined_metrics,
                 heur_ledger: &combined_heur,
+                search_regime: barrier_regime,
                 global_clock: &global_clock,
                 #[cfg(feature = "vipr")]
                 plan: &plan,
@@ -1734,9 +1746,19 @@ fn run_tree_search_loop(
 
         let mut post_commit_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut post_commit_metrics, &global_metrics);
+        let mut post_commit_heur = tree.prior_heur;
+        post_commit_heur.merge_barrier_delta(&heur_ledger);
+        let post_commit_regime = regime::SearchRegime::from_epoch_state(
+            tree.coord.incumbent.as_ref(),
+            tree.coord.best_dual_bound.as_ref(),
+            &post_commit_metrics,
+            &post_commit_heur,
+            regime::RegimeConfig::default(),
+        );
         let ref_work_sub = post_commit_metrics
             .phase_sub_ticks(metrics::Phase::RootLp)
             .max(mip_policy.search.epoch.epoch_work_budget.sub_ticks());
+        tree.restart_monitor.sync_regime(post_commit_regime);
         tree.restart_monitor.record_epoch(
             post_commit_metrics.phase_sub_ticks(metrics::Phase::NodeLp),
             tree.coord.best_dual_bound.as_ref(),
@@ -1744,6 +1766,8 @@ fn run_tree_search_loop(
             restart::EpochProgress::from_summary(&summary),
             ref_work_sub,
         );
+        tree.coord.frontier.sync_regime(post_commit_regime);
+        tree.barrier_runner.sync_regime(post_commit_regime);
         tree.coord
             .frontier
             .sync_selection_context(store::SelectionContext {

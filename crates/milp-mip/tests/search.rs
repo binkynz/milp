@@ -758,11 +758,12 @@ fn node_local_mir_and_shift_cuts_never_overprune_free_upper_integer_siblings() {
 
 #[test]
 fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
+    use milp_mip::cuts::tree_policy;
     use milp_mip::kernel::metrics as mip_metrics;
 
     for blocks in [6_usize, 8, 10] {
         let mut b = problem::builder::Builder::new();
-        let mut obj = Vec::with_capacity(blocks * 3);
+        let mut obj = Vec::with_capacity(blocks * 3 + 24);
         for i in 0..blocks {
             let x0 = b.add_binary().unwrap();
             let x1 = b.add_binary().unwrap();
@@ -776,6 +777,33 @@ fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
             obj.push((x0, 3_i64));
             obj.push((x1, 5_i64));
             obj.push((x2, 7_i64));
+        }
+        // Continuous block solved once at RootLp so warm-started depth 1..=4 NodeLp stays
+        // below RootLp / 4, forcing tree cuts to activate only after descending past depth 4.
+        let cont: Vec<_> = (0..24)
+            .map(|_| {
+                b.add_column(
+                    problem::column::Column::bounded(
+                        0,
+                        10,
+                        problem::column::Integrality::Continuous,
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for w in cont.windows(3) {
+            let [c0, c1, c2] = *w else { continue };
+            b.add_linear_domain(
+                vec![(c0, 2), (c1, 3), (c2, 1)],
+                domain::Range::AtLeast(6),
+                origin(100),
+            )
+            .unwrap();
+        }
+        for &c in &cont {
+            obj.push((c, 1_i64));
         }
         b.add_level(
             problem::objective::Sense::Minimize,
@@ -794,7 +822,7 @@ fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
         assert_eq!(off_out.status, search::SolveStatus::Optimal);
         let expected_obj = off_out.incumbent.unwrap().point.objective;
 
-        // Disable root cuts and presolve/heuristics so tree search reaches depth >= 6
+        // Disable root cuts and presolve/heuristics so tree search descends beyond depth 4
         // and adaptive tree cuts execute under default node_rounds = 1 (no depth cliff).
         let mut pol_tree = policy::MipPolicy::default();
         pol_tree.presolve.enabled = policy::Switch::Off;
@@ -809,8 +837,44 @@ fn adaptive_tree_cuts_fire_beyond_depth_four_in_end_to_end_search_ladder() {
             let inc = out.incumbent.unwrap();
             assert_eq!(inc.point.objective, expected_obj);
             assert!(
-                out.metrics.phase_sub_ticks(mip_metrics::Phase::TreeCuts) > 0,
-                "blocks={blocks} ({exec_mode:?}): expected active tree cuts during search"
+                out.metrics.phase_sub_ticks(mip_metrics::Phase::TreeCuts) > 0
+                    && out.metrics.cuts_applied() > 0,
+                "blocks={blocks} ({exec_mode:?}): expected active tree cuts & applied inequalities past depth 4"
+            );
+        }
+
+        // Verify CutStrategy::Aggressive vs Conservative vs custom work_cap_floor end-to-end.
+        let mut pol_cons = pol_tree;
+        pol_cons.cuts.strategy = policy::CutStrategy::Conservative;
+        let mut pol_aggr = pol_tree;
+        pol_aggr.cuts.strategy = policy::CutStrategy::Aggressive;
+        let mut pol_floor = pol_cons;
+        pol_floor.cuts.work_cap_floor = policy::DetBudget::from_ticks(512);
+
+        let tp_cons = tree_policy::TreeCutPolicy::from_policy(pol_cons.cuts);
+        let tp_aggr = tree_policy::TreeCutPolicy::from_policy(pol_aggr.cuts);
+        let tp_floor = tree_policy::TreeCutPolicy::from_policy(pol_floor.cuts);
+        assert!(tp_cons.work_share_ppm < tp_aggr.work_share_ppm);
+        assert!(tp_floor.work_share_floor_sub_ticks > tp_cons.work_share_floor_sub_ticks);
+
+        for (label, pol_var) in [
+            ("conservative", pol_cons),
+            ("aggressive", pol_aggr),
+            ("custom_floor", pol_floor),
+        ] {
+            let (out_var, _) = solve_prob(&prob, &pol_var, exec::Execution::Inline, &[], None);
+            assert_eq!(out_var.status, search::SolveStatus::Optimal, "{label}");
+            assert_eq!(
+                out_var.incumbent.unwrap().point.objective,
+                expected_obj,
+                "{label}"
+            );
+            assert!(
+                out_var
+                    .metrics
+                    .phase_sub_ticks(mip_metrics::Phase::TreeCuts)
+                    > 0,
+                "{label}: expected active tree cuts"
             );
         }
     }

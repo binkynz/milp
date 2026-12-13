@@ -12,7 +12,7 @@ use milp_simplex::solve as simplex_solve;
 
 use crate::branch::{self, candidate, candidate_lazy, spawn, state, store, trail};
 use crate::cuts::{cut, exact, gomory, pool, round, scheduler, separate, settings, tree_policy};
-use crate::kernel::{metrics, model, structure};
+use crate::kernel::{metrics, model, regime, structure};
 use crate::lp_bridge::{basis, completion, session};
 use crate::policy;
 
@@ -33,6 +33,7 @@ pub(crate) struct TreeCutController {
     initial_lp_nnz: usize,
     last_added_rows: usize,
     last_added_nnz: usize,
+    search_regime: regime::SearchRegime,
 }
 
 impl TreeCutController {
@@ -55,6 +56,11 @@ impl TreeCutController {
     /// Updates the coordinator-supplied global dual bound used for bound-distance gating.
     pub(crate) fn set_global_dual_bound(&mut self, bound: Option<&number::Rational>) {
         self.explicit_global_dual_bound = bound.cloned();
+    }
+
+    /// Updates the coordinator-supplied deterministic [`regime::SearchRegime`] snapshot.
+    pub(crate) const fn set_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.search_regime = search_regime;
     }
 
     fn observe_node_bound(&mut self, node_lb: Option<&number::Rational>) {
@@ -105,7 +111,26 @@ impl TreeCutController {
 
     fn work_share_allows(&self, cuts_policy: policy::CutsPolicy) -> bool {
         let tree_pol = tree_policy::TreeCutPolicy::from_policy(cuts_policy);
-        self.cum_tree_cuts_sub < tree_pol.total_work_allowance_sub_ticks(self.cum_node_lp_sub)
+        self.cum_tree_cuts_sub
+            < tree_pol
+                .total_work_allowance_with_regime(self.cum_node_lp_sub, Some(&self.search_regime))
+    }
+
+    fn refresh_density_decision(
+        &self,
+        cuts_policy: policy::CutsPolicy,
+        decision: &mut tree_policy::NodeCutDecision,
+    ) {
+        let Some(snap) = self.lp_size_snapshot() else {
+            return;
+        };
+        let tree_pol = tree_policy::TreeCutPolicy::from_policy(cuts_policy);
+        let headroom = tree_policy::DensityHeadroom::compute(snap, &tree_pol);
+        let regime_scale =
+            (0.75 + 0.50 * self.search_regime.steering().dual_weight).clamp(0.75, 1.25);
+        decision.density_headroom = headroom;
+        decision.budget_scale =
+            (decision.bound_weight * headroom.headroom_factor() * regime_scale).clamp(0.0, 1.0);
     }
 
     fn evaluate_node(
@@ -131,7 +156,8 @@ impl TreeCutController {
                 .with_bounds(node_lb, global_bound.as_ref(), incumbent_bound)
                 .with_domination_mode(domination_mode)
                 .with_lp_size(lp_size)
-                .with_work(self.cum_node_lp_sub, self.cum_tree_cuts_sub);
+                .with_work(self.cum_node_lp_sub, self.cum_tree_cuts_sub)
+                .with_regime(Some(self.search_regime));
         let decision = scheduler::CutLoopController::is_node_eligible(&input, &self.family_tracker);
         state.cuts_active = !matches!(
             decision.eligibility,
@@ -1707,23 +1733,7 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
         let has_fractional_lazy = candidate_lazy::LazyEvaluator::has_fractional_families(
             &req.ctx.problems.original_problem,
         );
-        let initial_rows = req.ctx.problems.problem.constraints().linear_count().max(1);
-        let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
-        let (dyn_rows, dyn_nnz, scanned_slots) = lp.dynamic_cut_footprint();
-        if scanned_slots > 0 {
-            let scan_ops = u64::try_from(scanned_slots)
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(dyn_nnz).unwrap_or(u64::MAX));
-            let scan_before = clock.spent_sub_ticks();
-            clock.record(clock::CounterFamily::Scan, scan_ops);
-            let scan_delta = clock.spent_sub_ticks().saturating_sub(scan_before);
-            targets
-                .metrics
-                .add_phase_sub_ticks(metrics::Phase::TreeCuts, scan_delta);
-            tree_cuts.record_tree_cut_scan_work(scan_delta);
-        }
-        tree_cuts.update_lp_footprint(initial_rows, initial_nnz, dyn_rows, dyn_nnz);
-        let decision = if dominated {
+        let mut decision = if dominated {
             None
         } else {
             Some(tree_cuts.evaluate_node(
@@ -1735,14 +1745,44 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 cut_scheduler,
             ))
         };
-        let active_family_bits = decision
-            .filter(tree_policy::NodeCutDecision::is_eligible)
-            .map(|dec| dec.active_family_bits);
-        let separate_cuts = active_family_bits.is_some();
+        let mut separate_cuts = decision.is_some_and(|dec| dec.is_eligible());
         if !dominated
             && (separate_cuts || has_fractional_lazy)
             && let Some(pool) = targets.cut_pool
         {
+            if let Some(ref mut dec) = decision
+                && dec.is_eligible()
+            {
+                let initial_rows = req.ctx.problems.problem.constraints().linear_count().max(1);
+                let initial_nnz = req.ctx.problems.kernel_model.total_nnz().max(1);
+                let (dyn_rows, dyn_nnz, scanned_slots) = lp.dynamic_cut_footprint();
+                if scanned_slots > 0 {
+                    let scan_ops = u64::try_from(scanned_slots)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(u64::try_from(dyn_nnz).unwrap_or(u64::MAX));
+                    let scan_before = clock.spent_sub_ticks();
+                    clock.record(clock::CounterFamily::Scan, scan_ops);
+                    let scan_delta = clock.spent_sub_ticks().saturating_sub(scan_before);
+                    targets
+                        .metrics
+                        .add_phase_sub_ticks(metrics::Phase::TreeCuts, scan_delta);
+                    tree_cuts.record_tree_cut_scan_work(scan_delta);
+                    dec.work_allowance_sub_ticks =
+                        dec.work_allowance_sub_ticks.saturating_sub(scan_delta);
+                }
+                tree_cuts.update_lp_footprint(initial_rows, initial_nnz, dyn_rows, dyn_nnz);
+                tree_cuts.refresh_density_decision(req.mip.cuts, dec);
+                if dec.work_allowance_sub_ticks == 0 {
+                    separate_cuts = false;
+                }
+            }
+            let active_family_bits = if separate_cuts {
+                decision
+                    .filter(tree_policy::NodeCutDecision::is_eligible)
+                    .map(|dec| dec.active_family_bits)
+            } else {
+                None
+            };
             let mut eff_cuts_policy = req.mip.cuts;
             if let Some(bits) = active_family_bits {
                 eff_cuts_policy.family_bits = bits;
@@ -1755,12 +1795,13 @@ pub(crate) fn solve_relaxation_with_tree_cuts_and_basis(
                 init_lb.clone(),
                 pool,
             );
-            let budget =
-                if let Some(dec) = decision.filter(tree_policy::NodeCutDecision::is_eligible) {
-                    tree_cuts.node_round_budget(&controller, &dec, cut_scheduler)
-                } else {
-                    scheduler::RoundBudget::new(0, 0, 0)
-                };
+            let budget = if separate_cuts
+                && let Some(dec) = decision.filter(tree_policy::NodeCutDecision::is_eligible)
+            {
+                tree_cuts.node_round_budget(&controller, &dec, cut_scheduler)
+            } else {
+                scheduler::RoundBudget::new(0, 0, 0)
+            };
             let mut runtime = NodeCutRoundRuntime {
                 cut_pool: pool,
                 controller: &mut controller,
@@ -2990,5 +3031,123 @@ mod tests {
             0
         );
         let _ = (&tr, &mut cpool, &mut metrics_delta);
+    }
+
+    #[test]
+    fn dominated_and_disabled_nodes_pay_zero_tree_cut_scan_ticks() {
+        use milp_core::clock;
+
+        use crate::cuts::{pool, scheduler};
+        use crate::lp_bridge::session;
+        use crate::policy;
+
+        let mut b = builder::Builder::new();
+        let x = b.add_binary().unwrap();
+        let y = b.add_binary().unwrap();
+        b.add_linear_domain(
+            vec![(x, 2), (y, 2)],
+            domain::Range::AtLeast(3),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        b.add_level(
+            objective::Sense::Minimize,
+            vec![(x, 3), (y, 5)],
+            0_i64,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = Arc::new(b.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let tr = crate::branch::trail::BranchTrail::from_problem(&ctx.problems.problem).unwrap();
+        let mut lp =
+            session::LpSession::from_problem(&ctx.problems.problem, mip.lp_bridge).unwrap();
+        // Append dynamic cut rows onto the LP session so `dynamic_cut_footprint().2 > 0`.
+        let _ = lp
+            .append_integer_rows(&[(&[(x, 1), (y, 1)], domain::Range::AtMost(2))])
+            .unwrap();
+        assert!(lp.dynamic_cut_footprint().2 > 0);
+
+        let mut cpool = pool::CutPool::with_capacity(16);
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let mut tree_cuts = eval::TreeCutController::default();
+        let mut cut_sched = scheduler::CutSchedulerState::new(mip.cuts.strategy);
+        let mut node = store::StoredNode::root(space_node::NodeId::new(0, 1), 0);
+        node.tree.depth = 3;
+
+        // 1. Dominated node (`incumbent = 0 <= lp_bound`) must pay zero `TreeCuts` scan ticks.
+        let mut md_dom = crate::kernel::metrics::MetricsDelta::default();
+        let mut emitted = Vec::new();
+        let mut applied = Vec::new();
+        let dom_inc = number::Rational::from(0_i64);
+        let _ = eval::solve_relaxation_with_tree_cuts_and_basis(
+            eval::RelaxSolveRequest {
+                ctx: &ctx,
+                node: &node,
+                mip,
+                tree_cuts_enabled: policy::Switch::On,
+                incumbent_bound: Some(&dom_inc),
+                lp_cutoff: None,
+                cancel: None,
+            },
+            &tr,
+            &mut lp,
+            eval::RelaxSolveTargets {
+                cut_pool: Some(&mut cpool),
+                metrics: &mut md_dom,
+                emitted_cuts: &mut emitted,
+                applied_cut_refs: &mut applied,
+            },
+            (&mut tree_cuts, &mut cut_sched),
+            &mut clk,
+        )
+        .unwrap();
+        assert_eq!(
+            md_dom
+                .phase_sub_ticks
+                .get(crate::kernel::metrics::Phase::TreeCuts.index())
+                .copied()
+                .unwrap_or(0),
+            0,
+            "dominated node must pay zero TreeCuts scan ticks"
+        );
+
+        // 2. Policy-disabled node (`node_rounds = 0`) must also pay zero `TreeCuts` scan ticks.
+        let mut mip_dis = mip;
+        mip_dis.cuts.node_rounds = policy::BoundCount::const_new(0);
+        let mut md_dis = crate::kernel::metrics::MetricsDelta::default();
+        let _ = eval::solve_relaxation_with_tree_cuts_and_basis(
+            eval::RelaxSolveRequest {
+                ctx: &ctx,
+                node: &node,
+                mip: mip_dis,
+                tree_cuts_enabled: policy::Switch::On,
+                incumbent_bound: None,
+                lp_cutoff: None,
+                cancel: None,
+            },
+            &tr,
+            &mut lp,
+            eval::RelaxSolveTargets {
+                cut_pool: Some(&mut cpool),
+                metrics: &mut md_dis,
+                emitted_cuts: &mut emitted,
+                applied_cut_refs: &mut applied,
+            },
+            (&mut tree_cuts, &mut cut_sched),
+            &mut clk,
+        )
+        .unwrap();
+        assert_eq!(
+            md_dis
+                .phase_sub_ticks
+                .get(crate::kernel::metrics::Phase::TreeCuts.index())
+                .copied()
+                .unwrap_or(0),
+            0,
+            "policy-disabled node must pay zero TreeCuts scan ticks"
+        );
     }
 }

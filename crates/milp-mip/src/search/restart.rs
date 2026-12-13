@@ -10,7 +10,7 @@ use crate::branch::{reduced_costs, state, store, trail};
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur;
-use crate::kernel::{metrics, model, structure, trail as kernel_trail};
+use crate::kernel::{metrics, model, regime, structure, trail as kernel_trail};
 use crate::lp_bridge::basis;
 use crate::policy;
 use crate::presolve::{self, postsolve, record as presolve_record};
@@ -109,6 +109,7 @@ pub(crate) struct RestartMonitor {
     dual_velocity_ema: f64,
     primal_velocity_ema: f64,
     peak_velocity_ema: f64,
+    search_regime: regime::SearchRegime,
 }
 
 impl RestartMonitor {
@@ -132,7 +133,13 @@ impl RestartMonitor {
             dual_velocity_ema: 0.0,
             primal_velocity_ema: 0.0,
             peak_velocity_ema: 0.0,
+            search_regime: regime::SearchRegime::default(),
         }
+    }
+
+    /// Synchronizes the latest barrier [`regime::SearchRegime`] snapshot into the monitor.
+    pub(crate) const fn sync_regime(&mut self, search_regime: regime::SearchRegime) {
+        self.search_regime = search_regime;
     }
 
     /// Resets stall counters and velocity baselines after a restart completes.
@@ -349,8 +356,10 @@ fn clairvoyant_stall_restart_decision(
     }
 
     let combined_vel = monitor.dual_velocity_ema + monitor.primal_velocity_ema;
-    let stalled_by_ema =
-        monitor.peak_velocity_ema <= 1e-12 || combined_vel <= 0.15 * monitor.peak_velocity_ema;
+    let stall_ratio =
+        (0.15 * (1.0 + 0.5 * monitor.search_regime.primal_stall_ema())).clamp(0.15, 0.225);
+    let stalled_by_ema = monitor.peak_velocity_ema <= 1e-12
+        || combined_vel <= stall_ratio * monitor.peak_velocity_ema;
     if !stalled_by_ema {
         return RestartDecision::None;
     }
@@ -2931,6 +2940,14 @@ mod tests {
                 paused_tasks: &mut paused,
                 best_incumbent: None,
                 best_dual_bound: coord.best_dual_bound.as_ref(),
+                incumbent_pool_len: coord.incumbent_kernel_pool.len(),
+                search_regime: crate::kernel::regime::SearchRegime::from_epoch_state(
+                    None,
+                    coord.best_dual_bound.as_ref(),
+                    &global_metrics,
+                    &ledger,
+                    crate::kernel::regime::RegimeConfig::default(),
+                ),
                 search_metrics: &global_metrics,
                 heur_ledger: &ledger,
                 root_sub_mip_sub_ticks: 0,
@@ -2946,6 +2963,13 @@ mod tests {
                     mip_policy: &mip,
                     metrics: &global_metrics,
                     heur_ledger: &ledger,
+                    search_regime: crate::kernel::regime::SearchRegime::from_epoch_state(
+                        None,
+                        coord.best_dual_bound.as_ref(),
+                        &global_metrics,
+                        &ledger,
+                        crate::kernel::regime::RegimeConfig::default(),
+                    ),
                     global_clock: &global_clock,
                     #[cfg(feature = "vipr")]
                     plan: &plan,
