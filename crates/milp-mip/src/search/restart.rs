@@ -1,4 +1,5 @@
-//! Deterministic fixed-coordinate restart evaluation and escalated re-presolve.
+//! Deterministic fixed-coordinate, clairvoyant tree-estimate, and stall-EMA restart evaluation
+//! with escalated re-presolve and symmetry preservation across restarts.
 
 use std::sync::Arc;
 
@@ -16,6 +17,78 @@ use crate::presolve::{self, postsolve, record as presolve_record};
 use crate::search;
 use crate::search::{barrier, commit, coordinator, root};
 
+/// Dual bound progress observed during one barrier epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DualProgress {
+    Unchanged,
+    Improved,
+}
+
+/// Primal incumbent progress observed during one barrier epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimalProgress {
+    Unchanged,
+    Improved,
+}
+
+/// Domain-named epoch progress summary passed to [`RestartMonitor::record_epoch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EpochProgress {
+    pub(crate) dual: DualProgress,
+    pub(crate) primal: PrimalProgress,
+}
+
+impl EpochProgress {
+    /// Builds [`EpochProgress`] from a barrier [`commit::CommitSummary`].
+    #[must_use]
+    pub(crate) const fn from_summary(summary: &commit::CommitSummary) -> Self {
+        Self {
+            dual: if summary.dual_bound_improved {
+                DualProgress::Improved
+            } else {
+                DualProgress::Unchanged
+            },
+            primal: if summary.incumbent_improved {
+                PrimalProgress::Improved
+            } else {
+                PrimalProgress::Unchanged
+            },
+        }
+    }
+}
+
+/// Whether symmetry detection has already evaluated the restarted reduced formulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymmetryDetectionStatus {
+    /// Symmetry detection already ran (or symmetry/VIPR does not require detection).
+    Checked,
+    /// Symmetry detection has not yet evaluated the restarted formulation.
+    Pending,
+}
+
+/// Whether symmetry was active on the formulation prior to restarting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreRestartSymmetry {
+    /// No active symmetry propagator existed prior to restarting.
+    Absent,
+    /// An active symmetry propagator existed prior to restarting.
+    Present,
+}
+
+/// Launch or resume specification for [`run_restarted_root`].
+pub(crate) enum RestartRootResume {
+    /// Launch a freshly restarted root stage.
+    Fresh {
+        cut_schedule: root::RootCutSchedule,
+        symmetry_status: SymmetryDetectionStatus,
+        pre_restart_symmetry: PreRestartSymmetry,
+    },
+    /// Resume a slice-suspended restarted root stage.
+    Suspended {
+        pending: SuspendedRestartRoot,
+        cut_schedule: root::RootCutSchedule,
+    },
+}
 /// Deterministic decision evaluated at epoch barriers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RestartDecision {
@@ -24,7 +97,172 @@ pub(crate) enum RestartDecision {
     RestartRoot,
 }
 
-/// Evaluates deterministic restart triggers without consulting wall clocks or remaining budgets.
+/// Deterministic work-normalized dual and primal velocity monitor driving clairvoyant
+/// stall restarts across epoch barriers.
+#[derive(Clone, Debug)]
+pub(crate) struct RestartMonitor {
+    last_node_lp_sub: u64,
+    last_dual_bound: Option<f64>,
+    last_incumbent_obj: Option<f64>,
+    stalled_work_sub: u64,
+    dual_stall_epochs: u32,
+    dual_velocity_ema: f64,
+    primal_velocity_ema: f64,
+    peak_velocity_ema: f64,
+}
+
+impl RestartMonitor {
+    /// Initializes a restart monitor from the opening node-LP counter and initial bounds.
+    #[must_use]
+    pub(crate) fn new(
+        node_lp_sub: u64,
+        dual_bound: Option<&number::Rational>,
+        incumbent: Option<&search::IncumbentRecord>,
+    ) -> Self {
+        Self {
+            last_node_lp_sub: node_lp_sub,
+            last_dual_bound: dual_bound
+                .map(number::Rational::to_f64_lossy)
+                .filter(|v| v.is_finite()),
+            last_incumbent_obj: incumbent
+                .map(|inc| inc.point.objective.to_f64_lossy())
+                .filter(|v| v.is_finite()),
+            stalled_work_sub: 0,
+            dual_stall_epochs: 0,
+            dual_velocity_ema: 0.0,
+            primal_velocity_ema: 0.0,
+            peak_velocity_ema: 0.0,
+        }
+    }
+
+    /// Resets stall counters and velocity baselines after a restart completes.
+    pub(crate) fn on_restart(
+        &mut self,
+        node_lp_sub: u64,
+        dual_bound: Option<&number::Rational>,
+        incumbent: Option<&search::IncumbentRecord>,
+    ) {
+        *self = Self::new(node_lp_sub, dual_bound, incumbent);
+    }
+
+    /// Updates work-normalized dual and primal progress EMAs after committing one epoch barrier.
+    pub(crate) fn record_epoch(
+        &mut self,
+        node_lp_sub: u64,
+        dual_bound: Option<&number::Rational>,
+        incumbent: Option<&search::IncumbentRecord>,
+        progress: EpochProgress,
+        ref_work_sub: u64,
+    ) {
+        let dual_improved = progress.dual == DualProgress::Improved;
+        let inc_improved = progress.primal == PrimalProgress::Improved;
+        let delta_sub = node_lp_sub.saturating_sub(self.last_node_lp_sub);
+        self.last_node_lp_sub = node_lp_sub;
+        if dual_improved {
+            self.dual_stall_epochs = 0;
+        } else {
+            self.dual_stall_epochs = self.dual_stall_epochs.saturating_add(1);
+        }
+        if dual_improved || inc_improved {
+            self.stalled_work_sub = 0;
+        } else {
+            self.stalled_work_sub = self.stalled_work_sub.saturating_add(delta_sub);
+        }
+
+        let cur_dual = dual_bound
+            .map(number::Rational::to_f64_lossy)
+            .filter(|v| v.is_finite());
+        let cur_inc = incumbent
+            .map(|inc| inc.point.objective.to_f64_lossy())
+            .filter(|v| v.is_finite());
+
+        if delta_sub > 0 {
+            let wu_scale =
+                f64::from(u32::try_from(clock::DetClock::SUB_TICKS_PER_WORK_UNIT).unwrap_or(1_024));
+            let delta_wu = (delta_sub as f64 / wu_scale).max(1.0);
+            let dual_gain = match (dual_improved, self.last_dual_bound, cur_dual) {
+                (true, Some(prev), Some(cur)) if cur > prev => {
+                    let diff = cur - prev;
+                    let denom = cur_inc
+                        .filter(|&u| u > prev)
+                        .map_or_else(|| prev.abs().max(1.0), |u| u - prev);
+                    if diff.is_finite() && denom.is_finite() && denom > 0.0 {
+                        let ratio = diff / denom;
+                        if ratio.is_finite() {
+                            ratio.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                    } else if cur_inc.is_some_and(|u| u <= cur) {
+                        1.0
+                    } else {
+                        0.5
+                    }
+                }
+                _ => 0.0,
+            };
+            let primal_gain = match (inc_improved, self.last_incumbent_obj, cur_inc) {
+                (true, Some(prev), Some(cur)) if cur < prev => {
+                    let diff = prev - cur;
+                    let denom = cur_dual
+                        .filter(|&l| prev > l)
+                        .map_or_else(|| prev.abs().max(1.0), |l| prev - l);
+                    if diff.is_finite() && denom.is_finite() && denom > 0.0 {
+                        let ratio = diff / denom;
+                        if ratio.is_finite() {
+                            ratio.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                    } else if cur_dual.is_some_and(|l| cur <= l) {
+                        1.0
+                    } else {
+                        0.5
+                    }
+                }
+                (true, None, Some(_)) => 0.5,
+                _ => 0.0,
+            };
+            let ref_f = (ref_work_sub.max(1)) as f64;
+            let ratio = (delta_sub as f64) / ref_f;
+            let decay = if ratio.is_finite() {
+                (-ratio).exp().clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let alpha = (1.0 - decay).clamp(0.02, 0.999);
+            let inst_dual = dual_gain / delta_wu;
+            let inst_primal = primal_gain / delta_wu;
+            if inst_dual.is_finite() && inst_primal.is_finite() {
+                let next_dual = decay * self.dual_velocity_ema + alpha * inst_dual;
+                let next_primal = decay * self.primal_velocity_ema + alpha * inst_primal;
+                if next_dual.is_finite() {
+                    self.dual_velocity_ema = next_dual;
+                }
+                if next_primal.is_finite() {
+                    self.primal_velocity_ema = next_primal;
+                }
+                let combined = self.dual_velocity_ema + self.primal_velocity_ema;
+                if combined.is_finite() && combined > self.peak_velocity_ema {
+                    self.peak_velocity_ema = combined;
+                }
+            }
+        }
+
+        self.last_dual_bound = cur_dual;
+        self.last_incumbent_obj = cur_inc;
+    }
+
+    /// Consecutive epoch barriers without strict dual-bound improvement.
+    #[must_use]
+    pub(crate) const fn dual_stall_epochs(&self) -> u32 {
+        self.dual_stall_epochs
+    }
+}
+
+/// Evaluates deterministic restart triggers combining global fixing progress with clairvoyant
+/// online tree-size divergence and work-normalized dual/primal stall EMAs without consulting
+/// wall clocks or remaining budgets.
 pub(crate) fn evaluate_restart(
     coord: &commit::CoordinatorState,
     ctx: &state::LevelContext,
@@ -32,6 +270,7 @@ pub(crate) fn evaluate_restart(
     mip_policy: &policy::MipPolicy,
     restarts_done: u32,
     initial_dual: Option<&number::Rational>,
+    monitor: Option<&RestartMonitor>,
 ) -> RestartDecision {
     if !restart_allowed(coord, mip_policy, restarts_done) {
         return RestartDecision::None;
@@ -44,14 +283,98 @@ pub(crate) fn evaluate_restart(
     let prob = &ctx.problems.problem;
     let sqrt_scale = u64::from(mip_policy.search.epoch.restart_sqrt_scale_per_mille.get());
     let cols_sqrt = integer_sqrt(prob.columns().len() as u64).max(1);
-    let min_work_sub = clock::DetClock::work_units_to_sub_ticks(
+    let base_min_work_sub = clock::DetClock::work_units_to_sub_ticks(
         cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8),
     );
-    if lp_work_since < min_work_sub {
+    let escalated_min_work_sub = base_min_work_sub.saturating_mul(1_u64 << restarts_done.min(4));
+    if lp_work_since < escalated_min_work_sub {
         return RestartDecision::None;
     }
 
-    fixing_restart_decision(coord, ctx, mip_policy, initial_dual)
+    let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
+    let fixing_decision =
+        fixing_restart_decision(coord, ctx, mip_policy, initial_dual, active_fixings.len());
+    if fixing_decision != RestartDecision::None {
+        return fixing_decision;
+    }
+
+    if let Some(mon) = monitor {
+        return clairvoyant_stall_restart_decision(
+            coord,
+            ctx,
+            global_metrics,
+            &active_fixings,
+            restarts_done,
+            base_min_work_sub,
+            mon,
+        );
+    }
+
+    RestartDecision::None
+}
+
+fn clairvoyant_stall_restart_decision(
+    coord: &commit::CoordinatorState,
+    ctx: &state::LevelContext,
+    global_metrics: &metrics::Metrics,
+    active_fixings: &[reduced_costs::GlobalFixing],
+    restarts_done: u32,
+    base_min_work_sub: u64,
+    monitor: &RestartMonitor,
+) -> RestartDecision {
+    let lp_work_since = global_metrics
+        .phase_sub_ticks(metrics::Phase::NodeLp)
+        .saturating_sub(coord.node_lp_at_restart);
+    let escalated_work_sub = base_min_work_sub.saturating_mul(2_u64 << restarts_done.min(4));
+    if lp_work_since < escalated_work_sub || monitor.stalled_work_sub < escalated_work_sub {
+        return RestartDecision::None;
+    }
+
+    let tree_progress = global_metrics.tree_progress();
+    if !tree_progress.is_started() || tree_progress.is_closed() || tree_progress.ppm() >= 750_000 {
+        return RestartDecision::None;
+    }
+    let Some(rem_sub) = tree_progress.remaining_work_sub_ticks() else {
+        return RestartDecision::None;
+    };
+
+    let root_cost_sub = global_metrics
+        .phase_sub_ticks(metrics::Phase::Presolve)
+        .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootLp))
+        .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::RootCuts));
+    let per_restart_root = root_cost_sub / u64::from(restarts_done.saturating_add(1));
+    let effective_root_cost = per_restart_root.max(base_min_work_sub);
+    if rem_sub < effective_root_cost.saturating_mul(4) || rem_sub < lp_work_since {
+        return RestartDecision::None;
+    }
+
+    let combined_vel = monitor.dual_velocity_ema + monitor.primal_velocity_ema;
+    let stalled_by_ema =
+        monitor.peak_velocity_ema <= 1e-12 || combined_vel <= 0.15 * monitor.peak_velocity_ema;
+    if !stalled_by_ema {
+        return RestartDecision::None;
+    }
+
+    let has_mappable = active_fixings.iter().any(|fix| {
+        ctx.problems
+            .postsolve
+            .unmerged_original_column(fix.column)
+            .is_some()
+    });
+    if has_mappable {
+        RestartDecision::RestartRoot
+    } else if has_learned_restart_state(coord) {
+        RestartDecision::CleanFrontier
+    } else {
+        RestartDecision::None
+    }
+}
+
+fn has_learned_restart_state(coord: &commit::CoordinatorState) -> bool {
+    !coord.cut_pool.is_empty()
+        || coord.conflict_store.unit_count() > 0
+        || coord.conflict_store.live_multi_count() > 0
+        || coord.pseudocost_rev > 1
 }
 
 /// Whether the root should restart on entering the tree, once the root cut loop and heuristics
@@ -63,8 +386,14 @@ pub(crate) fn should_restart_at_tree_entry(
     mip_policy: &policy::MipPolicy,
     restarts_done: u32,
 ) -> bool {
-    restart_allowed(coord, mip_policy, restarts_done)
-        && fixing_restart_decision(coord, ctx, mip_policy, None) == RestartDecision::RestartRoot
+    if !restart_allowed(coord, mip_policy, restarts_done) {
+        return false;
+    }
+    let total_valid_fixings = coord
+        .active_global_fixings_slice(ctx.objective.active_level)
+        .len();
+    fixing_restart_decision(coord, ctx, mip_policy, None, total_valid_fixings)
+        == RestartDecision::RestartRoot
 }
 
 fn restart_allowed(
@@ -84,12 +413,9 @@ fn fixing_restart_decision(
     ctx: &state::LevelContext,
     mip_policy: &policy::MipPolicy,
     initial_dual: Option<&number::Rational>,
+    total_valid_fixings: usize,
 ) -> RestartDecision {
     let prob = &ctx.problems.problem;
-    let total_valid_fixings = coord
-        .global_fixings
-        .active_slice(ctx.objective.active_level, None)
-        .len();
     let valid_fixings = total_valid_fixings.saturating_sub(coord.fixings_at_restart);
     let total_cols = prob.columns().len().max(1);
     let fixing_ratio_pm =
@@ -442,12 +768,58 @@ pub(crate) enum RootRestartOutcome {
 pub(crate) struct SuspendedRestartRoot {
     stage: Box<root::SuspendedRootStage>,
     root_lp_sub_ticks: u64,
+    pub(crate) symmetry_status: SymmetryDetectionStatus,
+    pre_restart_symmetry: PreRestartSymmetry,
 }
 
 /// Root state of the restarted formulation that the tree loop adopts.
 pub(crate) struct RestartedRoot {
     pub(crate) root_basis: Option<basis::BasisState>,
     pub(crate) root_reduced_costs: Option<reduced_costs::SafeReducedCostTable>,
+    pub(crate) symmetry_status: SymmetryDetectionStatus,
+}
+
+fn detect_restarted_symmetry_if_due(
+    ctx_arc: &mut Arc<state::LevelContext>,
+    mip_policy: &policy::MipPolicy,
+    cancel: Option<&clock::CancelToken>,
+    global_clock: &mut clock::GlobalClock,
+    global_metrics: &mut metrics::Metrics,
+    pre_restart_symmetry: PreRestartSymmetry,
+) -> Result<SymmetryDetectionStatus, search::SearchError> {
+    let is_vipr = mip_policy.cert.mode == policy::CertifiedMode::Vipr;
+    if mip_policy.symmetry.enabled.is_off() || is_vipr {
+        return Ok(SymmetryDetectionStatus::Checked);
+    }
+    if mip_policy.symmetry.trigger != policy::SymmetryTrigger::Root
+        && pre_restart_symmetry == PreRestartSymmetry::Absent
+    {
+        return Ok(SymmetryDetectionStatus::Pending);
+    }
+    if !matches!(
+        search::check_budget(mip_policy, global_clock, cancel),
+        clock::CheckOutcome::Continue
+    ) {
+        return Ok(SymmetryDetectionStatus::Pending);
+    }
+    let mut sym_clk =
+        clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
+    let rem_sym = search::remaining_work_sub_ticks(mip_policy, global_clock);
+    let sym_det = coordinator::run_bounded_symmetry(
+        &ctx_arc.problems.problem,
+        mip_policy,
+        rem_sym,
+        cancel,
+        &mut sym_clk,
+    )?;
+    let sd = sym_clk.take_delta();
+    global_metrics.record_phase(metrics::Phase::PropagationConflict, sd.sub_ticks());
+    global_clock.merge_deltas([sd]);
+    if !sym_det.propagator.is_empty() {
+        Arc::make_mut(ctx_arc).symmetry = Some(Arc::new(sym_det.propagator));
+    }
+
+    Ok(SymmetryDetectionStatus::Checked)
 }
 
 /// Re-presolves the original problem under the committed global fixings and re-runs the root
@@ -465,7 +837,12 @@ pub(crate) fn apply_root_restart(
     hooks: RootRestartHooks<'_>,
     cut_schedule: root::RootCutSchedule,
 ) -> Result<RootRestartOutcome, search::SearchError> {
-    let new_ctx = match execute_restart(
+    let pre_restart_symmetry = if ctx_arc.symmetry.is_some() {
+        PreRestartSymmetry::Present
+    } else {
+        PreRestartSymmetry::Absent
+    };
+    let mut new_ctx = match execute_restart(
         coord,
         ctx_arc,
         mip_policy,
@@ -480,6 +857,14 @@ pub(crate) fn apply_root_restart(
             ctx
         }
     };
+    let sym_status = detect_restarted_symmetry_if_due(
+        &mut new_ctx,
+        mip_policy,
+        cancel,
+        hooks.global_clock,
+        hooks.global_metrics,
+        pre_restart_symmetry,
+    )?;
     let col_map = |old_col| restarted_column(ctx_arc, &new_ctx, old_col);
     coord.pseudocost_table = Arc::new(coord.pseudocost_table.remapped(col_map));
     coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
@@ -511,24 +896,53 @@ pub(crate) fn apply_root_restart(
         mip_policy,
         cancel,
         hooks,
-        (None, cut_schedule),
+        RestartRootResume::Fresh {
+            cut_schedule,
+            symmetry_status: sym_status,
+            pre_restart_symmetry,
+        },
     )
 }
 
-/// Runs, or resumes from `resume.0`, the root stage of a restarted formulation and adopts its
-/// outcome: the frontier, worker slots, cut pool, incumbent and dual bound.
+/// Runs, or resumes from a suspended stage in `resume`, the root stage of a restarted formulation
+/// and adopts its outcome: the frontier, worker slots, cut pool, incumbent and dual bound.
 pub(crate) fn run_restarted_root(
     coord: &mut commit::CoordinatorState,
-    ctx_arc: &Arc<state::LevelContext>,
+    ctx_arc: &mut Arc<state::LevelContext>,
     barrier_runner: &mut barrier::BarrierRunner,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
     hooks: RootRestartHooks<'_>,
-    resume: (Option<SuspendedRestartRoot>, root::RootCutSchedule),
+    resume: RestartRootResume,
 ) -> Result<RootRestartOutcome, search::SearchError> {
-    let (suspended, cut_schedule) = resume;
-    let (stage, prior_root_lp_sub_ticks) =
-        suspended.map_or((None, 0), |s| (Some(s.stage), s.root_lp_sub_ticks));
+    let (stage, cut_schedule, prior_root_lp_sub_ticks, mut sym_status, pre_restart_symmetry) =
+        match resume {
+            RestartRootResume::Suspended {
+                pending,
+                cut_schedule,
+            } => (
+                Some(pending.stage),
+                cut_schedule,
+                pending.root_lp_sub_ticks,
+                pending.symmetry_status,
+                pending.pre_restart_symmetry,
+            ),
+            RestartRootResume::Fresh {
+                cut_schedule,
+                symmetry_status,
+                pre_restart_symmetry,
+            } => (None, cut_schedule, 0, symmetry_status, pre_restart_symmetry),
+        };
+    if sym_status == SymmetryDetectionStatus::Pending {
+        sym_status = detect_restarted_symmetry_if_due(
+            ctx_arc,
+            mip_policy,
+            cancel,
+            hooks.global_clock,
+            hooks.global_metrics,
+            pre_restart_symmetry,
+        )?;
+    }
     let epoch_gen = u32::try_from(coord.generation).unwrap_or(u32::MAX);
     let mut cut_pool = std::mem::replace(
         &mut coord.cut_pool,
@@ -584,6 +998,7 @@ pub(crate) fn run_restarted_root(
                     RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                         root_basis: None,
                         root_reduced_costs: None,
+                        symmetry_status: sym_status,
                     }))
                 }
                 other => other,
@@ -596,24 +1011,28 @@ pub(crate) fn run_restarted_root(
         } => {
             coord.frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
                 vec![incumbent],
                 Some(dual_bound),
                 RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                     root_basis: None,
                     root_reduced_costs,
+                    symmetry_status: sym_status,
                 })),
             )
         }
         root::RootStageOutcome::Unbounded { .. } => {
             reset_bare_root(coord, None, mip_policy);
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             (
                 Vec::new(),
                 None,
                 RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                     root_basis: None,
                     root_reduced_costs: None,
+                    symmetry_status: sym_status,
                 })),
             )
         }
@@ -626,16 +1045,20 @@ pub(crate) fn run_restarted_root(
         } => {
             reset_bare_root(coord, best_dual_bound.clone(), mip_policy);
             barrier_runner.rebuild_slots(ctx_arc, mip_policy, epoch_gen)?;
+            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             let next = match suspended {
                 Some(stage) if cut_schedule == root::RootCutSchedule::RunInStage3Resumable => {
                     RootRestartOutcome::Suspended(SuspendedRestartRoot {
                         stage,
                         root_lp_sub_ticks,
+                        symmetry_status: sym_status,
+                        pre_restart_symmetry,
                     })
                 }
                 _ => RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                     root_basis: None,
                     root_reduced_costs,
+                    symmetry_status: sym_status,
                 })),
             };
             (incumbent.into_iter().collect(), best_dual_bound, next)
@@ -665,6 +1088,7 @@ pub(crate) fn run_restarted_root(
                 mip_policy,
                 epoch_gen,
             )?;
+            barrier_runner.sync_symmetry(ctx_arc.symmetry.as_ref());
             coord.last_primals = ready.root_primals.map(Arc::new);
             let mut incumbents = ready.verified_incumbents;
             incumbents.extend(ready.incumbent);
@@ -674,6 +1098,7 @@ pub(crate) fn run_restarted_root(
                 RootRestartOutcome::Restarted(Box::new(RestartedRoot {
                     root_basis: ready.root_basis,
                     root_reduced_costs: ready.root_reduced_costs,
+                    symmetry_status: sym_status,
                 })),
             )
         }
@@ -691,10 +1116,17 @@ pub(crate) fn run_restarted_root(
     coord.incumbent = merged;
     coord
         .frontier
-        .set_incumbent_present(if coord.incumbent.is_some() {
-            policy::Switch::On
-        } else {
-            policy::Switch::Off
+        .sync_selection_context(store::SelectionContext {
+            incumbent_obj: coord
+                .incumbent
+                .as_ref()
+                .map(|i| i.point.objective.to_f64_lossy()),
+            best_dual_bound: coord
+                .best_dual_bound
+                .as_ref()
+                .map(number::Rational::to_f64_lossy),
+            nodes_processed: hooks.global_metrics.nodes_processed(),
+            dual_stall_epochs: 0,
         });
     coord.incumbent_kernel_pool.clear();
     if let Some(crushed) = coord
@@ -769,10 +1201,8 @@ pub(crate) fn apply_clean_frontier_restart(
     mip_policy: &policy::MipPolicy,
     global_metrics: &mut metrics::Metrics,
 ) -> Option<bool> {
-    let active_fixings = coord
-        .global_fixings
-        .active_slice(ctx.objective.active_level, None);
-    if active_fixings.is_empty() {
+    let active_fixings = coord.active_global_fixings_slice(ctx.objective.active_level);
+    if active_fixings.is_empty() && !has_learned_restart_state(coord) {
         return None;
     }
 
@@ -784,7 +1214,7 @@ pub(crate) fn apply_clean_frontier_restart(
         .map(|spec| kernel_trail::ColBox::from_spec(*spec))
         .collect();
     let mut deltas = Vec::with_capacity(active_fixings.len());
-    for fix in &active_fixings {
+    for fix in active_fixings.iter() {
         if let Some(cbox) = boxes.get_mut(fix.column.slot()) {
             match cbox.tighten(fix.side, fix.value) {
                 kernel_trail::TightenBoxOutcome::Tightened { next, .. } => {
@@ -796,22 +1226,27 @@ pub(crate) fn apply_clean_frontier_restart(
                 kernel_trail::TightenBoxOutcome::Unchanged => {}
             }
         }
-        deltas.push(trail::PendingBoundDelta::new(
-            fix.column,
-            fix.side,
-            fix.value,
-            trail::BoxOrigin::Exact,
-        ));
+        deltas.push(
+            trail::PendingBoundDelta::new(fix.column, fix.side, fix.value, trail::BoxOrigin::Exact)
+                .with_depth(0),
+        );
     }
 
     record_restart_bookkeeping(coord, global_metrics);
     coord.fixings_at_restart = active_fixings.len();
 
     let mut restarted_frontier = store::FrontierQueue::new(mip_policy.branch.node_selection);
-    restarted_frontier.set_incumbent_present(if coord.incumbent.is_some() {
-        policy::Switch::On
-    } else {
-        policy::Switch::Off
+    restarted_frontier.sync_selection_context(store::SelectionContext {
+        incumbent_obj: coord
+            .incumbent
+            .as_ref()
+            .map(|i| i.point.objective.to_f64_lossy()),
+        best_dual_bound: coord
+            .best_dual_bound
+            .as_ref()
+            .map(number::Rational::to_f64_lossy),
+        nodes_processed: global_metrics.nodes_processed(),
+        dual_stall_epochs: 0,
     });
     let mut r_node = store::StoredNode::root(coord.node_allocator.next_id(), coord.generation);
     r_node.bound.lower = coord.best_dual_bound.clone();
@@ -1260,7 +1695,7 @@ pub(crate) fn finalize_tree_search(
 mod tests {
     use std::sync::Arc;
 
-    use milp_core::{clock, domain, exec, problem, space};
+    use milp_core::{clock, domain, exec, problem, proof, space};
     use milp_exact::number;
 
     use crate::branch::{self, reduced_costs, state, store};
@@ -1545,6 +1980,7 @@ mod tests {
                 &mip,
                 0,
                 Some(&number::Rational::from(1_i64)),
+                None,
             ),
             super::RestartDecision::None
         );
@@ -1564,6 +2000,7 @@ mod tests {
                 &mip_high_prog,
                 0,
                 Some(&number::Rational::from(1_i64)),
+                None,
             ),
             super::RestartDecision::CleanFrontier
         );
@@ -1577,6 +2014,7 @@ mod tests {
                 &mip,
                 0,
                 Some(&number::Rational::from(0_i64)),
+                None,
             ),
             super::RestartDecision::RestartRoot
         );
@@ -1593,6 +2031,7 @@ mod tests {
                 &mip,
                 1,
                 Some(&number::Rational::from(1_i64)),
+                None,
             ),
             super::RestartDecision::None
         );
@@ -1648,13 +2087,13 @@ mod tests {
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::NodeLp, wu(11_999));
         assert_eq!(
-            super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None),
+            super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None, None),
             super::RestartDecision::None
         );
 
         m.record_phase(metrics::Phase::NodeLp, wu(1));
         assert_ne!(
-            super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None),
+            super::evaluate_restart(&coord, &ctx, &m, &mip, 0, None, None),
             super::RestartDecision::None
         );
     }
@@ -1728,5 +2167,1114 @@ mod tests {
             vipr.cert.mode = policy::CertifiedMode::Vipr;
             assert!(!super::should_restart_at_tree_entry(&at, &ctx, &vipr, 0));
         }
+    }
+
+    #[test]
+    fn clairvoyant_stall_ema_restart_triggers_on_divergence_and_escalates_cleanly() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..16).map(|_| b.add_binary().expect("x")).collect();
+        b.add_linear_domain(
+            vars.iter().map(|&v| (v, 1)).collect(),
+            domain::Range::AtLeast(4),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+        )
+        .expect("c0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+
+        // 16 cols -> cols_sqrt = 4, sqrt_scale = 150 -> base_min_work = 4 * 150 * 8 = 4_800 WU.
+        // Clairvoyant requires 2x = 9_600 WU at restarts_done = 0, and 4x = 19_200 WU at restarts_done = 1.
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+        frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+
+        // 1 mappable fixing (below high_fixings ratio), so clairvoyant stall triggers RestartRoot
+        // when mappable fixings exist, or CleanFrontier when learned state exists without fixings.
+        let mut fixings = reduced_costs::GlobalFixingTable::new();
+        let _ = fixings.merge_fixings(&[reduced_costs::GlobalFixing::new(
+            vars.first().copied().expect("var0"),
+            domain::Side::Upper,
+            0,
+            ctx.problems.problem.validity(),
+        )]);
+        let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+            mip_policy: mip,
+            frontier,
+            cut_pool: pool::CutPool::with_capacity(8),
+            fixings,
+            incumbent: Some(search::IncumbentRecord::for_test(
+                heur::PrimalCandidate {
+                    values: vec![number::Rational::from(1_i64); 16],
+                    objective: number::Rational::from(16_i64),
+                    source: heur::CandidateSource::Rounding,
+                    slot: policy::HeuristicSlot::GLOBAL,
+                },
+                vec![number::Rational::from(16_i64)],
+            )),
+            incumbent_kernel_pool: Vec::new(),
+            best_dual_bound: Some(number::Rational::from(4_i64)),
+            held_limits: Vec::new(),
+            root_primals: None,
+        });
+
+        let mut monitor =
+            super::RestartMonitor::new(0, coord.best_dual_bound.as_ref(), coord.incumbent.as_ref());
+        // Simulate an initial productive epoch followed by sustained dual/primal stall.
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::RootLp, wu(1_000));
+        m.record_phase(metrics::Phase::NodeLp, wu(1_000));
+        monitor.record_epoch(
+            wu(1_000),
+            Some(&number::Rational::from(6_i64)),
+            coord.incumbent.as_ref(),
+            super::EpochProgress {
+                dual: super::DualProgress::Improved,
+                primal: super::PrimalProgress::Unchanged,
+            },
+            wu(1_000),
+        );
+        m.record_phase(metrics::Phase::NodeLp, wu(10_000));
+        monitor.record_epoch(
+            wu(11_000),
+            Some(&number::Rational::from(6_i64)),
+            coord.incumbent.as_ref(),
+            super::EpochProgress {
+                dual: super::DualProgress::Unchanged,
+                primal: super::PrimalProgress::Unchanged,
+            },
+            wu(1_000),
+        );
+
+        // Feed tree_estimate with diverging remaining work (>> 4x root cost and >> 2x elapsed lp_work).
+        let mut est = crate::kernel::estimate::TreeEstimator::default();
+        est.begin_barrier(0, wu(1_000), Some(4.0));
+        let mut view = crate::kernel::estimate::FrontierView {
+            incumbent: Some(16.0),
+            ..Default::default()
+        };
+        view.insert(1, Some(4.0));
+        let _ = est.end_barrier(wu(2_000), &view);
+        let _ = est.end_barrier(wu(5_000), &view);
+        let prog = est.end_barrier(wu(100_000), &view);
+        m.record_tree_progress(prog);
+        assert!(prog.remaining_work_sub_ticks().unwrap_or(0) > wu(50_000));
+
+        assert_eq!(
+            super::evaluate_restart(
+                &coord,
+                &ctx,
+                &m,
+                &mip,
+                0,
+                Some(&number::Rational::from(4_i64)),
+                Some(&monitor),
+            ),
+            super::RestartDecision::RestartRoot
+        );
+
+        // Escalated DetClock threshold blocks immediate re-trigger at restarts_done = 1.
+        assert_eq!(
+            super::evaluate_restart(
+                &coord,
+                &ctx,
+                &m,
+                &mip,
+                1,
+                Some(&number::Rational::from(4_i64)),
+                Some(&monitor),
+            ),
+            super::RestartDecision::None
+        );
+
+        // Guarded cleanly when RestartRule::Off or CertifiedMode::Vipr.
+        let mut off = mip;
+        off.execution.restart_rule = policy::RestartRule::Off;
+        assert_eq!(
+            super::evaluate_restart(
+                &coord,
+                &ctx,
+                &m,
+                &off,
+                0,
+                Some(&number::Rational::from(4_i64)),
+                Some(&monitor),
+            ),
+            super::RestartDecision::None
+        );
+        let mut vipr = mip;
+        vipr.cert.mode = policy::CertifiedMode::Vipr;
+        assert_eq!(
+            super::evaluate_restart(
+                &coord,
+                &ctx,
+                &m,
+                &vipr,
+                0,
+                Some(&number::Rational::from(4_i64)),
+                Some(&monitor),
+            ),
+            super::RestartDecision::None
+        );
+
+        // With zero global fixings and matured pseudocosts, clairvoyant stall triggers CleanFrontier.
+        coord.global_fixings = reduced_costs::GlobalFixingTable::new();
+        coord.pseudocost_rev = 2;
+        assert_eq!(
+            super::evaluate_restart(
+                &coord,
+                &ctx,
+                &m,
+                &mip,
+                0,
+                Some(&number::Rational::from(4_i64)),
+                Some(&monitor),
+            ),
+            super::RestartDecision::CleanFrontier
+        );
+
+        // CleanFrontier deltas must carry depth 0 so global fixings are not treated as depth-1 branches.
+        let mut fixed_again = reduced_costs::GlobalFixingTable::new();
+        let _ = fixed_again.merge_fixings(&[reduced_costs::GlobalFixing::new(
+            vars.first().copied().expect("var0"),
+            domain::Side::Upper,
+            0,
+            ctx.problems.problem.validity(),
+        )]);
+        coord.global_fixings = fixed_again;
+        assert_eq!(
+            super::apply_clean_frontier_restart(&mut coord, &ctx, None, &mip, &mut m),
+            Some(true)
+        );
+        let cleaned_root = coord.frontier.pop_next().expect("cleaned root");
+        assert!(
+            cleaned_root
+                .payload
+                .deltas
+                .iter()
+                .all(|d| d.depth == Some(0)),
+            "clean-frontier global fixings must carry depth 0"
+        );
+    }
+
+    #[test]
+    fn extreme_bounds_never_poison_restart_monitor_velocity_ema() {
+        use num_bigint::BigInt;
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mag = BigInt::from(10_u32).pow(308);
+        let big_neg =
+            number::Rational::from_bigint_parts(-mag.clone(), BigInt::from(1)).expect("-1e308");
+        let big_pos = number::Rational::from_bigint_parts(mag, BigInt::from(1)).expect("1e308");
+        let inc_pos = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: big_pos.clone(),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            vec![big_pos.clone()],
+        );
+        let inc_neg = search::IncumbentRecord::for_test(
+            heur::PrimalCandidate {
+                values: Vec::new(),
+                objective: big_neg.clone(),
+                source: heur::CandidateSource::Rounding,
+                slot: policy::HeuristicSlot::GLOBAL,
+            },
+            vec![big_neg.clone()],
+        );
+
+        let mut monitor = super::RestartMonitor::new(0, Some(&big_neg), Some(&inc_pos));
+        monitor.record_epoch(
+            wu(1_000),
+            Some(&big_pos),
+            Some(&inc_pos),
+            super::EpochProgress {
+                dual: super::DualProgress::Improved,
+                primal: super::PrimalProgress::Unchanged,
+            },
+            wu(1_000),
+        );
+        monitor.record_epoch(
+            wu(2_000),
+            Some(&big_neg),
+            Some(&inc_neg),
+            super::EpochProgress {
+                dual: super::DualProgress::Unchanged,
+                primal: super::PrimalProgress::Improved,
+            },
+            wu(1_000),
+        );
+        assert!(monitor.dual_velocity_ema.is_finite());
+        assert!(monitor.primal_velocity_ema.is_finite());
+        assert!(monitor.peak_velocity_ema.is_finite());
+    }
+
+    #[test]
+    fn clairvoyant_stall_scaling_ladder_and_end_to_end_solve() {
+        use milp_core::{check, exec};
+
+        use crate::search::SolveDriver as _;
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mip = policy::MipPolicy::default();
+
+        // 1. Escalating DetClock threshold across column counts [16, 64, 256] and restarts_done 0..=5.
+        for cols_n in [16_usize, 64, 256] {
+            let mut b = problem::builder::Builder::new();
+            let vars: Vec<_> = (0..cols_n).map(|_| b.add_binary().expect("x")).collect();
+            b.add_linear_domain(
+                vars.iter().map(|&v| (v, 1)).collect(),
+                domain::Range::AtLeast(4),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("c0");
+            b.add_level(
+                problem::objective::Sense::Minimize,
+                vars.iter().map(|&v| (v, 1)),
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let prob = Arc::new(b.build().expect("prob"));
+            let bundle = state::ProblemBundle::unreduced(prob).expect("bundle");
+            let ctx = state::LevelContext::new(bundle, 0, None);
+
+            let cols_sqrt = super::integer_sqrt(cols_n as u64).max(1);
+            let sqrt_scale = u64::from(mip.search.epoch.restart_sqrt_scale_per_mille.get());
+            let base_wu = cols_sqrt.saturating_mul(sqrt_scale).saturating_mul(8);
+
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+            let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(8),
+                fixings: reduced_costs::GlobalFixingTable::new(),
+                incumbent: Some(search::IncumbentRecord::for_test(
+                    heur::PrimalCandidate {
+                        values: vec![number::Rational::from(1_i64); cols_n],
+                        objective: number::Rational::from(i128::try_from(cols_n).expect("cols")),
+                        source: heur::CandidateSource::Rounding,
+                        slot: policy::HeuristicSlot::GLOBAL,
+                    },
+                    vec![number::Rational::from(
+                        i128::try_from(cols_n).expect("cols"),
+                    )],
+                )),
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::from(4_i64)),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            coord.pseudocost_rev = 2;
+
+            for restarts_done in 0..=5_u32 {
+                let threshold_wu = base_wu.saturating_mul(2_u64 << restarts_done.min(4));
+                let below_wu = threshold_wu.saturating_sub(1);
+
+                let mut est = crate::kernel::estimate::TreeEstimator::default();
+                est.begin_barrier(0, wu(1), Some(4.0));
+                let mut view = crate::kernel::estimate::FrontierView {
+                    incumbent: Some(cols_n as f64),
+                    ..Default::default()
+                };
+                view.insert(1, Some(4.0));
+                let _ = est.end_barrier(wu(10), &view);
+                let _ = est.end_barrier(wu(100), &view);
+                let prog = est.end_barrier(wu(threshold_wu.saturating_mul(16)), &view);
+
+                let mut mon_below = super::RestartMonitor::new(
+                    0,
+                    coord.best_dual_bound.as_ref(),
+                    coord.incumbent.as_ref(),
+                );
+                mon_below.record_epoch(
+                    wu(below_wu),
+                    coord.best_dual_bound.as_ref(),
+                    coord.incumbent.as_ref(),
+                    super::EpochProgress {
+                        dual: super::DualProgress::Unchanged,
+                        primal: super::PrimalProgress::Unchanged,
+                    },
+                    wu(1_000),
+                );
+                let mut m_below = metrics::Metrics::new();
+                m_below.record_phase(metrics::Phase::NodeLp, wu(below_wu));
+                m_below.record_tree_progress(prog);
+                assert_eq!(
+                    super::evaluate_restart(
+                        &coord,
+                        &ctx,
+                        &m_below,
+                        &mip,
+                        restarts_done,
+                        Some(&number::Rational::from(4_i64)),
+                        Some(&mon_below),
+                    ),
+                    super::RestartDecision::None,
+                    "cols={cols_n} restarts_done={restarts_done}: below threshold must not fire"
+                );
+
+                let mut mon_at = super::RestartMonitor::new(
+                    0,
+                    coord.best_dual_bound.as_ref(),
+                    coord.incumbent.as_ref(),
+                );
+                mon_at.record_epoch(
+                    wu(threshold_wu),
+                    coord.best_dual_bound.as_ref(),
+                    coord.incumbent.as_ref(),
+                    super::EpochProgress {
+                        dual: super::DualProgress::Unchanged,
+                        primal: super::PrimalProgress::Unchanged,
+                    },
+                    wu(1_000),
+                );
+                let mut m_at = metrics::Metrics::new();
+                m_at.record_phase(metrics::Phase::NodeLp, wu(threshold_wu));
+                m_at.record_tree_progress(prog);
+                assert_eq!(
+                    super::evaluate_restart(
+                        &coord,
+                        &ctx,
+                        &m_at,
+                        &mip,
+                        restarts_done,
+                        Some(&number::Rational::from(4_i64)),
+                        Some(&mon_at),
+                    ),
+                    super::RestartDecision::CleanFrontier,
+                    "cols={cols_n} restarts_done={restarts_done}: at escalated threshold must fire"
+                );
+            }
+        }
+
+        // 2. End-to-end KernelSearchDriver solve triggering a mid-tree clairvoyant stall restart
+        //    (without tree-entry fixings) and solving to exact optimality.
+        let mut b = problem::builder::Builder::new();
+        let mut cycles = Vec::with_capacity(8);
+        let mut all_vars = Vec::with_capacity(40);
+        for _ in 0..8 {
+            let cyc: Vec<_> = (0..5).map(|_| b.add_binary().expect("c")).collect();
+            all_vars.extend_from_slice(&cyc);
+            cycles.push(cyc);
+        }
+        let mut tag_id = 0_u32;
+        let mut next_tag = || {
+            let t = problem::constraint::Tag::new(tag_id);
+            tag_id = tag_id.saturating_add(1);
+            problem::constraint::Origin::Model(t)
+        };
+        for cyc in &cycles {
+            for i in 0..cyc.len() {
+                let u = cyc.get(i).copied().expect("u");
+                let v = cyc.get((i + 1) % cyc.len()).copied().expect("v");
+                b.add_linear_domain(vec![(u, 1), (v, 1)], domain::Range::AtLeast(1), next_tag())
+                    .expect("edge");
+            }
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            all_vars.iter().map(|&v| (v, 1_i64)).collect::<Vec<_>>(),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+
+        let mut pol = policy::MipPolicy::default();
+        pol.presolve.enabled = policy::Switch::Off;
+        pol.cuts.enabled = policy::Switch::Off;
+        pol.heur.enabled = policy::Switch::Off;
+        pol.symmetry.enabled = policy::Switch::Off;
+        pol.search.epoch.epoch_work_budget = policy::DetBudget::from_ticks(1);
+        pol.search.epoch.restart_sqrt_scale_per_mille = policy::PerMille::const_clamped(1);
+
+        let mut drv = search::KernelSearchDriver;
+        let mut obs = search::NullObserver;
+        let out = drv
+            .solve(
+                search::SearchRequest::new(&prob, &pol, exec::Execution::Inline),
+                &mut obs,
+            )
+            .expect("solve");
+        assert_eq!(out.status, search::SolveStatus::Optimal);
+        assert!(
+            out.metrics.restarts() >= 1,
+            "expected mid-tree clairvoyant stall restart, got {}",
+            out.metrics.restarts()
+        );
+        let inc = out.incumbent.as_ref().expect("optimal incumbent");
+        assert_eq!(inc.point.objective, number::Rational::from(24_i64));
+        assert!(check::check_problem(&prob, &inc.point.values, check::CheckMode::Integral).is_ok());
+    }
+
+    #[test]
+    fn restart_preserves_symmetry_and_l_vs_2l_prefix_determinism_on_symmetric_mip() {
+        use milp_core::{check, exec};
+
+        use crate::search::SolveDriver as _;
+
+        // Symmetric 3xC_5 triangle-free vertex cover core (LP = 7.5, IP = 9) + 6 high-cost
+        // variables (`f_0..f_5`, cost 10) in `sum f_j + sum sym >= 8` (LP = 8 < IP = 9, gap = 1)
+        // fixed via reduced-cost fixing on tree entry so `should_restart_at_tree_entry` fires
+        // while the 3xC_5 symmetric core remains active through presolve.
+        let mut b = problem::builder::Builder::new();
+        let mut cycles = Vec::with_capacity(3);
+        let mut sym_cols = Vec::with_capacity(15);
+        for _ in 0..3 {
+            let cyc: Vec<_> = (0..5).map(|_| b.add_binary().expect("c")).collect();
+            sym_cols.extend_from_slice(&cyc);
+            cycles.push(cyc);
+        }
+        let fixed_cols: Vec<_> = (0..7).map(|_| b.add_binary().expect("f")).collect();
+        let mut tag_id = 0_u32;
+        let mut next_tag = || {
+            let t = problem::constraint::Tag::new(tag_id);
+            tag_id = tag_id.saturating_add(1);
+            problem::constraint::Origin::Model(t)
+        };
+        for cyc in &cycles {
+            for i in 0..cyc.len() {
+                let u = cyc.get(i).copied().expect("u");
+                let v = cyc.get((i + 1) % cyc.len()).copied().expect("v");
+                b.add_linear_domain(vec![(u, 1), (v, 1)], domain::Range::AtLeast(1), next_tag())
+                    .expect("edge");
+            }
+        }
+        // Non-redundant global covering constraint raising root LP from 7.5 to 8 (< IP = 9).
+        let mut all_terms: Vec<_> = sym_cols.iter().map(|&c| (c, 1_i64)).collect();
+        for &fc in &fixed_cols {
+            all_terms.push((fc, 1));
+        }
+        b.add_linear_domain(all_terms, domain::Range::AtLeast(8), next_tag())
+            .expect("global_cover");
+        let mut obj_terms: Vec<_> = sym_cols.iter().map(|&c| (c, 1_i64)).collect();
+        for &fc in &fixed_cols {
+            obj_terms.push((fc, 10));
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            obj_terms,
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+
+        // 1. Direct apply_root_restart under SymmetryTrigger::Root preserves `ctx.symmetry` and syncs workers.
+        for trigger in [
+            policy::SymmetryTrigger::Root,
+            policy::SymmetryTrigger::FirstBranch,
+        ] {
+            let mut mip = policy::MipPolicy::default();
+            mip.symmetry.enabled = policy::Switch::On;
+            mip.symmetry.trigger = trigger;
+
+            let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+            let mut ctx_val = state::LevelContext::new(bundle, 0, None);
+            let mut sym_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+            let det = super::coordinator::run_bounded_symmetry(
+                &ctx_val.problems.problem,
+                &mip,
+                None,
+                None,
+                &mut sym_clk,
+            )
+            .expect("sym detect");
+            assert!(!det.propagator.is_empty(), "pre-restart must have symmetry");
+            ctx_val.symmetry = Some(Arc::new(det.propagator));
+            let mut ctx = Arc::new(ctx_val);
+
+            let mut fixings = reduced_costs::GlobalFixingTable::new();
+            for &fc in &fixed_cols {
+                let _ = fixings.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                    fc,
+                    domain::Side::Upper,
+                    0,
+                    ctx.problems.problem.validity(),
+                )]);
+            }
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+            let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(8),
+                fixings,
+                incumbent: None,
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::from(50_i64)),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            assert!(super::should_restart_at_tree_entry(&coord, &ctx, &mip, 0));
+
+            let lowered = Arc::new(
+                crate::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model)
+                    .expect("lowered"),
+            );
+            let mut runner = barrier::BarrierRunner::new_with_lowered(
+                exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("workers")),
+                exec::SolveId::new(1),
+                &ctx,
+                lowered,
+                None,
+                &mip,
+                0,
+            )
+            .expect("runner");
+
+            let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+            let mut global_metrics = metrics::Metrics::new();
+            let mut heur_ledger = heur::HeuristicLedger::new();
+            let mut observer = search::NullObserver;
+            let outcome = super::apply_root_restart(
+                &mut coord,
+                &mut ctx,
+                &mut runner,
+                &mip,
+                None,
+                super::RootRestartHooks {
+                    global_clock: &mut global_clock,
+                    global_metrics: &mut global_metrics,
+                    heur_ledger: &mut heur_ledger,
+                    observer: &mut observer,
+                },
+                root::RootCutSchedule::RunInStage3,
+            )
+            .expect("apply_root_restart");
+            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+            assert!(
+                ctx.symmetry.as_ref().is_some_and(|s| !s.is_empty()),
+                "symmetry must remain active after restart for {trigger:?}"
+            );
+        }
+
+        // 1b. Verify worker slots on a 2-worker BarrierRunner actually receive synced sym_prop
+        //     after apply_root_restart by dispatching symmetry-dominated orbitope nodes.
+        {
+            use crate::search::epoch;
+
+            let mut ob = problem::builder::Builder::new();
+            let mut mat = [[problem::column::Id::new(0); 3]; 3];
+            for row in &mut mat {
+                for cell in row {
+                    *cell = ob.add_binary().expect("x");
+                }
+            }
+            let orb_fixed: Vec<_> = (0..5).map(|_| ob.add_binary().expect("f")).collect();
+            let mut otag = 0_u32;
+            let mut next_otag = || {
+                let t = problem::constraint::Tag::new(otag);
+                otag = otag.saturating_add(1);
+                problem::constraint::Origin::Model(t)
+            };
+            for row in &mat {
+                ob.add_linear_domain(
+                    row.iter().map(|&c| (c, 1)).collect(),
+                    domain::Range::AtMost(1),
+                    next_otag(),
+                )
+                .expect("row");
+            }
+            for c_idx in 0..3 {
+                ob.add_linear_domain(
+                    mat.iter()
+                        .filter_map(|r| r.get(c_idx).copied())
+                        .map(|c| (c, 1))
+                        .collect(),
+                    domain::Range::AtMost(1),
+                    next_otag(),
+                )
+                .expect("col");
+            }
+            let mut orb_obj: Vec<_> = mat
+                .iter()
+                .flat_map(|r| r.iter().copied())
+                .map(|c| (c, 1_i64))
+                .collect();
+            for &fc in &orb_fixed {
+                orb_obj.push((fc, 10));
+            }
+            ob.add_level(
+                problem::objective::Sense::Minimize,
+                orb_obj,
+                0_i64,
+                problem::objective::HoldRule::Exact,
+            )
+            .expect("obj");
+            let orb_prob = Arc::new(ob.build().expect("orb_prob"));
+
+            let mut mip = policy::MipPolicy::default();
+            mip.presolve.enabled = policy::Switch::Off;
+            mip.symmetry.enabled = policy::Switch::On;
+            mip.symmetry.trigger = policy::SymmetryTrigger::Root;
+            mip.symmetry.orbital_gate = policy::SymmetryGate::Always;
+            let bundle = state::ProblemBundle::unreduced(orb_prob).expect("bundle");
+            let mut ctx_val = state::LevelContext::new(bundle, 0, None);
+            let mut sym_clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+            let det = super::coordinator::run_bounded_symmetry(
+                &ctx_val.problems.problem,
+                &mip,
+                None,
+                None,
+                &mut sym_clk,
+            )
+            .expect("orb sym");
+            assert!(!det.propagator.orbitopes.is_empty());
+            ctx_val.symmetry = Some(Arc::new(det.propagator));
+            let mut ctx = Arc::new(ctx_val);
+
+            let mut fixings = reduced_costs::GlobalFixingTable::new();
+            for &fc in &orb_fixed {
+                let _ = fixings.merge_fixings(&[reduced_costs::GlobalFixing::new(
+                    fc,
+                    domain::Side::Upper,
+                    0,
+                    ctx.problems.problem.validity(),
+                )]);
+            }
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+            let mut coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(8),
+                fixings,
+                incumbent: None,
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::zero()),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            let lowered = Arc::new(
+                crate::lp_bridge::direct::lower_kernel_model(&ctx.problems.kernel_model)
+                    .expect("lowered"),
+            );
+            let mut runner = barrier::BarrierRunner::new_with_lowered(
+                exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("workers")),
+                exec::SolveId::new(1),
+                &ctx,
+                lowered,
+                None,
+                &mip,
+                0,
+            )
+            .expect("runner");
+            let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
+            let mut global_metrics = metrics::Metrics::new();
+            let mut heur_ledger = heur::HeuristicLedger::new();
+            let mut observer = search::NullObserver;
+            let outcome = super::apply_root_restart(
+                &mut coord,
+                &mut ctx,
+                &mut runner,
+                &mip,
+                None,
+                super::RootRestartHooks {
+                    global_clock: &mut global_clock,
+                    global_metrics: &mut global_metrics,
+                    heur_ledger: &mut heur_ledger,
+                    observer: &mut observer,
+                },
+                root::RootCutSchedule::RunInStage3,
+            )
+            .expect("orb restart");
+            assert!(matches!(outcome, super::RootRestartOutcome::Restarted(_)));
+
+            // Build two symmetry-dominated nodes (forcing x_{0,1} = 1 with x_{0,0} = 0 violates
+            // orbitope lex order). Both worker slots must fathom by symmetry with 0 LP solves.
+            let x00 = mat.first().and_then(|r| r.first()).copied().expect("x00");
+            let x01 = mat.first().and_then(|r| r.get(1)).copied().expect("x01");
+            coord.frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            for seq in 10_u64..12_u64 {
+                let nid = space::node::NodeId::new(1, seq);
+                let mut node = store::StoredNode::root(nid, 1);
+                node.tree.depth = 2;
+                node.payload.deltas = vec![
+                    crate::branch::trail::PendingBoundDelta::new(
+                        x00,
+                        domain::Side::Upper,
+                        0,
+                        crate::branch::trail::BoxOrigin::Exact,
+                    )
+                    .with_depth(1),
+                    crate::branch::trail::PendingBoundDelta::new(
+                        x01,
+                        domain::Side::Lower,
+                        1,
+                        crate::branch::trail::BoxOrigin::Exact,
+                    )
+                    .with_depth(2),
+                ];
+                coord.frontier.push(node);
+            }
+            let mut paused = Vec::new();
+            let ledger = heur::HeuristicLedger::new();
+            let plan = epoch::plan_epoch(epoch::EpochPlanInput {
+                epoch_index: 1,
+                num_workers: runner.num_workers(),
+                frontier: &mut coord.frontier,
+                paused_tasks: &mut paused,
+                best_incumbent: None,
+                best_dual_bound: coord.best_dual_bound.as_ref(),
+                search_metrics: &global_metrics,
+                heur_ledger: &ledger,
+                root_sub_mip_sub_ticks: 0,
+                has_fresh_tree_frac_snapshot: false,
+                mip_policy: &mip,
+                rule_costs: epoch::TreeRuleCosts::default(),
+            });
+            assert_eq!(plan.assignments.len(), 2);
+            let view = runner
+                .build_epoch_view(barrier::EpochViewInput {
+                    coord: &coord,
+                    ctx: &ctx,
+                    mip_policy: &mip,
+                    metrics: &global_metrics,
+                    heur_ledger: &ledger,
+                    global_clock: &global_clock,
+                    #[cfg(feature = "vipr")]
+                    plan: &plan,
+                    #[cfg(feature = "vipr")]
+                    vipr_rec: None,
+                })
+                .expect("view");
+            let results = runner.run_epoch(&plan, &view, None).expect("run_epoch");
+            assert_eq!(results.len(), 2);
+            for res in results {
+                assert_eq!(
+                    res.epoch_delta.metrics.lp_solves, 0,
+                    "worker {:?} must prune symmetry-dominated node without solving LP",
+                    res.worker_id
+                );
+            }
+        }
+
+        // 2. Full search with forced fixing-triggered restart across Inline & Dedicated(2)
+        //    and Root & FirstBranch triggers verifies optimality, feasibility, and L vs 2*L prefix determinism.
+        #[derive(Default)]
+        struct CollectObserver {
+            events: Vec<search::SearchEvent>,
+        }
+        impl search::SearchObserver for CollectObserver {
+            fn on_event(&mut self, event: &search::SearchEvent) {
+                self.events.push(event.clone());
+            }
+        }
+
+        for trigger in [
+            policy::SymmetryTrigger::Root,
+            policy::SymmetryTrigger::FirstBranch,
+        ] {
+            for execution in [
+                exec::Execution::Inline,
+                exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("workers")),
+            ] {
+                let mut pol = policy::MipPolicy::default();
+                pol.presolve.enabled = policy::Switch::Off;
+                pol.cuts.enabled = policy::Switch::Off;
+                pol.heur.submip.enabled = policy::Switch::Off;
+                pol.symmetry.enabled = policy::Switch::On;
+                pol.symmetry.trigger = trigger;
+                pol.search.par_root.restart_fixing_ratio_per_mille =
+                    policy::PerMille::const_clamped(100);
+                pol.search.epoch.restart_progress_per_mille = policy::PerMille::const_clamped(100);
+
+                let mut drv = search::KernelSearchDriver;
+                let mut obs_full = CollectObserver::default();
+                let req_full = search::SearchRequest::new(&prob, &pol, execution.clone());
+                let out_full = drv.solve(req_full, &mut obs_full).expect("full solve");
+                assert_eq!(out_full.status, search::SolveStatus::Optimal);
+                assert!(
+                    out_full.metrics.restarts() >= 1,
+                    "expected at least one restart during full solve ({trigger:?}), got {}",
+                    out_full.metrics.restarts()
+                );
+                let inc = out_full.incumbent.as_ref().expect("optimal incumbent");
+                assert_eq!(inc.point.objective, number::Rational::from(9_i64));
+                assert!(
+                    check::check_problem(&prob, &inc.point.values, check::CheckMode::Integral)
+                        .is_ok()
+                );
+
+                // Check L vs 2*L prefix determinism across budgets spanning the restart boundary.
+                let total_work = out_full
+                    .levels
+                    .first()
+                    .map_or(1_000_000, |l| l.work_spent_sub_ticks);
+                let l_cap = (total_work / 2).max(1_024);
+                let mut pol_l = pol;
+                pol_l.execution.work_limit = Some(policy::DetBudget::from_sub_ticks(l_cap));
+                let mut pol_2l = pol;
+                pol_2l.execution.work_limit =
+                    Some(policy::DetBudget::from_sub_ticks(l_cap.saturating_mul(2)));
+
+                let mut obs_l = CollectObserver::default();
+                let _ = drv
+                    .solve(
+                        search::SearchRequest::new(&prob, &pol_l, execution.clone()),
+                        &mut obs_l,
+                    )
+                    .expect("solve L");
+                let mut obs_2l = CollectObserver::default();
+                let out_2l = drv
+                    .solve(
+                        search::SearchRequest::new(&prob, &pol_2l, execution),
+                        &mut obs_2l,
+                    )
+                    .expect("solve 2L");
+
+                let common = obs_l.events.len().saturating_sub(1);
+                assert_eq!(
+                    obs_l.events.get(..common),
+                    obs_2l.events.get(..common),
+                    "L vs 2*L event stream must match on common prefix ({trigger:?})"
+                );
+                assert_eq!(out_2l.status, search::SolveStatus::Optimal);
+            }
+        }
+    }
+
+    #[test]
+    fn suspended_restart_root_preserves_pre_restart_symmetry_across_resume() {
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<_> = (0..5).map(|_| b.add_binary().expect("x")).collect();
+        let mut tag = 0_u32;
+        let mut next_tag = || {
+            let t = problem::constraint::Tag::new(tag);
+            tag = tag.saturating_add(1);
+            problem::constraint::Origin::Model(t)
+        };
+        for i in 0..5 {
+            let u = x.get(i).copied().expect("u");
+            let v = x.get((i + 1) % 5).copied().expect("v");
+            b.add_linear_domain(vec![(u, 1), (v, 1)], domain::Range::AtLeast(1), next_tag())
+                .expect("edge");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            x.iter().map(|&c| (c, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+
+        let mut mip = policy::MipPolicy::default();
+        mip.presolve.enabled = policy::Switch::Off;
+        mip.search.par_root.enabled = policy::Switch::Off;
+        mip.symmetry.enabled = policy::Switch::On;
+        mip.symmetry.trigger = policy::SymmetryTrigger::FirstBranch;
+
+        // 1. Verify PreRestartSymmetry::Absent vs Present under SymmetryTrigger::FirstBranch.
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let mut clk = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut met = metrics::Metrics::new();
+
+        let mut ctx_absent = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
+        let st_absent = super::detect_restarted_symmetry_if_due(
+            &mut ctx_absent,
+            &mip,
+            None,
+            &mut clk,
+            &mut met,
+            super::PreRestartSymmetry::Absent,
+        )
+        .expect("absent detect");
+        assert_eq!(st_absent, super::SymmetryDetectionStatus::Pending);
+        assert!(ctx_absent.symmetry.is_none());
+
+        let mut ctx_present = Arc::new(state::LevelContext::new(bundle.clone(), 0, None));
+        let st_present = super::detect_restarted_symmetry_if_due(
+            &mut ctx_present,
+            &mip,
+            None,
+            &mut clk,
+            &mut met,
+            super::PreRestartSymmetry::Present,
+        )
+        .expect("present detect");
+        assert_eq!(st_present, super::SymmetryDetectionStatus::Checked);
+        assert!(ctx_present.symmetry.is_some());
+
+        // 2. Suspend root stage mid-restart and resume through RestartRootResume::Suspended
+        //    under both PreRestartSymmetry::Present and PreRestartSymmetry::Absent.
+        let mut ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let make_suspended_stage = |ctx_ref: &Arc<state::LevelContext>| {
+            let mut cut_pool = pool::CutPool::with_capacity(64);
+            let mut fixings = reduced_costs::GlobalFixingTable::new();
+            let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
+            let mut gmet = metrics::Metrics::new();
+            let mut hledger = heur::HeuristicLedger::new();
+            let mut obs = search::NullObserver;
+            let out = root::run_root_stage(
+                root::RootStageRequest {
+                    ctx: ctx_ref,
+                    mip_policy: &mip,
+                    execution: &exec::Execution::Inline,
+                    carried_incumbent: None,
+                    exact_held: &[],
+                    held_levels: proof::HeldLevels::AllEarlier,
+                    warm_basis: None,
+                    cancel: None,
+                    resume: None,
+                    prior_root_lp_sub_ticks: 0,
+                    prior_lp_cost: crate::kernel::lp_cost::LpCostRecord::default(),
+                    cut_schedule: root::RootCutSchedule::DeferToNextSlice,
+                    pre_lp_cap: mip.search.budgets.root_stage_cap,
+                },
+                root::RootStageTargets {
+                    cut_pool: &mut cut_pool,
+                    fixings: &mut fixings,
+                    global_clock: &mut gclk,
+                    global_metrics: &mut gmet,
+                    heur_ledger: &mut hledger,
+                    observer: &mut obs,
+                },
+            )
+            .expect("defer root stage");
+            let root_lp = gmet.phase_sub_ticks(metrics::Phase::RootLp);
+            match out {
+                root::RootStageOutcome::Stopped {
+                    suspended: Some(stage),
+                    ..
+                } => (stage, root_lp),
+                _ => panic!("expected Stopped with SuspendedRootStage"),
+            }
+        };
+
+        let init_coord_runner = |ctx_ref: &Arc<state::LevelContext>| {
+            let mut frontier = store::FrontierQueue::new(mip.branch.node_selection);
+            frontier.push(store::StoredNode::root(space::node::NodeId::new(0, 1), 0));
+            let coord = commit::CoordinatorState::new(commit::CoordinatorInit {
+                mip_policy: mip,
+                frontier,
+                cut_pool: pool::CutPool::with_capacity(64),
+                fixings: reduced_costs::GlobalFixingTable::new(),
+                incumbent: None,
+                incumbent_kernel_pool: Vec::new(),
+                best_dual_bound: Some(number::Rational::zero()),
+                held_limits: Vec::new(),
+                root_primals: None,
+            });
+            let lowered = Arc::new(
+                crate::lp_bridge::direct::lower_kernel_model(&ctx_ref.problems.kernel_model)
+                    .expect("lowered"),
+            );
+            let runner = barrier::BarrierRunner::new_with_lowered(
+                exec::Execution::Inline,
+                exec::SolveId::new(1),
+                ctx_ref,
+                lowered,
+                None,
+                &mip,
+                0,
+            )
+            .expect("runner");
+            (coord, runner)
+        };
+
+        // Case A: Suspended with Pending + PreRestartSymmetry::Present restores symmetry on resume.
+        let (stage_a, lp_a) = make_suspended_stage(&ctx);
+        let (mut coord_a, mut runner_a) = init_coord_runner(&ctx);
+        let mut gclk_a = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut gmet_a = metrics::Metrics::new();
+        let mut hledger_a = heur::HeuristicLedger::new();
+        let mut obs_a = search::NullObserver;
+        let resumed_present = super::run_restarted_root(
+            &mut coord_a,
+            &mut ctx,
+            &mut runner_a,
+            &mip,
+            None,
+            super::RootRestartHooks {
+                global_clock: &mut gclk_a,
+                global_metrics: &mut gmet_a,
+                heur_ledger: &mut hledger_a,
+                observer: &mut obs_a,
+            },
+            super::RestartRootResume::Suspended {
+                pending: super::SuspendedRestartRoot {
+                    stage: stage_a,
+                    root_lp_sub_ticks: lp_a,
+                    symmetry_status: super::SymmetryDetectionStatus::Pending,
+                    pre_restart_symmetry: super::PreRestartSymmetry::Present,
+                },
+                cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
+            },
+        )
+        .expect("resume present");
+        match resumed_present {
+            super::RootRestartOutcome::Restarted(restarted) => {
+                assert_eq!(
+                    restarted.symmetry_status,
+                    super::SymmetryDetectionStatus::Checked
+                );
+            }
+            _ => panic!("expected Restarted on resumed root"),
+        }
+        assert!(
+            ctx.symmetry.is_some(),
+            "resuming SuspendedRestartRoot with PreRestartSymmetry::Present must restore symmetry"
+        );
+
+        // Case B: Suspended with Pending + PreRestartSymmetry::Absent defers to FirstBranch.
+        Arc::make_mut(&mut ctx).symmetry = None;
+        let (stage_b, lp_b) = make_suspended_stage(&ctx);
+        let (mut coord_b, mut runner_b) = init_coord_runner(&ctx);
+        let mut gclk_b = clock::GlobalClock::new(mip.execution.family_weights());
+        let mut gmet_b = metrics::Metrics::new();
+        let mut hledger_b = heur::HeuristicLedger::new();
+        let mut obs_b = search::NullObserver;
+        let resumed_absent = super::run_restarted_root(
+            &mut coord_b,
+            &mut ctx,
+            &mut runner_b,
+            &mip,
+            None,
+            super::RootRestartHooks {
+                global_clock: &mut gclk_b,
+                global_metrics: &mut gmet_b,
+                heur_ledger: &mut hledger_b,
+                observer: &mut obs_b,
+            },
+            super::RestartRootResume::Suspended {
+                pending: super::SuspendedRestartRoot {
+                    stage: stage_b,
+                    root_lp_sub_ticks: lp_b,
+                    symmetry_status: super::SymmetryDetectionStatus::Pending,
+                    pre_restart_symmetry: super::PreRestartSymmetry::Absent,
+                },
+                cut_schedule: root::RootCutSchedule::RunInStage3Resumable,
+            },
+        )
+        .expect("resume absent");
+        match resumed_absent {
+            super::RootRestartOutcome::Restarted(restarted) => {
+                assert_eq!(
+                    restarted.symmetry_status,
+                    super::SymmetryDetectionStatus::Pending
+                );
+            }
+            _ => panic!("expected Restarted on resumed root"),
+        }
+        assert!(
+            ctx.symmetry.is_none(),
+            "PreRestartSymmetry::Absent under FirstBranch keeps symmetry deferred until FirstBranch"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use milp_core::{clock, exec, problem, proof, space};
 use milp_exact::number;
 
-use crate::branch::{self, pseudocost, reduced_costs, state};
+use crate::branch::{self, pseudocost, reduced_costs, state, store};
 use crate::cert;
 use crate::cuts::pool;
 use crate::heur;
@@ -70,6 +70,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) initial_root_dual: Option<number::Rational>,
     pub(crate) symmetry_first_branch_done: bool,
     pub(crate) symmetry_next_periodic_nodes: u64,
+    pub(crate) restart_monitor: restart::RestartMonitor,
     pub(crate) prior_metrics: metrics::Metrics,
     pub(crate) prior_heur: heur::HeuristicLedger,
     pub(crate) root_sub_mip_sub_ticks: u64,
@@ -1219,6 +1220,13 @@ pub(crate) fn solve_single_level_with_control(
     let root_sub_mip_sub_ticks = prior_metrics
         .phase_sub_ticks(metrics::Phase::SubMip)
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::SubMip));
+    let restart_monitor = restart::RestartMonitor::new(
+        prior_metrics
+            .phase_sub_ticks(metrics::Phase::NodeLp)
+            .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp)),
+        coord.best_dual_bound.as_ref(),
+        coord.incumbent.as_ref(),
+    );
     let mut tree_state = ResumableTreeState {
         ctx_arc,
         coord,
@@ -1232,6 +1240,7 @@ pub(crate) fn solve_single_level_with_control(
         initial_root_dual,
         symmetry_first_branch_done: false,
         symmetry_next_periodic_nodes: 0,
+        restart_monitor,
         prior_metrics,
         prior_heur,
         root_sub_mip_sub_ticks,
@@ -1352,12 +1361,15 @@ fn run_root_restart(
         )?,
         Some(pending) => restart::run_restarted_root(
             &mut tree.coord,
-            &tree.ctx_arc,
+            &mut tree.ctx_arc,
             &mut tree.barrier_runner,
             env.mip_policy,
             env.cancel,
             hooks,
-            (Some(pending), cut_schedule),
+            restart::RestartRootResume::Suspended {
+                pending,
+                cut_schedule,
+            },
         )?,
     };
     search::report_dual_bound(
@@ -1367,13 +1379,17 @@ fn run_root_restart(
         tree.coord.incumbent.as_ref().map(|i| &i.point.objective),
         global_clock.cumulative_sub_ticks(),
     );
-    let restarted = match outcome {
+    let (restarted, sym_status) = match outcome {
         restart::RootRestartOutcome::Skipped | restart::RootRestartOutcome::Closed => {
             return Ok(RestartStep::Continue);
         }
         restart::RootRestartOutcome::Infeasible => return Ok(RestartStep::Infeasible),
-        restart::RootRestartOutcome::Restarted(restarted) => Some(restarted),
+        restart::RootRestartOutcome::Restarted(restarted) => {
+            let sym_status = restarted.symmetry_status;
+            (Some(restarted), sym_status)
+        }
         restart::RootRestartOutcome::Suspended(pending) => {
+            let sym_status = pending.symmetry_status;
             // Only a stop the loop's own budget check repeats is resumed; any other leaves the
             // bare restarted root on the frontier.
             if matches!(
@@ -1382,7 +1398,7 @@ fn run_root_restart(
             ) {
                 tree.pending_root = Some(pending);
             }
-            None
+            (None, sym_status)
         }
     };
 
@@ -1390,16 +1406,27 @@ fn run_root_restart(
         .prior_metrics
         .nodes_processed()
         .saturating_add(global_metrics.nodes_processed());
-    if fresh {
-        tree.restarts_done = tree.restarts_done.saturating_add(1);
-        tree.symmetry_first_branch_done = false;
-        tree.symmetry_next_periodic_nodes = nodes;
-    }
-    tree.coord.nodes_processed_at_restart = nodes;
-    tree.coord.node_lp_at_restart = tree
+    let node_lp_now = tree
         .prior_metrics
         .phase_sub_ticks(metrics::Phase::NodeLp)
         .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+    let sym_checked = matches!(sym_status, restart::SymmetryDetectionStatus::Checked);
+    tree.symmetry_first_branch_done = sym_checked;
+    if fresh {
+        tree.restarts_done = tree.restarts_done.saturating_add(1);
+        tree.symmetry_next_periodic_nodes = if sym_checked {
+            nodes.saturating_add(u64::from(env.mip_policy.symmetry.detection_nodes.get()))
+        } else {
+            nodes
+        };
+        tree.restart_monitor.on_restart(
+            node_lp_now,
+            tree.coord.best_dual_bound.as_ref(),
+            tree.coord.incumbent.as_ref(),
+        );
+    }
+    tree.coord.nodes_processed_at_restart = nodes;
+    tree.coord.node_lp_at_restart = node_lp_now;
     tree.initial_root_dual = tree.coord.best_dual_bound.clone();
     tree.root_basis = None;
     tree.entry_reduced_costs = handoff_reduced_costs(
@@ -1414,6 +1441,8 @@ fn run_root_restart(
     tree.steering = pseudocost::SteeringTable::new();
     tree.steering.apply_pending(&tree.coord.pseudocosts);
     tree.barrier_runner.sync_steering(&mut tree.steering);
+    tree.barrier_runner
+        .sync_symmetry(tree.ctx_arc.symmetry.as_ref());
 
     Ok(RestartStep::Continue)
 }
@@ -1616,6 +1645,23 @@ fn run_tree_search_loop(
         let fix_rev_before_epoch = tree.coord.global_fixings_rev;
         let pool_rev_before_epoch = tree.coord.pool_rev;
 
+        tree.coord
+            .frontier
+            .sync_selection_context(store::SelectionContext {
+                incumbent_obj: tree
+                    .coord
+                    .incumbent
+                    .as_ref()
+                    .map(|inc| inc.point.objective.to_f64_lossy()),
+                best_dual_bound: tree
+                    .coord
+                    .best_dual_bound
+                    .as_ref()
+                    .map(number::Rational::to_f64_lossy),
+                nodes_processed: combined_metrics.nodes_processed(),
+                dual_stall_epochs: tree.restart_monitor.dual_stall_epochs(),
+            });
+
         let plan = epoch::plan_epoch(epoch::EpochPlanInput {
             epoch_index: tree.coord.epoch_index,
             num_workers: tree.barrier_runner.num_workers(),
@@ -1688,6 +1734,32 @@ fn run_tree_search_loop(
 
         let mut post_commit_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut post_commit_metrics, &global_metrics);
+        let ref_work_sub = post_commit_metrics
+            .phase_sub_ticks(metrics::Phase::RootLp)
+            .max(mip_policy.search.epoch.epoch_work_budget.sub_ticks());
+        tree.restart_monitor.record_epoch(
+            post_commit_metrics.phase_sub_ticks(metrics::Phase::NodeLp),
+            tree.coord.best_dual_bound.as_ref(),
+            tree.coord.incumbent.as_ref(),
+            restart::EpochProgress::from_summary(&summary),
+            ref_work_sub,
+        );
+        tree.coord
+            .frontier
+            .sync_selection_context(store::SelectionContext {
+                incumbent_obj: tree
+                    .coord
+                    .incumbent
+                    .as_ref()
+                    .map(|inc| inc.point.objective.to_f64_lossy()),
+                best_dual_bound: tree
+                    .coord
+                    .best_dual_bound
+                    .as_ref()
+                    .map(number::Rational::to_f64_lossy),
+                nodes_processed: post_commit_metrics.nodes_processed(),
+                dual_stall_epochs: tree.restart_monitor.dual_stall_epochs(),
+            });
         let restart_decision = restart::evaluate_restart(
             &tree.coord,
             &tree.ctx_arc,
@@ -1695,6 +1767,7 @@ fn run_tree_search_loop(
             mip_policy,
             tree.restarts_done,
             tree.initial_root_dual.as_ref(),
+            Some(&tree.restart_monitor),
         );
         match restart_decision {
             restart::RestartDecision::None => {}
@@ -1716,6 +1789,11 @@ fn run_tree_search_loop(
                             .prior_metrics
                             .phase_sub_ticks(metrics::Phase::NodeLp)
                             .saturating_add(global_metrics.phase_sub_ticks(metrics::Phase::NodeLp));
+                        tree.restart_monitor.on_restart(
+                            tree.coord.node_lp_at_restart,
+                            tree.coord.best_dual_bound.as_ref(),
+                            tree.coord.incumbent.as_ref(),
+                        );
                         let epoch_gen = u32::try_from(tree.coord.generation).unwrap_or(u32::MAX);
                         tree.barrier_runner.clean_frontier_epoch_sync(epoch_gen);
                     } else {
@@ -2118,7 +2196,7 @@ fn select_surviving_tables(
     }
 }
 
-fn run_bounded_symmetry(
+pub(crate) fn run_bounded_symmetry(
     problem: &problem::Problem,
     mip_policy: &policy::MipPolicy,
     remaining_cap: Option<u64>,

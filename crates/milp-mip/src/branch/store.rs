@@ -1,8 +1,11 @@
-//! Deterministic open-node frontier storage supporting best-bound, best-estimate, plunging
-//! depth-first, and automatic memory-pressure switching while tracking the exact global lower bound.
+//! Deterministic open-node frontier storage supporting best-bound, best-estimate, continuous
+//! gap-aware best-projection/plunging hybrid selection, and memory-pressure DFS switching while
+//! tracking the exact global lower bound.
 //!
-//! A closed plunge restarts from the best open node rather than backtracking depth-first, as in
-//! Achterberg (2007), *Constraint Integer Programming*, PhD thesis, TU Berlin, Chapter 6.
+//! Plunging follows Achterberg (2007), *Constraint Integer Programming*, PhD thesis, TU Berlin,
+//! Chapter 6, combined with best-projection scoring (Forrest, J. J. H., Hirst, J. P. H., & Tomlin,
+//! J. A. (1974). Practical solution of large mixed integer programming problems with UMPIRE.
+//! Management Science 20(5):736-773) and continuous gap-scaled plunge bound tolerances.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -324,6 +327,14 @@ struct EstimateKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectionKey {
+    proj_bits: u64,
+    depth: Reverse<u32>,
+    lower: ExactBoundOrd,
+    id: space_node::NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DfsKey {
     neg_depth: u32,
     est_bits: u64,
@@ -332,27 +343,54 @@ struct DfsKey {
     id: space_node::NodeId,
 }
 
+/// Domain-named incumbent availability guiding continuous gap-aware frontier selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlungeRegime {
-    PreIncumbent,
-    PostIncumbent,
+pub(crate) enum IncumbentState {
+    /// No verified primal incumbent has been accepted yet.
+    Absent,
+    /// At least one verified primal incumbent is active.
+    Present,
+}
+
+/// Deterministic gap, dual-progress, and workload context synchronizing [`FrontierQueue`]
+/// node selection across epoch barriers without discontinuous regime switches.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SelectionContext {
+    /// Approximate objective of the best verified incumbent, if present.
+    pub(crate) incumbent_obj: Option<f64>,
+    /// Approximate verified global dual lower bound, if known.
+    pub(crate) best_dual_bound: Option<f64>,
+    /// Cumulative processed tree nodes.
+    pub(crate) nodes_processed: u64,
+    /// Consecutive epochs without strict dual-bound improvement.
+    pub(crate) dual_stall_epochs: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlungePick {
     Plunge,
     Dip,
+    Backtrack,
 }
 
-/// Deterministic open-node priority queue implementing best-bound tracking,
-/// best-estimate / plunging hybrid selection, and memory-pressure DFS switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenPickReason {
+    PeriodicDip,
+    Backtrack,
+}
+
+/// Deterministic open-node priority queue implementing exact best-bound tracking,
+/// continuous gap-aware best-projection / plunging selection, and memory-pressure DFS switching.
 #[derive(Clone, Debug)]
 pub struct FrontierQueue {
     policy: policy::NodeSelectionPolicy,
-    plunge_regime: PlungeRegime,
+    incumbent_state: IncumbentState,
+    selection_ctx: SelectionContext,
     nodes: BTreeMap<space_node::NodeId, StoredNode>,
     by_lower: BTreeSet<LowerKey>,
     by_estimate: BTreeSet<EstimateKey>,
+    by_projection: BTreeSet<ProjectionKey>,
+    proj_bits: BTreeMap<space_node::NodeId, u64>,
     by_dfs: BTreeSet<DfsKey>,
     dfs_seqs: BTreeMap<space_node::NodeId, u64>,
     memory_dfs_active: bool,
@@ -360,9 +398,14 @@ pub struct FrontierQueue {
     memory_resume_limit: usize,
     insert_seq: u64,
     pop_count: u64,
+    plunge_run: u64,
+    dip_count: u64,
     last_popped_id: Option<space_node::NodeId>,
     last_children: [Option<space_node::NodeId>; 2],
     last_sibling: Option<space_node::NodeId>,
+    root_dual_bound: Option<f64>,
+    avg_step_deg: f64,
+    step_deg_obs: u64,
     open_weight: u128,
     open_bounds: estimate::BoundSum,
 }
@@ -393,10 +436,13 @@ impl FrontierQueue {
     pub fn new(policy: policy::NodeSelectionPolicy) -> Self {
         Self {
             policy,
-            plunge_regime: PlungeRegime::PreIncumbent,
+            incumbent_state: IncumbentState::Absent,
+            selection_ctx: SelectionContext::default(),
             nodes: BTreeMap::new(),
             by_lower: BTreeSet::new(),
             by_estimate: BTreeSet::new(),
+            by_projection: BTreeSet::new(),
+            proj_bits: BTreeMap::new(),
             by_dfs: BTreeSet::new(),
             dfs_seqs: BTreeMap::new(),
             memory_dfs_active: false,
@@ -404,21 +450,40 @@ impl FrontierQueue {
             memory_resume_limit: DEFAULT_MEMORY_RESUME_NODES,
             insert_seq: 0,
             pop_count: 0,
+            plunge_run: 0,
+            dip_count: 0,
             last_popped_id: None,
             last_children: [None, None],
             last_sibling: None,
+            root_dual_bound: None,
+            avg_step_deg: 0.0,
+            step_deg_obs: 0,
             open_weight: 0,
             open_bounds: estimate::BoundSum::default(),
         }
     }
 
-    /// Updates whether a primal incumbent has been accepted so `HybridPlungeEstimate` transitions
-    /// from pre-incumbent plunging to post-incumbent plunging with `BestBound` restarts.
+    /// Updates incumbent availability for [`FrontierQueue`] node selection.
     pub const fn set_incumbent_present(&mut self, present: policy::Switch) {
-        self.plunge_regime = match present {
-            policy::Switch::Off => PlungeRegime::PreIncumbent,
-            policy::Switch::On => PlungeRegime::PostIncumbent,
+        match present {
+            policy::Switch::Off => {
+                self.incumbent_state = IncumbentState::Absent;
+                self.selection_ctx.incumbent_obj = None;
+            }
+            policy::Switch::On => {
+                self.incumbent_state = IncumbentState::Present;
+            }
+        }
+    }
+
+    /// Synchronizes continuous gap, dual-stall, and processed-node context across barriers.
+    pub(crate) fn sync_selection_context(&mut self, ctx: SelectionContext) {
+        self.incumbent_state = if ctx.incumbent_obj.is_some() {
+            IncumbentState::Present
+        } else {
+            IncumbentState::Absent
         };
+        self.selection_ctx = ctx;
     }
 
     /// Configures deterministic open-node memory hysteresis watermarks `(switch_at, resume_at)`.
@@ -481,6 +546,24 @@ impl FrontierQueue {
         self.insert_seq = self.insert_seq.saturating_add(1);
 
         let est_bits = ordered_f64_bits(node.bound.estimate.to_f64_lossy());
+        if let Some(lb) = node
+            .bound
+            .lower
+            .as_ref()
+            .map(number::Rational::to_f64_lossy)
+            .filter(|v| v.is_finite())
+        {
+            self.root_dual_bound = Some(self.root_dual_bound.map_or(lb, |cur| cur.min(lb)));
+            if let Some(parent_lp) = node.bound.parent_lp_obj.filter(|v| v.is_finite()) {
+                self.record_step_degradation((lb - parent_lp).max(0.0));
+            } else {
+                let est_f = node.bound.estimate.to_f64_lossy();
+                if est_f.is_finite() && est_f > lb {
+                    self.record_step_degradation(est_f - lb);
+                }
+            }
+        }
+        let proj_bits = ordered_f64_bits(self.compute_projection_score(&node));
         let lower = ExactBoundOrd(node.bound.lower.clone());
         self.by_lower.insert(LowerKey {
             lower: lower.clone(),
@@ -494,6 +577,13 @@ impl FrontierQueue {
             lower: lower.clone(),
             id,
         });
+        self.by_projection.insert(ProjectionKey {
+            proj_bits,
+            depth: Reverse(node.tree.depth),
+            lower: lower.clone(),
+            id,
+        });
+        self.proj_bits.insert(id, proj_bits);
         self.by_dfs.insert(DfsKey {
             neg_depth: u32::MAX.saturating_sub(node.tree.depth),
             est_bits,
@@ -539,9 +629,26 @@ impl FrontierQueue {
                     .find(|c| *c != id)
             })
             .flatten();
-        if pick == PlungePick::Plunge || self.first_live_last_child().is_none() {
-            self.last_popped_id = Some(id);
-            self.last_children = [None, None];
+        match pick {
+            PlungePick::Plunge => {
+                self.plunge_run = self.plunge_run.saturating_add(1);
+                self.last_popped_id = Some(id);
+                self.last_children = [None, None];
+            }
+            PlungePick::Dip => {
+                self.plunge_run = 0;
+                self.dip_count = self.dip_count.saturating_add(1);
+                if self.first_live_last_child().is_none() {
+                    self.last_popped_id = Some(id);
+                    self.last_children = [None, None];
+                }
+            }
+            PlungePick::Backtrack => {
+                self.plunge_run = 0;
+                self.dip_count = self.dip_count.saturating_add(1);
+                self.last_popped_id = Some(id);
+                self.last_children = [None, None];
+            }
         }
         self.update_memory_state();
 
@@ -614,6 +721,256 @@ impl FrontierQueue {
             .or_else(|| self.last_sibling.filter(|s| self.nodes.contains_key(s)))
     }
 
+    fn record_step_degradation(&mut self, deg: f64) {
+        if !deg.is_finite() || deg < 0.0 {
+            return;
+        }
+        self.step_deg_obs = self.step_deg_obs.saturating_add(1);
+        let alpha = if self.step_deg_obs <= 4 {
+            1.0 / (self.step_deg_obs as f64)
+        } else {
+            0.15
+        };
+        self.avg_step_deg = (1.0 - alpha) * self.avg_step_deg + alpha * deg;
+    }
+
+    fn effective_best_dual_bound(&self) -> Option<f64> {
+        let queue_lb = self
+            .min_dual_bound()
+            .map(|r| r.to_f64_lossy())
+            .filter(|v| v.is_finite());
+        let ctx_lb = self.selection_ctx.best_dual_bound.filter(|v| v.is_finite());
+        match (ctx_lb, queue_lb) {
+            (Some(c), Some(q)) => Some(c.max(q)),
+            (c, q) => c.or(q),
+        }
+    }
+
+    fn gap_fraction(&self) -> f64 {
+        let Some(inc) = self.selection_ctx.incumbent_obj.filter(|v| v.is_finite()) else {
+            return 1.0;
+        };
+        if self.incumbent_state == IncumbentState::Absent {
+            return 1.0;
+        }
+        let Some(best_lb) = self.effective_best_dual_bound() else {
+            return 1.0;
+        };
+        if inc <= best_lb {
+            return 0.0;
+        }
+        let gap = inc - best_lb;
+        if !gap.is_finite() {
+            return 1.0;
+        }
+        let root_abs = self.root_dual_bound.map_or(0.0, f64::abs);
+        let denom = best_lb.abs().max(root_abs).max(1.0);
+        let rel = gap / denom;
+        if !rel.is_finite() {
+            return 1.0;
+        }
+        (rel / (1.0 + rel)).clamp(0.0, 1.0)
+    }
+
+    fn stall_factor(&self) -> f64 {
+        let s = f64::from(self.selection_ctx.dual_stall_epochs);
+        (s / (s + 4.0)).clamp(0.0, 1.0)
+    }
+
+    fn queue_pressure(&self) -> f64 {
+        let open = self.nodes.len() as f64;
+        let processed = self
+            .selection_ctx
+            .nodes_processed
+            .max(self.pop_count)
+            .max(1) as f64;
+        let ratio = open / (open + processed);
+        let mem_ratio = (open / (self.memory_switch_limit.max(1) as f64)).clamp(0.0, 1.0);
+        ratio.max(mem_ratio).clamp(0.0, 1.0)
+    }
+
+    fn plunge_bound_tolerance(&self) -> f64 {
+        let gap = self.gap_fraction();
+        let stall = self.stall_factor();
+        let pressure = self.queue_pressure();
+        let base_tol = 0.85 - 0.70 * gap;
+        let stall_tighten = 1.0 - 0.60 * stall * (0.25 + 0.75 * gap);
+        let tightened = base_tol * stall_tighten;
+        (tightened + (1.0 - tightened) * 0.85 * pressure).clamp(0.05, 0.98)
+    }
+
+    fn plunge_cadence(&self) -> u64 {
+        let gap_pm = fraction_to_per_mille(self.gap_fraction());
+        let stall_epochs = u64::from(self.selection_ctx.dual_stall_epochs);
+        let stall_pm = (stall_epochs.saturating_mul(1_000)) / stall_epochs.saturating_add(4);
+        let open = u64::try_from(self.nodes.len()).unwrap_or(u64::MAX);
+        let processed = self
+            .selection_ctx
+            .nodes_processed
+            .max(self.pop_count)
+            .max(1);
+        let ratio_pm = open.saturating_mul(1_000) / open.saturating_add(processed);
+        let mem_limit = u64::try_from(self.memory_switch_limit.max(1)).unwrap_or(u64::MAX);
+        let mem_pm = (open.saturating_mul(1_000) / mem_limit).min(1_000);
+        let pressure_pm = ratio_pm.max(mem_pm);
+
+        let mult_pm = (1_000_u64
+            .saturating_add((1_000_u64.saturating_sub(gap_pm)) / 2)
+            .saturating_add(pressure_pm / 2))
+        .saturating_sub(stall_pm.saturating_mul(gap_pm) / 2_000)
+        .clamp(500, 2_000);
+        let base = u64::from(self.policy.pre_incumbent_plunge_limit.get().max(1));
+        base.saturating_mul(mult_pm).div_ceil(1_000).max(1)
+    }
+
+    fn compute_projection_score(&self, node: &StoredNode) -> f64 {
+        let Some(lb) = node
+            .bound
+            .lower
+            .as_ref()
+            .map(number::Rational::to_f64_lossy)
+            .filter(|v| v.is_finite())
+        else {
+            return f64::NEG_INFINITY;
+        };
+        let est = node.bound.estimate.to_f64_lossy();
+        let local_deg = if est.is_finite() {
+            let diff = est - lb;
+            if diff.is_finite() { diff.max(0.0) } else { 0.0 }
+        } else {
+            0.0
+        };
+        let depth_f = f64::from(node.tree.depth);
+        let root_slope = if node.tree.depth > 0
+            && let Some(root_lb) = self.root_dual_bound
+        {
+            let diff = lb - root_lb;
+            if diff.is_finite() {
+                diff.max(0.0) / depth_f
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let blended_rate = if self.step_deg_obs > 0 {
+            0.5 * self.avg_step_deg + 0.5 * root_slope
+        } else {
+            root_slope
+        };
+        // Shallow open nodes carry larger remaining branching degradation than deep nodes at the
+        // same verified lower bound, decaying smoothly with tree depth.
+        let rem_proxy = 1.0 / (1.0 + 0.25 * depth_f);
+        let score = lb + local_deg + blended_rate * rem_proxy;
+        if score.is_finite() { score } else { lb }
+    }
+
+    fn live_projection_score(&self, node: &StoredNode, reason: OpenPickReason) -> f64 {
+        let Some(lb) = node
+            .bound
+            .lower
+            .as_ref()
+            .map(number::Rational::to_f64_lossy)
+            .filter(|v| v.is_finite())
+        else {
+            return f64::NEG_INFINITY;
+        };
+        let proj = self.compute_projection_score(node);
+        let deg = proj - lb;
+        if !deg.is_finite() || deg <= 0.0 {
+            return lb;
+        }
+        let gap = self.gap_fraction();
+        let stall_decay = 1.0 / (1.0 + 0.5 * f64::from(self.selection_ctx.dual_stall_epochs));
+        let dip_scale = match reason {
+            OpenPickReason::PeriodicDip => 0.5,
+            OpenPickReason::Backtrack => 1.0,
+        };
+        let proj_weight = (0.05 + 0.80 * gap) * stall_decay * dip_scale;
+        let weighted = lb + proj_weight * deg;
+        if weighted.is_finite() { weighted } else { lb }
+    }
+
+    fn within_plunge_tolerance(&self, cid: space_node::NodeId) -> bool {
+        let Some(child) = self.nodes.get(&cid) else {
+            return false;
+        };
+        let Some(child_lb) = child
+            .bound
+            .lower
+            .as_ref()
+            .map(number::Rational::to_f64_lossy)
+            .filter(|v| v.is_finite())
+        else {
+            return true;
+        };
+        let Some(best_lb) = self.effective_best_dual_bound() else {
+            return true;
+        };
+        let Some(inc) = self.selection_ctx.incumbent_obj.filter(|v| v.is_finite()) else {
+            return true;
+        };
+        if self.incumbent_state == IncumbentState::Absent {
+            return true;
+        }
+        let span = inc - best_lb;
+        if !span.is_finite() {
+            return true;
+        }
+        let tol = self.plunge_bound_tolerance();
+        let limit = best_lb + tol * span.max(0.0);
+        if limit.is_finite() {
+            child_lb <= limit
+        } else {
+            true
+        }
+    }
+
+    fn try_pop_plunge_child(&self) -> Option<space_node::NodeId> {
+        let cid = self.first_live_plunge_node()?;
+        if self.plunge_run < self.plunge_cadence() && self.within_plunge_tolerance(cid) {
+            Some(cid)
+        } else {
+            None
+        }
+    }
+
+    fn pick_best_open(&self, reason: OpenPickReason) -> Option<space_node::NodeId> {
+        if self.dip_count.is_multiple_of(4) {
+            return self.by_lower.first().map(|k| k.id);
+        }
+
+        let candidates = [
+            self.by_lower.first().map(|k| k.id),
+            self.by_projection.first().map(|k| k.id),
+            self.by_estimate.first().map(|k| k.id),
+        ];
+        let mut best_node: Option<&StoredNode> = None;
+        let mut best_score = f64::INFINITY;
+        for cid in candidates.into_iter().flatten() {
+            let Some(node) = self.nodes.get(&cid) else {
+                continue;
+            };
+            let score = self.live_projection_score(node, reason);
+            let better = match best_node {
+                None => true,
+                Some(prev) => {
+                    score
+                        .total_cmp(&best_score)
+                        .then_with(|| Reverse(node.tree.depth).cmp(&Reverse(prev.tree.depth)))
+                        .then_with(|| node.id.cmp(&prev.id))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best_node = Some(node);
+                best_score = score;
+            }
+        }
+
+        best_node.map(|n| n.id)
+    }
+
     fn pick_next_id(&self) -> Option<(space_node::NodeId, PlungePick)> {
         if self.memory_dfs_active {
             return self.by_dfs.first().map(|k| (k.id, PlungePick::Plunge));
@@ -626,36 +983,20 @@ impl FrontierQueue {
             policy::NodeSelectionMode::BestEstimate => {
                 self.by_estimate.first().map(|k| (k.id, PlungePick::Plunge))
             }
-            policy::NodeSelectionMode::HybridPlungeEstimate => match self.plunge_regime {
-                // After an incumbent is found, plunge into a child of the last node, else its
-                // sibling, until the plunge is fathomed, then restart from `BestBound`: plunge
-                // nodes warm-start from their parent and reach the integral leaves that improve
-                // the incumbent, while the restarts keep the dual bound moving.
-                PlungeRegime::PostIncumbent => self
-                    .first_live_plunge_node()
-                    .or_else(|| self.by_lower.first().map(|k| k.id))
-                    .map(|id| (id, PlungePick::Plunge)),
-                PlungeRegime::PreIncumbent => {
-                    // Before an incumbent is found, plunge into a child, else the sibling, and
-                    // restart a closed plunge from `BestEstimate` rather than backtracking to the
-                    // deepest open node, whose subtree just failed; periodic dips to BestLower /
-                    // BestEstimate keep the active plunge anchor.
-                    let interval = u64::from(self.policy.pre_incumbent_plunge_limit.get().max(1));
-                    if self.pop_count.is_multiple_of(interval) {
-                        let dip_index = self.pop_count / interval;
-                        let id = if dip_index.is_multiple_of(4) {
-                            self.by_lower.first().map(|k| k.id)
-                        } else {
-                            self.by_estimate.first().map(|k| k.id)
-                        };
-                        return id.map(|id| (id, PlungePick::Dip));
-                    }
-
-                    self.first_live_plunge_node()
-                        .or_else(|| self.by_estimate.first().map(|k| k.id))
-                        .map(|id| (id, PlungePick::Plunge))
+            policy::NodeSelectionMode::HybridPlungeEstimate => {
+                if let Some(cid) = self.try_pop_plunge_child() {
+                    return Some((cid, PlungePick::Plunge));
                 }
-            },
+                if let Some(cid) = self.first_live_plunge_node()
+                    && self.within_plunge_tolerance(cid)
+                {
+                    return self
+                        .pick_best_open(OpenPickReason::PeriodicDip)
+                        .map(|id| (id, PlungePick::Dip));
+                }
+                self.pick_best_open(OpenPickReason::Backtrack)
+                    .map(|id| (id, PlungePick::Backtrack))
+            }
         }
     }
 
@@ -679,6 +1020,14 @@ impl FrontierQueue {
             lower: lower.clone(),
             id: node.id,
         });
+        if let Some(p_bits) = self.proj_bits.remove(&node.id) {
+            self.by_projection.remove(&ProjectionKey {
+                proj_bits: p_bits,
+                depth: Reverse(node.tree.depth),
+                lower: lower.clone(),
+                id: node.id,
+            });
+        }
         let neg_depth = u32::MAX.saturating_sub(node.tree.depth);
         if let Some(seq) = self.dfs_seqs.remove(&node.id) {
             self.by_dfs.remove(&DfsKey {
@@ -728,6 +1077,27 @@ fn ordered_f64_bits(v: f64) -> u64 {
     } else {
         bits ^ (1_u64 << 63)
     }
+}
+
+fn fraction_to_per_mille(frac: f64) -> u64 {
+    if !frac.is_finite() || frac >= 1.0 {
+        return 1_000;
+    }
+    if frac <= 0.0 {
+        return 0;
+    }
+    let target = frac * 1_000.0;
+    let mut lo = 0_u32;
+    let mut hi = 1_000_u32;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if f64::from(mid) <= target + 0.5 {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    u64::from(lo)
 }
 
 #[cfg(test)]
@@ -855,27 +1225,318 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_plunge_switches_to_best_bound_post_incumbent() {
+    fn continuous_gap_aware_selection_avoids_binary_incumbent_cliffs() {
         let pol = policy::NodeSelectionPolicy {
             pre_incumbent_plunge_limit: policy::PositiveCount::const_new(4),
             ..Default::default()
         };
 
         let mut q = store::FrontierQueue::new(pol);
+        // Absent incumbent behaves continuously with a very wide incumbent gap.
+        let gap_absent = q.gap_fraction();
+        let tol_absent = q.plunge_bound_tolerance();
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(1_000_000.0),
+            best_dual_bound: Some(0.0),
+            nodes_processed: 10,
+            dual_stall_epochs: 0,
+        });
+        let gap_huge = q.gap_fraction();
+        let tol_huge = q.plunge_bound_tolerance();
+        assert!((gap_absent - gap_huge).abs() < 1e-3);
+        assert!((tol_absent - tol_huge).abs() < 1e-3);
+
+        // Narrowing gap monotonically relaxes plunge tolerance while dual stall monotonically tightens it.
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(11.0),
+            best_dual_bound: Some(10.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 0,
+        });
+        let tol_narrow = q.plunge_bound_tolerance();
+        assert!(tol_narrow > tol_huge);
+
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(100.0),
+            best_dual_bound: Some(10.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 0,
+        });
+        let tol_wide_nostall = q.plunge_bound_tolerance();
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(100.0),
+            best_dual_bound: Some(10.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 12,
+        });
+        let tol_wide_stalled = q.plunge_bound_tolerance();
+        assert!(tol_wide_stalled < tol_wide_nostall);
+
+        // Under heavy stall at wide gap, pick_best_open favors lowest verified bound (`id 1`).
+        q.push(sample_node(1, 1, 10, 100));
+        q.push(sample_node(2, 3, 25, 26));
+        assert_eq!(q.pop_next().expect("best bound").id.sequence(), 1);
+    }
+
+    #[test]
+    fn gap_scaled_plunge_tolerance_backtracks_bad_children_and_relaxes_under_narrow_gap_or_pressure()
+     {
+        use milp_core::{domain, problem};
+
+        use crate::branch::trail;
+
+        let pol = policy::NodeSelectionPolicy::default();
+        let col = problem::column::Id::new(0);
+        let mk_child = |seq: u32, parent: space_node::NodeId, depth: u32, lb: i128| {
+            let nid = space_node::NodeId::new(0, u64::from(seq));
+            store::StoredNode::new(
+                nid,
+                store::NodeTreeMeta {
+                    depth,
+                    generation: 0,
+                    lineage: space_node::Lineage::root(nid),
+                    parent: Some(parent),
+                    last_branch_col: Some(col),
+                },
+                store::NodeBoundMeta {
+                    lower: Some(number::Rational::from(lb)),
+                    estimate: number::Rational::from(lb),
+                    parent_lp_obj: Some(10.0),
+                },
+                vec![trail::PendingBoundDelta::new(
+                    col,
+                    domain::Side::Lower,
+                    1,
+                    trail::BoxOrigin::Exact,
+                )],
+            )
+        };
+
+        // Wide gap (best_lb = 10, inc = 110): child with lb = 70 violates tolerance -> backtracks to best_lb (id 2).
+        let mut q = store::FrontierQueue::new(pol);
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(110.0),
+            best_dual_bound: Some(10.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 4,
+        });
+        q.push(sample_node(1, 0, 10, 10));
+        q.push(sample_node(2, 0, 10, 11));
+        let root = q.pop_next().expect("root");
+        assert_eq!(root.id.sequence(), 1);
+        q.push(mk_child(3, root.id, 1, 70));
+        q.push(mk_child(4, root.id, 1, 80));
+        assert_eq!(q.pop_next().expect("backtrack to best_lb").id.sequence(), 2);
+
+        // Narrow gap (best_lb = 90, inc = 110 -> child lb = 100 within tol): plunges into child 3.
+        let mut q_narrow = store::FrontierQueue::new(pol);
+        q_narrow.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(110.0),
+            best_dual_bound: Some(90.0),
+            nodes_processed: 100,
+            dual_stall_epochs: 0,
+        });
+        q_narrow.push(sample_node(1, 0, 90, 90));
+        q_narrow.push(sample_node(2, 0, 91, 91));
+        let root_n = q_narrow.pop_next().expect("root");
+        q_narrow.push(mk_child(3, root_n.id, 1, 100));
+        q_narrow.push(mk_child(4, root_n.id, 1, 105));
+        assert_eq!(
+            q_narrow
+                .pop_next()
+                .expect("narrow gap plunges")
+                .id
+                .sequence(),
+            3
+        );
+
+        // Wide gap + high open-queue pressure relative to processed count relaxes tolerance smoothly.
+        let mut q_press = store::FrontierQueue::new(pol);
+        q_press.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(110.0),
+            best_dual_bound: Some(10.0),
+            nodes_processed: 1,
+            dual_stall_epochs: 0,
+        });
+        for seq in 10..60_u32 {
+            q_press.push(sample_node(seq, 2, 10 + i128::from(seq), 200));
+        }
+        q_press.push(sample_node(1, 0, 10, 10));
+        let root_p = q_press.pop_next().expect("root_p");
+        q_press.push(mk_child(3, root_p.id, 1, 70));
+        assert_eq!(
+            q_press
+                .pop_next()
+                .expect("pressure relaxes plunge")
+                .id
+                .sequence(),
+            3
+        );
+    }
+
+    #[test]
+    fn best_projection_continuity_across_gap_fractions_and_queue_sizes() {
+        use std::collections::BTreeMap;
+
+        let pol = policy::NodeSelectionPolicy::default();
+        let gaps: [Option<f64>; 6] = [
+            None,
+            Some(1_000.0),
+            Some(100.0),
+            Some(20.0),
+            Some(11.0),
+            Some(10.05),
+        ];
+        for &inc_opt in &gaps {
+            let mut prev_tol = None;
+            for queue_size in [4_u32, 32, 256] {
+                let mut q = store::FrontierQueue::new(pol);
+                q.sync_selection_context(store::SelectionContext {
+                    incumbent_obj: inc_opt,
+                    best_dual_bound: Some(10.0),
+                    nodes_processed: 64,
+                    dual_stall_epochs: 0,
+                });
+                let mut live: BTreeMap<space_node::NodeId, number::Rational> = BTreeMap::new();
+                for i in 0..queue_size {
+                    let lb = 10_i128 + i128::from(i % 17);
+                    let est = lb + i128::from((queue_size - i) % 9);
+                    let node = sample_node(i + 1, (i % 6) + 1, lb, est);
+                    let r_lb = number::Rational::from(lb);
+                    live.insert(node.id, r_lb);
+                    q.push(node);
+                    assert_eq!(q.min_dual_bound(), live.values().min().cloned());
+                }
+                let tol = q.plunge_bound_tolerance();
+                assert!(tol.is_finite() && (0.05..=0.98).contains(&tol));
+                if let Some(p) = prev_tol {
+                    // Larger open queue at fixed processed count never tightens plunge tolerance.
+                    assert!(tol >= p - 1e-12);
+                }
+                prev_tol = Some(tol);
+
+                // Re-pushing node 1 with a tighter bound updates both projection and exact min_dual_bound.
+                let replacement = sample_node(1, 2, 11, 13);
+                live.insert(replacement.id, number::Rational::from(11_i128));
+                q.push(replacement);
+                assert_eq!(q.min_dual_bound(), live.values().min().cloned());
+
+                // Exact min_dual_bound invariant holds after batch steals and every pop.
+                let stolen = q.pop_best_bound_batch(2);
+                assert_eq!(stolen.len(), 2);
+                for s in stolen {
+                    let _ = live.remove(&s.id);
+                }
+                assert_eq!(q.min_dual_bound(), live.values().min().cloned());
+
+                while let Some(popped) = q.pop_next() {
+                    let _ = live.remove(&popped.id);
+                    assert_eq!(q.min_dual_bound(), live.values().min().cloned());
+                }
+                assert!(live.is_empty());
+                assert_eq!(q.min_dual_bound(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_bounds_never_poison_gap_fraction_or_projection_with_nan() {
+        use milp_core::{domain, problem};
+
+        use crate::branch::trail;
+
+        let pol = policy::NodeSelectionPolicy::default();
+        let mut q = store::FrontierQueue::new(pol);
+        q.sync_selection_context(store::SelectionContext {
+            incumbent_obj: Some(1e308),
+            best_dual_bound: Some(-1e308),
+            nodes_processed: 10,
+            dual_stall_epochs: 2,
+        });
+        assert_eq!(q.gap_fraction(), 1.0);
+        assert!(q.plunge_bound_tolerance().is_finite());
+
+        let col = problem::column::Id::new(0);
+        let root_id = space_node::NodeId::new(0, 1);
+        q.push(store::StoredNode::new(
+            root_id,
+            store::NodeTreeMeta {
+                depth: 0,
+                generation: 0,
+                lineage: space_node::Lineage::root(root_id),
+                parent: None,
+                last_branch_col: None,
+            },
+            store::NodeBoundMeta {
+                lower: Some(number::Rational::from(-1_000_i128)),
+                estimate: number::Rational::from(1_000_i128),
+                parent_lp_obj: None,
+            },
+            Vec::new(),
+        ));
+        let root = q.pop_next().expect("root");
+        let cid = space_node::NodeId::new(0, 2);
+        q.push(store::StoredNode::new(
+            cid,
+            store::NodeTreeMeta {
+                depth: 1,
+                generation: 0,
+                lineage: space_node::Lineage::root(cid),
+                parent: Some(root.id),
+                last_branch_col: Some(col),
+            },
+            store::NodeBoundMeta {
+                lower: Some(number::Rational::from(0_i128)),
+                estimate: number::Rational::from(10_i128),
+                parent_lp_obj: Some(-1_000.0),
+            },
+            vec![trail::PendingBoundDelta::new(
+                col,
+                domain::Side::Lower,
+                1,
+                trail::BoxOrigin::Exact,
+            )],
+        ));
+        // Child must NOT be rejected by a NaN tolerance.
+        let popped = q.pop_next().expect("child must pop");
+        assert_eq!(popped.id, cid);
+    }
+
+    #[test]
+    fn pick_best_open_is_continuous_across_stall_epochs_and_set_incumbent_switch() {
+        let pol = policy::NodeSelectionPolicy::default();
+        let mut q = store::FrontierQueue::new(pol);
+        // set_incumbent_present(On) without sync_selection_context must not jump from 1.0 to 0.25.
+        assert_eq!(q.gap_fraction(), 1.0);
         q.set_incumbent_present(policy::Switch::On);
+        assert_eq!(q.gap_fraction(), 1.0);
 
-        let shallow_best_bound = sample_node(1, 1, 1, 100);
-        let deep_worse_bound = sample_node(2, 3, 5, 10);
-        q.push(shallow_best_bound.clone());
-        q.push(deep_worse_bound);
-
-        // With an incumbent present, HybridPlungeEstimate always selects BestBound (`id 1`).
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
-        q.push(shallow_best_bound);
-        q.push(sample_node(3, 4, 6, 1));
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
+        // Verify live_projection_score decays projection weight smoothly across stall_epochs 0..=12
+        // with no step jump between stall_epochs = 3 and 4.
+        let n_lo = sample_node(1, 1, 10, 100);
+        let n_hi = sample_node(2, 1, 20, 22);
+        let mut prev_diff: Option<f64> = None;
+        for stall_epochs in 0..=12_u32 {
+            q.sync_selection_context(store::SelectionContext {
+                incumbent_obj: Some(100.0),
+                best_dual_bound: Some(10.0),
+                nodes_processed: 100,
+                dual_stall_epochs: stall_epochs,
+            });
+            let s_lo = q.live_projection_score(&n_lo, store::OpenPickReason::Backtrack);
+            let s_hi = q.live_projection_score(&n_hi, store::OpenPickReason::Backtrack);
+            let d_lo = q.live_projection_score(&n_lo, store::OpenPickReason::PeriodicDip);
+            let d_hi = q.live_projection_score(&n_hi, store::OpenPickReason::PeriodicDip);
+            assert!(s_lo.is_finite() && s_hi.is_finite() && d_lo.is_finite() && d_hi.is_finite());
+            let gap_scores = s_lo - s_hi;
+            if let Some(prev) = prev_diff {
+                assert!(
+                    gap_scores <= prev + 1e-12,
+                    "stall={stall_epochs}: score advantage of lower-bound node must vary smoothly"
+                );
+            }
+            prev_diff = Some(gap_scores);
+        }
     }
 
     #[test]
@@ -933,37 +1594,33 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_plunge_uses_best_bound_post_incumbent_and_alternates_pre_incumbent() {
+    fn hybrid_plunge_scores_projection_and_breaks_ties_canonically_by_depth_and_node_id() {
         let pol = policy::NodeSelectionPolicy {
             pre_incumbent_plunge_limit: policy::PositiveCount::const_new(2),
             ..Default::default()
         };
         let mut q = store::FrontierQueue::new(pol);
-        q.set_incumbent_present(policy::Switch::On);
-
-        // id 1 has smallest lower bound (lb=5, est=100); id 2 has smallest estimate (lb=20, est=25).
-        // id 3 has intermediate (lb=10, est=50, depth=4).
+        // On initial pop (dip_count = 0), selects lowest bound `id 1` (lb=5).
         q.push(sample_node(1, 1, 5, 100));
         q.push(sample_node(2, 1, 20, 25));
         q.push(sample_node(3, 4, 10, 50));
-
-        // PostIncumbent always selects by_lower (BestBound): id 1 (lb=5), then id 4 (lb=8), id 3 (lb=10), id 2 (lb=20).
         assert_eq!(q.pop_next().unwrap().id.sequence(), 1);
-        q.push(sample_node(4, 1, 8, 200));
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 4);
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
-        assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
 
-        // PreIncumbent dips use by_lower when dip_index % 4 == 0, and by_estimate otherwise; with
-        // no plunge child or sibling the plunge restarts from by_estimate, not the deepest node.
-        let mut q_pre = store::FrontierQueue::new(pol);
-        q_pre.push(sample_node(1, 1, 5, 100));
-        q_pre.push(sample_node(2, 1, 20, 25));
-        q_pre.push(sample_node(3, 4, 10, 50));
-        assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 1);
-        assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 2);
-        q_pre.push(sample_node(4, 1, 8, 200));
-        assert_eq!(q_pre.pop_next().unwrap().id.sequence(), 3);
+        // On subsequent backtrack (`dip_count = 1`), best-projection prefers `id 2` (proj=25 < proj=50).
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 2);
+        q.push(sample_node(4, 1, 8, 200));
+        assert_eq!(q.pop_next().unwrap().id.sequence(), 3);
+
+        // Tied projection scores break deterministically by deepest depth, then canonical NodeId.
+        let mut q_tie = store::FrontierQueue::new(pol);
+        q_tie.push(sample_node(10, 1, 10, 10));
+        assert_eq!(q_tie.pop_next().unwrap().id.sequence(), 10);
+        q_tie.push(sample_node(11, 2, 20, 20));
+        q_tie.push(sample_node(13, 5, 20, 20));
+        q_tie.push(sample_node(12, 5, 20, 20));
+        assert_eq!(q_tie.pop_next().unwrap().id.sequence(), 12);
+        assert_eq!(q_tie.pop_next().unwrap().id.sequence(), 13);
+        assert_eq!(q_tie.pop_next().unwrap().id.sequence(), 11);
     }
 
     #[test]
@@ -1036,11 +1693,20 @@ mod tests {
         let picked = q_pref.pop_next().expect("preferred plunge child");
         assert_eq!(picked.id.sequence(), 11);
 
-        // Post-incumbent plunging follows children, then the sibling, then BestBound, at every
-        // plunge depth (no step count ends a plunge early).
+        // With an incumbent whose gap covers the plunge, plunging follows children then sibling,
+        // then backtracks cleanly to best open node across plunge depths.
+        let pol_plunge = policy::NodeSelectionPolicy {
+            pre_incumbent_plunge_limit: policy::PositiveCount::const_new(128),
+            ..Default::default()
+        };
         for plunge_depth in [1_u32, 4, 16, 64] {
-            let mut q_post = store::FrontierQueue::new(pol);
-            q_post.set_incumbent_present(policy::Switch::On);
+            let mut q_post = store::FrontierQueue::new(pol_plunge);
+            q_post.sync_selection_context(store::SelectionContext {
+                incumbent_obj: Some(1_000.0),
+                best_dual_bound: Some(1.0),
+                nodes_processed: 100,
+                dual_stall_epochs: 0,
+            });
             q_post.push(sample_node(1, 0, 1, 1));
             q_post.push(sample_node(2, 0, 2, 2));
             let mut cur = q_post.pop_next().expect("best bound pop");
@@ -1049,7 +1715,6 @@ mod tests {
             let mut last_sibling = None;
             for _ in 0..plunge_depth {
                 let d_next = cur.tree.depth.saturating_add(1);
-                // Child bounds exceed the open node `2`, yet the plunge continues.
                 let first = mk_child(seq, cur.id, d_next.saturating_add(2), domain::Side::Lower);
                 let second = mk_child(
                     seq + 1,
@@ -1071,7 +1736,7 @@ mod tests {
             // The deepest node spawns nothing: its sibling continues the plunge.
             let sib = q_post.pop_next().expect("sibling");
             assert_eq!(Some(sib.id.sequence()), last_sibling);
-            // The sibling spawns nothing either: the plunge restarts from BestBound.
+            // The sibling spawns nothing either: the plunge backtracks to best bound (`id 2`).
             assert_eq!(q_post.pop_next().expect("best bound").id.sequence(), 2);
         }
         let _ = root_id;
