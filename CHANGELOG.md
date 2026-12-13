@@ -8,6 +8,16 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Added
 
+- **General LP aggregation, parallel-row merging, and delayed perturbation (`milp-simplex`, `milp`, breaking):**
+  - Replaced `presolve::PresolveConfig::doubleton_hypersparse_density` with
+    `aggr_max_pivot_mult` and `aggr_max_net_fill`, raised default `max_rounds` to `12`,
+    and added `presolve::RowStats::parallel_rows`, `presolve::ColumnStats::aggregations`,
+    and `presolve::Reduction::ParallelRowMerged` with exact `PostsolveStack::restore_basis`
+    bound-ownership uncrushing and `DetClock`-metered multi-term (`k >= 2`) aggregation.
+  - Added dual-aware structural crash guards and finite-bound resting initialization for
+    displaced inequality logicals in `milp-simplex`.
+  - Added `policy::Perturbation::Auto` (now `#[default]`) deferring working-cost
+    perturbation on cold dual simplex starts until stalling or sustained degeneracy.
 - **Exact basis uncrushing & metered LP presolve (`milp-simplex`, `milp-mip`):** Added
   `presolve::PostsolveStack::row_map()`, `presolve::PostsolveStack::restore_basis`,
   `presolve::RowRestSide`, and `row` / `row_side` fields on `#[non_exhaustive]`

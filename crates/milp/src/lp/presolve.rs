@@ -522,6 +522,7 @@ fn postsolve_and_verify(
                     *primals.get_mut(col_slot)? = rem;
                 }
             }
+            simplex_presolve::Reduction::ParallelRowMerged { .. } => {}
             _ => return None,
         }
     }
@@ -662,4 +663,53 @@ fn verify_orig_primals_big(
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lp;
+
+    fn build_model(k: usize) -> lp::LpSolver {
+        let mut lm = lp::LpModel::new();
+        let mut obj: Option<lp::LpExpr> = None;
+        for idx in 0..k {
+            let f = lm.free_var().expect("free");
+            let x = lm.real_var(0..=10).expect("x");
+            let y = lm.real_var(0..=10).expect("y");
+            let z = lm.real_var(0..=10).expect("z");
+            let p = i64::try_from((idx % 3) + 1).unwrap();
+            // Multi-term equality with unit and non-unit pivot on `f`.
+            lm.constrain((p * f + 2 * x + 3 * y - z).eq(6 * p))
+                .expect("eq");
+            // Parallel inequality rows that merge into x + 2*y == 6.
+            lm.constrain((x + 2 * y).ge(4)).expect("ge1");
+            lm.constrain((-2 * x - 4 * y).ge(-12)).expect("ge2");
+            lm.constrain((x + 2 * y).le(6)).expect("le");
+            // Downstream row referencing `f`.
+            lm.constrain((p * f + 2 * z).ge(4)).expect("ge3");
+            let block_obj = (2 * p) * f + 5 * x + 7 * y + 3 * z;
+            obj = Some(match obj {
+                Some(acc) => acc + block_obj,
+                None => block_obj,
+            });
+        }
+        lm.minimize(obj.expect("obj")).expect("obj");
+        lm.build().expect("build")
+    }
+
+    #[test]
+    fn lp_solver_presolve_verifies_parallel_rows_and_multiterm_aggregation_exact() {
+        for k in [2_usize, 3, 4] {
+            let opts_pre = lp::LpOptions::new().with_presolve(lp::LpPresolve::Auto);
+            let opts_dir = lp::LpOptions::new().with_presolve(lp::LpPresolve::Off);
+
+            let mut s_pre = build_model(k);
+            let mut s_dir = build_model(k);
+            let sol_pre = s_pre.solve_with(&opts_pre).expect("solve pre");
+            let sol_dir = s_dir.solve_with(&opts_dir).expect("solve dir");
+            assert_eq!(sol_pre.status(), lp::Status::Optimal);
+            assert_eq!(sol_dir.status(), lp::Status::Optimal);
+            assert_eq!(sol_pre.objective(), sol_dir.objective());
+        }
+    }
 }

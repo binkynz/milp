@@ -5,13 +5,14 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::clock;
 use milp_exact::integer;
 
-use crate::model::{column, term};
+use crate::model::{column, row, term};
 use crate::presolve::{self, doubletons, working};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,12 @@ struct ParallelCandidate {
     sig: NormalizedSig,
     gcd: u64,
     col: u32,
+}
+
+struct ParallelRowEntry {
+    gcd: u64,
+    sign: i8,
+    row_idx: u32,
 }
 
 impl working::Working {
@@ -288,6 +295,9 @@ impl working::Working {
                 row.entries.retain(|&(c, _)| c != c_slot);
             }
         }
+        if let Some(deg) = self.col_deg.get_mut(c_slot as usize) {
+            *deg = 0;
+        }
         self.zero_col_all_costs(c_slot as usize);
         if let Some(slot) = self.cols.get_mut(c_slot as usize) {
             slot.status = working::EntityStatus::Eliminated;
@@ -356,9 +366,7 @@ impl working::Working {
             }
 
             if alive_and_pruned.lower.is_none() && alive_and_pruned.upper.is_none() {
-                if let Some(row) = self.rows.get_mut(r_idx) {
-                    row.status = working::EntityStatus::Eliminated;
-                }
+                self.eliminate_row(r_idx);
                 self.stats.rows.redundant_rows = self.stats.rows.redundant_rows.saturating_add(1);
                 continue;
             }
@@ -397,9 +405,7 @@ impl working::Working {
                     .upper
                     .is_none_or(|hi| act.upper_freedom.is_bounded() && act.max <= i128::from(hi));
                 if lo_redundant && hi_redundant {
-                    if let Some(row) = self.rows.get_mut(r_idx) {
-                        row.status = working::EntityStatus::Eliminated;
-                    }
+                    self.eliminate_row(r_idx);
                     self.stats.rows.redundant_rows =
                         self.stats.rows.redundant_rows.saturating_add(1);
                     continue;
@@ -426,9 +432,7 @@ impl working::Working {
                         }
                     }
                     if all_fixed {
-                        if let Some(row) = self.rows.get_mut(r_idx) {
-                            row.status = working::EntityStatus::Eliminated;
-                        }
+                        self.eliminate_row(r_idx);
                         self.stats.rows.forcing_rows =
                             self.stats.rows.forcing_rows.saturating_add(1);
                     }
@@ -512,9 +516,7 @@ impl working::Working {
             && !col.steering.upper.is_steering()
             && col.lower == col.upper)
             .then_some(col.lower);
-        if let Some(row_mut) = self.rows.get_mut(r_idx) {
-            row_mut.status = working::EntityStatus::Eliminated;
-        }
+        self.eliminate_row(r_idx);
         self.stats.rows.singleton_rows = self.stats.rows.singleton_rows.saturating_add(1);
         if let Some(val) = fixed_val {
             let _ = self.try_fix_var(col_idx, val, None);
@@ -523,21 +525,8 @@ impl working::Working {
     }
 
     pub(super) fn eliminate_empty_cols(&mut self) -> u64 {
-        let mut scanned = 0_u64;
-        let mut live_deg = vec![0_u32; self.cols.len()];
-        for row in &self.rows {
-            if !row.status.is_alive() {
-                continue;
-            }
-            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
-            for &(c, _) in &row.entries {
-                if let Some(deg) = live_deg.get_mut(c as usize) {
-                    *deg = deg.saturating_add(1);
-                }
-            }
-        }
-        for (c_idx, &deg) in live_deg.iter().enumerate() {
-            if deg != 0 {
+        for c_idx in 0..self.cols.len() {
+            if self.col_deg.get(c_idx).copied().unwrap_or(0) != 0 {
                 continue;
             }
             let Some(col) = self.cols.get(c_idx).copied() else {
@@ -571,7 +560,7 @@ impl working::Working {
                 let _ = self.try_fix_var(c_u32, val, None);
             }
         }
-        scanned.saturating_add(u64::try_from(self.cols.len()).unwrap_or(u64::MAX))
+        u64::try_from(self.cols.len()).unwrap_or(u64::MAX)
     }
 
     pub(super) fn dual_fix_cols(&mut self) -> u64 {
@@ -819,6 +808,9 @@ impl working::Working {
                 c_mut.status = working::EntityStatus::Eliminated;
                 c_mut.cost = 0;
             }
+            if let Some(deg) = self.col_deg.get_mut(col as usize) {
+                *deg = 0;
+            }
             match kind {
                 presolve::ParallelKind::Exact => {
                     self.steps.push(presolve::Reduction::ParallelMerged {
@@ -840,6 +832,223 @@ impl working::Working {
             }
             self.stats.columns.parallel_cols = self.stats.columns.parallel_cols.saturating_add(1);
         }
+    }
+
+    pub(super) fn reduce_parallel_rows(&mut self) -> (working::WorkingStatus, u64) {
+        let mut scanned = 0_u64;
+        let mut buckets: BTreeMap<Vec<(u32, i64)>, Vec<ParallelRowEntry>> = BTreeMap::new();
+
+        for (r_idx, row) in self.rows.iter().enumerate() {
+            if !row.status.is_alive() || row.entries.is_empty() {
+                continue;
+            }
+            let Ok(r_u32) = u32::try_from(r_idx) else {
+                continue;
+            };
+            scanned = scanned.saturating_add(u64::try_from(row.entries.len()).unwrap_or(u64::MAX));
+            let mut terms: Vec<(u32, i64)> = row
+                .entries
+                .iter()
+                .copied()
+                .filter(|&(c, a)| {
+                    a != 0
+                        && self
+                            .cols
+                            .get(c as usize)
+                            .is_some_and(|col| col.status.is_alive())
+                })
+                .collect();
+            if terms.is_empty() {
+                continue;
+            }
+            if !terms.is_sorted_by(|a, b| a.0 < b.0) {
+                terms.sort_unstable_by_key(|&(c, _)| c);
+            }
+            let Some(&(_, first)) = terms.first() else {
+                continue;
+            };
+            let g = terms.iter().fold(0_u64, |acc, &(_, v)| {
+                working::gcd_u64(acc, v.unsigned_abs())
+            });
+            if g == 0 {
+                continue;
+            }
+            let sigma: i8 = if first < 0 { -1 } else { 1 };
+            let g_i128 = i128::from(g);
+            let s_i128 = i128::from(sigma);
+            let mut sig = Vec::with_capacity(terms.len());
+            let mut ok = true;
+            for (c, a) in terms {
+                if let Some(norm) = (i128::from(a) / g_i128)
+                    .checked_mul(s_i128)
+                    .and_then(|v| i64::try_from(v).ok())
+                {
+                    sig.push((c, norm));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            buckets.entry(sig).or_default().push(ParallelRowEntry {
+                gcd: g,
+                sign: sigma,
+                row_idx: r_u32,
+            });
+        }
+
+        for mut bucket in buckets.into_values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            bucket.sort_unstable_by_key(|entry| (entry.gcd, entry.row_idx));
+            let Some(head) = bucket.first() else {
+                continue;
+            };
+            let keeper_idx = head.row_idx as usize;
+            let mut keeper_gcd = head.gcd;
+            let sigma_1 = head.sign;
+
+            for other in bucket.iter().skip(1) {
+                let other_idx = other.row_idx as usize;
+                let (Some(keeper), Some(other_row)) = (
+                    self.rows.get(keeper_idx).cloned(),
+                    self.rows.get(other_idx).cloned(),
+                ) else {
+                    continue;
+                };
+                if !keeper.status.is_alive() || !other_row.status.is_alive() {
+                    continue;
+                }
+                let g = working::gcd_u64(keeper_gcd, other.gcd);
+                if g == 0 {
+                    continue;
+                }
+                let m_1 = other.gcd / g;
+                let m_2 = keeper_gcd / g;
+
+                let mut new_keeper_gcd = keeper_gcd;
+                let mut scaled_keeper_entries = Vec::new();
+                let (l1_p, u1_p, l2_p, u2_p) = if m_1 == 1 {
+                    let Some(l2) = scale_row_bound(other_row.lower, 1, m_2) else {
+                        continue;
+                    };
+                    let Some(u2) = scale_row_bound(other_row.upper, 1, m_2) else {
+                        continue;
+                    };
+                    (keeper.lower, keeper.upper, l2, u2)
+                } else if other_row
+                    .lower
+                    .is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
+                    && other_row
+                        .upper
+                        .is_none_or(|v| i128::from(v) % i128::from(m_1) == 0)
+                    && let Some(l2) = scale_row_bound(other_row.lower, m_1, m_2)
+                    && let Some(u2) = scale_row_bound(other_row.upper, m_1, m_2)
+                {
+                    (keeper.lower, keeper.upper, l2, u2)
+                } else {
+                    let Some(next_gcd) = keeper_gcd.checked_mul(m_1) else {
+                        continue;
+                    };
+                    let coeff_limit = i128::from(term::Coefficient::LIMIT);
+                    let m1_i128 = i128::from(m_1);
+                    let mut entries_ok = true;
+                    scaled_keeper_entries.reserve(keeper.entries.len());
+                    for &(c, a) in &keeper.entries {
+                        let Some(scaled) = i128::from(a).checked_mul(m1_i128) else {
+                            entries_ok = false;
+                            break;
+                        };
+                        if scaled.abs() > coeff_limit {
+                            entries_ok = false;
+                            break;
+                        }
+                        if let Ok(q) = i64::try_from(scaled) {
+                            scaled_keeper_entries.push((c, q));
+                        } else {
+                            entries_ok = false;
+                            break;
+                        }
+                    }
+                    if !entries_ok {
+                        continue;
+                    }
+                    let Some(l1) = scale_row_bound(keeper.lower, 1, m_1) else {
+                        continue;
+                    };
+                    let Some(u1) = scale_row_bound(keeper.upper, 1, m_1) else {
+                        continue;
+                    };
+                    let Some(l2) = scale_row_bound(other_row.lower, 1, m_2) else {
+                        continue;
+                    };
+                    let Some(u2) = scale_row_bound(other_row.upper, 1, m_2) else {
+                        continue;
+                    };
+                    new_keeper_gcd = next_gcd;
+                    (l1, u1, l2, u2)
+                };
+
+                let same_sign = sigma_1 == other.sign;
+                let (l2_f, u2_f) = if same_sign {
+                    (l2_p, u2_p)
+                } else {
+                    let Some(nl) = negate_row_bound(u2_p) else {
+                        continue;
+                    };
+                    let Some(nu) = negate_row_bound(l2_p) else {
+                        continue;
+                    };
+                    (nl, nu)
+                };
+
+                let new_lo = match (l1_p, l2_f) {
+                    (None, b) => b,
+                    (a, None) => a,
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                };
+                let new_hi = match (u1_p, u2_f) {
+                    (None, b) => b,
+                    (a, None) => a,
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                };
+                if let (Some(lo), Some(hi)) = (new_lo, new_hi)
+                    && lo > hi
+                {
+                    return (working::WorkingStatus::Infeasible, scanned);
+                }
+
+                let keeper_owns_lower = !(l1_p.is_none() && l2_f.is_some()
+                    || matches!((l1_p, l2_f), (Some(a), Some(b)) if b > a));
+                let keeper_owns_upper = !(u1_p.is_none() && u2_f.is_some()
+                    || matches!((u1_p, u2_f), (Some(a), Some(b)) if b < a));
+
+                if let Some(keeper_mut) = self.rows.get_mut(keeper_idx) {
+                    if new_keeper_gcd != keeper_gcd {
+                        keeper_mut.entries = scaled_keeper_entries;
+                        keeper_gcd = new_keeper_gcd;
+                    }
+                    keeper_mut.lower = new_lo;
+                    keeper_mut.upper = new_hi;
+                }
+                self.eliminate_row(other_idx);
+                self.stats.rows.parallel_rows = self.stats.rows.parallel_rows.saturating_add(1);
+                if !keeper_owns_lower || !keeper_owns_upper {
+                    self.steps.push(presolve::Reduction::ParallelRowMerged {
+                        keeper: row::Id::new(head.row_idx),
+                        absorbed: row::Id::new(other.row_idx),
+                        same_sign,
+                        keeper_owns_lower,
+                        keeper_owns_upper,
+                    });
+                }
+            }
+        }
+
+        (working::WorkingStatus::Ready, scanned)
     }
 
     pub(super) fn propagate_activity_bounds(
@@ -1160,5 +1369,36 @@ impl working::Working {
             }
         }
         working::WorkingStatus::Ready
+    }
+}
+
+fn scale_row_bound(side: Option<i64>, div: u64, mul: u64) -> Option<Option<i64>> {
+    match side {
+        None => Some(None),
+        Some(v) => {
+            let v_i128 = i128::from(v);
+            let div_i128 = i128::from(div);
+            if div_i128 == 0 || v_i128 % div_i128 != 0 {
+                return None;
+            }
+            let scaled = (v_i128 / div_i128).checked_mul(i128::from(mul))?;
+            if !column::Bounds::admits(scaled) {
+                return None;
+            }
+            Some(Some(i64::try_from(scaled).ok()?))
+        }
+    }
+}
+
+fn negate_row_bound(side: Option<i64>) -> Option<Option<i64>> {
+    match side {
+        None => Some(None),
+        Some(v) => {
+            let neg = i128::from(v).checked_neg()?;
+            if !column::Bounds::admits(neg) {
+                return None;
+            }
+            Some(Some(i64::try_from(neg).ok()?))
+        }
     }
 }

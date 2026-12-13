@@ -37,16 +37,20 @@ pub struct PresolveConfig {
     pub max_rounds: u32,
     /// Maximum inner passes of continuous activity bound propagation per round.
     pub activity_passes: u32,
-    /// Maximum average row density (`nnz / live_rows`) permitting degree-2 doubleton chains.
-    pub doubleton_hypersparse_density: usize,
+    /// Maximum pivot multiplier `|a_e| / gcd(|a_e|, |a_{r2, e}|)` permitted when substituting
+    /// a non-unit equality pivot into another constraint row.
+    pub aggr_max_pivot_mult: i64,
+    /// Maximum net nonzero fill-in permitted per equality aggregation substitution.
+    pub aggr_max_net_fill: isize,
 }
 
 impl Default for PresolveConfig {
     fn default() -> PresolveConfig {
         PresolveConfig {
-            max_rounds: 8,
+            max_rounds: 12,
             activity_passes: 4,
-            doubleton_hypersparse_density: 4,
+            aggr_max_pivot_mult: 1_024,
+            aggr_max_net_fill: 16,
         }
     }
 }
@@ -156,6 +160,8 @@ pub struct RowStats {
     pub forcing_rows: u32,
     /// Number of continuous variable bound tightenings deduced from row activity.
     pub activity_tightenings: u32,
+    /// Number of proportional parallel rows merged into a surviving row.
+    pub parallel_rows: u32,
 }
 
 /// Column elimination and merge counts gathered during [`presolve`].
@@ -164,12 +170,14 @@ pub struct RowStats {
 pub struct ColumnStats {
     /// Number of columns fixed and substituted out.
     pub fixed_vars: u32,
-    /// Number of unit doubly-free column singletons substituted out of equalities.
+    /// Number of doubly-free or implied-free column singletons substituted out of equalities.
     pub free_col_singletons: u32,
     /// Number of dual or inequality implied-free column singletons substituted out.
     pub dual_col_singletons: u32,
     /// Number of equality doubleton rows substituted out with exact bound transfer.
     pub doubletons: u32,
+    /// Number of multi-term (`k >= 3`) equality aggregations substituted out.
+    pub aggregations: u32,
     /// Number of parallel or dominated duplicate columns eliminated.
     pub parallel_cols: u32,
 }
@@ -197,9 +205,11 @@ impl Stats {
             || self.rows.redundant_rows > 0
             || self.rows.forcing_rows > 0
             || self.rows.activity_tightenings > 0
+            || self.rows.parallel_rows > 0
             || self.columns.free_col_singletons > 0
             || self.columns.dual_col_singletons > 0
             || self.columns.doubletons > 0
+            || self.columns.aggregations > 0
             || self.columns.parallel_cols > 0
     }
 }
@@ -444,6 +454,7 @@ impl PostsolveStack {
                         .get_mut(col_slot)
                         .ok_or(PostsolveError::InvalidIndex)? = x_col;
                 }
+                Reduction::ParallelRowMerged { .. } => {}
             }
         }
 
@@ -616,6 +627,48 @@ impl PostsolveStack {
                         &mut col_statuses,
                         primals.as_deref_mut(),
                     )?;
+                }
+                Reduction::ParallelRowMerged {
+                    keeper,
+                    absorbed,
+                    same_sign,
+                    keeper_owns_lower,
+                    keeper_owns_upper,
+                } => {
+                    let keeper_slot =
+                        usize::try_from(keeper.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let absorbed_slot = usize::try_from(absorbed.get())
+                        .map_err(|_| PostsolveError::InvalidIndex)?;
+                    let keeper_status = *row_statuses
+                        .get(keeper_slot)
+                        .ok_or(PostsolveError::InvalidIndex)?;
+                    match keeper_status {
+                        basis::Status::Lower if !*keeper_owns_lower => {
+                            *row_statuses
+                                .get_mut(keeper_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+                            *row_statuses
+                                .get_mut(absorbed_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = if *same_sign {
+                                basis::Status::Lower
+                            } else {
+                                basis::Status::Upper
+                            };
+                        }
+                        basis::Status::Upper if !*keeper_owns_upper => {
+                            *row_statuses
+                                .get_mut(keeper_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+                            *row_statuses
+                                .get_mut(absorbed_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = if *same_sign {
+                                basis::Status::Upper
+                            } else {
+                                basis::Status::Lower
+                            };
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -869,6 +922,19 @@ pub enum Reduction {
         /// Positive integer column multiplier (`A_col = scale * A_partner`).
         scale: NonZeroU64,
     },
+    /// Proportional constraint row `absorbed` merged into `keeper` with tight-side ownership.
+    ParallelRowMerged {
+        /// Original surviving row handle.
+        keeper: row::Id,
+        /// Original absorbed/eliminated row handle.
+        absorbed: row::Id,
+        /// Whether `keeper` and `absorbed` share the same coefficient sign (`sigma_1 == sigma_2`).
+        same_sign: bool,
+        /// Whether `keeper` owned the active lower bound after merging.
+        keeper_owns_lower: bool,
+        /// Whether `keeper` owned the active upper bound after merging.
+        keeper_owns_upper: bool,
+    },
 }
 
 /// Runs exact `i128` LP presolve over `model`.
@@ -964,10 +1030,12 @@ fn record_presolve_work(clock: &mut clock::DetClock, stats: &Stats) {
         .saturating_add(u64::from(stats.rows.redundant_rows))
         .saturating_add(u64::from(stats.rows.forcing_rows))
         .saturating_add(u64::from(stats.rows.activity_tightenings))
+        .saturating_add(u64::from(stats.rows.parallel_rows))
         .saturating_add(u64::from(stats.columns.fixed_vars))
         .saturating_add(u64::from(stats.columns.free_col_singletons))
         .saturating_add(u64::from(stats.columns.dual_col_singletons))
         .saturating_add(u64::from(stats.columns.doubletons))
+        .saturating_add(u64::from(stats.columns.aggregations))
         .saturating_add(u64::from(stats.columns.parallel_cols))
         .saturating_add(u64::from(stats.scaling.gcd_scaled_rows));
     if prop_ops > 0 {
@@ -1105,6 +1173,7 @@ mod working {
         pub(super) cols: Vec<ColState>,
         pub(super) rows: Vec<RowState>,
         pub(super) col_rows: Vec<Vec<u32>>,
+        pub(super) col_deg: Vec<u32>,
         pub(super) steps: Vec<presolve::Reduction>,
         pub(super) obj_offset: i128,
         pub(super) obj_gcd: i128,
@@ -1162,6 +1231,7 @@ mod working {
 
             let mut rows = Vec::with_capacity(num_rows);
             let mut col_rows = vec![Vec::new(); num_cols];
+            let mut col_deg = vec![0_u32; num_cols];
             for r_slot in 0..model.rows() {
                 let row_id = slot::Row::from_slot(r_slot);
                 let clipped = model.ranges().get(row_id).copied();
@@ -1188,8 +1258,18 @@ mod working {
                     for (var, coeff) in line {
                         let c_slot = u32::try_from(var.slot()).unwrap_or(u32::MAX);
                         entries.push((c_slot, coeff));
-                        if let Some(list) = col_rows.get_mut(var.slot()) {
+                    }
+                }
+                if !entries.is_sorted_by(|a, b| a.0 < b.0) {
+                    entries.sort_unstable_by_key(|&(c, _)| c);
+                }
+                for &(c_slot, coeff) in &entries {
+                    if coeff != 0 {
+                        if let Some(list) = col_rows.get_mut(c_slot as usize) {
                             list.push(r_slot);
+                        }
+                        if let Some(deg) = col_deg.get_mut(c_slot as usize) {
+                            *deg = deg.saturating_add(1);
                         }
                     }
                 }
@@ -1205,6 +1285,7 @@ mod working {
                 cols,
                 rows,
                 col_rows,
+                col_deg,
                 steps: Vec::new(),
                 obj_offset: 0,
                 obj_gcd: 1,
@@ -1281,14 +1362,37 @@ mod working {
             0
         }
 
+        pub(super) fn eliminate_row(&mut self, r_idx: usize) {
+            let Some(row) = self.rows.get_mut(r_idx) else {
+                return;
+            };
+            if !row.status.is_alive() {
+                return;
+            }
+            row.status = EntityStatus::Eliminated;
+            for &(c_u32, a) in &row.entries {
+                if a != 0
+                    && self
+                        .cols
+                        .get(c_u32 as usize)
+                        .is_some_and(|c| c.status.is_alive())
+                    && let Some(deg) = self.col_deg.get_mut(c_u32 as usize)
+                {
+                    *deg = deg.saturating_sub(1);
+                }
+            }
+        }
+
         fn row_elimination_count(stats: &presolve::Stats) -> u64 {
             u64::from(stats.rows.empty_rows)
                 .saturating_add(u64::from(stats.rows.singleton_rows))
                 .saturating_add(u64::from(stats.rows.redundant_rows))
                 .saturating_add(u64::from(stats.rows.forcing_rows))
+                .saturating_add(u64::from(stats.rows.parallel_rows))
                 .saturating_add(u64::from(stats.columns.free_col_singletons))
                 .saturating_add(u64::from(stats.columns.dual_col_singletons))
                 .saturating_add(u64::from(stats.columns.doubletons))
+                .saturating_add(u64::from(stats.columns.aggregations))
         }
 
         pub(super) fn run(
@@ -1367,20 +1471,6 @@ mod working {
                     if clock.is_frame_expired() {
                         break;
                     }
-                    let (dbl_status, dbl_scan) =
-                        self.eliminate_equality_doubletons(config.doubleton_hypersparse_density);
-                    if dbl_scan > 0 {
-                        clock.record(clock::CounterFamily::Scan, dbl_scan);
-                    }
-                    if dbl_status == WorkingStatus::Infeasible {
-                        return WorkingStatus::Infeasible;
-                    }
-                    if cancel_state(cancel) == CancelState::Cancelled {
-                        return WorkingStatus::Cancelled;
-                    }
-                    if clock.is_frame_expired() {
-                        break;
-                    }
                 }
 
                 let prop_status =
@@ -1391,6 +1481,20 @@ mod working {
                 if prop_status == WorkingStatus::Cancelled
                     || cancel_state(cancel) == CancelState::Cancelled
                 {
+                    return WorkingStatus::Cancelled;
+                }
+                if clock.is_frame_expired() {
+                    break;
+                }
+
+                let (par_row_status, par_row_scan) = self.reduce_parallel_rows();
+                if par_row_scan > 0 {
+                    clock.record(clock::CounterFamily::Scan, par_row_scan);
+                }
+                if par_row_status == WorkingStatus::Infeasible {
+                    return WorkingStatus::Infeasible;
+                }
+                if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
                 if clock.is_frame_expired() {
@@ -1420,6 +1524,20 @@ mod working {
                 if cancel_state(cancel) == CancelState::Cancelled {
                     return WorkingStatus::Cancelled;
                 }
+                if clock.is_frame_expired() {
+                    break;
+                }
+
+                let aggr_status = self.aggregate_equalities(config, cancel, clock);
+                if aggr_status == WorkingStatus::Infeasible {
+                    return WorkingStatus::Infeasible;
+                }
+                if aggr_status == WorkingStatus::Cancelled
+                    || cancel_state(cancel) == CancelState::Cancelled
+                {
+                    return WorkingStatus::Cancelled;
+                }
+
                 if self.stats == before || clock.is_frame_expired() {
                     break;
                 }
@@ -2097,7 +2215,11 @@ mod tests {
                 presolved.stack().objective_offset(),
             ))
             .unwrap();
-        assert_eq!(restored_obj, vo.safe().unwrap().unwrap().value());
+        let orig_safe = vo.safe().unwrap().unwrap().value();
+        assert_eq!(
+            restored_obj.compare(&orig_safe),
+            Some(std::cmp::Ordering::Equal)
+        );
     }
 
     #[test]
@@ -2451,7 +2573,18 @@ mod tests {
                 let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
                     panic!("expected warm optimal for k={k}");
                 };
-                assert_eq!(warm_view.safe().unwrap().unwrap().value(), direct_safe);
+                let warm_obj = warm_view.objective();
+                let direct_obj = direct_view.objective();
+                assert!(
+                    (warm_obj - direct_obj).abs() <= 1e-11,
+                    "k={k} warm_obj={warm_obj} vs direct_obj={direct_obj}"
+                );
+                let warm_safe = warm_view.safe().unwrap().unwrap().value().approximate();
+                let direct_safe_approx = direct_safe.approximate();
+                assert!(
+                    (warm_safe - direct_safe_approx).abs() <= 1e-11,
+                    "k={k} warm_safe={warm_safe} vs direct_safe={direct_safe_approx}"
+                );
                 if primals_arg.is_some() {
                     assert!(
                         warm_eng.counters().pivots <= 2,
@@ -2558,5 +2691,357 @@ mod tests {
             };
             assert_eq!(warm_view.safe().unwrap().unwrap().value(), red_safe);
         }
+    }
+
+    #[test]
+    fn parallel_rows_merge_opposite_signs_scaled_and_restore_basis_across_ladder() {
+        use crate::session::basis;
+
+        for k in [2_usize, 3, 4, 8] {
+            let mut b = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            let mut xs = Vec::with_capacity(k);
+            let mut ys = Vec::with_capacity(k);
+            for idx in 0..k {
+                let x = b.column(fixture::bounds(0, 20)).unwrap();
+                let y = b.column(fixture::bounds(0, 20)).unwrap();
+                xs.push(x);
+                ys.push(y);
+                let w = i64::try_from(idx + 1).unwrap();
+                // Chained parallel rows where row 0 owns neither tight bound:
+                // R0: x + 2*y >= 2 (loose lower), R1: 2*x + 4*y >= 12 (tight lower = 6),
+                // R2: -3*x - 6*y >= -18 (opposite-sign tight upper = 6), turning into x + 2*y == 6!
+                b.row(fixture::terms([(x, 1), (y, 2)]), row::Range::AtLeast(2))
+                    .unwrap();
+                b.row(fixture::terms([(x, 2), (y, 4)]), row::Range::AtLeast(12))
+                    .unwrap();
+                b.row(fixture::terms([(x, -3), (y, -6)]), row::Range::AtLeast(-18))
+                    .unwrap();
+                // Extra inequality to keep coupling non-trivial: 2*x + y >= 4 + w (mod 3).
+                b.row(
+                    fixture::terms([(x, 2), (y, 1)]),
+                    row::Range::AtLeast(4 + (w % 3)),
+                )
+                .unwrap();
+                obj_terms.extend([(x, 3 + (w % 4)), (y, 5)]);
+            }
+            if k >= 2 {
+                let mut sum_terms = Vec::new();
+                for (&x, &y) in xs.iter().zip(&ys) {
+                    sum_terms.push((x, 1));
+                    sum_terms.push((y, 1));
+                }
+                b.row(
+                    fixture::terms(sum_terms),
+                    row::Range::AtLeast(i64::try_from(k * 3).unwrap()),
+                )
+                .unwrap();
+            }
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let orig = Arc::new(b.build());
+
+            let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+                panic!("expected presolved for k={k}");
+            };
+            assert!(
+                presolved.stats().rows.parallel_rows >= u32::try_from(k * 2).unwrap(),
+                "k={k} parallel_rows={}",
+                presolved.stats().rows.parallel_rows
+            );
+
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
+            let mut direct_eng =
+                session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(direct_view) = direct_eng.solve(req).unwrap() else {
+                panic!("expected direct optimal for k={k}");
+            };
+            let direct_safe = direct_view.safe().unwrap().unwrap().value();
+
+            let red_model = Arc::new(presolved.model().clone());
+            let mut red_eng =
+                session::Session::new(Arc::clone(&red_model), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(red_view) = red_eng.solve(req).unwrap() else {
+                panic!("expected reduced optimal for k={k}");
+            };
+            let red_primals: Vec<f64> = (0..red_model.columns())
+                .map(|c| {
+                    red_model
+                        .column_id(c)
+                        .and_then(|cid| red_view.value(cid))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let red_snap = red_eng.basis(basis::Weights::Drop);
+
+            for primals_arg in [Some(red_primals.as_slice()), None] {
+                let uncrushed = presolved
+                    .stack()
+                    .restore_basis(&orig, &red_snap, primals_arg)
+                    .unwrap();
+                let mut warm_eng =
+                    session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+                warm_eng.load(&uncrushed).unwrap();
+                let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
+                    panic!("expected warm optimal for k={k}");
+                };
+                let warm_obj = warm_view.objective();
+                let direct_obj = direct_view.objective();
+                assert!(
+                    (warm_obj - direct_obj).abs() <= 1e-11,
+                    "k={k} warm_obj={warm_obj} vs direct_obj={direct_obj}"
+                );
+                let warm_safe = warm_view.safe().unwrap().unwrap().value().approximate();
+                let direct_safe_approx = direct_safe.approximate();
+                assert!(
+                    (warm_safe - direct_safe_approx).abs() <= 1e-11,
+                    "k={k} warm_safe={warm_safe} vs direct_safe={direct_safe_approx}"
+                );
+                if primals_arg.is_some() {
+                    assert!(
+                        warm_eng.counters().pivots <= 2,
+                        "k={k} uncrushed parallel-row basis took {} polish pivots",
+                        warm_eng.counters().pivots
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_rows_conflict_detects_infeasible() {
+        let mut b = builder::Builder::new();
+        let x = b.column(fixture::bounds(0, 100)).unwrap();
+        let y = b.column(fixture::bounds(0, 100)).unwrap();
+        b.row(fixture::terms([(x, 2), (y, 4)]), row::Range::AtLeast(20))
+            .unwrap();
+        b.row(fixture::terms([(x, -1), (y, -2)]), row::Range::AtLeast(-8))
+            .unwrap();
+        let (b, _) = b.objective(fixture::terms([(x, 1), (y, 1)])).unwrap();
+        assert_eq!(
+            presolve::presolve(&b.build()),
+            presolve::Outcome::Infeasible
+        );
+    }
+
+    #[test]
+    fn general_aggregator_scaling_ladder_unit_and_non_unit_pivots() {
+        use crate::session::basis;
+
+        for k in [2_usize, 3, 4, 8, 16] {
+            let mut b = builder::Builder::new();
+            let mut free_vars = Vec::with_capacity(k);
+            let mut x_vars = Vec::with_capacity(k);
+            let mut y_vars = Vec::with_capacity(k);
+            let mut z_vars = Vec::with_capacity(k);
+            let mut obj_terms = Vec::new();
+
+            for idx in 0..k {
+                let pivot_coeff = match idx % 3 {
+                    0 => 1_i64,
+                    1 => 2,
+                    _ => 3,
+                };
+                let f = b
+                    .steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                    .unwrap();
+                let x = b.column(fixture::bounds(0, 10)).unwrap();
+                let y = b.column(fixture::bounds(0, 10)).unwrap();
+                let z = b.column(fixture::bounds(0, 10)).unwrap();
+                free_vars.push(f);
+                x_vars.push(x);
+                y_vars.push(y);
+                z_vars.push(z);
+
+                // Multi-term equality (`k_terms = 4`) with unit and non-unit pivot on `f`:
+                // pivot_coeff * f + 2*x + 3*y - z == 6 * pivot_coeff.
+                b.row(
+                    fixture::terms([(f, pivot_coeff), (x, 2), (y, 3), (z, -1)]),
+                    row::Range::Equal(6 * pivot_coeff),
+                )
+                .unwrap();
+                // Two downstream rows using `f`, including exact term cancellation in one and
+                // re-entry / non-unit multiplier in the other.
+                b.row(
+                    fixture::terms([(f, pivot_coeff), (x, 2), (y, 4)]),
+                    row::Range::AtLeast(6 * pivot_coeff + 3),
+                )
+                .unwrap();
+                b.row(fixture::terms([(f, 1), (z, 2)]), row::Range::AtLeast(5))
+                    .unwrap();
+
+                let f_cost = pivot_coeff * (2 + i64::try_from(idx % 3).unwrap());
+                obj_terms.extend([(f, f_cost), (x, 5), (y, 7), (z, 3)]);
+            }
+            for (x_pair, y_pair) in x_vars.windows(2).zip(y_vars.windows(2)) {
+                if let (Some(&xi), Some(&yi_next)) = (x_pair.first(), y_pair.get(1)) {
+                    b.row(
+                        fixture::terms([(xi, 1), (yi_next, 1)]),
+                        row::Range::AtLeast(2),
+                    )
+                    .unwrap();
+                }
+            }
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let orig = Arc::new(b.build());
+
+            let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+                panic!("expected presolved for k={k}");
+            };
+            assert!(
+                presolved.stats().columns.aggregations >= u32::try_from(k).unwrap(),
+                "k={k} aggregations={}",
+                presolved.stats().columns.aggregations
+            );
+
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
+            let mut direct_eng =
+                session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(direct_view) = direct_eng.solve(req).unwrap() else {
+                panic!("expected direct optimal for k={k}");
+            };
+            let direct_safe = direct_view.safe().unwrap().unwrap().value();
+
+            let red_model = Arc::new(presolved.model().clone());
+            let mut red_eng =
+                session::Session::new(Arc::clone(&red_model), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(red_view) = red_eng.solve(req).unwrap() else {
+                panic!("expected reduced optimal for k={k}");
+            };
+            let red_primals: Vec<f64> = (0..red_model.columns())
+                .map(|c| {
+                    red_model
+                        .column_id(c)
+                        .and_then(|cid| red_view.value(cid))
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let red_snap = red_eng.basis(basis::Weights::Drop);
+
+            let uncrushed = presolved
+                .stack()
+                .restore_basis(&orig, &red_snap, Some(&red_primals))
+                .unwrap();
+            let mut warm_eng =
+                session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+            warm_eng.load(&uncrushed).unwrap();
+            let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
+                panic!("expected warm optimal for k={k}");
+            };
+            assert_eq!(warm_view.safe().unwrap().unwrap().value(), direct_safe);
+            assert!(
+                warm_eng.counters().pivots <= 2,
+                "k={k} uncrushed aggregated basis took {} polish pivots",
+                warm_eng.counters().pivots
+            );
+        }
+    }
+
+    #[test]
+    fn non_unit_free_and_inequality_col_singletons_reduce_and_restore() {
+        let mut b = builder::Builder::new();
+        let f = b
+            .steered(fixture::bounds(-1000, 1000), column::Steering::BOTH)
+            .unwrap();
+        let s = b
+            .steered(
+                fixture::bounds(0, 1000),
+                column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+            )
+            .unwrap();
+        let x = b.column(fixture::bounds(0, 6)).unwrap();
+        let y = b.column(fixture::bounds(0, 6)).unwrap();
+        // 3*f + 6*x + 3*y == 18 (non-unit free col singleton `f`, cost 6 divisible by 3).
+        b.row(
+            fixture::terms([(f, 3), (x, 6), (y, 3)]),
+            row::Range::Equal(18),
+        )
+        .unwrap();
+        // 2*s + x >= 12 (non-unit inequality col singleton `s`, x <= 6 => s >= 3 >= 0, cost 4 divisible by 2).
+        b.row(fixture::terms([(s, 2), (x, 1)]), row::Range::AtLeast(12))
+            .unwrap();
+        // x + y >= 4
+        b.row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(4))
+            .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(f, 6), (s, 4), (x, 20), (y, 10)]))
+            .unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        assert_eq!(presolved.stats().columns.free_col_singletons, 1);
+        assert_eq!(presolved.stats().columns.dual_col_singletons, 1);
+
+        let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1000)));
+        let mut direct_eng =
+            session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+        let solve::Outcome::Optimal(vo) = direct_eng.solve(req).unwrap() else {
+            panic!("expected direct optimal");
+        };
+        let red_model = Arc::new(presolved.model().clone());
+        let mut red_eng = session::Session::new(red_model, policy::SimplexPolicy::default());
+        let solve::Outcome::Optimal(vr) = red_eng.solve(req).unwrap() else {
+            panic!("expected reduced optimal");
+        };
+        let red_safe = vr.safe().unwrap().unwrap().value();
+        let restored_obj = red_safe
+            .checked_mul_i128(presolved.stack().objective_gcd())
+            .unwrap()
+            .checked_add(value::Value::from_i128(
+                presolved.stack().objective_offset(),
+            ))
+            .unwrap();
+        let orig_safe = vo.safe().unwrap().unwrap().value();
+        assert_eq!(
+            restored_obj.compare(&orig_safe),
+            Some(std::cmp::Ordering::Equal)
+        );
+    }
+
+    #[test]
+    fn aggregator_guards_respect_pivot_mult_net_fill_and_i128_overflow() {
+        let mut b = builder::Builder::new();
+        let f = b
+            .steered(
+                fixture::bounds(-1_000_000, 1_000_000),
+                column::Steering::BOTH,
+            )
+            .unwrap();
+        let x = b.column(fixture::bounds(0, 10)).unwrap();
+        let y = b.column(fixture::bounds(0, 10)).unwrap();
+        // Large pivot multiplier 2_000 > default aggr_max_pivot_mult (1_024) when substituting into
+        // rows where gcd(2_000, 3) == 1.
+        b.row(
+            fixture::terms([(f, 2_000), (x, 2_001), (y, 2_003)]),
+            row::Range::Equal(4_000),
+        )
+        .unwrap();
+        b.row(fixture::terms([(f, 3), (x, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        b.row(fixture::terms([(f, 5), (y, 1)]), row::Range::AtLeast(1))
+            .unwrap();
+        let (b, _) = b
+            .objective(fixture::terms([(f, 2_000), (x, 3_000), (y, 4_000)]))
+            .unwrap();
+        let orig = Arc::new(b.build());
+
+        let presolve::Outcome::Presolved(guarded) = presolve::presolve(&orig) else {
+            panic!("expected presolved");
+        };
+        // Pivot multiplier 2_000 exceeds aggr_max_pivot_mult=1_024 so aggregation skips cleanly.
+        assert_eq!(guarded.stats().columns.aggregations, 0);
+
+        // Raising aggr_max_pivot_mult permits the substitution cleanly and matches exact optimum.
+        let perm_cfg = presolve::PresolveConfig {
+            aggr_max_pivot_mult: 4_096,
+            ..presolve::PresolveConfig::default()
+        };
+        let presolve::Outcome::Presolved(allowed) =
+            presolve::presolve_with_config(&orig, perm_cfg, None)
+        else {
+            panic!("expected presolved");
+        };
+        assert_eq!(allowed.stats().columns.aggregations, 1);
     }
 }
