@@ -1524,7 +1524,8 @@ pub struct BeforeLpGatePolicy {
     /// Maximum concurrent workers executing the jobs of one pre-LP stage.
     pub max_race_workers: WorkerCount,
     /// Model-local ceiling bounding the combined pre-LP pipeline (root propagation, primal
-    /// stages, and continuous skeleton completions).
+    /// stages, and continuous skeleton completions), defaulting to `16_384` ticks (`~16.78M`
+    /// work units).
     ///
     /// When the sum of the unscaled stage limits exceeds this ceiling, `BeforeLpGate::decide`
     /// scales every stage proportionally so each stage retains its share while keeping Node 0
@@ -1551,39 +1552,35 @@ pub struct BeforeLpGatePolicy {
     pub propagation: PreLpStageLimit,
     /// Limit of the box/lock rounding and one-opt repair stage.
     ///
-    /// The default grants `4` work units per nonzero plus `16` per integer column (for two jobs,
-    /// so `12` work units per nonzero on pure binary models with `integers ~ 0.5 * nnz` while
-    /// keeping large-continuous models lean) and a `4_096` base (`2_048` each). After honest
-    /// metering of trail/propagator setup (`0.22`), initial root sweep (`0.75`, which fits the
-    /// quarter-frame cap whenever a job gets at least `3` per nonzero), three rounding modes
-    /// (`~2.5-4.5` including interval-sweep `Scan` and indicator/cardinality `Polish` touches),
-    /// and skeleton completion headroom on mixed models, one full pass fits cleanly inside the
-    /// scaled budget.
+    /// The default grants `8` work units per nonzero across two jobs (`4` each), `4` per
+    /// integer column (`2` each), and a `4_096` base (`2_048` each). After honest metering of
+    /// trail/propagator setup (`0.22`), initial root sweep (`0.75`, fitting the quarter-frame
+    /// cap whenever a job gets at least `3` per nonzero), three rounding modes (`~2.5-4.5`
+    /// including interval-sweep `Scan` and indicator/cardinality `Polish` touches), and
+    /// skeleton completion headroom on mixed models, one full pass fits cleanly inside the
+    /// stage budget while keeping continuous-heavy relaxations lean.
     pub box_repair: PreLpStageLimit,
     /// Limit of the fix-and-propagate stage (including its partial-fixing sub-MIP).
     ///
-    /// `12` work units per nonzero across two jobs (`6` each), `8` per integer (`4` each), and
-    /// a `24_576` base (`12_288` each), matching `16` work units per nonzero on pure binary
-    /// models while ensuring each lock-fixing job covers at least one complete fixing order
-    /// (`~5.5-6.2` work units per nonzero) even when integer columns are sparse. Each
-    /// lock-fixing pass pays for order metric scans, setup, initial root propagation, corners
-    /// plus interval sweep, guard/clause cover setup and trail-sync `Scan` operations, one
-    /// priced fixing order, and tail repair, while the sibling implication-graph pass shares
-    /// the symmetric budget.
+    /// `14` work units per nonzero across two jobs (`7` each), `6` per integer (`3` each), and
+    /// a `24_576` base (`12_288` each): each lock-fixing pass pays for order metric scans,
+    /// setup, initial root propagation, corners plus interval sweep, guard/clause cover setup
+    /// and trail-sync `Scan` operations, one priced fixing order, and tail repair, while the
+    /// sibling implication-graph pass shares the symmetric budget.
     pub fix_propagate: PreLpStageLimit,
     /// Limit of the rapid constructive search stage.
     ///
-    /// The default grants `4` work units per nonzero for three jobs (rapid clique search,
-    /// set-cover construction, shift-and-propagate), `16` per integer, and a `12_288` base
-    /// (`4_096` each), matching `12` work units per nonzero on pure binary models while
-    /// bounding overhead on large continuous relaxations.
+    /// The default grants `8` work units per nonzero for three jobs (rapid clique search,
+    /// set-cover construction, shift-and-propagate), `4` per integer, and a `12_288` base
+    /// (`4_096` each), covering clause/cover extraction, trail synchronization, root propagation,
+    /// interval sweep repair, and skeleton completion headroom on pure and mixed models.
     pub constructive: PreLpStageLimit,
     /// Limit of the jump/walk repair stage.
     ///
     /// A walk step costs about twice the length of its column's rows, so a sweep (one step per
     /// movable column, or per row when rows are fewer) is not a fixed cost per nonzero. The
-    /// walk's idle rule ends a pass after a few sweeps without progress; `28` work units per
-    /// nonzero, `12` per integer, and a `12_288` base keep jump/walk local search as the
+    /// walk's idle rule ends a pass after a few sweeps without progress; `36` work units per
+    /// nonzero, `4` per integer, and a `12_288` base keep jump/walk local search as the
     /// dominant pre-LP share without starving root LP execution.
     pub walk_repair: PreLpStageLimit,
 }
@@ -1634,12 +1631,12 @@ impl Default for BeforeLpGatePolicy {
             enabled: Switch::On,
             skip_when_incumbent_present: Switch::On,
             max_race_workers: WorkerCount::const_clamped(4),
-            total_work_cap: DetBudget::from_ticks(11_264),
+            total_work_cap: DetBudget::from_ticks(16_384),
             propagation: PreLpStageLimit::new(1_024, 1, 0),
-            box_repair: PreLpStageLimit::new(4_096, 4, 16),
-            fix_propagate: PreLpStageLimit::new(24_576, 12, 8),
-            constructive: PreLpStageLimit::new(12_288, 4, 16),
-            walk_repair: PreLpStageLimit::new(12_288, 28, 12),
+            box_repair: PreLpStageLimit::new(4_096, 8, 4),
+            fix_propagate: PreLpStageLimit::new(24_576, 14, 6),
+            constructive: PreLpStageLimit::new(12_288, 8, 4),
+            walk_repair: PreLpStageLimit::new(12_288, 36, 4),
         }
     }
 }
