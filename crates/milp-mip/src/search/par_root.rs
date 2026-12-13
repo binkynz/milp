@@ -1452,7 +1452,7 @@ mod tests {
 
     use crate::branch::{reduced_costs, state};
     use crate::cuts::pool;
-    use crate::heur::scheduler;
+    use crate::heur::{self, scheduler};
     use crate::kernel::metrics;
     use crate::lp_bridge::{direct, session};
     use crate::policy;
