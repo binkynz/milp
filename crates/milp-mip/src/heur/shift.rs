@@ -21,10 +21,13 @@ use crate::{heur, policy};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShiftConfig {
     /// Maximum initial seed starts explored within budget (`<= 8`).
+    #[deprecated(note = "governed by DetClock budget in run_shift")]
     pub max_starts: usize,
     /// Number of breakpoint repair sweeps per start.
+    #[deprecated(note = "governed by DetClock budget in run_shift")]
     pub repair_passes: usize,
     /// Stride length per incremental bound synchronization chunk.
+    #[deprecated(note = "governed by internal adaptive synchronization stride")]
     pub width_sync_stride: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
@@ -39,6 +42,7 @@ impl ShiftConfig {
 }
 
 impl Default for ShiftConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             max_starts: 8,
@@ -448,9 +452,14 @@ pub(crate) fn run_shift_in_suite(
     let base_prop_mark = prop.mark();
 
     let lin_weights = vec![1_u64; km.num_linear()];
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(km.num_linear().div_ceil(8).max(1)).unwrap_or(1),
+    );
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut best_partial: Option<(usize, Vec<i64>)> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
+    #[allow(deprecated)]
     let starts = cfg.max_starts.clamp(1, 8);
 
     for start_idx in 0..starts {
@@ -598,7 +607,7 @@ pub(crate) fn run_shift_in_suite(
                     cancel,
                     clock,
                 )?;
-                record_shift_outcome(emitted, &mut best, &mut skeletons);
+                record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
             }
             break;
         };
@@ -610,7 +619,9 @@ pub(crate) fn run_shift_in_suite(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
         );
-        let mut sync_cursor = WidthSyncCursor::new(cfg.width_sync_stride);
+        #[allow(deprecated)]
+        let width_sync_stride = cfg.width_sync_stride;
+        let mut sync_cursor = WidthSyncCursor::new(width_sync_stride);
 
         if !inc.is_all_satisfied() {
             let step_view = IntegerStepView {
@@ -639,12 +650,15 @@ pub(crate) fn run_shift_in_suite(
                 }
             }
 
+            #[allow(deprecated)]
             let max_moves = ncols.saturating_mul(cfg.repair_passes.max(1)).max(16);
+            #[allow(deprecated)]
+            let width_stride = cfg.width_sync_stride.max(1);
             for move_idx in 0..max_moves {
                 if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
                     break;
                 }
-                if move_idx % cfg.width_sync_stride.max(1) == 0 {
+                if move_idx % width_stride == 0 {
                     let mut buf = SyncBuffers {
                         vals: &mut vals,
                         inc: &mut inc,
@@ -735,7 +749,7 @@ pub(crate) fn run_shift_in_suite(
                 cancel,
                 clock,
             )?;
-            record_shift_outcome(emitted, &mut best, &mut skeletons);
+            record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
             break;
         }
         if !verify::has_continuous_columns(km)
@@ -755,7 +769,7 @@ pub(crate) fn run_shift_in_suite(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}
@@ -769,7 +783,7 @@ pub(crate) fn run_shift_in_suite(
     {
         let emitted =
             verify::complete_or_defer_i64(km, partial_vals, lp_policy, target, cancel, clock)?;
-        record_shift_outcome(emitted, &mut best, &mut skeletons);
+        record_shift_outcome(emitted, &mut best, &mut skeletons, clock);
     }
 
     if let Some(cand) = best {
@@ -1263,6 +1277,7 @@ fn record_shift_outcome(
     outcome: verify::RuleOutcome,
     best: &mut Option<heur::PrimalCandidate>,
     skeletons: &mut Vec<verify::PendingSkeleton>,
+    clock: &mut clock::DetClock,
 ) {
     match outcome {
         verify::RuleOutcome::Candidate(cand) => {
@@ -1275,7 +1290,7 @@ fn record_shift_outcome(
         }
         verify::RuleOutcome::PendingSkeletons(list) => {
             for skel in list {
-                verify::push_unique_skeleton(skeletons, skel);
+                verify::push_unique_skeleton(skeletons, skel, clock);
             }
         }
         verify::RuleOutcome::None => {}

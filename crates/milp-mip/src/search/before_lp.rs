@@ -379,8 +379,13 @@ fn run_stage(
     let job_budget = req.stage_plan.job_budget_sub_ticks();
     let completion_headroom = if km.has_continuous_columns() {
         let floor = clock::DetClock::work_units_to_sub_ticks(suite::SIBLING_COMPLETION_MIN_WU);
-        suite::sibling_completion_cap_sub(km, &metrics::Metrics::new(), None)
-            .min(job_budget.max(floor))
+        suite::sibling_completion_cap_for_policy(
+            km,
+            &metrics::Metrics::new(),
+            &req.mip_policy.lp_bridge,
+            None,
+        )
+        .min(job_budget.max(floor))
     } else {
         0
     };
@@ -1381,5 +1386,44 @@ mod tests {
                 crate::kernel::regime::IncumbentState::Absent
             }
         );
+    }
+
+    #[test]
+    fn pre_lp_skip_when_incumbent_present_independently_gates_before_lp_decide() {
+        let km = model::Model::from_problem(&cover_model(12, 24, 60)).unwrap();
+        let gate_pol = policy::BeforeLpGatePolicy {
+            skip_when_incumbent_present: policy::Switch::Off,
+            ..policy::BeforeLpGatePolicy::default()
+        };
+
+        let heur_run = policy::HeurPolicy {
+            enabled: policy::Switch::On,
+            pre_lp_enabled: policy::Switch::On,
+            pre_lp_skip_when_incumbent_present: policy::Switch::Off,
+            ..policy::HeurPolicy::default()
+        };
+        assert!(matches!(
+            before_lp::BeforeLpGate::decide(&gate_pol, &heur_run, &km, true, 1),
+            before_lp::GateDecision::Run(_)
+        ));
+
+        let heur_skip = policy::HeurPolicy {
+            pre_lp_skip_when_incumbent_present: policy::Switch::On,
+            ..heur_run
+        };
+        assert!(matches!(
+            before_lp::BeforeLpGate::decide(&gate_pol, &heur_skip, &km, true, 1),
+            before_lp::GateDecision::Skip
+        ));
+
+        // Master HeurPolicy::pre_lp_enabled == Off also gates decide before Stage 0 propagation.
+        let heur_off = policy::HeurPolicy {
+            pre_lp_enabled: policy::Switch::Off,
+            ..heur_run
+        };
+        assert!(matches!(
+            before_lp::BeforeLpGate::decide(&gate_pol, &heur_off, &km, false, 1),
+            before_lp::GateDecision::Skip
+        ));
     }
 }

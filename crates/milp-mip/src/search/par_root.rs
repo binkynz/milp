@@ -607,8 +607,9 @@ pub(crate) fn run_par_root(
             && (root_lp_spent >= policy::DetBudget::from_ticks(16).sub_ticks()
                 || par_pol.initial_lp_before_spawn.is_off());
 
-        let round_lp_cap =
-            policy::DetBudget::from_ticks(ROOT_ROUND_LP_BASE_TICKS << round_idx.min(3)).sub_ticks();
+        let round_lp_cap = root_lp_spent
+            .max(policy::DetBudget::from_ticks(ROOT_ROUND_LP_BASE_TICKS).sub_ticks())
+            .saturating_mul(1_u64 << round_idx.min(3));
         let base_worker_budget = mip_policy
             .search
             .budgets
@@ -1097,7 +1098,7 @@ fn run_single_thread_steering_heuristics(
     let km = &ctx.problems.kernel_model;
     let st = &ctx.problems.structure;
     let relaxed = steering_primals.map(|p| space::Relaxed::new(p.to_vec()));
-    let mut suite_driver = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+    let mut suite_driver = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
 
     let roles = &mip_policy.search.root_roles;
@@ -1111,20 +1112,22 @@ fn run_single_thread_steering_heuristics(
     let root_lp_ref =
         root_lp_spent.max(policy::DetBudget::from_ticks(SINGLE_THREAD_LP_BURST_TICKS).sub_ticks());
     let sweep_call = search::epoch::TreeRuleCosts::for_model(km, weights).sweep_call_sub_ticks(1);
-    let min_role_floor = policy::DetBudget::from_ticks(64).sub_ticks();
+    let scale_role = |share: policy::RootRoleShare| {
+        if share.weight_per_mille.get() == 0 {
+            0
+        } else {
+            share
+                .share_sub_ticks(root_lp_ref, has_incumbent)
+                .max(sweep_call)
+        }
+    };
     let passes: [(u64, &[heur::ledger::RuleFamily]); 3] = [
         (
-            roles
-                .jump
-                .share_sub_ticks(root_lp_ref, has_incumbent)
-                .max(min_role_floor),
+            scale_role(roles.jump),
             &[heur::ledger::RuleFamily::FeasibilityJump][..],
         ),
         (
-            roles
-                .constructive
-                .share_sub_ticks(root_lp_ref, has_incumbent)
-                .max(sweep_call),
+            scale_role(roles.constructive),
             &[
                 heur::ledger::RuleFamily::Shift,
                 heur::ledger::RuleFamily::SetCover,
@@ -1132,10 +1135,7 @@ fn run_single_thread_steering_heuristics(
             ][..],
         ),
         (
-            roles
-                .dive_secondary
-                .share_sub_ticks(root_lp_ref, has_incumbent)
-                .max(min_role_floor),
+            scale_role(roles.dive_secondary),
             &[heur::ledger::RuleFamily::Dive(
                 heur::ledger::DiveArm::Linesearch,
             )][..],

@@ -329,6 +329,152 @@ impl LedgerDelta {
     }
 }
 
+/// Capacity of each per-arm sliding observation window on [`HeuristicLedger`].
+pub(crate) const LEDGER_BANDIT_WINDOW_CAP: usize = 32;
+
+/// Single compact observation stored in a fixed-capacity sliding bandit window.
+///
+/// Bit layout (32 bits total to keep [`HeuristicLedger`] compact on stack):
+/// - bit 31: hit flag (`1` for [`SlotOutcome::FoundSolution`])
+/// - bits 17..=30 (14 bits): quantized `half_imp / 32` in `0..=15_625`
+/// - bits 0..=16 (17 bits): float-packed work units (`exp:5 | mant:12`, exact for `<= 4095`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct BanditWindowSample(u32);
+
+impl BanditWindowSample {
+    const fn pack_wu(work_wu: u32) -> u32 {
+        let wu = if work_wu == 0 { 1 } else { work_wu };
+        if wu <= 0xfff {
+            wu
+        } else {
+            let bit_len = 32_u32.saturating_sub(wu.leading_zeros());
+            let shift = bit_len.saturating_sub(12);
+            let exp = if shift > 20 { 20 } else { shift };
+            let mant = (wu >> exp) & 0xfff;
+            (exp << 12) | mant
+        }
+    }
+
+    pub(crate) fn from_delta(delta: LedgerDelta) -> Self {
+        let work_wu = u32::try_from(clock::DetClock::sub_ticks_to_work_units(
+            delta.work_spent_sub_ticks,
+        ))
+        .unwrap_or(u32::MAX)
+        .max(1);
+        let packed_wu = Self::pack_wu(work_wu) & 0x1_ffff;
+        let bits = match delta.outcome {
+            SlotOutcome::FoundSolution => {
+                let half_imp = delta.improvement_ppm.min(1_000_000) / 2;
+                let q = u32::try_from(half_imp / 32).unwrap_or(15_625).min(15_625);
+                (1_u32 << 31) | (q << 17) | packed_wu
+            }
+            SlotOutcome::NoSolution => packed_wu,
+        };
+        Self(bits)
+    }
+
+    #[must_use]
+    pub(crate) const fn reward_ppm(self) -> u32 {
+        if (self.0 & (1_u32 << 31)) == 0 {
+            0
+        } else {
+            let q = (self.0 >> 17) & 0x3fff;
+            500_000_u32.saturating_add(q.saturating_mul(32))
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn work_wu(self) -> u32 {
+        let wu_bits = self.0 & 0x1_ffff;
+        let exp = (wu_bits >> 12) & 0x1f;
+        let mant = wu_bits & 0xfff;
+        if exp == 0 {
+            if mant == 0 { 1 } else { mant }
+        } else {
+            let decoded = mant.saturating_mul(1_u32 << exp);
+            if decoded == 0 { 1 } else { decoded }
+        }
+    }
+}
+
+/// Fixed-size FIFO ring buffer tracking the most recent arm pulls for sliding-window UCB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BanditWindowRing {
+    samples: [BanditWindowSample; LEDGER_BANDIT_WINDOW_CAP],
+    cursor: u16,
+    len: u16,
+}
+
+impl Default for BanditWindowRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BanditWindowRing {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            samples: [BanditWindowSample(0); LEDGER_BANDIT_WINDOW_CAP],
+            cursor: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, sample: BanditWindowSample) {
+        let idx = usize::from(self.cursor) % LEDGER_BANDIT_WINDOW_CAP;
+        if let Some(slot) = self.samples.get_mut(idx) {
+            *slot = sample;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "cursor wraps modulo LEDGER_BANDIT_WINDOW_CAP (64)"
+        )]
+        {
+            self.cursor = ((idx + 1) % LEDGER_BANDIT_WINDOW_CAP) as u16;
+        }
+        if usize::from(self.len) < LEDGER_BANDIT_WINDOW_CAP {
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, peer: &Self) {
+        let count = usize::from(peer.len).min(LEDGER_BANDIT_WINDOW_CAP);
+        if count == 0 {
+            return;
+        }
+        let start = (usize::from(peer.cursor) + LEDGER_BANDIT_WINDOW_CAP - count)
+            % LEDGER_BANDIT_WINDOW_CAP;
+        for step in 0..count {
+            let idx = (start + step) % LEDGER_BANDIT_WINDOW_CAP;
+            if let Some(&sample) = peer.samples.get(idx) {
+                self.push(sample);
+            }
+        }
+    }
+
+    /// Copies the newest `min(self.len, max_window)` samples in chronological order into `out`.
+    pub(crate) fn copy_recent(
+        &self,
+        max_window: usize,
+        out: &mut [BanditWindowSample; LEDGER_BANDIT_WINDOW_CAP],
+    ) -> usize {
+        let count = usize::from(self.len)
+            .min(max_window.max(1))
+            .min(LEDGER_BANDIT_WINDOW_CAP);
+        if count == 0 {
+            return 0;
+        }
+        let start = (usize::from(self.cursor) + LEDGER_BANDIT_WINDOW_CAP - count)
+            % LEDGER_BANDIT_WINDOW_CAP;
+        for (dst_idx, slot) in out.iter_mut().take(count).enumerate() {
+            let src_idx = (start + dst_idx) % LEDGER_BANDIT_WINDOW_CAP;
+            *slot = self.samples.get(src_idx).copied().unwrap_or_default();
+        }
+        count
+    }
+}
+
 /// Deterministic 49-slot ROI ledger governing primal heuristic scheduling.
 ///
 /// Slot `0` (`HeuristicSlot::GLOBAL`) tracks aggregate heuristic spending across all
@@ -338,6 +484,8 @@ impl LedgerDelta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HeuristicLedger {
     slots: [SlotStats; policy::HEURISTIC_SLOT_COUNT],
+    dive_windows: [BanditWindowRing; 8],
+    live_dive_windows: [BanditWindowRing; 8],
 }
 
 impl Default for HeuristicLedger {
@@ -365,6 +513,8 @@ impl HeuristicLedger {
                 dive_sum_sub_ticks: 0,
                 dive_samples: 0,
             }; policy::HEURISTIC_SLOT_COUNT],
+            dive_windows: [BanditWindowRing::new(); 8],
+            live_dive_windows: [BanditWindowRing::new(); 8],
         }
     }
 
@@ -380,8 +530,18 @@ impl HeuristicLedger {
         self.slot(policy::HeuristicSlot::GLOBAL)
     }
 
-    /// Records a single invocation delta into `delta.slot`, the pooled periodic `Dive`
-    /// family slot when applicable, and slot `0`.
+    /// Returns the recent sliding-window sample buffer for periodic or live dive arm `arm_idx`.
+    #[must_use]
+    pub(crate) fn arm_window(&self, arm_idx: usize, live: bool) -> Option<&BanditWindowRing> {
+        if live {
+            self.live_dive_windows.get(arm_idx)
+        } else {
+            self.dive_windows.get(arm_idx)
+        }
+    }
+
+    /// Records a single invocation delta into `delta.slot`, its dive bandit sliding
+    /// window when applicable, and slot `0` without cross-polluting `DIVE_FAMILY_SLOT`.
     pub fn record(&mut self, delta: LedgerDelta) {
         let idx = delta.slot.index();
         if let Some(entry) = self.slots.get_mut(idx) {
@@ -389,15 +549,29 @@ impl HeuristicLedger {
         }
 
         if ledger::is_dive_family_slot(delta.slot)
-            && let Some(dive_entry) = self.slots.get_mut(ledger::DIVE_FAMILY_SLOT.index())
+            && let Some(ring) = self.dive_windows.get_mut(idx.saturating_sub(11))
         {
-            apply_delta(dive_entry, delta);
+            ring.push(BanditWindowSample::from_delta(delta));
+        } else if ledger::is_live_dive_slot(delta.slot)
+            && let Some(ring) = self.live_dive_windows.get_mut(idx.saturating_sub(30))
+        {
+            ring.push(BanditWindowSample::from_delta(delta));
         }
 
         if idx != policy::HeuristicSlot::GLOBAL.index()
             && let Some(global) = self.slots.get_mut(policy::HeuristicSlot::GLOBAL.index())
         {
             apply_delta(global, delta);
+        }
+    }
+
+    /// Records a Tree-stage periodic `Dive` delta into `DIVE_FAMILY_SLOT` without
+    /// altering individual arm slots or slot `0`.
+    pub(crate) fn record_tree_dive_family(&mut self, delta: LedgerDelta) {
+        if ledger::is_dive_family_slot(delta.slot)
+            && let Some(dive_entry) = self.slots.get_mut(ledger::DIVE_FAMILY_SLOT.index())
+        {
+            apply_delta(dive_entry, delta);
         }
     }
 
@@ -433,6 +607,16 @@ impl HeuristicLedger {
                 .dive_sum_sub_ticks
                 .saturating_add(src.dive_sum_sub_ticks);
             dst.dive_samples = dst.dive_samples.saturating_add(src.dive_samples);
+        }
+        for (dst, src) in self.dive_windows.iter_mut().zip(peer.dive_windows.iter()) {
+            dst.merge_from(src);
+        }
+        for (dst, src) in self
+            .live_dive_windows
+            .iter_mut()
+            .zip(peer.live_dive_windows.iter())
+        {
+            dst.merge_from(src);
         }
     }
 

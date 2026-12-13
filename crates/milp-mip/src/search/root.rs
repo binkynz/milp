@@ -265,7 +265,7 @@ pub(crate) fn run_root_stage(
             parallel_pass_done,
             primary_lp,
         }) => {
-            let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+            let mut sd = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
             sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
             sd.set_lowered_model(Some(Arc::clone(&lowered)));
             let warm_b = root_basis.clone();
@@ -359,7 +359,7 @@ pub(crate) fn run_root_stage(
                         }
                     };
 
-                    let mut sd = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+                    let mut sd = suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
                     sd.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
                     sd.set_lowered_model(Some(Arc::clone(&lowered)));
                     sd.set_warm_basis(root_basis.clone());
@@ -845,7 +845,7 @@ pub(crate) fn run_root_stage(
                     }
 
                     let mut suite_driver =
-                        suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+                        suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
                     suite_driver.set_shared_model(Some(Arc::clone(&ctx.problems.kernel_model)));
                     suite_driver.set_lowered_model(Some(Arc::clone(&lowered)));
                     suite_driver.set_warm_basis(root_basis.clone());
@@ -2786,9 +2786,10 @@ fn run_parallel_stage4_workers(
     let comp_headroom = if par.remaining_root_cap.is_none()
         && heur::verify::has_continuous_columns(&par.ctx.problems.kernel_model)
     {
-        suite::sibling_completion_cap_sub(
+        suite::sibling_completion_cap_for_policy(
             &par.ctx.problems.kernel_model,
             global_metrics,
+            &par.mip_policy.lp_bridge,
             Some(par.w_ref),
         )
     } else {
@@ -2823,7 +2824,8 @@ fn run_parallel_stage4_workers(
         par.cancel,
         move |wid| -> Result<Stage4WorkerOutput, search::SearchError> {
             let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());
-            let mut worker_suite = suite::HeurSuite::new(mip_policy.heur, mip_policy.lp_bridge);
+            let mut worker_suite =
+                suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
             worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
             worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
             worker_suite.set_warm_basis(warm_basis.clone());

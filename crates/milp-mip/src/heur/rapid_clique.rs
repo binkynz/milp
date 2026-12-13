@@ -31,12 +31,15 @@ pub(crate) struct RapidCliqueSuiteOpts<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RapidCliqueConfig {
     /// Maximum DFS branch backtracks before returning best effort.
+    #[deprecated(note = "governed by DetClock budget in run_rapid_clique")]
     pub max_backtracks: usize,
     /// Maximum objective-polarity restart passes attempted within budget.
+    #[deprecated(note = "governed by DetClock budget in run_rapid_clique")]
     pub max_restarts: usize,
 }
 
 impl Default for RapidCliqueConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             max_backtracks: usize::MAX,
@@ -398,6 +401,9 @@ impl ClauseTracker {
                 _ => continue,
             };
             register_guard(c_a, a_trig, c_b, b_req);
+        }
+        if edge_ops > 0 {
+            frame.record(clock::CounterFamily::Detection, edge_ops);
         }
 
         let mut hub_enable_val: Vec<Option<i64>> = vec![None; ncols];
@@ -1312,6 +1318,7 @@ pub(crate) fn run_rapid_clique_in_suite(
     let base_prop_mark = prop.mark();
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
+    #[allow(deprecated)]
     let passes = cfg.max_restarts.max(1);
 
     for restart in 0..passes {
@@ -1333,11 +1340,13 @@ pub(crate) fn run_rapid_clique_in_suite(
         } else {
             dfs_cap_sub
         };
+        #[allow(deprecated)]
+        let backtracks_left = cfg.max_backtracks.max(1);
         let mut state = DfsState {
             tracker: &mut tracker,
             cur_trail: &mut cur_trail,
             prop: &mut prop,
-            backtracks_left: cfg.max_backtracks.max(1),
+            backtracks_left,
             best_partial: &mut best_partial,
             leaf_cand: &mut leaf_cand,
         };
@@ -1389,7 +1398,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}

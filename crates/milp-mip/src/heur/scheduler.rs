@@ -407,6 +407,7 @@ pub struct HeurScheduler {
     config: SchedulerConfig,
     accounts: [FamilyAccount; policy::HEURISTIC_SLOT_COUNT],
     live_dive_accounts: [FamilyAccount; ledger::DiveArm::ALL.len()],
+    live_dive_windows: [heur::BanditWindowRing; ledger::DiveArm::ALL.len()],
     std_pool_credit_sub_ticks: u64,
     lns_pool_credit_sub_ticks: u64,
     live_dive_credit_sub_ticks: u64,
@@ -430,6 +431,7 @@ impl HeurScheduler {
             config,
             accounts: [FamilyAccount::default(); policy::HEURISTIC_SLOT_COUNT],
             live_dive_accounts: [FamilyAccount::default(); ledger::DiveArm::ALL.len()],
+            live_dive_windows: [heur::BanditWindowRing::new(); ledger::DiveArm::ALL.len()],
             std_pool_credit_sub_ticks: config.std_initial_credit_sub_ticks,
             lns_pool_credit_sub_ticks: config.lns_initial_credit_sub_ticks,
             live_dive_credit_sub_ticks: config.live_dive_min_sub_ticks,
@@ -528,7 +530,7 @@ impl HeurScheduler {
                 acc.work_spent_sub_ticks = stat.work_spent_sub_ticks;
                 acc.last_lp_axis_sub_ticks = stat.tree_lp_checkpoint_sub_ticks;
                 acc.best_improvement_ppm = stat.best_improvement_ppm;
-                acc.ema_roi = empirical_roi_from_stats(stat);
+                acc.ema_roi = empirical_roi_with_alpha(stat, config.roi_ema_alpha);
             }
         }
         let dive_fam_stat = seed.ledger.slot(ledger::DIVE_FAMILY_SLOT);
@@ -539,7 +541,7 @@ impl HeurScheduler {
             acc.work_spent_sub_ticks = dive_fam_stat.work_spent_sub_ticks;
             acc.last_lp_axis_sub_ticks = dive_fam_stat.tree_lp_checkpoint_sub_ticks;
             acc.best_improvement_ppm = dive_fam_stat.best_improvement_ppm;
-            acc.ema_roi = empirical_roi_from_stats(dive_fam_stat);
+            acc.ema_roi = empirical_roi_with_alpha(dive_fam_stat, config.roi_ema_alpha);
         }
         for arm in ledger::DiveArm::ALL {
             let stat = seed.ledger.slot(ledger::live_dive_slot(arm));
@@ -550,7 +552,13 @@ impl HeurScheduler {
                 acc.work_spent_sub_ticks = stat.work_spent_sub_ticks;
                 acc.last_lp_axis_sub_ticks = stat.tree_lp_checkpoint_sub_ticks;
                 acc.best_improvement_ppm = stat.best_improvement_ppm;
-                acc.ema_roi = empirical_roi_from_stats(stat);
+                acc.ema_roi = empirical_roi_with_alpha(stat, config.roi_ema_alpha);
+            }
+            if let (Some(dst), Some(src)) = (
+                sched.live_dive_windows.get_mut(arm.index()),
+                seed.ledger.arm_window(arm.index(), true),
+            ) {
+                *dst = *src;
             }
         }
 
@@ -558,7 +566,8 @@ impl HeurScheduler {
     }
 
     /// Records an honest periodic heuristic invocation outcome, updating ROI EMA, misses, and pool spend.
-    pub fn record_outcome(&mut self, outcome: HeuristicOutcome) {
+    #[cfg(test)]
+    pub(crate) fn record_outcome(&mut self, outcome: HeuristicOutcome) {
         let idx = outcome.slot.index();
         match ledger::slot_lns_class(outcome.slot) {
             heur::LnsClass::Standard => {
@@ -598,6 +607,19 @@ impl HeurScheduler {
                 .saturating_sub(grant.budget_sub_ticks);
             self.live_dive_credit_sub_ticks =
                 self.live_dive_credit_sub_ticks.saturating_sub(overrun);
+        }
+
+        if let Some(ring) = self.live_dive_windows.get_mut(grant.arm.index()) {
+            let delta = heur::LedgerDelta::new(
+                ledger::live_dive_slot(grant.arm),
+                outcome.work_spent_sub_ticks,
+                match outcome.outcome {
+                    IncumbentOutcome::FoundIncumbent => heur::SlotOutcome::FoundSolution,
+                    IncumbentOutcome::NoImprovement => heur::SlotOutcome::NoSolution,
+                },
+                (outcome.gap_closed_frac.clamp(0.0, 1.0) * 1_000_000.0).round() as u64,
+            );
+            ring.push(heur::BanditWindowSample::from_delta(delta));
         }
 
         let Some(acc) = self.live_dive_accounts.get_mut(grant.arm.index()) else {
@@ -757,24 +779,23 @@ impl HeurScheduler {
             let (rule, slot, due_slot, score_acc) = match desc.rule {
                 // Collapse all 8 periodic Dive arms (11..=18) into one bandit-selected entry.
                 ledger::RuleFamily::Dive(ledger::DiveArm::Fractional) => {
-                    let dive_stats = ledger::DiveArm::ALL
-                        .map(|arm| req.ledger.slot(ledger::RuleFamily::Dive(arm).slot()));
-                    let Some(arm) = ledger::DiveBandit::select_arm_from_slot_stats(
-                        &dive_stats,
+                    let Some(arm) = ledger::DiveBandit::select_arm_from_ledger(
+                        req.ledger,
+                        false,
                         &req.heur_policy.dive_and_pump,
                         u8::MAX,
                     ) else {
                         continue;
                     };
                     let chosen = ledger::RuleFamily::Dive(arm);
-                    let fam_acc = self.account(ledger::DIVE_FAMILY_SLOT);
-                    let use_fam = fam_acc.calls > 0 || self.account(chosen.slot()).calls == 0;
+                    let fam_stat = req.ledger.slot(ledger::DIVE_FAMILY_SLOT);
+                    let use_fam = fam_stat.tree_calls > 0;
                     let acc = if use_fam {
-                        fam_acc
+                        self.account(ledger::DIVE_FAMILY_SLOT)
                     } else {
                         self.account(chosen.slot())
                     };
-                    let due = if req.ledger.slot(ledger::DIVE_FAMILY_SLOT).calls > 0 {
+                    let due = if use_fam {
                         ledger::DIVE_FAMILY_SLOT
                     } else {
                         chosen.slot()
@@ -915,19 +936,10 @@ impl HeurScheduler {
             self.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
         }
 
-        let live_stats = ledger::DiveArm::ALL.map(|arm| {
-            let acc = self.live_dive_account(arm);
-            heur::SlotStats {
-                calls: acc.calls,
-                successes: acc.successes,
-                consecutive_misses: acc.consecutive_misses,
-                work_spent_sub_ticks: acc.work_spent_sub_ticks,
-                best_improvement_ppm: acc.best_improvement_ppm,
-                ..heur::SlotStats::default()
-            }
-        });
-        let arm = ledger::DiveBandit::select_arm_from_slot_stats(
-            &live_stats,
+        let calls = ledger::DiveArm::ALL.map(|arm| self.live_dive_account(arm).calls);
+        let arm = ledger::DiveBandit::select_arm_from_windows(
+            &self.live_dive_windows,
+            &calls,
             &heur_policy.dive_and_pump,
             u8::MAX,
         )?;
@@ -1008,6 +1020,16 @@ const fn is_rule_policy_enabled(
         ledger::RuleFamily::Polish => heur_policy.polish_submip_enabled.is_on(),
         _ => true,
     }
+}
+
+fn empirical_roi_with_alpha(stat: heur::SlotStats, roi_ema_alpha: f64) -> f64 {
+    if stat.calls == 0 {
+        return DEFAULT_ROI_PRIOR;
+    }
+    let obs = empirical_roi_from_stats(stat);
+    let alpha = roi_ema_alpha.clamp(0.01, 1.0);
+    let prior_weight = (1.0 - alpha).powi(i32::try_from(stat.calls.min(32)).unwrap_or(32));
+    ((1.0 - prior_weight) * obs + prior_weight * DEFAULT_ROI_PRIOR).clamp(0.01, 4.0)
 }
 
 fn empirical_roi_from_stats(stat: heur::SlotStats) -> f64 {
@@ -1259,5 +1281,92 @@ mod tests {
             incumbent_pool_len: 1,
         });
         assert_ne!(lns_pick.map(|p| p.rule), Some(ledger::RuleFamily::Rens));
+    }
+
+    #[test]
+    fn priority_boost_slots_and_mult_alter_tree_rule_winner() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let hl = heur::HeuristicLedger::new();
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::NodeLp, wu(1_048_576));
+        let reg = regime::SearchRegime::default();
+        let costs = TestCosts {
+            dive_cost: u64::MAX / 4,
+            std_cost: wu(2_048),
+            lns_cost: wu(32_768),
+        };
+        let base_hp = policy::HeurPolicy::default();
+        let base_sched = scheduler::HeurScheduler::from_ledger_and_metrics(
+            scheduler::SchedulerSeed {
+                ledger: &hl,
+                search_metrics: &m,
+                regime: &reg,
+                heur_policy: &base_hp,
+                root_sub_mip_sub_ticks: 0,
+                live_dive_spent_sub_ticks: 0,
+                incumbent_pool_len: 0,
+                num_workers: 1,
+            },
+            scheduler::SchedulerConfig::from_heur_policy(&base_hp),
+        );
+        let base_pick = base_sched
+            .select_best_tree_rule(&scheduler::TreeSelectionRequest {
+                epoch_index: 0,
+                class_filter: Some(heur::LnsClass::Standard),
+                node_lp_sub_ticks: wu(1_048_576),
+                root_lp_sub_ticks: wu(131_072),
+                total_search_work_sub_ticks: wu(1_048_576),
+                tree_nodes_explored: 0,
+                frac_snapshot_freshness: scheduler::SnapshotFreshness::Stale,
+                regime: &reg,
+                ledger: &hl,
+                heur_policy: &base_hp,
+                cost_model: &costs,
+                incumbent_pool_len: 0,
+            })
+            .expect("base standard rule selected")
+            .rule;
+        let alternate = if base_pick == ledger::RuleFamily::Shift {
+            ledger::RuleFamily::Rounding
+        } else {
+            ledger::RuleFamily::Shift
+        };
+
+        let mut boost_hp = policy::HeurPolicy::default();
+        boost_hp.ledger.priority_boost_slots =
+            policy::HeuristicMask::EMPTY.with_slot(alternate.slot());
+        boost_hp.ledger.priority_boost_mult = policy::ScalePerMille::const_clamped(5_000);
+        let boost_sched = scheduler::HeurScheduler::from_ledger_and_metrics(
+            scheduler::SchedulerSeed {
+                ledger: &hl,
+                search_metrics: &m,
+                regime: &reg,
+                heur_policy: &boost_hp,
+                root_sub_mip_sub_ticks: 0,
+                live_dive_spent_sub_ticks: 0,
+                incumbent_pool_len: 0,
+                num_workers: 1,
+            },
+            scheduler::SchedulerConfig::from_heur_policy(&boost_hp),
+        );
+        let boosted_pick = boost_sched
+            .select_best_tree_rule(&scheduler::TreeSelectionRequest {
+                epoch_index: 0,
+                class_filter: Some(heur::LnsClass::Standard),
+                node_lp_sub_ticks: wu(1_048_576),
+                root_lp_sub_ticks: wu(131_072),
+                total_search_work_sub_ticks: wu(1_048_576),
+                tree_nodes_explored: 0,
+                frac_snapshot_freshness: scheduler::SnapshotFreshness::Stale,
+                regime: &reg,
+                ledger: &hl,
+                heur_policy: &boost_hp,
+                cost_model: &costs,
+                incumbent_pool_len: 0,
+            })
+            .expect("boosted standard rule selected")
+            .rule;
+        assert_ne!(base_pick, alternate);
+        assert_eq!(boosted_pick, alternate);
     }
 }

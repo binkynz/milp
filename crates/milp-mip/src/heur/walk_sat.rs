@@ -53,11 +53,14 @@ pub struct WalkSatConfig {
     /// Feasibility vs. objective-cutoff operating mode.
     pub mode: WalkSatMode,
     /// Random noise flip probability in per-mille units (`0..=1_000`).
+    #[deprecated(note = "no longer used; walk escape runs deterministically without random noise")]
     pub noise_per_mille: u32,
     /// Sweeps (one step per movable column, or per row when rows are fewer) without progress
     /// that end one walk pass.
+    #[deprecated(note = "governed by JUMP_IDLE_SWEEPS and DetClock budget")]
     pub idle_sweeps: u64,
     /// Plateau allowance: a pass also idles `2 * breakout_patience` steps past its sweeps.
+    #[deprecated(note = "governed by DetClock budget in walk pass")]
     pub breakout_patience: usize,
     /// Maximum coupled two-opt equality moves examined per stall step (`usize::MAX` defers to `DetClock`).
     #[deprecated(note = "governed by DetClock budget in try_two_opt_escape")]
@@ -112,6 +115,7 @@ struct IdleRule {
 }
 
 impl IdleRule {
+    #[allow(deprecated)]
     fn new(movable_count: usize, row_count: usize, cfg: &WalkSatConfig) -> Self {
         let sweep_steps = u64::try_from(movable_count.min(row_count).max(1)).unwrap_or(u64::MAX);
         let escape_horizon =
@@ -1592,7 +1596,6 @@ impl<'a> WalkSatState<'a> {
 
     fn escape_broken_row(
         &mut self,
-        noise_per_mille: u32,
         rng: &mut clock::DeterministicRng,
         frame: &mut clock::ClockFrame<'_>,
     ) -> bool {
@@ -1696,19 +1699,6 @@ impl<'a> WalkSatState<'a> {
         }
         if row_cols.is_empty() || frame.is_expired() {
             return false;
-        }
-        let use_noise = (rng.next_u64() % 1_000) < u64::from(noise_per_mille);
-        if use_noise {
-            let r_idx = usize::try_from(rng.next_bounded(row_cols.len() as u64)).unwrap_or(0);
-            if let Some(&c) = row_cols.get(r_idx) {
-                let rw = self.reland_col(c);
-                frame.record(clock::CounterFamily::Polish, rw);
-                if self.scores.landings.get(c).copied().flatten().is_some()
-                    && self.apply_jump_move(c, frame)
-                {
-                    return true;
-                }
-            }
         }
 
         let mut best: Option<(i128, usize)> = None;
@@ -2929,7 +2919,7 @@ fn run_walk_sat_pass_with_completion(
         }
         let before = frame.elapsed_sub_ticks();
         state.bump_violated_weights(&mut frame);
-        let _ = state.escape_broken_row(ctx.cfg.noise_per_mille, &mut rng, &mut frame);
+        let _ = state.escape_broken_row(&mut rng, &mut frame);
         escape_work.add_moves(frame.elapsed_sub_ticks().saturating_sub(before));
     }
 
@@ -3364,7 +3354,7 @@ fn run_walk_sat_inner(
                     }
                     verify::RuleOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::push_unique_skeleton(&mut pending_skeletons, skel);
+                            verify::push_unique_skeleton(&mut pending_skeletons, skel, clock);
                         }
                     }
                     verify::RuleOutcome::None => {}
@@ -3383,18 +3373,22 @@ fn run_walk_sat_inner(
         && !clock::CancelToken::any_cancelled(cancel)
         && let Some(b_cap) = remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
             .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
-        && let Some(repaired) = run_breakout_repair(
-            &BreakoutTarget {
-                km,
-                boxes: &boxes,
-                obj_coeffs: &obj_coeffs,
-                idle_sweeps: cfg.idle_sweeps,
-                cancel,
-            },
-            &seed_vals,
-            b_cap,
-            clock,
-        )
+        && let Some(repaired) = {
+            #[allow(deprecated)]
+            let idle_sweeps = cfg.idle_sweeps;
+            run_breakout_repair(
+                &BreakoutTarget {
+                    km,
+                    boxes: &boxes,
+                    obj_coeffs: &obj_coeffs,
+                    idle_sweeps,
+                    cancel,
+                },
+                &seed_vals,
+                b_cap,
+                clock,
+            )
+        }
         && first_try(km, &repaired, &mut memo.tried_int_hashes, clock)
     {
         match complete_walk_skeleton(km, &repaired, lp_policy, target, cancel, clock)? {
@@ -3403,7 +3397,7 @@ fn run_walk_sat_inner(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut pending_skeletons, skel);
+                    verify::push_unique_skeleton(&mut pending_skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}
@@ -5117,6 +5111,7 @@ mod tests {
             km: &km,
             boxes: &boxes,
             obj_coeffs: &obj,
+            #[allow(deprecated)]
             idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
             cancel: None,
         };
@@ -5273,6 +5268,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &[0, 1],
+                #[allow(deprecated)]
                 idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
                 cancel: None,
             };
@@ -5328,6 +5324,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &obj,
+                #[allow(deprecated)]
                 idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
                 cancel: None,
             };
@@ -5826,6 +5823,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
         for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
             for &rows in &[1_usize, 36, 5_000, 1_000_000] {
@@ -5960,6 +5958,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &obj,
+                #[allow(deprecated)]
                 idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
                 cancel: None,
             };

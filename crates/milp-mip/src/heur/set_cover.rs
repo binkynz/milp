@@ -1550,10 +1550,18 @@ fn initialize_multipliers(model: &CoverModel) -> (Vec<f64>, Vec<f64>) {
     (lambda, mu)
 }
 
-fn compute_reduced_costs(model: &CoverModel, lambda: &[f64], mu: &[f64], rc_out: &mut [f64]) {
+fn compute_reduced_costs(
+    model: &CoverModel,
+    lambda: &[f64],
+    mu: &[f64],
+    rc_out: &mut [f64],
+    frame: &mut clock::ClockFrame<'_>,
+) {
+    let mut ops = 0_u64;
     for (col, slot) in rc_out.iter_mut().enumerate() {
         let mut rc = model.costs.get(col).copied().unwrap_or(0.0);
         if let Some(c_adj) = model.col_cover_rows.get(col) {
+            ops = ops.saturating_add(u64::try_from(c_adj.len()).unwrap_or(0));
             for &occ in c_adj {
                 let lam = lambda.get(occ.row).copied().unwrap_or(0.0);
                 if occ.sense_one {
@@ -1564,19 +1572,34 @@ fn compute_reduced_costs(model: &CoverModel, lambda: &[f64], mu: &[f64], rc_out:
             }
         }
         if let Some(p_adj) = model.col_pack_rows.get(col) {
+            ops = ops.saturating_add(u64::try_from(p_adj.len()).unwrap_or(0));
             for &(p_idx, weight) in p_adj {
                 rc += (weight as f64) * mu.get(p_idx).copied().unwrap_or(0.0);
             }
         }
         *slot = rc;
     }
+    frame.record(
+        clock::CounterFamily::Scan,
+        ops.saturating_add(u64::try_from(rc_out.len()).unwrap_or(0))
+            .div_ceil(8)
+            .max(1),
+    );
 }
 
-fn lagrangian_lb(model: &CoverModel, lambda: &[f64], mu: &[f64], rc_buf: &mut [f64]) -> f64 {
-    compute_reduced_costs(model, lambda, mu, rc_buf);
+fn lagrangian_lb(
+    model: &CoverModel,
+    lambda: &[f64],
+    mu: &[f64],
+    rc_buf: &mut [f64],
+    frame: &mut clock::ClockFrame<'_>,
+) -> f64 {
+    compute_reduced_costs(model, lambda, mu, rc_buf, frame);
     let mut z_l = 0.0_f64;
+    let mut ops = 0_u64;
     for (i, r) in model.cover_rows.iter().enumerate() {
         let mut neg_sum = 0_i64;
+        ops = ops.saturating_add(u64::try_from(r.terms.len().saturating_add(1)).unwrap_or(1));
         for &t in &r.terms {
             if !t.sense_one {
                 neg_sum = neg_sum.saturating_add(t.weight);
@@ -1585,6 +1608,10 @@ fn lagrangian_lb(model: &CoverModel, lambda: &[f64], mu: &[f64], rc_buf: &mut [f
         let eff_rhs = (r.rhs.saturating_sub(neg_sum)) as f64;
         z_l += lambda.get(i).copied().unwrap_or(0.0) * eff_rhs;
     }
+    ops = ops.saturating_add(
+        u64::try_from(model.pack_rows.len().saturating_add(rc_buf.len())).unwrap_or(0),
+    );
+    frame.record(clock::CounterFamily::Scan, ops.div_ceil(8).max(1));
     for (p, pr) in model.pack_rows.iter().enumerate() {
         z_l -= mu.get(p).copied().unwrap_or(0.0) * (pr.cap as f64);
     }
@@ -1675,16 +1702,18 @@ fn run_lagrangian_cover_search(
             &model.cover_row_duals,
             &model.pack_row_duals,
             &mut lp_rc,
+            frame,
         );
         let sol_lp = run_greedy_and_prune(model, &lp_rc, row_weights.as_deref(), frame, cancel);
         record_sol(sol_lp, &mut pool, &mut best_ub);
 
-        let z_bc = lagrangian_lb(model, &lambda, &mu, &mut rc);
+        let z_bc = lagrangian_lb(model, &lambda, &mu, &mut rc, frame);
         let z_lp = lagrangian_lb(
             model,
             &model.cover_row_duals,
             &model.pack_row_duals,
             &mut lp_rc,
+            frame,
         );
         if z_lp > z_bc {
             lambda.clone_from(&model.cover_row_duals);
@@ -1713,7 +1742,7 @@ fn run_lagrangian_cover_search(
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
-        compute_reduced_costs(model, &lambda, &mu, &mut rc);
+        compute_reduced_costs(model, &lambda, &mu, &mut rc, frame);
 
         let mut z_l = 0.0_f64;
         for (i, r) in model.cover_rows.iter().enumerate() {
@@ -1836,7 +1865,7 @@ fn run_lagrangian_cover_search(
             break;
         }
         let prev_len = pool.len();
-        compute_reduced_costs(model, &best_lambda, &best_mu, &mut pert_rc);
+        compute_reduced_costs(model, &best_lambda, &best_mu, &mut pert_rc, &mut pert_frame);
         for slot in &mut pert_rc {
             let jit = 0.9 + 0.2 * rng.next_f64();
             *slot *= jit;
@@ -2108,6 +2137,13 @@ pub(crate) fn run_set_cover_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX))
+            .div_ceil(8)
+            .max(1),
+    );
     let mut rng = clock::DeterministicRng::new(
         0x5E7C_07E2_u64 ^ u64::try_from(ncols).unwrap_or(0),
         0,
@@ -2169,7 +2205,7 @@ fn finalize_ranked_solutions(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}

@@ -22,14 +22,17 @@ pub struct PolishConfig {
     /// Polishing activation mode (`Off`, `Auto`, or `On`).
     pub mode: policy::PolishMode,
     /// Target fraction of integer coordinates fixed during sub-MIP polishing (per-mille).
+    #[deprecated(note = "governed by SubMipPolicy fixing schedule")]
     pub target_fixing_per_mille: u32,
     /// Maximum outer LNS fixing rounds attempted inside budget.
+    #[deprecated(note = "governed by DetClock budget in run_polish")]
     pub max_passes: usize,
     /// Active objective level slot for multi-level optimization.
     pub active_slot: usize,
 }
 
 impl Default for PolishConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             mode: policy::PolishMode::Auto,
@@ -109,6 +112,12 @@ pub(crate) fn run_polish_detailed(
             s.integrality == problem::column::Integrality::Continuous || v.is_integer()
         })
     });
+    let init_scan_ops = verify::objective_coeffs_ops(km, active_slot)
+        .saturating_add(u64::try_from(km.level_terms(active_slot).len()).unwrap_or(0))
+        .saturating_add(
+            u64::try_from(km.num_cols().saturating_mul(if all_int { 3 } else { 1 })).unwrap_or(0),
+        );
+    clock.record(clock::CounterFamily::Scan, init_scan_ops.div_ceil(8).max(1));
     if all_int {
         let mut int_seed: Vec<i64> = base_vals
             .iter()
@@ -172,6 +181,7 @@ pub(crate) fn run_polish_detailed(
     let partner_vals = pool
         .diverse_partner(km)
         .map(|p| p.candidate.values.as_slice());
+    #[allow(deprecated)]
     let (run_submip_passes, eff_passes, eff_fixing_pm) = match cfg.mode {
         policy::PolishMode::Off => (false, 0, cfg.target_fixing_per_mille),
         policy::PolishMode::On => (

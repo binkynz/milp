@@ -3509,4 +3509,112 @@ mod tests {
         );
         assert_eq!(r_l.spent_sub_ticks, r_2l.spent_sub_ticks);
     }
+
+    #[test]
+    fn live_node_dive_linesearch_uses_root_point_when_incumbent_missing() {
+        use milp_core::problem::scalar;
+
+        use crate::branch::{self, trail};
+
+        let mut mb = builder::Builder::new();
+        let tag = constraint::Tag::new(0);
+        let x0 = mb.add_integer(0, 10).unwrap();
+        let x1 = mb.add_integer(0, 10).unwrap();
+        // Fractional relaxation leaves both integers fractional and wide open.
+        mb.add_linear(
+            vec![(x0, 2), (x1, 2)],
+            scalar::LinearRange::ge(5),
+            constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vec![(x0, 1), (x1, 1)],
+            0,
+            objective::HoldRule::Exact,
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let root_trail =
+            trail::BranchTrail::from_model(&ctx.problems.kernel_model, ctx.objective.base_validity);
+        let pc_table = branch::PseudocostTable::new(0);
+        let obj_coeffs = [1.0, 1.0];
+        let open = vec![0, 1];
+        let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, mip.execution.family_weights());
+        let primal = [1.5_f64, 1.5_f64];
+
+        // With `incumbent_f64: None` and `root_point = [0.0, 4.0]`:
+        // x1 moved down from root (diff = -2.5 < 0) -> smaller score than x0 (diff = +1.5),
+        // with primary_side = Upper.
+        let rp_a = [0.0_f64, 4.0_f64];
+        let choices_a = super::collect_live_dive_choices(
+            &super::LiveDiveChoiceContext {
+                spec: &spec,
+                branch_trail: &root_trail,
+                arm: crate::heur::ledger::DiveArm::Linesearch,
+                primal: &primal,
+                root_point: Some(&rp_a),
+                incumbent_f64: None,
+                pc_table: &pc_table,
+                obj_coeffs: &obj_coeffs,
+            },
+            &mut open.clone(),
+            &mut clk,
+        );
+        let first_a = choices_a.first().copied().expect("choices_a non-empty");
+        assert_eq!(first_a.col, 1);
+        assert_eq!(first_a.primary_side, domain::Side::Upper);
+
+        // Reversing the root_point rays flips which column is top-ranked.
+        let rp_b = [4.0_f64, 0.0_f64];
+        let choices_b = super::collect_live_dive_choices(
+            &super::LiveDiveChoiceContext {
+                spec: &spec,
+                branch_trail: &root_trail,
+                arm: crate::heur::ledger::DiveArm::Linesearch,
+                primal: &primal,
+                root_point: Some(&rp_b),
+                incumbent_f64: None,
+                pc_table: &pc_table,
+                obj_coeffs: &obj_coeffs,
+            },
+            &mut open.clone(),
+            &mut clk,
+        );
+        let first_b = choices_b.first().copied().expect("choices_b non-empty");
+        assert_eq!(first_b.col, 0);
+        assert_eq!(first_b.primary_side, domain::Side::Upper);
+
+        // Also verify `run_live_node_dive` threads `root_point` into Linesearch cleanly end-to-end.
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 1, 0).unwrap();
+        let node = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let out = w
+            .run_live_node_dive(worker::LiveNodeDiveRequest {
+                spec: &spec,
+                node: &node,
+                initial_primals: &primal,
+                root_point: Some(&rp_a),
+                incumbent_f64: None,
+                arm: crate::heur::ledger::DiveArm::Linesearch,
+                budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                stop_sub_ticks: None,
+                cancel: None,
+            })
+            .expect("live Linesearch dive with root_point ok");
+        assert!(out.candidate.is_some());
+    }
 }

@@ -18,12 +18,15 @@ use crate::{heur, policy};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntervalSweepConfig {
     /// Maximum full passes over violated or improvable integer columns.
+    #[deprecated(note = "governed by DetClock budget in run_interval_sweep")]
     pub max_passes: usize,
     /// Maximum multi-seed initializations attempted when budget permits.
+    #[deprecated(note = "governed by DetClock budget in run_interval_sweep")]
     pub max_seeds: usize,
 }
 
 impl Default for IntervalSweepConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             max_passes: 4,
@@ -304,6 +307,13 @@ pub(crate) fn run_interval_sweep_in_suite(
 
     let obj_coeffs = verify::objective_coeffs_i64_at(km, opts.active_slot);
     let relaxed = verify::relaxation_values(km, relaxation);
+    clock.record(
+        clock::CounterFamily::Scan,
+        verify::objective_coeffs_ops(km, opts.active_slot)
+            .saturating_add(u64::try_from(ncols).unwrap_or(u64::MAX))
+            .div_ceil(8)
+            .max(1),
+    );
     if !verify::setup_fits_frame(
         clock,
         verify::propagation_setup_ops(km, opts.shared_model, None),
@@ -330,6 +340,7 @@ pub(crate) fn run_interval_sweep_in_suite(
     }
 
     let mut best: Option<heur::PrimalCandidate> = None;
+    #[allow(deprecated)]
     let seeds = cfg.max_seeds.clamp(1, 3);
 
     for seed_idx in 0..seeds {
@@ -377,13 +388,15 @@ pub(crate) fn run_interval_sweep_in_suite(
             break;
         };
 
+        #[allow(deprecated)]
+        let max_passes = cfg.max_passes;
         let ok = sweep_in_place(
             km,
             base_trail.boxes(),
             &mut vals,
             &mut inc,
             &obj_coeffs,
-            cfg.max_passes,
+            max_passes,
             &mut frame,
         );
         let expired = frame.is_expired();

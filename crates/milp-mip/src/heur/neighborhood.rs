@@ -237,6 +237,20 @@ pub(crate) fn run_rens_with_context(
         .div_ceil(1_000)
         .min(total_ints.saturating_sub(1));
 
+    if integral_cands.len() > 1 {
+        let log_n = usize::try_from(integral_cands.len().ilog2().max(1)).unwrap_or(1);
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(
+                integral_cands
+                    .len()
+                    .saturating_mul(log_n)
+                    .div_ceil(8)
+                    .max(1),
+            )
+            .unwrap_or(1),
+        );
+    }
     integral_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut prop_ctx = TrialPropCtx {
         trial_trail: &mut trial_trail,
@@ -637,6 +651,14 @@ pub(crate) fn run_rins_with_context(
     }
 
     if unfixed_tracker.free_ints() > 1 && fixed.len() < target {
+        if soft_pool.len() > 1 {
+            let log_n = usize::try_from(soft_pool.len().ilog2().max(1)).unwrap_or(1);
+            prop_ctx.clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(soft_pool.len().saturating_mul(log_n).div_ceil(8).max(1))
+                    .unwrap_or(1),
+            );
+        }
         soft_pool.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         for (diff, col_id, inc_val) in soft_pool {
             if diff > MAX_COMPATIBLE_ROUND_DIFF

@@ -57,11 +57,14 @@ pub enum DiveDepthMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiveConfig {
     /// Explicit depth-stopping policy (`PolicyBounded` by default, honoring `dive_max_depth`).
+    #[deprecated(note = "governed by DiveAndPumpPolicy::dive_max_depth and DetClock")]
     pub depth_mode: DiveDepthMode,
     /// Optional explicit backtrack count cap (`None` scales continuously with [`clock::DetClock`] budget).
+    #[deprecated(note = "governed by DetClock budget in run_dive")]
     pub max_backtracks: Option<usize>,
     /// Optional explicit cap on variables fixed per dive round (`0` scales linearly
     /// with unfixed fractional count).
+    #[deprecated(note = "governed by fractional count and DetClock budget in run_dive")]
     pub fix_batch_cap: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
@@ -84,6 +87,7 @@ impl DiveConfig {
 }
 
 impl Default for DiveConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             depth_mode: DiveDepthMode::PolicyBounded,
@@ -357,7 +361,8 @@ fn run_dive_with_session(
     let dive_work_cap =
         policy::DetBudget::from_sub_ticks(clock::DetClock::work_units_to_sub_ticks(step_wu))
             .min(lp_policy.node_work_cap);
-    let lp_cutoff = incumbent_f64.and_then(|inc| cutoff_from_incumbent(km, opts.active_slot, inc));
+    let lp_cutoff =
+        incumbent_f64.and_then(|inc| cutoff_from_incumbent(km, opts.active_slot, inc, clock));
     let dive_bound_mode = match heur_policy.dive_and_pump.dive_lp_bound_mode {
         policy::BoundEvalMode::Asked => policy::BoundEvalMode::SteeringOnly,
         mode => mode,
@@ -486,6 +491,7 @@ fn run_dive_with_session(
         seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
     let policy_depth = planning_depth(heur_policy);
+    #[allow(deprecated)]
     let explicit_max_depth = match cfg.depth_mode {
         DiveDepthMode::PolicyBounded => heur_policy
             .dive_and_pump
@@ -493,12 +499,14 @@ fn run_dive_with_session(
             .map(policy::PositiveCount::as_usize),
         DiveDepthMode::ClockBounded => None,
     };
+    #[allow(deprecated)]
     let explicit_batch_cap = if cfg.fix_batch_cap > 0 {
         cfg.fix_batch_cap.max(1)
     } else {
         ncols.max(1)
     };
     let mut batch_cap = explicit_batch_cap;
+    #[allow(deprecated)]
     let mut backtracks_left = cfg.max_backtracks;
     let mixed_split = (!opts.defer_completion)
         .then(|| {
@@ -979,7 +987,12 @@ fn propagate_dive_step(
     }
 }
 
-fn cutoff_from_incumbent(km: &model::Model, active_slot: usize, inc: &[f64]) -> Option<i64> {
+fn cutoff_from_incumbent(
+    km: &model::Model,
+    active_slot: usize,
+    inc: &[f64],
+    clock: &mut clock::DetClock,
+) -> Option<i64> {
     if inc.len() != km.num_cols() {
         return None;
     }
@@ -988,6 +1001,8 @@ fn cutoff_from_incumbent(km: &model::Model, active_slot: usize, inc: &[f64]) -> 
     if terms.is_empty() {
         return None;
     }
+    let term_scan_ops = u64::try_from(terms.len().div_ceil(8).max(1)).unwrap_or(1);
+    clock.record(clock::CounterFamily::Scan, term_scan_ops);
     let cols = km.columns();
     let all_int_obj = terms.iter().all(|t| {
         cols.get(t.column.slot())
@@ -1018,6 +1033,7 @@ fn cutoff_from_incumbent(km: &model::Model, active_slot: usize, inc: &[f64]) -> 
                     .and_then(|prod| acc.checked_add(prod))
             });
         }
+        clock.record(clock::CounterFamily::Scan, term_scan_ops);
         if let Some(exact) = sum_i128 {
             let cut = if can_prune_ties {
                 let step = level0
@@ -1037,6 +1053,7 @@ fn cutoff_from_incumbent(km: &model::Model, active_slot: usize, inc: &[f64]) -> 
         }
     }
 
+    clock.record(clock::CounterFamily::Scan, term_scan_ops);
     let mut sum_f64 = 0.0_f64;
     for t in terms {
         let x = inc.get(t.column.slot()).copied().unwrap_or(f64::NAN);
@@ -2010,6 +2027,7 @@ mod tests {
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
+                #[allow(deprecated)]
                 cfg: super::DiveConfig {
                     depth_mode: super::DiveDepthMode::PolicyBounded,
                     ..super::DiveConfig::default()
@@ -2170,7 +2188,12 @@ mod tests {
         // Optimal linear part is 3 (at [1, 0], total obj = 13 with offset 10).
         // Cutoff is in simplex linear units (without offset): 3 - 1 = 2.
         let inc = [1.0, 0.0];
-        assert_eq!(super::cutoff_from_incumbent(&km, 0, &inc), Some(2));
+        let mut cutoff_clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        assert_eq!(
+            super::cutoff_from_incumbent(&km, 0, &inc, &mut cutoff_clk),
+            Some(2)
+        );
 
         let heur_pol = policy::HeurPolicy::default();
         let lp_pol = policy::LpBridgePolicy::default();
@@ -2230,8 +2253,13 @@ mod tests {
         // Level 0 has Position::First and a continuous variable: ties are preserved, and
         // `Model::from_problem` normalizes (4, 2) by GCD 2 to (2, 1), so at [0.0, 2.25]
         // the simplex objective is 2*0 + 1*2.25 = 2.25 and rounds up to ceil(2.25) = 3.
-        assert_eq!(super::cutoff_from_incumbent(&km, 0, &[0.0, 2.25]), Some(3));
-        assert_eq!(super::cutoff_from_incumbent(&km, 0, &[0.0]), None);
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        assert_eq!(
+            super::cutoff_from_incumbent(&km, 0, &[0.0, 2.25], &mut clk),
+            Some(3)
+        );
+        assert_eq!(super::cutoff_from_incumbent(&km, 0, &[0.0], &mut clk), None);
     }
 
     #[test]
@@ -2395,6 +2423,7 @@ mod tests {
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
+                #[allow(deprecated)]
                 cfg: super::DiveConfig {
                     depth_mode: super::DiveDepthMode::PolicyBounded,
                     ..super::DiveConfig::default()
@@ -2710,6 +2739,7 @@ mod tests {
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
+                #[allow(deprecated)]
                 cfg: super::DiveConfig {
                     fix_batch_cap: 1,
                     ..super::DiveConfig::default()
@@ -2739,6 +2769,7 @@ mod tests {
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
+                #[allow(deprecated)]
                 cfg: super::DiveConfig {
                     fix_batch_cap: 1,
                     ..super::DiveConfig::default()

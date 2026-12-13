@@ -672,7 +672,7 @@ mod tests {
         let none = metrics::Metrics::new();
         for workers in [1_u16, 2, 3] {
             let lowered = Arc::new(direct::lower_kernel_model(km).unwrap());
-            let seed = suite::sibling_completion_cap_sub(km, &none, None);
+            let seed = suite::sibling_completion_cap_for_policy(km, &none, &mip.lp_bridge, None);
             let measured = seed.saturating_mul(7);
             let mut account = ledger::CompletionAccount::default();
             account.record(0, measured, ledger::AttemptEnd::Settled);

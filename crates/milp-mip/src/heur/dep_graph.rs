@@ -31,10 +31,12 @@ pub(crate) struct DepGraphSuiteOpts<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepGraphConfig {
     /// Deterministic number of ordering passes attempted when budget permits (`<= 4`).
+    #[deprecated(note = "governed by DetClock budget in run_dep_graph")]
     pub max_restarts: usize,
 }
 
 impl Default for DepGraphConfig {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self { max_restarts: 3 }
     }
@@ -466,6 +468,7 @@ pub(crate) fn run_dep_graph_in_suite(
 
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
+    #[allow(deprecated)]
     let max_passes = cfg.max_restarts.clamp(1, 4);
 
     for restart in 0..max_passes {
@@ -484,14 +487,17 @@ pub(crate) fn run_dep_graph_in_suite(
             );
         }
 
+        if clock.is_frame_expired() {
+            break;
+        }
         let mut cursor = TrailSyncCursor::new(ncols, &graph);
+        let mut buckets = DegreeBuckets::new(ncols);
         clock.record(
             clock::CounterFamily::Scan,
-            u64::try_from(ncols.div_ceil(8).max(1)).unwrap_or(1),
+            u64::try_from(ncols.saturating_mul(3).div_ceil(8).max(1)).unwrap_or(1),
         );
         let use_buckets = restart >= 1;
         let mut heap: BinaryHeap<Reverse<(u32, i64, usize)>> = BinaryHeap::new();
-        let mut buckets = DegreeBuckets::new(ncols);
         let mut touched = Vec::new();
 
         {
@@ -676,7 +682,7 @@ pub(crate) fn run_dep_graph_in_suite(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}

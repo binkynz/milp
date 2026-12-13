@@ -1021,7 +1021,18 @@ pub(crate) fn objective_coeffs_ops(km: &model::Model, level_slot: usize) -> u64 
     u64::try_from(km.num_cols().saturating_add(terms)).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn push_unique_skeleton(skeletons: &mut Vec<PendingSkeleton>, cand: PendingSkeleton) {
+pub(crate) fn push_unique_skeleton(
+    skeletons: &mut Vec<PendingSkeleton>,
+    cand: PendingSkeleton,
+    clock: &mut clock::DetClock,
+) {
+    let cmp_ops = skeletons.len().saturating_mul(cand.values.len().max(1));
+    if cmp_ops > 0 {
+        clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(cmp_ops.div_ceil(8).max(1)).unwrap_or(1),
+        );
+    }
     if !skeletons
         .iter()
         .any(|existing| existing.values == cand.values)
@@ -1373,7 +1384,7 @@ pub(crate) fn complete_and_verify_target(
 
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
     );
 
     let (work_cap, pivot_cap) =
@@ -1425,7 +1436,7 @@ pub fn complete_fixed_integers(
 
     clock.record(
         clock::CounterFamily::Scan,
-        u64::try_from(fixed.len().div_ceil(16).max(1)).unwrap_or(1),
+        u64::try_from(km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
     );
 
     let (work_cap, pivot_cap) = completion_budgets(km, lp_policy, None);

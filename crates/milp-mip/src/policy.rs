@@ -1942,12 +1942,12 @@ pub struct RootRolePolicy {
 impl Default for RootRolePolicy {
     fn default() -> Self {
         Self {
-            constructive: RootRoleShare::new(120, 320, 320),
-            jump: RootRoleShare::new(140, 1_024, 512),
-            dive_fractional: RootRoleShare::new(180, 768, 768),
-            pump: RootRoleShare::new(180, 2_048, 512),
+            constructive: RootRoleShare::new(120, 32_768, 32_768),
+            jump: RootRoleShare::new(120, 65_536, 32_768),
+            dive_fractional: RootRoleShare::new(180, 65_536, 32_768),
+            pump: RootRoleShare::new(140, 65_536, 32_768),
             lns_weight_per_mille: PerMille::const_clamped(120),
-            dive_secondary: RootRoleShare::new(60, 384, 384),
+            dive_secondary: RootRoleShare::new(60, 32_768, 32_768),
             crossover_weight_per_mille: PerMille::const_clamped(50),
         }
     }

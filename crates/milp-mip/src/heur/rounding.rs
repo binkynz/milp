@@ -116,7 +116,7 @@ pub(crate) fn run_rounding_in_suite(
             }
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}
@@ -338,7 +338,7 @@ pub(crate) fn run_rounding_in_suite(
                 }
                 verify::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel);
+                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
                 verify::RuleOutcome::None => {}

@@ -28,10 +28,13 @@ pub struct PumpConfig {
     #[deprecated(note = "governed by DiveAndPumpPolicy::feasibility_pump_rounds and DetClock")]
     pub max_rounds: u32,
     /// Initial objective blending alpha in per-mille units (`0..=1_000`).
+    #[deprecated(note = "governed by internal feasibility-pump schedule")]
     pub initial_alpha_ppm: u32,
     /// Per-round EMA decay factor on alpha in per-mille units (`700 == 0.70x`).
+    #[deprecated(note = "governed by internal feasibility-pump schedule")]
     pub alpha_decay_per_mille: u32,
     /// Minimum number of top fractional variables perturbed when cycling.
+    #[deprecated(note = "governed by DetClock budget in run_feasibility_pump")]
     pub min_perturbation_flips: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
@@ -454,6 +457,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
             let stage_mark = lp_engine.mark();
             let mut visited_hashes: Vec<u64> = Vec::new();
+            #[allow(deprecated)]
             let mut alpha_ppm = cfg.initial_alpha_ppm.min(1_000);
             let mut stall_rounds = 0_u32;
             let mut best_dist: Option<f64> = None;
@@ -570,7 +574,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         }
                         PumpCompletionOutcome::PendingSkeletons(list) => {
                             for skel in list {
-                                verify::push_unique_skeleton(&mut skeletons, skel);
+                                verify::push_unique_skeleton(&mut skeletons, skel, clock);
                             }
                             if max_frac_err <= 1e-6 || alpha_ppm == 0 {
                                 break;
@@ -685,7 +689,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                             }
                             PumpCompletionOutcome::PendingSkeletons(list) => {
                                 for skel in list {
-                                    verify::push_unique_skeleton(&mut skeletons, skel);
+                                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                                 }
                                 if alpha_ppm == 0 {
                                     break;
@@ -782,7 +786,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                                 }
                                 verify::RuleOutcome::PendingSkeletons(list) => {
                                     for skel in list {
-                                        verify::push_unique_skeleton(&mut skeletons, skel);
+                                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
                                     }
                                     if !skeletons.is_empty() {
                                         break;
@@ -797,11 +801,13 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     if let Err(pos) = visited_hashes.binary_search(&h) {
                         visited_hashes.insert(pos, h);
                     }
+                    #[allow(deprecated)]
+                    let min_flips = cfg.min_perturbation_flips;
                     let mut perturb = PerturbContext {
                         km,
                         cur_lp: &cur_lp,
                         active_mask: &active_mask,
-                        min_flips: cfg.min_perturbation_flips,
+                        min_flips,
                         target: &mut target,
                         rng: &mut rng,
                     };
@@ -836,7 +842,11 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         break;
                     }
                     stall_rounds = stall_rounds.saturating_add(1);
-                    alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
+                    #[allow(deprecated)]
+                    {
+                        alpha_ppm =
+                            next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
+                    }
                     if alpha_ppm == 0
                         && clock
                             .spent_sub_ticks()
@@ -845,11 +855,13 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     {
                         break;
                     }
+                    #[allow(deprecated)]
+                    let min_flips = cfg.min_perturbation_flips;
                     let mut perturb = PerturbContext {
                         km,
                         cur_lp: &cur_lp,
                         active_mask: &active_mask,
-                        min_flips: cfg.min_perturbation_flips,
+                        min_flips,
                         target: &mut target,
                         rng: &mut rng,
                     };
@@ -879,7 +891,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 } else {
                     stall_rounds = stall_rounds.saturating_add(1);
                 }
-                alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
+                #[allow(deprecated)]
+                {
+                    alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
+                }
                 cur_lp = next_lp;
                 if alpha_ppm == 0
                     && clock
@@ -946,7 +961,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         }
                         PumpCompletionOutcome::PendingSkeletons(list) => {
                             for skel in list {
-                                verify::push_unique_skeleton(&mut skeletons, skel);
+                                verify::push_unique_skeleton(&mut skeletons, skel, clock);
                             }
                         }
                         PumpCompletionOutcome::InfeasibleOrSkipped
@@ -993,7 +1008,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 }
                 verify::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel);
+                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
                 verify::RuleOutcome::None => {}
@@ -1379,10 +1394,19 @@ fn round_propagated(
             order.push((frac, c));
         }
     }
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
     if order.is_empty() {
         return true;
     }
 
+    let log_n = usize::try_from(order.len().ilog2().max(1)).unwrap_or(1);
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(order.len().saturating_mul(log_n).div_ceil(8).max(1)).unwrap_or(1),
+    );
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let round_t_mark = ctx.trial_trail.mark();
@@ -1520,6 +1544,10 @@ fn round_propagated(
             *cell = fixed;
         }
     }
+    pframe.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ctx.km.num_cols().div_ceil(8).max(1)).unwrap_or(1),
+    );
 
     let _ = pframe.finish();
     ctx.trial_trail.rollback_to(round_t_mark);
@@ -1889,6 +1917,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn pump_alpha_schedule_zeroes_after_two_stalls_and_perturbs_seed() {
         let cfg = super::PumpConfig::default();
         assert_eq!(cfg.initial_alpha_ppm, 500);

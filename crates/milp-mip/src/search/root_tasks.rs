@@ -379,13 +379,6 @@ fn root_worker_rules(
         };
     }
 
-    if has_incumbent && round_index.is_multiple_of(2) {
-        return match worker_id.index() % 3 {
-            0 => vec![heur::ledger::RuleFamily::Rins],
-            1 => vec![heur::ledger::RuleFamily::Crossover],
-            _ => vec![heur::ledger::RuleFamily::LocalBranching],
-        };
-    }
     let ranked = heur::ledger::DiveBandit::rank_arms_from_ledger(ledger, dive_pol);
     let arm_idx = (worker_id.index().saturating_add(round_index as usize)) % ranked.len();
     let arm = ranked
@@ -412,80 +405,95 @@ fn alternate_aux_lp_policy(
     base
 }
 
-/// Maximum deterministic `DetClock` work budget (in ticks) for parallel `AuxLp` lanes.
-const AUX_LP_CAP_TICKS: u64 = 256;
-
-const fn aux_lp_budget_sub_ticks(worker_stage_budget_sub_ticks: u64) -> u64 {
-    let cap = policy::DetBudget::from_ticks(AUX_LP_CAP_TICKS).sub_ticks();
-    if worker_stage_budget_sub_ticks == 0 {
-        1
-    } else if worker_stage_budget_sub_ticks < cap {
-        worker_stage_budget_sub_ticks
-    } else {
-        cap
-    }
+fn aux_lp_budget_sub_ticks(
+    worker_stage_budget_sub_ticks: u64,
+    root_lp_sub_ticks: u64,
+    nnz: usize,
+) -> u64 {
+    let nnz_seed = clock::DetClock::work_units_to_sub_ticks(
+        u64::try_from(nnz.max(1)).unwrap_or(1).saturating_mul(64),
+    );
+    let scaled_cap = root_lp_sub_ticks.max(nnz_seed).max(1);
+    worker_stage_budget_sub_ticks.min(scaled_cap).max(1)
 }
 
 fn aux_lp_budget_for_env(env: &ParRootEnv) -> u64 {
-    let min_cap = aux_lp_budget_sub_ticks(env.worker_stage_budget_sub_ticks);
-    let lp_scaled = env.root_lp_sub_ticks.max(min_cap);
-    env.worker_stage_budget_sub_ticks.min(lp_scaled).max(1)
+    aux_lp_budget_sub_ticks(
+        env.worker_stage_budget_sub_ticks,
+        env.root_lp_sub_ticks,
+        env.ctx.problems.kernel_model.total_nnz(),
+    )
+}
+
+fn dive_worker_budget_sub_ticks(
+    anchor_sub_ticks: u64,
+    round_index: u32,
+    dive_share: policy::RootRoleShare,
+    has_incumbent: bool,
+    setup_sub: u64,
+) -> u64 {
+    if dive_share.weight_per_mille.get() == 0 {
+        return 0;
+    }
+    let shift = if round_index > 2 { 2 } else { round_index };
+    let role_share = dive_share.share_sub_ticks(anchor_sub_ticks, has_incumbent);
+    let base = (role_share >> shift).max(1);
+    base.saturating_add(setup_sub)
 }
 
 fn dive_worker_budget_for_env(env: &ParRootEnv, setup_sub: u64) -> u64 {
-    let shift = if env.round_index > 2 {
-        2
-    } else {
-        env.round_index
-    };
     let anchor = env.root_lp_sub_ticks.max(env.worker_stage_budget_sub_ticks);
-    let role_share = env
-        .mip_policy
-        .search
-        .root_roles
-        .dive_fractional
-        .share_sub_ticks(anchor, env.incumbent_bound.is_some());
-    let base = role_share.max(dive_worker_cap_sub_ticks(0)) >> shift;
-    base.saturating_add(setup_sub).max(1)
-}
-
-/// Deterministic `DetClock` per-round heuristic work cap for parallel `DiveWorker` lanes
-/// (128 ticks initially, decaying smoothly by 2x per round down to a 32-tick floor).
-const fn dive_worker_cap_sub_ticks(round_index: u32) -> u64 {
-    let shift = if round_index > 2 { 2 } else { round_index };
-    let ticks = 128_u64 >> shift;
-
-    policy::DetBudget::from_ticks(ticks).sub_ticks()
+    dive_worker_budget_sub_ticks(
+        anchor,
+        env.round_index,
+        env.mip_policy.search.root_roles.dive_fractional,
+        env.incumbent_bound.is_some(),
+        setup_sub,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use milp_core::clock;
+
     use crate::policy;
 
     #[test]
-    fn dive_worker_cap_is_bounded_by_128_ticks_per_round_and_decays() {
-        let max_round0 = policy::DetBudget::from_ticks(128).sub_ticks();
-        assert_eq!(super::dive_worker_cap_sub_ticks(0), max_round0);
+    fn dive_worker_budget_scales_with_root_roles_and_respects_zero_weight() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let roles = policy::RootRolePolicy::default();
+        let large_anchor = wu(20_000);
+        let r0 =
+            super::dive_worker_budget_sub_ticks(large_anchor, 0, roles.dive_fractional, false, 0);
+        let r1 =
+            super::dive_worker_budget_sub_ticks(large_anchor, 1, roles.dive_fractional, false, 0);
+        let r2 =
+            super::dive_worker_budget_sub_ticks(large_anchor, 2, roles.dive_fractional, false, 0);
+        assert_eq!(r0, wu(20_000 * 180 / 1_000));
+        assert_eq!(r1, r0 >> 1);
+        assert_eq!(r2, r0 >> 2);
+
+        let zero_share = policy::RootRoleShare::new(0, 1_000, 1_000);
         assert_eq!(
-            super::dive_worker_cap_sub_ticks(1),
-            policy::DetBudget::from_ticks(64).sub_ticks()
-        );
-        assert_eq!(
-            super::dive_worker_cap_sub_ticks(2),
-            policy::DetBudget::from_ticks(32).sub_ticks()
-        );
-        assert_eq!(
-            super::dive_worker_cap_sub_ticks(5),
-            policy::DetBudget::from_ticks(32).sub_ticks()
+            super::dive_worker_budget_sub_ticks(large_anchor, 0, zero_share, false, wu(100)),
+            0
         );
     }
 
     #[test]
-    fn aux_lp_budget_is_capped_at_256_ticks() {
-        let cap_256 = policy::DetBudget::from_ticks(256).sub_ticks();
-        let cap_512 = policy::DetBudget::from_ticks(512).sub_ticks();
-        let cap_64 = policy::DetBudget::from_ticks(64).sub_ticks();
-        assert_eq!(super::aux_lp_budget_sub_ticks(cap_512), cap_256);
-        assert_eq!(super::aux_lp_budget_sub_ticks(cap_64), cap_64);
+    fn aux_lp_budget_scales_with_root_lp_and_model_nnz_without_fixed_wall() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        assert_eq!(
+            super::aux_lp_budget_sub_ticks(wu(10_000), wu(4_000), 10),
+            wu(4_000)
+        );
+        assert_eq!(
+            super::aux_lp_budget_sub_ticks(wu(64), wu(4_000), 10),
+            wu(64)
+        );
+        assert_eq!(
+            super::aux_lp_budget_sub_ticks(wu(50_000), 0, 100),
+            wu(6_400)
+        );
     }
 }

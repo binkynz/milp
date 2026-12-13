@@ -524,6 +524,13 @@ pub(crate) const fn is_dive_family_slot(slot: policy::HeuristicSlot) -> bool {
     idx >= 11 && idx <= 18
 }
 
+/// Returns `true` when `slot` belongs to live-node `DiveArm` tracking (`30..=37`).
+#[must_use]
+pub(crate) const fn is_live_dive_slot(slot: policy::HeuristicSlot) -> bool {
+    let idx = slot.get();
+    idx >= LIVE_DIVE_BASE_SLOT && idx < LIVE_DIVE_BASE_SLOT + 8
+}
+
 /// Isolated ledger slot (`30..=37`) for inline live-node diving arm `arm`, keeping
 /// periodic `RuleFamily::Dive(arm)` slots (`11..=18`) and checkpoints untouched.
 #[must_use]
@@ -1146,13 +1153,17 @@ impl DiveBandit {
                     .iter()
                     .map(|obs| u128::from(obs.reward_ppm))
                     .sum();
-                let sum_work: u128 = state
+                let sum_wu: u128 = state
                     .window
                     .iter()
-                    .map(|obs| u128::from(obs.work_sub_ticks.max(1)))
+                    .map(|obs| {
+                        u128::from(
+                            clock::DetClock::sub_ticks_to_work_units(obs.work_sub_ticks).max(1),
+                        )
+                    })
                     .sum();
                 let mean_reward = (sum_reward as f64) / ((n_win as f64) * 1_000_000.0);
-                let mean_work = ((sum_work as f64) / (n_win as f64)).max(1.0);
+                let mean_work = ((sum_wu as f64) / (n_win as f64)).max(1.0);
                 let efficiency = mean_reward / mean_work.log2().max(1.0);
                 let ucb = c_explore * (ln_total / (n_win as f64)).sqrt();
 
@@ -1263,9 +1274,10 @@ impl DiveBandit {
             let miss_shift = i32::try_from(st.consecutive_misses.min(4)).unwrap_or(4);
             let miss_decay = 0.5_f64.powi(miss_shift);
             let mean_reward = (hit_rate * (0.5 + 0.5 * imp_bonus) * miss_decay).clamp(0.0, 1.0);
-            let mean_work = ((st.work_spent_sub_ticks / st.calls.max(1)).max(1) as f64)
-                .log2()
-                .max(1.0);
+            let mean_wu =
+                clock::DetClock::sub_ticks_to_work_units(st.work_spent_sub_ticks / st.calls.max(1))
+                    .max(1) as f64;
+            let mean_work = mean_wu.log2().max(1.0);
             let efficiency = mean_reward / mean_work;
             let ucb = c_explore * (ln_total / n_win).sqrt();
             let score = efficiency + ucb;
@@ -1280,6 +1292,138 @@ impl DiveBandit {
         best.map(|(_, arm)| arm)
     }
 
+    /// Selects the highest-priority enabled [`DiveArm`] using sliding-window history from
+    /// bounded `bandit_window` rings (`live == false` for periodic slots `11..=18`, `true` for `30..=37`).
+    #[must_use]
+    pub(crate) fn select_arm_from_windows(
+        windows: &[heur::BanditWindowRing; 8],
+        calls: &[u64; 8],
+        cfg: &policy::DiveAndPumpPolicy,
+        enabled_mask: u8,
+    ) -> Option<DiveArm> {
+        if enabled_mask == 0 {
+            return None;
+        }
+        if cfg.bandit_mode == policy::DiveBanditMode::RoundRobin {
+            let mut best: Option<(u64, DiveArm)> = None;
+            for arm in DiveArm::ALL {
+                let idx = arm.index();
+                if (enabled_mask & (1_u8 << idx)) == 0 {
+                    continue;
+                }
+                let arm_calls = calls.get(idx).copied().unwrap_or(0);
+                if best
+                    .is_none_or(|(bc, ba)| arm_calls < bc || (arm_calls == bc && idx < ba.index()))
+                {
+                    best = Some((arm_calls, arm));
+                }
+            }
+            return best.map(|(_, arm)| arm);
+        }
+
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            if calls.get(idx).copied().unwrap_or(0) == 0 {
+                return Some(arm);
+            }
+        }
+
+        let window_cap = usize::try_from(cfg.bandit_window.get())
+            .unwrap_or(heur::LEDGER_BANDIT_WINDOW_CAP)
+            .clamp(1, heur::LEDGER_BANDIT_WINDOW_CAP);
+        let mut scratch = [heur::BanditWindowSample::default(); heur::LEDGER_BANDIT_WINDOW_CAP];
+        let mut counts = [0_usize; 8];
+        let mut total_pulls = 0_usize;
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if let Some(ring) = windows.get(idx) {
+                let n = ring.copy_recent(window_cap, &mut scratch);
+                if let Some(c) = counts.get_mut(idx) {
+                    *c = n;
+                }
+                total_pulls = total_pulls.saturating_add(n);
+            }
+        }
+        if total_pulls == 0 {
+            let stats = [heur::SlotStats::default(); 8];
+            return Self::select_arm_from_slot_stats(&stats, cfg, enabled_mask);
+        }
+
+        let ln_total = ((total_pulls as f64) + 1.0).ln().max(0.0);
+        let c_explore = f64::from(cfg.bandit_exploration_per_mille.get()) / 1_000.0;
+        let mut best: Option<(f64, DiveArm)> = None;
+        for arm in DiveArm::ALL {
+            let idx = arm.index();
+            if (enabled_mask & (1_u8 << idx)) == 0 {
+                continue;
+            }
+            let Some(ring) = windows.get(idx) else {
+                continue;
+            };
+            let n = ring.copy_recent(window_cap, &mut scratch);
+            if n == 0 {
+                return Some(arm);
+            }
+            let slice = scratch.get(..n).unwrap_or(&[]);
+            let sum_reward: u128 = slice.iter().map(|s| u128::from(s.reward_ppm())).sum();
+            let sum_wu: u128 = slice.iter().map(|s| u128::from(s.work_wu().max(1))).sum();
+            let trailing_misses = slice
+                .iter()
+                .rev()
+                .take_while(|s| s.reward_ppm() == 0)
+                .count();
+            let miss_shift = i32::try_from(trailing_misses.min(4)).unwrap_or(4);
+            let miss_decay = 0.5_f64.powi(miss_shift);
+            let mean_reward =
+                ((sum_reward as f64) / ((n as f64) * 1_000_000.0) * miss_decay).clamp(0.0, 1.0);
+            let mean_wu = ((sum_wu as f64) / (n as f64)).max(1.0);
+            let efficiency = mean_reward / mean_wu.log2().max(1.0);
+            let ucb = c_explore * (ln_total / (n as f64)).sqrt();
+            let score = efficiency + ucb;
+
+            if best.is_none_or(|(bs, ba)| {
+                score.total_cmp(&bs).is_gt() || (score.total_cmp(&bs).is_eq() && idx < ba.index())
+            }) {
+                best = Some((score, arm));
+            }
+        }
+
+        best.map(|(_, arm)| arm)
+    }
+
+    /// Selects an enabled [`DiveArm`] using bounded sliding windows stored on `ledger`.
+    #[must_use]
+    pub fn select_arm_from_ledger(
+        ledger: &heur::HeuristicLedger,
+        live: bool,
+        cfg: &policy::DiveAndPumpPolicy,
+        enabled_mask: u8,
+    ) -> Option<DiveArm> {
+        let windows = DiveArm::ALL.map(|arm| {
+            ledger
+                .arm_window(arm.index(), live)
+                .copied()
+                .unwrap_or_default()
+        });
+        let calls = DiveArm::ALL.map(|arm| {
+            let slot = if live {
+                live_dive_slot(arm)
+            } else {
+                RuleFamily::Dive(arm).slot()
+            };
+            ledger.slot(slot).calls
+        });
+        let has_samples = calls.iter().any(|&c| c > 0);
+        if !has_samples {
+            let stats = [heur::SlotStats::default(); 8];
+            return Self::select_arm_from_slot_stats(&stats, cfg, enabled_mask);
+        }
+        Self::select_arm_from_windows(&windows, &calls, cfg, enabled_mask)
+    }
+
     /// Ranks all 8 [`DiveArm`]s deterministically from `ledger` using `cfg`, placing the
     /// highest-scoring bandit choice first.
     #[must_use]
@@ -1287,11 +1431,10 @@ impl DiveBandit {
         ledger: &heur::HeuristicLedger,
         cfg: &policy::DiveAndPumpPolicy,
     ) -> [DiveArm; 8] {
-        let stats = DiveArm::ALL.map(|arm| ledger.slot(RuleFamily::Dive(arm).slot()));
         let mut mask = u8::MAX;
         let mut out = DiveArm::ALL;
         for slot in &mut out {
-            if let Some(arm) = Self::select_arm_from_slot_stats(&stats, cfg, mask) {
+            if let Some(arm) = Self::select_arm_from_ledger(ledger, false, cfg, mask) {
                 *slot = arm;
                 mask &= !(1_u8 << arm.index());
             }
@@ -2262,5 +2405,156 @@ mod tests {
             );
             assert_eq!(acct.grant_sub_ticks(seed, 0), total.max(seed));
         }
+    }
+
+    #[test]
+    fn dive_bandit_honors_mode_window_exploration_wu_scaling_and_stage_isolation() {
+        use milp_core::clock;
+
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let all_arms = u8::MAX;
+
+        // 1. RoundRobin always picks the least-called arm regardless of success rates.
+        let mut rr_ledger = heur::HeuristicLedger::new();
+        for _ in 0..3 {
+            rr_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Fractional).slot(),
+                outcome: heur::SlotOutcome::FoundSolution,
+                work_spent_sub_ticks: wu(512),
+                improvement_ppm: 500_000,
+            });
+        }
+        let rr_cfg = policy::DiveAndPumpPolicy {
+            bandit_mode: policy::DiveBanditMode::RoundRobin,
+            ..policy::DiveAndPumpPolicy::default()
+        };
+        assert_eq!(
+            super::DiveBandit::select_arm_from_ledger(&rr_ledger, false, &rr_cfg, all_arms),
+            Some(super::DiveArm::Coefficient),
+            "RoundRobin must select the first unpulled arm instead of exploiting hits"
+        );
+
+        // 2. Root-stage Dive(arm) calls must NEVER pollute DIVE_FAMILY_SLOT (slot 26).
+        assert_eq!(
+            rr_ledger.slot(super::DIVE_FAMILY_SLOT).calls,
+            0,
+            "Root/PreLp dive records must leave DIVE_FAMILY_SLOT untouched"
+        );
+        rr_ledger.record_tree_dive_family(heur::LedgerDelta {
+            slot: super::RuleFamily::Dive(super::DiveArm::Fractional).slot(),
+            outcome: heur::SlotOutcome::NoSolution,
+            work_spent_sub_ticks: wu(256),
+            improvement_ppm: 0,
+        });
+        assert_eq!(rr_ledger.slot(super::DIVE_FAMILY_SLOT).calls, 1);
+
+        // 3. Sub-tick-to-WU log scaling: among two hit-only arms with equal reward,
+        //    low WU spend (`512` WU) materially outscores huge WU spend (`1_000_000` WU).
+        let mut stats = [heur::SlotStats::default(); 8];
+        for s in &mut stats {
+            s.calls = 4;
+            s.successes = 4;
+            s.best_improvement_ppm = 500_000;
+            s.work_spent_sub_ticks = wu(1_000_000) * 4;
+        }
+        if let Some(cheap) = stats.get_mut(super::DiveArm::Linesearch.index()) {
+            cheap.work_spent_sub_ticks = wu(512) * 4;
+        }
+        let exploit_cfg = policy::DiveAndPumpPolicy {
+            bandit_mode: policy::DiveBanditMode::SlidingWindowUcb,
+            bandit_window: policy::PositiveCount::const_new(8),
+            bandit_exploration_per_mille: policy::ScalePerMille::const_clamped(100),
+            ..policy::DiveAndPumpPolicy::default()
+        };
+        assert_eq!(
+            super::DiveBandit::select_arm_from_slot_stats(&stats, &exploit_cfg, all_arms),
+            Some(super::DiveArm::Linesearch)
+        );
+
+        // 4. Sliding window eviction: arm 0 suffers 6 old misses followed by 4 hits; arm 1
+        //    has 4 misses and 4 lower-reward hits. With bandit_window = 4, arm 0's old misses
+        //    are evicted and arm 0 wins cleanly.
+        let mut win_ledger = heur::HeuristicLedger::new();
+        let two_arms = (1_u8 << super::DiveArm::Fractional.index())
+            | (1_u8 << super::DiveArm::Coefficient.index());
+        for _ in 0..6 {
+            win_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Fractional).slot(),
+                outcome: heur::SlotOutcome::NoSolution,
+                work_spent_sub_ticks: wu(256),
+                improvement_ppm: 0,
+            });
+        }
+        for _ in 0..4 {
+            win_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Fractional).slot(),
+                outcome: heur::SlotOutcome::FoundSolution,
+                work_spent_sub_ticks: wu(256),
+                improvement_ppm: 800_000,
+            });
+        }
+        for _ in 0..4 {
+            win_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Coefficient).slot(),
+                outcome: heur::SlotOutcome::NoSolution,
+                work_spent_sub_ticks: wu(256),
+                improvement_ppm: 0,
+            });
+        }
+        for _ in 0..4 {
+            win_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Coefficient).slot(),
+                outcome: heur::SlotOutcome::FoundSolution,
+                work_spent_sub_ticks: wu(256),
+                improvement_ppm: 100_000,
+            });
+        }
+        let short_win = policy::DiveAndPumpPolicy {
+            bandit_mode: policy::DiveBanditMode::SlidingWindowUcb,
+            bandit_window: policy::PositiveCount::const_new(4),
+            bandit_exploration_per_mille: policy::ScalePerMille::const_clamped(50),
+            ..policy::DiveAndPumpPolicy::default()
+        };
+        assert_eq!(
+            super::DiveBandit::select_arm_from_ledger(&win_ledger, false, &short_win, two_arms),
+            Some(super::DiveArm::Fractional),
+            "short window (4) must evict arm 0's 6 stale misses"
+        );
+
+        // 5. Exploration scaling: arm 1 pulled once with medium hit, arm 0 pulled 20 times with
+        //    slightly higher mean reward -> high exploration promotes under-sampled arm 1.
+        let mut exp_ledger = heur::HeuristicLedger::new();
+        for _ in 0..20 {
+            exp_ledger.record(heur::LedgerDelta {
+                slot: super::RuleFamily::Dive(super::DiveArm::Fractional).slot(),
+                outcome: heur::SlotOutcome::FoundSolution,
+                work_spent_sub_ticks: wu(256),
+                improvement_ppm: 200_000,
+            });
+        }
+        exp_ledger.record(heur::LedgerDelta {
+            slot: super::RuleFamily::Dive(super::DiveArm::Coefficient).slot(),
+            outcome: heur::SlotOutcome::FoundSolution,
+            work_spent_sub_ticks: wu(256),
+            improvement_ppm: 100_000,
+        });
+        let low_explore = policy::DiveAndPumpPolicy {
+            bandit_mode: policy::DiveBanditMode::SlidingWindowUcb,
+            bandit_window: policy::PositiveCount::const_new(32),
+            bandit_exploration_per_mille: policy::ScalePerMille::const_clamped(0),
+            ..policy::DiveAndPumpPolicy::default()
+        };
+        let high_explore = policy::DiveAndPumpPolicy {
+            bandit_exploration_per_mille: policy::ScalePerMille::const_clamped(3_000),
+            ..low_explore
+        };
+        assert_eq!(
+            super::DiveBandit::select_arm_from_ledger(&exp_ledger, false, &low_explore, two_arms),
+            Some(super::DiveArm::Fractional)
+        );
+        assert_eq!(
+            super::DiveBandit::select_arm_from_ledger(&exp_ledger, false, &high_explore, two_arms),
+            Some(super::DiveArm::Coefficient)
+        );
     }
 }

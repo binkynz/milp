@@ -385,7 +385,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                 }
                 verify::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel);
+                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
                 verify::RuleOutcome::None => {}
@@ -839,7 +839,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                     }
                     verify::RuleOutcome::PendingSkeletons(list) => {
                         for skel in list {
-                            verify::push_unique_skeleton(&mut skeletons, skel);
+                            verify::push_unique_skeleton(&mut skeletons, skel, clock);
                         }
                     }
                     verify::RuleOutcome::None => {}
@@ -869,7 +869,7 @@ pub(crate) fn run_lock_fixing_in_suite(
                 }
                 verify::RuleOutcome::PendingSkeletons(list) => {
                     for skel in list {
-                        verify::push_unique_skeleton(&mut skeletons, skel);
+                        verify::push_unique_skeleton(&mut skeletons, skel, clock);
                     }
                 }
                 verify::RuleOutcome::None => {}
@@ -886,7 +886,7 @@ pub(crate) fn run_lock_fixing_in_suite(
             verify::RuleOutcome::Candidate(cand) => best_cand = Some(cand),
             verify::RuleOutcome::PendingSkeletons(list) => {
                 for skel in list {
-                    verify::push_unique_skeleton(&mut skeletons, skel);
+                    verify::push_unique_skeleton(&mut skeletons, skel, clock);
                 }
             }
             verify::RuleOutcome::None => {}
@@ -2824,6 +2824,54 @@ mod tests {
         b.add_level(
             problem::objective::Sense::Minimize,
             [(x0, 1_i64), (x1, 1_i64)],
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = b.build().expect("prob");
+        let km = model::Model::from_problem(&prob).expect("km");
+        let mut clk =
+            clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
+        let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(100_000));
+        let out = super::run_lock_fixing(
+            &km,
+            None,
+            &policy::LpBridgePolicy::default(),
+            None,
+            frame.clock_mut(),
+        )
+        .expect("ok");
+        let _ = frame.finish();
+        assert!(matches!(out, super::LockFixingOutcome::Candidate(_)));
+    }
+
+    #[test]
+    fn order_configs_backtrack_and_repair_coupled_binary_constraints() {
+        // Coupled binary system with opposing lock biases where sequential passes and
+        // chronological backtracking across `ORDER_CONFIGS` discover a valid solution.
+        let mut b = problem::builder::Builder::new();
+        let x: Vec<_> = (0..6).map(|_| b.add_binary().expect("bin")).collect();
+        let c = |idx: usize| x.get(idx).copied().expect("col");
+        // x0 + x1 == 1, x1 + x2 == 1, x2 + x3 == 1, x3 + x4 == 1, x4 + x5 == 1, x5 + x0 <= 1
+        for i in 0..5 {
+            b.add_linear(
+                [(c(i), 1_i64), (c(i + 1), 1_i64)],
+                problem::scalar::LinearRange::eq(1_i64),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(
+                    u32::try_from(i).unwrap_or(0),
+                )),
+            )
+            .expect("eq1");
+        }
+        b.add_linear(
+            [(c(0), 1_i64), (c(5), 1_i64)],
+            problem::scalar::LinearRange::le(1_i64),
+            problem::constraint::Origin::Model(problem::constraint::Tag::new(5)),
+        )
+        .expect("le1");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vec![(c(0), 10_i64), (c(2), 1_i64), (c(4), 1_i64)],
             0_i64,
             problem::objective::HoldRule::Exact,
         )

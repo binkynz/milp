@@ -1334,17 +1334,6 @@ fn run_deferred_root_pass(
     out.ledger
         .absorb_cost_samples(&ledger_before, &slot.heur_suite.ledger);
     out.candidates = evaluate_tree_candidates(slot, view, cands, cancel);
-    let best_cand_ppm = out
-        .candidates
-        .iter()
-        .min_by(|a, b| a.point.objective.cmp(&b.point.objective))
-        .map_or(0, |best| {
-            ledger::compute_improvement_ppm(
-                view.incumbent_bound.as_ref(),
-                &best.point.objective,
-                dual_bound_f64,
-            )
-        });
 
     let node_lp_sub = cumulative_node_lp_sub(slot, view);
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
@@ -1356,14 +1345,28 @@ fn run_deferred_root_pass(
             let delta_work = after
                 .work_spent_sub_ticks
                 .saturating_sub(before.work_spent_sub_ticks);
-            let slot_hit = after.successes > before.successes
-                || out.candidates.iter().any(|c| c.point.slot == desc.slot);
-            let outcome = if slot_hit {
-                heur::SlotOutcome::FoundSolution
+            let slot_best = out
+                .candidates
+                .iter()
+                .filter(|c| c.point.slot == desc.slot)
+                .min_by(|a, b| a.point.objective.cmp(&b.point.objective))
+                .filter(|c| {
+                    view.incumbent_bound
+                        .as_ref()
+                        .is_none_or(|inc| c.point.objective < *inc)
+                });
+            let (outcome, imp_ppm) = if let Some(best) = slot_best {
+                (
+                    heur::SlotOutcome::FoundSolution,
+                    ledger::compute_improvement_ppm(
+                        view.incumbent_bound.as_ref(),
+                        &best.point.objective,
+                        dual_bound_f64,
+                    ),
+                )
             } else {
-                heur::SlotOutcome::NoSolution
+                (heur::SlotOutcome::NoSolution, 0)
             };
-            let imp_ppm = if slot_hit { best_cand_ppm.max(1) } else { 0 };
             out.ledger.record(heur::LedgerDelta::new(
                 desc.slot, delta_work, outcome, imp_ppm,
             ));
@@ -1378,16 +1381,39 @@ fn run_deferred_root_pass(
     }
     let unattributed = spent.saturating_sub(recorded_total);
     if unattributed > 0 || out.ledger.global().calls == 0 {
-        let any_hit = !out.candidates.is_empty();
+        let unattributed_best = out
+            .candidates
+            .iter()
+            .filter(|c| {
+                ledger::RULE_DESCRIPTORS.iter().all(|d| {
+                    d.slot != c.point.slot
+                        || slot.heur_suite.ledger.slot(d.slot).calls
+                            == ledger_before.slot(d.slot).calls
+                })
+            })
+            .min_by(|a, b| a.point.objective.cmp(&b.point.objective))
+            .filter(|c| {
+                view.incumbent_bound
+                    .as_ref()
+                    .is_none_or(|inc| c.point.objective < *inc)
+            });
+        let (unattr_outcome, unattr_ppm) = if let Some(best) = unattributed_best {
+            (
+                heur::SlotOutcome::FoundSolution,
+                ledger::compute_improvement_ppm(
+                    view.incumbent_bound.as_ref(),
+                    &best.point.objective,
+                    dual_bound_f64,
+                ),
+            )
+        } else {
+            (heur::SlotOutcome::NoSolution, 0)
+        };
         out.ledger.record(heur::LedgerDelta::new(
             policy::HeuristicSlot::GLOBAL,
             unattributed,
-            if any_hit {
-                heur::SlotOutcome::FoundSolution
-            } else {
-                heur::SlotOutcome::NoSolution
-            },
-            if any_hit { best_cand_ppm.max(1) } else { 0 },
+            unattr_outcome,
+            unattr_ppm,
         ));
     }
     out.ledger.mark_deferred_root_fired();
@@ -1559,23 +1585,24 @@ fn run_tree_heur_pass(
             .candidates
             .iter()
             .filter(|c| c.point.slot == jump_slot)
-            .min_by(|a, b| a.point.objective.cmp(&b.point.objective));
-        let jump_hit = jump_after.successes > jump_before.successes || jump_cand.is_some();
-        let jump_outcome = if jump_hit {
-            heur::SlotOutcome::FoundSolution
-        } else {
-            heur::SlotOutcome::NoSolution
-        };
-        let jump_ppm = jump_cand.map_or_else(
-            || if jump_hit { 100_000 } else { 0 },
-            |c| {
+            .min_by(|a, b| a.point.objective.cmp(&b.point.objective))
+            .filter(|c| {
+                view.incumbent_bound
+                    .as_ref()
+                    .is_none_or(|inc| c.point.objective < *inc)
+            });
+        let (jump_outcome, jump_ppm) = if let Some(c) = jump_cand {
+            (
+                heur::SlotOutcome::FoundSolution,
                 ledger::compute_improvement_ppm(
                     view.incumbent_bound.as_ref(),
                     &c.point.objective,
                     dual_bound_f64,
-                )
-            },
-        );
+                ),
+            )
+        } else {
+            (heur::SlotOutcome::NoSolution, 0)
+        };
         out.ledger.record(heur::LedgerDelta::new(
             jump_slot,
             jw,
@@ -1611,12 +1638,9 @@ fn run_tree_heur_pass(
             dual_bound_f64,
         )
     });
-    out.ledger.record(heur::LedgerDelta::new(
-        heur_slot,
-        main_spent,
-        delta_outcome,
-        main_ppm,
-    ));
+    let main_delta = heur::LedgerDelta::new(heur_slot, main_spent, delta_outcome, main_ppm);
+    out.ledger.record(main_delta);
+    out.ledger.record_tree_dive_family(main_delta);
     out.ledger.record_tree_work(main_spent);
     out.ledger.record_tree_call(heur_slot, main_spent);
     out.ledger.record_tree_lp_checkpoint(heur_slot, lp_sub);
