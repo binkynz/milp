@@ -19,34 +19,13 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
 pub(crate) struct RapidCliqueSuiteOpts<'a> {
-    pub(crate) cfg: RapidCliqueConfig,
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
 }
 
-/// Tuning parameters controlling [`run_rapid_clique`] DFS depth and restart count.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RapidCliqueConfig {
-    /// Maximum DFS branch backtracks before returning best effort.
-    #[deprecated(note = "governed by DetClock budget in run_rapid_clique")]
-    pub max_backtracks: usize,
-    /// Maximum objective-polarity restart passes attempted within budget.
-    #[deprecated(note = "governed by DetClock budget in run_rapid_clique")]
-    pub max_restarts: usize,
-}
-
-impl Default for RapidCliqueConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            max_backtracks: usize::MAX,
-            max_restarts: 2,
-        }
-    }
-}
+const DEFAULT_MAX_RESTARTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ClauseLit {
@@ -1216,12 +1195,10 @@ pub fn run_rapid_clique(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
     lp_policy: &policy::LpBridgePolicy,
-    cfg: RapidCliqueConfig,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = RapidCliqueSuiteOpts {
-        cfg,
         shared_model: None,
         local_boxes: None,
         defer_completion: false,
@@ -1245,11 +1222,10 @@ pub(crate) fn run_rapid_clique_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
-    let cfg = opts.cfg;
-    let slot = heur::ledger::RuleFamily::RapidClique.slot();
+    let rule = Some(heur::RuleFamily::RapidClique);
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -1318,8 +1294,7 @@ pub(crate) fn run_rapid_clique_in_suite(
     let base_prop_mark = prop.mark();
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    #[allow(deprecated)]
-    let passes = cfg.max_restarts.max(1);
+    let passes = DEFAULT_MAX_RESTARTS;
 
     for restart in 0..passes {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -1340,8 +1315,7 @@ pub(crate) fn run_rapid_clique_in_suite(
         } else {
             dfs_cap_sub
         };
-        #[allow(deprecated)]
-        let backtracks_left = cfg.max_backtracks.max(1);
+        let backtracks_left = usize::MAX;
         let mut state = DfsState {
             tracker: &mut tracker,
             cur_trail: &mut cur_trail,
@@ -1356,7 +1330,7 @@ pub(crate) fn run_rapid_clique_in_suite(
             level_id,
             active_slot: opts.active_slot,
             obj_coeffs: &obj_coeffs,
-            slot,
+            rule,
             restart,
             cancel,
         };
@@ -1467,7 +1441,7 @@ struct DfsContext<'a> {
     level_id: problem::objective::LevelId,
     active_slot: usize,
     obj_coeffs: &'a [i64],
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     restart: usize,
     cancel: Option<&'a clock::CancelToken>,
 }
@@ -1696,7 +1670,7 @@ fn dfs_clauses(
                         &vals,
                         ctx.active_slot,
                         heur::CandidateSource::Rounding,
-                        ctx.slot,
+                        ctx.rule,
                         clock,
                     )
                 {
@@ -2196,7 +2170,6 @@ mod tests {
     #[test]
     fn rapid_clique_solves_large_partitions_and_scales_linearly() {
         let lp_pol = policy::LpBridgePolicy::default();
-        let cfg = super::RapidCliqueConfig::default();
 
         let mut work = Vec::new();
         for &n_vars in &[99_usize, 999_usize, 9_999_usize] {
@@ -2204,8 +2177,8 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000_000));
-            let cand = super::run_rapid_clique(&km, None, &lp_pol, cfg, None, frame.clock_mut())
-                .expect("ok");
+            let cand =
+                super::run_rapid_clique(&km, None, &lp_pol, None, frame.clock_mut()).expect("ok");
             let spent = frame.finish();
             assert!(
                 cand.is_some(),
@@ -2226,15 +2199,14 @@ mod tests {
     fn rapid_clique_aborts_promptly_on_tight_budget() {
         let km = build_sparse_partition_model(1_000);
         let lp_pol = policy::LpBridgePolicy::default();
-        let cfg = super::RapidCliqueConfig::default();
         let mut setup_clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut setup_clk);
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(4));
-        let res = super::run_rapid_clique(&km, Some(&st), &lp_pol, cfg, None, frame.clock_mut())
-            .expect("ok");
+        let res =
+            super::run_rapid_clique(&km, Some(&st), &lp_pol, None, frame.clock_mut()).expect("ok");
         let spent = frame.finish();
         assert!(res.is_none());
         assert!(spent <= 5_000, "tight budget overspent: {spent}");
@@ -2286,7 +2258,6 @@ mod tests {
                 &km,
                 None,
                 &policy::LpBridgePolicy::default(),
-                super::RapidCliqueConfig::default(),
                 None,
                 frame.clock_mut(),
             )
@@ -2439,7 +2410,6 @@ mod tests {
                     &km,
                     None,
                     &policy::LpBridgePolicy::default(),
-                    super::RapidCliqueConfig::default(),
                     None,
                     frame.clock_mut(),
                 )

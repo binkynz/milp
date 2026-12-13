@@ -44,14 +44,14 @@ pub(crate) struct CachedReducedState {
 pub(crate) struct ResumableRootStageState {
     pub(crate) suspended: root::SuspendedRootStage,
     pub(crate) prior_metrics: metrics::Metrics,
-    pub(crate) prior_heur: heur::HeuristicLedger,
+    pub(crate) prior_heur: heur::scheduler::HeurScheduler,
 }
 
 /// Completed Node 0 [`root::RootReadyState`] preserved between `RootInit` and `EpochTreeSearch`.
 pub(crate) struct ResumableReadyState {
     pub(crate) ready: root::RootReadyState,
     pub(crate) prior_metrics: metrics::Metrics,
-    pub(crate) prior_heur: heur::HeuristicLedger,
+    pub(crate) prior_heur: heur::scheduler::HeurScheduler,
 }
 
 /// Suspended `EpochTreeSearch` state preserved across `TreeQuantum` slices.
@@ -72,7 +72,7 @@ pub(crate) struct ResumableTreeState {
     pub(crate) symmetry_next_periodic_nodes: u64,
     pub(crate) restart_monitor: restart::RestartMonitor,
     pub(crate) prior_metrics: metrics::Metrics,
-    pub(crate) prior_heur: heur::HeuristicLedger,
+    pub(crate) prior_heur: heur::scheduler::HeurScheduler,
     pub(crate) root_sub_mip_sub_ticks: u64,
     /// Restarted root stage a slice budget stopped, resumed before the next tree epoch.
     pub(crate) pending_root: Option<restart::SuspendedRestartRoot>,
@@ -148,7 +148,7 @@ pub(crate) struct SingleLevelResult {
     pub(crate) surviving_clauses: conflict::ConflictStore,
     pub(crate) surviving_fixings: Vec<reduced_costs::GlobalFixing>,
     pub(crate) surviving_pseudocosts: Option<crate::branch::pseudocost::PendingPseudocostUpdates>,
-    pub(crate) heuristics: heur::HeuristicLedger,
+    pub(crate) heur_delta: heur::scheduler::SchedulerDelta,
     pub(crate) metrics: metrics::Metrics,
     pub(crate) cumulative_sub_ticks: u64,
     pub(crate) cumulative_stats: clock::UnweightedStats,
@@ -210,7 +210,13 @@ pub(crate) fn solve_single_level_with_control(
         input.historical_stats,
     );
     let mut global_metrics = metrics::Metrics::new();
-    let mut heur_ledger = heur::HeuristicLedger::new();
+    let mut heur_scheduler = match &control.resumable {
+        Some(ResumableBlockState::RootStage(s)) => s.prior_heur.clone(),
+        Some(ResumableBlockState::ReadyForTree(s)) => s.prior_heur.clone(),
+        Some(ResumableBlockState::TreeSearch(s)) => s.prior_heur.clone(),
+        None => heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur),
+    };
+    let mut heur_delta = heur::scheduler::SchedulerDelta::new();
     let is_vipr = mip_policy.cert.mode == policy::CertifiedMode::Vipr;
 
     if let clock::CheckOutcome::Stop(reason) =
@@ -220,7 +226,7 @@ pub(crate) fn solve_single_level_with_control(
             active_level,
             search::SolveStatus::UnsettledStopped { reason },
             input,
-            heur_ledger,
+            heur_delta,
             global_metrics,
             &global_clock,
             is_vipr,
@@ -250,7 +256,8 @@ pub(crate) fn solve_single_level_with_control(
             },
             global_clock,
             global_metrics,
-            heur_ledger,
+            heur_scheduler,
+            heur_delta,
             observer,
         );
     }
@@ -320,7 +327,7 @@ pub(crate) fn solve_single_level_with_control(
                 surviving_clauses,
                 surviving_fixings,
                 surviving_pseudocosts,
-                heuristics: heur_ledger,
+                heur_delta,
                 metrics: global_metrics,
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
@@ -402,7 +409,7 @@ pub(crate) fn solve_single_level_with_control(
                         surviving_clauses: input.clone_state.carried_clauses,
                         surviving_fixings: input.clone_state.carried_fixings,
                         surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-                        heuristics: heur_ledger,
+                        heur_delta,
                         metrics: global_metrics,
                         cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                         cumulative_stats: global_clock.cumulative_stats(),
@@ -531,7 +538,7 @@ pub(crate) fn solve_single_level_with_control(
             )
         }
         other_resumable => {
-            let (resume_root, mut prior_metrics, mut prior_heur, initial_incumbent) =
+            let (resume_root, mut prior_metrics, prior_heur, initial_incumbent) =
                 match other_resumable {
                     Some(ResumableBlockState::RootStage(root_state)) => {
                         let inc = commit::merge_inc(
@@ -572,12 +579,7 @@ pub(crate) fn solve_single_level_with_control(
                                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                             });
                         }
-                        (
-                            None,
-                            metrics::Metrics::new(),
-                            heur::HeuristicLedger::new(),
-                            inc,
-                        )
+                        (None, metrics::Metrics::new(), heur_scheduler.clone(), inc)
                     }
                 };
 
@@ -608,7 +610,7 @@ pub(crate) fn solve_single_level_with_control(
                     ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
                         suspended: *suspended,
                         prior_metrics,
-                        prior_heur,
+                        prior_heur: heur_scheduler.clone(),
                     }))
                 });
                 return Ok(ControlledSliceResult {
@@ -631,7 +633,7 @@ pub(crate) fn solve_single_level_with_control(
                         surviving_clauses: surviving.surviving_clauses,
                         surviving_fixings: surviving.surviving_fixings,
                         surviving_pseudocosts: surviving.surviving_pseudocosts,
-                        heuristics: heur_ledger,
+                        heur_delta,
                         metrics: global_metrics,
                         cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                         cumulative_stats: global_clock.cumulative_stats(),
@@ -690,7 +692,8 @@ pub(crate) fn solve_single_level_with_control(
                     fixings: &mut fixings_table,
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
-                    heur_ledger: &mut heur_ledger,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
                     observer,
                 },
             )?;
@@ -718,7 +721,7 @@ pub(crate) fn solve_single_level_with_control(
                         active_level,
                         search::SolveStatus::Infeasible,
                         input,
-                        heur_ledger,
+                        heur_delta,
                         global_metrics,
                         &global_clock,
                         is_vipr,
@@ -799,7 +802,7 @@ pub(crate) fn solve_single_level_with_control(
                             surviving_clauses: input.clone_state.carried_clauses,
                             surviving_fixings: fixings_table.active_slice(active_level, None),
                             surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-                            heuristics: heur_ledger,
+                            heur_delta,
                             metrics: global_metrics,
                             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                             cumulative_stats: global_clock.cumulative_stats(),
@@ -838,7 +841,8 @@ pub(crate) fn solve_single_level_with_control(
                         global_metrics: &mut global_metrics,
                         solutions_found: 1,
                         global_clock: &mut global_clock,
-                        heur_ledger: &mut heur_ledger,
+                        heur_scheduler: &mut heur_scheduler,
+                        heur_delta: &mut heur_delta,
                         cancel,
                         observer,
                     });
@@ -905,7 +909,7 @@ pub(crate) fn solve_single_level_with_control(
                             surviving_clauses: surviving.surviving_clauses,
                             surviving_fixings: surviving.surviving_fixings,
                             surviving_pseudocosts: surviving.surviving_pseudocosts,
-                            heuristics: heur_ledger,
+                            heur_delta,
                             metrics: global_metrics,
                             cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                             cumulative_stats: global_clock.cumulative_stats(),
@@ -939,7 +943,8 @@ pub(crate) fn solve_single_level_with_control(
                             global_metrics: &mut global_metrics,
                             solutions_found: sol_count,
                             global_clock: &mut global_clock,
-                            heur_ledger: &mut heur_ledger,
+                            heur_scheduler: &mut heur_scheduler,
+                            heur_delta: &mut heur_delta,
                             cancel,
                             observer,
                         })
@@ -976,11 +981,10 @@ pub(crate) fn solve_single_level_with_control(
                                 input.clone_state.carried_basis = Some(bas.clone());
                             }
                             merge_into_metrics(&mut prior_metrics, &global_metrics);
-                            prior_heur.merge_barrier_delta(&heur_ledger);
                             ResumableBlockState::RootStage(Box::new(ResumableRootStageState {
                                 suspended: *susp,
                                 prior_metrics,
-                                prior_heur,
+                                prior_heur: heur_scheduler.clone(),
                             }))
                         })
                     } else {
@@ -1040,7 +1044,7 @@ pub(crate) fn solve_single_level_with_control(
                         &fixings_table,
                         RootStopAccounting {
                             global_metrics,
-                            heur_ledger,
+                            heur_delta,
                             global_clock,
                         },
                     );
@@ -1068,12 +1072,11 @@ pub(crate) fn solve_single_level_with_control(
                         };
                         let resumable = if !gap_closed {
                             merge_into_metrics(&mut prior_metrics, &global_metrics);
-                            prior_heur.merge_barrier_delta(&heur_ledger);
                             Some(ResumableBlockState::ReadyForTree(Box::new(
                                 ResumableReadyState {
                                     ready: *ready,
                                     prior_metrics,
-                                    prior_heur,
+                                    prior_heur: heur_scheduler.clone(),
                                 },
                             )))
                         } else {
@@ -1107,7 +1110,7 @@ pub(crate) fn solve_single_level_with_control(
                             &fixings_table,
                             RootStopAccounting {
                                 global_metrics,
-                                heur_ledger,
+                                heur_delta,
                                 global_clock,
                             },
                         );
@@ -1269,7 +1272,12 @@ pub(crate) fn solve_single_level_with_control(
         &mut tree_state,
         None,
         &env,
-        (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+        (
+            &mut global_clock,
+            &mut global_metrics,
+            &mut heur_scheduler,
+            &mut heur_delta,
+        ),
         observer,
     )? == RestartStep::Infeasible;
 
@@ -1279,7 +1287,7 @@ pub(crate) fn solve_single_level_with_control(
         env,
         global_clock,
         global_metrics,
-        heur_ledger,
+        (heur_scheduler, heur_delta),
         observer,
     )
 }
@@ -1331,11 +1339,12 @@ fn run_root_restart(
     accounting: (
         &mut clock::GlobalClock,
         &mut metrics::Metrics,
-        &mut heur::HeuristicLedger,
+        &mut heur::scheduler::HeurScheduler,
+        &mut heur::scheduler::SchedulerDelta,
     ),
     observer: &mut dyn search::SearchObserver,
 ) -> Result<RestartStep, search::SearchError> {
-    let (global_clock, global_metrics, heur_ledger) = accounting;
+    let (global_clock, global_metrics, heur_scheduler, heur_delta) = accounting;
     let cut_schedule = if env.mode == SolvePhaseMode::TreeQuantum {
         root::RootCutSchedule::RunInStage3Resumable
     } else {
@@ -1346,7 +1355,8 @@ fn run_root_restart(
     let hooks = restart::RootRestartHooks {
         global_clock: &mut *global_clock,
         global_metrics: &mut *global_metrics,
-        heur_ledger,
+        heur_scheduler,
+        heur_delta,
         observer: &mut *observer,
     };
     let outcome = match resume {
@@ -1464,7 +1474,8 @@ fn resume_tree_search(
     env: TreeResumeEnv<'_>,
     global_clock: clock::GlobalClock,
     global_metrics: metrics::Metrics,
-    heur_ledger: heur::HeuristicLedger,
+    heur_scheduler: heur::scheduler::HeurScheduler,
+    heur_delta: heur::scheduler::SchedulerDelta,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<ControlledSliceResult, search::SearchError> {
     run_tree_search_loop(
@@ -1473,7 +1484,7 @@ fn resume_tree_search(
         env,
         global_clock,
         global_metrics,
-        heur_ledger,
+        (heur_scheduler, heur_delta),
         observer,
     )
 }
@@ -1484,9 +1495,13 @@ fn run_tree_search_loop(
     env: TreeResumeEnv<'_>,
     mut global_clock: clock::GlobalClock,
     mut global_metrics: metrics::Metrics,
-    mut heur_ledger: heur::HeuristicLedger,
+    heur: (
+        heur::scheduler::HeurScheduler,
+        heur::scheduler::SchedulerDelta,
+    ),
     observer: &mut dyn search::SearchObserver,
 ) -> Result<ControlledSliceResult, search::SearchError> {
+    let (mut heur_scheduler, mut heur_delta) = heur;
     let mip_policy = env.mip_policy;
     let cancel = env.cancel;
     let active_level = env.active_level;
@@ -1534,7 +1549,12 @@ fn run_tree_search_loop(
                 &mut tree,
                 Some(pending),
                 &env,
-                (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+                (
+                    &mut global_clock,
+                    &mut global_metrics,
+                    &mut heur_scheduler,
+                    &mut heur_delta,
+                ),
                 observer,
             )? == RestartStep::Infeasible
             {
@@ -1551,8 +1571,6 @@ fn run_tree_search_loop(
 
         let mut combined_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut combined_metrics, &global_metrics);
-        let mut combined_heur = tree.prior_heur;
-        combined_heur.merge_barrier_delta(&heur_ledger);
 
         if let Some(node_cap) = mip_policy.search.budgets.node_limit
             && combined_metrics.nodes_processed() >= node_cap.get()
@@ -1649,8 +1667,16 @@ fn run_tree_search_loop(
             tree.coord.incumbent.as_ref(),
             tree.coord.best_dual_bound.as_ref(),
             &combined_metrics,
-            &combined_heur,
+            heur_scheduler.global_consecutive_misses(),
             regime::RegimeConfig::default(),
+        );
+        heur_scheduler.refresh_credits(
+            &combined_metrics,
+            &barrier_regime,
+            &mip_policy.heur,
+            tree.root_sub_mip_sub_ticks,
+            tree.coord.incumbent_kernel_pool.len(),
+            tree.barrier_runner.num_workers(),
         );
         tree.coord.frontier.sync_regime(barrier_regime);
         tree.barrier_runner.sync_regime(barrier_regime);
@@ -1681,8 +1707,7 @@ fn run_tree_search_loop(
             incumbent_pool_len: tree.coord.incumbent_kernel_pool.len(),
             search_regime: barrier_regime,
             search_metrics: &combined_metrics,
-            heur_ledger: &combined_heur,
-            root_sub_mip_sub_ticks: tree.root_sub_mip_sub_ticks,
+            heur_scheduler: &heur_scheduler,
             has_fresh_tree_frac_snapshot: tree.coord.last_frac_snapshot_rev
                 > tree.coord.last_rens_frac_snapshot_rev,
             mip_policy,
@@ -1702,7 +1727,7 @@ fn run_tree_search_loop(
                 ctx: &tree.ctx_arc,
                 mip_policy,
                 metrics: &combined_metrics,
-                heur_ledger: &combined_heur,
+                heur_scheduler: &heur_scheduler,
                 search_regime: barrier_regime,
                 global_clock: &global_clock,
                 #[cfg(feature = "vipr")]
@@ -1725,14 +1750,17 @@ fn run_tree_search_loop(
             commit::CommitTargets {
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
-                heur_ledger: &mut heur_ledger,
+                heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
                 vipr_rec: tree.vipr_recorder.as_mut(),
                 observer,
             },
         )?;
+        heur_delta.merge(&summary.heur_delta);
         if summary.dual_bound_improved {
-            tree.barrier_runner.notify_dual_bound_improved();
+            heur_scheduler.notify_dual_bound_improved(&mip_policy.heur.submip);
+            tree.barrier_runner
+                .notify_dual_bound_improved(&mip_policy.heur.submip);
         }
         if summary.incumbent_improved {
             let _ = commit::apply_incumbent_reduced_cost_fixings(
@@ -1746,13 +1774,11 @@ fn run_tree_search_loop(
 
         let mut post_commit_metrics = tree.prior_metrics.clone();
         merge_into_metrics(&mut post_commit_metrics, &global_metrics);
-        let mut post_commit_heur = tree.prior_heur;
-        post_commit_heur.merge_barrier_delta(&heur_ledger);
         let post_commit_regime = regime::SearchRegime::from_epoch_state(
             tree.coord.incumbent.as_ref(),
             tree.coord.best_dual_bound.as_ref(),
             &post_commit_metrics,
-            &post_commit_heur,
+            heur_scheduler.global_consecutive_misses(),
             regime::RegimeConfig::default(),
         );
         let ref_work_sub = post_commit_metrics
@@ -1831,7 +1857,12 @@ fn run_tree_search_loop(
                     &mut tree,
                     None,
                     &env,
-                    (&mut global_clock, &mut global_metrics, &mut heur_ledger),
+                    (
+                        &mut global_clock,
+                        &mut global_metrics,
+                        &mut heur_scheduler,
+                        &mut heur_delta,
+                    ),
                     observer,
                 )? == RestartStep::Infeasible
                 {
@@ -1898,7 +1929,7 @@ fn run_tree_search_loop(
         let root_postsolve = Some(Arc::clone(&tree.initial_postsolve));
         let nodes_explored = global_metrics.nodes_processed();
         merge_into_metrics(&mut tree.prior_metrics, &global_metrics);
-        tree.prior_heur.merge_barrier_delta(&heur_ledger);
+        tree.prior_heur = heur_scheduler.clone();
 
         return Ok(ControlledSliceResult {
             result: SingleLevelResult {
@@ -1920,7 +1951,7 @@ fn run_tree_search_loop(
                 surviving_clauses: conflict::ConflictStore::with_limits(1, 1),
                 surviving_fixings: Vec::new(),
                 surviving_pseudocosts: None,
-                heuristics: heur_ledger,
+                heur_delta,
                 metrics: global_metrics,
                 cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
                 cumulative_stats: global_clock.cumulative_stats(),
@@ -1969,7 +2000,7 @@ fn run_tree_search_loop(
         tree.coord,
         global_clock,
         global_metrics,
-        heur_ledger,
+        (heur_scheduler, heur_delta),
         #[cfg(feature = "vipr")]
         vipr_recorder.as_mut(),
         observer,
@@ -2011,7 +2042,7 @@ fn root_init_policy(mip_policy: &policy::MipPolicy) -> policy::MipPolicy {
     p.search.par_root.enabled = policy::Switch::Off;
     p.cuts.enabled = policy::Switch::Off;
     p.heur.submip.enabled = policy::Switch::Off;
-    p.heur.polish_submip_enabled = policy::Switch::Off;
+    p.search.epoch.polish_mode = policy::PolishMode::Off;
     p.heur.dive_and_pump.feasibility_pump_enabled = policy::Switch::Off;
     p.search.epoch.restarts_max = policy::BoundCount::const_new(0);
     let stage_cap = policy::DetBudget::from_ticks(1);
@@ -2052,7 +2083,7 @@ struct RootStopPayload<'a> {
 
 struct RootStopAccounting {
     global_metrics: metrics::Metrics,
-    heur_ledger: heur::HeuristicLedger,
+    heur_delta: heur::scheduler::SchedulerDelta,
     global_clock: clock::GlobalClock,
 }
 
@@ -2168,7 +2199,7 @@ fn finalize_root_stop_result(
             surviving_clauses: surviving.surviving_clauses,
             surviving_fixings: surviving.surviving_fixings,
             surviving_pseudocosts: surviving.surviving_pseudocosts,
-            heuristics: accounting.heur_ledger,
+            heur_delta: accounting.heur_delta,
             metrics: accounting.global_metrics,
             cumulative_sub_ticks: accounting.global_clock.cumulative_sub_ticks(),
             cumulative_stats: accounting.global_clock.cumulative_stats(),

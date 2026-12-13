@@ -16,7 +16,7 @@ use std::sync::Arc;
 use milp_core::{clock, domain, problem, space};
 use milp_exact::number;
 
-use crate::heur::{ledger, submip, verify};
+use crate::heur::{pool, submip, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
@@ -364,7 +364,7 @@ pub(crate) fn run_rens_with_context(
             &vals,
             lp_policy,
             heur::CandidateSource::Rens,
-            ledger::RuleFamily::Rens.slot(),
+            Some(heur::RuleFamily::Rens),
             cancel,
             clock,
         )?;
@@ -389,7 +389,7 @@ pub(crate) fn run_rens_with_context(
         override_objective: None,
         cutoff_objective_upper: None,
         source: heur::CandidateSource::Rens,
-        slot: ledger::RuleFamily::Rens.slot(),
+        rule: Some(heur::RuleFamily::Rens),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
@@ -695,7 +695,7 @@ pub(crate) fn run_rins_with_context(
         override_objective: None,
         cutoff_objective_upper: Some(inc_obj),
         source: heur::CandidateSource::Rins,
-        slot: ledger::RuleFamily::Rins.slot(),
+        rule: Some(heur::RuleFamily::Rins),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
@@ -801,7 +801,7 @@ pub(crate) fn run_crossover_with_context(
         override_objective: None,
         cutoff_objective_upper: Some(best_obj),
         source: heur::CandidateSource::Crossover,
-        slot: ledger::RuleFamily::Crossover.slot(),
+        rule: Some(heur::RuleFamily::Crossover),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
@@ -823,7 +823,7 @@ pub(crate) fn run_crossover_with_context(
 pub fn run_dins(
     km: &model::Model,
     relaxation: &space::Relaxed,
-    pool: &ledger::CandidatePool,
+    pool: &pool::CandidatePool,
     heur_policy: &policy::HeurPolicy,
     lp_policy: &policy::LpBridgePolicy,
     cancel: Option<&clock::CancelToken>,
@@ -846,7 +846,7 @@ pub fn run_dins(
 pub(crate) fn run_dins_with_context(
     km: &model::Model,
     relaxation: &space::Relaxed,
-    pool: &ledger::CandidatePool,
+    pool: &pool::CandidatePool,
     ctx: SubMipContext<'_>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
@@ -927,7 +927,7 @@ pub(crate) fn run_dins_with_context(
         override_objective: None,
         cutoff_objective_upper: Some(best_obj),
         source: heur::CandidateSource::Dins,
-        slot: ledger::RuleFamily::Dins.slot(),
+        rule: Some(heur::RuleFamily::Dins),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
@@ -1056,7 +1056,7 @@ pub(crate) fn run_local_branching_with_context(
         override_objective: None,
         cutoff_objective_upper: Some(inc_obj),
         source: heur::CandidateSource::LocalBranching,
-        slot: ledger::RuleFamily::LocalBranching.slot(),
+        rule: Some(heur::RuleFamily::LocalBranching),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::ContinueImproving,
     };
@@ -1151,7 +1151,7 @@ pub(crate) fn run_proximity_with_context(
         override_objective: Some(dist.terms),
         cutoff_objective_upper: Some(inc_obj),
         source: heur::CandidateSource::LocalBranching,
-        slot: ledger::RuleFamily::Proximity.slot(),
+        rule: Some(heur::RuleFamily::Proximity),
         active_slot: ctx.active_slot,
         stop_mode: submip::SubMipStopMode::StopOnFirst,
     };
@@ -1678,7 +1678,7 @@ mod tests {
     use milp_core::{clock, problem, space};
     use milp_exact::number;
 
-    use crate::heur::ledger;
+    use crate::heur::pool;
     use crate::kernel::model;
     use crate::{heur, policy};
 
@@ -1740,14 +1740,14 @@ mod tests {
                 .expect("cross ok");
         assert!(cross.is_some());
 
-        let mut pool = ledger::CandidatePool::new(4);
+        let mut pool = pool::CandidatePool::new(4);
         pool.insert(
             &km,
             heur::PrimalCandidate {
                 values: inc_high.clone(),
                 objective: number::Rational::from(11_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
             },
         );
         pool.insert(
@@ -1756,7 +1756,7 @@ mod tests {
                 values: inc_alt,
                 objective: number::Rational::from(7_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
             },
         );
         let dins =
@@ -2217,14 +2217,14 @@ mod tests {
             .expect("crossover must recover 5.5 improvement");
         assert_eq!(cross.objective, expected_obj);
 
-        let mut pool = ledger::CandidatePool::new(4);
+        let mut pool = pool::CandidatePool::new(4);
         pool.insert(
             &km,
             heur::PrimalCandidate {
                 values: inc_6,
                 objective: number::Rational::from(6_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
             },
         );
         pool.insert(
@@ -2233,7 +2233,7 @@ mod tests {
                 values: partner,
                 objective: number::Rational::from(10_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
             },
         );
         let dins = super::run_dins(&km, &rel, &pool, &heur_pol, &lp_pol, None, &mut clk)

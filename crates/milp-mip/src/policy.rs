@@ -76,22 +76,6 @@ pub enum PolicyError {
         /// Upper bound value.
         max: u64,
     },
-    /// A heuristic slot index fell outside `0..=max`.
-    #[error("heuristic slot {slot} exceeds maximum {max}")]
-    SlotOutOfRange {
-        /// Supplied slot index.
-        slot: u8,
-        /// Inclusive upper bound.
-        max: u8,
-    },
-    /// A heuristic slot bitmask set reserved bits beyond `slots`.
-    #[error("heuristic mask {bits:#x} sets bits outside 0..{slots}")]
-    MaskOutOfRange {
-        /// Supplied bitmask.
-        bits: u64,
-        /// Number of valid slots.
-        slots: usize,
-    },
     /// A bounded `u64` parameter fell outside its allowed interval.
     #[error("{field} value {value} is outside range {min}..={max}")]
     U64OutOfRange {
@@ -318,18 +302,6 @@ pub enum NodeSelectionMode {
     /// Alternate bounded local depth plunges with best-bound/estimate selection.
     #[default]
     HybridPlungeEstimate,
-}
-
-/// Multi-armed selection rule over primal diving strategies.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum DiveBanditMode {
-    /// Sliding-window upper confidence bound over recent normalized progress.
-    #[default]
-    SlidingWindowUcb,
-    /// Fixed deterministic cycling across enabled diving arms.
-    RoundRobin,
 }
 
 /// Post-search solution polishing gate.
@@ -671,114 +643,6 @@ impl WorkerCount {
 impl Default for WorkerCount {
     fn default() -> Self {
         Self::ONE
-    }
-}
-
-/// Total number of slots in [`crate::heur::HeuristicLedger`] (`0` = global aggregate, `1..=48` = rules).
-pub const HEURISTIC_SLOT_COUNT: usize = 49;
-
-/// Checked primal heuristic ledger slot index in `0..=48`.
-///
-/// Slot `0` aggregates global primal heuristic work while slots `1..=48` identify
-/// individual heuristics and sub-MIP lanes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct HeuristicSlot(u8);
-
-impl HeuristicSlot {
-    /// Reserved global aggregate ledger slot (`0`).
-    pub const GLOBAL: Self = Self(0);
-    /// Minimum valid slot index (`0`).
-    pub const MIN: u8 = 0;
-    /// Maximum valid slot index (`48`).
-    pub const MAX: u8 = 48;
-
-    /// Constructs a checked heuristic slot in `0..=48`.
-    pub const fn new(slot: u8) -> Result<Self, PolicyError> {
-        if slot > Self::MAX {
-            return Err(PolicyError::SlotOutOfRange {
-                slot,
-                max: Self::MAX,
-            });
-        }
-
-        Ok(Self(slot))
-    }
-
-    /// Clamping compile-time helper for slot constants.
-    #[must_use]
-    pub const fn const_clamped(slot: u8) -> Self {
-        if slot > Self::MAX {
-            Self(Self::MAX)
-        } else {
-            Self(slot)
-        }
-    }
-
-    /// Returns the raw `u8` slot identifier in `0..=48`.
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-
-    /// Returns the canonical array index in `0..HEURISTIC_SLOT_COUNT`.
-    #[must_use]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
-
-impl Default for HeuristicSlot {
-    fn default() -> Self {
-        Self::GLOBAL
-    }
-}
-
-/// Validated bitmask covering the 49-slot heuristic ledger (`0..49`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct HeuristicMask(u64);
-
-impl HeuristicMask {
-    /// Bitmask of all representable slots `0..49`.
-    pub const VALID_BITS: u64 = (1_u64 << HEURISTIC_SLOT_COUNT) - 1;
-    /// Empty bitmask selecting no slots.
-    pub const EMPTY: Self = Self(0);
-
-    /// Constructs a validated heuristic slot bitmask rejecting reserved upper bits.
-    pub const fn new(bits: u64) -> Result<Self, PolicyError> {
-        if (bits & !Self::VALID_BITS) != 0 {
-            return Err(PolicyError::MaskOutOfRange {
-                bits,
-                slots: HEURISTIC_SLOT_COUNT,
-            });
-        }
-
-        Ok(Self(bits))
-    }
-
-    /// Inserts `slot` into the bitmask.
-    #[must_use]
-    pub const fn with_slot(self, slot: HeuristicSlot) -> Self {
-        Self(self.0 | (1_u64 << slot.get()))
-    }
-
-    /// Returns `true` when `slot` is set in the mask.
-    #[must_use]
-    pub const fn contains(self, slot: HeuristicSlot) -> bool {
-        (self.0 & (1_u64 << slot.get())) != 0
-    }
-
-    /// Returns the validated `u64` bitmask value.
-    #[must_use]
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-}
-
-impl Default for HeuristicMask {
-    fn default() -> Self {
-        Self::EMPTY
     }
 }
 
@@ -1467,94 +1331,12 @@ impl BranchPolicy {
     }
 }
 
-/// Return-on-investment budget policy governing the 49-slot [`crate::heur::HeuristicLedger`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default))]
-pub struct LedgerPolicy {
-    /// Maximum share of global node work allocated across all primal heuristics.
-    pub global_share_per_mille: PerMille,
-    /// Minimum initial deterministic surplus budget on a slot's first invocation.
-    pub first_call_min_surplus: DetBudget,
-    /// Historical average work multiplier permitted on subsequent calls (`1_000 == 1.0x`).
-    pub repeat_avg_mult: ScalePerMille,
-    /// Fraction of cumulative LP work allowed per individual heuristic invocation.
-    pub invocation_share_per_mille: PerMille,
-    /// Signed negative relative gap threshold (`gap < -threshold`) treated as closed (`0x`).
-    pub closed_gap_neg_per_mille: PerMille,
-    /// Relative gap threshold (`gap > threshold`) unlocking the wide-gap boost multiplier.
-    pub wide_gap_per_mille: PerMille,
-    /// Wide-gap budget multiplier (`1_000 == 1.0x`).
-    pub wide_gap_mult: ScalePerMille,
-    /// Bitmask of slots receiving priority ROI amplification.
-    pub priority_boost_slots: HeuristicMask,
-    /// Priority slot budget multiplier (`1_000 == 1.0x`).
-    pub priority_boost_mult: ScalePerMille,
-    /// Tree node scale controlling smooth decay from root heuristic budgets to tree search.
-    pub root_decay_nodes: PositiveCount,
-    /// Baseline root-node heuristic budget floor.
-    pub root_base_budget: DetBudget,
-    /// Integer column density threshold unlocking smooth heavy-integer budget scaling.
-    pub heavy_int_density_per_mille: PerMille,
-    /// Maximum binary shift exponent for per-slot consecutive miss backoff.
-    pub miss_backoff_max_shift: ShiftCap,
-}
-
-impl LedgerPolicy {
-    /// Validates deterministic work floor invariants for ledger allowance computation.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.first_call_min_surplus.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "heur.ledger.first_call_min_surplus",
-            });
-        }
-
-        if self.root_base_budget.sub_ticks() == 0 {
-            return Err(PolicyError::ZeroCount {
-                field: "heur.ledger.root_base_budget",
-            });
-        }
-
-        Ok(())
-    }
-}
-
-impl Default for LedgerPolicy {
-    fn default() -> Self {
-        Self {
-            global_share_per_mille: PerMille::const_clamped(150),
-            first_call_min_surplus: DetBudget::from_ticks(12),
-            repeat_avg_mult: ScalePerMille::DOUBLE,
-            invocation_share_per_mille: PerMille::const_clamped(200),
-            closed_gap_neg_per_mille: PerMille::const_clamped(100),
-            wide_gap_per_mille: PerMille::const_clamped(200),
-            wide_gap_mult: ScalePerMille::DOUBLE,
-            priority_boost_slots: HeuristicMask::EMPTY,
-            priority_boost_mult: ScalePerMille::DOUBLE,
-            root_decay_nodes: PositiveCount::const_new(1_000),
-            root_base_budget: DetBudget::from_ticks(128),
-            heavy_int_density_per_mille: PerMille::const_clamped(900),
-            miss_backoff_max_shift: ShiftCap::const_clamped(5),
-        }
-    }
-}
-
-/// Maximum sliding-window size supported by [`DiveAndPumpPolicy::bandit_window`] and [`crate::heur::HeuristicLedger`].
-pub const MAX_DIVE_BANDIT_WINDOW: u32 = 32;
-
-/// LP diving bandit and feasibility pump heuristic controls.
+/// LP diving and feasibility pump heuristic controls.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct DiveAndPumpPolicy {
-    /// Selection strategy across diving rules.
-    pub bandit_mode: DiveBanditMode,
-    /// Sliding-window size for UCB reward aggregation (`1..=MAX_DIVE_BANDIT_WINDOW`).
-    pub bandit_window: PositiveCount,
-    /// Exploration bonus coefficient in per-mille units (`1_414` ≈ `sqrt(2)`).
-    pub bandit_exploration_per_mille: ScalePerMille,
     /// Enable linear feasibility pump rounds at root and restarts.
     pub feasibility_pump_enabled: Switch,
     /// Maximum pump projection-and-rounding iterations per pass.
@@ -1566,28 +1348,9 @@ pub struct DiveAndPumpPolicy {
     pub dive_lp_bound_mode: BoundEvalMode,
 }
 
-impl DiveAndPumpPolicy {
-    /// Validates diving bandit window bounds.
-    pub const fn validate(&self) -> Result<(), PolicyError> {
-        if self.bandit_window.get() > MAX_DIVE_BANDIT_WINDOW {
-            return Err(PolicyError::U64OutOfRange {
-                field: "heur.dive_and_pump.bandit_window",
-                value: self.bandit_window.get() as u64,
-                min: 1,
-                max: MAX_DIVE_BANDIT_WINDOW as u64,
-            });
-        }
-
-        Ok(())
-    }
-}
-
 impl Default for DiveAndPumpPolicy {
     fn default() -> Self {
         Self {
-            bandit_mode: DiveBanditMode::SlidingWindowUcb,
-            bandit_window: PositiveCount::const_new(32),
-            bandit_exploration_per_mille: ScalePerMille::const_clamped(1_414),
             feasibility_pump_enabled: Switch::On,
             feasibility_pump_rounds: PositiveCount::const_new(2_000),
             dive_max_depth: None,
@@ -1659,7 +1422,7 @@ impl Default for SubMipPolicy {
     }
 }
 
-/// Primal heuristic suite, 49-slot ledger, diving bandit, and LNS sub-MIP policy.
+/// Primal heuristic suite, diving/pump, and LNS sub-MIP policy.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1667,37 +1430,16 @@ impl Default for SubMipPolicy {
 pub struct HeurPolicy {
     /// Master enable switch for all primal heuristics.
     pub enabled: Switch,
-    /// Enable trivial pre-LP construction heuristics before root LP solves.
-    pub pre_lp_enabled: Switch,
-    /// Skip redundant pre-LP construction heuristics when an incumbent is already known
-    /// (for instance from warm starts or an earlier lexicographic objective level).
-    pub pre_lp_skip_when_incumbent_present: Switch,
-    /// Enable bounded end-of-search solution polishing sub-MIPs.
-    pub polish_submip_enabled: Switch,
-    /// Deterministic ROI accounting rules over the 49-slot heuristic ledger.
-    pub ledger: LedgerPolicy,
-    /// Diving multi-armed bandit and feasibility pump parameters.
+    /// Diving and feasibility pump parameters.
     pub dive_and_pump: DiveAndPumpPolicy,
     /// LNS and sub-MIP parameters.
     pub submip: SubMipPolicy,
 }
 
 impl HeurPolicy {
-    /// Validates primal heuristic ledger, dive/pump, and sub-MIP limits.
+    /// Validates primal heuristic sub-MIP limits.
     pub const fn validate(&self) -> Result<(), PolicyError> {
-        if let Err(err) = self.ledger.validate() {
-            return Err(err);
-        }
-
-        if let Err(err) = self.dive_and_pump.validate() {
-            return Err(err);
-        }
-
-        if let Err(err) = self.submip.validate() {
-            return Err(err);
-        }
-
-        Ok(())
+        self.submip.validate()
     }
 }
 
@@ -1705,10 +1447,6 @@ impl Default for HeurPolicy {
     fn default() -> Self {
         Self {
             enabled: Switch::On,
-            pre_lp_enabled: Switch::On,
-            pre_lp_skip_when_incumbent_present: Switch::On,
-            polish_submip_enabled: Switch::On,
-            ledger: LedgerPolicy::default(),
             dive_and_pump: DiveAndPumpPolicy::default(),
             submip: SubMipPolicy::default(),
         }
@@ -2308,7 +2046,7 @@ pub struct MipPolicy {
     pub kernel: KernelPolicy,
     /// Variable branching, strong-branching probe, and node-selection settings.
     pub branch: BranchPolicy,
-    /// Primal heuristic suite, 49-slot ROI ledger, diving bandit, and sub-MIP settings.
+    /// Primal heuristic suite, diving/pump, and sub-MIP settings.
     pub heur: HeurPolicy,
     /// Search driver, parallel root, epoch coordinator, and lexicographic hold settings.
     pub search: SearchPolicy,
@@ -2402,16 +2140,6 @@ mod tests {
         let weights = policy::ExecutionPolicy::default().family_weights();
         assert_eq!(weights, clock::FamilyWeights::default());
 
-        assert!(policy::HeuristicSlot::new(0).is_ok());
-        assert!(policy::HeuristicSlot::new(48).is_ok());
-        assert!(policy::HeuristicSlot::new(49).is_err());
-
-        let slot = policy::HeuristicSlot::const_clamped(48);
-        let mask = policy::HeuristicMask::EMPTY.with_slot(slot);
-        assert!(mask.contains(slot));
-        assert!(policy::HeuristicMask::new(policy::HeuristicMask::VALID_BITS).is_ok());
-        assert!(policy::HeuristicMask::new(1_u64 << 49).is_err());
-
         assert!(policy::ScalePerMille::new(10_000, "x").is_ok());
         assert!(policy::ScalePerMille::new(10_001, "x").is_err());
 
@@ -2427,7 +2155,12 @@ mod tests {
         assert_eq!(mip.branch.probe.bound_mode, policy::BoundEvalMode::Direct);
         assert_eq!(mip.branch.probe.base_pivots.get(), 32);
         assert!(mip.branch.probe.base_pivots.get() < mip.branch.probe.max_pivots.get());
-        assert!(mip.heur.pre_lp_skip_when_incumbent_present.is_on());
+        assert!(
+            mip.search
+                .before_lp_gate
+                .skip_when_incumbent_present
+                .is_on()
+        );
         assert!(mip.heur.submip.submip_strong_branching.is_on());
         assert!(mip.heur.submip.lns_dual_reset_exempt.is_on());
         assert!(mip.search.par_root.aux_lp_enabled.is_on());
@@ -2439,13 +2172,6 @@ mod tests {
         assert!(matches!(
             mip.validate(),
             Err(policy::PolicyError::InconsistentRange { .. })
-        ));
-
-        mip = policy::MipPolicy::default();
-        mip.heur.ledger.first_call_min_surplus = policy::DetBudget::ZERO;
-        assert!(matches!(
-            mip.validate(),
-            Err(policy::PolicyError::ZeroCount { .. })
         ));
 
         mip = policy::MipPolicy::default();
@@ -2475,17 +2201,6 @@ mod tests {
             mip.validate(),
             Err(policy::PolicyError::ZeroCount { .. })
         ));
-
-        mip = policy::MipPolicy::default();
-        mip.heur.dive_and_pump.bandit_window =
-            policy::PositiveCount::const_new(policy::MAX_DIVE_BANDIT_WINDOW + 1);
-        assert!(matches!(
-            mip.validate(),
-            Err(policy::PolicyError::U64OutOfRange {
-                field: "heur.dive_and_pump.bandit_window",
-                ..
-            })
-        ));
     }
 
     #[cfg(feature = "serde")]
@@ -2493,8 +2208,7 @@ mod tests {
     fn mip_policy_serde_roundtrip_and_default_fill() {
         let mut policy_cfg = policy::MipPolicy::default();
         policy_cfg.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::DropHold;
-        policy_cfg.heur.ledger.priority_boost_slots =
-            policy::HeuristicMask::EMPTY.with_slot(policy::HeuristicSlot::const_clamped(3));
+        policy_cfg.heur.submip.lns_dual_reset_exempt = policy::Switch::Off;
 
         let json = serde_json::to_string(&policy_cfg).expect("serialize MipPolicy");
         let parsed: policy::MipPolicy = serde_json::from_str(&json).expect("deserialize MipPolicy");

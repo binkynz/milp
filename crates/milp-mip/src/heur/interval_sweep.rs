@@ -13,27 +13,8 @@ use crate::heur::{row_eval, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
-/// Tuning parameters for [`run_interval_sweep`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IntervalSweepConfig {
-    /// Maximum full passes over violated or improvable integer columns.
-    #[deprecated(note = "governed by DetClock budget in run_interval_sweep")]
-    pub max_passes: usize,
-    /// Maximum multi-seed initializations attempted when budget permits.
-    #[deprecated(note = "governed by DetClock budget in run_interval_sweep")]
-    pub max_seeds: usize,
-}
-
-impl Default for IntervalSweepConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            max_passes: 4,
-            max_seeds: 3,
-        }
-    }
-}
+const DEFAULT_MAX_PASSES: usize = 4;
+const DEFAULT_MAX_SEEDS: usize = 3;
 
 /// Computes the intersection of feasible integer intervals `[l, u]` across all
 /// linear rows incident to integer column `col`, returning `Some((lo, hi))`
@@ -244,7 +225,6 @@ pub fn sweep_in_place(
 }
 
 pub(crate) struct IntervalSweepSuiteOpts<'a> {
-    pub(crate) cfg: IntervalSweepConfig,
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) active_slot: usize,
 }
@@ -255,7 +235,6 @@ pub fn run_interval_sweep(
     st_opt: Option<&structure::Structure>,
     relaxation: Option<&space::Relaxed>,
     lp_policy: &policy::LpBridgePolicy,
-    cfg: IntervalSweepConfig,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -265,7 +244,6 @@ pub fn run_interval_sweep(
         relaxation,
         lp_policy,
         IntervalSweepSuiteOpts {
-            cfg,
             shared_model: None,
             active_slot: 0,
         },
@@ -283,11 +261,10 @@ pub(crate) fn run_interval_sweep_in_suite(
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    let cfg = opts.cfg;
     if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
         return Ok(None);
     }
-    let slot = heur::ledger::RuleFamily::IntervalSweep.slot();
+    let rule = Some(heur::RuleFamily::IntervalSweep);
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -340,10 +317,8 @@ pub(crate) fn run_interval_sweep_in_suite(
     }
 
     let mut best: Option<heur::PrimalCandidate> = None;
-    #[allow(deprecated)]
-    let seeds = cfg.max_seeds.clamp(1, 3);
 
-    for seed_idx in 0..seeds {
+    for seed_idx in 0..DEFAULT_MAX_SEEDS {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -388,15 +363,13 @@ pub(crate) fn run_interval_sweep_in_suite(
             break;
         };
 
-        #[allow(deprecated)]
-        let max_passes = cfg.max_passes;
         let ok = sweep_in_place(
             km,
             base_trail.boxes(),
             &mut vals,
             &mut inc,
             &obj_coeffs,
-            max_passes,
+            DEFAULT_MAX_PASSES,
             &mut frame,
         );
         let expired = frame.is_expired();
@@ -412,7 +385,7 @@ pub(crate) fn run_interval_sweep_in_suite(
             lp_policy,
             verify::CompletionTarget::new(
                 heur::CandidateSource::Rounding,
-                slot,
+                rule,
                 false,
                 opts.active_slot,
             ),
@@ -475,7 +448,6 @@ mod tests {
             None,
             None,
             &policy::LpBridgePolicy::default(),
-            super::IntervalSweepConfig::default(),
             None,
             frame.clock_mut(),
         )

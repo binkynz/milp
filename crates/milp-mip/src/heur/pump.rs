@@ -20,22 +20,14 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{heur, policy};
 
+const PUMP_INITIAL_ALPHA_PPM: u32 = 500;
+const PUMP_ALPHA_DECAY_PER_MILLE: u32 = 700;
+const PUMP_MIN_PERTURBATION_FLIPS: usize = 8;
+
 /// Tuning parameters controlling [`run_feasibility_pump`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PumpConfig {
-    /// Maximum pump projection-and-rounding rounds (`u32::MAX` defers to policy).
-    #[deprecated(note = "governed by DiveAndPumpPolicy::feasibility_pump_rounds and DetClock")]
-    pub max_rounds: u32,
-    /// Initial objective blending alpha in per-mille units (`0..=1_000`).
-    #[deprecated(note = "governed by internal feasibility-pump schedule")]
-    pub initial_alpha_ppm: u32,
-    /// Per-round EMA decay factor on alpha in per-mille units (`700 == 0.70x`).
-    #[deprecated(note = "governed by internal feasibility-pump schedule")]
-    pub alpha_decay_per_mille: u32,
-    /// Minimum number of top fractional variables perturbed when cycling.
-    #[deprecated(note = "governed by DetClock budget in run_feasibility_pump")]
-    pub min_perturbation_flips: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     /// Optional reference LP solve cost in sub-ticks for scaling continuous LP completion caps.
@@ -53,20 +45,6 @@ impl PumpConfig {
     pub(crate) const fn with_lp_cost_hint(mut self, sub_ticks: Option<u64>) -> Self {
         self.lp_cost_hint_sub_ticks = sub_ticks;
         self
-    }
-}
-
-impl Default for PumpConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            max_rounds: u32::MAX,
-            initial_alpha_ppm: 500,
-            alpha_decay_per_mille: 700,
-            min_perturbation_flips: 8,
-            frame_budget_sub_ticks: None,
-            lp_cost_hint_sub_ticks: None,
-        }
     }
 }
 
@@ -147,10 +125,10 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
         return Ok(verify::RuleOutcome::None);
     }
 
-    let slot = heur::ledger::RuleFamily::FeasibilityPump.slot();
+    let rule = Some(heur::RuleFamily::FeasibilityPump);
     let comp_target = verify::CompletionTarget::new(
         heur::CandidateSource::FeasibilityPump,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -299,9 +277,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
             .saturating_add(u64::try_from(ncols.saturating_mul(3)).unwrap_or(u64::MAX)),
     );
 
-    let policy_rounds = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
-    #[allow(deprecated)]
-    let rounds_limit = policy_rounds.min(cfg.max_rounds.max(1));
+    let rounds_limit = heur_policy.dive_and_pump.feasibility_pump_rounds.get();
 
     if !verify::setup_fits_frame(clock, verify::propagator_setup_ops(km, opts.shared_model)) {
         return Ok(verify::RuleOutcome::None);
@@ -457,8 +433,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
 
             let stage_mark = lp_engine.mark();
             let mut visited_hashes: Vec<u64> = Vec::new();
-            #[allow(deprecated)]
-            let mut alpha_ppm = cfg.initial_alpha_ppm.min(1_000);
+            let mut alpha_ppm = PUMP_INITIAL_ALPHA_PPM;
             let mut stall_rounds = 0_u32;
             let mut best_dist: Option<f64> = None;
             let mut best_stage_target: Option<(usize, Vec<i64>)> = None;
@@ -801,8 +776,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     if let Err(pos) = visited_hashes.binary_search(&h) {
                         visited_hashes.insert(pos, h);
                     }
-                    #[allow(deprecated)]
-                    let min_flips = cfg.min_perturbation_flips;
+                    let min_flips = PUMP_MIN_PERTURBATION_FLIPS;
                     let mut perturb = PerturbContext {
                         km,
                         cur_lp: &cur_lp,
@@ -842,11 +816,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                         break;
                     }
                     stall_rounds = stall_rounds.saturating_add(1);
-                    #[allow(deprecated)]
-                    {
-                        alpha_ppm =
-                            next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
-                    }
+                    alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
                     if alpha_ppm == 0
                         && clock
                             .spent_sub_ticks()
@@ -855,8 +825,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                     {
                         break;
                     }
-                    #[allow(deprecated)]
-                    let min_flips = cfg.min_perturbation_flips;
+                    let min_flips = PUMP_MIN_PERTURBATION_FLIPS;
                     let mut perturb = PerturbContext {
                         km,
                         cur_lp: &cur_lp,
@@ -891,10 +860,7 @@ pub(crate) fn run_feasibility_pump_with_live_lp(
                 } else {
                     stall_rounds = stall_rounds.saturating_add(1);
                 }
-                #[allow(deprecated)]
-                {
-                    alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, cfg.alpha_decay_per_mille);
-                }
+                alpha_ppm = next_alpha_ppm(alpha_ppm, stall_rounds, PUMP_ALPHA_DECAY_PER_MILLE);
                 cur_lp = next_lp;
                 if alpha_ppm == 0
                     && clock
@@ -1917,19 +1883,24 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn pump_alpha_schedule_zeroes_after_two_stalls_and_perturbs_seed() {
-        let cfg = super::PumpConfig::default();
-        assert_eq!(cfg.initial_alpha_ppm, 500);
-        assert_eq!(cfg.alpha_decay_per_mille, 700);
-
-        let a1 = super::next_alpha_ppm(cfg.initial_alpha_ppm, 0, cfg.alpha_decay_per_mille);
+        let a1 = super::next_alpha_ppm(
+            super::PUMP_INITIAL_ALPHA_PPM,
+            0,
+            super::PUMP_ALPHA_DECAY_PER_MILLE,
+        );
         assert_eq!(a1, 350);
-        let a2 = super::next_alpha_ppm(a1, 1, cfg.alpha_decay_per_mille);
+        let a2 = super::next_alpha_ppm(a1, 1, super::PUMP_ALPHA_DECAY_PER_MILLE);
         assert_eq!(a2, 245);
         // After 2 stall rounds, alpha immediately drops to 0 (pure L1 feasibility).
-        assert_eq!(super::next_alpha_ppm(a2, 2, cfg.alpha_decay_per_mille), 0);
-        assert_eq!(super::next_alpha_ppm(0, 0, cfg.alpha_decay_per_mille), 0);
+        assert_eq!(
+            super::next_alpha_ppm(a2, 2, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            0
+        );
+        assert_eq!(
+            super::next_alpha_ppm(0, 0, super::PUMP_ALPHA_DECAY_PER_MILLE),
+            0
+        );
 
         let mut b = problem::builder::Builder::new();
         let x0 = b.add_binary().expect("x0");

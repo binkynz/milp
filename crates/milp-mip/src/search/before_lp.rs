@@ -42,8 +42,8 @@ use milp_core::{clock, domain, exec, problem};
 use milp_exact::number;
 
 use crate::branch::state;
-use crate::heur::{self, suite};
-use crate::kernel::{metrics, propagation, structure, trail};
+use crate::heur::{self, scheduler, suite};
+use crate::kernel::{metrics, propagation, regime, structure, trail};
 use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
@@ -71,22 +71,16 @@ impl PreLpStage {
     ];
 
     /// Jobs (one rule family each) of this stage in canonical job order.
-    pub(crate) const fn jobs(self) -> &'static [heur::ledger::RuleFamily] {
+    pub(crate) const fn jobs(self) -> &'static [heur::RuleFamily] {
         match self {
-            Self::BoxRepair => &[
-                heur::ledger::RuleFamily::Rounding,
-                heur::ledger::RuleFamily::IntervalSweep,
-            ],
-            Self::FixPropagate => &[
-                heur::ledger::RuleFamily::LockFixing,
-                heur::ledger::RuleFamily::DepGraph,
-            ],
+            Self::BoxRepair => &[heur::RuleFamily::Rounding, heur::RuleFamily::IntervalSweep],
+            Self::FixPropagate => &[heur::RuleFamily::LockFixing, heur::RuleFamily::DepGraph],
             Self::Constructive => &[
-                heur::ledger::RuleFamily::RapidClique,
-                heur::ledger::RuleFamily::SetCover,
-                heur::ledger::RuleFamily::Shift,
+                heur::RuleFamily::RapidClique,
+                heur::RuleFamily::SetCover,
+                heur::RuleFamily::Shift,
             ],
-            Self::WalkRepair => &[heur::ledger::RuleFamily::FeasibilityJump],
+            Self::WalkRepair => &[heur::RuleFamily::FeasibilityJump],
         }
     }
 
@@ -136,7 +130,7 @@ pub(crate) enum GateDecision {
 /// Output accumulated from [`BeforeLpGate::execute`].
 pub(crate) struct BeforeLpOutcome {
     pub(crate) best_candidate: Option<search::IncumbentRecord>,
-    pub(crate) suite_ledger: heur::HeuristicLedger,
+    pub(crate) heur_delta: scheduler::SchedulerDelta,
     pub(crate) delta: metrics::MetricsDelta,
     pub(crate) implied_fixings: Vec<(problem::column::Id, bool, i64)>,
     pub(crate) proved_infeasible: bool,
@@ -144,13 +138,13 @@ pub(crate) struct BeforeLpOutcome {
 
 impl BeforeLpOutcome {
     fn empty(
-        suite_ledger: heur::HeuristicLedger,
+        heur_delta: scheduler::SchedulerDelta,
         delta: metrics::MetricsDelta,
         implied_fixings: Vec<(problem::column::Id, bool, i64)>,
     ) -> Self {
         Self {
             best_candidate: None,
-            suite_ledger,
+            heur_delta,
             delta,
             implied_fixings,
             proved_infeasible: false,
@@ -182,16 +176,10 @@ impl BeforeLpGate {
         has_incumbent: bool,
         available_workers: usize,
     ) -> GateDecision {
-        if heur_policy.enabled.is_off()
-            || heur_policy.pre_lp_enabled.is_off()
-            || gate_policy.enabled.is_off()
-        {
+        if heur_policy.enabled.is_off() || gate_policy.enabled.is_off() {
             return GateDecision::Skip;
         }
-        if (gate_policy.skip_when_incumbent_present.is_on()
-            || heur_policy.pre_lp_skip_when_incumbent_present.is_on())
-            && has_incumbent
-        {
+        if gate_policy.skip_when_incumbent_present.is_on() && has_incumbent {
             return GateDecision::Skip;
         }
         // Exact integer count (not the per-mille density, which rounds a handful of integer
@@ -222,17 +210,18 @@ impl BeforeLpGate {
         req: BeforeLpExecRequest<'_>,
         global_clock: &mut clock::GlobalClock,
     ) -> Result<BeforeLpOutcome, search::SearchError> {
-        let mut ledger = heur::HeuristicLedger::new();
-        let mut delta = metrics::MetricsDelta::new();
         let mip_policy = req.mip_policy;
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = scheduler::SchedulerDelta::new();
+        let mut delta = metrics::MetricsDelta::new();
         let km = &req.ctx.problems.kernel_model;
         let structure = &req.ctx.problems.structure;
         let cancel = req.cancel;
         let GateDecision::Run(plan) = req.decision else {
-            return Ok(BeforeLpOutcome::empty(ledger, delta, Vec::new()));
+            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
         };
         if clock::CancelToken::any_cancelled(cancel) {
-            return Ok(BeforeLpOutcome::empty(ledger, delta, Vec::new()));
+            return Ok(BeforeLpOutcome::empty(heur_delta, delta, Vec::new()));
         }
 
         let mut main_clk =
@@ -286,12 +275,12 @@ impl BeforeLpGate {
         if matches!(prop_res, propagation::PropagateOutcome::Conflict { .. }) {
             return Ok(BeforeLpOutcome {
                 proved_infeasible: true,
-                ..BeforeLpOutcome::empty(ledger, delta, Vec::new())
+                ..BeforeLpOutcome::empty(heur_delta, delta, Vec::new())
             });
         }
 
-        if mip_policy.heur.enabled.is_off() || mip_policy.heur.pre_lp_enabled.is_off() {
-            return Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings));
+        if mip_policy.heur.enabled.is_off() {
+            return Ok(BeforeLpOutcome::empty(heur_delta, delta, implied_fixings));
         }
 
         let mut seed: Option<Arc<[i64]>> = None;
@@ -318,7 +307,12 @@ impl BeforeLpGate {
             let stage_out = run_stage(
                 stage_req,
                 global_clock,
-                (&mut ledger, &mut delta, &mut pipeline_spent),
+                (
+                    &mut heur_scheduler,
+                    &mut heur_delta,
+                    &mut delta,
+                    &mut pipeline_spent,
+                ),
             )?;
             if stage_out.seed.is_some() {
                 seed = stage_out.seed;
@@ -326,12 +320,12 @@ impl BeforeLpGate {
             if let Some(best) = stage_out.incumbent {
                 return Ok(BeforeLpOutcome {
                     best_candidate: Some(best),
-                    ..BeforeLpOutcome::empty(ledger, delta, implied_fixings)
+                    ..BeforeLpOutcome::empty(heur_delta, delta, implied_fixings)
                 });
             }
         }
 
-        Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings))
+        Ok(BeforeLpOutcome::empty(heur_delta, delta, implied_fixings))
     }
 }
 
@@ -368,12 +362,13 @@ fn run_stage(
     req: StageRunRequest<'_>,
     global_clock: &mut clock::GlobalClock,
     accounting: (
-        &mut heur::HeuristicLedger,
+        &mut scheduler::HeurScheduler,
+        &mut scheduler::SchedulerDelta,
         &mut metrics::MetricsDelta,
         &mut u64,
     ),
 ) -> Result<StageRunOutput, search::SearchError> {
-    let (ledger, delta, pipeline_spent) = accounting;
+    let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
     let km = &req.ctx.problems.kernel_model;
     let jobs = req.stage_plan.stage.jobs();
     let job_budget = req.stage_plan.job_budget_sub_ticks();
@@ -431,7 +426,7 @@ fn run_stage(
             let candidates = absorb_job(
                 job_out,
                 req.seed.as_deref(),
-                (ledger, delta, pipeline_spent),
+                (heur_scheduler, heur_delta, delta, pipeline_spent),
                 &mut out.seed,
                 global_clock,
             );
@@ -504,7 +499,7 @@ fn run_stage(
         let candidates = absorb_job(
             job_out,
             req.seed.as_deref(),
-            (ledger, delta, pipeline_spent),
+            (heur_scheduler, heur_delta, delta, pipeline_spent),
             &mut out.seed,
             global_clock,
         );
@@ -528,20 +523,21 @@ fn limit_reached(req: &StageRunRequest<'_>, global_clock: &clock::GlobalClock) -
     !search::check_budget(req.mip_policy, global_clock, req.cancel).is_continue()
 }
 
-/// Charges one finished job to the ledger, metrics, global clock, and pipeline total, keeps
+/// Charges one finished job to the scheduler, metrics, global clock, and pipeline total, keeps
 /// the first new seed in canonical job order, and returns its candidates ranked by objective.
 fn absorb_job(
     job_out: JobOutput,
     stage_seed: Option<&[i64]>,
     accounting: (
-        &mut heur::HeuristicLedger,
+        &mut scheduler::HeurScheduler,
+        &mut scheduler::SchedulerDelta,
         &mut metrics::MetricsDelta,
         &mut u64,
     ),
     stage_out_seed: &mut Option<Arc<[i64]>>,
     global_clock: &mut clock::GlobalClock,
 ) -> Vec<heur::PrimalCandidate> {
-    let (ledger, delta, pipeline_spent) = accounting;
+    let (heur_scheduler, heur_delta, delta, pipeline_spent) = accounting;
     global_clock.merge_deltas([job_out.clock_delta]);
     *pipeline_spent = pipeline_spent.saturating_add(job_out.spent_sub_ticks);
     let sub_mip = job_out.sub_mip_sub_ticks.min(job_out.spent_sub_ticks);
@@ -555,7 +551,8 @@ fn absorb_job(
     delta.heur_lp_sub_ticks = delta
         .heur_lp_sub_ticks
         .saturating_add(job_out.heur_lp_sub_ticks);
-    ledger.merge_barrier_delta(&job_out.ledger);
+    heur_scheduler.merge_delta(&job_out.heur_delta);
+    heur_delta.merge(&job_out.heur_delta);
     if stage_out_seed.is_none()
         && let Some(new_seed) = job_out.seed
         && stage_seed != Some(new_seed.as_slice())
@@ -564,9 +561,11 @@ fn absorb_job(
     }
     let mut candidates = job_out.candidates;
     candidates.sort_by(|a, b| {
-        a.objective
-            .cmp(&b.objective)
-            .then_with(|| a.slot.cmp(&b.slot))
+        a.objective.cmp(&b.objective).then_with(|| {
+            a.rule
+                .map(heur::RuleFamily::index)
+                .cmp(&b.rule.map(heur::RuleFamily::index))
+        })
     });
 
     candidates
@@ -634,7 +633,7 @@ struct JobRequest<'a> {
 struct JobOutput {
     job_index: usize,
     candidates: Vec<heur::PrimalCandidate>,
-    ledger: heur::HeuristicLedger,
+    heur_delta: scheduler::SchedulerDelta,
     spent_sub_ticks: u64,
     sub_mip_sub_ticks: u64,
     heur_lp_sub_ticks: u64,
@@ -669,8 +668,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
         active_slot: req.active_slot,
         relaxation: None,
         structure: Some(req.structure),
-        gap: heur::GapStatus::Wide,
-        dual_stagnated: heur::DualStagnationState::Nominal,
+        regime: regime::SearchRegime::default(),
         tree_nodes_explored: 0,
         metrics: &m_snap,
         stage_budget_sub_ticks: Some(req.spec.budget_sub_ticks),
@@ -687,7 +685,7 @@ fn run_pre_lp_job(req: JobRequest<'_>) -> Result<JobOutput, search::SearchError>
     Ok(JobOutput {
         job_index: req.job_index,
         candidates,
-        ledger: suite_driver.ledger,
+        heur_delta: suite_driver.take_last_delta(),
         spent_sub_ticks: spent,
         sub_mip_sub_ticks: sw.sub_mip_sub_ticks.min(spent),
         heur_lp_sub_ticks: sw.heur_lp_sub_ticks,
@@ -703,9 +701,16 @@ mod tests {
     use milp_core::{clock, domain, exec, problem};
 
     use crate::branch::state;
+    use crate::heur::scheduler;
     use crate::kernel::{metrics, model};
     use crate::policy;
     use crate::search::before_lp;
+
+    fn replay_delta(delta: &scheduler::SchedulerDelta) -> scheduler::HeurScheduler {
+        let mut sched = scheduler::HeurScheduler::default();
+        sched.merge_delta(delta);
+        sched
+    }
 
     /// Binary covering model with `nrows` three-term cover rows over `nbin` binaries plus
     /// `ncont` continuous columns, each linked to one binary by `y_k <= 4 x_k`.
@@ -928,12 +933,6 @@ mod tests {
             before_lp::BeforeLpGate::decide(&gate, &heur_off, &km, false, 4),
             before_lp::GateDecision::Skip
         );
-        let mut pre_lp_off = heur;
-        pre_lp_off.pre_lp_enabled = policy::Switch::Off;
-        assert_eq!(
-            before_lp::BeforeLpGate::decide(&gate, &pre_lp_off, &km, false, 4),
-            before_lp::GateDecision::Skip
-        );
 
         let mut mb = problem::builder::Builder::new();
         let y = mb.add_continuous(0, 3).unwrap();
@@ -971,13 +970,14 @@ mod tests {
                     .as_ref()
                     .unwrap_or_else(|| panic!("no pre-LP incumbent ({nrows}x{nbin}, w={workers})"));
                 objectives.push((best.point.objective.clone(), best.point.values.clone()));
+                let out_sched = replay_delta(&out.heur_delta);
                 let stage_calls: Vec<u64> = before_lp::PreLpStage::CANONICAL
                     .iter()
                     .map(|stage| {
                         stage
                             .jobs()
                             .iter()
-                            .map(|rule| out.suite_ledger.slot(rule.slot()).calls)
+                            .map(|rule| out_sched.account(*rule).calls)
                             .sum()
                     })
                     .collect();
@@ -991,7 +991,7 @@ mod tests {
                         stage
                             .jobs()
                             .iter()
-                            .any(|rule| out.suite_ledger.slot(rule.slot()).successes > 0)
+                            .any(|rule| out_sched.account(*rule).successes > 0)
                     })
                     .expect("a stage reported the incumbent");
                 assert_eq!(
@@ -1006,7 +1006,7 @@ mod tests {
                                 stage
                                     .jobs()
                                     .iter()
-                                    .filter(|rule| out.suite_ledger.slot(rule.slot()).successes > 0)
+                                    .filter(|rule| out_sched.account(**rule).successes > 0)
                                     .count()
                             });
                     assert_eq!(found_jobs, 1, "sequential jobs stop at the first incumbent");
@@ -1040,7 +1040,11 @@ mod tests {
                 panic!("expected a plan");
             };
             let total_limit: u64 = plan.stages.iter().map(|s| s.limit_sub_ticks).sum();
-            let spent = out.suite_ledger.global().work_spent_sub_ticks;
+            let out_sched = replay_delta(&out.heur_delta);
+            let spent: u64 = crate::heur::RuleFamily::ALL
+                .iter()
+                .map(|r| out_sched.account(*r).work_spent_sub_ticks)
+                .sum();
             assert!(
                 spent <= total_limit.saturating_mul(2),
                 "pre-LP spend {spent} far exceeded stage limits {total_limit}"
@@ -1091,7 +1095,11 @@ mod tests {
                 for workers in [1_u16, 2, 4] {
                     let out = execute_gate_capped(&ctx, &mip_policy, workers, false, Some(cap))
                         .expect("gate runs");
-                    let spent = out.suite_ledger.global().work_spent_sub_ticks;
+                    let out_sched = replay_delta(&out.heur_delta);
+                    let spent: u64 = crate::heur::RuleFamily::ALL
+                        .iter()
+                        .map(|r| out_sched.account(*r).work_spent_sub_ticks)
+                        .sum();
                     // Root propagation (its honestly charged setup included) is paid from the
                     // same outer cap; jobs run whenever it leaves any of the cap over.
                     let propagation = out
@@ -1371,11 +1379,12 @@ mod tests {
         let out = execute_gate(&ctx, &mip_policy, 1, false).expect("gate runs");
         let mut m = crate::kernel::metrics::Metrics::new();
         m.merge_delta(&out.delta);
+        let out_sched = replay_delta(&out.heur_delta);
         let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
             out.best_candidate.as_ref(),
             None,
             &m,
-            &out.suite_ledger,
+            out_sched.global_consecutive_misses(),
             crate::kernel::regime::RegimeConfig::default(),
         );
         assert_eq!(
@@ -1389,40 +1398,34 @@ mod tests {
     }
 
     #[test]
-    fn pre_lp_skip_when_incumbent_present_independently_gates_before_lp_decide() {
+    fn before_lp_gate_policy_independently_gates_before_lp_decide() {
         let km = model::Model::from_problem(&cover_model(12, 24, 60)).unwrap();
-        let gate_pol = policy::BeforeLpGatePolicy {
+        let heur_on = policy::HeurPolicy::default();
+
+        let gate_allow_with_incumbent = policy::BeforeLpGatePolicy {
             skip_when_incumbent_present: policy::Switch::Off,
             ..policy::BeforeLpGatePolicy::default()
         };
-
-        let heur_run = policy::HeurPolicy {
-            enabled: policy::Switch::On,
-            pre_lp_enabled: policy::Switch::On,
-            pre_lp_skip_when_incumbent_present: policy::Switch::Off,
-            ..policy::HeurPolicy::default()
-        };
         assert!(matches!(
-            before_lp::BeforeLpGate::decide(&gate_pol, &heur_run, &km, true, 1),
+            before_lp::BeforeLpGate::decide(&gate_allow_with_incumbent, &heur_on, &km, true, 1),
             before_lp::GateDecision::Run(_)
         ));
 
-        let heur_skip = policy::HeurPolicy {
-            pre_lp_skip_when_incumbent_present: policy::Switch::On,
-            ..heur_run
+        let gate_skip_with_incumbent = policy::BeforeLpGatePolicy {
+            skip_when_incumbent_present: policy::Switch::On,
+            ..gate_allow_with_incumbent
         };
         assert!(matches!(
-            before_lp::BeforeLpGate::decide(&gate_pol, &heur_skip, &km, true, 1),
+            before_lp::BeforeLpGate::decide(&gate_skip_with_incumbent, &heur_on, &km, true, 1),
             before_lp::GateDecision::Skip
         ));
 
-        // Master HeurPolicy::pre_lp_enabled == Off also gates decide before Stage 0 propagation.
-        let heur_off = policy::HeurPolicy {
-            pre_lp_enabled: policy::Switch::Off,
-            ..heur_run
+        let gate_off = policy::BeforeLpGatePolicy {
+            enabled: policy::Switch::Off,
+            ..gate_allow_with_incumbent
         };
         assert!(matches!(
-            before_lp::BeforeLpGate::decide(&gate_pol, &heur_off, &km, false, 1),
+            before_lp::BeforeLpGate::decide(&gate_off, &heur_on, &km, false, 1),
             before_lp::GateDecision::Skip
         ));
     }

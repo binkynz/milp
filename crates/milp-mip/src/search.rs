@@ -140,8 +140,8 @@ pub enum EpochTaskKind {
     NodeBatch,
     /// Parallel strong branching probe evaluation.
     StrongBranchProbe,
-    /// Targeted heuristic slot execution (`HeuristicSlot`).
-    HeuristicSlot(policy::HeuristicSlot),
+    /// Targeted heuristic rule execution ([`heur::RuleFamily`]).
+    HeuristicRule(heur::RuleFamily),
 }
 
 /// Search stage, work phase, and cumulative solve work at which an incumbent was verified.
@@ -174,15 +174,15 @@ impl Discovery {
         }
     }
 
-    /// Returns a copy re-attributed to [`metrics::Phase::SubMip`] when `slot` names an LNS rule.
+    /// Returns a copy re-attributed to [`metrics::Phase::SubMip`] when `rule` is an LNS rule.
     #[must_use]
-    pub fn refined_for_slot(self, slot: policy::HeuristicSlot) -> Self {
-        match heur::ledger::slot_lns_class(slot) {
-            heur::LnsClass::Lns => Self {
+    pub fn refined_for_rule(self, rule: Option<heur::RuleFamily>) -> Self {
+        match rule.map(heur::RuleFamily::lns_class) {
+            Some(heur::LnsClass::Lns) => Self {
                 phase: metrics::Phase::SubMip,
                 ..self
             },
-            heur::LnsClass::Standard => self,
+            Some(heur::LnsClass::Standard) | None => self,
         }
     }
 
@@ -208,8 +208,8 @@ pub struct IncumbentAttribution {
     pub origin: space::lazy::Source,
     /// Candidate source family reported by the producing heuristic.
     pub source: heur::CandidateSource,
-    /// Heuristic ledger slot of the producing rule ([`policy::HeuristicSlot::GLOBAL`] when none).
-    pub slot: policy::HeuristicSlot,
+    /// Producing heuristic rule family, when originating from a named rule.
+    pub rule: Option<heur::RuleFamily>,
     /// Search stage, work phase, and cumulative solve work at discovery.
     pub discovery: Discovery,
     /// Search node sequence at which the incumbent was verified.
@@ -217,14 +217,8 @@ pub struct IncumbentAttribution {
 }
 
 impl IncumbentAttribution {
-    /// Returns the heuristic [`heur::ledger::RuleFamily`] owning [`Self::slot`], if any.
-    #[must_use]
-    pub fn rule(&self) -> Option<heur::ledger::RuleFamily> {
-        heur::ledger::rule_for_slot(self.slot)
-    }
-
     /// Stable source label: `node_lp`, `start`, `caller`, the producing rule name (for example
-    /// `feasibility_jump` or `dive_guided`), or the candidate source name when no rule slot is set.
+    /// `feasibility_jump` or `dive_guided`), or the candidate source name when no rule is set.
     #[must_use]
     pub fn source_label(&self) -> &'static str {
         match self.origin {
@@ -232,8 +226,8 @@ impl IncumbentAttribution {
             space::lazy::Source::Start => "start",
             space::lazy::Source::Caller => "caller",
             space::lazy::Source::Heuristic => self
-                .rule()
-                .map_or_else(|| self.source.name(), heur::ledger::RuleFamily::name),
+                .rule
+                .map_or_else(|| self.source.name(), heur::RuleFamily::name),
         }
     }
 
@@ -317,7 +311,7 @@ impl IncumbentRecord {
         let found = IncumbentAttribution {
             origin,
             source: point.source,
-            slot: point.slot,
+            rule: point.rule,
             discovery,
             found_at_node,
         };
@@ -483,8 +477,8 @@ pub struct SolveOutcome {
     pub levels: Vec<LevelOutcome>,
     /// Deterministic search work and event counters.
     pub metrics: metrics::Metrics,
-    /// Accumulated per-slot heuristic execution statistics.
-    pub heuristics: heur::HeuristicLedger,
+    /// Accumulated per-rule heuristic scheduler state.
+    pub heuristics: heur::scheduler::HeurScheduler,
     /// Exact solution, ray, and certificate witnesses.
     pub witnesses: SolveWitnesses,
 }

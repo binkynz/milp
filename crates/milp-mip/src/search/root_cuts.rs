@@ -929,7 +929,7 @@ pub(crate) fn run_root_cut_loop(
                         ctx,
                         &incumbent.candidate,
                         crate::heur::CandidateSource::Rounding,
-                        policy::HeuristicSlot::GLOBAL,
+                        None,
                         0,
                         global_clock.level_sub_ticks(),
                         search::Discovery::new(

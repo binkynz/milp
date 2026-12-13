@@ -6,6 +6,15 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ## [Unreleased]
 
+### Changed
+
+- **Unified heuristic scheduler and clean-slate config (`milp-mip`, `milp`, breaking):** Replaced
+  the 49-slot `HeuristicLedger`/`LedgerDelta`, `DiveBandit`/`BanditWindowRing`, `HeurContext`,
+  `LedgerPolicy`, `HeuristicSlot`/`HeuristicMask`, `GapStatus`/`DualStagnationState`, and redundant
+  `HeurPolicy`/`DiveAndPumpPolicy`/per-heuristic `*Config` fields with `heur::RuleFamily`,
+  `heur::pool::CandidatePool`, and the unified `heur::scheduler::{HeurScheduler, SchedulerDelta}`
+  managing ROI EMA, diving arm selection, LP-work credits, and cost-proportional cooldowns.
+
 ### Added
 
 - **Hyper-sparse dual pricing, cost-aware refactor scheduling, and condition-bounded LP aggregation (`milp-simplex`, breaking):**

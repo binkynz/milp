@@ -17,7 +17,7 @@ use crate::branch::{
     store, trail,
 };
 use crate::cuts::{cut, pool, scheduler};
-use crate::heur::{ledger, verify};
+use crate::heur::{self, verify};
 use crate::kernel::{
     conflict, metrics, model, propagation, regime, structure, trail as kernel_trail,
 };
@@ -360,12 +360,12 @@ pub struct LiveNodeDiveRequest<'a> {
     pub node: &'a store::StoredNode,
     /// Optimal LP relaxation vector solved at `node`.
     pub initial_primals: &'a [f64],
-    /// Optional root LP primal vector orienting [`ledger::DiveArm::Linesearch`] before incumbent discovery.
+    /// Optional root LP primal vector orienting [`heur::DiveArm::Linesearch`] before incumbent discovery.
     pub root_point: Option<&'a [f64]>,
     /// Optional best-known incumbent coordinate vector in kernel column order.
     pub incumbent_f64: Option<&'a [f64]>,
     /// Selected diving arm guiding fixing order and direction.
-    pub arm: ledger::DiveArm,
+    pub arm: heur::DiveArm,
     /// Deterministic `DetClock` sub-tick budget granted by [`crate::heur::scheduler::HeurScheduler`].
     pub budget_sub_ticks: u64,
     /// Optional remaining global work budget stop cap (`DetClock::push_bounded_frame_sub_ticks`).
@@ -410,7 +410,7 @@ struct LiveDiveChoiceContext<'a> {
     root_point: Option<&'a [f64]>,
     incumbent_f64: Option<&'a [f64]>,
     pc_table: &'a branch::PseudocostTable,
-    arm: ledger::DiveArm,
+    arm: heur::DiveArm,
 }
 
 impl WorkerState {
@@ -1144,15 +1144,15 @@ fn collect_live_dive_choices(
         });
 
         let (score, prefer_up) = match ctx.arm {
-            ledger::DiveArm::Fractional => (frac, closer_up),
-            ledger::DiveArm::Coefficient => {
+            heur::DiveArm::Fractional => (frac, closer_up),
+            heur::DiveArm::Coefficient => {
                 let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
                 (
                     (obj_c.abs() + 1.0) * lock_w * frac,
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            ledger::DiveArm::Guided => {
+            heur::DiveArm::Guided => {
                 if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied()) {
                     ((x - inc_x).abs(), inc_x >= x)
                 } else {
@@ -1161,16 +1161,16 @@ fn collect_live_dive_choices(
                     (du.min(dd), du < dd)
                 }
             }
-            ledger::DiveArm::Pseudocost => {
+            heur::DiveArm::Pseudocost => {
                 let du = up_pc * up_frac;
                 let dd = down_pc * down_frac;
                 (du.min(dd), du < dd)
             }
-            ledger::DiveArm::VectorLength => {
+            heur::DiveArm::VectorLength => {
                 let deg = km.col_linear_entries(spec.id).len().max(1) as f64;
                 (deg * (obj_c.abs() + 1.0) * frac, locks.up < locks.down)
             }
-            ledger::DiveArm::BasisRoom => {
+            heur::DiveArm::BasisRoom => {
                 let span = (hi - lo).max(1) as f64;
                 let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
                 let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
@@ -1179,13 +1179,13 @@ fn collect_live_dive_choices(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            ledger::DiveArm::Conflict => {
+            heur::DiveArm::Conflict => {
                 let conf_deg = st.cliques.cliques_of(spec.id).len()
                     + st.implications.edges_of(spec.id).len()
                     + km.col_cardinality_slots(spec.id).len();
                 (frac / ((conf_deg as f64) + 1.0), closer_up)
             }
-            ledger::DiveArm::Linesearch => {
+            heur::DiveArm::Linesearch => {
                 if let Some(r_val) = ctx.root_point.and_then(|rp| rp.get(c).copied()) {
                     let diff = x - r_val;
                     if diff > 1e-6 {
@@ -3212,7 +3212,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::ledger::DiveArm::Fractional,
+                arm: crate::heur::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3308,7 +3308,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::ledger::DiveArm::Fractional,
+                arm: crate::heur::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3406,7 +3406,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::ledger::DiveArm::Fractional,
+                arm: crate::heur::DiveArm::Fractional,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3491,7 +3491,7 @@ mod tests {
                 initial_primals: &primals,
                 root_point: None,
                 incumbent_f64: None,
-                arm: crate::heur::ledger::DiveArm::Fractional,
+                arm: crate::heur::DiveArm::Fractional,
                 budget_sub_ticks: wu(budget_wu),
                 stop_sub_ticks: None,
                 cancel: None,
@@ -3564,7 +3564,7 @@ mod tests {
             &super::LiveDiveChoiceContext {
                 spec: &spec,
                 branch_trail: &root_trail,
-                arm: crate::heur::ledger::DiveArm::Linesearch,
+                arm: crate::heur::DiveArm::Linesearch,
                 primal: &primal,
                 root_point: Some(&rp_a),
                 incumbent_f64: None,
@@ -3584,7 +3584,7 @@ mod tests {
             &super::LiveDiveChoiceContext {
                 spec: &spec,
                 branch_trail: &root_trail,
-                arm: crate::heur::ledger::DiveArm::Linesearch,
+                arm: crate::heur::DiveArm::Linesearch,
                 primal: &primal,
                 root_point: Some(&rp_b),
                 incumbent_f64: None,
@@ -3609,7 +3609,7 @@ mod tests {
                 initial_primals: &primal,
                 root_point: Some(&rp_a),
                 incumbent_f64: None,
-                arm: crate::heur::ledger::DiveArm::Linesearch,
+                arm: crate::heur::DiveArm::Linesearch,
                 budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
                 stop_sub_ticks: None,
                 cancel: None,

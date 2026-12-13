@@ -343,13 +343,13 @@ mod tests {
 
     #[test]
     fn lineage_keeps_earliest_first_through_merges_and_fresh_level_restarts() {
-        let at = |work: u64, slot: u8| {
+        let at = |work: u64, rule: Option<heur::RuleFamily>| {
             search::IncumbentRecord::new(
                 heur::PrimalCandidate {
                     values: Vec::new(),
                     objective: number::Rational::from(i64::try_from(100 - work).expect("obj")),
                     source: heur::CandidateSource::Rounding,
-                    slot: policy::HeuristicSlot::new(slot).expect("slot"),
+                    rule,
                 },
                 0,
                 0,
@@ -363,20 +363,23 @@ mod tests {
             )
         };
         let mut best = None;
-        search::adopt_incumbent(&mut best, at(10, 8));
-        search::adopt_incumbent(&mut best, at(20, 20));
-        search::adopt_incumbent(&mut best, at(30, 11));
+        search::adopt_incumbent(&mut best, at(10, Some(heur::RuleFamily::FeasibilityJump)));
+        search::adopt_incumbent(&mut best, at(20, Some(heur::RuleFamily::Rins)));
+        search::adopt_incumbent(
+            &mut best,
+            at(30, Some(heur::RuleFamily::Dive(heur::DiveArm::Fractional))),
+        );
         let rec = best.expect("best");
         assert_eq!(rec.first_found().discovery.cumulative_sub_ticks, 10);
         assert_eq!(rec.first_found().source_label(), "feasibility_jump");
         assert_eq!(rec.found().source_label(), "dive_fractional");
-        // LNS slots are re-attributed to the sub-MIP stage.
+        // LNS rules are re-attributed to the sub-MIP stage.
         let lns = search::Discovery::new(
             heur::ExecutionStage::Root,
             metrics::Phase::RootHeuristics,
             0,
         )
-        .refined_for_slot(policy::HeuristicSlot::new(20).expect("slot"));
+        .refined_for_rule(Some(heur::RuleFamily::Rins));
         assert_eq!(lns.stage_label(), "sub_mip");
 
         let fresh = rec.with_fresh_lineage();
@@ -386,7 +389,7 @@ mod tests {
                 values: Vec::new(),
                 objective: number::Rational::from(1_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             7,
             0,
@@ -394,7 +397,7 @@ mod tests {
             space::lazy::Source::Node,
             search::Discovery::new(heur::ExecutionStage::Tree, metrics::Phase::NodeLp, 50),
         )
-        .succeeding(Some(&at(5, 1)));
+        .succeeding(Some(&at(5, Some(heur::RuleFamily::Rounding))));
         assert_eq!(merged.first_found().discovery.cumulative_sub_ticks, 5);
         assert_eq!(merged.found().source_label(), "node_lp");
         assert_eq!(merged.found().discovery.stage_label(), "tree");

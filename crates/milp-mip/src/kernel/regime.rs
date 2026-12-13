@@ -15,7 +15,6 @@
 use milp_core::clock;
 use milp_exact::number;
 
-use crate::heur;
 use crate::kernel::metrics;
 use crate::search;
 
@@ -144,13 +143,14 @@ impl SearchRegime {
     /// Reconstructs a deterministic regime snapshot from current epoch inputs.
     ///
     /// Computes continuous gap and `DetClock`-keyed primal stall strictly from committed
-    /// bounds, `search_metrics`, and `heur_ledger` (never wall clock or remaining budget).
+    /// bounds, `search_metrics`, and `global_consecutive_misses` (never wall clock or remaining
+    /// budget).
     #[must_use]
     pub fn from_epoch_state(
         incumbent: Option<&search::IncumbentRecord>,
         dual_bound: Option<&number::Rational>,
         search_metrics: &metrics::Metrics,
-        heur_ledger: &heur::HeuristicLedger,
+        global_consecutive_misses: u32,
         config: RegimeConfig,
     ) -> Self {
         Self::from_bounds_and_metrics(
@@ -158,20 +158,21 @@ impl SearchRegime {
             incumbent.map(|inc| inc.found_work_sub_ticks),
             dual_bound,
             search_metrics,
-            heur_ledger,
+            global_consecutive_misses,
             config,
         )
     }
 
     /// Reconstructs a deterministic regime snapshot from optional rational objective bounds,
-    /// optional incumbent discovery work timestamp, `search_metrics`, and `heur_ledger`.
+    /// optional incumbent discovery work timestamp, `search_metrics`, and
+    /// `global_consecutive_misses`.
     #[must_use]
     pub fn from_bounds_and_metrics(
         incumbent_obj: Option<&number::Rational>,
         incumbent_found_work_sub_ticks: Option<u64>,
         dual_bound: Option<&number::Rational>,
         search_metrics: &metrics::Metrics,
-        heur_ledger: &heur::HeuristicLedger,
+        global_consecutive_misses: u32,
         config: RegimeConfig,
     ) -> Self {
         Self::from_f64_bounds_and_metrics(
@@ -179,20 +180,21 @@ impl SearchRegime {
             incumbent_found_work_sub_ticks,
             dual_bound.map(number::Rational::to_f64_lossy),
             search_metrics,
-            heur_ledger,
+            global_consecutive_misses,
             config,
         )
     }
 
     /// Reconstructs a deterministic regime snapshot from optional finite `f64` objective bounds,
-    /// optional incumbent discovery work timestamp, `search_metrics`, and `heur_ledger`.
+    /// optional incumbent discovery work timestamp, `search_metrics`, and
+    /// `global_consecutive_misses`.
     #[must_use]
     pub fn from_f64_bounds_and_metrics(
         incumbent_obj: Option<f64>,
         incumbent_found_work_sub_ticks: Option<u64>,
         dual_bound: Option<f64>,
         search_metrics: &metrics::Metrics,
-        heur_ledger: &heur::HeuristicLedger,
+        global_consecutive_misses: u32,
         config: RegimeConfig,
     ) -> Self {
         let mut regime = Self::new(config);
@@ -212,7 +214,7 @@ impl SearchRegime {
             (None, _) => node_lp_sub.max(total_search_sub / 2),
         };
         let work_confidence = semigroup_decay(primal_idle_sub, half_life);
-        let miss_exp = i32::try_from(heur_ledger.global().consecutive_misses.min(30)).unwrap_or(30);
+        let miss_exp = i32::try_from(global_consecutive_misses.min(30)).unwrap_or(30);
         let miss_confidence = 0.85_f64.powi(miss_exp);
         regime.primal_stall_ema = (1.0 - work_confidence * miss_confidence).clamp(0.0, 1.0);
 
@@ -360,13 +362,12 @@ mod tests {
     fn regime_prefix_determinism_semigroup_decay_across_l_and_2l_steps() {
         let cfg = regime::RegimeConfig::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let ledger = heur::HeuristicLedger::new();
         let inc = search::IncumbentRecord::for_test(
             heur::PrimalCandidate {
                 values: Vec::new(),
                 objective: number::Rational::from(200_i128),
                 source: heur::CandidateSource::Rounding,
-                slot: crate::policy::HeuristicSlot::GLOBAL,
+                rule: Some(heur::RuleFamily::Rounding),
             },
             Vec::new(),
         );
@@ -375,16 +376,14 @@ mod tests {
         for l_wu in [1_024_u64, 8_192, 32_768, 131_072] {
             let mut m_two = metrics::Metrics::new();
             m_two.record_phase(metrics::Phase::NodeLp, wu(l_wu));
-            let s1 =
-                regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, &ledger, cfg);
+            let s1 = regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, 0, cfg);
             m_two.record_phase(metrics::Phase::NodeLp, wu(l_wu));
-            let s2 =
-                regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, &ledger, cfg);
+            let s2 = regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_two, 0, cfg);
 
             let mut m_one = metrics::Metrics::new();
             m_one.record_phase(metrics::Phase::NodeLp, wu(l_wu.saturating_mul(2)));
             let s_2l =
-                regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_one, &ledger, cfg);
+                regime::SearchRegime::from_epoch_state(Some(&inc), Some(&lb), &m_one, 0, cfg);
 
             assert!(
                 (s2.primal_stall_ema() - s_2l.primal_stall_ema()).abs() < 1e-12,
@@ -400,7 +399,6 @@ mod tests {
     fn relative_gap_is_continuous_across_tiny_denominator_boundary() {
         let cfg = regime::RegimeConfig::default();
         let m = metrics::Metrics::new();
-        let ledger = heur::HeuristicLedger::new();
 
         let mut prev_rel = f64::INFINITY;
         for ub in [1e-6_f64, 1e-8, 2e-9, 1e-9, 5e-10, 1e-10, 1e-12, 0.0] {
@@ -409,7 +407,7 @@ mod tests {
                 Some(0),
                 Some(0.0),
                 &m,
-                &ledger,
+                0,
                 cfg,
             );
             let rel = r.relative_gap().expect("finite rel gap");
@@ -428,7 +426,6 @@ mod tests {
         let wu = clock::DetClock::work_units_to_sub_ticks;
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::NodeLp, wu(16_384));
-        let ledger = heur::HeuristicLedger::new();
 
         let mut prev_aggr = f64::INFINITY;
         let mut prev_primal_w = f64::INFINITY;
@@ -449,7 +446,7 @@ mod tests {
                 Some(0),
                 Some(100.0),
                 &m,
-                &ledger,
+                0,
                 cfg,
             );
             let w = r.steering();
@@ -469,27 +466,20 @@ mod tests {
     fn absent_incumbent_and_zero_cuts_do_not_falsely_trigger_cliffs() {
         let cfg = regime::RegimeConfig::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let mut ledger = heur::HeuristicLedger::new();
 
         let mut m = metrics::Metrics::new();
         // Even after large NodeLp work with zero cuts applied, regime tracks continuous primal stall cleanly.
         m.record_phase(metrics::Phase::NodeLp, wu(262_144));
         let lb = number::Rational::from(10_i128);
-        let r0 = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, &ledger, cfg);
+        let r0 = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, 0, cfg);
         assert_eq!(r0.incumbent_state(), regime::IncumbentState::Absent);
         assert!(r0.steering().primal_urgency >= cfg.primal_urgency_absent_floor);
         assert!(r0.primal_stall_ema() > 0.75);
 
         // Consecutive misses smoothly raise primal stall past K = 4 without clamping at a hard step.
         let mut prev_stall = r0.primal_stall_ema();
-        for _ in 0..8 {
-            ledger.record(heur::LedgerDelta::new(
-                crate::policy::HeuristicSlot::new(1).expect("slot"),
-                wu(512),
-                heur::SlotOutcome::NoSolution,
-                0,
-            ));
-            let rk = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, &ledger, cfg);
+        for misses in 1..=8_u32 {
+            let rk = regime::SearchRegime::from_epoch_state(None, Some(&lb), &m, misses, cfg);
             assert!(rk.primal_stall_ema() > prev_stall);
             prev_stall = rk.primal_stall_ema();
         }
@@ -498,7 +488,6 @@ mod tests {
     #[test]
     fn non_default_regime_config_fields_all_steer_outputs() {
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let ledger = heur::HeuristicLedger::new();
         let mut m = metrics::Metrics::new();
         m.record_phase(metrics::Phase::NodeLp, wu(32_768));
 
@@ -516,7 +505,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             fast_cfg,
         );
         let r_slow = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -524,7 +513,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             slow_cfg,
         );
         assert!(r_fast.primal_stall_ema() > r_slow.primal_stall_ema());
@@ -540,7 +529,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             aggr_cfg,
         );
         let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -548,7 +537,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             aggr_cfg,
         );
         let r_wide_def = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -556,7 +545,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             regime::RegimeConfig::default(),
         );
         assert!((r_closed.steering().aggressiveness - 0.65).abs() < 1e-12);
@@ -579,7 +568,7 @@ mod tests {
             None,
             Some(10.0),
             &m_zero,
-            &ledger,
+            0,
             low_floor,
         );
         let r_high = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -587,7 +576,7 @@ mod tests {
             None,
             Some(10.0),
             &m_zero,
-            &ledger,
+            0,
             high_floor,
         );
         assert!((r_low.steering().primal_urgency - 0.45).abs() < 1e-12);
@@ -603,7 +592,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &m,
-            &ledger,
+            0,
             wf_cfg,
         );
         let r_wf_absent = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -611,7 +600,7 @@ mod tests {
             None,
             Some(10.0),
             &m,
-            &ledger,
+            0,
             wf_cfg,
         );
         assert!((r_wf_closed.steering().primal_weight - 0.35).abs() < 1e-12);

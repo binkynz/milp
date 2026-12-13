@@ -763,7 +763,8 @@ fn integer_sqrt(n: u64) -> u64 {
 pub(crate) struct RootRestartHooks<'a> {
     pub(crate) global_clock: &'a mut clock::GlobalClock,
     pub(crate) global_metrics: &'a mut metrics::Metrics,
-    pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a mut heur::scheduler::HeurScheduler,
+    pub(crate) heur_delta: &'a mut heur::scheduler::SchedulerDelta,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
@@ -991,7 +992,8 @@ pub(crate) fn run_restarted_root(
             fixings: &mut coord.global_fixings,
             global_clock: hooks.global_clock,
             global_metrics: &mut root_metrics,
-            heur_ledger: hooks.heur_ledger,
+            heur_scheduler: hooks.heur_scheduler,
+            heur_delta: hooks.heur_delta,
             observer: hooks.observer,
         },
     )?;
@@ -1296,7 +1298,7 @@ pub(crate) fn finalize_early_result(
     active_level: problem::objective::LevelId,
     status: search::SolveStatus,
     input: coordinator::SingleLevelInput,
-    heur_ledger: heur::HeuristicLedger,
+    heur_delta: heur::scheduler::SchedulerDelta,
     global_metrics: metrics::Metrics,
     global_clock: &clock::GlobalClock,
     is_vipr: bool,
@@ -1320,7 +1322,7 @@ pub(crate) fn finalize_early_result(
         surviving_clauses: input.clone_state.carried_clauses,
         surviving_fixings: input.clone_state.carried_fixings,
         surviving_pseudocosts: input.clone_state.carried_pseudocosts,
-        heuristics: heur_ledger,
+        heur_delta,
         metrics: global_metrics,
         cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
         cumulative_stats: global_clock.cumulative_stats(),
@@ -1512,10 +1514,14 @@ pub(crate) fn finalize_tree_search(
     mut coord: commit::CoordinatorState,
     mut global_clock: clock::GlobalClock,
     mut global_metrics: metrics::Metrics,
-    mut heur_ledger: heur::HeuristicLedger,
+    heur: (
+        heur::scheduler::HeurScheduler,
+        heur::scheduler::SchedulerDelta,
+    ),
     #[cfg(feature = "vipr")] vipr_recorder: Option<&mut cert::ViprRecorder>,
     observer: &mut dyn search::SearchObserver,
 ) -> Result<coordinator::SingleLevelResult, search::SearchError> {
+    let (mut heur_scheduler, mut heur_delta) = heur;
     let polished_inc = commit::maybe_run_polish(commit::PolishCallContext {
         ctx: input.ctx,
         mip_policy: input.mip_policy,
@@ -1525,7 +1531,8 @@ pub(crate) fn finalize_tree_search(
         global_metrics: &mut global_metrics,
         solutions_found: coord.solutions_found,
         global_clock: &mut global_clock,
-        heur_ledger: &mut heur_ledger,
+        heur_scheduler: &mut heur_scheduler,
+        heur_delta: &mut heur_delta,
         cancel: input.cancel,
         observer,
     });
@@ -1695,7 +1702,7 @@ pub(crate) fn finalize_tree_search(
         surviving_clauses,
         surviving_fixings,
         surviving_pseudocosts,
-        heuristics: heur_ledger,
+        heur_delta,
         metrics: global_metrics,
         cumulative_sub_ticks: global_clock.cumulative_sub_ticks(),
         cumulative_stats: global_clock.cumulative_stats(),
@@ -1772,7 +1779,7 @@ mod tests {
                     values: vec![number::Rational::from(1_i64); n],
                     objective: number::Rational::from(total),
                     source: heur::CandidateSource::Rounding,
-                    slot: policy::HeuristicSlot::GLOBAL,
+                    rule: None,
                 },
                 vec![number::Rational::from(total)],
             )),
@@ -1810,7 +1817,8 @@ mod tests {
         let mip = policy::MipPolicy::default();
         let mut clock = clock::GlobalClock::new(mip.execution.family_weights());
         let mut metrics = metrics::Metrics::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
+        let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut observer = search::NullObserver;
         super::apply_root_restart(
             &mut fx.coord,
@@ -1821,7 +1829,8 @@ mod tests {
             super::RootRestartHooks {
                 global_clock: &mut clock,
                 global_metrics: &mut metrics,
-                heur_ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut observer,
             },
             root::RootCutSchedule::RunInStage3,
@@ -1974,7 +1983,7 @@ mod tests {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(3_i64),
                     source: heur::CandidateSource::Rounding,
-                    slot: policy::HeuristicSlot::GLOBAL,
+                    rule: None,
                 },
                 vec![number::Rational::from(3_i64)],
             )),
@@ -2233,7 +2242,7 @@ mod tests {
                     values: vec![number::Rational::from(1_i64); 16],
                     objective: number::Rational::from(16_i64),
                     source: heur::CandidateSource::Rounding,
-                    slot: policy::HeuristicSlot::GLOBAL,
+                    rule: None,
                 },
                 vec![number::Rational::from(16_i64)],
             )),
@@ -2396,7 +2405,7 @@ mod tests {
                 values: Vec::new(),
                 objective: big_pos.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             vec![big_pos.clone()],
         );
@@ -2405,7 +2414,7 @@ mod tests {
                 values: Vec::new(),
                 objective: big_neg.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             vec![big_neg.clone()],
         );
@@ -2482,7 +2491,7 @@ mod tests {
                         values: vec![number::Rational::from(1_i64); cols_n],
                         objective: number::Rational::from(i128::try_from(cols_n).expect("cols")),
                         source: heur::CandidateSource::Rounding,
-                        slot: policy::HeuristicSlot::GLOBAL,
+                        rule: None,
                     },
                     vec![number::Rational::from(
                         i128::try_from(cols_n).expect("cols"),
@@ -2775,7 +2784,8 @@ mod tests {
 
             let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
             let mut global_metrics = metrics::Metrics::new();
-            let mut heur_ledger = heur::HeuristicLedger::new();
+            let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
+            let mut heur_delta = heur::scheduler::SchedulerDelta::new();
             let mut observer = search::NullObserver;
             let outcome = super::apply_root_restart(
                 &mut coord,
@@ -2786,7 +2796,8 @@ mod tests {
                 super::RootRestartHooks {
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
-                    heur_ledger: &mut heur_ledger,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
                     observer: &mut observer,
                 },
                 root::RootCutSchedule::RunInStage3,
@@ -2913,7 +2924,8 @@ mod tests {
             .expect("runner");
             let mut global_clock = clock::GlobalClock::new(mip.execution.family_weights());
             let mut global_metrics = metrics::Metrics::new();
-            let mut heur_ledger = heur::HeuristicLedger::new();
+            let mut heur_scheduler = heur::scheduler::HeurScheduler::default();
+            let mut heur_delta = heur::scheduler::SchedulerDelta::new();
             let mut observer = search::NullObserver;
             let outcome = super::apply_root_restart(
                 &mut coord,
@@ -2924,7 +2936,8 @@ mod tests {
                 super::RootRestartHooks {
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
-                    heur_ledger: &mut heur_ledger,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
                     observer: &mut observer,
                 },
                 root::RootCutSchedule::RunInStage3,
@@ -2960,7 +2973,14 @@ mod tests {
                 coord.frontier.push(node);
             }
             let mut paused = Vec::new();
-            let ledger = heur::HeuristicLedger::new();
+            let sched = heur::scheduler::HeurScheduler::default();
+            let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+                None,
+                coord.best_dual_bound.as_ref(),
+                &global_metrics,
+                sched.global_consecutive_misses(),
+                crate::kernel::regime::RegimeConfig::default(),
+            );
             let plan = epoch::plan_epoch(epoch::EpochPlanInput {
                 epoch_index: 1,
                 num_workers: runner.num_workers(),
@@ -2969,16 +2989,9 @@ mod tests {
                 best_incumbent: None,
                 best_dual_bound: coord.best_dual_bound.as_ref(),
                 incumbent_pool_len: coord.incumbent_kernel_pool.len(),
-                search_regime: crate::kernel::regime::SearchRegime::from_epoch_state(
-                    None,
-                    coord.best_dual_bound.as_ref(),
-                    &global_metrics,
-                    &ledger,
-                    crate::kernel::regime::RegimeConfig::default(),
-                ),
+                search_regime: reg,
                 search_metrics: &global_metrics,
-                heur_ledger: &ledger,
-                root_sub_mip_sub_ticks: 0,
+                heur_scheduler: &sched,
                 has_fresh_tree_frac_snapshot: false,
                 mip_policy: &mip,
                 rule_costs: epoch::TreeRuleCosts::default(),
@@ -2990,14 +3003,8 @@ mod tests {
                     ctx: &ctx,
                     mip_policy: &mip,
                     metrics: &global_metrics,
-                    heur_ledger: &ledger,
-                    search_regime: crate::kernel::regime::SearchRegime::from_epoch_state(
-                        None,
-                        coord.best_dual_bound.as_ref(),
-                        &global_metrics,
-                        &ledger,
-                        crate::kernel::regime::RegimeConfig::default(),
-                    ),
+                    heur_scheduler: &sched,
+                    search_regime: reg,
                     global_clock: &global_clock,
                     #[cfg(feature = "vipr")]
                     plan: &plan,
@@ -3171,7 +3178,8 @@ mod tests {
             let mut fixings = reduced_costs::GlobalFixingTable::new();
             let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
             let mut gmet = metrics::Metrics::new();
-            let mut hledger = heur::HeuristicLedger::new();
+            let mut hs = heur::scheduler::HeurScheduler::default();
+            let mut hd = heur::scheduler::SchedulerDelta::new();
             let mut obs = search::NullObserver;
             let out = root::run_root_stage(
                 root::RootStageRequest {
@@ -3194,7 +3202,8 @@ mod tests {
                     fixings: &mut fixings,
                     global_clock: &mut gclk,
                     global_metrics: &mut gmet,
-                    heur_ledger: &mut hledger,
+                    heur_scheduler: &mut hs,
+                    heur_delta: &mut hd,
                     observer: &mut obs,
                 },
             )
@@ -3245,7 +3254,8 @@ mod tests {
         let (mut coord_a, mut runner_a) = init_coord_runner(&ctx);
         let mut gclk_a = clock::GlobalClock::new(mip.execution.family_weights());
         let mut gmet_a = metrics::Metrics::new();
-        let mut hledger_a = heur::HeuristicLedger::new();
+        let mut hsched_a = heur::scheduler::HeurScheduler::default();
+        let mut hdelta_a = heur::scheduler::SchedulerDelta::new();
         let mut obs_a = search::NullObserver;
         let resumed_present = super::run_restarted_root(
             &mut coord_a,
@@ -3256,7 +3266,8 @@ mod tests {
             super::RootRestartHooks {
                 global_clock: &mut gclk_a,
                 global_metrics: &mut gmet_a,
-                heur_ledger: &mut hledger_a,
+                heur_scheduler: &mut hsched_a,
+                heur_delta: &mut hdelta_a,
                 observer: &mut obs_a,
             },
             super::RestartRootResume::Suspended {
@@ -3290,7 +3301,8 @@ mod tests {
         let (mut coord_b, mut runner_b) = init_coord_runner(&ctx);
         let mut gclk_b = clock::GlobalClock::new(mip.execution.family_weights());
         let mut gmet_b = metrics::Metrics::new();
-        let mut hledger_b = heur::HeuristicLedger::new();
+        let mut hsched_b = heur::scheduler::HeurScheduler::default();
+        let mut hdelta_b = heur::scheduler::SchedulerDelta::new();
         let mut obs_b = search::NullObserver;
         let resumed_absent = super::run_restarted_root(
             &mut coord_b,
@@ -3301,7 +3313,8 @@ mod tests {
             super::RootRestartHooks {
                 global_clock: &mut gclk_b,
                 global_metrics: &mut gmet_b,
-                heur_ledger: &mut hledger_b,
+                heur_scheduler: &mut hsched_b,
+                heur_delta: &mut hdelta_b,
                 observer: &mut obs_b,
             },
             super::RestartRootResume::Suspended {

@@ -16,19 +16,14 @@ use crate::heur::{row_eval, suite, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
+const DEFAULT_MAX_STARTS: usize = 8;
+const DEFAULT_REPAIR_PASSES: usize = 4;
+const DEFAULT_WIDTH_SYNC_STRIDE: usize = 64;
+
 /// Tuning parameters for [`run_shift`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShiftConfig {
-    /// Maximum initial seed starts explored within budget (`<= 8`).
-    #[deprecated(note = "governed by DetClock budget in run_shift")]
-    pub max_starts: usize,
-    /// Number of breakpoint repair sweeps per start.
-    #[deprecated(note = "governed by DetClock budget in run_shift")]
-    pub repair_passes: usize,
-    /// Stride length per incremental bound synchronization chunk.
-    #[deprecated(note = "governed by internal adaptive synchronization stride")]
-    pub width_sync_stride: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
 }
@@ -38,18 +33,6 @@ impl ShiftConfig {
     pub(crate) const fn with_frame_budget(mut self, sub_ticks: Option<u64>) -> Self {
         self.frame_budget_sub_ticks = sub_ticks;
         self
-    }
-}
-
-impl Default for ShiftConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            max_starts: 8,
-            repair_passes: 4,
-            width_sync_stride: 64,
-            frame_budget_sub_ticks: None,
-        }
     }
 }
 
@@ -360,10 +343,10 @@ pub(crate) fn run_shift_in_suite(
     let mixed_split = (!opts.defer_completion)
         .then(|| suite::split_mixed_integer_frame_budget(km, lp_policy, cfg.frame_budget_sub_ticks))
         .flatten();
-    let slot = heur::ledger::RuleFamily::Shift.slot();
+    let rule = Some(heur::RuleFamily::Shift);
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -459,8 +442,7 @@ pub(crate) fn run_shift_in_suite(
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut best_partial: Option<(usize, Vec<i64>)> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    #[allow(deprecated)]
-    let starts = cfg.max_starts.clamp(1, 8);
+    let starts = DEFAULT_MAX_STARTS;
 
     for start_idx in 0..starts {
         let search_rem = mixed_split.map(|(cap, _)| {
@@ -619,8 +601,7 @@ pub(crate) fn run_shift_in_suite(
             clock::CounterFamily::Scan,
             u64::try_from(ncols.saturating_mul(2).div_ceil(8).max(1)).unwrap_or(1),
         );
-        #[allow(deprecated)]
-        let width_sync_stride = cfg.width_sync_stride;
+        let width_sync_stride = DEFAULT_WIDTH_SYNC_STRIDE;
         let mut sync_cursor = WidthSyncCursor::new(width_sync_stride);
 
         if !inc.is_all_satisfied() {
@@ -650,10 +631,8 @@ pub(crate) fn run_shift_in_suite(
                 }
             }
 
-            #[allow(deprecated)]
-            let max_moves = ncols.saturating_mul(cfg.repair_passes.max(1)).max(16);
-            #[allow(deprecated)]
-            let width_stride = cfg.width_sync_stride.max(1);
+            let max_moves = ncols.saturating_mul(DEFAULT_REPAIR_PASSES).max(16);
+            let width_stride = DEFAULT_WIDTH_SYNC_STRIDE;
             for move_idx in 0..max_moves {
                 if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
                     break;

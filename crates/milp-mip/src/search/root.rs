@@ -8,8 +8,8 @@ use milp_exact::number;
 
 use crate::branch::{eval, reduced_costs, state, store, trail};
 use crate::cuts::pool;
-use crate::heur::{self, dive, ledger, suite};
-use crate::kernel::{lp_cost, metrics, propagation};
+use crate::heur::{self, dive, scheduler, suite, verify as heur_verify};
+use crate::kernel::{lp_cost, metrics, propagation, regime};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
@@ -71,7 +71,7 @@ pub(crate) struct SuspendedRootStage {
     pub(crate) point: RootResumePoint,
     pub(crate) incumbent: Option<search::IncumbentRecord>,
     /// Completion account of the root heuristics, with any parked attempt.
-    pub(crate) completion: ledger::CompletionAccount,
+    pub(crate) completion: heur_verify::CompletionAccount,
     pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
@@ -88,7 +88,7 @@ pub(crate) struct RootReadyState {
     pub(crate) zero_root_flags: bool,
     pub(crate) initial_worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
     /// Completion account the tree heuristics of worker 0 adopt.
-    pub(crate) completion: ledger::CompletionAccount,
+    pub(crate) completion: heur_verify::CompletionAccount,
     pub(crate) candidate_ray: Option<proof::Ray>,
 }
 
@@ -158,7 +158,8 @@ pub(crate) struct RootStageTargets<'a> {
     pub(crate) fixings: &'a mut reduced_costs::GlobalFixingTable,
     pub(crate) global_clock: &'a mut clock::GlobalClock,
     pub(crate) global_metrics: &'a mut metrics::Metrics,
-    pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a mut scheduler::HeurScheduler,
+    pub(crate) heur_delta: &'a mut scheduler::SchedulerDelta,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
@@ -177,11 +178,12 @@ pub(crate) fn run_root_stage(
     let fixings = targets.fixings;
     let global_clock = targets.global_clock;
     let global_metrics = targets.global_metrics;
-    let heur_ledger = targets.heur_ledger;
+    let heur_scheduler = targets.heur_scheduler;
+    let heur_delta = targets.heur_delta;
     let observer = targets.observer;
 
     let mut best_incumbent = req_in.carried_incumbent;
-    let mut resumed_completion = ledger::CompletionAccount::default();
+    let mut resumed_completion = heur_verify::CompletionAccount::default();
     let mut candidate_ray: Option<proof::Ray> = None;
     let mut resume_point = req_in.resume.map(|r| {
         best_incumbent = merge_best_incumbent_for_ctx(ctx, best_incumbent.take(), r.incumbent);
@@ -430,7 +432,8 @@ pub(crate) fn run_root_stage(
                                     blf_heur_spent = blf_heur_spent
                                         .saturating_add(delta_root_heur_spent(&gate_out.delta));
                                     global_metrics.merge_delta(&gate_out.delta);
-                                    heur_ledger.merge_barrier_delta(&gate_out.suite_ledger);
+                                    heur_scheduler.merge_delta(&gate_out.heur_delta);
+                                    heur_delta.merge(&gate_out.heur_delta);
                                     blf = gate_out.implied_fixings;
                                     if gate_out.proved_infeasible {
                                         return Ok(RootStageOutcome::Infeasible);
@@ -528,7 +531,8 @@ pub(crate) fn run_root_stage(
                             global_clock,
                             det_clock: &mut main_clk,
                             delta: &mut root_delta,
-                            ledger: heur_ledger,
+                            heur_scheduler,
+                            heur_delta,
                             observer: &mut *observer,
                         },
                     )?;
@@ -761,7 +765,7 @@ pub(crate) fn run_root_stage(
                                     ctx,
                                     &incumbent.candidate,
                                     heur::CandidateSource::Rounding,
-                                    policy::HeuristicSlot::GLOBAL,
+                                    None,
                                     0,
                                     global_clock.level_sub_ticks(),
                                     search::Discovery::new(
@@ -872,8 +876,7 @@ pub(crate) fn run_root_stage(
                             mip_policy.execution.family_weights(),
                             root_stage_cap_sub,
                         );
-                        let fast_rules: &[heur::ledger::RuleFamily] =
-                            &[heur::ledger::RuleFamily::Rounding];
+                        let fast_rules: &[heur::RuleFamily] = &[heur::RuleFamily::Rounding];
                         // One measured completion attempt for rounded skeletons.
                         let pre_cut_comp_cap = if root_stage_cap_sub.is_none() {
                             suite_driver.completion_attempt_cap_sub(km, global_metrics)
@@ -881,10 +884,11 @@ pub(crate) fn run_root_stage(
                             0
                         };
                         let relaxed_pre = space::Relaxed::new(prims.to_vec());
-                        let pre_gap = classify_heur_gap(
+                        let pre_regime = root_heur_regime(
                             root_lb.as_ref(),
                             best_incumbent.as_ref(),
-                            &mip_policy.heur.ledger,
+                            global_metrics,
+                            heur_scheduler,
                         );
                         let (_, spent) = run_root_heur_pass(
                             &RootHeurPassContext {
@@ -894,7 +898,7 @@ pub(crate) fn run_root_stage(
                                 st,
                                 relaxation: Some(&relaxed_pre),
                                 exact_held: req_in.exact_held,
-                                gap: pre_gap,
+                                search_regime: pre_regime,
                                 pass_cap: pre_cut_cap,
                                 completion_headroom_cap: pre_cut_comp_cap,
                                 selected_rules: fast_rules,
@@ -902,6 +906,8 @@ pub(crate) fn run_root_stage(
                             },
                             RootIncumbentTargets {
                                 suite: &mut suite_driver,
+                                heur_scheduler,
+                                heur_delta,
                                 best: &mut best_incumbent,
                                 verified: &mut verified_incumbents,
                                 observer: &mut *observer,
@@ -922,7 +928,6 @@ pub(crate) fn run_root_stage(
                                 (&mut main_clk, global_clock),
                             )
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Unbounded {
                                 ray: Some(orig_ray),
                                 incumbent: Some(inc.clone()),
@@ -932,7 +937,6 @@ pub(crate) fn run_root_stage(
                             && *lb >= inc.point.objective
                             && !has_frac_lazy
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Optimal {
                                 dual_bound: inc.point.objective.clone(),
                                 incumbent: inc.clone(),
@@ -947,7 +951,6 @@ pub(crate) fn run_root_stage(
                     }
 
                     if req_in.cut_schedule == RootCutSchedule::DeferToNextSlice {
-                        heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                         let rc_table = build_safe_reduced_cost_table(
                             ctx,
                             root_rc_raw.as_ref(),
@@ -1102,7 +1105,6 @@ pub(crate) fn run_root_stage(
                         fixings,
                         &before_lp_fixings,
                     );
-                    heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                     let suspended = Some(Box::new(SuspendedRootStage {
                         point: RootResumePoint::RootCuts {
                             before_lp_fixings,
@@ -1156,7 +1158,6 @@ pub(crate) fn run_root_stage(
                                 (&mut main_clk, global_clock),
                             )
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Unbounded {
                                 ray: Some(orig_ray),
                                 incumbent: Some(inc_fin.clone()),
@@ -1236,6 +1237,7 @@ pub(crate) fn run_root_stage(
     };
 
     suite_driver.adopt_completion_account(std::mem::take(&mut resumed_completion));
+    suite_driver.scheduler = heur_scheduler.clone();
     let relaxed_opt = final_primals
         .as_ref()
         .map(|prims| space::Relaxed::new(prims.clone()));
@@ -1290,7 +1292,7 @@ pub(crate) fn run_root_stage(
             let pass0_rules = stage4_pass0_rules(IncumbentPresence::of(best_incumbent.as_ref()));
             let mut run_stage4_pass = |pass_cap_raw: u64,
                                        comp_cap_for_pass: u64,
-                                       selected_rules: &[heur::ledger::RuleFamily],
+                                       selected_rules: &[heur::RuleFamily],
                                        targets: RootIncumbentTargets<'_>,
                                        (global_clk, global_mets, local_clk): (
                 &mut clock::GlobalClock,
@@ -1301,10 +1303,11 @@ pub(crate) fn run_root_stage(
                 let cap = remaining_root_cap
                     .map_or(pass_cap_raw, |c| pass_cap_raw.min(c.max(1)))
                     .max(1);
-                let gap = classify_heur_gap(
+                let search_regime = root_heur_regime(
                     root_lb.as_ref(),
                     targets.best.as_ref(),
-                    &mip_policy.heur.ledger,
+                    global_mets,
+                    targets.heur_scheduler,
                 );
                 run_root_heur_pass(
                     &RootHeurPassContext {
@@ -1314,7 +1317,7 @@ pub(crate) fn run_root_stage(
                         st,
                         relaxation: relaxed_opt.as_ref(),
                         exact_held: req_in.exact_held,
-                        gap,
+                        search_regime,
                         pass_cap: cap,
                         completion_headroom_cap: if remaining_root_cap.is_none() {
                             comp_cap_for_pass
@@ -1376,7 +1379,6 @@ pub(crate) fn run_root_stage(
                     && *lb >= inc.point.objective
                     && !has_frac_lazy
                 {
-                    heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                     return Ok(RootStageOutcome::Optimal {
                         dual_bound: inc.point.objective.clone(),
                         incumbent: inc.clone(),
@@ -1400,7 +1402,7 @@ pub(crate) fn run_root_stage(
                 let budgets = compute_stage4_budgets(root_lp_ref, remaining_root_cap);
                 suite_driver.set_lp_cost_hint_sub_ticks(budgets.w_ref);
                 // Same reference the suite prices its per-rule grants from.
-                let lns_prior = heur::ledger::LnsCostPrior::for_model(
+                let lns_prior = scheduler::LnsCostPrior::for_model(
                     &mip_policy.execution.family_weights(),
                     km,
                     global_metrics
@@ -1447,6 +1449,8 @@ pub(crate) fn run_root_stage(
                             rounding_slice,
                             RootIncumbentTargets {
                                 suite: &mut suite_driver,
+                                heur_scheduler,
+                                heur_delta,
                                 best: &mut best_incumbent,
                                 verified: &mut verified_incumbents,
                                 observer: &mut *observer,
@@ -1468,7 +1472,6 @@ pub(crate) fn run_root_stage(
                                 (&mut main_clk, global_clock),
                             )
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Unbounded {
                                 ray: Some(orig_ray),
                                 incumbent: Some(inc.clone()),
@@ -1478,7 +1481,6 @@ pub(crate) fn run_root_stage(
                             && *lb >= inc.point.objective
                             && !has_frac_lazy
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Optimal {
                                 dual_bound: inc.point.objective.clone(),
                                 incumbent: inc.clone(),
@@ -1502,7 +1504,6 @@ pub(crate) fn run_root_stage(
                                 (&mut main_clk, global_clock),
                             )
                         {
-                            heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                             return Ok(RootStageOutcome::Unbounded {
                                 ray: Some(orig_ray),
                                 incumbent: Some(inc.clone()),
@@ -1540,6 +1541,8 @@ pub(crate) fn run_root_stage(
                                 constructive_slice,
                                 RootIncumbentTargets {
                                     suite: &mut suite_driver,
+                                    heur_scheduler,
+                                    heur_delta,
                                     best: &mut best_incumbent,
                                     verified: &mut verified_incumbents,
                                     observer: &mut *observer,
@@ -1558,6 +1561,8 @@ pub(crate) fn run_root_stage(
                             pass0_rules.get(1..).unwrap_or(&[]),
                             RootIncumbentTargets {
                                 suite: &mut suite_driver,
+                                heur_scheduler,
+                                heur_delta,
                                 best: &mut best_incumbent,
                                 verified: &mut verified_incumbents,
                                 observer: &mut *observer,
@@ -1614,7 +1619,7 @@ pub(crate) fn run_root_stage(
                             suite_driver.pool.entries().len(),
                         )
                         .map_or(0, |rules| {
-                            lns_useful_need_sub_ticks(&suite_driver.ledger, lns_prior, rules)
+                            lns_useful_need_sub_ticks(heur_scheduler, lns_prior, rules)
                         });
                         if should_dispatch_parallel_stage4(
                             best_incumbent.is_some(),
@@ -1640,7 +1645,7 @@ pub(crate) fn run_root_stage(
                                 rem_phase: rem_after_p0,
                                 w_ref: post_p0_budgets.w_ref,
                                 lns_cost: LnsRoleCost {
-                                    ledger: &suite_driver.ledger,
+                                    sched: heur_scheduler,
                                     prior: lns_prior,
                                 },
                                 setup_sub: lp_role_setup_sub,
@@ -1672,11 +1677,13 @@ pub(crate) fn run_root_stage(
                                 },
                                 RootIncumbentTargets {
                                     suite: &mut suite_driver,
+                                    heur_scheduler,
+                                    heur_delta,
                                     best: &mut best_incumbent,
                                     verified: &mut verified_incumbents,
                                     observer: &mut *observer,
                                 },
-                                (global_clock, global_metrics, heur_ledger),
+                                (global_clock, global_metrics),
                             )?;
                             stage_used = stage_used.saturating_add(spent_p0);
                             for role in &roles {
@@ -1707,7 +1714,6 @@ pub(crate) fn run_root_stage(
                                     (&mut main_clk, global_clock),
                                 )
                             {
-                                heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                                 return Ok(RootStageOutcome::Unbounded {
                                     ray: Some(orig_ray),
                                     incumbent: Some(inc.clone()),
@@ -1717,7 +1723,6 @@ pub(crate) fn run_root_stage(
                                 && *lb >= inc.point.objective
                                 && !has_frac_lazy
                             {
-                                heur_ledger.merge_barrier_delta(&suite_driver.ledger);
                                 return Ok(RootStageOutcome::Optimal {
                                     dual_bound: inc.point.objective.clone(),
                                     incumbent: inc.clone(),
@@ -1761,7 +1766,7 @@ pub(crate) fn run_root_stage(
                 .min(rem_phase);
                 // A sub-MIP role gets at least one useful call of its cheapest rule, or is skipped.
                 let raw_share = if pass_kind.is_lns() {
-                    let need = lns_useful_need_sub_ticks(&suite_driver.ledger, lns_prior, rules);
+                    let need = lns_useful_need_sub_ticks(heur_scheduler, lns_prior, rules);
                     if need > rem_phase {
                         completed_mask |= pass_kind.mask_bit();
                         continue;
@@ -1780,6 +1785,8 @@ pub(crate) fn run_root_stage(
                     rules,
                     RootIncumbentTargets {
                         suite: &mut suite_driver,
+                        heur_scheduler,
+                        heur_delta,
                         best: &mut best_incumbent,
                         verified: &mut verified_incumbents,
                         observer: &mut *observer,
@@ -1810,7 +1817,6 @@ pub(crate) fn run_root_stage(
     if let Some((reason, stage4_completed_mask, stage_used, stage4_comp_used, parallel_pass_done)) =
         stage4_stop
     {
-        heur_ledger.merge_barrier_delta(&suite_driver.ledger);
         let rc_table =
             build_safe_reduced_cost_table(ctx, root_rc_raw.as_ref(), fixings, &before_lp_fixings);
         let suspended = Some(Box::new(SuspendedRootStage {
@@ -1843,7 +1849,6 @@ pub(crate) fn run_root_stage(
             candidate_ray,
         });
     }
-    heur_ledger.merge_barrier_delta(&suite_driver.ledger);
 
     if let Some(ref inc) = best_incumbent
         && let Some(ref ray) = candidate_ray
@@ -2019,6 +2024,8 @@ fn build_safe_reduced_cost_table(
 /// Incumbent state a root heuristic pass adopts into and announces accepted incumbents through.
 struct RootIncumbentTargets<'a> {
     suite: &'a mut suite::HeurSuite,
+    heur_scheduler: &'a mut scheduler::HeurScheduler,
+    heur_delta: &'a mut scheduler::SchedulerDelta,
     best: &'a mut Option<search::IncumbentRecord>,
     verified: &'a mut Vec<search::IncumbentRecord>,
     observer: &'a mut dyn search::SearchObserver,
@@ -2031,10 +2038,10 @@ struct RootHeurPassContext<'a> {
     st: &'a crate::kernel::structure::Structure,
     relaxation: Option<&'a space::Relaxed>,
     exact_held: &'a [number::Rational],
-    gap: heur::GapStatus,
+    search_regime: regime::SearchRegime,
     pass_cap: u64,
     completion_headroom_cap: u64,
-    selected_rules: &'a [heur::ledger::RuleFamily],
+    selected_rules: &'a [heur::RuleFamily],
     cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -2050,6 +2057,8 @@ fn run_root_heur_pass(
 ) -> Result<(bool, u64), search::SearchError> {
     let RootIncumbentTargets {
         suite: suite_driver,
+        heur_scheduler,
+        heur_delta,
         best: best_incumbent,
         verified: verified_pool,
         observer,
@@ -2082,8 +2091,7 @@ fn run_root_heur_pass(
         active_slot: pass.ctx.objective.active_slot,
         relaxation: pass.relaxation,
         structure: Some(pass.st),
-        gap: pass.gap,
-        dual_stagnated: heur::DualStagnationState::Nominal,
+        regime: pass.search_regime,
         tree_nodes_explored: 0,
         metrics: global_metrics,
         stage_budget_sub_ticks: Some(pass.pass_cap),
@@ -2098,6 +2106,9 @@ fn run_root_heur_pass(
         h_frame.clock_mut(),
     )?;
     let _ = h_frame.finish();
+    let stage_delta = suite_driver.take_last_delta();
+    heur_scheduler.merge_delta(&stage_delta);
+    heur_delta.merge(&stage_delta);
     let spent_h = main_clk.spent_sub_ticks().saturating_sub(t_h);
     let sw = suite_driver.last_stage_work();
     let sub_mip_ticks = sw.sub_mip_sub_ticks.min(spent_h);
@@ -2325,34 +2336,28 @@ fn stage4_role_share(input: Stage4ShareInput<'_>) -> u64 {
     }
 }
 
-const JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityJump];
-const CUTOFF_JUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::CutoffJump];
-const PUMP_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::FeasibilityPump];
-const DIVE_FRACTIONAL_RULES: &[heur::ledger::RuleFamily] = &[
-    heur::ledger::RuleFamily::Shift,
-    heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
+const JUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityJump];
+const CUTOFF_JUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::CutoffJump];
+const PUMP_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::FeasibilityPump];
+const DIVE_FRACTIONAL_RULES: &[heur::RuleFamily] = &[
+    heur::RuleFamily::Shift,
+    heur::RuleFamily::Dive(heur::DiveArm::Fractional),
 ];
-const DIVE_LINESEARCH_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-    heur::ledger::DiveArm::Linesearch,
-)];
-const DIVE_COEFFICIENT_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dive(
-    heur::ledger::DiveArm::Coefficient,
-)];
-const RENS_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Rens];
-const RENS_RINS_PROXIMITY_RULES: &[heur::ledger::RuleFamily] = &[
-    heur::ledger::RuleFamily::Rens,
-    heur::ledger::RuleFamily::Rins,
-    heur::ledger::RuleFamily::Proximity,
+const DIVE_LINESEARCH_RULES: &[heur::RuleFamily] =
+    &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)];
+const DIVE_COEFFICIENT_RULES: &[heur::RuleFamily] =
+    &[heur::RuleFamily::Dive(heur::DiveArm::Coefficient)];
+const RENS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Rens];
+const RENS_RINS_PROXIMITY_RULES: &[heur::RuleFamily] = &[
+    heur::RuleFamily::Rens,
+    heur::RuleFamily::Rins,
+    heur::RuleFamily::Proximity,
 ];
-const RINS_PROXIMITY_RULES: &[heur::ledger::RuleFamily] = &[
-    heur::ledger::RuleFamily::Rins,
-    heur::ledger::RuleFamily::Proximity,
-];
-const CROSSOVER_DINS_RULES: &[heur::ledger::RuleFamily] = &[
-    heur::ledger::RuleFamily::Crossover,
-    heur::ledger::RuleFamily::Dins,
-];
-const DINS_RULES: &[heur::ledger::RuleFamily] = &[heur::ledger::RuleFamily::Dins];
+const RINS_PROXIMITY_RULES: &[heur::RuleFamily] =
+    &[heur::RuleFamily::Rins, heur::RuleFamily::Proximity];
+const CROSSOVER_DINS_RULES: &[heur::RuleFamily] =
+    &[heur::RuleFamily::Crossover, heur::RuleFamily::Dins];
+const DINS_RULES: &[heur::RuleFamily] = &[heur::RuleFamily::Dins];
 
 /// Rule set of a non-constructive role for the current incumbent state; `None` when the role
 /// has nothing to run (crossover/DINS without pooled solutions).
@@ -2361,7 +2366,7 @@ fn stage4_role_rules(
     incumbent: IncumbentPresence,
     gap_scale: f64,
     pool_len: usize,
-) -> Option<&'static [heur::ledger::RuleFamily]> {
+) -> Option<&'static [heur::RuleFamily]> {
     let has_incumbent = incumbent.is_present();
     match kind {
         Stage4PassKind::Jump => Some(if has_incumbent {
@@ -2399,7 +2404,7 @@ fn stage4_role_rules(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stage4WorkerRole {
     kind: Stage4PassKind,
-    rules: &'static [heur::ledger::RuleFamily],
+    rules: &'static [heur::RuleFamily],
     budget_sub_ticks: u64,
 }
 
@@ -2418,23 +2423,23 @@ struct Stage4ConcurrentRoleInput<'a> {
     setup_sub: u64,
 }
 
-/// Root suite ledger and prior that price one useful sub-MIP call per LNS rule.
+/// Root suite scheduler and prior that price one useful sub-MIP call per LNS rule.
 #[derive(Clone, Copy)]
 struct LnsRoleCost<'a> {
-    ledger: &'a heur::HeuristicLedger,
-    prior: heur::ledger::LnsCostPrior,
+    sched: &'a scheduler::HeurScheduler,
+    prior: scheduler::LnsCostPrior,
 }
 
 /// Cheapest useful sub-MIP call among the LNS rules of `rules`; `0` when none is a sub-MIP.
 fn lns_useful_need_sub_ticks(
-    ledger: &heur::HeuristicLedger,
-    prior: heur::ledger::LnsCostPrior,
-    rules: &[heur::ledger::RuleFamily],
+    sched: &scheduler::HeurScheduler,
+    prior: scheduler::LnsCostPrior,
+    rules: &[heur::RuleFamily],
 ) -> u64 {
     rules
         .iter()
         .filter(|r| r.lns_class() == heur::LnsClass::Lns)
-        .map(|&r| ledger.lns_useful_cost_sub_ticks(r, prior))
+        .map(|&r| sched.lns_useful_cost_sub_ticks(r, prior))
         .min()
         .unwrap_or(0)
 }
@@ -2467,8 +2472,7 @@ fn stage4_concurrent_roles(input: Stage4ConcurrentRoleInput<'_>) -> Vec<Stage4Wo
         })
         .min(rem_phase);
         let budget_sub_ticks = if role.kind.is_lns() {
-            let need =
-                lns_useful_need_sub_ticks(input.lns_cost.ledger, input.lns_cost.prior, rules);
+            let need = lns_useful_need_sub_ticks(input.lns_cost.sched, input.lns_cost.prior, rules);
             if need > rem_phase {
                 continue;
             }
@@ -2509,18 +2513,16 @@ fn stage4_rens_cap(phase_cap: u64, w_ref: u64, no_incumbent: bool) -> u64 {
 /// Pass-0 constructive rules chosen by incumbent state: while no incumbent is known the
 /// fix-and-propagate, implication-graph, and rapid constructive rules keep running after the
 /// root LP. `Rounding` leads and runs only when an LP point exists.
-const fn stage4_pass0_rules(incumbent: IncumbentPresence) -> &'static [heur::ledger::RuleFamily] {
-    const WITHOUT_INCUMBENT: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::Rounding,
-        heur::ledger::RuleFamily::LockFixing,
-        heur::ledger::RuleFamily::DepGraph,
-        heur::ledger::RuleFamily::RapidClique,
-        heur::ledger::RuleFamily::SetCover,
+const fn stage4_pass0_rules(incumbent: IncumbentPresence) -> &'static [heur::RuleFamily] {
+    const WITHOUT_INCUMBENT: &[heur::RuleFamily] = &[
+        heur::RuleFamily::Rounding,
+        heur::RuleFamily::LockFixing,
+        heur::RuleFamily::DepGraph,
+        heur::RuleFamily::RapidClique,
+        heur::RuleFamily::SetCover,
     ];
-    const WITH_INCUMBENT: &[heur::ledger::RuleFamily] = &[
-        heur::ledger::RuleFamily::Rounding,
-        heur::ledger::RuleFamily::SetCover,
-    ];
+    const WITH_INCUMBENT: &[heur::RuleFamily] =
+        &[heur::RuleFamily::Rounding, heur::RuleFamily::SetCover];
 
     match incumbent {
         IncumbentPresence::Absent => WITHOUT_INCUMBENT,
@@ -2544,16 +2546,18 @@ fn rel_gap_ratio(
     Some((ub_f - lb_f) / scale)
 }
 
-fn classify_heur_gap(
+fn root_heur_regime(
     lb: Option<&number::Rational>,
     inc: Option<&search::IncumbentRecord>,
-    ledger_policy: &policy::LedgerPolicy,
-) -> heur::GapStatus {
-    node_tasks::classify_real_gap_status(
-        inc.map(|i| &i.point.objective),
-        lb.map(number::Rational::to_f64_lossy)
-            .filter(|v| v.is_finite()),
-        ledger_policy,
+    m: &metrics::Metrics,
+    sched: &scheduler::HeurScheduler,
+) -> regime::SearchRegime {
+    regime::SearchRegime::from_epoch_state(
+        inc,
+        lb,
+        m,
+        sched.global_consecutive_misses(),
+        regime::RegimeConfig::default(),
     )
 }
 
@@ -2750,7 +2754,7 @@ struct Stage4ParallelContext<'a> {
 struct Stage4WorkerOutput {
     worker: clock::WorkerId,
     candidates: Vec<search::IncumbentRecord>,
-    ledger: heur::HeuristicLedger,
+    heur_delta: scheduler::SchedulerDelta,
     search_spent_sub_ticks: u64,
     root_heur_sub_ticks: u64,
     sub_mip_sub_ticks: u64,
@@ -2761,19 +2765,16 @@ struct Stage4WorkerOutput {
 fn run_parallel_stage4_workers(
     par: Stage4ParallelContext<'_>,
     targets: RootIncumbentTargets<'_>,
-    accounting: (
-        &mut clock::GlobalClock,
-        &mut metrics::Metrics,
-        &mut heur::HeuristicLedger,
-    ),
+    (global_clock, global_metrics): (&mut clock::GlobalClock, &mut metrics::Metrics),
 ) -> Result<u64, search::SearchError> {
     let RootIncumbentTargets {
         suite: suite_driver,
+        heur_scheduler,
+        heur_delta,
         best: best_incumbent,
         verified: verified_pool,
         observer,
     } = targets;
-    let (global_clock, global_metrics, heur_ledger) = accounting;
     let num_workers = usize::from(par.execution.workers().get()).max(1);
     if par.roles.is_empty() || clock::CancelToken::any_cancelled(par.cancel) {
         return Ok(0);
@@ -2807,7 +2808,13 @@ fn run_parallel_stage4_workers(
     let mip_policy = *par.mip_policy;
     let metrics_snap = global_metrics.clone();
     let cancel_owned = par.cancel.cloned();
-    let gap = classify_heur_gap(par.root_lb, par.best_incumbent, &par.mip_policy.heur.ledger);
+    let search_regime = root_heur_regime(
+        par.root_lb,
+        par.best_incumbent,
+        global_metrics,
+        heur_scheduler,
+    );
+    let base_scheduler = heur_scheduler.clone();
     let roles: Arc<[Stage4WorkerRole]> = Arc::from(par.roles);
     let workers = num_workers.min(roles.len()).max(1);
     let w_ref = par.w_ref;
@@ -2826,6 +2833,7 @@ fn run_parallel_stage4_workers(
             let mut clk = clock::DetClock::new(wid, mip_policy.execution.family_weights());
             let mut worker_suite =
                 suite::HeurSuite::new_boxed(mip_policy.heur, mip_policy.lp_bridge);
+            worker_suite.scheduler = base_scheduler.clone();
             worker_suite.set_shared_model(Some(Arc::clone(&ctx_arc.problems.kernel_model)));
             worker_suite.set_lowered_model(Some(Arc::clone(&lowered_arc)));
             worker_suite.set_warm_basis(warm_basis.clone());
@@ -2847,6 +2855,7 @@ fn run_parallel_stage4_workers(
                 .map(|prims| space::Relaxed::new(prims.clone()));
 
             let mut cands = Vec::new();
+            let mut worker_delta = scheduler::SchedulerDelta::new();
             let mut spent = 0_u64;
             let mut search_spent_sub_ticks = 0_u64;
             let mut sub_mip_sub_ticks = 0_u64;
@@ -2874,8 +2883,7 @@ fn run_parallel_stage4_workers(
                     active_slot: ctx_arc.objective.active_slot,
                     relaxation: relaxed.as_ref(),
                     structure: Some(&ctx_arc.problems.structure),
-                    gap,
-                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    regime: search_regime,
                     tree_nodes_explored: 0,
                     metrics: &metrics_snap,
                     stage_budget_sub_ticks: Some(search_budget),
@@ -2884,6 +2892,7 @@ fn run_parallel_stage4_workers(
                 };
                 cands.extend(worker_suite.run_stage(req, frame.clock_mut())?);
                 let _ = frame.finish();
+                worker_delta.merge(&worker_suite.take_last_delta());
                 let role_spent = clk.spent_sub_ticks().saturating_sub(t0);
                 let sw = worker_suite.last_stage_work();
                 spent = spent.saturating_add(role_spent);
@@ -2925,7 +2934,7 @@ fn run_parallel_stage4_workers(
             Ok(Stage4WorkerOutput {
                 worker: wid,
                 candidates: verified,
-                ledger: worker_suite.ledger,
+                heur_delta: worker_delta,
                 search_spent_sub_ticks,
                 root_heur_sub_ticks,
                 sub_mip_sub_ticks,
@@ -2959,7 +2968,8 @@ fn run_parallel_stage4_workers(
         if w.heur_lp_sub_ticks > 0 {
             global_metrics.record_heur_lp(w.heur_lp_sub_ticks);
         }
-        heur_ledger.merge_barrier_delta(&w.ledger);
+        heur_scheduler.merge_delta(&w.heur_delta);
+        heur_delta.merge(&w.heur_delta);
         for rec in w.candidates {
             record_verified_incumbent(verified_pool, rec.clone());
             if let Some(crushed) = super::commit::crush_incumbent_for_pool(par.ctx, &rec) {
@@ -2978,6 +2988,7 @@ fn run_parallel_stage4_workers(
             }
         }
     }
+    suite_driver.scheduler = heur_scheduler.clone();
     global_clock.merge_deltas(clk_deltas);
 
     Ok(total_search_spent)
@@ -3021,7 +3032,7 @@ mod tests {
                 values: vec![number::Rational::zero(); n_cols],
                 objective: rat.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             vec![rat],
         )
@@ -3249,7 +3260,8 @@ mod tests {
         let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = crate::kernel::metrics::Metrics::new();
-        let mut heur_ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut obs = NoopObserver;
 
         let out1 = super::run_root_stage(
@@ -3273,7 +3285,8 @@ mod tests {
                 fixings: &mut fixings,
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
-                heur_ledger: &mut heur_ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut obs,
             },
         )
@@ -3322,7 +3335,8 @@ mod tests {
                 fixings: &mut fixings,
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
-                heur_ledger: &mut heur_ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut obs,
             },
         )
@@ -3370,7 +3384,8 @@ mod tests {
                 fixings: &mut fixings,
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
-                heur_ledger: &mut heur_ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut obs,
             },
         )
@@ -3434,24 +3449,21 @@ mod tests {
     fn stage4_pass0_groups_rounding_and_constructive_rules_first() {
         assert_eq!(
             super::stage4_pass0_rules(super::IncumbentPresence::Present),
-            &[
-                heur::ledger::RuleFamily::Rounding,
-                heur::ledger::RuleFamily::SetCover,
-            ]
+            &[heur::RuleFamily::Rounding, heur::RuleFamily::SetCover,]
         );
         // The LP-guided shift runs in the fractional dive role, ahead of the dive.
         assert_eq!(
             super::DIVE_FRACTIONAL_RULES.first(),
-            Some(&heur::ledger::RuleFamily::Shift)
+            Some(&heur::RuleFamily::Shift)
         );
         // Without an incumbent, fix-and-propagate, implication-graph, and rapid constructive
         // rules keep running after the root LP.
         let without = super::stage4_pass0_rules(super::IncumbentPresence::Absent);
-        assert_eq!(without.first(), Some(&heur::ledger::RuleFamily::Rounding));
+        assert_eq!(without.first(), Some(&heur::RuleFamily::Rounding));
         for rule in [
-            heur::ledger::RuleFamily::LockFixing,
-            heur::ledger::RuleFamily::DepGraph,
-            heur::ledger::RuleFamily::RapidClique,
+            heur::RuleFamily::LockFixing,
+            heur::RuleFamily::DepGraph,
+            heur::RuleFamily::RapidClique,
         ] {
             assert!(
                 without.contains(&rule),
@@ -3502,12 +3514,12 @@ mod tests {
         let weights = clock::FamilyWeights::default();
         let roles = policy::RootRolePolicy::default();
         let wu = clock::DetClock::work_units_to_sub_ticks;
-        let ledger = heur::HeuristicLedger::new();
+        let sched = heur::scheduler::HeurScheduler::default();
         let mut prev_setup = 0_u64;
         for n in [16_usize, 256, 4_096] {
             let km = chain_model(n);
             let setup =
-                crate::heur::ledger::LnsCostPrior::for_model(&weights, &km, 0).setup_sub_ticks;
+                crate::heur::scheduler::LnsCostPrior::for_model(&weights, &km, 0).setup_sub_ticks;
             assert!(
                 setup > prev_setup,
                 "setup grows with the model ({n} columns)"
@@ -3532,7 +3544,8 @@ mod tests {
                 ] {
                     let w_ref = wu(w);
                     let phase_cap = w_ref.saturating_mul(4);
-                    let prior = crate::heur::ledger::LnsCostPrior::for_model(&weights, &km, w_ref);
+                    let prior =
+                        crate::heur::scheduler::LnsCostPrior::for_model(&weights, &km, w_ref);
                     let batch = super::stage4_concurrent_roles(super::Stage4ConcurrentRoleInput {
                         order: &order,
                         roles: &roles,
@@ -3545,7 +3558,7 @@ mod tests {
                         rem_phase: phase_cap,
                         w_ref,
                         lns_cost: super::LnsRoleCost {
-                            ledger: &ledger,
+                            sched: &sched,
                             prior,
                         },
                         setup_sub: 0,
@@ -3563,7 +3576,7 @@ mod tests {
                         let got = batch.iter().find(|b| b.kind == role.kind);
                         if role.kind.is_lns() {
                             assert_eq!(rules.len(), k);
-                            let need = super::lns_useful_need_sub_ticks(&ledger, prior, rules);
+                            let need = super::lns_useful_need_sub_ticks(&sched, prior, rules);
                             assert_eq!(got.is_some(), need <= rem, "n={n} w={w} K={k}");
                             if let Some(g) = got {
                                 assert!(g.budget_sub_ticks >= need);
@@ -3653,18 +3666,19 @@ mod tests {
             rem_phase: phase_cap,
             w_ref,
             lns_cost: super::LnsRoleCost {
-                ledger: &heur::HeuristicLedger::new(),
+                sched: &heur::scheduler::HeurScheduler::default(),
                 prior: ZERO_LNS_PRIOR,
             },
             setup_sub: 0,
         })
     }
 
-    const ZERO_LNS_PRIOR: crate::heur::ledger::LnsCostPrior = crate::heur::ledger::LnsCostPrior {
-        setup_sub_ticks: 0,
-        lp_sub_ticks: 0,
-        dive_sub_ticks: 0,
-    };
+    const ZERO_LNS_PRIOR: crate::heur::scheduler::LnsCostPrior =
+        crate::heur::scheduler::LnsCostPrior {
+            setup_sub_ticks: 0,
+            lp_sub_ticks: 0,
+            dive_sub_ticks: 0,
+        };
 
     #[test]
     fn stage4_role_shares_are_independent_of_worker_count_and_cover_every_role_once() {
@@ -3749,7 +3763,7 @@ mod tests {
         );
         assert_eq!(
             absent.first().map(|r| r.rules),
-            Some(&[heur::ledger::RuleFamily::FeasibilityJump][..])
+            Some(&[heur::RuleFamily::FeasibilityJump][..])
         );
         let present = concurrent_roles(
             super::IncumbentPresence::Present,
@@ -3791,7 +3805,7 @@ mod tests {
                     rem_phase,
                     w_ref: wu(2_097_152),
                     lns_cost: super::LnsRoleCost {
-                        ledger: &heur::HeuristicLedger::new(),
+                        sched: &heur::scheduler::HeurScheduler::default(),
                         prior: ZERO_LNS_PRIOR,
                     },
                     setup_sub: 0,
@@ -3865,7 +3879,8 @@ mod tests {
         let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
         let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
         let mut global_metrics = crate::kernel::metrics::Metrics::new();
-        let mut heur_ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = heur::scheduler::SchedulerDelta::new();
         let mut obs = NoopObserver;
 
         // First slice completes RootLp and hits WorkLimit inside Stage 4.
@@ -3894,7 +3909,7 @@ mod tests {
                 primary_lp: None,
             },
             incumbent: None,
-            completion: crate::heur::ledger::CompletionAccount::default(),
+            completion: crate::heur::verify::CompletionAccount::default(),
             candidate_ray: None,
         });
         let out = super::run_root_stage(
@@ -3918,7 +3933,8 @@ mod tests {
                 fixings: &mut fixings,
                 global_clock: &mut global_clock,
                 global_metrics: &mut global_metrics,
-                heur_ledger: &mut heur_ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut obs,
             },
         )
@@ -3997,7 +4013,9 @@ mod tests {
             let mut fixings = crate::branch::reduced_costs::GlobalFixingTable::new();
             let mut global_clock = clock::GlobalClock::new(mip_policy.execution.family_weights());
             let mut global_metrics = crate::kernel::metrics::Metrics::new();
-            let mut heur_ledger = heur::HeuristicLedger::new();
+            let mut heur_scheduler =
+                heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+            let mut heur_delta = heur::scheduler::SchedulerDelta::new();
             let mut obs = NoopObserver;
 
             let root_node = crate::branch::store::StoredNode::root(
@@ -4022,7 +4040,7 @@ mod tests {
                     primary_lp: None,
                 },
                 incumbent: None,
-                completion: crate::heur::ledger::CompletionAccount::default(),
+                completion: crate::heur::verify::CompletionAccount::default(),
                 candidate_ray: None,
             });
             let outcome = super::run_root_stage(
@@ -4046,7 +4064,8 @@ mod tests {
                     fixings: &mut fixings,
                     global_clock: &mut global_clock,
                     global_metrics: &mut global_metrics,
-                    heur_ledger: &mut heur_ledger,
+                    heur_scheduler: &mut heur_scheduler,
+                    heur_delta: &mut heur_delta,
                     observer: &mut obs,
                 },
             )
@@ -4056,7 +4075,7 @@ mod tests {
                 outcome,
                 global_clock.cumulative_sub_ticks(),
                 global_metrics.phase_sub_ticks(crate::kernel::metrics::Phase::RootHeuristics),
-                heur_ledger.global(),
+                heur_scheduler,
             )
         };
 

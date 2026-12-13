@@ -10,7 +10,7 @@ Unified, deterministic mixed-integer programming engine over `milp-core`, `milp-
   12-phase metrics, `DetClock`/`DummyClockGuard` LP bridge, and exact rational completion.
 - **`presolve`, `symmetry`, `cuts`:** Six-phase indicator/disjunctive presolve + `Postsolve`/`Replay`,
   tolerance-free bipartite symmetry breaking, and nine exact cut families (`CutLoopController`).
-- **`branch`, `heur`, `search`, `cert`:** Hybrid branching, 49-slot `HeuristicLedger`,
+- **`branch`, `heur`, `search`, `cert`:** Hybrid branching, unified ROI `HeurScheduler`,
   barrier-synchronized `LexLevelCoordinator`, and parallel VIPR 1.0 proof stitching (`vipr`).
 
 ## Example

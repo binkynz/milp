@@ -1143,7 +1143,6 @@ fn vipr_dag_cut_eviction_independence_and_parallel_stitching_pass_checker() {
 #[test]
 fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
     use milp_mip::cuts::tree_policy;
-    use milp_mip::heur;
     use milp_mip::kernel::{metrics, regime};
 
     let tp = tree_policy::TreeCutPolicy::default();
@@ -1227,7 +1226,7 @@ fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
         Some(0),
         Some(100.0),
         &metrics::Metrics::new(),
-        &heur::HeuristicLedger::new(),
+        0,
         regime::RegimeConfig::default(),
     );
     let r_wide = regime::SearchRegime::from_f64_bounds_and_metrics(
@@ -1235,7 +1234,7 @@ fn tree_cut_policy_density_headroom_and_regime_work_share_scale_continuously() {
         Some(0),
         Some(100.0),
         &metrics::Metrics::new(),
-        &heur::HeuristicLedger::new(),
+        0,
         regime::RegimeConfig::default(),
     );
     assert!(

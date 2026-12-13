@@ -26,33 +26,11 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
 pub(crate) struct SetCoverSuiteOpts<'a> {
-    pub(crate) cfg: SetCoverConfig,
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
     pub(crate) row_duals: Option<&'a [f64]>,
-}
-
-/// Tuning parameters for [`run_set_cover`].
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SetCoverConfig {
-    /// Maximum Lagrangian subgradient multiplier updates per invocation (`usize::MAX` defers to `DetClock` / step decay).
-    #[deprecated(note = "governed by DetClock budget and subgradient step decay")]
-    pub max_subgradient_iters: usize,
-    /// Minimum number of extracted covering/partition rows to activate search.
-    pub min_cover_rows: usize,
-}
-
-impl Default for SetCoverConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            max_subgradient_iters: usize::MAX,
-            min_cover_rows: 1,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1626,7 +1604,6 @@ fn lagrangian_lb(
 
 fn run_lagrangian_cover_search(
     model: &CoverModel,
-    max_iters: usize,
     rng: &mut clock::DeterministicRng,
     frame: &mut clock::ClockFrame<'_>,
     cancel: Option<&clock::CancelToken>,
@@ -1738,7 +1715,7 @@ fn run_lagrangian_cover_search(
             .max(16),
     );
 
-    for step in 0..max_iters.max(1) {
+    for step in 0_usize.. {
         if frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -1860,7 +1837,7 @@ fn run_lagrangian_cover_search(
     let pert_budget_sub = clock::DetClock::work_units_to_sub_ticks(pert_wu);
     let mut pert_frame = frame.push_frame_sub_ticks(pert_budget_sub);
     let mut pert_rc = vec![0.0_f64; n_cov];
-    for _ in 0..max_iters.max(1) {
+    for _ in 0_usize.. {
         if pert_frame.is_expired() || clock::CancelToken::any_cancelled(cancel) {
             break;
         }
@@ -2059,12 +2036,10 @@ pub fn run_set_cover(
     st_opt: Option<&structure::Structure>,
     relaxation: Option<&space::Relaxed>,
     lp_policy: &policy::LpBridgePolicy,
-    cfg: SetCoverConfig,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = SetCoverSuiteOpts {
-        cfg,
         shared_model: None,
         local_boxes: None,
         defer_completion: false,
@@ -2092,7 +2067,7 @@ pub(crate) fn run_set_cover_in_suite(
 
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        heur::ledger::RuleFamily::SetCover.slot(),
+        Some(heur::RuleFamily::SetCover),
         opts.defer_completion,
         opts.active_slot,
     );
@@ -2131,7 +2106,7 @@ pub(crate) fn run_set_cover_in_suite(
         c
     };
 
-    if cover.cover_rows.len() < opts.cfg.min_cover_rows.max(1) {
+    if cover.cover_rows.is_empty() {
         return Ok(verify::RuleOutcome::None);
     }
 
@@ -2153,14 +2128,7 @@ pub(crate) fn run_set_cover_in_suite(
 
     let solutions = {
         let mut search_frame = clock.push_frame(clock::QuantizedCap::from_sub_ticks(u64::MAX / 4));
-        let sols = run_lagrangian_cover_search(
-            &cover,
-            #[allow(deprecated)]
-            opts.cfg.max_subgradient_iters,
-            &mut rng,
-            &mut search_frame,
-            cancel,
-        );
+        let sols = run_lagrangian_cover_search(&cover, &mut rng, &mut search_frame, cancel);
         let _ = search_frame.finish();
         sols
     };
@@ -2273,7 +2241,6 @@ mod tests {
             None,
             None,
             &policy::LpBridgePolicy::default(),
-            super::SetCoverConfig::default(),
             None,
             frame.clock_mut(),
         )
@@ -2347,7 +2314,6 @@ mod tests {
             None,
             None,
             &policy::LpBridgePolicy::default(),
-            super::SetCoverConfig::default(),
             None,
             frame.clock_mut(),
         )
@@ -2414,7 +2380,6 @@ mod tests {
             None,
             None,
             &policy::LpBridgePolicy::default(),
-            super::SetCoverConfig::default(),
             None,
             frame.clock_mut(),
         )
@@ -2463,7 +2428,6 @@ mod tests {
             None,
             &policy::LpBridgePolicy::default(),
             super::SetCoverSuiteOpts {
-                cfg: super::SetCoverConfig::default(),
                 shared_model: None,
                 local_boxes: None,
                 defer_completion: false,
@@ -2554,7 +2518,6 @@ mod tests {
             None,
             None,
             &policy::LpBridgePolicy::default(),
-            super::SetCoverConfig::default(),
             None,
             frame.clock_mut(),
         )
@@ -2627,7 +2590,7 @@ mod tests {
             lp_policy: &lp_pol,
             target: crate::heur::verify::CompletionTarget::new(
                 crate::heur::CandidateSource::Rounding,
-                crate::heur::ledger::RuleFamily::SetCover.slot(),
+                Some(crate::heur::RuleFamily::SetCover),
                 false,
                 0,
             ),

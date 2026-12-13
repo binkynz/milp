@@ -530,7 +530,7 @@ fn settle(
                 values: inc_state.candidate.original_rational_values.clone(),
                 objective: exact_obj.clone(),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             };
             let inc = search::IncumbentRecord::new(
                 point_candidate,

@@ -69,9 +69,9 @@ pub(crate) fn run_rounding_in_suite(
     } else {
         heur::CandidateSource::Rounding
     };
-    let slot = heur::ledger::RuleFamily::Rounding.slot();
+    let rule = Some(heur::RuleFamily::Rounding);
     let target =
-        verify::CompletionTarget::new(source, slot, opts.defer_completion, opts.active_slot);
+        verify::CompletionTarget::new(source, rule, opts.defer_completion, opts.active_slot);
     let owned_st;
     let st = match st_opt {
         Some(existing) => existing,
@@ -801,7 +801,7 @@ mod tests {
             &vals,
             &policy::LpBridgePolicy::default(),
             heur::CandidateSource::Rounding,
-            heur::ledger::RuleFamily::Rounding.slot(),
+            Some(heur::RuleFamily::Rounding),
             None,
             frame.clock_mut(),
         )

@@ -1074,7 +1074,31 @@ fn strict_prefix_determinism_multiblock_and_parallel_root_budgets() {
             "expected WorkLimit stop at L={small_cap}, got {:?}",
             out_l.status
         );
-        let common_prefix = ev_l.len().saturating_sub(1);
+        // Events strictly before `small_cap` must match bit-for-bit; any epoch commit whose
+        // final tick crossed `small_cap` reflects the stopped frame length under `L` vs `2*L`.
+        let common_prefix = ev_l
+            .iter()
+            .position(|ev| match ev {
+                search::SearchEvent::LexLevelSettled { .. } => true,
+                search::SearchEvent::EpochCommitted {
+                    cumulative_sub_ticks,
+                    ..
+                }
+                | search::SearchEvent::IncumbentAccepted {
+                    cumulative_sub_ticks,
+                    ..
+                }
+                | search::SearchEvent::DualBoundImproved {
+                    cumulative_sub_ticks,
+                    ..
+                } => *cumulative_sub_ticks >= small_cap,
+                search::SearchEvent::StageEntered { .. } | _ => false,
+            })
+            .unwrap_or_else(|| ev_l.len().saturating_sub(1));
+        assert!(
+            common_prefix > 0,
+            "expected pre-limit events for L={small_cap}"
+        );
         assert_eq!(
             ev_l.get(..common_prefix),
             ev_2l.get(..common_prefix),

@@ -19,28 +19,13 @@ use crate::kernel::{model, propagation, structure, trail};
 use crate::{heur, policy};
 
 pub(crate) struct DepGraphSuiteOpts<'a> {
-    pub(crate) cfg: DepGraphConfig,
     pub(crate) shared_model: Option<&'a Arc<model::Model>>,
     pub(crate) local_boxes: Option<&'a [trail::ColBox]>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
 }
 
-/// Configuration options controlling [`run_dep_graph`] restart passes and branching.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DepGraphConfig {
-    /// Deterministic number of ordering passes attempted when budget permits (`<= 4`).
-    #[deprecated(note = "governed by DetClock budget in run_dep_graph")]
-    pub max_restarts: usize,
-}
-
-impl Default for DepGraphConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self { max_restarts: 3 }
-    }
-}
+const DEFAULT_MAX_RESTARTS: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 struct OutEdge {
@@ -363,12 +348,10 @@ pub fn run_dep_graph(
     km: &model::Model,
     st_opt: Option<&structure::Structure>,
     lp_policy: &policy::LpBridgePolicy,
-    cfg: DepGraphConfig,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     let opts = DepGraphSuiteOpts {
-        cfg,
         shared_model: None,
         local_boxes: None,
         defer_completion: false,
@@ -392,11 +375,10 @@ pub(crate) fn run_dep_graph_in_suite(
         return Ok(verify::RuleOutcome::None);
     }
 
-    let cfg = opts.cfg;
-    let slot = heur::ledger::RuleFamily::DepGraph.slot();
+    let rule = Some(heur::RuleFamily::DepGraph);
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -468,8 +450,7 @@ pub(crate) fn run_dep_graph_in_suite(
 
     let mut best: Option<heur::PrimalCandidate> = None;
     let mut skeletons: Vec<verify::PendingSkeleton> = Vec::new();
-    #[allow(deprecated)]
-    let max_passes = cfg.max_restarts.clamp(1, 4);
+    let max_passes = DEFAULT_MAX_RESTARTS;
 
     for restart in 0..max_passes {
         if clock.is_frame_expired() || clock::CancelToken::any_cancelled(cancel) {
@@ -741,7 +722,6 @@ mod tests {
     #[test]
     fn dep_graph_solves_sparse_implication_and_scales_linearly() {
         let lp_pol = policy::LpBridgePolicy::default();
-        let cfg = super::DepGraphConfig::default();
 
         let mut work_by_n = Vec::new();
         for &n in &[100_usize, 1_000_usize, 10_000_usize] {
@@ -749,7 +729,7 @@ mod tests {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(10_000_000));
-            let res = super::run_dep_graph(&km, None, &lp_pol, cfg, None, frame.clock_mut())
+            let res = super::run_dep_graph(&km, None, &lp_pol, None, frame.clock_mut())
                 .expect("no error");
             let spent = frame.finish();
             assert!(res.is_some(), "must find feasible solution for n={n}");
@@ -768,14 +748,13 @@ mod tests {
     fn dep_graph_aborts_promptly_on_tight_budget() {
         let km = build_sparse_chain_model(2_000);
         let lp_pol = policy::LpBridgePolicy::default();
-        let cfg = super::DepGraphConfig::default();
         let mut setup_clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let st = crate::kernel::structure::Structure::extract_from_model(&km, &mut setup_clk);
         let mut clk =
             clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
         let mut frame = clk.push_frame(clock::QuantizedCap::from_sub_ticks(5));
-        let res = super::run_dep_graph(&km, Some(&st), &lp_pol, cfg, None, frame.clock_mut())
+        let res = super::run_dep_graph(&km, Some(&st), &lp_pol, None, frame.clock_mut())
             .expect("clean abort");
         let spent = frame.finish();
         assert!(res.is_none());

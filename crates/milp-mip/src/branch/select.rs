@@ -3846,7 +3846,6 @@ mod tests {
     fn sync_regime_steers_branch_scoring_between_absent_and_tight_gap() {
         let pol = policy::BranchPolicy::default();
         let metrics = crate::kernel::metrics::Metrics::new();
-        let ledger = crate::heur::HeuristicLedger::new();
         let mut clk = clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
 
         // Candidate 0 has high conflict score; Candidate 1 has high inference gain.
@@ -3869,7 +3868,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &metrics,
-            &ledger,
+            0,
             crate::kernel::regime::RegimeConfig::default(),
         );
         sel.sync_regime(r_tight);
@@ -3899,7 +3898,7 @@ mod tests {
             Some(0),
             Some(100.0),
             &metrics,
-            &ledger,
+            0,
             crate::kernel::regime::RegimeConfig::default(),
         );
         sel.sync_regime(r_wide);

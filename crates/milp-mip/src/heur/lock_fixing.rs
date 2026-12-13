@@ -200,10 +200,10 @@ pub(crate) fn run_lock_fixing_in_suite(
     let mixed_split = (!opts.defer_completion)
         .then(|| suite::split_mixed_integer_frame_budget(km, lp_policy, frame_budget_sub_ticks))
         .flatten();
-    let slot = heur::ledger::RuleFamily::LockFixing.slot();
+    let rule = Some(heur::RuleFamily::LockFixing);
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );

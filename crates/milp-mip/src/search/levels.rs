@@ -136,7 +136,7 @@ pub(crate) fn solve_all_levels_with_overrides(
     if initial_prep_sub_ticks > 0 {
         total_metrics.record_phase(metrics::Phase::Presolve, initial_prep_sub_ticks);
     }
-    let mut total_heur = heur::HeuristicLedger::new();
+    let mut total_heur = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
     let mut lex_coordinator = holds::LexLevelCoordinator::new(first_id);
 
     let mut final_status = search::SolveStatus::Optimal;
@@ -439,7 +439,7 @@ pub(crate) fn solve_all_levels_with_overrides(
                 } else {
                     total_metrics.record_tree_progress(tp);
                 }
-                total_heur.merge_barrier_delta(&res.heuristics);
+                total_heur.merge_delta(&res.heur_delta);
                 level_nodes = level_nodes.saturating_add(res.outcome.nodes_explored);
                 level_work = level_work.saturating_add(res.outcome.work_spent_sub_ticks);
 
@@ -1448,7 +1448,7 @@ fn project_incumbent_to_slice(
                 values: vals,
                 objective: next_obj,
                 source: inc.point.source,
-                slot: inc.point.slot,
+                rule: inc.point.rule,
             },
             0,
             0,
@@ -1960,7 +1960,7 @@ fn reassemble_parent_incumbent(
             values: full,
             objective: active_obj,
             source: heur::CandidateSource::PreLpTrivial,
-            slot: policy::HeuristicSlot::GLOBAL,
+            rule: None,
         },
         0,
         0,
@@ -2033,7 +2033,7 @@ fn cancelled_early_outcome(first_id: problem::objective::LevelId) -> search::Sol
             incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
-        heuristics: heur::HeuristicLedger::new(),
+        heuristics: heur::scheduler::HeurScheduler::default(),
         witnesses: search::SolveWitnesses {
             optimality: None,
             infeasibility_ray: None,
@@ -2063,7 +2063,7 @@ fn infeasible_outcome(
             incumbent_trail: search::IncumbentTrail::default(),
         }],
         metrics: metrics::Metrics::new(),
-        heuristics: heur::HeuristicLedger::new(),
+        heuristics: heur::scheduler::HeurScheduler::default(),
         witnesses: search::SolveWitnesses {
             optimality: None,
             infeasibility_ray: None,

@@ -23,7 +23,7 @@ pub(crate) struct TiePassRequest<'a> {
     pub(crate) cumulative_sub_ticks: &'a mut u64,
     pub(crate) cumulative_stats: &'a mut clock::UnweightedStats,
     pub(crate) metrics_acc: &'a mut metrics::Metrics,
-    pub(crate) heur_acc: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_acc: &'a mut heur::scheduler::HeurScheduler,
 }
 
 /// Resolves all declared tie coordinates on the settled optimal face of `base_problem` after
@@ -135,7 +135,7 @@ pub(crate) fn resolve_optimal_face_ties(
                 restarts: res.metrics.restarts(),
             };
             req.metrics_acc.merge_delta(&delta);
-            req.heur_acc.merge_barrier_delta(&res.heuristics);
+            req.heur_acc.merge_delta(&res.heur_delta);
 
             if let Some(improved) = res.incumbent {
                 let rats = &improved.point.values;
@@ -150,7 +150,7 @@ pub(crate) fn resolve_optimal_face_ties(
                             values: rats.clone(),
                             objective: working_face.point.objective.clone(),
                             source: improved.point.source,
-                            slot: improved.point.slot,
+                            rule: improved.point.rule,
                         },
                         improved.found_at_node,
                         working_face

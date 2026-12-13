@@ -1,4 +1,4 @@
-//! Eight-arm LP-guided diving heuristic with [`ledger::DiveBandit`] scoring,
+//! Eight-arm LP-guided diving heuristic with [`crate::heur::scheduler::HeurScheduler`] arm scoring,
 //! `SteeringOnly` relaxation solving, and backtrack propagation LP sync.
 //!
 //! Covers all eight canonical diving rules (`Fractional`, `Coefficient`,
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use milp_core::{clock, domain, problem, space};
 use milp_simplex::bound;
 
-use crate::heur::{interval_sweep, ledger, row_eval, suite, verify};
+use crate::heur::{interval_sweep, row_eval, suite, verify};
 use crate::kernel::{model, propagation, structure, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::{branch, heur, policy};
@@ -40,32 +40,10 @@ pub(crate) fn min_useful_lp_steps(heur_policy: &policy::HeurPolicy) -> u64 {
     u64::try_from(MIN_USEFUL_LP_STEPS.min(planning_depth(heur_policy).max(1))).unwrap_or(1)
 }
 
-/// Depth-stopping policy for diving rounds.
+/// Tuning parameters controlling [`run_dive`] frame budget and LP cost hints.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DiveDepthMode {
-    /// Enforce [`policy::DiveAndPumpPolicy::dive_max_depth`] when `Some`, otherwise clock-bounded.
-    #[default]
-    PolicyBounded,
-    /// Allow diving rounds to progress until integrality or [`clock::DetClock`] expiry,
-    /// using [`policy::DiveAndPumpPolicy::dive_max_depth`] (or `64`) only for target batch sizing.
-    ClockBounded,
-}
-
-/// Tuning parameters controlling [`run_dive`] depth, backtracks, and tail repair.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiveConfig {
-    /// Explicit depth-stopping policy (`PolicyBounded` by default, honoring `dive_max_depth`).
-    #[deprecated(note = "governed by DiveAndPumpPolicy::dive_max_depth and DetClock")]
-    pub depth_mode: DiveDepthMode,
-    /// Optional explicit backtrack count cap (`None` scales continuously with [`clock::DetClock`] budget).
-    #[deprecated(note = "governed by DetClock budget in run_dive")]
-    pub max_backtracks: Option<usize>,
-    /// Optional explicit cap on variables fixed per dive round (`0` scales linearly
-    /// with unfixed fractional count).
-    #[deprecated(note = "governed by fractional count and DetClock budget in run_dive")]
-    pub fix_batch_cap: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     /// Optional reference LP solve cost in sub-ticks for scaling dive LP budgets.
@@ -83,19 +61,6 @@ impl DiveConfig {
     pub(crate) const fn with_lp_cost_hint(mut self, sub_ticks: Option<u64>) -> Self {
         self.lp_cost_hint_sub_ticks = sub_ticks;
         self
-    }
-}
-
-impl Default for DiveConfig {
-    #[allow(deprecated)]
-    fn default() -> Self {
-        Self {
-            depth_mode: DiveDepthMode::PolicyBounded,
-            max_backtracks: None,
-            fix_batch_cap: 0,
-            frame_budget_sub_ticks: None,
-            lp_cost_hint_sub_ticks: None,
-        }
     }
 }
 
@@ -142,7 +107,7 @@ impl<'a> DiveHints<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct DiveRequest<'a> {
     /// Target diving arm rule (`Fractional`, ..., `Pseudocost`).
-    pub arm: ledger::DiveArm,
+    pub arm: heur::DiveArm,
     /// Optional root/node LP relaxation vector in working column order.
     pub relaxation: Option<&'a space::Relaxed>,
     /// Optional best incumbent coordinate vector for `Linesearch` and `Guided` arms.
@@ -334,7 +299,7 @@ fn run_dive_with_session(
     let incumbent_f64 = req.incumbent_f64;
     let hints = opts.hints;
 
-    let slot = ledger::RuleFamily::Dive(arm).slot();
+    let rule = Some(heur::RuleFamily::Dive(arm));
     let ncols = km.num_cols();
 
     if opts.active_slot > 0 {
@@ -491,23 +456,11 @@ fn run_dive_with_session(
         seed_dive_pseudocosts(km, hints.pseudocosts, clock);
     let has_seeded_pseudocosts = hints.pseudocosts.is_some();
     let policy_depth = planning_depth(heur_policy);
-    #[allow(deprecated)]
-    let explicit_max_depth = match cfg.depth_mode {
-        DiveDepthMode::PolicyBounded => heur_policy
-            .dive_and_pump
-            .dive_max_depth
-            .map(policy::PositiveCount::as_usize),
-        DiveDepthMode::ClockBounded => None,
-    };
-    #[allow(deprecated)]
-    let explicit_batch_cap = if cfg.fix_batch_cap > 0 {
-        cfg.fix_batch_cap.max(1)
-    } else {
-        ncols.max(1)
-    };
-    let mut batch_cap = explicit_batch_cap;
-    #[allow(deprecated)]
-    let mut backtracks_left = cfg.max_backtracks;
+    let explicit_max_depth = heur_policy
+        .dive_and_pump
+        .dive_max_depth
+        .map(policy::PositiveCount::as_usize);
+    let mut batch_cap = ncols.max(1);
     let mixed_split = (!opts.defer_completion)
         .then(|| {
             suite::split_mixed_integer_frame_budget_with_hint(
@@ -536,7 +489,7 @@ fn run_dive_with_session(
     let mut early_outcome: Option<verify::RuleOutcome> = None;
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Diving,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -686,8 +639,9 @@ fn run_dive_with_session(
                                 }
                                 cur_obj = next_obj;
                                 cur_primal = primal;
-                                if cur_batch == batch_cap && batch_cap < explicit_batch_cap {
-                                    batch_cap = batch_cap.saturating_add(1).min(explicit_batch_cap);
+                                let max_batch = ncols.max(1);
+                                if cur_batch == batch_cap && batch_cap < max_batch {
+                                    batch_cap = batch_cap.saturating_add(1).min(max_batch);
                                 }
                                 step_ok = true;
                                 break;
@@ -737,10 +691,7 @@ fn run_dive_with_session(
                 }
 
                 // Single-variable primary branch failed: spend a backtrack on alternate value if budget allows.
-                if backtracks_left == Some(0)
-                    || backtrack_work_used >= backtrack_work_cap
-                    || s_clk.is_frame_expired()
-                {
+                if backtrack_work_used >= backtrack_work_cap || s_clk.is_frame_expired() {
                     break;
                 }
                 let Some(top) = choices.first().copied() else {
@@ -752,9 +703,6 @@ fn run_dive_with_session(
                 let Some(spec) = km.columns().get(top.col) else {
                     break;
                 };
-                if let Some(rem) = backtracks_left.as_mut() {
-                    *rem = rem.saturating_sub(1);
-                }
 
                 let bt_start_sub = s_clk.spent_sub_ticks();
                 let alt_lp_mark = lp.mark();
@@ -1217,7 +1165,7 @@ fn order_top_choices(choices: &mut [BranchChoice], count: usize) {
 struct BranchScoreInput<'a> {
     km: &'a model::Model,
     st: &'a structure::Structure,
-    arm: ledger::DiveArm,
+    arm: heur::DiveArm,
     cur_trail: &'a trail::Trail,
     primal: &'a [f64],
     root_point: Option<&'a [f64]>,
@@ -1310,8 +1258,8 @@ fn collect_branch_candidates(
         let closer_up = x - (fl as f64) > 0.5;
 
         let (score, prefer_up) = match inp.arm {
-            ledger::DiveArm::Fractional => (frac, closer_up),
-            ledger::DiveArm::Coefficient => {
+            heur::DiveArm::Fractional => (frac, closer_up),
+            heur::DiveArm::Coefficient => {
                 let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
                 let s = (obj_c.abs() + 1.0) * lock_w * frac;
                 (
@@ -1319,11 +1267,11 @@ fn collect_branch_candidates(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            ledger::DiveArm::VectorLength => {
+            heur::DiveArm::VectorLength => {
                 let s = deg * (obj_c.abs() + 1.0) * frac;
                 (s, locks.up < locks.down)
             }
-            ledger::DiveArm::Linesearch => {
+            heur::DiveArm::Linesearch => {
                 if let Some(r_val) = inp.root_point.and_then(|rp| rp.get(c).copied()) {
                     let diff = x - r_val;
                     if diff > 1e-6 {
@@ -1344,7 +1292,7 @@ fn collect_branch_candidates(
                     (frac, closer_up)
                 }
             }
-            ledger::DiveArm::Guided => {
+            heur::DiveArm::Guided => {
                 if let Some(inc_x) = inp.incumbent.and_then(|inc| inc.get(c).copied()) {
                     ((x - inc_x).abs(), inc_x >= x)
                 } else if inp.has_seeded_pseudocosts {
@@ -1355,7 +1303,7 @@ fn collect_branch_candidates(
                     (frac, closer_up)
                 }
             }
-            ledger::DiveArm::BasisRoom => {
+            heur::DiveArm::BasisRoom => {
                 let span = (hi - lo).max(1) as f64;
                 let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
                 let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
@@ -1365,14 +1313,14 @@ fn collect_branch_candidates(
                     locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
                 )
             }
-            ledger::DiveArm::Conflict => {
+            heur::DiveArm::Conflict => {
                 let conf_deg = inp.st.cliques.cliques_of(spec.id).len()
                     + inp.st.implications.edges_of(spec.id).len()
                     + inp.km.col_cardinality_slots(spec.id).len();
                 let s = frac / ((conf_deg as f64) + 1.0);
                 (s, x - (fl as f64) >= 0.5)
             }
-            ledger::DiveArm::Pseudocost => {
+            heur::DiveArm::Pseudocost => {
                 let du = inp.up_pc.get(c).copied().unwrap_or(1.0) * up_frac;
                 let dd = inp.down_pc.get(c).copied().unwrap_or(1.0) * down_frac;
                 (du.min(dd), du < dd)
@@ -1792,7 +1740,7 @@ mod tests {
     use milp_core::{clock, domain, problem};
     use milp_exact::number;
 
-    use crate::heur::ledger;
+    use crate::heur;
     use crate::kernel::{model, structure, trail};
     use crate::{branch, policy};
 
@@ -1830,7 +1778,7 @@ mod tests {
         let lp_pol = policy::LpBridgePolicy::default();
 
         let mut solved_any = false;
-        for arm in ledger::DiveArm::ALL {
+        for arm in heur::DiveArm::ALL {
             let mut clk =
                 clock::DetClock::new(clock::WorkerId::new(0), clock::FamilyWeights::default());
             let mut frame = clk.push_frame(clock::QuantizedCap::from_ticks(500_000));
@@ -1907,7 +1855,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: ledger::DiveArm::Linesearch,
+                arm: heur::DiveArm::Linesearch,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -1930,7 +1878,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: ledger::DiveArm::Linesearch,
+                arm: heur::DiveArm::Linesearch,
                 cur_trail: &cur_trail,
                 primal: &primal_ray,
                 root_point: Some(&root_p),
@@ -1959,7 +1907,7 @@ mod tests {
             &km,
             Some(&st),
             super::DiveRequest {
-                arm: ledger::DiveArm::Linesearch,
+                arm: heur::DiveArm::Linesearch,
                 relaxation: None,
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2020,18 +1968,14 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
-                #[allow(deprecated)]
-                cfg: super::DiveConfig {
-                    depth_mode: super::DiveDepthMode::PolicyBounded,
-                    ..super::DiveConfig::default()
-                },
+                cfg: super::DiveConfig::default(),
             },
             None,
             frame.clock_mut(),
@@ -2079,7 +2023,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2146,7 +2090,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2205,7 +2149,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: None,
                 incumbent_f64: Some(&inc),
                 heur_policy: &heur_pol,
@@ -2290,7 +2234,7 @@ mod tests {
             &super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -2349,7 +2293,7 @@ mod tests {
             let inp = super::BranchScoreInput {
                 km: &km,
                 st: &st,
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 cur_trail: &cur_trail,
                 primal: &primal,
                 root_point: None,
@@ -2416,18 +2360,14 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: Some(&inc),
                 heur_policy: &heur_pol,
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
-                #[allow(deprecated)]
-                cfg: super::DiveConfig {
-                    depth_mode: super::DiveDepthMode::PolicyBounded,
-                    ..super::DiveConfig::default()
-                },
+                cfg: super::DiveConfig::default(),
             },
             None,
             frame.clock_mut(),
@@ -2493,7 +2433,7 @@ mod tests {
             lp_policy: &lp_pol,
             target: crate::heur::verify::CompletionTarget::new(
                 crate::heur::CandidateSource::Diving,
-                ledger::RuleFamily::Dive(ledger::DiveArm::Fractional).slot(),
+                Some(heur::RuleFamily::Dive(heur::DiveArm::Fractional)),
                 false,
                 0,
             ),
@@ -2554,7 +2494,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2643,7 +2583,7 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: None,
                 incumbent_f64: None,
                 heur_policy: &heur_pol,
@@ -2732,18 +2672,14 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &bounded_pol,
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
-                #[allow(deprecated)]
-                cfg: super::DiveConfig {
-                    fix_batch_cap: 1,
-                    ..super::DiveConfig::default()
-                },
+                cfg: super::DiveConfig::default(),
             },
             None,
             frame_bounded.clock_mut(),
@@ -2762,18 +2698,14 @@ mod tests {
             &km,
             None,
             super::DiveRequest {
-                arm: ledger::DiveArm::Fractional,
+                arm: heur::DiveArm::Fractional,
                 relaxation: Some(&rel),
                 incumbent_f64: None,
                 heur_policy: &unbounded_pol,
                 lp_policy: &lp_pol,
                 warm_basis: None,
                 lowered: None,
-                #[allow(deprecated)]
-                cfg: super::DiveConfig {
-                    fix_batch_cap: 1,
-                    ..super::DiveConfig::default()
-                },
+                cfg: super::DiveConfig::default(),
             },
             None,
             frame_unbounded.clock_mut(),

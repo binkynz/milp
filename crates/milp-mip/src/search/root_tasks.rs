@@ -7,8 +7,8 @@ use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
 use crate::cuts::cut;
-use crate::heur::{self, suite};
-use crate::kernel::metrics;
+use crate::heur::{self, scheduler, suite};
+use crate::kernel::{metrics, regime};
 use crate::lp_bridge::{basis, direct, session, verify};
 use crate::policy;
 use crate::search;
@@ -22,7 +22,7 @@ pub(crate) struct RootTaskOutput {
     pub(crate) candidates: Vec<heur::PrimalCandidate>,
     pub(crate) separated_cuts: Vec<cut::Cut>,
     pub(crate) fixings: Vec<reduced_costs::GlobalFixing>,
-    pub(crate) ledger: heur::HeuristicLedger,
+    pub(crate) heur_delta: scheduler::SchedulerDelta,
     pub(crate) metrics_delta: metrics::MetricsDelta,
     pub(crate) clock_delta: clock::ClockDelta,
     pub(crate) primals: Option<Vec<f64>>,
@@ -43,7 +43,7 @@ pub(crate) struct ParRootEnv {
     pub(crate) worker_stage_budget_sub_ticks: u64,
     pub(crate) global_rem_sub_ticks: Option<u64>,
     pub(crate) root_lp_sub_ticks: u64,
-    pub(crate) heur_ledger: Box<heur::HeuristicLedger>,
+    pub(crate) heur_scheduler: Box<scheduler::HeurScheduler>,
 }
 
 impl ParRootEnv {
@@ -125,7 +125,7 @@ pub(crate) fn run_root_worker_task(
                 candidates: Vec::new(),
                 separated_cuts,
                 fixings,
-                ledger: heur::HeuristicLedger::new(),
+                heur_delta: scheduler::SchedulerDelta::new(),
                 metrics_delta: delta,
                 clock_delta: clk_delta,
                 primals,
@@ -177,7 +177,7 @@ pub(crate) fn run_root_worker_task(
                 candidates: Vec::new(),
                 separated_cuts: Vec::new(),
                 fixings: Vec::new(),
-                ledger: heur::HeuristicLedger::new(),
+                heur_delta: scheduler::SchedulerDelta::new(),
                 metrics_delta: delta,
                 clock_delta: clk_delta,
                 primals,
@@ -215,7 +215,7 @@ fn run_dive_worker_task(
             candidates: Vec::new(),
             separated_cuts: Vec::new(),
             fixings: Vec::new(),
-            ledger: heur::HeuristicLedger::new(),
+            heur_delta: scheduler::SchedulerDelta::new(),
             metrics_delta: delta,
             clock_delta: clk.take_delta(),
             primals: None,
@@ -237,27 +237,29 @@ fn run_dive_worker_task(
         .root_primals
         .as_ref()
         .map(|vals| space::Relaxed::new(vals.clone()));
-    let gap = if env.incumbent_bound.is_some() {
-        heur::GapStatus::Nominal
-    } else {
-        heur::GapStatus::NoIncumbent
-    };
     let explicit_rules = root_worker_rules(
         worker_id,
         env.round_index,
         env.incumbent_bound.is_some(),
         relaxed.is_some(),
-        (&env.heur_ledger, &env.mip_policy.heur.dive_and_pump),
+        &env.heur_scheduler,
     );
     let mut m_snap = metrics::Metrics::new();
     m_snap.record_phase(metrics::Phase::RootLp, env.root_lp_sub_ticks);
+    let reg = regime::SearchRegime::from_bounds_and_metrics(
+        env.incumbent_bound.as_ref(),
+        None,
+        None,
+        &m_snap,
+        env.heur_scheduler.global_consecutive_misses(),
+        regime::RegimeConfig::default(),
+    );
     let stage_req = suite::SuiteStageRequest {
         stage: heur::ExecutionStage::Root,
         model: &env.ctx.problems.kernel_model,
         relaxation: relaxed.as_ref(),
         structure: Some(&env.ctx.problems.structure),
-        gap,
-        dual_stagnated: heur::DualStagnationState::Nominal,
+        regime: reg,
         tree_nodes_explored: 0,
         metrics: &m_snap,
         stage_budget_sub_ticks: Some(stage_cap),
@@ -276,18 +278,7 @@ fn run_dive_worker_task(
         delta.add_phase_sub_ticks(metrics::Phase::SubMip, sub_mip_ticks);
     }
     delta.heur_lp_sub_ticks = delta.heur_lp_sub_ticks.saturating_add(sw.heur_lp_sub_ticks);
-    let mut ledger = suite_driver.ledger;
-    let outcome = if candidates.is_empty() {
-        heur::SlotOutcome::NoSolution
-    } else {
-        heur::SlotOutcome::FoundSolution
-    };
-    ledger.record(heur::LedgerDelta::new(
-        policy::HeuristicSlot::GLOBAL,
-        spent,
-        outcome,
-        0,
-    ));
+    let heur_delta = suite_driver.take_last_delta();
 
     let clk_delta = clk.take_delta();
     Ok(RootTaskOutput {
@@ -298,7 +289,7 @@ fn run_dive_worker_task(
         candidates,
         separated_cuts: Vec::new(),
         fixings: Vec::new(),
-        ledger,
+        heur_delta,
         metrics_delta: delta,
         clock_delta: clk_delta,
         primals: None,
@@ -337,8 +328,8 @@ fn root_worker_rules(
     round_index: u32,
     has_incumbent: bool,
     has_lp: bool,
-    (ledger, dive_pol): (&heur::HeuristicLedger, &policy::DiveAndPumpPolicy),
-) -> Vec<heur::ledger::RuleFamily> {
+    heur_scheduler: &scheduler::HeurScheduler,
+) -> Vec<heur::RuleFamily> {
     if round_index.is_multiple_of(2) || !has_lp {
         let idx_adj = worker_id.index().saturating_sub(1);
         let constructive_slot = idx_adj.saturating_add(round_index as usize) % 3;
@@ -346,56 +337,56 @@ fn root_worker_rules(
             0 => {
                 if has_lp {
                     vec![
-                        heur::ledger::RuleFamily::Rounding,
-                        heur::ledger::RuleFamily::SetCover,
-                        heur::ledger::RuleFamily::LockFixing,
-                        heur::ledger::RuleFamily::Shift,
+                        heur::RuleFamily::Rounding,
+                        heur::RuleFamily::SetCover,
+                        heur::RuleFamily::LockFixing,
+                        heur::RuleFamily::Shift,
                     ]
                 } else {
                     vec![
-                        heur::ledger::RuleFamily::SetCover,
-                        heur::ledger::RuleFamily::LockFixing,
-                        heur::ledger::RuleFamily::Shift,
+                        heur::RuleFamily::SetCover,
+                        heur::RuleFamily::LockFixing,
+                        heur::RuleFamily::Shift,
                     ]
                 }
             }
             1 => {
                 if has_incumbent {
                     vec![
-                        heur::ledger::RuleFamily::CutoffJump,
-                        heur::ledger::RuleFamily::Rins,
-                        heur::ledger::RuleFamily::Dins,
+                        heur::RuleFamily::CutoffJump,
+                        heur::RuleFamily::Rins,
+                        heur::RuleFamily::Dins,
                     ]
                 } else {
-                    vec![heur::ledger::RuleFamily::FeasibilityJump]
+                    vec![heur::RuleFamily::FeasibilityJump]
                 }
             }
             _ => {
                 if has_incumbent {
                     vec![
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Fractional),
+                        heur::RuleFamily::FeasibilityPump,
+                        heur::RuleFamily::Dive(heur::DiveArm::Fractional),
                     ]
                 } else if has_lp {
                     vec![
-                        heur::ledger::RuleFamily::DepGraph,
-                        heur::ledger::RuleFamily::RapidClique,
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::Dive(heur::ledger::DiveArm::Coefficient),
+                        heur::RuleFamily::DepGraph,
+                        heur::RuleFamily::RapidClique,
+                        heur::RuleFamily::FeasibilityPump,
+                        heur::RuleFamily::Dive(heur::DiveArm::Coefficient),
                     ]
                 } else {
                     vec![
-                        heur::ledger::RuleFamily::DepGraph,
-                        heur::ledger::RuleFamily::RapidClique,
-                        heur::ledger::RuleFamily::FeasibilityPump,
-                        heur::ledger::RuleFamily::IntervalSweep,
+                        heur::RuleFamily::DepGraph,
+                        heur::RuleFamily::RapidClique,
+                        heur::RuleFamily::FeasibilityPump,
+                        heur::RuleFamily::IntervalSweep,
                     ]
                 }
             }
         };
     }
 
-    let ranked = heur::ledger::DiveBandit::rank_arms_from_ledger(ledger, dive_pol);
+    let ranked = heur_scheduler.rank_dive_arms(false);
     let arm_idx = (worker_id
         .index()
         .saturating_add(usize::try_from(round_index).unwrap_or(usize::MAX)))
@@ -403,8 +394,8 @@ fn root_worker_rules(
     let arm = ranked
         .get(arm_idx)
         .copied()
-        .unwrap_or(heur::ledger::DiveArm::Fractional);
-    vec![heur::ledger::RuleFamily::Dive(arm)]
+        .unwrap_or(heur::DiveArm::Fractional);
+    vec![heur::RuleFamily::Dive(arm)]
 }
 
 fn alternate_aux_lp_policy(

@@ -10,7 +10,7 @@ use crate::branch::{self, candidate, eval, learn, pseudocost, reduced_costs, sta
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::cuts::pool;
-use crate::heur::{self, ledger, polish, verify};
+use crate::heur::{self, polish, pool as heur_pool, scheduler, verify};
 use crate::kernel::{conflict, estimate, metrics};
 use crate::policy;
 use crate::search;
@@ -32,7 +32,6 @@ pub(crate) struct CoordinatorState {
     pub(crate) clauses_rev: u64,
     pub(crate) pseudocost_rev: u64,
     pub(crate) incumbent_rev: u64,
-    pub(crate) heur_ledger_rev: u64,
     pub(crate) global_fixings_rev: u64,
     pub(crate) pool_last_writer: Option<(clock::WorkerId, u64)>,
     pub(crate) clauses_last_writer: Option<(clock::WorkerId, u64)>,
@@ -84,7 +83,6 @@ impl CoordinatorState {
             clauses_rev: 1,
             pseudocost_rev: 1,
             incumbent_rev: inc_rev,
-            heur_ledger_rev: 1,
             global_fixings_rev: 0,
             pool_last_writer: None,
             clauses_last_writer: None,
@@ -218,9 +216,11 @@ pub(crate) fn push_incumbent_kernel_pool(
         Arc::new(cand),
         |existing, item| existing.values == item.values,
         |a, b| {
-            a.objective
-                .cmp(&b.objective)
-                .then_with(|| a.slot.cmp(&b.slot))
+            a.objective.cmp(&b.objective).then_with(|| {
+                a.rule
+                    .map(heur::RuleFamily::index)
+                    .cmp(&b.rule.map(heur::RuleFamily::index))
+            })
         },
     )
 }
@@ -242,13 +242,14 @@ pub(crate) struct CoordinatorInit {
 pub(crate) struct CommitSummary {
     pub(crate) incumbent_improved: bool,
     pub(crate) dual_bound_improved: bool,
+    pub(crate) heur_delta: scheduler::SchedulerDelta,
 }
 
 /// Shared mutable targets updated atomically inside [`commit_barrier_epoch`].
 pub(crate) struct CommitTargets<'a> {
     pub(crate) global_clock: &'a mut clock::GlobalClock,
     pub(crate) global_metrics: &'a mut metrics::Metrics,
-    pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a mut scheduler::HeurScheduler,
     #[cfg(feature = "vipr")]
     pub(crate) vipr_rec: Option<&'a mut cert::ViprRecorder>,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
@@ -291,7 +292,7 @@ pub(crate) fn commit_barrier_epoch(
     let mut learned_clauses_batch = Vec::new();
     let mut separated_cuts_batch = Vec::new();
     let mut ps_updated = false;
-    let mut ledger_updated = false;
+    let mut epoch_heur_delta = scheduler::SchedulerDelta::new();
     let mut rens_ran_in_epoch = false;
     let mut best_epoch_snap: Option<node_tasks::FractionalNodeSnapshot> = None;
     let mut max_cooldown_steps = 0_u32;
@@ -321,13 +322,21 @@ pub(crate) fn commit_barrier_epoch(
         coord.leaf_closure_proof = coord.leaf_closure_proof.combine(res.leaf_closure_proof);
         clk_deltas.push(res.clock_delta);
         targets.global_metrics.merge_delta(&res.epoch_delta.metrics);
-        let rens_calls = res.heur_ledger.slot(ledger::RuleFamily::Rens.slot()).calls;
-        if rens_calls > 0 {
+        let rens_ran = res.heur_delta.events.iter().any(|ev| {
+            matches!(
+                ev.lane,
+                scheduler::RuleLane::Rule {
+                    rule: Some(heur::RuleFamily::Rens),
+                    ..
+                }
+            )
+        });
+        if rens_ran {
             rens_ran_in_epoch = true;
         }
-        if res.heur_ledger.global().calls > 0 || res.heur_ledger.global().work_spent_sub_ticks > 0 {
-            targets.heur_ledger.merge_barrier_delta(&res.heur_ledger);
-            ledger_updated = true;
+        if !res.heur_delta.is_empty() {
+            targets.heur_scheduler.merge_delta(&res.heur_delta);
+            epoch_heur_delta.merge(&res.heur_delta);
         }
 
         if let Some(primals) = res.last_primals {
@@ -456,9 +465,6 @@ pub(crate) fn commit_barrier_epoch(
         let prev_rev = coord.pseudocost_rev;
         coord.pseudocost_rev = coord.pseudocost_rev.saturating_add(1);
         coord.pseudocost_last_writer = single_worker_id.map(|w| (w, prev_rev));
-    }
-    if ledger_updated {
-        coord.heur_ledger_rev = coord.heur_ledger_rev.saturating_add(1);
     }
 
     targets.global_clock.merge_deltas(clk_deltas);
@@ -607,6 +613,7 @@ pub(crate) fn commit_barrier_epoch(
     Ok(CommitSummary {
         incumbent_improved,
         dual_bound_improved,
+        heur_delta: epoch_heur_delta,
     })
 }
 
@@ -629,7 +636,7 @@ pub(crate) fn crush_incumbent_for_pool(
         values,
         objective,
         source: inc.point.source,
-        slot: inc.point.slot,
+        rule: inc.point.rule,
     })
 }
 
@@ -688,7 +695,8 @@ pub(crate) struct PolishCallContext<'a> {
     pub(crate) global_metrics: &'a mut metrics::Metrics,
     pub(crate) solutions_found: u32,
     pub(crate) global_clock: &'a mut clock::GlobalClock,
-    pub(crate) heur_ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a mut scheduler::HeurScheduler,
+    pub(crate) heur_delta: &'a mut scheduler::SchedulerDelta,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
@@ -698,7 +706,6 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     let ep = &call.mip_policy.search.epoch;
     let inc = call.current_incumbent.as_ref()?;
     if call.mip_policy.cert.mode == policy::CertifiedMode::Vipr
-        || call.mip_policy.heur.polish_submip_enabled.is_off()
         || ep.polish_mode == policy::PolishMode::Off
         || search::check_budget(call.mip_policy, call.global_clock, call.cancel)
             != clock::CheckOutcome::Continue
@@ -785,7 +792,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
             })
         };
 
-    let pool = ledger::CandidatePool::new(4);
+    let pool = heur_pool::CandidatePool::new(4);
     let mut frame = clk.push_bounded_frame_sub_ticks(base_budget, global_rem);
     let preq = polish::PolishRequest {
         pool: &pool,
@@ -812,15 +819,29 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
     call.global_metrics.record_heur_lp(spent);
 
     let mut current = call.current_incumbent;
-    let mut outcome = heur::SlotOutcome::NoSolution;
+    let mut outcome = scheduler::IncumbentOutcome::NoImprovement;
+    let mut record_polish = |rule: Option<heur::RuleFamily>,
+                             out_state: scheduler::IncumbentOutcome| {
+        call.heur_scheduler.record_rule_outcome(
+            heur::ExecutionStage::Polish,
+            rule,
+            out_state,
+            0.0,
+            spent,
+            0,
+        );
+        call.heur_delta.record_rule_outcome(
+            heur::ExecutionStage::Polish,
+            rule,
+            out_state,
+            0.0,
+            spent,
+            0,
+        );
+    };
     if let Ok(Some(cand)) = polish_res {
         let Ok(orig_rats) = call.ctx.problems.postsolve.uncrush_rational(&cand.values) else {
-            call.heur_ledger.record(heur::LedgerDelta::new(
-                cand.slot,
-                spent,
-                heur::SlotOutcome::NoSolution,
-                0,
-            ));
+            record_polish(cand.rule, scheduler::IncumbentOutcome::NoImprovement);
             return current;
         };
         let eval_req = candidate::EvalRequest {
@@ -843,7 +864,7 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                 call.ctx,
                 &inc_state.candidate,
                 heur::CandidateSource::Polish,
-                cand.slot,
+                cand.rule,
                 call.global_metrics.nodes_processed(),
                 call.global_clock.level_sub_ticks(),
                 search::Discovery::new(
@@ -865,17 +886,11 @@ pub(crate) fn maybe_run_polish(call: PolishCallContext<'_>) -> Option<search::In
                     cumulative_sub_ticks: call.global_clock.cumulative_sub_ticks(),
                 });
             search::adopt_incumbent(&mut current, new_inc);
-            outcome = heur::SlotOutcome::FoundSolution;
+            outcome = scheduler::IncumbentOutcome::FoundIncumbent;
         }
-        call.heur_ledger
-            .record(heur::LedgerDelta::new(cand.slot, spent, outcome, 0));
+        record_polish(cand.rule, outcome);
     } else {
-        call.heur_ledger.record(heur::LedgerDelta::new(
-            policy::HeuristicSlot::GLOBAL,
-            spent,
-            heur::SlotOutcome::NoSolution,
-            0,
-        ));
+        record_polish(None, scheduler::IncumbentOutcome::NoImprovement);
     }
 
     current
@@ -930,7 +945,7 @@ pub(crate) fn verify_carried_or_warm_incumbent(
                 ctx,
                 &inc_state.candidate,
                 heur::CandidateSource::PreLpTrivial,
-                policy::HeuristicSlot::GLOBAL,
+                None,
                 0,
                 0,
                 offers.discovery,
@@ -1037,7 +1052,7 @@ mod tests {
 
     use crate::branch::{reduced_costs, state, store};
     use crate::cuts::pool;
-    use crate::heur;
+    use crate::heur::{self, scheduler};
     use crate::lp_bridge::verify;
     use crate::{policy, search};
 
@@ -1096,7 +1111,7 @@ mod tests {
                     values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                     objective: number::Rational::from(12_i64),
                     source: heur::CandidateSource::Rounding,
-                    slot: policy::HeuristicSlot::GLOBAL,
+                    rule: None,
                 },
                 vec![number::Rational::from(12_i64)],
             )),
@@ -1116,7 +1131,7 @@ mod tests {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(0_i64)],
                 objective: number::Rational::from(9_i64),
                 source: heur::CandidateSource::Rins,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             vec![number::Rational::from(9_i64)],
         ));
@@ -1196,7 +1211,7 @@ mod tests {
                 values: vec![number::Rational::from(1_i64), number::Rational::from(1_i64)],
                 objective: number::Rational::from(105_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::GLOBAL,
+                rule: None,
             },
             vec![number::Rational::from(105_i64)],
         );
@@ -1251,7 +1266,7 @@ mod tests {
         });
         let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
         let mut metrics = crate::kernel::metrics::Metrics::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = scheduler::HeurScheduler::default();
         let mut obs = search::NullObserver;
 
         let make_worker = |wid: u16,
@@ -1263,14 +1278,16 @@ mod tests {
                 ep_delta.pseudocosts.sb_rounds.push(round);
             }
             ep_delta.pseudocosts.cooldown_steps = cooldown_steps;
-            let mut wl = heur::HeuristicLedger::new();
+            let mut wd = scheduler::SchedulerDelta::new();
             if rens_run {
-                wl.record(heur::LedgerDelta::new(
-                    super::ledger::RuleFamily::Rens.slot(),
+                wd.record_rule_outcome(
+                    heur::ExecutionStage::Tree,
+                    Some(heur::RuleFamily::Rens),
+                    scheduler::IncumbentOutcome::NoImprovement,
+                    0.0,
                     1_024,
-                    heur::SlotOutcome::NoSolution,
                     0,
-                ));
+                );
             }
             super::node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(wid),
@@ -1279,7 +1296,7 @@ mod tests {
                 paused_task: None,
                 candidates: Vec::new(),
                 separated_cuts: Vec::new(),
-                heur_ledger: wl,
+                heur_delta: wd,
                 tree_delta: super::estimate::TreeDelta::default(),
                 leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
                 last_primals: None,
@@ -1310,14 +1327,14 @@ mod tests {
             super::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
-                heur_ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,
                 observer: &mut obs,
             },
         )
         .expect("commit1");
-        assert_eq!(ledger.slot(super::ledger::RuleFamily::Rens.slot()).calls, 1);
+        assert_eq!(heur_scheduler.account(heur::RuleFamily::Rens).calls, 1);
         assert_eq!(
             coord.last_rens_frac_snapshot_rev,
             coord.last_frac_snapshot_rev
@@ -1344,7 +1361,7 @@ mod tests {
             super::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
-                heur_ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,
                 observer: &mut obs,
@@ -1368,7 +1385,7 @@ mod tests {
             super::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
-                heur_ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,
                 observer: &mut obs,
@@ -1405,7 +1422,7 @@ mod tests {
             super::CommitTargets {
                 global_clock: &mut gclk,
                 global_metrics: &mut metrics,
-                heur_ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
                 #[cfg(feature = "vipr")]
                 vipr_rec: None,
                 observer: &mut obs,
@@ -1494,7 +1511,7 @@ mod tests {
                         values: vec![number::Rational::from(1_i64)],
                         objective: number::Rational::from(10_i64),
                         source: heur::CandidateSource::Rounding,
-                        slot: policy::HeuristicSlot::GLOBAL,
+                        rule: None,
                     },
                     vec![number::Rational::from(10_i64)],
                 )),
@@ -1527,7 +1544,7 @@ mod tests {
 
             let mut gclk = clock::GlobalClock::new(mip.execution.family_weights());
             let mut metrics = crate::kernel::metrics::Metrics::new();
-            let mut ledger = heur::HeuristicLedger::new();
+            let mut heur_scheduler = scheduler::HeurScheduler::default();
             let mut obs = search::NullObserver;
             let worker = node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(0),
@@ -1537,7 +1554,7 @@ mod tests {
                 paused_task: None,
                 candidates: Vec::new(),
                 separated_cuts: Vec::new(),
-                heur_ledger: heur::HeuristicLedger::new(),
+                heur_delta: scheduler::SchedulerDelta::new(),
                 tree_delta: estimate::TreeDelta::default(),
                 last_primals: None,
                 frac_snapshot: None,
@@ -1554,7 +1571,7 @@ mod tests {
                 super::CommitTargets {
                     global_clock: &mut gclk,
                     global_metrics: &mut metrics,
-                    heur_ledger: &mut ledger,
+                    heur_scheduler: &mut heur_scheduler,
                     #[cfg(feature = "vipr")]
                     vipr_rec: None,
                     observer: &mut obs,

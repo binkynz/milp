@@ -11,7 +11,7 @@ use crate::branch::{pseudocost, state, worker};
 #[cfg(feature = "vipr")]
 use crate::cert;
 use crate::cuts::pool;
-use crate::heur;
+use crate::heur::{scheduler, verify};
 use crate::kernel::regime;
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
@@ -25,7 +25,7 @@ pub(crate) struct EpochViewInput<'a> {
     pub(crate) ctx: &'a Arc<state::LevelContext>,
     pub(crate) mip_policy: &'a policy::MipPolicy,
     pub(crate) metrics: &'a crate::kernel::metrics::Metrics,
-    pub(crate) heur_ledger: &'a heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a scheduler::HeurScheduler,
     pub(crate) search_regime: regime::SearchRegime,
     pub(crate) global_clock: &'a clock::GlobalClock,
     #[cfg(feature = "vipr")]
@@ -39,7 +39,7 @@ pub(crate) struct RootSeed {
     pub(crate) lowered: Arc<direct::LoweredModel>,
     pub(crate) root_basis: Option<basis::BasisState>,
     pub(crate) worker0_lp: Option<(Box<session::LpSession>, Vec<pool::WorkerCutRecord>)>,
-    pub(crate) completion: heur::ledger::CompletionAccount,
+    pub(crate) completion: verify::CompletionAccount,
     pub(crate) zero_root_flags: bool,
 }
 
@@ -110,12 +110,12 @@ impl BarrierRunner {
 
     /// Hands the root heuristics' completion account (measured cost and parked attempt) to
     /// Worker 0, the slot that inherits the root LP.
-    pub(crate) fn with_root_completion(self, account: heur::ledger::CompletionAccount) -> Self {
+    pub(crate) fn with_root_completion(self, account: verify::CompletionAccount) -> Self {
         self.install_root_completion(account);
         self
     }
 
-    fn install_root_completion(&self, account: heur::ledger::CompletionAccount) {
+    fn install_root_completion(&self, account: verify::CompletionAccount) {
         if let Some(slot_arc) = self.slots.first() {
             let mut slot = slot_arc
                 .lock()
@@ -211,13 +211,13 @@ impl BarrierRunner {
         self.slots.len().max(1)
     }
 
-    /// Notifies every worker heuristic ledger that the global dual bound improved strictly.
-    pub(crate) fn notify_dual_bound_improved(&self) {
+    /// Notifies every worker heuristic scheduler that the global dual bound improved strictly.
+    pub(crate) fn notify_dual_bound_improved(&self, submip: &policy::SubMipPolicy) {
         for slot_arc in &self.slots {
             let mut slot = slot_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.heur_suite.notify_dual_bound_improved();
+            slot.heur_suite.scheduler.notify_dual_bound_improved(submip);
         }
     }
 
@@ -389,8 +389,7 @@ impl BarrierRunner {
             incumbent_rev: input.coord.incumbent_rev,
             incumbent_rank: None,
             held_limits: Arc::new(input.coord.held_limits.clone()),
-            heur_ledger: Arc::new(*input.heur_ledger),
-            heur_ledger_rev: input.coord.heur_ledger_rev,
+            heur_scheduler: Arc::new(input.heur_scheduler.clone()),
             search_regime: input.search_regime,
             topology,
             num_workers: self.num_workers(),
@@ -645,7 +644,7 @@ mod tests {
 
     #[test]
     fn root_completion_account_goes_to_worker_zero_only_across_worker_counts() {
-        use crate::heur::{ledger, suite};
+        use crate::heur::{suite, verify};
         use crate::kernel::metrics;
 
         let mut mb = builder::Builder::new();
@@ -674,8 +673,8 @@ mod tests {
             let lowered = Arc::new(direct::lower_kernel_model(km).unwrap());
             let seed = suite::sibling_completion_cap_for_policy(km, &none, &mip.lp_bridge, None);
             let measured = seed.saturating_mul(7);
-            let mut account = ledger::CompletionAccount::default();
-            account.record(0, measured, ledger::AttemptEnd::Settled);
+            let mut account = verify::CompletionAccount::default();
+            account.record(0, measured, verify::AttemptEnd::Settled);
             let runner = barrier::BarrierRunner::new_with_lowered(
                 exec::Execution::Dedicated(exec::WorkerCount::new(workers).unwrap()),
                 exec::SolveId::new(1),

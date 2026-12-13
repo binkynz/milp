@@ -1036,13 +1036,10 @@ fn apply_effort(mip: &mut mip_policy::MipPolicy, effort: Effort) {
             mip.cuts.root_rounds = mip_policy::BoundCount::const_new(24);
             mip.cuts.node_rounds = mip_policy::BoundCount::const_new(2);
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::On;
             mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
         }
         Effort::SearchOnly => {
             mip.heur.enabled = mip_policy::Switch::Off;
-            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
         }
@@ -1051,8 +1048,6 @@ fn apply_effort(mip: &mut mip_policy::MipPolicy, effort: Effort) {
             mip.symmetry.enabled = mip_policy::Switch::Off;
             mip.cuts.enabled = mip_policy::Switch::Off;
             mip.heur.enabled = mip_policy::Switch::Off;
-            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.par_root.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
@@ -1098,14 +1093,11 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
     match heuristics {
         Heuristics::Off => {
             mip.heur.enabled = mip_policy::Switch::Off;
-            mip.heur.pre_lp_enabled = mip_policy::Switch::Off;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
             mip.search.before_lp_gate.enabled = mip_policy::Switch::Off;
             mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
         }
         Heuristics::Light => {
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::Off;
             mip.heur.dive_and_pump.dive_max_depth = Some(mip_policy::PositiveCount::const_new(2));
             mip.search.epoch.polish_mode = mip_policy::PolishMode::Off;
         }
@@ -1114,7 +1106,6 @@ fn apply_heuristics(mip: &mut mip_policy::MipPolicy, heuristics: Heuristics) {
         }
         Heuristics::Aggressive => {
             mip.heur.enabled = mip_policy::Switch::On;
-            mip.heur.polish_submip_enabled = mip_policy::Switch::On;
             mip.search.epoch.polish_mode = mip_policy::PolishMode::On;
         }
     }

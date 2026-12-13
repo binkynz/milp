@@ -4,7 +4,7 @@
 //! kernel state ([`kernel`]), dual simplex relaxation bridging ([`lp_bridge`]),
 //! presolve reduction ([`presolve`]), symmetry breaking ([`symmetry`]),
 //! cutting-plane separation ([`cuts`]), variable branching and node selection
-//! ([`branch`]), primal heuristics and 49-slot ROI ledger ([`heur`]), global
+//! ([`branch`]), primal heuristics and unified ROI scheduler ([`heur`]), global
 //! branch-and-bound orchestration ([`search`]), and proof certification
 //! ([`cert`]) over [`milp_core`] and [`milp_simplex`].
 //!
@@ -19,10 +19,10 @@
 //! assert!(mip_policy.validate().is_ok());
 //!
 //! let branch_ctx = branch::BranchContext::new(mip_policy.branch);
-//! let heur_ctx = heur::HeurContext::new(mip_policy.heur);
+//! let heur_sched = heur::scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
 //! let search_ctx = search::SearchContext::new(mip_policy.search);
 //! assert_eq!(branch_ctx.policy, mip_policy.branch);
-//! assert_eq!(heur_ctx.policy, mip_policy.heur);
+//! assert_eq!(heur_sched.global_consecutive_misses(), 0);
 //! assert_eq!(search_ctx.policy, mip_policy.search);
 //! ```
 //!

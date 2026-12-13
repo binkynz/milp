@@ -7,8 +7,8 @@ use milp_exact::number;
 
 use crate::branch::{reduced_costs, state};
 use crate::cuts::pool;
-use crate::heur::{self, suite};
-use crate::kernel::metrics;
+use crate::heur::{self, scheduler, suite};
+use crate::kernel::{metrics, regime};
 use crate::lp_bridge::{basis, completion, session, verify};
 use crate::policy;
 use crate::search;
@@ -33,7 +33,8 @@ pub(crate) struct ParRootTargets<'a> {
     pub(crate) global_clock: &'a mut clock::GlobalClock,
     pub(crate) det_clock: &'a mut clock::DetClock,
     pub(crate) delta: &'a mut metrics::MetricsDelta,
-    pub(crate) ledger: &'a mut heur::HeuristicLedger,
+    pub(crate) heur_scheduler: &'a mut scheduler::HeurScheduler,
+    pub(crate) heur_delta: &'a mut scheduler::SchedulerDelta,
     pub(crate) observer: &'a mut dyn search::SearchObserver,
 }
 
@@ -87,7 +88,8 @@ pub(crate) fn run_par_root(
     let global_clock = targets.global_clock;
     let det_clock = targets.det_clock;
     let delta = targets.delta;
-    let ledger = targets.ledger;
+    let heur_scheduler = targets.heur_scheduler;
+    let heur_delta = targets.heur_delta;
     let observer = targets.observer;
 
     let par_pol = &mip_policy.search.par_root;
@@ -367,7 +369,14 @@ pub(crate) fn run_par_root(
                         best_incumbent,
                         req_in.exact_held,
                         cancel,
-                        (det_clock, global_clock, delta, ledger, &mut *observer),
+                        (
+                            det_clock,
+                            global_clock,
+                            delta,
+                            heur_scheduler,
+                            heur_delta,
+                            &mut *observer,
+                        ),
                     )?;
 
                     if let clock::CheckOutcome::Stop(reason) =
@@ -631,7 +640,7 @@ pub(crate) fn run_par_root(
             worker_stage_budget_sub_ticks: base_worker_budget,
             global_rem_sub_ticks,
             root_lp_sub_ticks: root_lp_spent,
-            heur_ledger: Box::new(*ledger),
+            heur_scheduler: Box::new(heur_scheduler.clone()),
         });
 
         let solve_id = exec::SolveId::new(u64::from(round_idx) + 1);
@@ -682,12 +691,10 @@ pub(crate) fn run_par_root(
             // Never poison tree LNS cooldowns with misses from unsettled par_root steering rounds.
             let unsettled_dive_lns_miss = !primary_already_settled
                 && wout.role == search::RootTaskRole::DiveWorker
-                && heur::ledger::RULE_DESCRIPTORS.iter().any(|desc| {
-                    desc.lns_class == heur::LnsClass::Lns
-                        && wout.ledger.slot(desc.slot).consecutive_misses > 0
-                });
+                && wout.heur_delta.has_lns_miss();
             if !unsettled_dive_lns_miss {
-                ledger.merge_barrier_delta(&wout.ledger);
+                heur_scheduler.merge_delta(&wout.heur_delta);
+                heur_delta.merge(&wout.heur_delta);
             }
 
             for cand in wout.candidates {
@@ -1087,11 +1094,12 @@ fn run_single_thread_steering_heuristics(
         &mut clock::DetClock,
         &mut clock::GlobalClock,
         &mut metrics::MetricsDelta,
-        &mut heur::HeuristicLedger,
+        &mut scheduler::HeurScheduler,
+        &mut scheduler::SchedulerDelta,
         &mut dyn search::SearchObserver,
     ),
 ) -> Result<Option<search::IncumbentRecord>, search::SearchError> {
-    let (det_clock, global_clock, delta, ledger, observer) = targets;
+    let (det_clock, global_clock, delta, heur_scheduler, heur_delta, observer) = targets;
     if mip_policy.heur.enabled.is_off() || best_incumbent.is_some() {
         return Ok(best_incumbent);
     }
@@ -1121,24 +1129,22 @@ fn run_single_thread_steering_heuristics(
                 .max(sweep_call)
         }
     };
-    let passes: [(u64, &[heur::ledger::RuleFamily]); 3] = [
+    let passes: [(u64, &[heur::RuleFamily]); 3] = [
         (
             scale_role(roles.jump),
-            &[heur::ledger::RuleFamily::FeasibilityJump][..],
+            &[heur::RuleFamily::FeasibilityJump][..],
         ),
         (
             scale_role(roles.constructive),
             &[
-                heur::ledger::RuleFamily::Shift,
-                heur::ledger::RuleFamily::SetCover,
-                heur::ledger::RuleFamily::LockFixing,
+                heur::RuleFamily::Shift,
+                heur::RuleFamily::SetCover,
+                heur::RuleFamily::LockFixing,
             ][..],
         ),
         (
             scale_role(roles.dive_secondary),
-            &[heur::ledger::RuleFamily::Dive(
-                heur::ledger::DiveArm::Linesearch,
-            )][..],
+            &[heur::RuleFamily::Dive(heur::DiveArm::Linesearch)][..],
         ),
     ];
 
@@ -1153,7 +1159,7 @@ fn run_single_thread_steering_heuristics(
         }
         let setup_rules = rules
             .iter()
-            .filter(|rule| **rule != heur::ledger::RuleFamily::FeasibilityJump)
+            .filter(|rule| **rule != heur::RuleFamily::FeasibilityJump)
             .count();
         let base_cap = search_cap.saturating_add(
             setup_sub.saturating_mul(u64::try_from(setup_rules).unwrap_or(u64::MAX)),
@@ -1169,8 +1175,7 @@ fn run_single_thread_steering_heuristics(
             model: km,
             relaxation: relaxed.as_ref(),
             structure: Some(st),
-            gap: heur::GapStatus::NoIncumbent,
-            dual_stagnated: heur::DualStagnationState::Nominal,
+            regime: regime::SearchRegime::default(),
             tree_nodes_explored: 0,
             metrics: &m_snap,
             stage_budget_sub_ticks: Some(base_cap),
@@ -1180,6 +1185,9 @@ fn run_single_thread_steering_heuristics(
         };
         let cands = suite_driver.run_stage(req, h_frame.clock_mut())?;
         let _ = h_frame.finish();
+        let stage_delta = suite_driver.take_last_delta();
+        heur_scheduler.merge_delta(&stage_delta);
+        heur_delta.merge(&stage_delta);
         let spent_h = det_clock.spent_sub_ticks().saturating_sub(t_h);
         let sw = suite_driver.last_stage_work();
         delta.add_phase_sub_ticks(metrics::Phase::RootHeuristics, spent_h);
@@ -1232,7 +1240,6 @@ fn run_single_thread_steering_heuristics(
             break;
         }
     }
-    ledger.merge_barrier_delta(&suite_driver.ledger);
 
     Ok(best_incumbent)
 }
@@ -1299,7 +1306,7 @@ mod tests {
 
     use crate::branch::{reduced_costs, state};
     use crate::cuts::pool;
-    use crate::heur;
+    use crate::heur::scheduler;
     use crate::kernel::metrics;
     use crate::lp_bridge::{direct, session};
     use crate::policy;
@@ -1339,7 +1346,8 @@ mod tests {
         let mut det_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut delta = metrics::MetricsDelta::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
 
         let out = super::run_par_root(
@@ -1359,7 +1367,8 @@ mod tests {
                 global_clock: &mut global_clock,
                 det_clock: &mut det_clock,
                 delta: &mut delta,
-                ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut search::NullObserver,
             },
         )
@@ -1414,7 +1423,8 @@ mod tests {
         let mut det_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut delta = metrics::MetricsDelta::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = scheduler::SchedulerDelta::new();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(4).expect("4"));
 
         let out = super::run_par_root(
@@ -1434,7 +1444,8 @@ mod tests {
                 global_clock: &mut global_clock,
                 det_clock: &mut det_clock,
                 delta: &mut delta,
-                ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut search::NullObserver,
             },
         )
@@ -1530,7 +1541,8 @@ mod tests {
         let mut det_clock =
             clock::DetClock::new(clock::WorkerId::MAIN, mip_policy.execution.family_weights());
         let mut delta = metrics::MetricsDelta::new();
-        let mut ledger = heur::HeuristicLedger::new();
+        let mut heur_scheduler = scheduler::HeurScheduler::from_heur_policy(&mip_policy.heur);
+        let mut heur_delta = scheduler::SchedulerDelta::new();
         let mut rec = Recorder::default();
         let execution = exec::Execution::Dedicated(exec::WorkerCount::new(2).expect("2"));
 
@@ -1551,7 +1563,8 @@ mod tests {
                 global_clock: &mut global_clock,
                 det_clock: &mut det_clock,
                 delta: &mut delta,
-                ledger: &mut ledger,
+                heur_scheduler: &mut heur_scheduler,
+                heur_delta: &mut heur_delta,
                 observer: &mut rec,
             },
         )

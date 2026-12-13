@@ -66,8 +66,8 @@ pub struct SubMipSpec {
     pub cutoff_objective_upper: Option<number::Rational>,
     /// Heuristic source tag applied to verified candidates.
     pub source: heur::CandidateSource,
-    /// Ledger slot credited with sub-MIP work and outcomes.
-    pub slot: policy::HeuristicSlot,
+    /// Heuristic rule identity credited with sub-MIP work and outcomes.
+    pub rule: Option<heur::RuleFamily>,
     /// Zero-based active lexicographic objective level slot (`0` for primary objective).
     pub active_slot: usize,
     /// Early-stopping behavior once an accepted candidate is discovered.
@@ -92,7 +92,7 @@ pub(crate) struct SubMipOutcome {
     pub(crate) lp_solves: u64,
     /// True when pre-LP reduction, presolve, or root-node LP/probing proves the sub-MIP infeasible.
     pub(crate) presolve_infeasible: bool,
-    /// How far the call got, measured for the ledger's entry-cost estimate.
+    /// How far the call got, measured for the scheduler's entry-cost estimate.
     pub(crate) reach: SubMipReach,
 }
 
@@ -2138,7 +2138,7 @@ fn map_proj_to_orig_and_verify(
         && spec.override_objective.is_none()
         && verify::has_continuous_columns(orig_km)
     {
-        let target = verify::CompletionTarget::new(spec.source, spec.slot, false, spec.active_slot);
+        let target = verify::CompletionTarget::new(spec.source, spec.rule, false, spec.active_slot);
         if let Some(cand) = verify::verify_rational_candidate_at(
             orig_km,
             None,
@@ -2159,7 +2159,7 @@ fn map_proj_to_orig_and_verify(
         orig_km,
         &orig_vals,
         lp_policy,
-        verify::CompletionTarget::new(spec.source, spec.slot, false, spec.active_slot),
+        verify::CompletionTarget::new(spec.source, spec.rule, false, spec.active_slot),
         cancel,
         frame.clock_mut(),
     )?;
@@ -3011,7 +3011,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(number::Rational::from(5_i64)),
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3193,7 +3193,7 @@ mod tests {
                 override_objective: None,
                 cutoff_objective_upper: None,
                 source: heur::CandidateSource::Rens,
-                slot: heur::ledger::RuleFamily::Rens.slot(),
+                rule: Some(heur::RuleFamily::Rens),
                 active_slot: 0,
                 stop_mode: super::SubMipStopMode::ContinueImproving,
             };
@@ -3318,7 +3318,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rens,
-            slot: heur::ledger::RuleFamily::Rens.slot(),
+            rule: Some(heur::RuleFamily::Rens),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3373,7 +3373,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3496,7 +3496,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3597,7 +3597,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rens,
-            slot: heur::ledger::RuleFamily::Rens.slot(),
+            rule: Some(heur::RuleFamily::Rens),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3691,7 +3691,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rens,
-            slot: heur::ledger::RuleFamily::Rens.slot(),
+            rule: Some(heur::RuleFamily::Rens),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3793,7 +3793,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(cutoff_val.clone()),
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3873,7 +3873,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(number::Rational::from(8_i64)),
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3930,7 +3930,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(number::Rational::from(5_i64)),
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -3958,7 +3958,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(number::Rational::from(5_i64)),
             source: heur::CandidateSource::Rins,
-            slot: heur::ledger::RuleFamily::Rins.slot(),
+            rule: Some(heur::RuleFamily::Rins),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -4168,7 +4168,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rens,
-            slot: heur::ledger::RuleFamily::Rens.slot(),
+            rule: Some(heur::RuleFamily::Rens),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };
@@ -4222,7 +4222,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: Some(number::Rational::from(5_i64)),
             source: heur::CandidateSource::LocalBranching,
-            slot: heur::ledger::RuleFamily::Proximity.slot(),
+            rule: Some(heur::RuleFamily::Proximity),
             active_slot: 1,
             stop_mode: super::SubMipStopMode::StopOnFirst,
         };
@@ -4317,7 +4317,7 @@ mod tests {
             override_objective: None,
             cutoff_objective_upper: None,
             source: heur::CandidateSource::Rens,
-            slot: heur::ledger::RuleFamily::Rens.slot(),
+            rule: Some(heur::RuleFamily::Rens),
             active_slot: 0,
             stop_mode: super::SubMipStopMode::ContinueImproving,
         };

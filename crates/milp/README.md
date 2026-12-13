@@ -53,8 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `Cardinality` constraints preserved through six-phase presolve, decomposition, postsolve, and replay.
 - **Symmetry & nine cut families:** Tolerance-free bipartite automorphism breaking (orbitopal,
   static lex, orbital) plus knapsack, c-MIR, clique, zero-half, flow, strong CG, Gomory, implied, and CGLP cuts.
-- **Parallel search & heuristics:** Fixed-point work-clocked barrier epochs, 49-slot ROI-budgeted
-  heuristics (Feasibility Pump 2.0, diving bandit, set cover, shift/jump, LNS sub-MIPs), conflict learning, and `LazyCallback`.
+- **Parallel search & heuristics:** Fixed-point work-clocked barrier epochs, unified ROI-budgeted
+  heuristics (Feasibility Pump 2.0, diving, set cover, shift/jump, LNS sub-MIPs), conflict learning, and `LazyCallback`.
 - **Lexicographic holds & tie-breaking:** Multi-level `Exact`, `Relative`, and `Absolute` holds
   with `UnsettledPolicy` guards, optimal-face collapse, and exact tie resolution.
 - **End-to-end verification:** Independent rational checking (`milp::check`), single/parallel VIPR 1.0

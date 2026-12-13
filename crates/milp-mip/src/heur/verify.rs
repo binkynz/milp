@@ -397,14 +397,14 @@ pub fn verify_rational_candidate(
     problem_ref: Option<&problem::Problem>,
     values: Vec<number::Rational>,
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     verify_rational_candidate_at(
         km,
         problem_ref,
         values,
-        CompletionTarget::new(source, slot, false, 0),
+        CompletionTarget::new(source, rule, false, 0),
         clock,
     )
 }
@@ -462,7 +462,7 @@ pub(crate) fn verify_rational_candidate_at(
         values,
         objective,
         source: target.source,
-        slot: target.slot,
+        rule: target.rule,
     }))
 }
 
@@ -471,10 +471,10 @@ pub fn verify_integer_values(
     km: &model::Model,
     vals: &[i64],
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
-    verify_integer_values_at(km, vals, 0, source, slot, clock)
+    verify_integer_values_at(km, vals, 0, source, rule, clock)
 }
 
 pub(crate) fn verify_integer_values_at(
@@ -482,7 +482,7 @@ pub(crate) fn verify_integer_values_at(
     vals: &[i64],
     active_slot: usize,
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
     if vals.len() != km.num_cols() || has_continuous_columns(km) {
@@ -496,7 +496,7 @@ pub(crate) fn verify_integer_values_at(
         km,
         None,
         rationals,
-        CompletionTarget::new(source, slot, false, active_slot),
+        CompletionTarget::new(source, rule, false, active_slot),
         clock,
     )
 }
@@ -816,7 +816,7 @@ fn completion_budgets(
 pub(crate) struct PendingSkeleton {
     pub(crate) values: Vec<i64>,
     pub(crate) source: heur::CandidateSource,
-    pub(crate) slot: policy::HeuristicSlot,
+    pub(crate) rule: Option<heur::RuleFamily>,
     pub(crate) active_slot: usize,
 }
 
@@ -832,7 +832,7 @@ pub(crate) enum RuleOutcome {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CompletionTarget {
     pub(crate) source: heur::CandidateSource,
-    pub(crate) slot: policy::HeuristicSlot,
+    pub(crate) rule: Option<heur::RuleFamily>,
     pub(crate) defer_completion: bool,
     pub(crate) active_slot: usize,
     pub(crate) work_cap_override_sub_ticks: Option<u64>,
@@ -842,13 +842,13 @@ impl CompletionTarget {
     #[must_use]
     pub(crate) const fn new(
         source: heur::CandidateSource,
-        slot: policy::HeuristicSlot,
+        rule: Option<heur::RuleFamily>,
         defer_completion: bool,
         active_slot: usize,
     ) -> Self {
         Self {
             source,
-            slot,
+            rule,
             defer_completion,
             active_slot,
             work_cap_override_sub_ticks: None,
@@ -1104,7 +1104,7 @@ pub(crate) fn complete_or_defer_i64(
                 vals,
                 target.active_slot,
                 target.source,
-                target.slot,
+                target.rule,
                 clock,
             )? {
                 Some(cand) => RuleOutcome::Candidate(cand),
@@ -1116,7 +1116,7 @@ pub(crate) fn complete_or_defer_i64(
         return Ok(RuleOutcome::PendingSkeletons(vec![PendingSkeleton {
             values: vals.to_vec(),
             source: target.source,
-            slot: target.slot,
+            rule: target.rule,
             active_slot: target.active_slot,
         }]));
     }
@@ -1183,7 +1183,7 @@ pub(crate) fn complete_pending_skeleton(
 ) -> Result<SkeletonCompletion, heur::HeurError> {
     let settled = |candidate| SkeletonCompletion {
         candidate,
-        end: heur::ledger::AttemptEnd::Settled,
+        end: AttemptEnd::Settled,
         resume_basis: None,
     };
     if skeleton.values.len() != km.num_cols() {
@@ -1195,7 +1195,7 @@ pub(crate) fn complete_pending_skeleton(
             &skeleton.values,
             skeleton.active_slot,
             skeleton.source,
-            skeleton.slot,
+            skeleton.rule,
             clock,
         )
         .map(settled);
@@ -1287,16 +1287,16 @@ pub(crate) fn complete_pending_skeleton(
             km,
             None,
             values,
-            CompletionTarget::new(skeleton.source, skeleton.slot, false, skeleton.active_slot),
+            CompletionTarget::new(skeleton.source, skeleton.rule, false, skeleton.active_slot),
             clock,
         )?,
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => None,
     };
 
     let end = if expired && candidate.is_none() {
-        heur::ledger::AttemptEnd::Expired
+        AttemptEnd::Expired
     } else {
-        heur::ledger::AttemptEnd::Settled
+        AttemptEnd::Settled
     };
 
     Ok(SkeletonCompletion {
@@ -1306,10 +1306,92 @@ pub(crate) fn complete_pending_skeleton(
     })
 }
 
+/// How a budgeted completion attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptEnd {
+    /// Answered (point, infeasible, or a failure more work would not fix).
+    Settled,
+    /// Stopped on its work budget.
+    Expired,
+}
+
+/// A completion attempt stopped on its budget, resumable from the basis it reached.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingCompletion {
+    pub(crate) skeleton: PendingSkeleton,
+    pub(crate) basis: CompletionBasis,
+    /// Work already spent on this skeleton.
+    pub(crate) invested_sub_ticks: u64,
+}
+
+/// Completion work account: an attempt is granted the largest of the caller's seed (one measured
+/// LP solve), the remaining measured completion cost, and what the skeleton has already invested.
+///
+/// An expired attempt parks its basis, so a resumed skeleton keeps its investment; granting at
+/// least that investment doubles the total per attempt, bounding the attempts on an unmeasured
+/// completion by `log2(cost / seed)`. Callers add each attempt's priced fixed overhead (scans,
+/// hold, basis load, restore) on top, so restarts never eat the grant.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompletionAccount {
+    expected_sub_ticks: u64,
+    pending: Option<PendingCompletion>,
+}
+
+impl CompletionAccount {
+    /// Work to grant an attempt on a skeleton that already invested `invested_sub_ticks`.
+    pub(crate) fn grant_sub_ticks(&self, seed_sub_ticks: u64, invested_sub_ticks: u64) -> u64 {
+        self.expected_sub_ticks
+            .saturating_sub(invested_sub_ticks)
+            .max(seed_sub_ticks)
+            .max(invested_sub_ticks)
+            .max(1)
+    }
+
+    /// Records an attempt on a skeleton that had invested `invested_sub_ticks` before spending
+    /// `spent_sub_ticks`; a settled attempt's total is a measured completion cost.
+    pub(crate) fn record(
+        &mut self,
+        invested_sub_ticks: u64,
+        spent_sub_ticks: u64,
+        end: AttemptEnd,
+    ) {
+        if end == AttemptEnd::Settled {
+            let total = invested_sub_ticks.saturating_add(spent_sub_ticks);
+            self.expected_sub_ticks = self.expected_sub_ticks.max(total);
+        }
+    }
+
+    /// Parks an expired attempt so the next attempt resumes it.
+    pub(crate) fn park(&mut self, pending: PendingCompletion) {
+        self.pending = Some(pending);
+    }
+
+    /// Takes the parked attempt, if any.
+    pub(crate) fn take_pending(&mut self) -> Option<PendingCompletion> {
+        self.pending.take()
+    }
+
+    /// The parked attempt when it can resume here: a reduced-LP basis resumes anywhere, a
+    /// working-LP basis only with a live LP.
+    pub(crate) fn resumable(&self, has_live_lp: bool) -> Option<&PendingCompletion> {
+        self.pending
+            .as_ref()
+            .filter(|p| has_live_lp || matches!(p.basis, CompletionBasis::Cold(_)))
+    }
+
+    /// Adopts `other`'s measurement and, when this account has none parked, its parked attempt.
+    pub(crate) fn adopt(&mut self, other: Self) {
+        self.expected_sub_ticks = self.expected_sub_ticks.max(other.expected_sub_ticks);
+        if self.pending.is_none() {
+            self.pending = other.pending;
+        }
+    }
+}
+
 /// Result of one [`complete_pending_skeleton`] attempt.
 pub(crate) struct SkeletonCompletion {
     pub(crate) candidate: Option<heur::PrimalCandidate>,
-    pub(crate) end: heur::ledger::AttemptEnd,
+    pub(crate) end: AttemptEnd,
     /// Basis an expired re-solve reached.
     pub(crate) resume_basis: Option<CompletionBasis>,
 }
@@ -1331,7 +1413,7 @@ pub fn complete_and_verify_i64(
     vals: &[i64],
     lp_policy: &policy::LpBridgePolicy,
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -1339,7 +1421,7 @@ pub fn complete_and_verify_i64(
         km,
         vals,
         lp_policy,
-        CompletionTarget::new(source, slot, false, 0),
+        CompletionTarget::new(source, rule, false, 0),
         cancel,
         clock,
     )
@@ -1367,7 +1449,7 @@ pub(crate) fn complete_and_verify_target(
             vals,
             target.active_slot,
             target.source,
-            target.slot,
+            target.rule,
             clock,
         );
     }
@@ -1403,7 +1485,7 @@ pub(crate) fn complete_and_verify_target(
             km,
             None,
             values,
-            CompletionTarget::new(target.source, target.slot, false, target.active_slot),
+            CompletionTarget::new(target.source, target.rule, false, target.active_slot),
             clock,
         ),
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
@@ -1418,7 +1500,7 @@ pub fn complete_fixed_integers(
     fixed: &[(problem::column::Id, i64)],
     lp_policy: &policy::LpBridgePolicy,
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     cancel: Option<&clock::CancelToken>,
     clock: &mut clock::DetClock,
 ) -> Result<Option<heur::PrimalCandidate>, heur::HeurError> {
@@ -1430,7 +1512,7 @@ pub fn complete_fixed_integers(
             }
         }
 
-        return verify_integer_values(km, &dense, source, slot, clock);
+        return verify_integer_values(km, &dense, source, rule, clock);
     }
 
     clock.record(
@@ -1450,7 +1532,7 @@ pub fn complete_fixed_integers(
 
     match status {
         completion::CompletionStatus::OptimalExact { values } => {
-            verify_rational_candidate(km, None, values, source, slot, clock)
+            verify_rational_candidate(km, None, values, source, rule, clock)
         }
         completion::CompletionStatus::Infeasible | completion::CompletionStatus::Undecided => {
             Ok(None)
@@ -1566,7 +1648,7 @@ mod tests {
                 Some(&prob),
                 bad_card,
                 heur::CandidateSource::Rounding,
-                policy::HeuristicSlot::const_clamped(1),
+                Some(heur::RuleFamily::Rounding),
                 &mut clk,
             )
             .expect("verify ok")
@@ -1584,7 +1666,7 @@ mod tests {
                 Some(&prob),
                 bad_ind,
                 heur::CandidateSource::Rounding,
-                policy::HeuristicSlot::const_clamped(1),
+                Some(heur::RuleFamily::Rounding),
                 &mut clk,
             )
             .expect("verify ok")
@@ -1596,7 +1678,7 @@ mod tests {
             &[0, 1, 0],
             &lp_pol,
             heur::CandidateSource::Rounding,
-            policy::HeuristicSlot::const_clamped(1),
+            Some(heur::RuleFamily::Rounding),
             None,
             &mut clk,
         )
@@ -1653,7 +1735,7 @@ mod tests {
             &[0, 0, 0],
             &lp_pol,
             heur::CandidateSource::Rounding,
-            policy::HeuristicSlot::const_clamped(1),
+            Some(heur::RuleFamily::Rounding),
             None,
             &mut clk_infeas,
         )
@@ -1674,7 +1756,7 @@ mod tests {
             &[1, 0, 0],
             &lp_pol,
             heur::CandidateSource::Rounding,
-            policy::HeuristicSlot::const_clamped(1),
+            Some(heur::RuleFamily::Rounding),
             None,
             &mut clk_feas,
         )
@@ -1696,7 +1778,7 @@ mod tests {
             &[(x0, 1), (x1, 0)],
             &lp_pol,
             heur::CandidateSource::Rounding,
-            policy::HeuristicSlot::const_clamped(1),
+            Some(heur::RuleFamily::Rounding),
             None,
             &mut clk_feas,
         )
@@ -1747,13 +1829,13 @@ mod tests {
             super::PendingSkeleton {
                 values: vec![1, 0, 0],
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
                 active_slot: 1,
             },
             super::PendingSkeleton {
                 values: vec![0, 1, 0],
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
                 active_slot: 1,
             },
         ];
@@ -1799,5 +1881,58 @@ mod tests {
             super::rational_to_f64(&number::Rational::from_big(overflow)),
             None
         );
+    }
+
+    #[test]
+    fn completion_account_grants_the_seed_until_a_settled_attempt_measures_more() {
+        for seed in [1_u64, 1_000, 1_000_000] {
+            let mut acct = super::CompletionAccount::default();
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed);
+            acct.record(0, seed, super::AttemptEnd::Expired);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed);
+            acct.record(seed, seed.saturating_mul(4), super::AttemptEnd::Settled);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed.saturating_mul(5));
+            assert_eq!(
+                acct.grant_sub_ticks(seed, seed.saturating_mul(2)),
+                seed.saturating_mul(3)
+            );
+            assert_eq!(
+                acct.grant_sub_ticks(seed, seed.saturating_mul(9)),
+                seed.saturating_mul(9)
+            );
+            acct.record(0, seed / 2, super::AttemptEnd::Settled);
+            assert_eq!(acct.grant_sub_ticks(seed, 0), seed.saturating_mul(5));
+        }
+    }
+
+    #[test]
+    fn completion_account_resumes_and_accumulates_investment() {
+        for (total, seed) in [(10_u64, 3_u64), (9, 3), (1_000, 1), (7, 10)] {
+            let mut acct = super::CompletionAccount::default();
+            let mut invested = 0_u64;
+            let mut attempts = 0_u64;
+            loop {
+                attempts = attempts.saturating_add(1);
+                let grant = acct.grant_sub_ticks(seed, invested);
+                let spent = grant.min(total.saturating_sub(invested));
+                let end = if invested.saturating_add(spent) >= total {
+                    super::AttemptEnd::Settled
+                } else {
+                    super::AttemptEnd::Expired
+                };
+                acct.record(invested, spent, end);
+                invested = invested.saturating_add(spent);
+                if end == super::AttemptEnd::Settled {
+                    break;
+                }
+            }
+            assert_eq!(invested, total);
+            let doublings = u64::from(total.div_ceil(seed).next_power_of_two().trailing_zeros());
+            assert!(
+                attempts <= doublings.saturating_add(2),
+                "{attempts} attempts"
+            );
+            assert_eq!(acct.grant_sub_ticks(seed, 0), total.max(seed));
+        }
     }
 }

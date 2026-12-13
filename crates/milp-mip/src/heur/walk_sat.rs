@@ -25,6 +25,8 @@ const JUMP_WEIGHT_CAP: u64 = 1_u64 << 20;
 const JUMP_SAMPLE_SIZE: usize = 35;
 /// Default number of sweeps without progress that ends one walk pass (see [`IdleRule`]).
 const JUMP_IDLE_SWEEPS: u64 = 4;
+/// Default plateau breakout patience (steps multiplier `2 * patience`) per walk pass.
+const JUMP_BREAKOUT_PATIENCE: usize = 16;
 
 /// Operating regime governing [`run_walk_sat`].
 #[non_exhaustive]
@@ -52,19 +54,6 @@ pub(crate) struct WalkSatSuiteOpts<'a> {
 pub struct WalkSatConfig {
     /// Feasibility vs. objective-cutoff operating mode.
     pub mode: WalkSatMode,
-    /// Random noise flip probability in per-mille units (`0..=1_000`).
-    #[deprecated(note = "no longer used; walk escape runs deterministically without random noise")]
-    pub noise_per_mille: u32,
-    /// Sweeps (one step per movable column, or per row when rows are fewer) without progress
-    /// that end one walk pass.
-    #[deprecated(note = "governed by JUMP_IDLE_SWEEPS and DetClock budget")]
-    pub idle_sweeps: u64,
-    /// Plateau allowance: a pass also idles `2 * breakout_patience` steps past its sweeps.
-    #[deprecated(note = "governed by DetClock budget in walk pass")]
-    pub breakout_patience: usize,
-    /// Maximum coupled two-opt equality moves examined per stall step (`usize::MAX` defers to `DetClock`).
-    #[deprecated(note = "governed by DetClock budget in try_two_opt_escape")]
-    pub max_eq_two_opt_pairs: usize,
     /// Optional local rule frame budget used to reserve continuous LP completion headroom.
     pub(crate) frame_budget_sub_ticks: Option<u64>,
     /// Optional reference LP solve cost in sub-ticks for scaling continuous LP completion caps.
@@ -86,14 +75,9 @@ impl WalkSatConfig {
 }
 
 impl Default for WalkSatConfig {
-    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             mode: WalkSatMode::Feasibility,
-            noise_per_mille: 0,
-            idle_sweeps: JUMP_IDLE_SWEEPS,
-            breakout_patience: 16,
-            max_eq_two_opt_pairs: usize::MAX,
             frame_budget_sub_ticks: None,
             lp_cost_hint_sub_ticks: None,
         }
@@ -115,13 +99,25 @@ struct IdleRule {
 }
 
 impl IdleRule {
-    #[allow(deprecated)]
-    fn new(movable_count: usize, row_count: usize, cfg: &WalkSatConfig) -> Self {
+    fn new(movable_count: usize, row_count: usize) -> Self {
+        Self::with_sweeps(
+            movable_count,
+            row_count,
+            JUMP_IDLE_SWEEPS,
+            JUMP_BREAKOUT_PATIENCE,
+        )
+    }
+
+    fn with_sweeps(
+        movable_count: usize,
+        row_count: usize,
+        idle_sweeps: u64,
+        breakout_patience: usize,
+    ) -> Self {
         let sweep_steps = u64::try_from(movable_count.min(row_count).max(1)).unwrap_or(u64::MAX);
-        let escape_horizon =
-            u64::try_from(cfg.breakout_patience.saturating_mul(2)).unwrap_or(u64::MAX);
+        let escape_horizon = u64::try_from(breakout_patience.saturating_mul(2)).unwrap_or(u64::MAX);
         let idle_steps = sweep_steps
-            .saturating_mul(cfg.idle_sweeps.max(1))
+            .saturating_mul(idle_sweeps.max(1))
             .saturating_add(escape_horizon);
 
         Self { idle_steps }
@@ -2542,7 +2538,7 @@ struct WalkPassContext<'a> {
 struct InLoopCompletion<'a> {
     lp_policy: &'a policy::LpBridgePolicy,
     source: heur::CandidateSource,
-    slot: policy::HeuristicSlot,
+    rule: Option<heur::RuleFamily>,
     active_slot: usize,
 }
 
@@ -2758,9 +2754,7 @@ fn run_walk_sat_pass_with_completion(
 
     let mut best_feasible: Option<Vec<i64>> = None;
     if in_loop_completion.is_none() && state.total_violated() == 0 {
-        #[allow(deprecated)]
-        let two_opt_cap = ctx.cfg.max_eq_two_opt_pairs;
-        best_feasible = Some(state.polished_feasible_copy(two_opt_cap, cancel, &mut frame));
+        best_feasible = Some(state.polished_feasible_copy(usize::MAX, cancel, &mut frame));
     }
 
     let mut mixed_int_cols_cache: Option<Vec<usize>> = None;
@@ -2774,7 +2768,7 @@ fn run_walk_sat_pass_with_completion(
         .saturating_add(km.indicators().len())
         .saturating_add(km.cardinalities().len())
         .saturating_add(usize::from(state.cutoff.is_some()));
-    let idle = IdleRule::new(state.scores.movable_count, walk_rows, &ctx.cfg);
+    let idle = IdleRule::new(state.scores.movable_count, walk_rows);
     let mut step = 0_u64;
     let mut completion_work = 0_u64;
     let mut last_progress_step = 0_u64;
@@ -2830,7 +2824,7 @@ fn run_walk_sat_pass_with_completion(
                         );
                         let target = verify::CompletionTarget::new(
                             comp.source,
-                            comp.slot,
+                            comp.rule,
                             false,
                             comp.active_slot,
                         )
@@ -2877,9 +2871,7 @@ fn run_walk_sat_pass_with_completion(
             } else {
                 // Every row (and the objective cutoff, if any) holds: no column has a positive
                 // jump score, so further iterations cannot move. Polish and stop in both modes.
-                #[allow(deprecated)]
-                let two_opt_cap = ctx.cfg.max_eq_two_opt_pairs;
-                best_feasible = Some(state.polished_feasible_copy(two_opt_cap, cancel, &mut frame));
+                best_feasible = Some(state.polished_feasible_copy(usize::MAX, cancel, &mut frame));
                 break;
             }
         }
@@ -3136,13 +3128,13 @@ fn run_walk_sat_inner(
     let cfg = opts.cfg;
     let frame_start = clock.spent_sub_ticks();
     let mode = cfg.mode;
-    let slot = match mode {
-        WalkSatMode::Feasibility => heur::ledger::RuleFamily::FeasibilityJump.slot(),
-        WalkSatMode::Cutoff { .. } => heur::ledger::RuleFamily::CutoffJump.slot(),
+    let rule = match mode {
+        WalkSatMode::Feasibility => Some(heur::RuleFamily::FeasibilityJump),
+        WalkSatMode::Cutoff { .. } => Some(heur::RuleFamily::CutoffJump),
     };
     let target = verify::CompletionTarget::new(
         heur::CandidateSource::Rounding,
-        slot,
+        rule,
         opts.defer_completion,
         opts.active_slot,
     );
@@ -3193,7 +3185,7 @@ fn run_walk_sat_inner(
         Some(InLoopCompletion {
             lp_policy,
             source: target.source,
-            slot: target.slot,
+            rule: target.rule,
             active_slot: opts.active_slot,
         })
     } else {
@@ -3374,14 +3366,12 @@ fn run_walk_sat_inner(
         && let Some(b_cap) = remaining_search_budget(search_cap_sub_ticks, frame_start, clock)
             .map_or(Some(u64::MAX / 4), |r| (r > 0).then_some(r))
         && let Some(repaired) = {
-            #[allow(deprecated)]
-            let idle_sweeps = cfg.idle_sweeps;
             run_breakout_repair(
                 &BreakoutTarget {
                     km,
                     boxes: &boxes,
                     obj_coeffs: &obj_coeffs,
-                    idle_sweeps,
+                    idle_sweeps: JUMP_IDLE_SWEEPS,
                     cancel,
                 },
                 &seed_vals,
@@ -5051,7 +5041,7 @@ mod tests {
         let comp = super::InLoopCompletion {
             lp_policy: &lp_pol,
             source: crate::heur::CandidateSource::Rounding,
-            slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+            rule: Some(crate::heur::RuleFamily::FeasibilityJump),
             active_slot: 0,
         };
         // Seed [1, 0, 0] satisfies pure-integer row x0+x1>=1, fails continuous LP, and must perturb & solve.
@@ -5111,8 +5101,7 @@ mod tests {
             km: &km,
             boxes: &boxes,
             obj_coeffs: &obj,
-            #[allow(deprecated)]
-            idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+            idle_sweeps: super::JUMP_IDLE_SWEEPS,
             cancel: None,
         };
         let repaired = super::run_breakout_repair(&target, &[0, 0, 0], cap, &mut clk)
@@ -5268,8 +5257,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &[0, 1],
-                #[allow(deprecated)]
-                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+                idle_sweeps: super::JUMP_IDLE_SWEEPS,
                 cancel: None,
             };
             let res = super::run_breakout_repair(&target, &[0, 0], huge_cap, &mut clk);
@@ -5324,8 +5312,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &obj,
-                #[allow(deprecated)]
-                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+                idle_sweeps: super::JUMP_IDLE_SWEEPS,
                 cancel: None,
             };
             let res =
@@ -5741,7 +5728,7 @@ mod tests {
             let km = vub_demand_model(n);
             let target = verify::CompletionTarget::new(
                 crate::heur::CandidateSource::Rounding,
-                crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                Some(crate::heur::RuleFamily::FeasibilityJump),
                 false,
                 0,
             );
@@ -5823,17 +5810,17 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn idle_rule_counts_sweeps_of_movable_columns_or_rows_across_ladder() {
         for &movable in &[1_usize, 7, 64, 1_000, 100_000] {
             for &rows in &[1_usize, 36, 5_000, 1_000_000] {
                 for &sweeps in &[1_u64, 2, 4, 9] {
-                    let cfg = super::WalkSatConfig {
-                        idle_sweeps: sweeps,
-                        ..Default::default()
-                    };
-                    let rule = super::IdleRule::new(movable, rows, &cfg);
-                    let horizon = u64::try_from(cfg.breakout_patience * 2).unwrap_or(0);
+                    let rule = super::IdleRule::with_sweeps(
+                        movable,
+                        rows,
+                        sweeps,
+                        super::JUMP_BREAKOUT_PATIENCE,
+                    );
+                    let horizon = u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0);
                     let sweep = u64::try_from(movable.min(rows)).unwrap_or(u64::MAX);
                     let steps = sweep * sweeps + horizon;
                     assert_eq!(rule.idle_steps, steps, "movable={movable} rows={rows}");
@@ -5855,16 +5842,12 @@ mod tests {
             }
         }
         // A zero idle-sweep setting or an empty model still stops after one step per sweep.
-        let zero = super::WalkSatConfig {
-            idle_sweeps: 0,
-            breakout_patience: 0,
-            ..Default::default()
-        };
-        assert_eq!(super::IdleRule::new(5, 9, &zero).idle_steps, 5);
-        assert_eq!(super::IdleRule::new(5, 0, &zero).idle_steps, 1);
+        assert_eq!(super::IdleRule::with_sweeps(5, 9, 0, 0).idle_steps, 5);
+        assert_eq!(super::IdleRule::with_sweeps(5, 0, 0, 0).idle_steps, 1);
         assert_eq!(
-            super::WalkSatConfig::default().idle_sweeps,
-            super::JUMP_IDLE_SWEEPS
+            super::IdleRule::new(5, 9).idle_steps,
+            5 * super::JUMP_IDLE_SWEEPS
+                + u64::try_from(super::JUMP_BREAKOUT_PATIENCE * 2).unwrap_or(0)
         );
     }
 
@@ -5958,8 +5941,7 @@ mod tests {
                 km: &km,
                 boxes: &boxes,
                 obj_coeffs: &obj,
-                #[allow(deprecated)]
-                idle_sweeps: super::WalkSatConfig::default().idle_sweeps,
+                idle_sweeps: super::JUMP_IDLE_SWEEPS,
                 cancel: None,
             };
             let mut spent = Vec::new();
@@ -6033,7 +6015,7 @@ mod tests {
             }
             let target = crate::heur::verify::CompletionTarget::new(
                 crate::heur::CandidateSource::Rounding,
-                crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                Some(crate::heur::RuleFamily::FeasibilityJump),
                 false,
                 0,
             );
@@ -6270,7 +6252,7 @@ mod tests {
                 let completion = super::InLoopCompletion {
                     lp_policy: &lp_policy,
                     source: crate::heur::CandidateSource::Rounding,
-                    slot: crate::heur::ledger::RuleFamily::FeasibilityJump.slot(),
+                    rule: Some(crate::heur::RuleFamily::FeasibilityJump),
                     active_slot: 0,
                 };
                 let mut memo = super::RunMemo::default();

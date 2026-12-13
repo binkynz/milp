@@ -1,7 +1,7 @@
 //! Bounded end-of-search solution polishing LNS sub-MIP and local sweep.
 //!
 //! Executes deterministic neighborhood refinement around the active incumbent
-//! and ranked [`ledger::CandidatePool`] once search reaches termination or gap
+//! and ranked [`pool::CandidatePool`] once search reaches termination or gap
 //! triggers under [`policy::PolishMode`], preserving exact verification on the
 //! full original model.
 //!
@@ -11,9 +11,12 @@
 use milp_core::{clock, problem};
 use milp_exact::number;
 
-use crate::heur::{interval_sweep, ledger, row_eval, submip, verify};
+use crate::heur::{interval_sweep, pool, row_eval, submip, verify};
 use crate::kernel::{model, trail};
 use crate::{heur, policy};
+
+const POLISH_TARGET_FIXING_PER_MILLE: u32 = 500;
+const POLISH_MAX_PASSES: usize = 2;
 
 /// Tuning parameters governing [`run_polish`].
 #[non_exhaustive]
@@ -21,23 +24,14 @@ use crate::{heur, policy};
 pub struct PolishConfig {
     /// Polishing activation mode (`Off`, `Auto`, or `On`).
     pub mode: policy::PolishMode,
-    /// Target fraction of integer coordinates fixed during sub-MIP polishing (per-mille).
-    #[deprecated(note = "governed by SubMipPolicy fixing schedule")]
-    pub target_fixing_per_mille: u32,
-    /// Maximum outer LNS fixing rounds attempted inside budget.
-    #[deprecated(note = "governed by DetClock budget in run_polish")]
-    pub max_passes: usize,
     /// Active objective level slot for multi-level optimization.
     pub active_slot: usize,
 }
 
 impl Default for PolishConfig {
-    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             mode: policy::PolishMode::Auto,
-            target_fixing_per_mille: 500,
-            max_passes: 2,
             active_slot: 0,
         }
     }
@@ -48,14 +42,14 @@ impl Default for PolishConfig {
 #[derive(Clone, Copy, Debug)]
 pub struct PolishRequest<'a> {
     /// Ranked pool of known feasible incumbents supporting consensus fixings.
-    pub pool: &'a ledger::CandidatePool,
+    pub pool: &'a pool::CandidatePool,
     /// Optional fallback single incumbent coordinate vector when `pool` is empty.
     pub incumbent: Option<&'a [number::Rational]>,
     /// Heuristic suite policy governing polishing enable switches and LNS caps.
     pub heur_policy: &'a policy::HeurPolicy,
     /// LP bridge policy governing simplex tolerances and budgets.
     pub lp_policy: &'a policy::LpBridgePolicy,
-    /// Polishing configuration controls (`mode`, `target_fixing_per_mille`, `max_passes`).
+    /// Polishing configuration controls (`mode`, `active_slot`).
     pub cfg: PolishConfig,
 }
 
@@ -85,7 +79,6 @@ pub(crate) fn run_polish_detailed(
     let cfg = req.cfg;
     if clock.is_frame_expired()
         || clock::CancelToken::any_cancelled(cancel)
-        || heur_policy.polish_submip_enabled == policy::Switch::Off
         || cfg.mode == policy::PolishMode::Off
     {
         return Ok((None, 0));
@@ -99,7 +92,7 @@ pub(crate) fn run_polish_detailed(
         return Ok((None, 0));
     };
 
-    let slot = ledger::RuleFamily::Polish.slot();
+    let rule = Some(heur::RuleFamily::Polish);
     let active_slot = req.cfg.active_slot;
     let obj_coeffs = verify::objective_coeffs_i64_at(km, active_slot);
     let mut best_obj = verify::evaluate_level_objective_exact(km, active_slot, base_vals);
@@ -160,7 +153,7 @@ pub(crate) fn run_polish_detailed(
                 lp_policy,
                 verify::CompletionTarget::new(
                     heur::CandidateSource::Polish,
-                    slot,
+                    rule,
                     false,
                     active_slot,
                 ),
@@ -181,13 +174,12 @@ pub(crate) fn run_polish_detailed(
     let partner_vals = pool
         .diverse_partner(km)
         .map(|p| p.candidate.values.as_slice());
-    #[allow(deprecated)]
     let (run_submip_passes, eff_passes, eff_fixing_pm) = match cfg.mode {
-        policy::PolishMode::Off => (false, 0, cfg.target_fixing_per_mille),
+        policy::PolishMode::Off => (false, 0, POLISH_TARGET_FIXING_PER_MILLE),
         policy::PolishMode::On => (
             heur_policy.submip.enabled == policy::Switch::On,
-            cfg.max_passes.max(1),
-            cfg.target_fixing_per_mille,
+            POLISH_MAX_PASSES,
+            POLISH_TARGET_FIXING_PER_MILLE,
         ),
         policy::PolishMode::Auto => {
             let has_pool_consensus = partner_vals.is_some() || pool.entries().len() >= 2;
@@ -195,14 +187,14 @@ pub(crate) fn run_polish_detailed(
                 && (has_pool_consensus
                     || heur_policy.submip.local_branching_enabled == policy::Switch::On);
             let passes = if has_pool_consensus {
-                cfg.max_passes.max(1)
+                POLISH_MAX_PASSES
             } else {
                 1
             };
             let fix_pm = if has_pool_consensus {
-                cfg.target_fixing_per_mille
+                POLISH_TARGET_FIXING_PER_MILLE
             } else {
-                cfg.target_fixing_per_mille.max(650)
+                POLISH_TARGET_FIXING_PER_MILLE.max(650)
             };
             (allowed, passes, fix_pm)
         }
@@ -282,7 +274,7 @@ pub(crate) fn run_polish_detailed(
             override_objective: None,
             cutoff_objective_upper: Some(best_obj.clone()),
             source: heur::CandidateSource::Polish,
-            slot,
+            rule,
             active_slot,
             stop_mode: submip::SubMipStopMode::ContinueImproving,
         };
@@ -306,7 +298,7 @@ mod tests {
     use milp_core::{clock, problem};
     use milp_exact::number;
 
-    use crate::heur::ledger;
+    use crate::heur::pool;
     use crate::kernel::model;
     use crate::{heur, policy};
 
@@ -335,7 +327,7 @@ mod tests {
 
         let prob = b.build().expect("prob");
         let km = model::Model::from_problem(&prob).expect("km");
-        let mut pool = ledger::CandidatePool::new(4);
+        let mut pool = pool::CandidatePool::new(4);
         let inc = vec![
             number::Rational::zero(),
             number::Rational::zero(),
@@ -349,7 +341,7 @@ mod tests {
                 values: inc.clone(),
                 objective: number::Rational::from(9_i64),
                 source: heur::CandidateSource::Rounding,
-                slot: policy::HeuristicSlot::const_clamped(1),
+                rule: Some(heur::RuleFamily::Rounding),
             },
         );
 
