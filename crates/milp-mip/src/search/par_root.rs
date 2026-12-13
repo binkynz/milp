@@ -141,7 +141,14 @@ pub(crate) fn run_par_root(
         best_basis = Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
 
         match out {
-            session::LpOutcome::Infeasible { .. } => return Ok(ParRootOutcome::Infeasible),
+            session::LpOutcome::Infeasible { verified: true, .. } => {
+                return Ok(ParRootOutcome::Infeasible);
+            }
+            session::LpOutcome::Infeasible {
+                verified: false, ..
+            } => {
+                last_lp_outcome = Some(out);
+            }
             session::LpOutcome::Cutoff { safe_bound } => {
                 let lb = ctx.objective.bound_from_safe(safe_bound.value());
                 if best_safe_bound.as_ref().is_none_or(|old| lb > *old) {
@@ -291,8 +298,13 @@ pub(crate) fn run_par_root(
                     best_basis =
                         Some(primary_lp.capture_basis(mip_policy.search.lex_hold.carry_warm_basis));
                     match out2 {
-                        session::LpOutcome::Infeasible { .. } => {
+                        session::LpOutcome::Infeasible { verified: true, .. } => {
                             return Ok(ParRootOutcome::Infeasible);
+                        }
+                        session::LpOutcome::Infeasible {
+                            verified: false, ..
+                        } => {
+                            last_lp_outcome = Some(out2);
                         }
                         session::LpOutcome::Cutoff { safe_bound } => {
                             let lb = ctx.objective.bound_from_safe(safe_bound.value());
@@ -592,7 +604,7 @@ pub(crate) fn run_par_root(
                                 }
                             }
                         }
-                        if matches!(out, session::LpOutcome::Infeasible { .. }) {
+                        if matches!(out, session::LpOutcome::Infeasible { verified: true, .. }) {
                             if let clock::CheckOutcome::Stop(reason) =
                                 search::check_budget(mip_policy, global_clock, cancel)
                             {
@@ -1039,7 +1051,7 @@ const fn is_outcome_settled(out: &session::LpOutcome) -> bool {
     matches!(
         out,
         session::LpOutcome::Optimal { .. }
-            | session::LpOutcome::Infeasible { .. }
+            | session::LpOutcome::Infeasible { verified: true, .. }
             | session::LpOutcome::Cutoff { .. }
     )
 }

@@ -269,14 +269,15 @@ pub(crate) fn solve_single_level_with_control(
     if control.resumable.is_none()
         && pure_lp::is_pure_lp_eligible(&prob, mip_policy, &input.held_limits)
     {
-        let lp_res = pure_lp::solve_pure_lp(
+        let held_ids: Vec<problem::objective::LevelId> =
+            input.held_limits.iter().map(|h| h.level()).collect();
+        let lp_res = pure_lp::solve_pure_lp_with_held_levels(
             &prob,
             active_level,
+            proof::HeldLevels::Only(&held_ids),
             mip_policy,
             input.clone_state.carried_basis.as_ref(),
-            cancel,
-            &mut global_clock,
-            &mut global_metrics,
+            (cancel, &mut global_clock, &mut global_metrics),
         )?;
         let stopped_by_work_limit = matches!(
             lp_res.outcome.status,
@@ -734,6 +735,8 @@ pub(crate) fn solve_single_level_with_control(
                     let base_pt = final_inc
                         .as_ref()
                         .and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
+                    let held_ids: Vec<problem::objective::LevelId> =
+                        input.held_limits.iter().map(|h| h.level()).collect();
                     // The root's ray lives in the presolved columns; the result's in this block's.
                     // Without one verified at a feasible point (or indicator/lazy-free linear
                     // ray), the level never claims unboundedness.
@@ -741,18 +744,20 @@ pub(crate) fn solve_single_level_with_control(
                         clock::WorkerId::MAIN,
                         mip_policy.execution.family_weights(),
                     );
-                    let ray = pure_lp::original_ray_at(
+                    let ray = pure_lp::original_ray_at_with_held_levels(
                         ray,
                         orig_prob,
                         active_level,
+                        proof::HeldLevels::Only(&held_ids),
                         base_pt.as_ref(),
-                        mip_policy,
-                        cancel,
+                        (mip_policy, cancel),
                         &mut ray_clock,
                     );
                     global_clock.merge_deltas([ray_clock.take_delta()]);
+                    let valid_at_orig = base_pt.is_some()
+                        || !search::recession::has_unfixed_indicators_or_families(orig_prob);
                     let (status, verified_ray) = match ray {
-                        Ok(r) if final_inc.is_some() && base_pt.is_some() => {
+                        Ok(r) if final_inc.is_some() && valid_at_orig => {
                             (search::SolveStatus::Unbounded, Some(r))
                         }
                         Ok(r) if final_inc.is_none() => {
@@ -984,17 +989,19 @@ pub(crate) fn solve_single_level_with_control(
                         && reason != clock::StopReason::Cancelled
                         && let Some(ray) = candidate_ray
                     {
+                        let held_ids: Vec<problem::objective::LevelId> =
+                            input.held_limits.iter().map(|h| h.level()).collect();
                         let mut ray_clock = clock::DetClock::new(
                             clock::WorkerId::MAIN,
                             mip_policy.execution.family_weights(),
                         );
-                        let orig = pure_lp::original_ray_at(
+                        let orig = pure_lp::original_ray_at_with_held_levels(
                             Some(ray),
                             &ctx_arc.problems.original_problem,
                             active_level,
+                            proof::HeldLevels::Only(&held_ids),
                             None,
-                            mip_policy,
-                            cancel,
+                            (mip_policy, cancel),
                             &mut ray_clock,
                         )
                         .ok();
@@ -1143,6 +1150,11 @@ pub(crate) fn solve_single_level_with_control(
         held_limits: input.exact_held,
         root_primals,
     });
+    coord.held_level_ids = input
+        .held_limits
+        .iter()
+        .map(space::hold::Hold::level)
+        .collect();
     coord.candidate_ray = candidate_ray;
     if input.clone_state.carried_clauses.unit_count() > 0
         || input.clone_state.carried_clauses.live_multi_count() > 0
@@ -1573,16 +1585,32 @@ fn run_tree_search_loop(
             }
         }
 
-        let stalled_paused_snapshot: Option<Vec<(space::node::NodeId, usize)>> =
-            (!tree.coord.paused_tasks.is_empty()).then(|| {
-                tree.coord
-                    .paused_tasks
-                    .iter()
-                    .map(|p| (p.node.id, p.node.payload.deltas.len()))
-                    .collect()
-            });
+        let paused_progress_before = (!tree.coord.paused_tasks.is_empty()).then(|| {
+            tree.coord
+                .paused_tasks
+                .iter()
+                .map(|p| {
+                    (
+                        p.node.id,
+                        p.node.payload.deltas.len(),
+                        p.node.bound.lower.clone(),
+                        p.node
+                            .payload
+                            .basis
+                            .as_ref()
+                            .map(|b| Arc::clone(&b.snapshot)),
+                        p.node
+                            .payload
+                            .completion_basis
+                            .as_ref()
+                            .map(|b| Arc::clone(&b.snapshot)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         let frontier_len_before_epoch = tree.coord.frontier.len();
         let nodes_before_epoch = global_metrics.nodes_processed();
+        let pivots_before_epoch = global_metrics.simplex_pivots();
         let inc_rev_before_epoch = tree.coord.incumbent_rev;
         let fix_rev_before_epoch = tree.coord.global_fixings_rev;
         let pool_rev_before_epoch = tree.coord.pool_rev;
@@ -1710,12 +1738,13 @@ fn run_tree_search_loop(
             }
         }
         let prev_paused_count =
-            u64::try_from(stalled_paused_snapshot.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
-        if let Some(prev_paused) = stalled_paused_snapshot
+            u64::try_from(paused_progress_before.as_ref().map_or(0, Vec::len)).unwrap_or(u64::MAX);
+        if let Some(prev_paused) = paused_progress_before
             && matches!(restart_decision, restart::RestartDecision::None)
             && tree.coord.frontier.len() == frontier_len_before_epoch
             && !summary.incumbent_improved
             && !summary.dual_bound_improved
+            && global_metrics.simplex_pivots() == pivots_before_epoch
             && global_metrics.nodes_processed()
                 <= nodes_before_epoch.saturating_add(prev_paused_count)
             && tree.coord.incumbent_rev == inc_rev_before_epoch
@@ -1726,7 +1755,23 @@ fn run_tree_search_loop(
                 .coord
                 .paused_tasks
                 .iter()
-                .map(|p| (p.node.id, p.node.payload.deltas.len()))
+                .map(|p| {
+                    (
+                        p.node.id,
+                        p.node.payload.deltas.len(),
+                        p.node.bound.lower.clone(),
+                        p.node
+                            .payload
+                            .basis
+                            .as_ref()
+                            .map(|b| Arc::clone(&b.snapshot)),
+                        p.node
+                            .payload
+                            .completion_basis
+                            .as_ref()
+                            .map(|b| Arc::clone(&b.snapshot)),
+                    )
+                })
                 .collect();
             if after_paused == prev_paused {
                 stop_reason_opt = Some(clock::StopReason::WorkLimit);

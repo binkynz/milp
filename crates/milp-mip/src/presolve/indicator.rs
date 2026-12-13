@@ -581,11 +581,15 @@ fn simplify_spans_and_dual_locks(
             let orig_id = ind_now.orig_id;
             let lit_slot = ind_now.literal;
             let locks = ws.lock_counts(lit_slot);
-            let (_, all_nonneg, all_nonpos) = ws.column_cost_sign(lit_slot);
-            let push_off_safe = match ind_now.active_on {
-                problem::constraint::ActiveOn::One => locks.down <= 1 && all_nonneg,
-                problem::constraint::ActiveOn::Zero => locks.up <= 1 && all_nonpos,
-            };
+            let (all_zero, all_nonneg, all_nonpos) = ws.column_cost_sign(lit_slot);
+            let self_locked = ind_now.terms.iter().any(|&(s, _)| s == lit_slot);
+            let push_off_safe = !all_zero
+                && !self_locked
+                && ws.objectives.len() <= 1
+                && match ind_now.active_on {
+                    problem::constraint::ActiveOn::One => locks.up <= 1 && all_nonpos,
+                    problem::constraint::ActiveOn::Zero => locks.down <= 1 && all_nonneg,
+                };
             if push_off_safe && let Some(ind_mut) = ws.indicators.get_mut(i_idx) {
                 ind_mut.mode = problem::constraint::IndicatorMode::If;
                 ws.counts.indicators_reduced = ws.counts.indicators_reduced.saturating_add(1);

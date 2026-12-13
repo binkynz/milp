@@ -436,10 +436,6 @@ impl LpSession {
             let (statuses, weights) = snapshot.footprint();
             copied = u64::from(statuses).saturating_add(u64::from(weights));
             if simplex.load(snapshot).is_err() {
-                self.unrecorded_captures = self
-                    .unrecorded_captures
-                    .saturating_add(self.lowered.simplex_model.nonzeros())
-                    .saturating_add(copied);
                 return Ok(false);
             }
         }

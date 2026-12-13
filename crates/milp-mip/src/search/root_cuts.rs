@@ -314,7 +314,12 @@ pub(crate) fn run_root_cut_loop(
             }
             let check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
             match out {
-                session::LpOutcome::Infeasible { .. } => return Ok(RootCutLoopOutcome::Infeasible),
+                session::LpOutcome::Infeasible { verified: true, .. } => {
+                    return Ok(RootCutLoopOutcome::Infeasible);
+                }
+                session::LpOutcome::Infeasible {
+                    verified: false, ..
+                } => break,
                 session::LpOutcome::Cutoff { safe_bound } => {
                     if let Some(outcome) = handle_cutoff_outcome(
                         ctx,
@@ -707,7 +712,12 @@ pub(crate) fn run_root_cut_loop(
         let post_lp_check = flush_clock_and_check(det_clock, global_clock, mip_policy, cancel);
 
         match lp_res {
-            session::LpOutcome::Infeasible { .. } => return Ok(RootCutLoopOutcome::Infeasible),
+            session::LpOutcome::Infeasible { verified: true, .. } => {
+                return Ok(RootCutLoopOutcome::Infeasible);
+            }
+            session::LpOutcome::Infeasible {
+                verified: false, ..
+            } => break,
             session::LpOutcome::Cutoff { safe_bound } => {
                 if let Some(outcome) = handle_cutoff_outcome(
                     ctx,

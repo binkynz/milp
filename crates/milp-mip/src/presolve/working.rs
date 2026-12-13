@@ -987,21 +987,29 @@ impl Working {
             return Some(BoundUpdate::Unchanged);
         }
         let row = self.rows.get_mut(r_idx)?;
+        let next_lo = match row.lower {
+            Some(lo) => {
+                let nl = lo.checked_sub(fixed_sum)?;
+                if !math::side_fits(nl) {
+                    return None;
+                }
+                Some(nl)
+            }
+            None => None,
+        };
+        let next_hi = match row.upper {
+            Some(hi) => {
+                let nh = hi.checked_sub(fixed_sum)?;
+                if !math::side_fits(nh) {
+                    return None;
+                }
+                Some(nh)
+            }
+            None => None,
+        };
         row.terms = kept;
-        if let Some(lo) = row.lower {
-            let nl = lo.checked_sub(fixed_sum)?;
-            if !math::side_fits(nl) {
-                return None;
-            }
-            row.lower = Some(nl);
-        }
-        if let Some(hi) = row.upper {
-            let nh = hi.checked_sub(fixed_sum)?;
-            if !math::side_fits(nh) {
-                return None;
-            }
-            row.upper = Some(nh);
-        }
+        row.lower = next_lo;
+        row.upper = next_hi;
 
         Some(BoundUpdate::Updated)
     }

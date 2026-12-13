@@ -3,7 +3,7 @@
 //! Integration tests for unbounded LPs and MILPs: every entry point settles them as unbounded with
 //! an exact improving recession ray, including steered optima whose values rest on stand-ins.
 
-use milp::{lp, model, options};
+use milp::{exec, lp, model, options, outcome};
 
 mod support;
 
@@ -286,11 +286,15 @@ fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
             !out.is_optimal() && !out.is_unbounded(),
             "depth={depth}: must not claim optimal or unbounded above 2^53: {out:?}"
         );
-        assert!(
-            out.dual_bound().is_none(),
-            "depth={depth}: must have no fake dual bound: {:?}",
-            out.dual_bound()
-        );
+        let true_opt = milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
+            num_bigint::BigInt::from(-1000_i128.pow(u32::try_from(depth).unwrap())),
+        ));
+        if let Some(db) = out.dual_bound() {
+            assert!(
+                db <= &true_opt,
+                "depth={depth}: dual bound {db} violates weak duality (> {true_opt})"
+            );
+        }
         support::assert_outcome_valid(&format!("unboxed-chain-{depth}"), &built, &out);
     }
 
@@ -314,11 +318,13 @@ fn bounded_unboxed_mip_above_stand_in_never_claims_optimal() {
             !out.is_optimal() && !out.is_unbounded(),
             "default options unboxed chain above 2^53 must not claim optimal/unbounded: {out:?}"
         );
-        assert!(
-            out.dual_bound().is_none(),
-            "default options fake dual bound: {:?}",
-            out.dual_bound()
-        );
+        if let Some(db) = out.dual_bound() {
+            let bound_lo =
+                milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
+                    num_bigint::BigInt::from(-1000_i128.pow(5) + 1),
+                ));
+            assert!(db <= &bound_lo, "default options invalid dual bound: {db}");
+        }
         support::assert_outcome_valid("unboxed-chain-default-opts", &built, &out);
     }
 }
@@ -344,11 +350,10 @@ fn boxed_stand_in_row_never_certifies_fake_optimum() {
                     Some(&milp::exact::Rational::from(-STAND_IN)),
                     "kind={kind:?} coeff={coeff}: certified fake sub-optimal steered row stand-in instead of -2^53: {out:?}"
                 );
-            } else {
+            } else if let Some(db) = out.dual_bound() {
                 assert!(
-                    out.dual_bound().is_none(),
-                    "kind={kind:?} coeff={coeff}: fake dual bound {:?}",
-                    out.dual_bound()
+                    db <= &milp::exact::Rational::from(-STAND_IN),
+                    "kind={kind:?} coeff={coeff}: weak-duality violation {db}"
                 );
             }
             support::assert_outcome_valid(
@@ -511,5 +516,341 @@ fn infeasible_lp_with_steered_surrogate_returns_infeasible() {
             lp::Status::Infeasible,
             "shift={shift}: LP entry expected Infeasible, got {lp_sol:?}"
         );
+    }
+}
+
+#[test]
+fn boxed_row_stand_in_never_certifies_fake_optimum_on_default_mip_or_lp() {
+    const LIMIT: i64 = 1_i64 << 53;
+    let expected_min = milp::exact::Rational::from(-LIMIT);
+    let expected_max = milp::exact::Rational::from(LIMIT);
+
+    // 1-var boxed LP with steered upper row: `0 <= x <= 2^53, 2x >= 1, min -x` (`opt = -2^53`).
+    {
+        let mut m = model::Model::new();
+        let x = m.real_var(0..=LIMIT).unwrap();
+        m.constrain((2 * x).ge(1)).unwrap();
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+
+        let out = built.solve(&options::Options::default()).unwrap();
+        if out.is_optimal() {
+            assert_eq!(out.objective(), Some(&expected_min));
+        } else if let Some(db) = out.dual_bound() {
+            assert!(db <= &expected_min, "invalid dual bound {db}");
+        }
+        support::assert_outcome_valid("boxed-1var-steered-mip", &built, &out);
+
+        let mut lp_sess = built.to_lp().unwrap();
+        let sol = lp_sess.solve().unwrap();
+        if sol.status() == lp::Status::Optimal {
+            assert_eq!(sol.objective(), Some(&expected_min));
+        } else {
+            assert_eq!(sol.status(), lp::Status::Unsolved);
+            if let Some(db) = sol.safe_dual_bound() {
+                assert!(db <= &expected_min);
+            }
+        }
+    }
+
+    // 2-var boxed LP (`min -x` and `max x`): `0 <= x <= 2^53, -1 <= y <= 1, 2x - 2y >= 1`.
+    for sense in [Sense::Minimize, Sense::Maximize] {
+        let mut m = model::Model::new();
+        let x = m.real_var(0..=LIMIT).unwrap();
+        let y = m.real_var(-1..=1).unwrap();
+        m.constrain((2 * x - 2 * y).ge(1)).unwrap();
+        match sense {
+            Sense::Minimize => m.minimize(-x).unwrap(),
+            Sense::Maximize => m.maximize(x).unwrap(),
+        };
+        let built = m.build().unwrap();
+        let expected = match sense {
+            Sense::Minimize => &expected_min,
+            Sense::Maximize => &expected_max,
+        };
+
+        let out = built.solve(&options::Options::default()).unwrap();
+        if out.is_optimal() {
+            assert_eq!(out.objective(), Some(expected), "{sense:?}: {out:?}");
+        } else if let Some(db) = out.dual_bound() {
+            assert!(db <= expected, "{sense:?}: invalid dual bound {db}");
+        }
+        support::assert_outcome_valid(&format!("boxed-2var-steered-{sense:?}"), &built, &out);
+
+        let mut lp_sess = built.to_lp().unwrap();
+        let sol = lp_sess.solve().unwrap();
+        if sol.status() == lp::Status::Optimal {
+            assert_eq!(sol.objective(), Some(expected), "{sense:?} to_lp: {sol:?}");
+        } else {
+            assert_eq!(
+                sol.status(),
+                lp::Status::Unsolved,
+                "{sense:?} to_lp: {sol:?}"
+            );
+        }
+
+        let mut lm = lp::LpModel::new();
+        let lx = lm.var(0..=LIMIT).unwrap();
+        let ly = lm.var(-1..=1).unwrap();
+        lm.constrain((2 * lx - 2 * ly).ge(1)).unwrap();
+        match sense {
+            Sense::Minimize => lm.minimize(-lx).unwrap(),
+            Sense::Maximize => lm.maximize(lx).unwrap(),
+        };
+        let mut lps = lm.build().unwrap();
+        let lsol = lps.solve().unwrap();
+        if lsol.status() == lp::Status::Optimal {
+            assert_eq!(
+                lsol.objective(),
+                Some(expected),
+                "{sense:?} LpModel: {lsol:?}"
+            );
+        } else {
+            assert_eq!(
+                lsol.status(),
+                lp::Status::Unsolved,
+                "{sense:?} LpModel: {lsol:?}"
+            );
+        }
+    }
+
+    // Open column capped at `2^53` via row `x <= 2^53`: must not return `Err(...)`.
+    {
+        let mut lm = lp::LpModel::new();
+        let x = lm.nonneg_var().unwrap();
+        lm.constrain(x.le(LIMIT)).unwrap();
+        lm.minimize(-x).unwrap();
+        let mut sess = lm.build().unwrap();
+        let sol = sess.solve().unwrap();
+        if sol.status() == lp::Status::Optimal {
+            assert_eq!(sol.objective(), Some(&expected_min));
+        } else {
+            assert_eq!(sol.status(), lp::Status::Unsolved);
+        }
+    }
+
+    // `0 <= x <= 2^53, 0 <= z <= 1, x + z >= 1, min(-x - z)` (`opt = -(2^53 + 1)`).
+    {
+        let mut m = model::Model::new();
+        let x = m.real_var(0..=LIMIT).unwrap();
+        let z = m.real_var(0..=1).unwrap();
+        m.constrain((x + z).ge(1)).unwrap();
+        m.minimize(-x - z).unwrap();
+        let built = m.build().unwrap();
+        let true_opt = milp::exact::Rational::from_big(num_rational::BigRational::from_integer(
+            num_bigint::BigInt::from(-(i128::from(LIMIT) + 1)),
+        ));
+
+        let out = built.solve(&options::Options::default()).unwrap();
+        if out.is_optimal() {
+            assert_eq!(out.objective(), Some(&true_opt));
+        } else if let Some(db) = out.dual_bound() {
+            assert!(db <= &true_opt);
+        }
+        support::assert_outcome_valid("boxed-row-sum-limit-mip", &built, &out);
+
+        let mut lp_sess = built.to_lp().unwrap();
+        let sol = lp_sess.solve().unwrap();
+        if sol.status() == lp::Status::Optimal {
+            assert_eq!(sol.objective(), Some(&true_opt));
+        } else {
+            assert_eq!(sol.status(), lp::Status::Unsolved);
+        }
+    }
+}
+
+#[test]
+fn only_if_and_iff_indicators_never_certify_false_unboundedness() {
+    let no_presolve = options::Options::default().with_effort(options::Effort::custom(
+        options::Presolve::Off,
+        options::Cuts::Standard,
+        options::Heuristics::Standard,
+    ));
+    let expected = milp::exact::Rational::from(-9);
+
+    for (label, use_iff) in [("only-if", false), ("iff", true)] {
+        // Conflicting binaries `u1 + u2 <= 1` with unfixed `OnlyIf`/`Iff` bound `0 <= x <= 9`.
+        let mut m = model::Model::new();
+        let u1 = m.bin_var().unwrap();
+        let u2 = m.bin_var().unwrap();
+        let x = m.int_var(0..).unwrap();
+        m.constrain((u1 + u2).le(1)).unwrap();
+        if use_iff {
+            m.constrain(u1.is_one().iff(x.ge(10))).unwrap();
+            m.constrain(u2.is_one().iff(x.ge(10))).unwrap();
+        } else {
+            m.constrain(u1.is_one().only_if(x.ge(10))).unwrap();
+            m.constrain(u2.is_one().only_if(x.ge(10))).unwrap();
+        }
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+        let out = built.solve(&options::Options::default()).unwrap();
+        assert!(out.is_optimal(), "conflict {label}: {out:?}");
+        assert_eq!(out.objective(), Some(&expected), "conflict {label}");
+        support::assert_outcome_valid(&format!("conflict-{label}-default"), &built, &out);
+    }
+
+    // Fixed inactive literal (`y in 0..=0`) with Presolve::Off.
+    {
+        let mut m = model::Model::new();
+        let y = m.int_var(0..=0).unwrap();
+        let x = m.int_var(0..).unwrap();
+        m.constrain(y.is_one().only_if(x.ge(10))).unwrap();
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+        let out = built.solve(&no_presolve).unwrap();
+        assert!(out.is_optimal(), "fixed0 only_if nopre: {out:?}");
+        assert_eq!(out.objective(), Some(&expected));
+        support::assert_outcome_valid("fixed0-onlyif-nopre", &built, &out);
+    }
+
+    // Unfixed columns forced by `2y + 3w == 3` (`y=0, w=1`) with Presolve::Off.
+    for (label, use_iff) in [("only-if", false), ("iff", true)] {
+        let mut m = model::Model::new();
+        let y = m.bin_var().unwrap();
+        let w = m.bin_var().unwrap();
+        let x = m.int_var(0..).unwrap();
+        m.constrain(model::LinearExpr::eq(2 * y + 3 * w, 3))
+            .unwrap();
+        if use_iff {
+            m.constrain(y.is_one().iff(x.ge(10))).unwrap();
+        } else {
+            m.constrain(y.is_one().only_if(x.ge(10))).unwrap();
+        }
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+        let out = built.solve(&no_presolve).unwrap();
+        assert!(out.is_optimal(), "{label} unfixed nopre: {out:?}");
+        assert_eq!(out.objective(), Some(&expected), "{label} unfixed nopre");
+        support::assert_outcome_valid(&format!("{label}-unfixed-nopre"), &built, &out);
+    }
+}
+
+#[test]
+fn drop_hold_coupled_multi_level_recession_and_large_threshold_unbounded() {
+    // Finding 4: Level 0 (`min y`) hits WorkLimit under DropHold; Level 1 (`min -x`) with
+    // `x - y <= 0, x >= 0, y >= 0` has valid ray `(x: 1, y: 1)` making Level 1 Unbounded.
+    {
+        let mut m = model::Model::new();
+        let x = m.real_var(0..).unwrap();
+        let y = m.real_var(0..).unwrap();
+        m.constrain((x - y).le(0)).unwrap();
+        let _l0 = m.minimize_held(y, model::HoldRule::Exact).unwrap();
+        let _l1 = m
+            .add_level(model::Sense::Minimize, -x, model::HoldRule::Exact)
+            .unwrap();
+        let built = m.build().unwrap();
+        let opts = options::Options::default()
+            .with_budget(options::Budget::Work(options::work_units!(1)))
+            .with_unsettled(options::UnsettledPolicy::DropHold);
+        let out = built.solve(&opts).unwrap();
+        assert!(
+            !matches!(out, milp::outcome::Outcome::Optimal(_)),
+            "DropHold must never certify Optimal: {out:?}"
+        );
+        if let milp::outcome::Outcome::Unbounded(_) = out {
+            support::assert_outcome_valid("drop-hold-unbounded-l1", &built, &out);
+        } else {
+            support::assert_outcome_valid("drop-hold-stopped", &built, &out);
+        }
+    }
+
+    // Finding 6: Feasible region strictly beyond `2^53` (`y = 2^53, x >= 0, x - 2y >= 0, min -x`).
+    const STAND_IN: i64 = 1_i64 << 53;
+    for kind in [Kind::Real, Kind::Integer] {
+        let mut m = model::Model::new();
+        let y = match kind {
+            Kind::Real => m.real_var(STAND_IN..=STAND_IN).unwrap(),
+            Kind::Integer => m.int_var(STAND_IN..=STAND_IN).unwrap(),
+        };
+        let x = match kind {
+            Kind::Real => m.real_var(0..).unwrap(),
+            Kind::Integer => m.int_var(0..).unwrap(),
+        };
+        m.constrain((x - 2 * y).ge(0)).unwrap();
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+
+        let out_def = built.solve(&options::Options::default()).unwrap();
+        assert!(
+            !out_def.is_infeasible(),
+            "{kind:?} default must NOT return false Infeasible: {out_def:?}"
+        );
+        if kind == Kind::Real {
+            assert!(
+                out_def.is_unbounded(),
+                "real default expected Unbounded: {out_def:?}"
+            );
+        }
+        support::assert_outcome_valid(&format!("past-limit-default-{kind:?}"), &built, &out_def);
+
+        let no_pre = options::Options::default().with_effort(options::Effort::custom(
+            options::Presolve::Off,
+            options::Cuts::Standard,
+            options::Heuristics::Standard,
+        ));
+        let out_nopre = built.solve(&no_pre).unwrap();
+        assert!(
+            !out_nopre.is_infeasible(),
+            "{kind:?} no_pre must NOT return false Infeasible: {out_nopre:?}"
+        );
+        if kind == Kind::Real {
+            assert!(
+                out_nopre.is_unbounded(),
+                "real no_pre expected Unbounded: {out_nopre:?}"
+            );
+        }
+        support::assert_outcome_valid(&format!("past-limit-nopre-{kind:?}"), &built, &out_nopre);
+
+        if kind == Kind::Real {
+            let mut lp_sess = built.to_lp().unwrap();
+            let lp_sol = lp_sess.solve().unwrap();
+            assert_eq!(
+                lp_sol.status(),
+                lp::Status::Unbounded,
+                "real to_lp expected Unbounded, got {lp_sol:?}"
+            );
+
+            // Cancelled token reaches LP surrogate settle path cleanly with StopReason::Cancelled.
+            let cancel = exec::CancelToken::new();
+            cancel.cancel();
+            let mut lp_cancelled = built.to_lp().unwrap();
+            let lp_opts = lp::LpOptions::new().with_cancel(cancel);
+            let cancelled_sol = lp_cancelled.solve_with(&lp_opts).unwrap();
+            assert_eq!(cancelled_sol.status(), lp::Status::Unsolved);
+            assert_eq!(
+                cancelled_sol.stop_reason(),
+                Some(outcome::StopReason::Cancelled)
+            );
+        }
+    }
+
+    // Finding 4: bounded MIP with a 2^53 steering row closing leaf unproved must not settle as
+    // `Optimal` at a fake stand-in nor spurious `Aborted`/`Fault`.
+    {
+        let mut m = model::Model::new();
+        let x = m.int_var(0..=STAND_IN).unwrap();
+        let z = m.bin_var().unwrap();
+        m.constrain((2 * x - 2 * z).ge(1)).unwrap();
+        m.minimize(-x).unwrap();
+        let built = m.build().unwrap();
+        let true_opt = milp::exact::Rational::from(-STAND_IN);
+        let out = built.solve(&options::Options::default()).unwrap();
+        assert!(
+            !matches!(
+                out,
+                outcome::Outcome::Unknown(ref u) if u.reason() == outcome::StopReason::Aborted
+            ) && !matches!(
+                out,
+                outcome::Outcome::Feasible(ref f) if f.reason() == outcome::StopReason::Aborted
+            ),
+            "bounded steering-row MIP must not abort as Fault: {out:?}"
+        );
+        if out.is_optimal() {
+            assert_eq!(out.objective(), Some(&true_opt));
+        } else if let Some(db) = out.dual_bound() {
+            assert!(db <= &true_opt);
+        }
+        support::assert_outcome_valid("bounded-mip-steered-row-no-fault", &built, &out);
     }
 }

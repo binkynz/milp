@@ -132,16 +132,18 @@ pub fn split_column_children(
         return None;
     }
     let cbox = req.trail.box_of(col_id)?;
-    let (lo, hi) = match (cbox.lower.finite(), cbox.upper.finite()) {
-        (Some(l), Some(h)) if l < h => (l, h),
-        _ => return None,
-    };
     let approx = req
         .primals_approx
         .and_then(|p| p.get(col_id.slot()).copied())
         .filter(|v| v.is_finite())
         .unwrap_or(f64::NAN);
-    let (floor_val, ceil_val) = split_unfixed_interval(approx, lo, hi);
+    let (floor_val, ceil_val) = match (cbox.lower.finite(), cbox.upper.finite()) {
+        (Some(l), Some(h)) if l < h => split_unfixed_interval(approx, l, h),
+        (Some(l), None) => split_open_upper(approx, l)?,
+        (None, Some(h)) => split_open_lower(approx, h)?,
+        (None, None) => split_open_both(approx),
+        _ => return None,
+    };
 
     let down_step = branch::ChildBranchSpec {
         direction: branch::BranchDirection::Down,
@@ -550,6 +552,57 @@ fn split_unfixed_interval(approx: f64, lo: i64, hi: i64) -> (i64, i64) {
         return (mid, mid.saturating_add(1).min(hi));
     }
     probe::split_bounds_around_lp(approx, lo, hi)
+}
+
+fn split_open_upper(approx: f64, lo: i64) -> Option<(i64, i64)> {
+    let cap = domain::BOUND_LIMIT - 1;
+    if lo >= cap {
+        return None;
+    }
+    let floor_val = if !approx.is_finite() || approx >= (domain::BOUND_LIMIT as f64) {
+        lo.saturating_add(cap.saturating_sub(lo) / 2)
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped within lo..cap <= BOUND_LIMIT - 1"
+        )]
+        let clamped = approx.floor().clamp(lo as f64, cap as f64) as i64;
+        clamped.clamp(lo, cap)
+    };
+    Some((floor_val, floor_val.saturating_add(1)))
+}
+
+fn split_open_lower(approx: f64, hi: i64) -> Option<(i64, i64)> {
+    let min_lo = -domain::BOUND_LIMIT + 1;
+    if hi <= min_lo {
+        return None;
+    }
+    let ceil_val = if !approx.is_finite() || approx <= (-domain::BOUND_LIMIT as f64) {
+        hi.saturating_sub(hi.saturating_sub(min_lo) / 2)
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped within min_lo..hi inside +/-BOUND_LIMIT"
+        )]
+        let clamped = approx.ceil().clamp(min_lo as f64, hi as f64) as i64;
+        clamped.clamp(min_lo, hi)
+    };
+    Some((ceil_val.saturating_sub(1), ceil_val))
+}
+
+fn split_open_both(approx: f64) -> (i64, i64) {
+    let lim = domain::BOUND_LIMIT - 1;
+    let floor_val = if !approx.is_finite() || approx.abs() >= (domain::BOUND_LIMIT as f64) {
+        0
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped strictly within +/- (BOUND_LIMIT - 1)"
+        )]
+        let clamped = approx.floor().clamp((-lim) as f64, lim as f64) as i64;
+        clamped.clamp(-lim, lim)
+    };
+    (floor_val, floor_val.saturating_add(1))
 }
 
 /// Disposition when a node's LP relaxation halts early without proving infeasibility or optimality.

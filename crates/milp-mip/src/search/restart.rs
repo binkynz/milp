@@ -1012,14 +1012,17 @@ fn settle_exhausted_tree(
     }
     let orig_prob = &input.ctx.problems.original_problem;
     let base_pt = incumbent.and_then(|inc| search::recession::incumbent_to_point(orig_prob, inc));
+    let held_ids = &coord.held_level_ids;
+    let held_levels = proof::HeldLevels::Only(held_ids);
     let mut clk = clock::DetClock::new(
         clock::WorkerId::MAIN,
         input.mip_policy.execution.family_weights(),
     );
-    let recession = search::recession::settle_at(
+    let recession = search::recession::settle_at_with_held_levels(
         orig_prob,
         input.active_level,
         base_pt.as_ref(),
+        held_levels,
         input.mip_policy,
         input.cancel,
         &mut clk,
@@ -1027,26 +1030,23 @@ fn settle_exhausted_tree(
     global_clock.merge_deltas([clk.take_delta()]);
     match recession {
         search::recession::Recession::Ray(ray) => {
-            if incumbent.is_some() && base_pt.is_some() {
+            let valid_at_orig = base_pt.is_some()
+                || !search::recession::has_unfixed_indicators_or_families(orig_prob);
+            if incumbent.is_some() && valid_at_orig {
                 coord.best_dual_bound = None;
                 (search::SolveStatus::Unbounded, Some(ray))
             } else {
-                coord.best_dual_bound = None;
                 (
                     commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
                     None,
                 )
             }
         }
-        search::recession::Recession::Bounded => {
-            coord.best_dual_bound = None;
-            (
-                commit::strict_anytime_stop_status(incumbent, clock::StopReason::Fault),
-                None,
-            )
-        }
+        search::recession::Recession::Bounded => (
+            commit::strict_anytime_stop_status(incumbent, clock::StopReason::WorkLimit),
+            None,
+        ),
         search::recession::Recession::Undecided { reason } => {
-            coord.best_dual_bound = None;
             (commit::strict_anytime_stop_status(incumbent, reason), None)
         }
     }
@@ -1103,13 +1103,13 @@ pub(crate) fn finalize_tree_search(
             clock::WorkerId::MAIN,
             input.mip_policy.execution.family_weights(),
         );
-        if let Ok(orig_ray) = search::pure_lp::original_ray_at(
+        if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
             Some(cand_ray.clone()),
             &input.ctx.problems.original_problem,
             input.active_level,
+            proof::HeldLevels::Only(&coord.held_level_ids),
             None,
-            input.mip_policy,
-            input.cancel,
+            (input.mip_policy, input.cancel),
             &mut ray_clk,
         ) {
             final_status = search::SolveStatus::InfeasibleOrUnbounded;
@@ -1123,27 +1123,32 @@ pub(crate) fn finalize_tree_search(
         } if reason != clock::StopReason::Cancelled
     ) && let Some(ref inc) = polished_inc
         && let Some(ref cand_ray) = input.candidate_ray
-        && let Some(pt) =
-            search::recession::incumbent_to_point(&input.ctx.problems.original_problem, inc)
     {
-        let mut ray_clk = clock::DetClock::new(
-            clock::WorkerId::MAIN,
-            input.mip_policy.execution.family_weights(),
-        );
-        if let Ok(orig_ray) = search::pure_lp::original_ray_at(
-            Some(cand_ray.clone()),
-            &input.ctx.problems.original_problem,
-            input.active_level,
-            Some(&pt),
-            input.mip_policy,
-            input.cancel,
-            &mut ray_clk,
-        ) {
-            coord.best_dual_bound = None;
-            final_status = search::SolveStatus::Unbounded;
-            ray = Some(orig_ray);
+        let pt = search::recession::incumbent_to_point(&input.ctx.problems.original_problem, inc);
+        let valid_without_pt = pt.is_some()
+            || !search::recession::has_unfixed_indicators_or_families(
+                &input.ctx.problems.original_problem,
+            );
+        if valid_without_pt {
+            let mut ray_clk = clock::DetClock::new(
+                clock::WorkerId::MAIN,
+                input.mip_policy.execution.family_weights(),
+            );
+            if let Ok(orig_ray) = search::pure_lp::original_ray_at_with_held_levels(
+                Some(cand_ray.clone()),
+                &input.ctx.problems.original_problem,
+                input.active_level,
+                proof::HeldLevels::Only(&coord.held_level_ids),
+                pt.as_ref(),
+                (input.mip_policy, input.cancel),
+                &mut ray_clk,
+            ) {
+                coord.best_dual_bound = None;
+                final_status = search::SolveStatus::Unbounded;
+                ray = Some(orig_ray);
+            }
+            global_clock.merge_deltas([ray_clk.take_delta()]);
         }
-        global_clock.merge_deltas([ray_clk.take_delta()]);
     }
 
     if matches!(

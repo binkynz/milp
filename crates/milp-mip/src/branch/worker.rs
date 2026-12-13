@@ -790,7 +790,7 @@ fn run_node_step_inner(
         let _ = &mut lp_outcome;
 
         match lp_outcome {
-            session::LpOutcome::Infeasible { .. } => {
+            session::LpOutcome::Infeasible { verified: true, .. } => {
                 if let Some(clauses) = tables.clauses.as_deref_mut() {
                     learn::ConflictAnalyzer::record_farkas_infeasible(
                         (spec.ctx, node, worker.policies.mip),
@@ -806,6 +806,33 @@ fn run_node_step_inner(
                     );
                 }
                 break NodeStepKind::ClosedInfeasible;
+            }
+            session::LpOutcome::Infeasible {
+                verified: false, ..
+            } => {
+                break match spawn::resolve_unsolved_continuation(
+                    spawn::UnsolvedRequest {
+                        ctx: spec.ctx,
+                        node,
+                        incumbent_bound: spec.incumbent_bound,
+                        worker_id: worker.runtime.worker_id,
+                    },
+                    &worker.relaxation.trail,
+                    &mut worker.relaxation.lp,
+                    &mut worker.runtime.node_allocator,
+                    &mut worker.runtime.clock,
+                ) {
+                    spawn::UnsolvedContinuation::ClosedDominated => NodeStepKind::ClosedDominated,
+                    spawn::UnsolvedContinuation::Branched { step, children } => {
+                        NodeStepKind::Branched { step, children }
+                    }
+                    spawn::UnsolvedContinuation::Paused { task, updated_node } => {
+                        NodeStepKind::Paused {
+                            task,
+                            updated_node: *updated_node,
+                        }
+                    }
+                };
             }
             session::LpOutcome::Cutoff { .. } => {
                 break NodeStepKind::ClosedCutoff;
@@ -1212,7 +1239,7 @@ fn handle_optimal_node(
                     NodeStepKind::Branched { step, children }
                 } else {
                     NodeStepKind::IntegralRejected {
-                        closure_proof: eval::LeafClosureProof::Proven,
+                        closure_proof: eval::LeafClosureProof::Unproved,
                     }
                 }
             }

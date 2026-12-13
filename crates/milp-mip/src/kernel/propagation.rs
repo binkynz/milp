@@ -1323,8 +1323,51 @@ impl Propagation {
             }
         }
 
-        if lit_is_inactive && ind.mode.includes_only_if() && payload_guaranteed {
-            return StepOutcome::Conflict(Some(ind.id));
+        if lit_is_inactive && ind.mode.includes_only_if() {
+            if payload_guaranteed {
+                return StepOutcome::Conflict(Some(ind.id));
+            }
+            let terms = self.model.indicator_terms(ind_slot);
+            let all_int = terms.iter().all(|t| {
+                t.coeff == 0
+                    || self
+                        .boxes_cache
+                        .get(t.column.slot())
+                        .is_some_and(|b| b.integrality == column::Integrality::Integer)
+            });
+            let negated_range = if all_int {
+                match ind.range {
+                    domain::Range::AtLeast(lo) => lo.checked_sub(1).map(domain::Range::AtMost),
+                    domain::Range::AtMost(hi) => hi.checked_add(1).map(domain::Range::AtLeast),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(neg_range) = negated_range {
+                for idx in 0..ind.len {
+                    let Some(&term) = self.model.indicator_terms(ind_slot).get(idx) else {
+                        continue;
+                    };
+                    let Some(&cbox) = self.boxes_cache.get(term.column.slot()) else {
+                        continue;
+                    };
+                    let Some(cur_act) = self.ind_act.get(ind_slot).copied() else {
+                        continue;
+                    };
+                    if let Some(lit) = derive_bound_literal(term, cbox, cur_act, neg_range) {
+                        match self.apply_literal(
+                            trail,
+                            lit,
+                            trail::TrailReason::Constraint { id: ind.id },
+                            clock,
+                        ) {
+                            Ok(n) => added = added.saturating_add(n),
+                            Err(()) => return StepOutcome::Conflict(Some(ind.id)),
+                        }
+                    }
+                }
+            }
         }
 
         StepOutcome::Ok(added)
