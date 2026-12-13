@@ -307,23 +307,34 @@ fn verify_indicators_and_cardinalities_exact(
     values: &[number::Rational],
     clock: &mut clock::DetClock,
 ) -> bool {
+    let flush_scan = |clock: &mut clock::DetClock, ops: usize| {
+        if ops > 0 {
+            clock.record(
+                clock::CounterFamily::Scan,
+                u64::try_from(ops.div_ceil(8).max(1)).unwrap_or(1),
+            );
+        }
+    };
     let mut scan_ops = 0_usize;
     for (slot, ind) in km.indicators().iter().enumerate() {
         let ind_terms = km.indicator_terms(slot);
         scan_ops = scan_ops.saturating_add(ind_terms.len().max(1));
         let Some(lit_val) = values.get(ind.literal.slot()) else {
+            flush_scan(clock, scan_ops);
             return false;
         };
         let active_target = ind.active_on.value();
         let lit_active = lit_val.as_i128() == Some(i128::from(active_target));
         let lit_inactive = lit_val.as_i128() == Some(i128::from(ind.active_on.other().value()));
         if !lit_active && !lit_inactive {
+            flush_scan(clock, scan_ops);
             return false;
         }
 
         let mut act = BigRational::zero();
         for term in ind_terms {
             let Some(val) = values.get(term.column.slot()) else {
+                flush_scan(clock, scan_ops);
                 return false;
             };
             act += val.to_big_rational() * BigInt::from(term.coeff);
@@ -337,12 +348,7 @@ fn verify_indicators_and_cardinalities_exact(
             _ => false,
         };
         if !holds {
-            if scan_ops > 0 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-            }
+            flush_scan(clock, scan_ops);
             return false;
         }
     }
@@ -353,12 +359,15 @@ fn verify_indicators_and_cardinalities_exact(
         let mut ones: i128 = 0;
         for col in cols_slice {
             let Some(val) = values.get(col.slot()) else {
+                flush_scan(clock, scan_ops);
                 return false;
             };
             let Some(int_v) = val.as_i128() else {
+                flush_scan(clock, scan_ops);
                 return false;
             };
             if int_v != 0 && int_v != 1 {
+                flush_scan(clock, scan_ops);
                 return false;
             }
             ones = ones.saturating_add(int_v);
@@ -370,21 +379,11 @@ fn verify_indicators_and_cardinalities_exact(
             problem::constraint::CardinalitySense::Equal => ones == rhs,
         };
         if !holds {
-            if scan_ops > 0 {
-                clock.record(
-                    clock::CounterFamily::Scan,
-                    u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
-                );
-            }
+            flush_scan(clock, scan_ops);
             return false;
         }
     }
-    if scan_ops > 0 {
-        clock.record(
-            clock::CounterFamily::Scan,
-            u64::try_from(scan_ops.div_ceil(8).max(1)).unwrap_or(1),
-        );
-    }
+    flush_scan(clock, scan_ops);
 
     true
 }

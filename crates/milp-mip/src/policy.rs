@@ -1540,6 +1540,9 @@ impl Default for LedgerPolicy {
     }
 }
 
+/// Maximum sliding-window size supported by [`DiveAndPumpPolicy::bandit_window`] and [`crate::heur::HeuristicLedger`].
+pub const MAX_DIVE_BANDIT_WINDOW: u32 = 32;
+
 /// LP diving bandit and feasibility pump heuristic controls.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1548,7 +1551,7 @@ impl Default for LedgerPolicy {
 pub struct DiveAndPumpPolicy {
     /// Selection strategy across diving rules.
     pub bandit_mode: DiveBanditMode,
-    /// Sliding-window size for UCB reward aggregation.
+    /// Sliding-window size for UCB reward aggregation (`1..=MAX_DIVE_BANDIT_WINDOW`).
     pub bandit_window: PositiveCount,
     /// Exploration bonus coefficient in per-mille units (`1_414` ≈ `sqrt(2)`).
     pub bandit_exploration_per_mille: ScalePerMille,
@@ -1561,6 +1564,22 @@ pub struct DiveAndPumpPolicy {
     /// Relaxation exactness used while steering internal dive steps (all candidate
     /// solutions still undergo full original-model exact checks before acceptance).
     pub dive_lp_bound_mode: BoundEvalMode,
+}
+
+impl DiveAndPumpPolicy {
+    /// Validates diving bandit window bounds.
+    pub const fn validate(&self) -> Result<(), PolicyError> {
+        if self.bandit_window.get() > MAX_DIVE_BANDIT_WINDOW {
+            return Err(PolicyError::U64OutOfRange {
+                field: "heur.dive_and_pump.bandit_window",
+                value: self.bandit_window.get() as u64,
+                min: 1,
+                max: MAX_DIVE_BANDIT_WINDOW as u64,
+            });
+        }
+
+        Ok(())
+    }
 }
 
 impl Default for DiveAndPumpPolicy {
@@ -1664,9 +1683,13 @@ pub struct HeurPolicy {
 }
 
 impl HeurPolicy {
-    /// Validates primal heuristic ledger and sub-MIP limits.
+    /// Validates primal heuristic ledger, dive/pump, and sub-MIP limits.
     pub const fn validate(&self) -> Result<(), PolicyError> {
         if let Err(err) = self.ledger.validate() {
+            return Err(err);
+        }
+
+        if let Err(err) = self.dive_and_pump.validate() {
             return Err(err);
         }
 
@@ -2451,6 +2474,17 @@ mod tests {
         assert!(matches!(
             mip.validate(),
             Err(policy::PolicyError::ZeroCount { .. })
+        ));
+
+        mip = policy::MipPolicy::default();
+        mip.heur.dive_and_pump.bandit_window =
+            policy::PositiveCount::const_new(policy::MAX_DIVE_BANDIT_WINDOW + 1);
+        assert!(matches!(
+            mip.validate(),
+            Err(policy::PolicyError::U64OutOfRange {
+                field: "heur.dive_and_pump.bandit_window",
+                ..
+            })
         ));
     }
 

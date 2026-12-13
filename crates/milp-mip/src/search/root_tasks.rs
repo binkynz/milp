@@ -205,10 +205,26 @@ fn run_dive_worker_task(
         &env.mip_policy.execution.family_weights(),
         &env.ctx.problems.kernel_model,
     );
-    let stage_cap = env
-        .worker_stage_budget_sub_ticks
-        .min(dive_worker_budget_for_env(env, setup_sub))
-        .max(1);
+    let dive_budget = dive_worker_budget_for_env(env, setup_sub);
+    if dive_budget == 0 {
+        return Ok(RootTaskOutput {
+            role: search::RootTaskRole::DiveWorker,
+            worker_id,
+            lp_outcome: None,
+            aux_settlement: None,
+            candidates: Vec::new(),
+            separated_cuts: Vec::new(),
+            fixings: Vec::new(),
+            ledger: heur::HeuristicLedger::new(),
+            metrics_delta: delta,
+            clock_delta: clk.take_delta(),
+            primals: None,
+            basis: None,
+            reduced_costs: None,
+            lp_session: None,
+        });
+    }
+    let stage_cap = env.worker_stage_budget_sub_ticks.min(dive_budget).max(1);
     let mut frame = clk.push_bounded_frame_sub_ticks(stage_cap, env.stop_cap());
     let mut suite_driver = Box::new(suite::HeurSuite::new(
         env.mip_policy.heur,
@@ -380,7 +396,10 @@ fn root_worker_rules(
     }
 
     let ranked = heur::ledger::DiveBandit::rank_arms_from_ledger(ledger, dive_pol);
-    let arm_idx = (worker_id.index().saturating_add(round_index as usize)) % ranked.len();
+    let arm_idx = (worker_id
+        .index()
+        .saturating_add(usize::try_from(round_index).unwrap_or(usize::MAX)))
+        % ranked.len();
     let arm = ranked
         .get(arm_idx)
         .copied()

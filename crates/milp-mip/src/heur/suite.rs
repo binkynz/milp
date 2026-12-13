@@ -1674,6 +1674,7 @@ impl HeurSuite {
             if req.stage == heur::ExecutionStage::Tree {
                 self.ledger.record_tree_dive_family(delta);
                 self.ledger.record_tree_work(rule_spent_total);
+                self.ledger.record_tree_call(rule.slot(), rule_spent_total);
                 self.ledger
                     .record_tree_lp_checkpoint(rule.slot(), tree_lp_sub);
             }
@@ -1957,8 +1958,14 @@ impl HeurSuite {
                     )
                 {
                     let dive_rule = ledger::RuleFamily::Dive(arm);
+                    let fam_stat = self.ledger.slot(ledger::DIVE_FAMILY_SLOT);
+                    let due_slot = if fam_stat.tree_calls > 0 {
+                        ledger::DIVE_FAMILY_SLOT
+                    } else {
+                        dive_rule.slot()
+                    };
                     if self.ledger.is_tree_slot_due(
-                        dive_rule.slot(),
+                        due_slot,
                         tree_lp_sub,
                         has_incumbent,
                         &self.heur_policy.ledger,

@@ -1148,8 +1148,8 @@ fn run_single_thread_steering_heuristics(
     let setup_sub =
         search::root::lp_role_setup_sub_ticks(&mip_policy.execution.family_weights(), km);
     for (search_cap, rules) in passes {
-        if best_incumbent.is_some() {
-            break;
+        if search_cap == 0 || best_incumbent.is_some() {
+            continue;
         }
         let setup_rules = rules
             .iter()

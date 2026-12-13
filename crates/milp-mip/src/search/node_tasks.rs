@@ -1625,6 +1625,11 @@ fn run_tree_heur_pass(
         .candidates
         .iter()
         .filter(|c| c.point.slot == heur_slot || jump_work == 0)
+        .filter(|c| {
+            view.incumbent_bound
+                .as_ref()
+                .is_none_or(|inc| c.point.objective < *inc)
+        })
         .min_by(|a, b| a.point.objective.cmp(&b.point.objective));
     let delta_outcome = if main_cand.is_some() {
         heur::SlotOutcome::FoundSolution

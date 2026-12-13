@@ -1083,8 +1083,8 @@ impl DiveBandit {
         Self {
             mode: cfg.bandit_mode,
             window_cap: usize::try_from(cfg.bandit_window.get())
-                .unwrap_or(32)
-                .max(1),
+                .unwrap_or(heur::LEDGER_BANDIT_WINDOW_CAP)
+                .clamp(1, heur::LEDGER_BANDIT_WINDOW_CAP),
             exploration_per_mille: cfg.bandit_exploration_per_mille.get(),
             round_robin_cursor: 0,
             total_pulls: 0,
@@ -1335,16 +1335,10 @@ impl DiveBandit {
             .unwrap_or(heur::LEDGER_BANDIT_WINDOW_CAP)
             .clamp(1, heur::LEDGER_BANDIT_WINDOW_CAP);
         let mut scratch = [heur::BanditWindowSample::default(); heur::LEDGER_BANDIT_WINDOW_CAP];
-        let mut counts = [0_usize; 8];
         let mut total_pulls = 0_usize;
         for arm in DiveArm::ALL {
-            let idx = arm.index();
-            if let Some(ring) = windows.get(idx) {
-                let n = ring.copy_recent(window_cap, &mut scratch);
-                if let Some(c) = counts.get_mut(idx) {
-                    *c = n;
-                }
-                total_pulls = total_pulls.saturating_add(n);
+            if let Some(ring) = windows.get(arm.index()) {
+                total_pulls = total_pulls.saturating_add(ring.effective_len(window_cap));
             }
         }
         if total_pulls == 0 {

@@ -330,7 +330,7 @@ impl LedgerDelta {
 }
 
 /// Capacity of each per-arm sliding observation window on [`HeuristicLedger`].
-pub(crate) const LEDGER_BANDIT_WINDOW_CAP: usize = 32;
+pub(crate) const LEDGER_BANDIT_WINDOW_CAP: usize = policy::MAX_DIVE_BANDIT_WINDOW as usize;
 
 /// Single compact observation stored in a fixed-capacity sliding bandit window.
 ///
@@ -428,7 +428,7 @@ impl BanditWindowRing {
         }
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "cursor wraps modulo LEDGER_BANDIT_WINDOW_CAP (64)"
+            reason = "cursor wraps modulo LEDGER_BANDIT_WINDOW_CAP (32)"
         )]
         {
             self.cursor = ((idx + 1) % LEDGER_BANDIT_WINDOW_CAP) as u16;
@@ -436,6 +436,13 @@ impl BanditWindowRing {
         if usize::from(self.len) < LEDGER_BANDIT_WINDOW_CAP {
             self.len = self.len.saturating_add(1);
         }
+    }
+
+    #[must_use]
+    pub(crate) fn effective_len(&self, max_window: usize) -> usize {
+        usize::from(self.len)
+            .min(max_window.max(1))
+            .min(LEDGER_BANDIT_WINDOW_CAP)
     }
 
     pub(crate) fn merge_from(&mut self, peer: &Self) {
