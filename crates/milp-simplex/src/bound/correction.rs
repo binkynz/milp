@@ -109,7 +109,10 @@ impl Corrector {
         if held.is_some() {
             return held;
         }
-        if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+        if budget.is_some()
+            && (effort.refusal() == Some(effort::Refusal::Allowance)
+                || budget.is_some_and(|b| b.exceeded(model.pass(), effort)))
+        {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
@@ -194,16 +197,28 @@ impl Corrector {
                 allowance.min(b.kernel_allowance::<I>(model_pass, effort))
             });
             let mut round_cap = round_start_cap;
-            let (deltas, torn) =
-                peeling::Peeling::<I>::new(model, &listed, &barred, (reduced, &mut *effort))?
-                    .solve_with_budget((&mut round_cap, &mut *effort), (model_pass, budget))?;
+            let (deltas, torn) = peeling::Peeling::<I>::new_with_budget(
+                model,
+                &listed,
+                &barred,
+                (reduced, &mut *effort),
+                (model_pass, budget),
+            )?
+            .solve_with_budget((&mut round_cap, &mut *effort), (model_pass, budget))?;
             allowance = allowance.saturating_sub(round_start_cap.saturating_sub(round_cap));
-            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+            if budget.is_some()
+                && (effort.refusal() == Some(effort::Refusal::Allowance)
+                    || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+            {
                 effort.refuse(effort::Refusal::Allowance);
                 return None;
             }
             unread |= torn == peeling::Torn::Unread;
             let candidate = Corrected::new(model, scaled, reduced, &deltas, effort)?;
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
 
             let mut changed = false;
             for row in candidate.picked_rows(model, effort)? {
@@ -460,7 +475,10 @@ impl Widening {
         budget: Option<effort::Budget>,
     ) -> Option<(value::Value, Option<Correction>, Option<listing::Widened>)> {
         let model_pass = model.pass();
-        if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+        if budget.is_some()
+            && (effort.refusal() == Some(effort::Refusal::Allowance)
+                || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+        {
             effort.refuse(effort::Refusal::Allowance);
             return None;
         }
@@ -507,6 +525,13 @@ impl Widening {
                 effort,
                 budget,
             ) else {
+                if budget.is_some()
+                    && (effort.refusal() == Some(effort::Refusal::Allowance)
+                        || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+                {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 continue;
             };
             if let Some((value, correction)) = corrected.bound(model, boxes, grid.exponent, effort)
@@ -741,12 +766,33 @@ pub(super) mod peeling {
 
     impl<I: integer::Integer> Peeling<I> {
         // The system of the columns `equations`, over every row not `barred`, with R_j on the right.
+        #[cfg(test)]
         pub(crate) fn new(
             model: &model::Model,
             equations: &[u32],
             barred: &[bool],
             (reduced, effort): (&index::Vec<slot::Var, wide::Wide>, &mut effort::Effort),
         ) -> Option<Peeling<I>> {
+            Peeling::new_with_budget(
+                model,
+                equations,
+                barred,
+                (reduced, effort),
+                (counter::Pass::over(0), None),
+            )
+        }
+
+        pub(crate) fn new_with_budget(
+            model: &model::Model,
+            equations: &[u32],
+            barred: &[bool],
+            (reduced, effort): (&index::Vec<slot::Var, wide::Wide>, &mut effort::Effort),
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
+        ) -> Option<Peeling<I>> {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let mut unknown_of: Vec<Option<system::UnknownId>> =
                 vec![None; usize::try_from(model.rows()).ok()?];
             let mut unknowns: index::Vec<system::UnknownId, system::Unknown> = index::Vec::new();
@@ -754,7 +800,11 @@ pub(super) mod peeling {
             let mut terms = Vec::new();
             let mut rhs = Vec::new();
 
-            for &column in equations {
+            for (col_idx, &column) in equations.iter().enumerate() {
+                if (col_idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 for (row, coeff) in model.by_column().line(column)? {
                     effort.scanned(1);
                     if *barred.get(row.slot())? {
@@ -785,6 +835,10 @@ pub(super) mod peeling {
                 )));
             }
 
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let equations = system::Equations::new(starts, terms, rhs);
             let appearances = system::Appearances::from_equations(&equations, &unknowns)?;
             let mut equation_states = index::Vec::new();
@@ -832,31 +886,35 @@ pub(super) mod peeling {
                 (allowance, &mut *effort),
                 (model_pass, budget),
             );
-            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+            if budget.is_some()
+                && (effort.refusal() == Some(effort::Refusal::Allowance)
+                    || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+            {
                 effort.refuse(effort::Refusal::Allowance);
                 return None;
             }
-            let ended = match torn
-                .as_ref()
-                .map(|values| self.equations.satisfied(values, effort))
-            {
+            let ended = match torn.as_ref().map(|values| {
+                self.equations
+                    .satisfied_with_budget(values, effort, (model_pass, budget))
+            }) {
                 Some(Some(true)) => Torn::Kept,
                 Some(Some(false)) => Torn::Failed,
                 Some(None) | None => Torn::Unread,
             };
+            if budget.is_some()
+                && (effort.refusal() == Some(effort::Refusal::Allowance)
+                    || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+            {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let values = match torn {
                 Some(values) if ended == Torn::Kept => values,
-                _ => {
-                    if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
-                        effort.refuse(effort::Refusal::Allowance);
-                        return None;
-                    }
-                    self.copied(effort).values(
-                        Tearing::Off,
-                        (allowance, effort),
-                        (model_pass, budget),
-                    )?
-                }
+                _ => self.copied(effort).values(
+                    Tearing::Off,
+                    (allowance, effort),
+                    (model_pass, budget),
+                )?,
             };
 
             Some((
@@ -896,15 +954,30 @@ pub(super) mod peeling {
             let mut values = index::Vec::new();
             values.fill(self.unknowns.count(), integer::Fraction::ZERO);
 
-            for &step in &forward {
+            for (idx, &step) in forward.iter().enumerate() {
+                if (idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 *values.get_mut(step.unknown)? = self.equations.fixed(step, &values, effort)?;
             }
             if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
                 return None;
             }
-            self.kernel(&mut values, (allowance, effort))?;
-            for &step in backward.iter().rev() {
+            self.kernel(&mut values, (allowance, effort), (model_pass, budget))?;
+            if budget.is_some()
+                && (effort.refusal() == Some(effort::Refusal::Allowance)
+                    || budget.is_some_and(|b| b.exceeded(model_pass, effort)))
+            {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
+            for (idx, &step) in backward.iter().rev().enumerate() {
+                if (idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 *values.get_mut(step.unknown)? = self.equations.fixed(step, &values, effort)?;
             }
             Some(values)
@@ -1022,6 +1095,7 @@ pub(super) mod peeling {
             &mut self,
             values: &mut index::Vec<system::UnknownId, integer::Fraction<I>>,
             (allowance, effort): (&mut u64, &mut effort::Effort),
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
         ) -> Option<()> {
             effort.scanned(self.lists());
             let mut column_of: index::Vec<system::UnknownId, Option<u32>> = index::Vec::new();
@@ -1035,7 +1109,11 @@ pub(super) mod peeling {
             }
 
             let mut system = Vec::new();
-            for (equation, state) in self.equation_states.iter() {
+            for (eq_idx, (equation, state)) in self.equation_states.iter().enumerate() {
+                if (eq_idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 if state.state.is_solved() || state.live == 0 {
                     continue;
                 }
@@ -1282,7 +1360,7 @@ mod peeling_system {
 
     use crate::bound::effort;
     use crate::index::{self, Key as _};
-    use crate::slot;
+    use crate::{counter, slot};
 
     // Typed index of an unknown row delta inside a peeling system.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1476,15 +1554,24 @@ mod peeling_system {
         // term. Over fractions each term and each equation's comparison is a fraction operation;
         // over the common denominator each value's step to it and back is, and each term and each
         // equation's comparison is an integer operation.
-        pub(super) fn satisfied(
+        pub(super) fn satisfied_with_budget(
             &self,
             values: &index::Vec<UnknownId, integer::Fraction<I>>,
             effort: &mut effort::Effort,
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
         ) -> Option<bool> {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             if I::CORRECTION_ONLY {
-                return self.satisfied_over_common(values, effort);
+                return self.satisfied_over_common(values, effort, (model_pass, budget));
             }
             for (slot, &rhs) in (0_u32..).zip(self.rhs.iter()) {
+                if (slot & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 let terms = self.terms(EquationId::from_slot(slot))?;
                 effort.fraction::<I>(effort::Effort::count(terms.len().saturating_add(1)));
                 let mut sum = integer::Fraction::ZERO;
@@ -1506,26 +1593,42 @@ mod peeling_system {
             &self,
             values: &index::Vec<UnknownId, integer::Fraction<I>>,
             effort: &mut effort::Effort,
+            (model_pass, budget): (counter::Pass, Option<effort::Budget>),
         ) -> Option<bool> {
             effort.fraction::<I>(effort::Effort::count(
                 values.values().len().saturating_mul(2),
             ));
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             let mut common = I::ONE;
-            for value in values.values() {
+            for (idx, value) in values.values().iter().enumerate() {
+                if (idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 let shared = common.gcd(&value.denominator())?;
                 common = common
                     .checked_mul(&integer::Division::exact(&value.denominator(), &shared)?)?;
             }
-            let scaled = values
-                .values()
-                .iter()
-                .map(|value| {
+            let mut scaled = Vec::with_capacity(values.values().len());
+            for (idx, value) in values.values().iter().enumerate() {
+                if (idx & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
+                scaled.push(
                     value
                         .numerator()
-                        .checked_mul(&integer::Division::exact(&common, &value.denominator())?)
-                })
-                .collect::<Option<Vec<I>>>()?;
+                        .checked_mul(&integer::Division::exact(&common, &value.denominator())?)?,
+                );
+            }
             for (slot, &rhs) in (0_u32..).zip(self.rhs.iter()) {
+                if (slot & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 let terms = self.terms(EquationId::from_slot(slot))?;
                 effort.integer::<I>(effort::Effort::count(terms.len().saturating_add(2)));
                 let mut sum = I::ZERO;

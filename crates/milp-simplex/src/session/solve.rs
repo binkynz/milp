@@ -933,7 +933,6 @@ pub(in crate::session) mod root {
             let (scaled, reduced, common) = evaluated.evaluation().parts();
             let barred = shift::Interior::barred(model, state);
 
-            let budget = crate::bound::effort::Budget::from_clock(clock);
             let current = matches!(&self.found, Some(cached) if cached.objective == id);
             if !current {
                 let largest = scaled
@@ -949,17 +948,42 @@ pub(in crate::session) mod root {
                     (&mut *counters, &mut *verified),
                     clock,
                 ) {
-                    Some(point) => {
-                        let verify_budget = crate::bound::effort::Budget::from_clock(clock);
-                        shift::Interior::verify_with_budget(
+                    AuxiliaryOutcome::Found(point) => {
+                        let verify_budget = effort::Budget::from_clock(clock);
+                        match shift::Interior::verify_with_budget(
                             (model, scaling, state),
                             (&point.duals, point.margins == Margins::Open),
                             objective,
                             (&mut *verified, &mut *projected),
                             verify_budget,
-                        )?
+                        )? {
+                            shift::VerifyOutcome::Verified(interior) => Ok(*interior),
+                            shift::VerifyOutcome::Declined(declined) => Err(declined),
+                            shift::VerifyOutcome::BudgetExhausted => {
+                                counters.rooted(efforts);
+                                for stage in &efforts {
+                                    proof::Proof::record_evaluation_clock(
+                                        counter::Pass::NONE,
+                                        stage,
+                                        clock,
+                                    );
+                                }
+                                return Ok(None);
+                            }
+                        }
                     }
-                    None => Err(shift::Declined::Unverified),
+                    AuxiliaryOutcome::Declined => Err(shift::Declined::Unverified),
+                    AuxiliaryOutcome::BudgetExhausted => {
+                        counters.rooted(efforts);
+                        for stage in &efforts {
+                            proof::Proof::record_evaluation_clock(
+                                counter::Pass::NONE,
+                                stage,
+                                clock,
+                            );
+                        }
+                        return Ok(None);
+                    }
                 };
                 self.found = Some(CachedInterior {
                     objective: id,
@@ -967,7 +991,8 @@ pub(in crate::session) mod root {
                 });
             }
 
-            let project_budget = crate::bound::effort::Budget::from_clock(clock).or(budget);
+            let project_budget = effort::Budget::from_clock(clock)
+                .map(|b| b.consume(verified.sub_ticks(counter::Pass::NONE, b.weights())));
             let outcome = match self.found.as_ref().map(|cached| &cached.result) {
                 Some(Ok(point)) => {
                     let boxes = state.domain().boxes();
@@ -1110,8 +1135,9 @@ pub(in crate::session) mod root {
         const OPEN: f64 = 1e-9;
 
         // The point's duals by row in model units, zero on every row in `barred`, and whether every
-        // margin came out open; none where no try ends at an optimum within `cap` pivots in all. The
-        // tries' pivots and touched entries join `counters`; building each LP is a pass in `effort`.
+        // margin came out open; declined where no try ends at an optimum within `cap` pivots in
+        // all, or budget-exhausted when the caller's frame clock expires. The tries' pivots and
+        // touched entries join `counters`; building each LP is a pass in `effort`.
         fn solve(
             model: &model::Model,
             barred: &[bool],
@@ -1119,8 +1145,11 @@ pub(in crate::session) mod root {
             cap: solve::Pivots,
             (counters, effort): (&mut counter::Counters, &mut effort::Effort),
             clock: &mut clock::DetClock,
-        ) -> Option<Point> {
-            let mut costs = vec![0_i64; usize::try_from(model.columns()).ok()?];
+        ) -> AuxiliaryOutcome {
+            let Ok(column_count) = usize::try_from(model.columns()) else {
+                return AuxiliaryOutcome::Declined;
+            };
+            let mut costs = vec![0_i64; column_count];
             for &(var, cost) in objective {
                 if let Some(slot) = costs.get_mut(var.slot()) {
                     *slot = cost;
@@ -1133,12 +1162,45 @@ pub(in crate::session) mod root {
             }
             .clamp(4, 90);
 
-            Tries::new(u64::from(cap.get())).run(|offset, left| {
+            if clock.is_frame_expired()
+                || effort::Budget::from_clock(clock)
+                    .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
+            {
+                return AuxiliaryOutcome::BudgetExhausted;
+            }
+
+            match Tries::new(u64::from(cap.get())).run(|offset, left| {
+                if clock.is_frame_expired()
+                    || effort::Budget::from_clock(clock)
+                        .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
+                {
+                    return TryStep {
+                        ending: Ending::Capped,
+                        budget_exhausted: true,
+                        found: None,
+                        taken: 0,
+                    };
+                }
                 effort.scanned(model.pass().count());
+                if effort::Budget::from_clock(clock)
+                    .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort))
+                {
+                    return TryStep {
+                        ending: Ending::Capped,
+                        budget_exhausted: true,
+                        found: None,
+                        taken: 0,
+                    };
+                }
                 let exponent = exponent.saturating_add(offset).clamp(2, 90);
                 let Some(built) = Auxiliary::build(model, barred, &costs, (exponent, largest))
                 else {
-                    return (Ending::Unbuilt, None, 0);
+                    return TryStep {
+                        ending: Ending::Unbuilt,
+                        budget_exhausted: false,
+                        found: None,
+                        taken: 0,
+                    };
                 };
                 let lines =
                     u64::from(built.model.rows()).saturating_add(u64::from(built.model.columns()));
@@ -1182,8 +1244,20 @@ pub(in crate::session) mod root {
                 };
                 let taken = inner.counters();
                 counters.absorb(taken);
-                (ending, found, taken.pivots)
-            })
+                let budget_exhausted = clock.is_frame_expired()
+                    || effort::Budget::from_clock(clock)
+                        .is_some_and(|b| b.exceeded(counter::Pass::NONE, effort));
+                TryStep {
+                    ending,
+                    budget_exhausted,
+                    found,
+                    taken: taken.pivots,
+                }
+            }) {
+                TryOutcome::Found(point) => AuxiliaryOutcome::Found(point),
+                TryOutcome::Declined => AuxiliaryOutcome::Declined,
+                TryOutcome::BudgetExhausted => AuxiliaryOutcome::BudgetExhausted,
+            }
         }
 
         // The LP for one box exponent: the model, each row's dual column (none where the row may not
@@ -1325,6 +1399,27 @@ pub(in crate::session) mod root {
         left: u64,
     }
 
+    struct TryStep<T> {
+        ending: Ending,
+        budget_exhausted: bool,
+        found: Option<T>,
+        taken: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TryOutcome<T> {
+        Found(T),
+        Declined,
+        BudgetExhausted,
+    }
+
+    #[derive(Clone, Debug)]
+    enum AuxiliaryOutcome {
+        Found(Point),
+        Declined,
+        BudgetExhausted,
+    }
+
     impl Tries {
         // The first box, then 2^6 tighter, then 2^6 looser.
         const OFFSETS: [i32; 3] = [0, -6, 6];
@@ -1334,23 +1429,27 @@ pub(in crate::session) mod root {
         }
 
         // Runs `once` at each box offset in turn with the pivots left, while any are left; `once`
-        // gives how its try ended, what it found and the pivots it took. The first point found is
-        // the answer, and an end that `Ending::retries` does not name stops the tries with none.
-        fn run<T>(
-            mut self,
-            mut once: impl FnMut(i32, u64) -> (Ending, Option<T>, u64),
-        ) -> Option<T> {
+        // gives how its try ended, whether the frame budget expired, what it found and the pivots
+        // it took. The first point found is the answer; a budget exhaustion or an end that
+        // `Ending::retries` does not name stops the tries immediately.
+        fn run<T>(mut self, mut once: impl FnMut(i32, u64) -> TryStep<T>) -> TryOutcome<T> {
             for offset in Tries::OFFSETS {
                 if self.left == 0 {
                     break;
                 }
-                let (ending, found, taken) = once(offset, self.left);
-                self.left = self.left.saturating_sub(taken);
-                if found.is_some() || !ending.retries() {
-                    return found;
+                let step = once(offset, self.left);
+                self.left = self.left.saturating_sub(step.taken);
+                if let Some(found) = step.found {
+                    return TryOutcome::Found(found);
+                }
+                if step.budget_exhausted {
+                    return TryOutcome::BudgetExhausted;
+                }
+                if !step.ending.retries() {
+                    return TryOutcome::Declined;
                 }
             }
-            None
+            TryOutcome::Declined
         }
     }
 
@@ -1473,15 +1572,19 @@ pub(in crate::session) mod root {
         ) -> (Option<i32>, Vec<(i32, u64)>) {
             let mut seen = Vec::new();
             let mut next = endings.iter();
-            let found = super::Tries::new(pivots).run(|offset, left| {
+            let found = match super::Tries::new(pivots).run(|offset, left| {
                 seen.push((offset, left));
                 let ending = *next.next().unwrap();
-                (
+                super::TryStep {
                     ending,
-                    (ending == super::Ending::Found).then_some(offset),
+                    budget_exhausted: false,
+                    found: (ending == super::Ending::Found).then_some(offset),
                     taken,
-                )
-            });
+                }
+            }) {
+                super::TryOutcome::Found(offset) => Some(offset),
+                super::TryOutcome::Declined | super::TryOutcome::BudgetExhausted => None,
+            };
             (found, seen)
         }
 
@@ -1547,6 +1650,28 @@ pub(in crate::session) mod root {
             let (found, seen) = run(0, &[super::Ending::Found], 10);
             assert_eq!(found, None);
             assert!(seen.is_empty());
+        }
+
+        #[test]
+        fn tries_run_stops_immediately_on_budget_exhaustion() {
+            for ending in [
+                super::Ending::Capped,
+                super::Ending::Infeasible,
+                super::Ending::Unbuilt,
+            ] {
+                let mut seen = Vec::new();
+                let outcome = super::Tries::new(100).run(|offset, left| {
+                    seen.push((offset, left));
+                    super::TryStep {
+                        ending,
+                        budget_exhausted: true,
+                        found: None::<i32>,
+                        taken: 10,
+                    }
+                });
+                assert_eq!(outcome, super::TryOutcome::BudgetExhausted);
+                assert_eq!(seen, [(0, 100)]);
+            }
         }
     }
 }

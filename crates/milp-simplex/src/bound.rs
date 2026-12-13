@@ -409,19 +409,19 @@ pub(crate) mod effort {
                 })
         }
 
+        pub(crate) fn weights(self) -> clock::FamilyWeights {
+            self.weights
+        }
+
+        pub(crate) fn consume(self, sub_ticks: u64) -> Budget {
+            Budget {
+                max_sub_ticks: self.max_sub_ticks.saturating_sub(sub_ticks),
+                weights: self.weights,
+            }
+        }
+
         pub(crate) fn remaining_sub_ticks(self, model_pass: counter::Pass, effort: &Effort) -> u64 {
-            let (engine_ops, ops_384, ops_wide) = effort.clock_ops(model_pass);
-            let spent = self
-                .weights
-                .charge_for(clock::CounterFamily::Engine, engine_ops)
-                .saturating_add(
-                    self.weights
-                        .charge_for(clock::CounterFamily::Correction384, ops_384),
-                )
-                .saturating_add(
-                    self.weights
-                        .charge_for(clock::CounterFamily::CorrectionWide, ops_wide),
-                );
+            let spent = effort.sub_ticks(model_pass, self.weights);
             self.max_sub_ticks.saturating_sub(spent)
         }
 
@@ -592,6 +592,18 @@ pub(crate) mod effort {
             (engine_ops, ops_384, ops_wide)
         }
 
+        pub(crate) fn sub_ticks(
+            &self,
+            model_pass: counter::Pass,
+            weights: clock::FamilyWeights,
+        ) -> u64 {
+            let (engine_ops, ops_384, ops_wide) = self.clock_ops(model_pass);
+            weights
+                .charge_for(clock::CounterFamily::Engine, engine_ops)
+                .saturating_add(weights.charge_for(clock::CounterFamily::Correction384, ops_384))
+                .saturating_add(weights.charge_for(clock::CounterFamily::CorrectionWide, ops_wide))
+        }
+
         pub(crate) fn correction_ops(&self) -> (u64, u64) {
             let ops_384 = self
                 .narrow
@@ -638,7 +650,7 @@ pub(crate) mod evaluation {
     use crate::bound::{effort, multiplier};
     use crate::index::{self, Key as _};
     use crate::model::{self, column};
-    use crate::{slot, state};
+    use crate::{counter, slot, state};
 
     pub(crate) struct CoarserGrid {
         pub(crate) scaled: index::Vec<slot::Row, i128>,
@@ -815,21 +827,25 @@ pub(crate) mod evaluation {
         // Y and every R_j exactly over 2^E for multipliers no clamp leaves on a steering side of a
         // row, whatever sides the reduced costs pick: an interior dual point's check reads every one.
         // None where the sum leaves its range. `effort` gains the reduced costs' pass.
-        pub(crate) fn exact(
+        pub(crate) fn exact_with_budget(
             &mut self,
             multipliers: &multiplier::Multipliers,
-            model: &model::Model,
-            boxes: &index::Vec<slot::Var, column::Bounds>,
+            (model, boxes): (&model::Model, &index::Vec<slot::Var, column::Bounds>),
             objective: &[(slot::Var, i64)],
             effort: &mut effort::Effort,
+            budget: Option<effort::Budget>,
         ) -> Option<()> {
+            if budget.is_some_and(|b| b.exceeded(counter::Pass::NONE, effort)) {
+                effort.refuse(effort::Refusal::Allowance);
+                return None;
+            }
             if multipliers.lean_on_steering(model) {
                 return None;
             }
             if self.evaluate(multipliers, model, boxes, objective) == Reading::Overflow {
                 return None;
             }
-            self.reduce(model, effort)
+            self.reduce_with_budget(model, effort, (counter::Pass::NONE, budget))
         }
 
         // Y and R over 2^E of the last evaluation, with E.
@@ -902,15 +918,21 @@ pub(crate) mod evaluation {
             effort: &mut effort::Effort,
             budget: Option<effort::Budget>,
         ) -> Reading {
-            if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+            let model_pass = model.pass();
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
                 return Reading::Refused;
             }
-            if self.reduce(model, effort).is_none() {
-                effort.refuse(effort::Refusal::Width);
+            if self
+                .reduce_with_budget(model, effort, (model_pass, budget))
+                .is_none()
+            {
+                if effort.refusal() != Some(effort::Refusal::Allowance) {
+                    effort.refuse(effort::Refusal::Width);
+                }
                 return Reading::Refused;
             }
-            if budget.is_some_and(|b| b.exceeded(model.pass(), effort)) {
+            if budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
                 effort.refuse(effort::Refusal::Allowance);
                 return Reading::Refused;
             }
@@ -929,7 +951,12 @@ pub(crate) mod evaluation {
         // Every R_j over the rows and costs the last `sum` brought to the common denominator, which
         // stops at the first column that picks a steering side; `effort` gains each column and
         // nonzero read.
-        fn reduce(&mut self, model: &model::Model, effort: &mut effort::Effort) -> Option<()> {
+        fn reduce_with_budget(
+            &mut self,
+            model: &model::Model,
+            effort: &mut effort::Effort,
+            (model_pass, budget): (crate::counter::Pass, Option<effort::Budget>),
+        ) -> Option<()> {
             let unit = 1_i128.checked_shl(u32::from(self.common))?;
             let columns = model.by_column();
             for ((column, reduced), &cost) in self
@@ -939,6 +966,10 @@ pub(crate) mod evaluation {
                 .enumerate()
                 .zip(self.costs.values())
             {
+                if (column & 63) == 0 && budget.is_some_and(|b| b.exceeded(model_pass, effort)) {
+                    effort.refuse(effort::Refusal::Allowance);
+                    return None;
+                }
                 let column = u32::try_from(column).ok()?;
                 effort.passed(Evaluation::visited(columns.length(column)?));
                 let entries = columns.line(column)?;

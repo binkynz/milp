@@ -3599,9 +3599,10 @@ mod tests {
             assert_eq!(spent_1, spent_unlim, "n={n}: L vs Unlimited work mismatch");
 
             let aux_cap = policy::DetBudget::from_ticks(256).sub_ticks();
+            let slack = policy::DetBudget::from_ticks(32).sub_ticks();
             assert!(
-                spent_1 <= aux_cap.saturating_mul(2),
-                "n={n}: certify_stopped_bound spent {spent_1} far above 256-tick cap {aux_cap}"
+                spent_1 <= aux_cap.saturating_add(slack),
+                "n={n}: certify_stopped_bound spent {spent_1} above 256-tick cap {aux_cap} + slack {slack}"
             );
         }
     }
