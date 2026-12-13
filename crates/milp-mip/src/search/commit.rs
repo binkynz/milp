@@ -1532,6 +1532,7 @@ mod tests {
             let worker = node_tasks::WorkerTaskResult {
                 worker_id: clock::WorkerId::new(0),
                 epoch_delta: crate::branch::worker::WorkerEpochDelta::default(),
+                leaf_closure_proof: super::super::branch::eval::LeafClosureProof::Proven,
                 spawned: Vec::new(),
                 paused_task: None,
                 candidates: Vec::new(),

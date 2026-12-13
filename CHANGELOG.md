@@ -24,6 +24,10 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
   `ProgressEvent::DualBoundImproved` (and `SearchEvent::DualBoundImproved`) reports work-stamped
   root bounds after the root LP, each root cut round, root proofs and restarts, capped at the
   incumbent and strictly improving per level; `milp-bench` counts them in `gap_integral`.
+- **Clean-room hygiene gate & diff integral reporting (`scripts/check_clean_room.py`, `bench/`):**
+  Added clean-room scanner checks for workspace files and commit messages in CI, and extended
+  `milp-bench diff` (`IntegralComparison`, `TreeEstimateComparison`, `evaluate_diff_with_budget`)
+  to report paired gap/primal integrals, tree-estimate errors, and budget overruns.
 - **Tree estimate on progress events (`milp`, `milp-mip`, `bench/`, breaking):**
   `ProgressEvent::EpochCommitted` carries `tree_progress_ppm` and `tree_remaining_work_units` (and
   `SearchEvent::EpochCommitted` the `TreeProgress` snapshot); `milp-bench run --out` appends
@@ -224,6 +228,25 @@ the crates follow [Semantic Versioning](https://semver.org/) as Cargo applies it
 
 ### Fixed
 
+- **Epoch level unscaling, dual-bound events, and tree estimator (`milp`, `milp-mip`, `bench/`, breaking):**
+  `SearchEvent::EpochCommitted` and `ProgressEvent::EpochCommitted` now carry `level` so
+  multi-objective bounds unscale with the active level's sense, scale, and offset, and
+  `GapRecorder`/`TreeRecorder` filter `level.index() == 0`; parallel root workers merge clock
+  deltas before announcing incumbents and gate round emissions on `round_budget_ok`; the tree
+  forecast anchors its series at positive origin with adaptive `cur_off/16` power-of-two
+  resolution, scales `BoundSum` dynamically, prunes dominated paused tasks, defers closed
+  progress until all blocks settle, and includes post-commit proof work in `TreeRecorder`.
+- **Benchmark integral horizon and work accounting (`bench/`):** Enforced strict `Horizon`
+  clamping so post-budget overruns cannot improve or dilute `gap_integral` and `primal_integral`,
+  and unified `clock_work` accounting across benchmark suites.
+- **Steered vertex confirmation and exact LP/MIP soundness (`milp-simplex`, `milp-core`, `milp-mip`, `milp`, breaking):**
+  Added `solve::solution::VertexConfirmation` and `View::vertex_confirmation()` so steered
+  stand-in optima are never mistaken for primal-confirmed vertices, bounded simplex cold starts by
+  the frame clock, and enforced exact primal-dual feasibility before reporting `Optimal` or
+  `Unbounded` (`proof::HeldLevels` and `DropHold` recession checks, `LeafClosureProof` leaf
+  closure tracking, `OnlyIf`/`Iff` ray and presolve fixes, steering-row dual bounds, cut frame
+  budgets, `OnlyIf` 1-UIP polarity, rational base points, exact open-domain splitting, and
+  `milp::check` surrogate/indicator verification).
 - **Unbounded rays on steered optima (`milp`, `milp-mip`, `milp-simplex`):** optima resting on
   outward `2^53` stand-ins settle instead of aborting, and when no single edge carries a ray both
   entry points solve a recession LP for an exactly verified one rather than erroring or reporting
