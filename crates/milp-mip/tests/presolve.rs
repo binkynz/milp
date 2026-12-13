@@ -1866,7 +1866,7 @@ proptest! {
             _ => {}
         }
 
-        // 2. Compare full MIP solve with presolve OFF vs Wave-1 presolve ON.
+        // 2. Compare full MIP solve with presolve OFF vs default presolve ON.
         let mut pol_off = policy::MipPolicy::default();
         pol_off.presolve.enabled = policy::Switch::Off;
         let pol_on = policy::MipPolicy::default();
