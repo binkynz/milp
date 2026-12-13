@@ -5,7 +5,7 @@
 //! - Erling D. Andersen, Knud D. Andersen (1995). Presolving in linear programming. Mathematical Programming 71(2):221-245.
 //! - Tobias Achterberg, Robert E. Bixby, Zonghao Gu, Edward Rothberg, Dieter Weninger (2020). Presolve reductions in mixed integer programming. INFORMS Journal on Computing 32(2):473-506.
 
-use crate::model::{column, term};
+use crate::model::{column, row, term};
 use crate::presolve::{self, working};
 
 #[derive(Clone, Copy)]
@@ -127,6 +127,7 @@ impl working::Working {
                 r_u32,
                 a_col,
                 rhs,
+                presolve::RowRestSide::Lower,
                 coeff_limit,
             ) {
                 continue;
@@ -197,38 +198,44 @@ impl working::Working {
             let mut applied = false;
             if col.cost >= 0 {
                 // Push x_col DOWN (tight against row.lower if a > 0, row.upper if a < 0).
-                let target_rhs = if a_col > 0 {
-                    row.lower.filter(|&rhs| {
-                        let lo_implied = col.steering.lower.is_steering()
-                            || (rest_hi_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_max)
-                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                    .is_some_and(|(lb, b)| lb >= b));
-                        let hi_implied = col.steering.upper.is_steering()
-                            || (rest_lo_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_min)
-                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                    .is_some_and(|(ub, b)| ub <= b));
-                        lo_implied && hi_implied
-                    })
+                let (target_rhs, row_side) = if a_col > 0 {
+                    (
+                        row.lower.filter(|&rhs| {
+                            let lo_implied = col.steering.lower.is_steering()
+                                || (rest_hi_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_max)
+                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                        .is_some_and(|(lb, b)| lb >= b));
+                            let hi_implied = col.steering.upper.is_steering()
+                                || (rest_lo_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_min)
+                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                        .is_some_and(|(ub, b)| ub <= b));
+                            lo_implied && hi_implied
+                        }),
+                        presolve::RowRestSide::Lower,
+                    )
                 } else {
-                    row.upper.filter(|&rhs| {
-                        let lo_implied = col.steering.lower.is_steering()
-                            || (rest_lo_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_min)
-                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                    .is_some_and(|(rem, b)| rem <= b));
-                        let hi_implied = col.steering.upper.is_steering()
-                            || (rest_hi_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_max)
-                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                    .is_some_and(|(rem, b)| rem >= b));
-                        lo_implied && hi_implied
-                    })
+                    (
+                        row.upper.filter(|&rhs| {
+                            let lo_implied = col.steering.lower.is_steering()
+                                || (rest_lo_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_min)
+                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                        .is_some_and(|(rem, b)| rem <= b));
+                            let hi_implied = col.steering.upper.is_steering()
+                                || (rest_hi_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_max)
+                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                        .is_some_and(|(rem, b)| rem >= b));
+                            lo_implied && hi_implied
+                        }),
+                        presolve::RowRestSide::Upper,
+                    )
                 };
                 if let Some(rhs) = target_rhs
                     && self.substitute_col_singleton_across_objectives(
@@ -236,6 +243,7 @@ impl working::Working {
                         r_u32,
                         a_col,
                         rhs,
+                        row_side,
                         coeff_limit,
                     )
                 {
@@ -246,38 +254,44 @@ impl working::Working {
             }
             if !applied && col.cost <= 0 {
                 // Push x_col UP (tight against row.upper if a > 0, row.lower if a < 0).
-                let target_rhs = if a_col > 0 {
-                    row.upper.filter(|&rhs| {
-                        let hi_implied = col.steering.upper.is_steering()
-                            || (rest_lo_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_min)
-                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                    .is_some_and(|(ub, b)| ub <= b));
-                        let lo_implied = col.steering.lower.is_steering()
-                            || (rest_hi_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_max)
-                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                    .is_some_and(|(lb, b)| lb >= b));
-                        hi_implied && lo_implied
-                    })
+                let (target_rhs, row_side) = if a_col > 0 {
+                    (
+                        row.upper.filter(|&rhs| {
+                            let hi_implied = col.steering.upper.is_steering()
+                                || (rest_lo_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_min)
+                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                        .is_some_and(|(ub, b)| ub <= b));
+                            let lo_implied = col.steering.lower.is_steering()
+                                || (rest_hi_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_max)
+                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                        .is_some_and(|(lb, b)| lb >= b));
+                            hi_implied && lo_implied
+                        }),
+                        presolve::RowRestSide::Upper,
+                    )
                 } else {
-                    row.lower.filter(|&rhs| {
-                        let hi_implied = col.steering.upper.is_steering()
-                            || (rest_hi_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_max)
-                                    .zip(a_i128.checked_mul(i128::from(col.upper)))
-                                    .is_some_and(|(rem, b)| rem >= b));
-                        let lo_implied = col.steering.lower.is_steering()
-                            || (rest_lo_freedom.is_bounded()
-                                && i128::from(rhs)
-                                    .checked_sub(rest_min)
-                                    .zip(a_i128.checked_mul(i128::from(col.lower)))
-                                    .is_some_and(|(rem, b)| rem <= b));
-                        hi_implied && lo_implied
-                    })
+                    (
+                        row.lower.filter(|&rhs| {
+                            let hi_implied = col.steering.upper.is_steering()
+                                || (rest_hi_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_max)
+                                        .zip(a_i128.checked_mul(i128::from(col.upper)))
+                                        .is_some_and(|(rem, b)| rem >= b));
+                            let lo_implied = col.steering.lower.is_steering()
+                                || (rest_lo_freedom.is_bounded()
+                                    && i128::from(rhs)
+                                        .checked_sub(rest_min)
+                                        .zip(a_i128.checked_mul(i128::from(col.lower)))
+                                        .is_some_and(|(rem, b)| rem <= b));
+                            hi_implied && lo_implied
+                        }),
+                        presolve::RowRestSide::Lower,
+                    )
                 };
                 if let Some(rhs) = target_rhs
                     && self.substitute_col_singleton_across_objectives(
@@ -285,6 +299,7 @@ impl working::Working {
                         r_u32,
                         a_col,
                         rhs,
+                        row_side,
                         coeff_limit,
                     )
                 {
@@ -337,6 +352,7 @@ impl working::Working {
         r_u32: u32,
         a_col: i64,
         rhs: i64,
+        row_side: presolve::RowRestSide,
         coeff_limit: i128,
     ) -> bool {
         let Some(row) = self.rows.get(r_u32 as usize).cloned() else {
@@ -418,21 +434,28 @@ impl working::Working {
                 *dst = off;
             }
         }
+        let row_id = row::Id::new(r_u32);
         let reduction = match a_col {
             1 => presolve::Reduction::SubstitutedCol {
                 col: column::Id::new(c_u32),
+                row: row_id,
+                row_side,
                 coeff: presolve::UnitSign::Plus,
                 rhs,
                 terms,
             },
             -1 => presolve::Reduction::SubstitutedCol {
                 col: column::Id::new(c_u32),
+                row: row_id,
+                row_side,
                 coeff: presolve::UnitSign::Minus,
                 rhs,
                 terms,
             },
             other => presolve::Reduction::SubstitutedScaledCol {
                 col: column::Id::new(c_u32),
+                row: row_id,
+                row_side,
                 coeff: other,
                 rhs,
                 terms,
@@ -823,6 +846,8 @@ impl working::Working {
         self.obj_offset = new_offset;
         self.steps.push(presolve::Reduction::SubstitutedCol {
             col: column::Id::new(e_u32),
+            row: row::Id::new(r_u32),
+            row_side: presolve::RowRestSide::Lower,
             coeff: coeff_sign,
             rhs,
             terms: vec![(column::Id::new(k_u32), coeff_k)],

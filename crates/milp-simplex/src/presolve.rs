@@ -21,7 +21,10 @@ use std::sync::atomic::AtomicBool;
 use milp_core::clock;
 use milp_exact::value;
 
+use crate::index::Key as _;
 use crate::model::{self, column, row, term};
+use crate::session::basis;
+use crate::slot;
 
 mod doubletons;
 mod passes;
@@ -201,13 +204,14 @@ impl Stats {
     }
 }
 
-/// Ordered log of reductions used to reconstruct original-model primal values.
+/// Ordered log of reductions used to reconstruct original-model primal values and bases.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostsolveStack {
     orig_columns: u32,
     orig_rows: u32,
     col_map: Vec<Option<column::Id>>,
+    row_map: Vec<Option<row::Id>>,
     objective_gcd: i128,
     objective_offset: i128,
     objective_gcds: Vec<i128>,
@@ -229,6 +233,11 @@ impl PostsolveStack {
     /// Maps each original column slot to its reduced column handle, or `None` if eliminated.
     pub fn col_map(&self) -> &[Option<column::Id>] {
         &self.col_map
+    }
+
+    /// Maps each original row slot to its reduced row handle, or `None` if eliminated.
+    pub fn row_map(&self) -> &[Option<row::Id>] {
+        &self.row_map
     }
 
     /// Returns the positive integer divisor factored out of the reduced objective.
@@ -301,6 +310,7 @@ impl PostsolveStack {
                     coeff,
                     rhs,
                     terms,
+                    ..
                 } => {
                     let mut acc = value::Value::from_i128(i128::from(*rhs));
                     for &(other, a) in terms {
@@ -331,6 +341,7 @@ impl PostsolveStack {
                     coeff,
                     rhs,
                     terms,
+                    ..
                 } => {
                     let mut acc = value::Value::from_i128(i128::from(*rhs));
                     for &(other, a) in terms {
@@ -438,6 +449,311 @@ impl PostsolveStack {
 
         Ok(primals)
     }
+
+    /// Uncrushes a reduced-model basis [`basis::Snapshot`] (and optional reduced primal iterate)
+    /// back onto `orig_model`.
+    ///
+    /// Preserves exact basis cardinality (`count(Basic) == orig_model.rows()`): unmapped rows
+    /// default to `Basic`, substituted column-singleton/doubleton pairs restore the eliminated
+    /// structural as `Basic` and its row logical at the tight `row_side`, fixed columns restore
+    /// nonbasic at their fixed bound, and parallel-merged pairs split via `reduced_primals` bound
+    /// clamping when the partner is basic.
+    pub fn restore_basis(
+        &self,
+        orig_model: &model::Model,
+        reduced: &basis::Snapshot,
+        reduced_primals: Option<&[f64]>,
+    ) -> Result<basis::Snapshot, PostsolveError> {
+        if orig_model.columns() != self.orig_columns || orig_model.rows() != self.orig_rows {
+            return Err(PostsolveError::InvalidIndex);
+        }
+        let expected_red = self.col_map.iter().filter(|m| m.is_some()).count();
+        if let Some(rp) = reduced_primals
+            && rp.len() != expected_red
+        {
+            return Err(PostsolveError::LengthMismatch {
+                expected: expected_red,
+                got: rp.len(),
+            });
+        }
+
+        let mut col_statuses = vec![basis::Status::Lower; self.orig_columns as usize];
+        let mut row_statuses = vec![basis::Status::Basic; self.orig_rows as usize];
+        let mut primals = reduced_primals.map(|_| vec![0.0_f64; self.orig_columns as usize]);
+
+        for (orig_slot, mapped) in self.col_map.iter().enumerate() {
+            if let Some(red_col) = mapped {
+                let status = reduced
+                    .status(*red_col)
+                    .ok_or(PostsolveError::InvalidIndex)?;
+                *col_statuses
+                    .get_mut(orig_slot)
+                    .ok_or(PostsolveError::InvalidIndex)? = status;
+                if let (Some(rp), Some(p)) = (reduced_primals, primals.as_mut()) {
+                    let red_slot =
+                        usize::try_from(red_col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let val = *rp.get(red_slot).ok_or(PostsolveError::InvalidIndex)?;
+                    *p.get_mut(orig_slot).ok_or(PostsolveError::InvalidIndex)? = val;
+                }
+            }
+        }
+        for (orig_r_slot, mapped) in self.row_map.iter().enumerate() {
+            if let Some(red_row) = mapped {
+                let status = reduced
+                    .row_status(*red_row)
+                    .ok_or(PostsolveError::InvalidIndex)?;
+                *row_statuses
+                    .get_mut(orig_r_slot)
+                    .ok_or(PostsolveError::InvalidIndex)? = status;
+            }
+        }
+
+        for step in self.steps.iter().rev() {
+            match step {
+                Reduction::FixedVar { col, value }
+                | Reduction::ParallelFixed { col, value, .. } => {
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let var = slot::Var::from_slot(col.get());
+                    let (orig_lo, orig_hi) = orig_model
+                        .boxes()
+                        .get(var)
+                        .map_or((0, 0), |b| (b.lower(), b.upper()));
+                    let steering = orig_model
+                        .column_steering()
+                        .get(var)
+                        .copied()
+                        .unwrap_or(column::Steering::NONE);
+                    let status = if !steering.lower.is_steering() && *value == orig_lo {
+                        basis::Status::Lower
+                    } else if !steering.upper.is_steering()
+                        && (*value == orig_hi || steering.lower.is_steering())
+                    {
+                        basis::Status::Upper
+                    } else {
+                        basis::Status::Lower
+                    };
+                    *col_statuses
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = status;
+                    if let Some(p) = primals.as_mut() {
+                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = *value as f64;
+                    }
+                }
+                Reduction::SubstitutedCol {
+                    col,
+                    row,
+                    row_side,
+                    coeff,
+                    rhs,
+                    terms,
+                } => {
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let row_slot =
+                        usize::try_from(row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    *col_statuses
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+                    *row_statuses
+                        .get_mut(row_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = match row_side {
+                        RowRestSide::Lower => basis::Status::Lower,
+                        RowRestSide::Upper => basis::Status::Upper,
+                    };
+                    if let Some(p) = primals.as_mut() {
+                        let mut acc = *rhs as f64;
+                        for &(other, a) in terms {
+                            let other_slot = usize::try_from(other.get())
+                                .map_err(|_| PostsolveError::InvalidIndex)?;
+                            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
+                            acc -= x_other * (a.get() as f64);
+                        }
+                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                            acc * (coeff.as_i64() as f64);
+                    }
+                }
+                Reduction::SubstitutedScaledCol {
+                    col,
+                    row,
+                    row_side,
+                    coeff,
+                    rhs,
+                    terms,
+                } => {
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let row_slot =
+                        usize::try_from(row.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    *col_statuses
+                        .get_mut(col_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Basic;
+                    *row_statuses
+                        .get_mut(row_slot)
+                        .ok_or(PostsolveError::InvalidIndex)? = match row_side {
+                        RowRestSide::Lower => basis::Status::Lower,
+                        RowRestSide::Upper => basis::Status::Upper,
+                    };
+                    if let Some(p) = primals.as_mut() {
+                        let mut acc = *rhs as f64;
+                        for &(other, a) in terms {
+                            let other_slot = usize::try_from(other.get())
+                                .map_err(|_| PostsolveError::InvalidIndex)?;
+                            let x_other = *p.get(other_slot).ok_or(PostsolveError::InvalidIndex)?;
+                            acc -= x_other * (a.get() as f64);
+                        }
+                        *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                            acc / (*coeff as f64);
+                    }
+                }
+                Reduction::ParallelMerged {
+                    col,
+                    partner,
+                    partner_bounds,
+                    col_bounds,
+                } => {
+                    let partner_slot =
+                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let partner_status = *col_statuses
+                        .get(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)?;
+                    match partner_status {
+                        basis::Status::Lower | basis::Status::Upper => {
+                            *col_statuses
+                                .get_mut(col_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
+                            if let Some(p) = primals.as_mut() {
+                                let (x_part, x_col) = if partner_status == basis::Status::Lower {
+                                    (partner_bounds.lower() as f64, col_bounds.lower() as f64)
+                                } else {
+                                    (partner_bounds.upper() as f64, col_bounds.upper() as f64)
+                                };
+                                *p.get_mut(partner_slot)
+                                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
+                                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
+                            }
+                        }
+                        basis::Status::Basic => {
+                            if let Some(p) = primals.as_mut() {
+                                let sum_val =
+                                    *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
+                                let col_lo = col_bounds.lower() as f64;
+                                let part_lo = partner_bounds.lower() as f64;
+                                let part_hi = partner_bounds.upper() as f64;
+                                let cand_partner = sum_val - col_lo;
+                                if cand_partner <= part_hi + 1e-9 {
+                                    *col_statuses
+                                        .get_mut(col_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Lower;
+                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                                        col_lo;
+                                    *p.get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        cand_partner.max(part_lo);
+                                } else {
+                                    *col_statuses
+                                        .get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Upper;
+                                    *col_statuses
+                                        .get_mut(col_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Basic;
+                                    *p.get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
+                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                                        sum_val - part_hi;
+                                }
+                            } else {
+                                *col_statuses
+                                    .get_mut(col_slot)
+                                    .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
+                            }
+                        }
+                    }
+                }
+                Reduction::ParallelScaledMerged {
+                    col,
+                    partner,
+                    partner_bounds,
+                    col_bounds,
+                    scale,
+                } => {
+                    let partner_slot =
+                        usize::try_from(partner.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let col_slot =
+                        usize::try_from(col.get()).map_err(|_| PostsolveError::InvalidIndex)?;
+                    let partner_status = *col_statuses
+                        .get(partner_slot)
+                        .ok_or(PostsolveError::InvalidIndex)?;
+                    let scale_f = scale.get() as f64;
+                    match partner_status {
+                        basis::Status::Lower | basis::Status::Upper => {
+                            *col_statuses
+                                .get_mut(col_slot)
+                                .ok_or(PostsolveError::InvalidIndex)? = partner_status;
+                            if let Some(p) = primals.as_mut() {
+                                let (x_part, x_col) = if partner_status == basis::Status::Lower {
+                                    (partner_bounds.lower() as f64, col_bounds.lower() as f64)
+                                } else {
+                                    (partner_bounds.upper() as f64, col_bounds.upper() as f64)
+                                };
+                                *p.get_mut(partner_slot)
+                                    .ok_or(PostsolveError::InvalidIndex)? = x_part;
+                                *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? = x_col;
+                            }
+                        }
+                        basis::Status::Basic => {
+                            if let Some(p) = primals.as_mut() {
+                                let sum_val =
+                                    *p.get(partner_slot).ok_or(PostsolveError::InvalidIndex)?;
+                                let col_lo = col_bounds.lower() as f64;
+                                let part_lo = partner_bounds.lower() as f64;
+                                let part_hi = partner_bounds.upper() as f64;
+                                let cand_partner = sum_val - scale_f * col_lo;
+                                if cand_partner <= part_hi + 1e-9 {
+                                    *col_statuses
+                                        .get_mut(col_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Lower;
+                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                                        col_lo;
+                                    *p.get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        cand_partner.max(part_lo);
+                                } else {
+                                    *col_statuses
+                                        .get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Upper;
+                                    *col_statuses
+                                        .get_mut(col_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? =
+                                        basis::Status::Basic;
+                                    *p.get_mut(partner_slot)
+                                        .ok_or(PostsolveError::InvalidIndex)? = part_hi;
+                                    *p.get_mut(col_slot).ok_or(PostsolveError::InvalidIndex)? =
+                                        (sum_val - part_hi) / scale_f;
+                                }
+                            } else {
+                                *col_statuses
+                                    .get_mut(col_slot)
+                                    .ok_or(PostsolveError::InvalidIndex)? = basis::Status::Lower;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut all = Vec::with_capacity(col_statuses.len().saturating_add(row_statuses.len()));
+        all.extend(col_statuses);
+        all.extend(row_statuses);
+        basis::Snapshot::from_statuses(orig_model, &all).map_err(|_| PostsolveError::InvalidIndex)
+    }
 }
 
 /// Errors returned when reconstructing original-model values via [`PostsolveStack::restore_dyadic`].
@@ -479,6 +795,15 @@ impl UnitSign {
     }
 }
 
+/// Row bound side made tight when substituting a column singleton or equality row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRestSide {
+    /// Row logical rests at its lower bound.
+    Lower,
+    /// Row logical rests at its upper bound.
+    Upper,
+}
+
 /// Relationship between two parallel columns (`Exact` when identical, `Scaled(k)` when
 /// `col = k * partner`).
 #[non_exhaustive]
@@ -505,6 +830,10 @@ pub enum Reduction {
     SubstitutedCol {
         /// Original eliminated column handle.
         col: column::Id,
+        /// Original eliminated row handle.
+        row: row::Id,
+        /// Row bound side made tight by the substitution.
+        row_side: RowRestSide,
         /// Sign of the coefficient on `col` (`+1` or `-1`).
         coeff: UnitSign,
         /// Right-hand side of the equation when eliminated.
@@ -516,6 +845,10 @@ pub enum Reduction {
     SubstitutedScaledCol {
         /// Original eliminated column handle.
         col: column::Id,
+        /// Original eliminated row handle.
+        row: row::Id,
+        /// Row bound side made tight by the substitution.
+        row_side: RowRestSide,
         /// Nonzero integer coefficient on `col`.
         coeff: i64,
         /// Right-hand side of the equation when eliminated.
@@ -651,13 +984,15 @@ fn record_presolve_work(clock: &mut clock::DetClock, stats: &Stats) {
 
 fn unchanged(model: &model::Model) -> Presolved {
     let cols = model.columns();
+    let rows = model.rows();
     let num_objs = usize::try_from(model.objectives()).unwrap_or(1).max(1);
     Presolved {
         model: model.clone(),
         stack: PostsolveStack {
             orig_columns: cols,
-            orig_rows: model.rows(),
+            orig_rows: rows,
             col_map: (0..cols).map(|slot| Some(column::Id::new(slot))).collect(),
+            row_map: (0..rows).map(|slot| Some(row::Id::new(slot))).collect(),
             objective_gcd: 1,
             objective_offset: 0,
             objective_gcds: vec![1; num_objs],
@@ -1111,8 +1446,9 @@ mod working {
                 });
             }
 
+            let mut row_map = vec![None; self.rows.len()];
             let mut reduced_rows = Vec::new();
-            for row_state in &self.rows {
+            for (r_idx, row_state) in self.rows.iter().enumerate() {
                 if !row_state.status.is_alive() {
                     continue;
                 }
@@ -1135,6 +1471,7 @@ mod working {
                     (Some(lower), Some(upper)) => row::Range::between(lower, upper).ok()?,
                 };
                 let row_id = built.row(terms, range).ok()?;
+                *row_map.get_mut(r_idx)? = Some(row_id);
                 reduced_rows.push(presolve::ReducedRow {
                     id: row_id,
                     terms: red_terms,
@@ -1179,6 +1516,7 @@ mod working {
                     orig_columns,
                     orig_rows,
                     col_map,
+                    row_map,
                     objective_gcd: self.obj_gcd,
                     objective_offset: self.obj_offset,
                     objective_gcds,
@@ -1859,5 +2197,146 @@ mod tests {
         assert_eq!(presolved.model().objectives(), 2);
         assert_eq!(presolved.stats().columns.free_col_singletons, 1);
         assert_eq!(presolved.stack().objective_offsets(), &[12, 6]);
+    }
+
+    #[test]
+    fn restore_basis_uncrushes_mixed_reductions_across_scaling_ladder() {
+        use crate::session::basis;
+
+        for k in [1_usize, 2, 3] {
+            let mut b = builder::Builder::new();
+            let mut obj_terms = Vec::new();
+            let mut link_terms = Vec::new();
+
+            for idx in 0..k {
+                let fixed = b.column(fixture::bounds(2, 2)).unwrap();
+                let free = b
+                    .steered(fixture::bounds(-1000, 1000), column::Steering::BOTH)
+                    .unwrap();
+                let x = b.column(fixture::bounds(0, 10)).unwrap();
+                let y = b.column(fixture::bounds(1, 20)).unwrap();
+                let p1 = b.column(fixture::bounds(0, 3)).unwrap();
+                let p2 = b.column(fixture::bounds(0, 3)).unwrap();
+                let s1 = b.column(fixture::bounds(0, 2)).unwrap();
+                let s2 = b.column(fixture::bounds(0, 4)).unwrap();
+                let dual_s = b
+                    .steered(
+                        fixture::bounds(0, 1000),
+                        column::Steering::of(column::SideRole::Owned, column::SideRole::Steering),
+                    )
+                    .unwrap();
+                let z = b.column(fixture::bounds(0, 8)).unwrap();
+
+                // Singleton row: 2*z <= 14 => z <= 7, plus redundant row y + z <= 500.
+                b.row(fixture::terms([(z, 2)]), row::Range::AtMost(14))
+                    .unwrap();
+                b.row(fixture::terms([(y, 1), (z, 1)]), row::Range::AtMost(500))
+                    .unwrap();
+                // Free col singleton: free + x + fixed == 10.
+                b.row(
+                    fixture::terms([(free, 1), (x, 1), (fixed, 1)]),
+                    row::Range::Equal(10),
+                )
+                .unwrap();
+                // Equality doubleton: y - x == 3.
+                b.row(fixture::terms([(y, 1), (x, -1)]), row::Range::Equal(3))
+                    .unwrap();
+                // Exact parallel pair (p1, p2) and scaled parallel pair (s1, s2 = 2*s1).
+                b.row(
+                    fixture::terms([(p1, 1), (p2, 1), (s1, 1), (s2, 2), (y, 1)]),
+                    row::Range::AtLeast(9),
+                )
+                .unwrap();
+                b.row(
+                    fixture::terms([(p1, -1), (p2, -1), (s1, 2), (s2, 4), (z, 1)]),
+                    row::Range::AtLeast(1),
+                )
+                .unwrap();
+                // Inequality/dual column singleton: dual_s + z >= 12 (cost 2 on dual_s).
+                b.row(
+                    fixture::terms([(dual_s, 1), (z, 1)]),
+                    row::Range::AtLeast(12),
+                )
+                .unwrap();
+
+                let w = i64::try_from(idx + 1).unwrap();
+                obj_terms.extend([
+                    (fixed, 5),
+                    (free, 2),
+                    (x, 3 + w),
+                    (y, 1),
+                    (p1, 4),
+                    (p2, 4),
+                    (s1, 3),
+                    (s2, 6),
+                    (dual_s, 2),
+                    (z, 7 + w),
+                ]);
+                link_terms.push((z, 1));
+                link_terms.push((x, 1));
+            }
+            if k > 1 {
+                b.row(
+                    fixture::terms(link_terms),
+                    row::Range::AtLeast(i64::try_from(k * 2).unwrap()),
+                )
+                .unwrap();
+            }
+
+            let (b, _) = b.objective(fixture::terms(obj_terms)).unwrap();
+            let orig = Arc::new(b.build());
+
+            let presolve::Outcome::Presolved(presolved) = presolve::presolve(&orig) else {
+                panic!("expected presolved for k={k}");
+            };
+            assert!(presolved.stats().reduced());
+
+            let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(5_000)));
+            let mut direct_eng =
+                session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+            let solve::Outcome::Optimal(direct_view) = direct_eng.solve(req).unwrap() else {
+                panic!("expected direct optimal for k={k}");
+            };
+            let direct_safe = direct_view.safe().unwrap().unwrap().value();
+
+            let red_model = Arc::new(presolved.model().clone());
+            let mut red_eng =
+                session::Session::new(Arc::clone(&red_model), policy::SimplexPolicy::default());
+            let red_primals: Vec<f64> = {
+                let solve::Outcome::Optimal(red_view) = red_eng.solve(req).unwrap() else {
+                    panic!("expected reduced optimal for k={k}");
+                };
+                (0..red_model.columns())
+                    .map(|c| {
+                        red_model
+                            .column_id(c)
+                            .and_then(|cid| red_view.value(cid))
+                            .unwrap_or(0.0)
+                    })
+                    .collect()
+            };
+            let red_snap = red_eng.basis(basis::Weights::Drop);
+
+            for primals_arg in [Some(red_primals.as_slice()), None] {
+                let uncrushed = presolved
+                    .stack()
+                    .restore_basis(&orig, &red_snap, primals_arg)
+                    .unwrap();
+                let mut warm_eng =
+                    session::Session::new(Arc::clone(&orig), policy::SimplexPolicy::default());
+                warm_eng.load(&uncrushed).unwrap();
+                let solve::Outcome::Optimal(warm_view) = warm_eng.solve(req).unwrap() else {
+                    panic!("expected warm optimal for k={k}");
+                };
+                assert_eq!(warm_view.safe().unwrap().unwrap().value(), direct_safe);
+                if primals_arg.is_some() {
+                    assert!(
+                        warm_eng.counters().pivots <= 2,
+                        "k={k} uncrushed basis took {} polish pivots",
+                        warm_eng.counters().pivots
+                    );
+                }
+            }
+        }
     }
 }

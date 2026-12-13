@@ -428,6 +428,7 @@ fn postsolve_and_verify(
                 coeff,
                 rhs,
                 terms,
+                ..
             } => {
                 let mut acc = scaled_i64(*rhs, &common_den);
                 for &(other, a) in terms {
@@ -445,6 +446,7 @@ fn postsolve_and_verify(
                 coeff,
                 rhs,
                 terms,
+                ..
             } => {
                 let mut acc = scaled_i64(*rhs, &common_den);
                 for &(other, a) in terms {
