@@ -4,6 +4,7 @@ pub(crate) mod domain;
 pub(crate) mod partition;
 pub(crate) mod price;
 
+use crate::index::Key as _;
 use crate::model::{self, column, objective, row};
 use crate::session::{self, rowset::cut};
 use crate::sparse::{self, scattered};
@@ -56,7 +57,45 @@ impl State {
         scaling: &scale::Scaling,
         placed: &[Option<slot::Var>],
     ) -> State {
-        let partition = partition::Partition::crash(model.columns(), model.rows(), placed);
+        let mut partition = partition::Partition::crash(model.columns(), model.rows(), placed);
+        let mut raw_cost = vec![0_i64; model.columns() as usize];
+        if let Some(entries) = model.objective(objective::Id::new(0)) {
+            for &(var, cost) in entries {
+                if let Some(slot) = raw_cost.get_mut(var.slot()) {
+                    *slot = cost;
+                }
+            }
+        }
+        for slot in 0..model.columns() {
+            let var = slot::Var::from_slot(slot);
+            if partition.is_basic(var).unwrap_or(true) {
+                continue;
+            }
+            let steering = model
+                .column_steering()
+                .get(var)
+                .copied()
+                .unwrap_or(column::Steering::NONE);
+            let rest_upper = (steering.lower.is_steering() && !steering.upper.is_steering())
+                || (!steering.any() && raw_cost.get(slot as usize).copied().unwrap_or(0) < 0);
+            if rest_upper {
+                let _ = partition.rest(var, partition::Status::Upper);
+            }
+        }
+        for r_slot in 0..model.rows() {
+            let logical = slot::Var::from_slot(model.columns().saturating_add(r_slot));
+            if partition.is_basic(logical).unwrap_or(true) {
+                continue;
+            }
+            let steering = model
+                .ranges()
+                .get(slot::Row::from_slot(r_slot))
+                .map_or(column::Steering::NONE, |c| c.steering());
+            if steering.lower.is_steering() && !steering.upper.is_steering() {
+                let _ = partition.rest(logical, partition::Status::Upper);
+            }
+        }
+
         let mut nonbasic = nonbasic::Nonbasic::new(scaling.by_row(), model.columns());
         if nonbasic.refill(&partition).is_err() {
             return State::slack(model, scaling);
@@ -529,7 +568,7 @@ mod crash {
 
     use crate::index::Key as _;
     use crate::model::{self, objective};
-    use crate::{scale, slot};
+    use crate::{policy, scale, slot};
 
     // Pivot acceptance thresholds on the scaled matrix, ensuring the triangular diagonal stays
     // bounded away from zero and avoiding huge multipliers during initial LU factorisation.
@@ -548,14 +587,34 @@ mod crash {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RowBoundKind {
+        Equality,
+        Boxed,
+        AtMost,
+        AtLeast,
+        Free,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ColSteeringKind {
+        Free,
+        LowerOwned,
+        UpperOwned,
+        Boxed,
+    }
+
     struct Profile<'a> {
         scaling: &'a scale::Scaling,
         row_tiers: Vec<Option<u8>>,
+        row_kind: Vec<RowBoundKind>,
         row_max: Vec<f64>,
         row_len: Vec<usize>,
         col_tiers: Vec<Option<u8>>,
+        col_steering: Vec<ColSteeringKind>,
         col_max: Vec<f64>,
         col_cost: Vec<ScaledCost>,
+        signed_cost: Vec<f64>,
     }
 
     struct Work {
@@ -563,6 +622,9 @@ mod crash {
         row_removed: Vec<bool>,
         col_used: Vec<bool>,
         col_deg: Vec<usize>,
+        y_est: Vec<f64>,
+        d_est: Vec<f64>,
+        boxed_at_upper: Vec<bool>,
     }
 
     // Builds a deterministic permuted upper-triangular structural crash basis assignment.
@@ -597,27 +659,31 @@ mod crash {
             let rows = row_count as usize;
             let cols = col_count as usize;
             let mut row_tiers = Vec::with_capacity(rows);
+            let mut row_kind = Vec::with_capacity(rows);
             let mut row_max = Vec::with_capacity(rows);
             let mut row_len = Vec::with_capacity(rows);
 
             for slot in 0..row_count {
-                let tier = model
-                    .ranges()
-                    .get(slot::Row::from_slot(slot))
-                    .and_then(|c| {
+                let (tier, kind) = model.ranges().get(slot::Row::from_slot(slot)).map_or(
+                    (None, RowBoundKind::Free),
+                    |c| {
                         let steering = c.steering();
                         if steering.lower.is_steering() && steering.upper.is_steering() {
                             // Keep logicals basic in doubly-free rows.
-                            None
+                            (None, RowBoundKind::Free)
                         } else if !steering.any() && c.lower() == c.upper() {
-                            Some(0)
+                            (Some(0), RowBoundKind::Equality)
                         } else if !steering.any() {
-                            Some(1)
+                            (Some(1), RowBoundKind::Boxed)
+                        } else if steering.lower.is_steering() {
+                            (Some(2), RowBoundKind::AtMost)
                         } else {
-                            Some(2)
+                            (Some(2), RowBoundKind::AtLeast)
                         }
-                    });
+                    },
+                );
                 row_tiers.push(tier);
+                row_kind.push(kind);
 
                 let max_abs = scaling
                     .by_row()
@@ -629,6 +695,7 @@ mod crash {
             }
 
             let mut col_tiers = Vec::with_capacity(cols);
+            let mut col_steering = Vec::with_capacity(cols);
             let mut col_max = Vec::with_capacity(cols);
             let mut col_deg = Vec::with_capacity(cols);
             let mut raw_cost = vec![0.0_f64; cols];
@@ -643,22 +710,34 @@ mod crash {
 
             for slot in 0..col_count {
                 let var = slot::Var::from_slot(slot);
-                let tier = match (model.boxes().get(var), model.column_steering().get(var)) {
-                    (Some(bounds), Some(steering)) => {
-                        if bounds.lower() == bounds.upper() {
-                            // Fixed columns always belong nonbasic, even when flagged as steering.
-                            None
-                        } else if steering.lower.is_steering() && steering.upper.is_steering() {
-                            Some(0)
-                        } else if steering.lower.is_steering() ^ steering.upper.is_steering() {
-                            Some(1)
-                        } else {
-                            Some(2)
+                let (tier, steer_kind) =
+                    match (model.boxes().get(var), model.column_steering().get(var)) {
+                        (Some(bounds), Some(steering)) => {
+                            let kind =
+                                if steering.lower.is_steering() && steering.upper.is_steering() {
+                                    ColSteeringKind::Free
+                                } else if steering.lower.is_steering() {
+                                    ColSteeringKind::UpperOwned
+                                } else if steering.upper.is_steering() {
+                                    ColSteeringKind::LowerOwned
+                                } else {
+                                    ColSteeringKind::Boxed
+                                };
+                            if bounds.lower() == bounds.upper() {
+                                // Fixed columns always belong nonbasic, even when flagged as steering.
+                                (None, kind)
+                            } else if steering.lower.is_steering() && steering.upper.is_steering() {
+                                (Some(0), kind)
+                            } else if steering.lower.is_steering() ^ steering.upper.is_steering() {
+                                (Some(1), kind)
+                            } else {
+                                (Some(2), kind)
+                            }
                         }
-                    }
-                    _ => None,
-                };
+                        _ => (None, ColSteeringKind::Boxed),
+                    };
                 col_tiers.push(tier);
+                col_steering.push(steer_kind);
 
                 let max_abs = scaling
                     .by_column()
@@ -669,21 +748,29 @@ mod crash {
                 col_deg.push(scaling.by_column().length(slot).unwrap_or(0));
             }
 
-            let col_cost = raw_cost.into_iter().map(ScaledCost::of).collect();
+            let col_cost = raw_cost.iter().copied().map(ScaledCost::of).collect();
+            let boxed_at_upper = raw_cost.iter().map(|&c| c < 0.0).collect();
+            let d_est = raw_cost.clone();
             let profile = Profile {
                 scaling,
                 row_tiers,
+                row_kind,
                 row_max,
                 row_len,
                 col_tiers,
+                col_steering,
                 col_max,
                 col_cost,
+                signed_cost: raw_cost,
             };
             let work = Work {
                 placed: vec![None; rows],
                 row_removed: vec![false; rows],
                 col_used: vec![false; cols],
                 col_deg,
+                y_est: vec![0.0; rows],
+                d_est,
+                boxed_at_upper,
             };
 
             (profile, work)
@@ -697,14 +784,102 @@ mod crash {
             abs >= ABS_PIVOT_MIN && abs >= COL_PIVOT_REL * c_max && abs >= ROW_PIVOT_REL * r_max
         }
 
+        fn is_row_dual_bad(&self, row: usize, cand_y: f64) -> bool {
+            let tol = policy::DUAL_FEASIBILITY;
+            match self
+                .row_kind
+                .get(row)
+                .copied()
+                .unwrap_or(RowBoundKind::Free)
+            {
+                RowBoundKind::AtMost => cand_y > tol,
+                RowBoundKind::AtLeast => cand_y < -tol,
+                RowBoundKind::Equality | RowBoundKind::Boxed | RowBoundKind::Free => false,
+            }
+        }
+
+        fn row_induces_bad_duals(
+            &self,
+            r_u32: u32,
+            skip_col: usize,
+            cand_y: f64,
+            work: &Work,
+        ) -> bool {
+            if cand_y == 0.0 {
+                return false;
+            }
+            let Some(row_entries) = self.scaling.by_row().line(r_u32) else {
+                return false;
+            };
+            let tol = policy::DUAL_FEASIBILITY;
+            for (var, entry) in row_entries {
+                let k = var.slot();
+                if k == skip_col || work.col_used.get(k) != Some(&false) {
+                    continue;
+                }
+                if self.col_tiers.get(k).copied().flatten().is_none() {
+                    continue;
+                }
+                let cur_d = work.d_est.get(k).copied().unwrap_or(0.0);
+                let new_d = cur_d - entry * cand_y;
+                let steering = self
+                    .col_steering
+                    .get(k)
+                    .copied()
+                    .unwrap_or(ColSteeringKind::Boxed);
+                let bad = match steering {
+                    ColSteeringKind::Free => new_d.abs() > cur_d.abs() + tol,
+                    ColSteeringKind::LowerOwned => cur_d >= -tol && new_d < -tol,
+                    ColSteeringKind::UpperOwned => cur_d <= tol && new_d > tol,
+                    ColSteeringKind::Boxed => {
+                        let at_upper = work.boxed_at_upper.get(k).copied().unwrap_or(false);
+                        if cur_d > 0.0 || (cur_d == 0.0 && !at_upper) {
+                            new_d < -tol
+                        } else {
+                            new_d > tol
+                        }
+                    }
+                };
+                if bad {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn commit_placement(&self, r: usize, c: usize, val: f64, work: &mut Work) {
+            let c_u32 = u32::try_from(c).unwrap_or(u32::MAX);
+            let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
+            if let Some(slot) = work.placed.get_mut(r) {
+                *slot = Some(slot::Var::from_slot(c_u32));
+            }
+            if let Some(flag) = work.col_used.get_mut(c) {
+                *flag = true;
+            }
+            let d_c = work.d_est.get(c).copied().unwrap_or(0.0);
+            let y_r = if val != 0.0 { d_c / val } else { 0.0 };
+            if let Some(y_slot) = work.y_est.get_mut(r) {
+                *y_slot = y_r;
+            }
+            if y_r != 0.0
+                && let Some(row_entries) = self.scaling.by_row().line(r_u32)
+            {
+                for (var, entry) in row_entries {
+                    if let Some(d_slot) = work.d_est.get_mut(var.slot()) {
+                        *d_slot -= entry * y_r;
+                    }
+                }
+            }
+        }
+
         fn peel_front(&self, col_count: u32, work: &mut Work) {
-            let mut queue: BTreeSet<(u8, u8, u32)> = BTreeSet::new();
+            let mut queue: BTreeSet<(u8, bool, bool, u8, u32)> = BTreeSet::new();
 
             for c in 0..col_count {
                 self.enqueue_if_singleton(c, work, &mut queue);
             }
 
-            while let Some((_, _, c_u32)) = queue.pop_first() {
+            while let Some((_, _, _, _, c_u32)) = queue.pop_first() {
                 let c = c_u32 as usize;
                 if work.col_used.get(c).copied() != Some(false)
                     || work.col_deg.get(c).copied() != Some(1)
@@ -718,17 +893,24 @@ mod crash {
                 };
                 let r_u32 = row.slot() as u32;
                 let r = row.slot();
-                if self.row_tiers.get(r).copied().flatten().is_none() || !self.admissible(r, c, val)
-                {
+                let Some(r_tier) = self.row_tiers.get(r).copied().flatten() else {
+                    continue;
+                };
+                if !self.admissible(r, c, val) {
                     continue;
                 }
+                let c_tier = self.col_tiers.get(c).copied().flatten();
+                let d_c = work.d_est.get(c).copied().unwrap_or(0.0);
+                if c_tier == Some(2) && d_c.abs() > 0.0 {
+                    if r_tier == 2 {
+                        continue;
+                    }
+                    if self.row_induces_bad_duals(r_u32, c, d_c / val, work) {
+                        continue;
+                    }
+                }
 
-                if let Some(slot) = work.placed.get_mut(r) {
-                    *slot = Some(slot::Var::from_slot(c_u32));
-                }
-                if let Some(flag) = work.col_used.get_mut(c) {
-                    *flag = true;
-                }
+                self.commit_placement(r, c, val, work);
                 if let Some(flag) = work.row_removed.get_mut(r) {
                     *flag = true;
                 }
@@ -751,7 +933,7 @@ mod crash {
             &self,
             c_u32: u32,
             work: &Work,
-            queue: &mut BTreeSet<(u8, u8, u32)>,
+            queue: &mut BTreeSet<(u8, bool, bool, u8, u32)>,
         ) {
             let c = c_u32 as usize;
             if work.col_used.get(c) != Some(&false) || work.col_deg.get(c) != Some(&1) {
@@ -770,7 +952,15 @@ mod crash {
                 return;
             };
             if self.admissible(r, c, val) {
-                queue.insert((c_tier, r_tier, c_u32));
+                let signed = self.signed_cost.get(c).copied().unwrap_or(0.0);
+                let is_nonzero_boxed = c_tier == 2 && signed != 0.0;
+                let row_dual_bad = if r_tier == 2 && val != 0.0 {
+                    let cand_y = work.d_est.get(c).copied().unwrap_or(0.0) / val;
+                    cand_y != 0.0 && self.is_row_dual_bad(r, cand_y)
+                } else {
+                    false
+                };
+                queue.insert((c_tier, is_nonzero_boxed, row_dual_bad, r_tier, c_u32));
             }
         }
 
@@ -795,13 +985,15 @@ mod crash {
             }
             candidates.sort_unstable();
 
-            for (_, _, _, c_u32) in candidates {
+            for (tier, _, _, c_u32) in candidates {
                 let c = c_u32 as usize;
                 let Some(iter) = self.scaling.by_column().line(c_u32) else {
                     continue;
                 };
+                let d_c = work.d_est.get(c).copied().unwrap_or(0.0);
+                let is_nonzero_boxed = tier == 2 && d_c.abs() > 0.0;
 
-                let mut best: Option<(u8, usize, u32)> = None;
+                let mut best: Option<(bool, u8, usize, u32, f64)> = None;
                 for (row, val) in iter {
                     let r = row.slot();
                     if row_touched.get(r) != Some(&false) {
@@ -810,23 +1002,35 @@ mod crash {
                     let Some(r_tier) = self.row_tiers.get(r).copied().flatten() else {
                         continue;
                     };
+                    if is_nonzero_boxed && r_tier == 2 {
+                        continue;
+                    }
                     if !self.admissible(r, c, val) {
                         continue;
                     }
+                    let cand_y = d_c / val;
+                    let row_dual_bad =
+                        r_tier == 2 && cand_y != 0.0 && self.is_row_dual_bad(r, cand_y);
                     let r_u32 = u32::try_from(r).unwrap_or(u32::MAX);
-                    let key = (r_tier, self.row_len.get(r).copied().unwrap_or(0), r_u32);
-                    if best.is_none_or(|cur| key < cur) {
-                        best = Some(key);
+                    let len = self.row_len.get(r).copied().unwrap_or(0);
+                    let better_than_best = match best {
+                        None => true,
+                        Some((best_bad, best_tier, best_len, best_r, _)) => {
+                            (row_dual_bad, r_tier, len, r_u32)
+                                < (best_bad, best_tier, best_len, best_r)
+                        }
+                    };
+                    if !better_than_best {
+                        continue;
                     }
+                    if is_nonzero_boxed && self.row_induces_bad_duals(r_u32, c, cand_y, work) {
+                        continue;
+                    }
+                    best = Some((row_dual_bad, r_tier, len, r_u32, val));
                 }
 
-                if let Some((_, _, r_u32)) = best {
-                    if let Some(slot) = work.placed.get_mut(r_u32 as usize) {
-                        *slot = Some(slot::Var::from_slot(c_u32));
-                    }
-                    if let Some(flag) = work.col_used.get_mut(c) {
-                        *flag = true;
-                    }
+                if let Some((_, _, _, r_u32, val)) = best {
+                    self.commit_placement(r_u32 as usize, c, val, work);
                     if let Some(hit_rows) = self.scaling.by_column().line(c_u32) {
                         for (row, _) in hit_rows {
                             if let Some(flag) = row_touched.get_mut(row.slot()) {
@@ -843,6 +1047,7 @@ mod crash {
     mod tests {
         use std::sync::Arc;
 
+        use crate::index::Key as _;
         use crate::model::{builder, column, fixture, row};
         use crate::{policy, session};
         use crate::{scale, slot, solve, state};
@@ -1080,6 +1285,176 @@ mod crash {
                 crashed.diagnostics().algebra.eliminated
             );
             assert!(crashed.multipliers().is_none());
+        }
+
+        #[test]
+        fn crash_auto_places_triangular_blocks_without_steering_standins_across_ladder() {
+            for k in [1_usize, 2, 3, 4, 8] {
+                let mut builder = builder::Builder::new();
+                let mut obj_terms = Vec::new();
+                let mut xs = Vec::with_capacity(k);
+                let mut frees = Vec::with_capacity(k);
+                for idx in 0..k {
+                    let f = builder
+                        .steered(fixture::bounds(-10_000, 10_000), column::Steering::BOTH)
+                        .unwrap();
+                    let x = builder
+                        .steered(
+                            fixture::bounds(1, 1000),
+                            column::Steering::of(
+                                column::SideRole::Owned,
+                                column::SideRole::Steering,
+                            ),
+                        )
+                        .unwrap();
+                    let y = builder.column(fixture::bounds(0, 10)).unwrap();
+                    frees.push(f);
+                    xs.push(x);
+                    builder
+                        .row(fixture::terms([(f, 1), (x, 2)]), row::Range::Equal(8))
+                        .unwrap();
+                    builder
+                        .row(fixture::terms([(x, 1), (y, 1)]), row::Range::AtLeast(4))
+                        .unwrap();
+                    let w = i64::try_from(idx + 1).unwrap();
+                    obj_terms.extend([(f, 2), (x, 5 + (w % 3)), (y, 3)]);
+                }
+                let (builder, _) = builder.objective(fixture::terms(obj_terms)).unwrap();
+                let built = Arc::new(builder.build());
+                let scaling = scale::Scaling::new(&built);
+
+                let placed = super::crash(&built, &scaling);
+                let placed_count = placed.iter().filter(|e| e.is_some()).count();
+                assert!(
+                    placed_count * 4 >= built.rows() as usize,
+                    "k={k} placed={placed_count} rows={}",
+                    built.rows()
+                );
+
+                let crashed_state = state::State::crash_auto(&built, &scaling);
+                // No nonbasic variable/logical should rest on a steering stand-in.
+                for (var, status) in crashed_state.partition().statuses() {
+                    if matches!(status, state::partition::Status::Basic(_)) {
+                        continue;
+                    }
+                    let val = crashed_state.domain().rest(var, status).unwrap().unwrap();
+                    assert!(
+                        val.abs() < 1e12,
+                        "k={k} {var:?} at {status:?} rested on steering stand-in {val}"
+                    );
+                }
+
+                let req = solve::Request::new(solve::Budget::new(solve::Pivots::new(2_000)));
+                let mut auto_eng = session::Session::new(
+                    Arc::clone(&built),
+                    policy::SimplexPolicy {
+                        crash: policy::Crash::Auto,
+                        ..policy::SimplexPolicy::default()
+                    },
+                );
+                let mut off_eng =
+                    session::Session::new(Arc::clone(&built), policy::SimplexPolicy::default());
+                let solve::Outcome::Optimal(auto_view) = auto_eng.solve(req).unwrap() else {
+                    panic!("expected auto optimal for k={k}");
+                };
+                let solve::Outcome::Optimal(off_view) = off_eng.solve(req).unwrap() else {
+                    panic!("expected off optimal for k={k}");
+                };
+                assert_eq!(
+                    auto_view.safe().unwrap().unwrap().value(),
+                    off_view.safe().unwrap().unwrap().value()
+                );
+                assert!(
+                    auto_eng.counters().pivots <= off_eng.counters().pivots,
+                    "k={k} crash_auto pivots={} > off pivots={}",
+                    auto_eng.counters().pivots,
+                    off_eng.counters().pivots
+                );
+            }
+        }
+
+        #[test]
+        fn crash_bixby_skips_flip_inducing_boxed_placements_across_ladder() {
+            for k in [1_usize, 2, 3, 4, 8] {
+                let mut builder = builder::Builder::new();
+                let mut obj_terms = Vec::new();
+                for idx in 0..k {
+                    // Wide boxed block: positive-cost variable `c` alongside zero-cost boxed
+                    // neighbors in an equality row. Placing `c` with `cand_y > 0` would flip
+                    // zero-cost neighbors to Upper; dual-aware bixby_pass skips it.
+                    let c = builder.column(fixture::bounds(0, 10)).unwrap();
+                    let n1 = builder.column(fixture::bounds(0, 10)).unwrap();
+                    let n2 = builder.column(fixture::bounds(0, 10)).unwrap();
+                    let n3 = builder.column(fixture::bounds(0, 10)).unwrap();
+                    builder
+                        .row(
+                            fixture::terms([(c, 1), (n1, 1), (n2, 1), (n3, 1)]),
+                            row::Range::Equal(3),
+                        )
+                        .unwrap();
+                    builder
+                        .row(fixture::terms([(c, 1), (n1, 2)]), fixture::between(1, 15))
+                        .unwrap();
+                    let w = i64::try_from(idx + 1).unwrap();
+                    obj_terms.push((c, 5 + w));
+                }
+                let (builder, _) = builder.objective(fixture::terms(obj_terms)).unwrap();
+                let built = builder.build();
+                let scaling = scale::Scaling::new(&built);
+
+                let mut state = state::State::crash(&built, &scaling);
+                let mut dual = crate::dual::Dual::new(&scaling, policy::SimplexPolicy::default());
+                let mut counters = crate::counter::Counters::default();
+                let mut clk = milp_core::clock::DetClock::new(
+                    milp_core::clock::WorkerId::MAIN,
+                    milp_core::clock::FamilyWeights::default(),
+                );
+                dual.begin(solve::Pivots::new(100), None);
+                dual.start(&mut state, &scaling, &mut counters, None, &mut clk)
+                    .unwrap();
+                let flips = state
+                    .placement()
+                    .flip_infeasible(policy::DUAL_FEASIBILITY)
+                    .unwrap();
+                assert!(
+                    flips <= u32::try_from(k).unwrap(),
+                    "k={k} initial flips={flips} exceeded K"
+                );
+            }
+        }
+
+        #[test]
+        fn crash_from_placed_rests_displaced_at_most_logicals_at_finite_upper_bound() {
+            let mut builder = builder::Builder::new();
+            let f = builder
+                .steered(fixture::bounds(-100, 100), column::Steering::BOTH)
+                .unwrap();
+            let x = builder.column(fixture::bounds(0, 10)).unwrap();
+            builder
+                .row(fixture::terms([(f, 1), (x, 1)]), row::Range::AtMost(5))
+                .unwrap();
+            builder
+                .row(fixture::terms([(x, 1)]), row::Range::AtLeast(1))
+                .unwrap();
+            let (builder, _) = builder.objective(fixture::terms([(x, 3)])).unwrap();
+            let built = builder.build();
+            let scaling = scale::Scaling::new(&built);
+
+            let crashed = state::State::crash(&built, &scaling);
+            // Row 0 logical (slot 2) is displaced by free column `f` (`c_f = 0`, `AtMost(5)`):
+            // it must rest at Status::Upper (5), never Status::Lower (-2^53 steering).
+            let logical0 = slot::Var::from_slot(2);
+            assert_eq!(
+                crashed.partition().status(logical0).unwrap(),
+                state::partition::Status::Upper
+            );
+            assert_eq!(
+                crashed
+                    .domain()
+                    .rest(logical0, state::partition::Status::Upper)
+                    .unwrap(),
+                Some(5.0)
+            );
         }
     }
 }
