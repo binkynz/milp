@@ -404,10 +404,12 @@ fn settle(
                                 .check_at_rationals_with_held_levels(
                                     problem,
                                     &inc.candidate.rational_values,
-                                    active_level,
-                                    &[],
-                                    &families,
-                                    held_levels,
+                                    proof::RayCheck {
+                                        level: active_level,
+                                        effects: &[],
+                                        families: &families,
+                                        held_levels,
+                                    },
                                 )
                                 .is_ok();
                         }
@@ -678,9 +680,10 @@ fn settle(
 }
 
 /// Checks steered boundary candidates via simplex view to build and validate an exact recession ray.
-pub(crate) fn detect_unbounded_ray(
+pub(crate) fn detect_unbounded_ray_with_held_levels(
     problem: &problem::Problem,
     active_level: problem::objective::LevelId,
+    held_levels: proof::HeldLevels<'_>,
     lowered: &direct::LoweredModel,
     mip_policy: &policy::MipPolicy,
     cancel: Option<&clock::CancelToken>,
@@ -689,7 +692,7 @@ pub(crate) fn detect_unbounded_ray(
     detect_unbounded_ray_with_confirmation(
         problem,
         active_level,
-        proof::HeldLevels::AllEarlier,
+        held_levels,
         lowered,
         mip_policy,
         cancel,
@@ -957,10 +960,12 @@ fn prove_primal_feasibility(
                         .check_at_rationals_with_held_levels(
                             problem,
                             &inc.candidate.rational_values,
-                            active_level,
-                            &[],
-                            &families,
-                            dispatch.held_levels,
+                            proof::RayCheck {
+                                level: active_level,
+                                effects: &[],
+                                families: &families,
+                                held_levels: dispatch.held_levels,
+                            },
                         )
                         .is_ok()
                     {
@@ -1362,30 +1367,8 @@ fn map_and_check_ray(
 
 /// Certifies `ray`, found on a presolved form of `original`, against `original`'s own columns;
 /// one that does not verify there is derived again from `original`'s recession LP, whose stop
-/// reason is returned when it proves no ray. Verifies the candidate or derived ray at `base_point`
-/// via [`proof::Ray::check_at_rationals`] when `base_point` is `Some` (and refuses unfixed
-/// indicators or lazy families when `base_point` is `None`).
-pub(crate) fn original_ray_at(
-    ray: Option<proof::Ray>,
-    original: &problem::Problem,
-    active_level: problem::objective::LevelId,
-    base_point: Option<&[number::Rational]>,
-    mip_policy: &policy::MipPolicy,
-    cancel: Option<&clock::CancelToken>,
-    clock: &mut clock::DetClock,
-) -> Result<proof::Ray, clock::StopReason> {
-    original_ray_at_with_held_levels(
-        ray,
-        original,
-        active_level,
-        proof::HeldLevels::AllEarlier,
-        base_point,
-        (mip_policy, cancel),
-        clock,
-    )
-}
-
-/// Like [`original_ray_at`], restricting earlier-level objective holds to `held_levels`.
+/// Validates a candidate recession ray in `original` column space or derives one directly at
+/// `base_point`, restricting earlier-level objective holds to `held_levels`.
 pub(crate) fn original_ray_at_with_held_levels(
     ray: Option<proof::Ray>,
     original: &problem::Problem,
@@ -1403,10 +1386,12 @@ pub(crate) fn original_ray_at_with_held_levels(
                 .check_at_rationals_with_held_levels(
                     original,
                     pt,
-                    active_level,
-                    &[],
-                    &families,
-                    held_levels,
+                    proof::RayCheck {
+                        level: active_level,
+                        effects: &[],
+                        families: &families,
+                        held_levels,
+                    },
                 )
                 .is_ok(),
             None => {

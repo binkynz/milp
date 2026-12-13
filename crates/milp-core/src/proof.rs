@@ -238,6 +238,19 @@ pub struct Ray {
     entries: Vec<(column::Id, i128)>,
 }
 
+/// Target level, effect overrides, lazy families, and held earlier levels for rational ray verification.
+#[derive(Clone, Copy)]
+pub struct RayCheck<'a> {
+    /// Active objective level checked for strict improvement along the ray.
+    pub level: objective::LevelId,
+    /// Temporary domain/hold effects active at the base point.
+    pub effects: &'a [hold::Effect],
+    /// Lazy constraint families checked against the ray.
+    pub families: &'a [&'a dyn lazy::LazyFamily],
+    /// Earlier objective levels whose hold constraints are enforced.
+    pub held_levels: HeldLevels<'a>,
+}
+
 impl Ray {
     /// Wraps raw `(column, delta)` pairs without checking canonical order or feasibility.
     ///
@@ -366,28 +379,32 @@ impl Ray {
         self.check_at_rationals_with_held_levels(
             problem,
             point,
-            level,
-            effects,
-            families,
-            HeldLevels::AllEarlier,
+            RayCheck {
+                level,
+                effects,
+                families,
+                held_levels: HeldLevels::AllEarlier,
+            },
         )
     }
 
-    /// Verifies [`Ray::check_at_rationals`] while restricting earlier-level objective non-increase
-    /// checks to `held_levels`.
+    /// Verifies [`Ray::check_at_rationals`] for a bundled [`RayCheck`] target.
     pub fn check_at_rationals_with_held_levels(
         &self,
         problem: &problem::Problem,
         point: &[number::Rational],
-        level: objective::LevelId,
-        effects: &[hold::Effect],
-        families: &[&dyn lazy::LazyFamily],
-        held_levels: HeldLevels<'_>,
+        target: RayCheck<'_>,
     ) -> Result<(), Refusal> {
         if point.len() != problem.columns().len() {
             return Err(Refusal::PointMismatch);
         }
-        self.check_common(problem, level, effects, families, held_levels)?;
+        self.check_common(
+            problem,
+            target.level,
+            target.effects,
+            target.families,
+            target.held_levels,
+        )?;
         self.check_indicators_at(
             problem,
             |ind| {

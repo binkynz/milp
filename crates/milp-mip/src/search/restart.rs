@@ -538,6 +538,7 @@ pub(crate) fn run_restarted_root(
     let clock_before = hooks.global_clock.cumulative_sub_ticks();
     let execution = barrier_runner.execution().clone();
     let held_limits = coord.held_limits.clone();
+    let held_level_ids = coord.held_level_ids.clone();
     let root_out = root::run_root_stage(
         root::RootStageRequest {
             ctx: ctx_arc,
@@ -545,6 +546,7 @@ pub(crate) fn run_restarted_root(
             execution: &execution,
             carried_incumbent: coord.incumbent.clone(),
             exact_held: &held_limits,
+            held_levels: proof::HeldLevels::Only(&held_level_ids),
             warm_basis: None,
             cancel,
             resume: stage,

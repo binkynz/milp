@@ -21,6 +21,7 @@ pub(crate) struct ParRootRequest<'a> {
     pub(crate) execution: &'a exec::Execution,
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
+    pub(crate) held_levels: proof::HeldLevels<'a>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
 }
 
@@ -51,10 +52,12 @@ pub(crate) struct ParRootContinuation {
 pub(crate) enum ParRootOutcome {
     /// Root relaxation settled infeasible.
     Infeasible,
-    /// Root relaxation proved unbounded with an optional verified recession ray and incumbent.
+    /// Root relaxation proved unbounded with an optional verified recession ray, incumbent, and
+    /// fallback continuation if original-space unbounded certification is deferred.
     Unbounded {
         ray: Option<proof::Ray>,
         incumbent: Option<search::IncumbentRecord>,
+        continuation: Box<ParRootContinuation>,
     },
     /// Cut/branch transition ready with accumulated bounds, primals, warm basis, and cuts.
     ContinueToCuts(Box<ParRootContinuation>),
@@ -178,9 +181,10 @@ pub(crate) fn run_par_root(
                         global_clock.cumulative_sub_ticks(),
                     );
                 } else if !prob.boxed()
-                    && let Some(ray) = pure_lp::detect_unbounded_ray(
+                    && let Some(ray) = pure_lp::detect_unbounded_ray_with_held_levels(
                         prob,
                         ctx.objective.active_level,
+                        req_in.held_levels,
                         primary_lp.lowered(),
                         mip_policy,
                         cancel,
@@ -188,9 +192,21 @@ pub(crate) fn run_par_root(
                     )
                 {
                     if best_incumbent.is_some() {
+                        if let Some(rc) = primary_lp.take_reduced_costs() {
+                            best_reduced_costs = Some(rc);
+                        }
                         return Ok(ParRootOutcome::Unbounded {
-                            ray: Some(ray),
-                            incumbent: best_incumbent,
+                            ray: Some(ray.clone()),
+                            incumbent: best_incumbent.clone(),
+                            continuation: Box::new(ParRootContinuation {
+                                primals: Some(primal.clone()),
+                                steering_primals: Some(primal.clone()),
+                                basis: best_basis,
+                                safe_bound: best_safe_bound,
+                                reduced_costs: best_reduced_costs,
+                                incumbent: best_incumbent,
+                                candidate_ray: Some(ray),
+                            }),
                         });
                     }
                     candidate_ray = Some(ray);
@@ -336,9 +352,10 @@ pub(crate) fn run_par_root(
                                 );
                             } else if !prob.boxed()
                                 && candidate_ray.is_none()
-                                && let Some(ray) = pure_lp::detect_unbounded_ray(
+                                && let Some(ray) = pure_lp::detect_unbounded_ray_with_held_levels(
                                     prob,
                                     ctx.objective.active_level,
+                                    req_in.held_levels,
                                     primary_lp.lowered(),
                                     mip_policy,
                                     cancel,
@@ -346,9 +363,21 @@ pub(crate) fn run_par_root(
                                 )
                             {
                                 if best_incumbent.is_some() {
+                                    if let Some(rc) = primary_lp.take_reduced_costs() {
+                                        best_reduced_costs = Some(rc);
+                                    }
                                     return Ok(ParRootOutcome::Unbounded {
-                                        ray: Some(ray),
-                                        incumbent: best_incumbent,
+                                        ray: Some(ray.clone()),
+                                        incumbent: best_incumbent.clone(),
+                                        continuation: Box::new(ParRootContinuation {
+                                            primals: Some(primal.clone()),
+                                            steering_primals: Some(primal.clone()),
+                                            basis: best_basis,
+                                            safe_bound: best_safe_bound,
+                                            reduced_costs: best_reduced_costs,
+                                            incumbent: best_incumbent,
+                                            candidate_ray: Some(ray),
+                                        }),
                                     });
                                 }
                                 candidate_ray = Some(ray);
@@ -853,22 +882,32 @@ pub(crate) fn run_par_root(
                 ..
             })
         )
-        && let Some(ray) = pure_lp::detect_unbounded_ray(
+        && let Some(ray) = pure_lp::detect_unbounded_ray_with_held_levels(
             prob,
             ctx.objective.active_level,
+            req_in.held_levels,
             primary_lp.lowered(),
             mip_policy,
             cancel,
             det_clock,
         )
     {
+        candidate_ray = Some(ray.clone());
         if best_incumbent.is_some() {
             return Ok(ParRootOutcome::Unbounded {
                 ray: Some(ray),
-                incumbent: best_incumbent,
+                incumbent: best_incumbent.clone(),
+                continuation: Box::new(ParRootContinuation {
+                    primals: settled_primals,
+                    steering_primals,
+                    basis: best_basis,
+                    safe_bound: best_safe_bound,
+                    reduced_costs: best_reduced_costs,
+                    incumbent: best_incumbent,
+                    candidate_ray,
+                }),
             });
         }
-        candidate_ray = Some(ray);
     }
 
     Ok(ParRootOutcome::ContinueToCuts(Box::new(
@@ -1159,6 +1198,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 cancel: None,
             },
             super::ParRootTargets {
@@ -1233,6 +1273,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 cancel: None,
             },
             super::ParRootTargets {
@@ -1350,6 +1391,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 cancel: None,
             },
             super::ParRootTargets {

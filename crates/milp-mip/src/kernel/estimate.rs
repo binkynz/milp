@@ -473,141 +473,105 @@ impl TreeEstimator {
         }
     }
 
-    /// The trend forecast with the smallest finite revision, or the first fallback forecast when
-    /// no measure has a trend; ties go to the first in the order gap sum, tree weight, leaf
-    /// frequency.
+    /// The finite-revision forecast with the smallest revision across trend and fallback series;
+    /// ties prefer trend over fallback, then canonical order (gap sum, tree weight, leaf frequency).
     fn best_forecast(&self) -> Option<forecast::Forecast> {
-        let mut best_trend: Option<forecast::Forecast> = None;
-        let mut fallback: Option<forecast::Forecast> = None;
+        let mut best: Option<forecast::Forecast> = None;
         for f in [&self.gap_sum, &self.weight, &self.leaf_frequency]
             .into_iter()
             .filter_map(forecast::Series::forecast)
             .filter(|f| f.revision.is_finite())
         {
-            match f.kind {
-                forecast::ForecastKind::Trend => {
-                    if best_trend.is_none_or(|b| f.revision < b.revision) {
-                        best_trend = Some(f);
-                    }
+            let better = best.is_none_or(|b| match f.revision.total_cmp(&b.revision) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => {
+                    f.kind == forecast::ForecastKind::Trend
+                        && b.kind != forecast::ForecastKind::Trend
                 }
-                forecast::ForecastKind::Fallback => {
-                    if fallback.is_none() {
-                        fallback = Some(f);
-                    }
-                }
+            });
+            if better {
+                best = Some(f);
             }
         }
 
-        best_trend.or(fallback)
+        best
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::kernel::estimate;
+    use crate::kernel::{estimate, forecast};
 
-    /// Node selection order of the synthetic driver.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Order {
-        /// Depth first, left child first.
         Plunge,
-        /// Smallest lower bound first, oldest first among ties.
         BestFirst,
     }
 
-    /// Synthetic tree in the abstract branching model: a node with lower bound `z` branches into
-    /// children at `z + l` and `z + r` for `(l, r) = gains(depth, path)`, closes when `z` reaches
-    /// the incumbent, and becomes an integral leaf (an incumbent at `z`) at `leaf_depth`.
-    /// Child bound gains `(l, r)` of a node at `(depth, path)`.
     type Gains = fn(u32, u64) -> (f64, f64);
+    type OpenNode = (u32, u64, f64, u64);
 
-    struct Tree {
+    /// Synthetic tree runner at one unit of work per node and a barrier every `per_barrier` nodes.
+    fn run(
         gains: Gains,
         leaf_depth: u32,
         incumbent: Option<f64>,
         order: Order,
-    }
-
-    #[derive(Clone, Copy)]
-    struct Open {
-        depth: u32,
-        path: u64,
-        lower: f64,
-        seq: u64,
-    }
-
-    /// Runs `tree` at one unit of work per node and a barrier every `per_barrier` nodes, pruning
-    /// the frontier against the incumbent at each barrier like the coordinator.
-    fn run(tree: &Tree, per_barrier: usize) -> (Vec<(u64, estimate::TreeProgress)>, u64) {
+        per_barrier: usize,
+    ) -> (Vec<(u64, estimate::TreeProgress)>, u64) {
         let mut est = estimate::TreeEstimator::default();
-        let mut open = vec![Open {
-            depth: 0,
-            path: 0,
-            lower: 0.0,
-            seq: 0,
-        }];
+        let mut open = vec![(0_u32, 0_u64, 0.0_f64, 0_u64)];
         let mut view = estimate::FrontierView {
-            incumbent: tree.incumbent,
-            ..estimate::FrontierView::default()
+            incumbent,
+            ..Default::default()
         };
         view.insert(0, Some(0.0));
-        let mut seq = 1_u64;
-        let mut work = 0_u64;
-        let mut snaps = Vec::new();
+        let (mut seq, mut work, mut snaps) = (1_u64, 0_u64, Vec::new());
         while !open.is_empty() {
             est.begin_barrier(0, work, Some(0.0));
             let mut delta = estimate::TreeDelta::default();
             for _ in 0..per_barrier {
-                let pick = match tree.order {
+                let pick = match order {
                     Order::Plunge => open.len().checked_sub(1),
                     Order::BestFirst => open
                         .iter()
                         .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            a.lower.total_cmp(&b.lower).then(a.seq.cmp(&b.seq))
-                        })
+                        .min_by(|(_, a), (_, b)| a.2.total_cmp(&b.2).then(a.3.cmp(&b.3)))
                         .map(|(i, _)| i),
                 };
-                let Some(node) = pick.map(|i| open.remove(i)) else {
+                let Some((depth, path, lower, _)) = pick.map(|i| open.remove(i)) else {
                     break;
                 };
-                view.weight -= estimate::node_weight(node.depth);
-                view.bounds.remove(Some(node.lower));
+                view.weight -= estimate::node_weight(depth);
+                view.bounds.remove(Some(lower));
                 work += 1;
-                let cutoff = view.incumbent.is_some_and(|u| node.lower >= u);
-                if cutoff || node.depth >= tree.leaf_depth {
+                let cutoff = view.incumbent.is_some_and(|u| lower >= u);
+                if cutoff || depth >= leaf_depth {
                     if !cutoff {
-                        let value = node.lower + 0.5;
-                        view.incumbent = Some(view.incumbent.map_or(value, |u| u.min(value)));
+                        let v = lower + 0.5;
+                        view.incumbent = Some(view.incumbent.map_or(v, |u| u.min(v)));
                     }
-                    delta.record_step(node.depth, []);
+                    delta.record_step(depth, []);
                     continue;
                 }
-                let (l, r) = (tree.gains)(node.depth, node.path);
-                let d = node.depth + 1;
-                delta.record_step(node.depth, [d, d]);
-                for (path, lower) in [
-                    (node.path * 2 + 1, node.lower + r),
-                    (node.path * 2, node.lower + l),
-                ] {
-                    open.push(Open {
-                        depth: d,
-                        path,
-                        lower,
-                        seq,
-                    });
+                let (l, r) = gains(depth, path);
+                let d = depth + 1;
+                delta.record_step(depth, [d, d]);
+                for (p, z) in [(path * 2 + 1, lower + r), (path * 2, lower + l)] {
+                    open.push((d, p, z, seq));
                     seq += 1;
-                    view.insert(d, Some(lower));
+                    view.insert(d, Some(z));
                 }
             }
             est.merge_barrier_delta(delta);
             if let Some(u) = view.incumbent {
-                let (pruned, kept): (Vec<Open>, Vec<Open>) =
-                    open.iter().partition(|n| n.lower >= u);
+                let (pruned, kept): (Vec<OpenNode>, Vec<OpenNode>) =
+                    open.into_iter().partition(|n| n.2 >= u);
                 let mut fathomed = estimate::TreeDelta::default();
-                let weight: u128 = pruned.iter().map(|n| estimate::node_weight(n.depth)).sum();
+                let weight: u128 = pruned.iter().map(|n| estimate::node_weight(n.0)).sum();
                 for n in &pruned {
-                    view.bounds.remove(Some(n.lower));
+                    view.bounds.remove(Some(n.2));
                 }
                 view.weight -= weight;
                 fathomed.record_pruned(weight, pruned.len());
@@ -616,11 +580,9 @@ mod tests {
             }
             snaps.push((work, est.end_barrier(work, &view)));
         }
-
         (snaps, work)
     }
 
-    /// `|log2(predicted / actual)|` total work at the first barrier past each work fraction.
     fn errors(snaps: &[(u64, estimate::TreeProgress)], total: u64, at: &[f64]) -> Vec<f64> {
         at.iter()
             .map(|p| {
@@ -636,13 +598,9 @@ mod tests {
     fn uniform(_: u32, _: u64) -> (f64, f64) {
         (1.0, 1.0)
     }
-
     fn skewed(_: u32, _: u64) -> (f64, f64) {
         (1.0, 2.0)
     }
-
-    /// The root's left child is cut off at once; the right child keeps the root bound and roots
-    /// a uniform subtree, so the tree weight sits at `1/2` until that subtree closes.
     fn plateau(depth: u32, _: u64) -> (f64, f64) {
         if depth == 0 { (1e9, 0.0) } else { (1.0, 1.0) }
     }
@@ -650,19 +608,21 @@ mod tests {
     #[test]
     fn complete_binary_trees_close_to_exactly_one_across_depths() {
         for depth in 1..=12_u32 {
-            let tree = Tree {
-                gains: uniform,
-                leaf_depth: depth,
-                incumbent: Some(f64::from(depth) + 0.5),
-                order: Order::Plunge,
-            };
-            let (snaps, work) = run(&tree, 3);
+            let (snaps, work) = run(
+                uniform,
+                depth,
+                Some(f64::from(depth) + 0.5),
+                Order::Plunge,
+                3,
+            );
             let last = snaps.last().map(|s| s.1).unwrap_or_default();
             assert_eq!(last.closed, estimate::node_weight(0), "depth {depth}");
             assert_eq!(last.open, 0);
             assert!((last.tree_weight() - 1.0).abs() < f64::EPSILON);
-            assert_eq!(last.ppm(), 1_000_000);
-            assert_eq!(last.remaining_work_sub_ticks(), Some(0));
+            assert_eq!(
+                (last.ppm(), last.remaining_work_sub_ticks()),
+                (1_000_000, Some(0))
+            );
             assert_eq!(work, (1_u64 << (depth + 1)) - 1);
             assert!(snaps.iter().rev().skip(1).all(|s| s.1.ppm() < 1_000_000));
         }
@@ -675,38 +635,30 @@ mod tests {
             ("skewed", skewed),
             ("plateau", plateau),
         ];
-        let at = [0.25, 0.5, 0.75];
         let mut all = [0.0_f64; 3];
         for (name, gains) in shapes {
             for order in [Order::Plunge, Order::BestFirst] {
-                let mut family = [0.0_f64; 3];
-                let mut worst_late = 0.0_f64;
-                let ladder = [
+                let (mut family, mut worst_late) = ([0.0_f64; 3], 0.0_f64);
+                for (leaf_depth, incumbent) in [
                     (9_u32, None),
                     (11, Some(11.5)),
                     (12, None),
                     (13, Some(13.5)),
-                ];
-                for (leaf_depth, incumbent) in ladder {
+                ] {
                     for per_barrier in [1_usize, 4, 16] {
-                        let tree = Tree {
-                            gains,
-                            leaf_depth,
-                            incumbent,
-                            order,
-                        };
-                        let (snaps, work) = run(&tree, per_barrier);
-                        let e = errors(&snaps, work, &at);
+                        let (snaps, work) = run(gains, leaf_depth, incumbent, order, per_barrier);
+                        let e = errors(&snaps, work, &[0.25, 0.5, 0.75]);
                         for (sum, x) in family.iter_mut().zip(&e) {
                             *sum += x / 12.0;
                         }
                         worst_late = worst_late.max(e.get(2).copied().unwrap_or(f64::INFINITY));
                     }
                 }
-                let tag = format!("{name} {order:?}: mean {family:?}, worst late {worst_late}");
                 let [early, _, late] = family;
-                assert!(late < early, "{tag}");
-                assert!(worst_late < 2.0, "{tag}");
+                assert!(
+                    late < early && worst_late < 2.0,
+                    "{name} {order:?}: {family:?}, {worst_late}"
+                );
                 for (sum, x) in all.iter_mut().zip(&family) {
                     *sum += x / 6.0;
                 }
@@ -718,17 +670,10 @@ mod tests {
 
     #[test]
     fn weight_is_conserved_and_monotone_and_leaf_frequency_counts_binary_equivalents() {
-        let shapes: [Gains; 3] = [uniform, skewed, plateau];
-        for gains in shapes {
+        for gains in [uniform as Gains, skewed, plateau] {
             for order in [Order::Plunge, Order::BestFirst] {
                 for per_barrier in [1_usize, 4, 16] {
-                    let tree = Tree {
-                        gains,
-                        leaf_depth: 10,
-                        incumbent: None,
-                        order,
-                    };
-                    let (snaps, _) = run(&tree, per_barrier);
+                    let (snaps, _) = run(gains, 10, None, order, per_barrier);
                     let mut prev = 0.0;
                     for (_, s) in &snaps {
                         assert_eq!(s.closed + s.open, estimate::node_weight(0));
@@ -824,13 +769,14 @@ mod tests {
                 let mut snaps = Vec::new();
                 for barrier in 1..=3_u64 {
                     est.begin_barrier(0, barrier * 100, Some(0.0));
-                    let iter: Box<dyn Iterator<Item = &estimate::TreeDelta>> = if reversed {
-                        Box::new(deltas.iter().rev())
+                    if reversed {
+                        for d in deltas.iter().rev() {
+                            est.merge_barrier_delta(*d);
+                        }
                     } else {
-                        Box::new(deltas.iter())
-                    };
-                    for d in iter {
-                        est.merge_barrier_delta(*d);
+                        for d in &deltas {
+                            est.merge_barrier_delta(*d);
+                        }
                     }
                     snaps.push(est.end_barrier(barrier * 100 + 50, &view));
                 }
@@ -842,13 +788,12 @@ mod tests {
     #[test]
     fn a_proof_closes_every_open_node_across_tree_sizes() {
         for depth in [1_u32, 4, 10] {
-            // Plunge to `depth`, leaving one sibling open per level, then prove: they all close.
             let mut est = estimate::TreeEstimator::default();
             est.begin_barrier(0, 0, Some(0.0));
             let mut delta = estimate::TreeDelta::default();
             let mut frontier = estimate::FrontierView {
                 incumbent: Some(2.0),
-                ..estimate::FrontierView::default()
+                ..Default::default()
             };
             for d in 0..depth {
                 delta.record_step(d, [d + 1, d + 1]);
@@ -856,14 +801,21 @@ mod tests {
             }
             delta.record_step(depth, std::iter::empty());
             est.merge_barrier_delta(delta);
-            let before = est.end_barrier(10, &frontier);
-            assert!(before.ppm() < 1_000_000, "depth {depth}");
+            assert!(
+                est.end_barrier(10, &frontier).ppm() < 1_000_000,
+                "d={depth}"
+            );
             let proven = est.close_by_proof(0, 11, &frontier);
-            assert_eq!(proven.closed, estimate::node_weight(0), "depth {depth}");
-            assert_eq!(proven.ppm(), 1_000_000);
-            assert_eq!(proven.remaining_work_sub_ticks(), Some(0));
+            assert_eq!(
+                (
+                    proven.closed,
+                    proven.ppm(),
+                    proven.remaining_work_sub_ticks()
+                ),
+                (estimate::node_weight(0), 1_000_000, Some(0)),
+                "depth {depth}"
+            );
         }
-        // A restarted generation closed before any barrier settles its root.
         let mut est = estimate::TreeEstimator::default();
         est.begin_barrier(0, 0, None);
         let mut delta = estimate::TreeDelta::default();
@@ -872,9 +824,11 @@ mod tests {
         let mut open = estimate::FrontierView::default();
         open.insert(1, None);
         let _ = est.end_barrier(5, &open);
-        let proven = est.close_by_proof(1, 9, &estimate::FrontierView::default());
-        assert_eq!(proven.closed, estimate::node_weight(0));
-        assert_eq!(proven.ppm(), 1_000_000);
+        let proven = est.close_by_proof(1, 9, &Default::default());
+        assert_eq!(
+            (proven.closed, proven.ppm()),
+            (estimate::node_weight(0), 1_000_000)
+        );
     }
 
     #[test]
@@ -888,16 +842,22 @@ mod tests {
         est.merge_barrier_delta(delta);
         let before = est.end_barrier(20, &view);
         assert!((before.tree_weight() - 0.5).abs() < f64::EPSILON);
-        // One observation: no forecast yet, so the remaining work is the elapsed work.
-        assert_eq!(before.remaining_work_sub_ticks(), Some(10));
-        assert_eq!(before.ppm(), 500_000);
+        assert_eq!(
+            (before.remaining_work_sub_ticks(), before.ppm()),
+            (Some(10), 500_000)
+        );
         est.begin_barrier(1, 30, None);
         let mut fresh = estimate::FrontierView::default();
         fresh.insert(0, None);
         let after = est.end_barrier(30, &fresh);
-        assert_eq!(after.tree_weight(), 0.0);
-        assert_eq!(after.remaining_work_sub_ticks(), None);
-        assert_eq!(after.ppm(), 0);
+        assert_eq!(
+            (
+                after.tree_weight(),
+                after.remaining_work_sub_ticks(),
+                after.ppm()
+            ),
+            (0.0, None, 0)
+        );
     }
 
     #[test]
@@ -907,21 +867,25 @@ mod tests {
             est.begin_barrier(0, 100, Some(0.0));
             let mut view = estimate::FrontierView {
                 incumbent: Some(10.0),
-                ..estimate::FrontierView::default()
+                ..Default::default()
             };
             view.insert(depth, Some(2.0));
             assert_eq!(view.weight, 0, "depth={depth}");
             let snap = est.end_barrier(200, &view);
-            assert!(snap.is_started(), "depth={depth}");
-            assert!(snap.ppm() < 1_000_000, "depth={depth}: {snap:?}");
+            assert!(
+                snap.is_started() && snap.ppm() < 1_000_000,
+                "depth={depth}: {snap:?}"
+            );
             assert!(
                 snap.remaining_work_sub_ticks().is_some(),
                 "depth={depth}: {snap:?}"
             );
 
             let closed = est.close_by_proof(0, 250, &view);
-            assert_eq!(closed.ppm(), 1_000_000, "depth={depth}");
-            assert_eq!(closed.remaining_work_sub_ticks(), Some(0), "depth={depth}");
+            assert_eq!(
+                (closed.ppm(), closed.remaining_work_sub_ticks()),
+                (1_000_000, Some(0))
+            );
         }
     }
 
@@ -946,69 +910,76 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_gap_sum_never_becomes_zero() {
+    fn non_finite_gap_sum_and_bound_sum_extremes_behave_cleanly() {
         let mut est = estimate::TreeEstimator::default();
         est.begin_barrier(0, 0, Some(-f64::MAX));
         let mut view = estimate::FrontierView {
             incumbent: Some(f64::MAX),
-            ..estimate::FrontierView::default()
+            ..Default::default()
         };
         view.insert(1, Some(0.0));
         let _ = est.end_barrier(100, &view);
         let _ = est.end_barrier(200, &view);
         assert!(est.gap_sum.forecast().is_none());
-    }
 
-    #[test]
-    fn trend_forecast_beats_fallback_immediately_after_late_series_starts() {
-        let mut est = estimate::TreeEstimator::default();
-        est.begin_barrier(0, 0, Some(0.0));
-        let mut delta = estimate::TreeDelta::default();
-        delta.record_step(0, [1, 1]);
-        delta.record_step(1, []);
-        est.merge_barrier_delta(delta);
-
-        // Stalled weight series from 1M..5M sub-ticks sits on Fallback (`revision = 1.0`).
-        let mut view = estimate::FrontierView::default();
-        view.insert(1, Some(0.0));
-        for w in [1_000_000_u64, 3_000_000, 5_000_000] {
-            let _ = est.end_barrier(w, &view);
-        }
-        assert_eq!(
-            est.weight.forecast().map(|f| f.kind),
-            Some(crate::kernel::forecast::ForecastKind::Fallback)
-        );
-
-        // Incumbent arrives late at 5M; gap_sum starts over a small span (high early revision),
-        // yet its Trend forecast must still beat weight's Fallback.
-        view.incumbent = Some(10.0);
-        let _ = est.end_barrier(5_000_000, &view);
-        view.bounds.remove(Some(0.0));
-        view.bounds.insert(Some(2.0));
-        let _ = est.end_barrier(5_100_000, &view);
-        view.bounds.remove(Some(2.0));
-        view.bounds.insert(Some(4.5));
-        let _ = est.end_barrier(5_200_000, &view);
-
-        let chosen = est.best_forecast().expect("chosen forecast");
-        assert_eq!(chosen.kind, crate::kernel::forecast::ForecastKind::Trend);
-    }
-
-    #[test]
-    fn bound_sum_recovers_cleanly_after_extreme_span_insertion_and_removal() {
         let mut bounds = estimate::BoundSum::default();
         bounds.insert(Some(-f64::MAX));
         bounds.insert(Some(f64::MAX));
-        assert_eq!(bounds, bounds, "BoundSum must stay reflexive without NaN");
+        assert_eq!(bounds, bounds);
         bounds.remove(Some(f64::MAX));
-        assert_eq!(bounds, bounds, "BoundSum must not remain poisoned");
         let got = bounds.gap_sum(0.0, 0.0);
-        assert!(got.is_finite(), "got={got}");
-        assert!((got - f64::MAX).abs() <= f64::MAX * 1e-12, "got={got}");
-
+        assert!(
+            got.is_finite() && (got - f64::MAX).abs() <= f64::MAX * 1e-12,
+            "got={got}"
+        );
         let mut other = estimate::BoundSum::default();
         other.insert(Some(-f64::MAX));
-        assert_eq!(bounds, other);
-        assert_eq!(other, bounds);
+        assert_eq!((&bounds, &other), (&other, &bounds));
+    }
+
+    #[test]
+    fn forecast_prefers_low_revision_trend_and_falls_back_against_tiny_slope_spikes() {
+        let check = |with_leaf: bool, inc: f64, s1: f64, s2: f64, w0: u64, w1: u64, w2: u64| {
+            let mut est = estimate::TreeEstimator::default();
+            est.begin_barrier(0, 0, Some(0.0));
+            let mut view = estimate::FrontierView::default();
+            view.insert(1, Some(0.0));
+            for w in [1_000_000_u64, 3_000_000, 5_000_000] {
+                let _ = est.end_barrier(w, &view);
+            }
+            assert_eq!(
+                est.weight.forecast().map(|f| f.kind),
+                Some(forecast::ForecastKind::Fallback)
+            );
+            if with_leaf {
+                let mut delta = estimate::TreeDelta::default();
+                delta.record_step(0, [1, 1]);
+                delta.record_step(1, []);
+                est.merge_barrier_delta(delta);
+            }
+            view.incumbent = Some(inc);
+            let _ = est.end_barrier(w0, &view);
+            view.bounds.remove(Some(0.0));
+            view.bounds.insert(Some(s1));
+            let _ = est.end_barrier(w1, &view);
+            view.bounds.remove(Some(s1));
+            view.bounds.insert(Some(s2));
+            let _ = est.end_barrier(w2, &view);
+            est.best_forecast().expect("forecast")
+        };
+
+        assert_eq!(
+            check(true, 10.0, 2.0, 4.5, 5_000_000, 5_100_000, 5_200_000).kind,
+            forecast::ForecastKind::Trend
+        );
+        assert_eq!(
+            check(false, 100.0, 1e-9, 2e-9, 5_000_000, 6_000_000, 7_000_000).kind,
+            forecast::ForecastKind::Fallback
+        );
+        let clean = check(false, 10.0, 5.0, 7.5, 5_000_000, 10_000_000, 12_500_000);
+        assert!(
+            clean.kind == forecast::ForecastKind::Trend && clean.revision <= 1.0,
+            "got {clean:?}"
+        );
     }
 }

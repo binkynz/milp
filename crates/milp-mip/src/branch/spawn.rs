@@ -577,7 +577,13 @@ fn exact_rounded_clamped(approx: f64, lo: i64, hi: i64, dir: RoundDir) -> Option
     clamped.to_i64()
 }
 
-fn is_approx_outside_limit(approx: f64, positive_side: bool) -> bool {
+#[derive(Clone, Copy)]
+enum BoundSide {
+    Positive,
+    Negative,
+}
+
+fn is_approx_outside_limit(approx: f64, side: BoundSide) -> bool {
     let Some(rat) = approx
         .is_finite()
         .then(|| BigRational::from_float(approx))
@@ -586,10 +592,9 @@ fn is_approx_outside_limit(approx: f64, positive_side: bool) -> bool {
         return true;
     };
     let limit = BigRational::from_integer(BigInt::from(domain::BOUND_LIMIT));
-    if positive_side {
-        rat >= limit
-    } else {
-        rat <= -limit
+    match side {
+        BoundSide::Positive => rat >= limit,
+        BoundSide::Negative => rat <= -limit,
     }
 }
 
@@ -598,7 +603,7 @@ fn split_open_upper(approx: f64, lo: i64) -> Option<(i64, i64)> {
     if lo >= cap {
         return None;
     }
-    let floor_val = if is_approx_outside_limit(approx, true) {
+    let floor_val = if is_approx_outside_limit(approx, BoundSide::Positive) {
         lo.saturating_add(cap.saturating_sub(lo) / 2)
     } else {
         exact_rounded_clamped(approx, lo, cap, RoundDir::Floor)
@@ -612,7 +617,7 @@ fn split_open_lower(approx: f64, hi: i64) -> Option<(i64, i64)> {
     if hi <= min_lo {
         return None;
     }
-    let ceil_val = if is_approx_outside_limit(approx, false) {
+    let ceil_val = if is_approx_outside_limit(approx, BoundSide::Negative) {
         hi.saturating_sub(hi.saturating_sub(min_lo) / 2)
     } else {
         exact_rounded_clamped(approx, min_lo, hi, RoundDir::Ceil)
@@ -623,12 +628,13 @@ fn split_open_lower(approx: f64, hi: i64) -> Option<(i64, i64)> {
 
 fn split_open_both(approx: f64) -> (i64, i64) {
     let lim = domain::BOUND_LIMIT - 1;
-    let floor_val =
-        if is_approx_outside_limit(approx, true) || is_approx_outside_limit(approx, false) {
-            0
-        } else {
-            exact_rounded_clamped(approx, -lim, lim, RoundDir::Floor).unwrap_or(0)
-        };
+    let floor_val = if is_approx_outside_limit(approx, BoundSide::Positive)
+        || is_approx_outside_limit(approx, BoundSide::Negative)
+    {
+        0
+    } else {
+        exact_rounded_clamped(approx, -lim, lim, RoundDir::Floor).unwrap_or(0)
+    };
     (floor_val, floor_val.saturating_add(1))
 }
 

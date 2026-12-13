@@ -3048,4 +3048,86 @@ mod tests {
             out.levels.get(1).map(|l| l.status)
         );
     }
+
+    #[test]
+    fn drop_hold_unsettled_level_allows_unbounded_later_mip_level_in_par_root() {
+        let mut mb = builder::Builder::new();
+        let tag = milp_core::problem::constraint::Tag::new(0);
+        let y0 = mb.add_binary().unwrap();
+        let y1 = mb.add_binary().unwrap();
+        let y2 = mb.add_binary().unwrap();
+        let c = mb
+            .add_column(
+                milp_core::problem::column::Column::sided(
+                    milp_core::problem::column::Side::Finite(0),
+                    milp_core::problem::column::Side::Free,
+                    milp_core::problem::column::Integrality::Continuous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        mb.add_linear_domain(
+            vec![(y0, 2), (y1, 2), (y2, 2)],
+            domain::Range::AtLeast(3),
+            milp_core::problem::constraint::Origin::Model(tag),
+        )
+        .unwrap();
+        // Level 0 minimizes `5*y0 + 7*y1 + 9*y2 + c`, which would bound `c` if held.
+        let l0 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(y0, 5), (y1, 7), (y2, 9), (c, 1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        // Level 1 maximizes `c` (`Minimize -c`); once Level 0 drops unsettled, ParRoot sees `c`
+        // unbounded along `+e_c` using `HeldLevels::Only(&[])`.
+        let l1 = mb
+            .add_level(
+                objective::Sense::Minimize,
+                vec![(c, -1)],
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+        let prob = mb.build().unwrap();
+
+        let base = policy::MipPolicy::default();
+        let mut pol_l0 = base;
+        pol_l0.presolve.enabled = policy::Switch::Off;
+        pol_l0.cuts.enabled = policy::Switch::Off;
+        pol_l0.heur.enabled = policy::Switch::Off;
+        pol_l0.search.before_lp_gate.enabled = policy::Switch::Off;
+        pol_l0.search.lex_hold.unsettled_exact = policy::UnsettledExactMode::DropHold;
+        pol_l0.search.budgets.level_work_limit = Some(policy::DetBudget::from_sub_ticks(1));
+
+        let mut pol_l1 = base;
+        pol_l1.presolve.enabled = policy::Switch::Off;
+        pol_l1.search.par_root.enabled = policy::Switch::On;
+
+        let overrides = vec![(l0, pol_l0), (l1, pol_l1)];
+        let execution = exec::Execution::Inline;
+        let mut obs = NoopObserver;
+        let out = super::solve_all_levels_with_overrides(
+            &prob,
+            &base,
+            &overrides,
+            &execution,
+            &[],
+            None,
+            &mut obs,
+        )
+        .expect("lex solve with dropped hold succeeds");
+        assert!(matches!(
+            out.levels.first().map(|l| &l.hold_state),
+            Some(search::HoldState::DroppedUnsettled { .. })
+        ));
+        assert_eq!(
+            out.levels.get(1).map(|l| l.status),
+            Some(search::SolveStatus::Unbounded),
+            "level 1 must detect unboundedness when unsettled level 0 hold was dropped: {:?}",
+            out.levels
+        );
+    }
 }

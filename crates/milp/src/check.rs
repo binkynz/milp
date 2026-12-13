@@ -299,7 +299,16 @@ fn check_ray_with_held_levels(
             None => raw_rats,
         };
         core_ray
-            .check_at_rationals_with_held_levels(prob, &scaled_base, lvl, &[], &[], held_levels)
+            .check_at_rationals_with_held_levels(
+                prob,
+                &scaled_base,
+                proof::RayCheck {
+                    level: lvl,
+                    effects: &[],
+                    families: &[],
+                    held_levels,
+                },
+            )
             .map_err(|e| Violation::InvalidRay {
                 detail: format!("{e:?}"),
             })?;

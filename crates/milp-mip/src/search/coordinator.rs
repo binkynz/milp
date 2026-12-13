@@ -666,6 +666,8 @@ pub(crate) fn solve_single_level_with_control(
             } else {
                 root::RootCutSchedule::RunInStage3
             };
+            let held_level_ids: Vec<problem::objective::LevelId> =
+                input.held_limits.iter().map(|h| h.level()).collect();
             let root_out = root::run_root_stage(
                 root::RootStageRequest {
                     ctx: &ctx_arc,
@@ -673,6 +675,7 @@ pub(crate) fn solve_single_level_with_control(
                     execution,
                     carried_incumbent: initial_incumbent.clone(),
                     exact_held: &input.exact_held,
+                    held_levels: proof::HeldLevels::Only(&held_level_ids),
                     warm_basis: input.clone_state.carried_basis.as_ref(),
                     cancel,
                     resume: resume_root,

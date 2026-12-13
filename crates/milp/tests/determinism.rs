@@ -298,9 +298,15 @@ fn prefix_determinism_holds_for_budget_l_vs_2l_sequential_parallel_and_lazy() {
     let _ = exact::Rational::ZERO;
 }
 
-fn build_wide_lp(fixed_int: bool) -> model::BuiltModel {
+#[derive(Clone, Copy)]
+enum FixedIntColumn {
+    Absent,
+    Present,
+}
+
+fn build_wide_lp(fixed_int: FixedIntColumn) -> model::BuiltModel {
     let mut m = model::Model::new();
-    if fixed_int {
+    if matches!(fixed_int, FixedIntColumn::Present) {
         let _ = m.int_var(1..=1).unwrap();
     }
     let vars: Vec<model::Var> = (0..120).map(|_| m.real_var(0.0..=10.0).unwrap()).collect();
@@ -325,8 +331,8 @@ fn build_wide_lp(fixed_int: bool) -> model::BuiltModel {
 #[test]
 fn pure_lp_and_fixed_mip_preserve_l_vs_2l_prefix_determinism() {
     for (label, fixed_int, budget_l) in [
-        ("pure_lp", false, 3_703_u64),
-        ("fixed_mip_pure_lp", true, 1_300_u64),
+        ("pure_lp", FixedIntColumn::Absent, 3_703_u64),
+        ("fixed_mip_pure_lp", FixedIntColumn::Present, 1_300_u64),
     ] {
         let built = build_wide_lp(fixed_int);
         let o_l = options::Options::new().with_budget(options::Budget::Work(

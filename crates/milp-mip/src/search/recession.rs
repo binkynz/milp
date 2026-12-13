@@ -290,10 +290,12 @@ fn improving_ray(
         ray.check_at_rationals_with_held_levels(
             problem,
             pt,
-            active_level,
-            &[],
-            &families,
-            held_levels,
+            proof::RayCheck {
+                level: active_level,
+                effects: &[],
+                families: &families,
+                held_levels,
+            },
         )
         .ok()?;
     } else {

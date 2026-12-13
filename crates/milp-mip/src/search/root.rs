@@ -139,6 +139,7 @@ pub(crate) struct RootStageRequest<'a> {
     pub(crate) execution: &'a exec::Execution,
     pub(crate) carried_incumbent: Option<search::IncumbentRecord>,
     pub(crate) exact_held: &'a [number::Rational],
+    pub(crate) held_levels: proof::HeldLevels<'a>,
     pub(crate) warm_basis: Option<&'a basis::BasisState>,
     pub(crate) cancel: Option<&'a clock::CancelToken>,
     pub(crate) resume: Option<Box<SuspendedRootStage>>,
@@ -516,6 +517,7 @@ pub(crate) fn run_root_stage(
                             execution,
                             carried_incumbent: best_incumbent.clone(),
                             exact_held: req_in.exact_held,
+                            held_levels: req_in.held_levels,
                             cancel,
                         },
                         par_root::ParRootTargets {
@@ -541,7 +543,11 @@ pub(crate) fn run_root_stage(
                             par_root::ParRootOutcome::Infeasible => {
                                 return Ok(RootStageOutcome::Infeasible);
                             }
-                            par_root::ParRootOutcome::Unbounded { ray, incumbent } => {
+                            par_root::ParRootOutcome::Unbounded {
+                                ray,
+                                incumbent,
+                                continuation,
+                            } => {
                                 if let Some(ref inc) = incumbent {
                                     record_verified_incumbent(
                                         &mut verified_incumbents,
@@ -550,14 +556,20 @@ pub(crate) fn run_root_stage(
                                 }
                                 best_incumbent =
                                     merge_best_incumbent_for_ctx(ctx, best_incumbent, incumbent);
+                                if ray.is_some() {
+                                    candidate_ray = ray;
+                                } else if continuation.candidate_ray.is_some() {
+                                    candidate_ray = continuation.candidate_ray;
+                                }
                                 if let Some(ref inc) = best_incumbent
+                                    && let Some(ref cand_ray) = candidate_ray
                                     && let Some(orig_ray) = try_certify_unbounded_at_incumbent(
                                         ctx,
                                         active_level,
-                                        ray.as_ref(),
+                                        Some(cand_ray),
                                         inc,
-                                        mip_policy,
-                                        cancel,
+                                        req_in.held_levels,
+                                        (mip_policy, cancel),
                                         (&mut main_clk, global_clock),
                                     )
                                 {
@@ -566,14 +578,15 @@ pub(crate) fn run_root_stage(
                                         incumbent: Some(inc.clone()),
                                     });
                                 }
-                                return Ok(RootStageOutcome::Stopped {
-                                    reason: clock::StopReason::Fault,
-                                    best_dual_bound: resumed_lb,
-                                    incumbent: best_incumbent,
-                                    root_reduced_costs: None,
-                                    suspended: None,
-                                    candidate_ray: ray,
-                                });
+                                let merged_lb =
+                                    merge_best_bound(resumed_lb, continuation.safe_bound);
+                                (
+                                    continuation.primals,
+                                    continuation.steering_primals,
+                                    continuation.basis,
+                                    merged_lb,
+                                    continuation.reduced_costs,
+                                )
                             }
                             par_root::ParRootOutcome::Stopped {
                                 reason,
@@ -646,8 +659,8 @@ pub(crate) fn run_root_stage(
                                         active_level,
                                         Some(ray),
                                         inc,
-                                        mip_policy,
-                                        cancel,
+                                        req_in.held_levels,
+                                        (mip_policy, cancel),
                                         (&mut main_clk, global_clock),
                                     )
                                 {
@@ -780,8 +793,8 @@ pub(crate) fn run_root_stage(
                                             active_level,
                                             Some(ray),
                                             inc_fin,
-                                            mip_policy,
-                                            cancel,
+                                            req_in.held_levels,
+                                            (mip_policy, cancel),
                                             (&mut main_clk, global_clock),
                                         )
                                     {
@@ -903,8 +916,8 @@ pub(crate) fn run_root_stage(
                                 active_level,
                                 Some(ray),
                                 inc,
-                                mip_policy,
-                                cancel,
+                                req_in.held_levels,
+                                (mip_policy, cancel),
                                 (&mut main_clk, global_clock),
                             )
                         {
@@ -1137,8 +1150,8 @@ pub(crate) fn run_root_stage(
                                 active_level,
                                 Some(ray),
                                 inc_fin,
-                                mip_policy,
-                                cancel,
+                                req_in.held_levels,
+                                (mip_policy, cancel),
                                 (&mut main_clk, global_clock),
                             )
                         {
@@ -1449,8 +1462,8 @@ pub(crate) fn run_root_stage(
                                 active_level,
                                 Some(ray),
                                 inc,
-                                mip_policy,
-                                cancel,
+                                req_in.held_levels,
+                                (mip_policy, cancel),
                                 (&mut main_clk, global_clock),
                             )
                         {
@@ -1483,8 +1496,8 @@ pub(crate) fn run_root_stage(
                                 active_level,
                                 Some(ray),
                                 inc,
-                                mip_policy,
-                                cancel,
+                                req_in.held_levels,
+                                (mip_policy, cancel),
                                 (&mut main_clk, global_clock),
                             )
                         {
@@ -1688,8 +1701,8 @@ pub(crate) fn run_root_stage(
                                     active_level,
                                     Some(ray),
                                     inc,
-                                    mip_policy,
-                                    cancel,
+                                    req_in.held_levels,
+                                    (mip_policy, cancel),
                                     (&mut main_clk, global_clock),
                                 )
                             {
@@ -1838,8 +1851,8 @@ pub(crate) fn run_root_stage(
             active_level,
             Some(ray),
             inc,
-            mip_policy,
-            cancel,
+            req_in.held_levels,
+            (mip_policy, cancel),
             (&mut main_clk, global_clock),
         )
     {
@@ -1948,18 +1961,18 @@ fn try_certify_unbounded_at_incumbent(
     active_level: problem::objective::LevelId,
     ray: Option<&proof::Ray>,
     incumbent: &search::IncumbentRecord,
-    mip_policy: &policy::MipPolicy,
-    cancel: Option<&clock::CancelToken>,
+    held_levels: proof::HeldLevels<'_>,
+    opts: (&policy::MipPolicy, Option<&clock::CancelToken>),
     clocks: (&mut clock::DetClock, &mut clock::GlobalClock),
 ) -> Option<proof::Ray> {
     let (main_clk, global_clock) = clocks;
-    let res = pure_lp::original_ray_at(
+    let res = pure_lp::original_ray_at_with_held_levels(
         ray.cloned(),
         &ctx.problems.original_problem,
         active_level,
+        held_levels,
         Some(incumbent.point.values.as_slice()),
-        mip_policy,
-        cancel,
+        opts,
         main_clk,
     )
     .ok();
@@ -3245,6 +3258,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 warm_basis: None,
                 cancel: None,
                 resume: None,
@@ -3293,6 +3307,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 warm_basis: None,
                 cancel: None,
                 resume: Some(susp1),
@@ -3340,6 +3355,7 @@ mod tests {
                 execution: &execution,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 warm_basis: None,
                 cancel: None,
                 resume: Some(susp2),
@@ -3887,6 +3903,7 @@ mod tests {
                 execution: &exec::Execution::Inline,
                 carried_incumbent: None,
                 exact_held: &[],
+                held_levels: milp_core::proof::HeldLevels::AllEarlier,
                 warm_basis: None,
                 cancel: None,
                 resume: Some(susp_in),
@@ -4014,6 +4031,7 @@ mod tests {
                     execution: &execution,
                     carried_incumbent: None,
                     exact_held: &[],
+                    held_levels: milp_core::proof::HeldLevels::AllEarlier,
                     warm_basis: None,
                     cancel: None,
                     resume: Some(susp_in),

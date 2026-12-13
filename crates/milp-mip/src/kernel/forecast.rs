@@ -190,7 +190,7 @@ impl Series {
         if !span.is_finite() || span <= 0.0 || last.total <= 0.0 || reference.total <= 0.0 {
             return None;
         }
-        let raw_revision = (last.total / reference.total).log2().abs() / span;
+        let raw_revision = (last.total / reference.total).log2().abs() / span.max(1.0);
         let revision = if reference.kind == ForecastKind::Fallback {
             raw_revision.max(1.0)
         } else {
@@ -522,5 +522,28 @@ mod tests {
             s.observe(10_000_100 + k * 100_000, 0.25 + (k as f64) * 0.0025);
         }
         assert!(s.points.len() > initial_len);
+    }
+
+    #[test]
+    fn short_span_linear_trend_caps_revision_divisor_while_tiny_slope_spikes() {
+        let smooth = forecast::Smoothing {
+            level: 0.5,
+            trend: 0.5,
+        };
+        let mut clean = forecast::Series::new(smooth, 0.0);
+        clean.observe(100, 10.0);
+        clean.observe(102, 8.0);
+        clean.observe(105, 5.0);
+        let f_clean = clean.forecast().expect("clean forecast");
+        assert_eq!(f_clean.kind, forecast::ForecastKind::Trend);
+        assert!(f_clean.revision <= 1.0, "got {f_clean:?}");
+
+        let mut erratic = forecast::Series::new(smooth, 0.0);
+        erratic.observe(100, 100.0);
+        erratic.observe(101, 100.0 - 1e-12);
+        erratic.observe(102, 100.0 - 2e-12);
+        let f_err = erratic.forecast().expect("erratic forecast");
+        assert_eq!(f_err.kind, forecast::ForecastKind::Trend);
+        assert!(f_err.revision > 10.0, "got {f_err:?}");
     }
 }
