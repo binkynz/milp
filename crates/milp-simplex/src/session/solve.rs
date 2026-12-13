@@ -197,6 +197,7 @@ impl super::Session {
                 ..
             })) => dual::Optimum::Lost,
             Ok(run::Ended::Unsolved(_)) => dual::Optimum::Troubled,
+            Ok(run::Ended::StartBudget) => dual::Optimum::Lost,
             _ => dual::Optimum::Lost,
         });
         self.dual.flush_touched_to_clock(frame.clock_mut());
@@ -222,6 +223,10 @@ impl super::Session {
             run::Ended::Infeasible(farkas) => solve::Outcome::Infeasible(farkas),
             run::Ended::Cutoff(bound) => solve::Outcome::Cutoff(bound),
             run::Ended::Unsolved(unsolved) => solve::Outcome::Unsolved(unsolved),
+            run::Ended::StartBudget => solve::Outcome::Unsolved(solve::Unsolved {
+                cause: solve::Cause::Budget,
+                bound: None,
+            }),
         })
     }
 
@@ -533,6 +538,7 @@ pub(in crate::session) mod run {
         Infeasible(cert::Farkas),
         Cutoff(bound::Safe),
         Unsolved(solve::Unsolved),
+        StartBudget,
     }
 
     // One solve on the engine's parts: the dual simplex's exits, each turned into the next step
@@ -553,9 +559,11 @@ pub(in crate::session) mod run {
                     cause: solve::Cause::Budget,
                     ..
                 }) => Continuation::Continuing,
-                Ended::Unsolved(_) | Ended::Optimal | Ended::Infeasible(_) | Ended::Cutoff(_) => {
-                    Continuation::Fresh
-                }
+                Ended::Unsolved(_)
+                | Ended::Optimal
+                | Ended::Infeasible(_)
+                | Ended::Cutoff(_)
+                | Ended::StartBudget => Continuation::Fresh,
             }
         }
     }
@@ -603,17 +611,24 @@ pub(in crate::session) mod run {
                 Continuation::Fresh => {
                     let cutoff = retry::Retry::scaled_cutoff(self.state, request.cutoff);
                     self.dual.begin(request.budget.pivots, cutoff);
-                    if self
+                    match self
                         .dual
                         .start(self.state, scaling, self.counters, cancel, clock)?
-                        == dual::StartOutcome::Cancelled
                     {
-                        self.dual.leave(self.state, self.counters, None, clock);
-                        self.proof.unbind();
-                        return Ok(Ended::Unsolved(solve::Unsolved {
-                            cause: solve::Cause::Cancelled,
-                            bound: None,
-                        }));
+                        dual::StartOutcome::Started => {}
+                        dual::StartOutcome::Cancelled => {
+                            self.dual.leave(self.state, self.counters, None, clock);
+                            self.proof.unbind();
+                            return Ok(Ended::Unsolved(solve::Unsolved {
+                                cause: solve::Cause::Cancelled,
+                                bound: None,
+                            }));
+                        }
+                        dual::StartOutcome::Budget => {
+                            self.dual.leave(self.state, self.counters, None, clock);
+                            self.proof.unbind();
+                            return Ok(Ended::StartBudget);
+                        }
                     }
                 }
             }
@@ -750,6 +765,9 @@ pub(in crate::session) mod run {
                                         cancel,
                                     )? {
                                         dual::StartOutcome::Started => Step::Continue,
+                                        dual::StartOutcome::Budget => {
+                                            Step::Stop(solve::Cause::Budget)
+                                        }
                                         dual::StartOutcome::Cancelled => {
                                             Step::Stop(solve::Cause::Cancelled)
                                         }

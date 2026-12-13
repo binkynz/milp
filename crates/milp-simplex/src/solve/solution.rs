@@ -11,11 +11,23 @@ use crate::{cert, scale, slot};
 /// Slice of `(row, multiplier)` pairs backing a [`View::safe_multipliers`] query.
 pub type RowMultipliers<'e> = &'e [(row::Id, bound::Multiplier)];
 
-/// Borrowed view over the verified optimal iterate produced by [`session::Session::solve`].
+/// How the terminal iterate's primal vertex was confirmed in exact arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexConfirmation {
+    /// Exact vertex confirmation succeeded against all model bounds.
+    Confirmed,
+    /// Exact vertex confirmation failed (`Fit::Outside`), and the solve settled on an outward
+    /// steering stand-in; primal feasibility is not yet proven.
+    SteeredSurrogate,
+}
+
+/// Read-only view over the terminal iterate produced by [`session::Session::solve`] when
+/// [`solve::Outcome::Optimal`](crate::solve::Outcome::Optimal) is returned.
 ///
-/// Floating-point accessors ([`View::objective`], [`View::value`], [`View::dual`],
-/// [`View::reduced_cost`], [`View::activity`], [`View::ray_candidates`]) are for steering only.
-/// Exact lower bounds and multiplier witnesses come from [`View::safe`],
+/// Check [`View::vertex_confirmation`] to distinguish a primal-confirmed vertex from one settled
+/// on a steering stand-in. Floating-point accessors ([`View::objective`], [`View::value`],
+/// [`View::dual`], [`View::reduced_cost`], [`View::activity`], [`View::ray_candidates`]) are for
+/// steering only. Exact lower bounds and multiplier witnesses come from [`View::safe`],
 /// [`View::safe_reduced_cost`], [`View::safe_multipliers`], [`View::safe_correction`], and
 /// [`View::safe_wide_correction`].
 #[must_use]
@@ -27,6 +39,13 @@ pub struct View<'e> {
 impl<'e> View<'e> {
     pub(crate) fn new(engine: &'e session::Session) -> View<'e> {
         View { engine }
+    }
+
+    /// Reports whether exact vertex confirmation succeeded or the solve settled on an outward
+    /// steering stand-in without confirming primal feasibility.
+    #[must_use]
+    pub fn vertex_confirmation(&self) -> VertexConfirmation {
+        self.engine.dual().vertex_confirmation()
     }
 
     /// Returns the active objective value at the primal iterate in floating point (steering only).

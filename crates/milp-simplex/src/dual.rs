@@ -61,6 +61,7 @@ impl PivotTrip {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartOutcome {
     Started,
+    Budget,
     Cancelled,
 }
 
@@ -99,6 +100,7 @@ impl Dual {
                 acceptance: acceptance::Acceptance::new(settings.acceptance.cleanup_rounds),
                 optimum: Optimum::Lost,
                 strictness: session::Strictness::Loose,
+                vertex_confirmation: solve::solution::VertexConfirmation::Confirmed,
                 retry: retry::Retry::default(),
                 held: None,
                 start_basis: session::StartBasis::Slack,
@@ -228,6 +230,10 @@ impl Dual {
         self.session.optimum
     }
 
+    pub(crate) fn vertex_confirmation(&self) -> solve::solution::VertexConfirmation {
+        self.session.vertex_confirmation
+    }
+
     // Set by the engine after every solve, and to Lost by every change between solves that
     // applies; a no-op change keeps it and a resume restores the held value.
     pub(crate) fn conclude(&mut self, optimum: Optimum) {
@@ -243,6 +249,7 @@ impl Dual {
         self.session.acceptance.begin();
         self.telemetry.trace.rebase();
         self.session.strictness = session::Strictness::Loose;
+        self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
         self.session.retry = retry::Retry::default();
         self.session.held = None;
     }
@@ -286,6 +293,10 @@ impl Dual {
         if cancelled(cancel) {
             return Ok(StartOutcome::Cancelled);
         }
+        let _ = self.step.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
+            return Ok(StartOutcome::Budget);
+        }
         let tolerances = self.basis.tolerances();
         if self.basis.inverse().status() == inverse::Status::Unfactored {
             let Some(work) = self
@@ -297,6 +308,10 @@ impl Dual {
             self.step.budget.charge(work);
             self.flush_touched_to_clock(clock);
             let _ = self.step.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
+                self.basis.distrust();
+                return Ok(StartOutcome::Budget);
+            }
         }
         if self.step.recovery.blocked() || self.step.recovery.forbidden() {
             self.basis.clear_shortlist();
@@ -326,6 +341,11 @@ impl Dual {
             self.basis.reprice(state, scaling)?;
             // The reprice's passes are recorded here, at the work, not with the pivots' next.
             self.flush_touched_to_clock(clock);
+            let _ = self.step.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
+                self.basis.distrust();
+                return Ok(StartOutcome::Budget);
+            }
         }
         match check {
             trust::Check::Guarded => self.step.perturbation.defer(),
@@ -339,6 +359,11 @@ impl Dual {
                 }
                 counters.passed(pass);
                 state.lose_moved();
+                let _ = self.step.budget.poll_clock(clock);
+                if clock.is_frame_expired() {
+                    self.basis.distrust();
+                    return Ok(StartOutcome::Budget);
+                }
             }
         }
 
@@ -351,6 +376,11 @@ impl Dual {
                 clock.record(clock::CounterFamily::Engine, pass.count());
             }
             counters.passed(pass);
+            let _ = self.step.budget.poll_clock(clock);
+            if clock.is_frame_expired() {
+                self.basis.distrust();
+                return Ok(StartOutcome::Budget);
+            }
         }
         self.basis.primal(state, scaling)?;
 
@@ -364,6 +394,11 @@ impl Dual {
             }
         }
         self.flush_touched_to_clock(clock);
+        let _ = self.step.budget.poll_clock(clock);
+        if clock.is_frame_expired() {
+            self.basis.distrust();
+            return Ok(StartOutcome::Budget);
+        }
         Ok(StartOutcome::Started)
     }
 
@@ -695,6 +730,7 @@ pub(crate) mod session {
         pub(super) acceptance: acceptance::Acceptance,
         pub(super) optimum: super::Optimum,
         pub(super) strictness: Strictness,
+        pub(super) vertex_confirmation: solve::solution::VertexConfirmation,
         pub(super) retry: retry::Retry,
         // The exact bound of the optimum the retry first rejected, while the solve that rejected it
         // stands.
@@ -797,6 +833,7 @@ pub(crate) mod session {
             };
             self.telemetry.retried.round(round);
             self.session.retry = self.session.retry.round(exponent);
+            self.session.vertex_confirmation = solve::solution::VertexConfirmation::Confirmed;
             retry::Retry::rescale(state, counters, exponent, retry::Prices::Recomputed);
             self.step.progress.rescale(factor);
 
@@ -923,7 +960,12 @@ pub(crate) mod session {
                     let tolerance = self.basis.tolerances().numerical.feasibility.dual;
                     let retreated = Self::retreat_steering(model, state, tolerance)?;
                     if retreated == 0 {
-                        return Self::settle_steered(model, state, tolerance);
+                        let settlement = Self::settle_steered(model, state, tolerance)?;
+                        if settlement == Settlement::Settled {
+                            self.session.vertex_confirmation =
+                                solve::solution::VertexConfirmation::SteeredSurrogate;
+                        }
+                        return Ok(settlement);
                     }
 
                     self.session.strictness = Strictness::Retreated;
@@ -945,7 +987,12 @@ pub(crate) mod session {
                 }
                 Strictness::Retreated => {
                     let tolerance = self.basis.tolerances().numerical.feasibility.dual;
-                    Self::settle_steered(model, state, tolerance)
+                    let settlement = Self::settle_steered(model, state, tolerance)?;
+                    if settlement == Settlement::Settled {
+                        self.session.vertex_confirmation =
+                            solve::solution::VertexConfirmation::SteeredSurrogate;
+                    }
+                    Ok(settlement)
                 }
             }
         }

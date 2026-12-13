@@ -164,3 +164,88 @@ fn bound_evaluation_policies_steering_only_direct_each_asked() {
         }
     }
 }
+
+fn scaled_knapsack_lp(n: usize) -> (Arc<milp_simplex::model::Model>, Vec<column::Id>) {
+    let mut b = builder::Builder::new();
+    let cols: Vec<_> = (0..n)
+        .map(|_| b.column(column::Bounds::new(0, 1).unwrap()).unwrap())
+        .collect();
+    let weights: Vec<i64> = (0..n)
+        .map(|i| i64::try_from((i % 5) + 2).unwrap())
+        .collect();
+    let costs: Vec<i64> = (0..n)
+        .map(|i| i64::try_from((i % 7) + 3).unwrap())
+        .collect();
+    let rhs = i64::try_from(n * 2).unwrap();
+
+    b.row(
+        term::Terms::from_values(cols.iter().copied().zip(weights)).unwrap(),
+        row::Range::AtLeast(rhs),
+    )
+    .unwrap();
+    let ones = std::iter::repeat_n(1_i64, n);
+    b.row(
+        term::Terms::from_values(cols.iter().copied().zip(ones)).unwrap(),
+        row::Range::AtMost(i64::try_from(n).unwrap()),
+    )
+    .unwrap();
+    let (b, _) = b
+        .objective(term::Terms::from_values(cols.iter().copied().zip(costs)).unwrap())
+        .unwrap();
+    (Arc::new(b.build()), cols)
+}
+
+#[test]
+fn cold_dual_start_with_tight_frame_exits_promptly_with_budget_and_recovers() {
+    for n in [6_usize, 12, 24] {
+        let (model, cols) = scaled_knapsack_lp(n);
+
+        let mut ref_sess =
+            session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+        let mut ref_clk =
+            clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+        let full_req = solve::Request::new(solve::Budget::new(solve::Pivots::new(1_000)));
+        let ref_obj = match ref_sess
+            .solve_with_clock(full_req, None, &mut ref_clk)
+            .unwrap()
+        {
+            solve::Outcome::Optimal(view) => view.objective(),
+            other => panic!("n={n}: expected reference Optimal, got {other:?}"),
+        };
+
+        for cap_sub in [1_u64, 16, 256] {
+            let mut sess =
+                session::Session::new(Arc::clone(&model), policy::SimplexPolicy::default());
+            let mut clk =
+                clock::DetClock::new(clock::WorkerId::MAIN, clock::FamilyWeights::default());
+            let tight_req = solve::Request::new(
+                solve::Budget::new(solve::Pivots::new(1_000))
+                    .with_work(clock::QuantizedCap::from_sub_ticks(cap_sub)),
+            );
+            let tight_out = sess.solve_with_clock(tight_req, None, &mut clk).unwrap();
+            match tight_out {
+                solve::Outcome::Unsolved(unsolved) => {
+                    assert_eq!(unsolved.cause, solve::Cause::Budget, "n={n} cap={cap_sub}");
+                    assert!(unsolved.bound.is_none(), "n={n} cap={cap_sub}");
+                }
+                other => panic!("n={n} cap={cap_sub}: expected Unsolved(Budget), got {other:?}"),
+            }
+
+            // Resuming the same session with sufficient budget reaches the exact reference optimum.
+            let resumed = sess.solve_with_clock(full_req, None, &mut clk).unwrap();
+            match resumed {
+                solve::Outcome::Optimal(view) => {
+                    for &c in &cols {
+                        assert!(view.value(c).is_some());
+                    }
+                    assert!(
+                        (view.objective() - ref_obj).abs() <= 1e-9,
+                        "n={n} cap={cap_sub}: obj {} vs ref {ref_obj}",
+                        view.objective()
+                    );
+                }
+                other => panic!("n={n} cap={cap_sub}: expected Optimal on recovery, got {other:?}"),
+            }
+        }
+    }
+}
