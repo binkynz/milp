@@ -26,6 +26,7 @@ pub mod select;
 pub mod spawn;
 pub mod state;
 pub mod store;
+pub mod strong_cache;
 pub mod trail;
 pub mod worker;
 
@@ -281,7 +282,7 @@ impl PseudocostEntry {
         self.down_obs >= min_observations && self.up_obs >= min_observations
     }
 
-    /// Updates exact arithmetic mean estimate from a unit bound gain observation.
+    /// Updates exponentially forgetting mean estimate from a bounded unit bound gain observation.
     pub fn record_observation(
         &mut self,
         dir: BranchDirection,
@@ -297,31 +298,28 @@ impl PseudocostEntry {
             ),
             BranchDirection::Up => (&mut self.up_ema_ppm, &mut self.up_sum_ppm, &mut self.up_obs),
         };
-        *sum = sum.saturating_add(u128::from(unit_gain_ppm));
-        *obs = obs.saturating_add(1);
-        let avg = *sum / u128::from(*obs);
-        *mean = u64::try_from(avg).unwrap_or(u64::MAX);
+        pseudocost::update_capped_ppm_side(mean, sum, obs, unit_gain_ppm);
         self.total_probe_work_sub_ticks = self
             .total_probe_work_sub_ticks
             .saturating_add(probe_work_sub_ticks);
     }
 
-    /// Deterministically merges a peer worker's observation stats using exact sum accumulation.
+    /// Deterministically merges a peer worker's observation stats within the forgetting cap.
     pub fn merge_peer(&mut self, peer: Self) {
-        self.down_sum_ppm = self.down_sum_ppm.saturating_add(peer.down_sum_ppm);
-        self.up_sum_ppm = self.up_sum_ppm.saturating_add(peer.up_sum_ppm);
-        self.down_obs = self.down_obs.saturating_add(peer.down_obs);
-        self.up_obs = self.up_obs.saturating_add(peer.up_obs);
-        self.down_ema_ppm = if self.down_obs > 0 {
-            u64::try_from(self.down_sum_ppm / u128::from(self.down_obs)).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
-        self.up_ema_ppm = if self.up_obs > 0 {
-            u64::try_from(self.up_sum_ppm / u128::from(self.up_obs)).unwrap_or(u64::MAX)
-        } else {
-            0
-        };
+        pseudocost::merge_capped_ppm_side(
+            &mut self.down_ema_ppm,
+            &mut self.down_sum_ppm,
+            &mut self.down_obs,
+            peer.down_sum_ppm,
+            peer.down_obs,
+        );
+        pseudocost::merge_capped_ppm_side(
+            &mut self.up_ema_ppm,
+            &mut self.up_sum_ppm,
+            &mut self.up_obs,
+            peer.up_sum_ppm,
+            peer.up_obs,
+        );
         self.total_probe_work_sub_ticks = self
             .total_probe_work_sub_ticks
             .saturating_add(peer.total_probe_work_sub_ticks);
@@ -418,7 +416,7 @@ impl PseudocostTable {
         (self.global_down_mean_ppm(), self.global_up_mean_ppm())
     }
 
-    /// Records a directional unit bound gain sample for `col`.
+    /// Records a directional unit bound gain sample for `col` with asymptotic forgetting.
     pub fn record_observation(
         &mut self,
         col: column::Id,
@@ -427,24 +425,32 @@ impl PseudocostTable {
         probe_work_sub_ticks: u64,
         scoring: policy::BranchScoringPolicy,
     ) {
-        self.entries.entry(col).or_default().record_observation(
-            dir,
-            unit_gain_ppm,
-            probe_work_sub_ticks,
-            scoring,
-        );
+        let entry = self.entries.entry(col).or_default();
+        let (old_sum, old_obs) = match dir {
+            BranchDirection::Down => (entry.down_sum_ppm, entry.down_obs),
+            BranchDirection::Up => (entry.up_sum_ppm, entry.up_obs),
+        };
+        entry.record_observation(dir, unit_gain_ppm, probe_work_sub_ticks, scoring);
         match dir {
             BranchDirection::Down => {
                 self.global_down_sum_ppm = self
                     .global_down_sum_ppm
-                    .saturating_add(u128::from(unit_gain_ppm));
-                self.global_down_obs = self.global_down_obs.saturating_add(1);
+                    .saturating_sub(old_sum)
+                    .saturating_add(entry.down_sum_ppm);
+                self.global_down_obs = self
+                    .global_down_obs
+                    .saturating_sub(u64::from(old_obs))
+                    .saturating_add(u64::from(entry.down_obs));
             }
             BranchDirection::Up => {
                 self.global_up_sum_ppm = self
                     .global_up_sum_ppm
-                    .saturating_add(u128::from(unit_gain_ppm));
-                self.global_up_obs = self.global_up_obs.saturating_add(1);
+                    .saturating_sub(old_sum)
+                    .saturating_add(entry.up_sum_ppm);
+                self.global_up_obs = self
+                    .global_up_obs
+                    .saturating_sub(u64::from(old_obs))
+                    .saturating_add(u64::from(entry.up_obs));
             }
         }
     }
@@ -497,17 +503,30 @@ impl PseudocostTable {
 
     /// Merges a peer worker's pseudocost table cleanly without hash nondeterminism.
     pub fn merge_peer(&mut self, peer: &Self) {
-        for (&col, &entry) in &peer.entries {
-            self.entries.entry(col).or_default().merge_peer(entry);
+        for (&col, &peer_entry) in &peer.entries {
+            let entry = self.entries.entry(col).or_default();
+            let old_d_sum = entry.down_sum_ppm;
+            let old_d_obs = entry.down_obs;
+            let old_u_sum = entry.up_sum_ppm;
+            let old_u_obs = entry.up_obs;
+            entry.merge_peer(peer_entry);
+            self.global_down_sum_ppm = self
+                .global_down_sum_ppm
+                .saturating_sub(old_d_sum)
+                .saturating_add(entry.down_sum_ppm);
+            self.global_down_obs = self
+                .global_down_obs
+                .saturating_sub(u64::from(old_d_obs))
+                .saturating_add(u64::from(entry.down_obs));
+            self.global_up_sum_ppm = self
+                .global_up_sum_ppm
+                .saturating_sub(old_u_sum)
+                .saturating_add(entry.up_sum_ppm);
+            self.global_up_obs = self
+                .global_up_obs
+                .saturating_sub(u64::from(old_u_obs))
+                .saturating_add(u64::from(entry.up_obs));
         }
-        self.global_down_sum_ppm = self
-            .global_down_sum_ppm
-            .saturating_add(peer.global_down_sum_ppm);
-        self.global_up_sum_ppm = self
-            .global_up_sum_ppm
-            .saturating_add(peer.global_up_sum_ppm);
-        self.global_down_obs = self.global_down_obs.saturating_add(peer.global_down_obs);
-        self.global_up_obs = self.global_up_obs.saturating_add(peer.global_up_obs);
         self.consecutive_sb_zero_gain = self
             .consecutive_sb_zero_gain
             .max(peer.consecutive_sb_zero_gain);

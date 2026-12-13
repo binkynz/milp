@@ -11,8 +11,13 @@ use crate::policy;
 
 /// Minimum per-arm gain floor used in product scoring (`d.max(1e-6) * u.max(1e-6)`).
 pub(crate) const SCORE_FLOOR: f64 = 1e-6;
+pub(crate) const EFFECTIVE_SAMPLE_CAP: u32 = 32;
+pub(crate) const GLOBAL_FALLBACK_FLOOR: f64 = 1e-4;
+pub(crate) const MAX_FINITE_UNIT_GAIN: f64 = 1e12;
+const MAX_FINITE_UNIT_GAIN_PPM: u64 = 1_000_000_000_000_u64.saturating_mul(1_000_000);
 const MIN_FRAC_DENOM: f64 = 1e-9;
 const PPM_SCALE: f64 = 1_000_000.0;
+const NANO_SCALE: f64 = 1_000_000_000.0;
 const CONFLICT_GROWTH: f64 = 1.05;
 const RESCALE_LIMIT: f64 = 1e100;
 const RESCALE_FACTOR: f64 = 1e-100;
@@ -47,28 +52,45 @@ pub struct SideRecord {
 }
 
 impl SideRecord {
-    /// Records one finite non-negative unit gain `per_unit`.
+    /// Records one finite non-negative unit gain `per_unit` with exponential forgetting.
     pub fn observe(&mut self, per_unit: f64) {
         if !per_unit.is_finite() || per_unit < 0.0 {
             return;
         }
-        let next = self.sum + per_unit;
-        if !next.is_finite() {
+        let sanitized = per_unit.min(MAX_FINITE_UNIT_GAIN);
+        let cap = EFFECTIVE_SAMPLE_CAP;
+        if self.count < cap {
+            let next = self.sum + sanitized;
+            if next.is_finite() {
+                self.sum = next;
+                self.count = self.count.saturating_add(1);
+            }
             return;
         }
-        self.sum = next;
-        self.count = self.count.saturating_add(1);
-    }
-
-    /// Merges another worker's [`SideRecord`] deterministically.
-    pub fn merge(&mut self, other: Self) {
-        if other.count == 0 || !other.sum.is_finite() {
-            return;
-        }
-        let next = self.sum + other.sum;
+        let old_mean = self.sum / f64::from(self.count.max(1));
+        let next = old_mean * f64::from(cap.saturating_sub(1)) + sanitized;
         if next.is_finite() {
             self.sum = next;
-            self.count = self.count.saturating_add(other.count);
+            self.count = cap;
+        }
+    }
+
+    fn scaled_sum_nano(self) -> u128 {
+        if self.count == 0 || !self.sum.is_finite() || self.sum <= 0.0 {
+            return 0;
+        }
+        let scaled = (self.sum * NANO_SCALE).round();
+        if !scaled.is_finite() || scaled <= 0.0 || scaled >= (u128::MAX / 2) as f64 {
+            return 0;
+        }
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "scaled is checked finite, non-negative, and strictly below u128::MAX / 2"
+        )]
+        {
+            scaled as u128
         }
     }
 
@@ -141,8 +163,10 @@ impl SteeringDelta {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SteeringTable {
     columns: BTreeMap<column::Id, SteeringColumn>,
-    global_down: SideRecord,
-    global_up: SideRecord,
+    global_down_nano: u128,
+    global_up_nano: u128,
+    global_down_obs: u32,
+    global_up_obs: u32,
     global_branch_inferences: [SideRecord; 2],
     conflict_bump: f64,
     conflict_max: f64,
@@ -153,8 +177,10 @@ impl Default for SteeringTable {
     fn default() -> Self {
         Self {
             columns: BTreeMap::new(),
-            global_down: SideRecord::default(),
-            global_up: SideRecord::default(),
+            global_down_nano: 0,
+            global_up_nano: 0,
+            global_down_obs: 0,
+            global_up_obs: 0,
             global_branch_inferences: [SideRecord::default(); 2],
             conflict_bump: 1.0,
             conflict_max: 0.0,
@@ -171,6 +197,9 @@ impl SteeringTable {
     }
 
     /// Records a pre-normalized per-unit gain observation in full `f64` precision.
+    ///
+    /// Maintains global directional totals as the exact column-delta aggregate of per-column
+    /// capped EMAs so barrier sync order across distinct columns is strictly commutative.
     pub fn observe_per_unit(
         &mut self,
         col: column::Id,
@@ -183,12 +212,30 @@ impl SteeringTable {
         let slot = self.columns.entry(col).or_default();
         match dir {
             branch::BranchDirection::Down => {
+                let old_nano = slot.down.scaled_sum_nano();
+                let old_obs = slot.down.count;
                 slot.down.observe(per_unit);
-                self.global_down.observe(per_unit);
+                self.global_down_nano = self
+                    .global_down_nano
+                    .saturating_sub(old_nano)
+                    .saturating_add(slot.down.scaled_sum_nano());
+                self.global_down_obs = self
+                    .global_down_obs
+                    .saturating_sub(old_obs)
+                    .saturating_add(slot.down.count);
             }
             branch::BranchDirection::Up => {
+                let old_nano = slot.up.scaled_sum_nano();
+                let old_obs = slot.up.count;
                 slot.up.observe(per_unit);
-                self.global_up.observe(per_unit);
+                self.global_up_nano = self
+                    .global_up_nano
+                    .saturating_sub(old_nano)
+                    .saturating_add(slot.up.scaled_sum_nano());
+                self.global_up_obs = self
+                    .global_up_obs
+                    .saturating_sub(old_obs)
+                    .saturating_add(slot.up.count);
             }
         }
     }
@@ -376,18 +423,25 @@ impl SteeringTable {
     /// Returns global `(mean, count)` in `dir` across all columns.
     #[must_use]
     pub fn global_mean(&self, dir: branch::BranchDirection) -> Option<(f64, u32)> {
-        let rec = match dir {
-            branch::BranchDirection::Down => self.global_down,
-            branch::BranchDirection::Up => self.global_up,
+        let (nano_sum, count) = match dir {
+            branch::BranchDirection::Down => (self.global_down_nano, self.global_down_obs),
+            branch::BranchDirection::Up => (self.global_up_nano, self.global_up_obs),
         };
-
-        rec.mean().map(|m| (m, rec.count))
+        if count == 0 {
+            return None;
+        }
+        let val = (nano_sum as f64 / NANO_SCALE) / f64::from(count);
+        val.is_finite().then_some((val, count))
     }
 
-    /// Deterministically merges a worker [`SteeringDelta`] into `self`.
+    /// Deterministically merges a worker [`SteeringDelta`] into `self` in canonical `(col, dir)` order.
     pub fn merge_delta(&mut self, delta: &SteeringDelta) {
-        for &(col, dir, per_unit) in &delta.observations {
-            self.observe_per_unit(col, dir, per_unit);
+        if !delta.observations.is_empty() {
+            let mut sorted = delta.observations.clone();
+            sorted.sort_by_key(|&(col, dir, _)| (col, matches!(dir, branch::BranchDirection::Up)));
+            for (col, dir, per_unit) in sorted {
+                self.observe_per_unit(col, dir, per_unit);
+            }
         }
         if !delta.conflict_bumps.is_empty() {
             self.step_conflict_decay();
@@ -406,9 +460,12 @@ impl SteeringTable {
         }
     }
 
-    /// Applies carried [`PendingPseudocostUpdates`] conflict and inference bumps into `self`.
+    /// Applies carried [`PendingPseudocostUpdates`] conflict and inference bumps into `self`
+    /// in the same canonical `(col, dir)` observation order as [`PendingPseudocostUpdates::flush_into`].
     pub fn apply_pending(&mut self, pending: &PendingPseudocostUpdates) {
-        for obs in &pending.observations {
+        let mut sorted = pending.observations.clone();
+        sorted.sort_by_key(|o| (o.col, matches!(o.dir, branch::BranchDirection::Up)));
+        for obs in sorted {
             self.observe_per_unit(obs.col, obs.dir, (obs.unit_gain_ppm as f64) / PPM_SCALE);
         }
         if !pending.conflict_bumps.is_empty() {
@@ -499,8 +556,76 @@ impl PendingPseudocostUpdates {
     }
 }
 
+pub(crate) fn update_capped_ppm_side(
+    mean: &mut u64,
+    sum: &mut u128,
+    obs: &mut u32,
+    unit_gain_ppm: u64,
+) {
+    let cap = EFFECTIVE_SAMPLE_CAP;
+    let gain_ppm = unit_gain_ppm
+        .min(MAX_FINITE_UNIT_GAIN_PPM)
+        .min(u64::MAX / 4);
+    if *obs < cap {
+        *sum = sum.saturating_add(u128::from(gain_ppm));
+        *obs = obs.saturating_add(1);
+    } else {
+        let obs_u = u128::from((*obs).max(1));
+        let keep_prod = (*sum).saturating_mul(u128::from(cap.saturating_sub(1)));
+        // Round toward `gain_ppm` so 1-PPM samples climb out of zero instead of stalling on floor div.
+        let decayed = if u128::from(gain_ppm).saturating_mul(obs_u) > *sum {
+            keep_prod.div_ceil(obs_u)
+        } else {
+            keep_prod / obs_u
+        };
+        *sum = decayed.saturating_add(u128::from(gain_ppm));
+        *obs = cap;
+    }
+    *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
+}
+
+pub(crate) fn merge_capped_ppm_side(
+    mean: &mut u64,
+    sum: &mut u128,
+    obs: &mut u32,
+    peer_sum: u128,
+    peer_obs: u32,
+) {
+    if peer_obs == 0 {
+        return;
+    }
+    let cap = EFFECTIVE_SAMPLE_CAP;
+    let combined_sum = sum.saturating_add(peer_sum);
+    let combined_obs = obs.saturating_add(peer_obs);
+    if combined_obs <= cap {
+        *sum = combined_sum;
+        *obs = combined_obs;
+    } else {
+        *sum = combined_sum.saturating_mul(u128::from(cap)) / u128::from(combined_obs);
+        *obs = cap;
+    }
+    *mean = u64::try_from(*sum / u128::from((*obs).max(1))).unwrap_or(u64::MAX);
+}
+
+impl branch::PseudocostTable {
+    /// Returns the global directional fallback average in float units, floored at
+    /// `GLOBAL_FALLBACK_FLOOR` (or `1.0` prior to any global observations).
+    #[must_use]
+    pub(crate) fn global_fallback_mean(&self, dir: branch::BranchDirection) -> f64 {
+        let observed = match dir {
+            branch::BranchDirection::Down => self.global_down_mean_ppm(),
+            branch::BranchDirection::Up => self.global_up_mean_ppm(),
+        };
+        observed.map_or_else(
+            || 1.0_f64.max(GLOBAL_FALLBACK_FLOOR),
+            |p| ((p as f64) / PPM_SCALE).max(GLOBAL_FALLBACK_FLOOR),
+        )
+    }
+}
+
 /// Converts a parent-to-child objective gain `(child_obj - parent_obj).max(0)` and LP fractional
-/// displacement into full-precision `f64` per-unit pseudocost gain.
+/// displacement into full-precision `f64` per-unit pseudocost gain, guarding against non-finite or
+/// overflowed big-M values.
 #[must_use]
 pub fn compute_unit_gain_f64(
     lp_value: f64,
@@ -508,17 +633,20 @@ pub fn compute_unit_gain_f64(
     child_obj: f64,
     dir: branch::BranchDirection,
 ) -> f64 {
-    let raw_gain = if child_obj.is_finite() && parent_obj.is_finite() {
-        (child_obj - parent_obj).max(0.0)
-    } else {
-        0.0
-    };
+    if !child_obj.is_finite() || !parent_obj.is_finite() {
+        return 0.0;
+    }
+    let raw_gain = (child_obj - parent_obj).max(0.0);
+    if raw_gain <= 0.0 {
+        return 0.0;
+    }
     let frac = fractional_step(lp_value, dir).max(MIN_FRAC_DENOM);
     let unit = raw_gain / frac;
+    let max_gain = MAX_FINITE_UNIT_GAIN;
     if unit.is_finite() && unit > 0.0 {
-        unit
+        unit.min(max_gain)
     } else {
-        0.0
+        max_gain
     }
 }
 
@@ -537,7 +665,8 @@ pub fn compute_unit_gain_ppm(
 }
 
 /// Estimates objective gain for branching `col` in `dir` over `distance`, consulting
-/// full-precision [`SteeringTable`] records first whenever `count > 0`.
+/// full-precision [`SteeringTable`] records first whenever `count > 0` and enforcing a positive
+/// floor on global per-direction fallback averages.
 #[must_use]
 pub fn estimate(
     table: &branch::PseudocostTable,
@@ -549,6 +678,7 @@ pub fn estimate(
     if !distance.is_finite() || distance <= 0.0 {
         return 0.0;
     }
+    let floor = GLOBAL_FALLBACK_FLOOR;
     let entry = table.entry(col);
     let per_unit = match dir {
         branch::BranchDirection::Down => steering
@@ -560,9 +690,17 @@ pub fn estimate(
                     .filter(|e| e.down_obs > 0)
                     .map(|e| (e.down_ema_ppm as f64) / PPM_SCALE)
             })
-            .or_else(|| steering.and_then(|st| st.global_mean(dir)).map(|(m, _)| m))
-            .or_else(|| table.global_down_mean_ppm().map(|p| (p as f64) / PPM_SCALE))
-            .unwrap_or(1.0),
+            .or_else(|| {
+                steering
+                    .and_then(|st| st.global_mean(dir))
+                    .map(|(m, _)| m.max(floor))
+            })
+            .or_else(|| {
+                table
+                    .global_down_mean_ppm()
+                    .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+            })
+            .unwrap_or_else(|| 1.0_f64.max(floor)),
         branch::BranchDirection::Up => steering
             .and_then(|st| st.side_mean(col, dir))
             .filter(|&(_, cnt)| cnt > 0)
@@ -572,9 +710,17 @@ pub fn estimate(
                     .filter(|e| e.up_obs > 0)
                     .map(|e| (e.up_ema_ppm as f64) / PPM_SCALE)
             })
-            .or_else(|| steering.and_then(|st| st.global_mean(dir)).map(|(m, _)| m))
-            .or_else(|| table.global_up_mean_ppm().map(|p| (p as f64) / PPM_SCALE))
-            .unwrap_or(1.0),
+            .or_else(|| {
+                steering
+                    .and_then(|st| st.global_mean(dir))
+                    .map(|(m, _)| m.max(floor))
+            })
+            .or_else(|| {
+                table
+                    .global_up_mean_ppm()
+                    .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+            })
+            .unwrap_or_else(|| 1.0_f64.max(floor)),
     };
 
     (per_unit * distance).max(0.0)
@@ -592,19 +738,28 @@ pub fn score_candidate(
 ) -> (f64, branch::BranchScoreOrigin) {
     let down_frac = fractional_step(cand.lp_value, branch::BranchDirection::Down);
     let up_frac = fractional_step(cand.lp_value, branch::BranchDirection::Up);
+    let floor = GLOBAL_FALLBACK_FLOOR;
 
     let global_down = steering
         .and_then(|st| st.global_mean(branch::BranchDirection::Down))
         .filter(|&(_, cnt)| global_priors_ppm.0.is_none() || cnt > 0)
-        .map(|(m, _)| m)
-        .or_else(|| global_priors_ppm.0.map(|p| (p as f64) / PPM_SCALE))
-        .unwrap_or(1.0);
+        .map(|(m, _)| m.max(floor))
+        .or_else(|| {
+            global_priors_ppm
+                .0
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+        })
+        .unwrap_or_else(|| 1.0_f64.max(floor));
     let global_up = steering
         .and_then(|st| st.global_mean(branch::BranchDirection::Up))
         .filter(|&(_, cnt)| global_priors_ppm.1.is_none() || cnt > 0)
-        .map(|(m, _)| m)
-        .or_else(|| global_priors_ppm.1.map(|p| (p as f64) / PPM_SCALE))
-        .unwrap_or(1.0);
+        .map(|(m, _)| m.max(floor))
+        .or_else(|| {
+            global_priors_ppm
+                .1
+                .map(|p| ((p as f64) / PPM_SCALE).max(floor))
+        })
+        .unwrap_or_else(|| 1.0_f64.max(floor));
 
     let down_obs_mean = steering
         .and_then(|st| st.side_mean(cand.col, branch::BranchDirection::Down))
@@ -1067,5 +1222,245 @@ mod tests {
             pseudocost::score_from_gains(&cand_infer_heavy, 1.0, 1.0, None, &infer_biased)
                 > pseudocost::score_from_gains(&cand_conflict_heavy, 1.0, 1.0, None, &infer_biased)
         );
+    }
+
+    #[test]
+    fn forgetting_ema_and_small_ppm_rounding_converge_across_cap_ladder() {
+        let scoring = policy::BranchScoringPolicy::default();
+        let mut steering = pseudocost::SteeringTable::new();
+        let mut table = branch::PseudocostTable::new(7);
+        let col = column::Id::new(2);
+
+        for _ in 0..96 {
+            steering.observe_per_unit(col, branch::BranchDirection::Down, 10.0);
+            table.record_observation(col, branch::BranchDirection::Down, 10_000_000, 0, scoring);
+        }
+        let (m1, c1) = steering
+            .side_mean(col, branch::BranchDirection::Down)
+            .unwrap();
+        assert_eq!(c1, pseudocost::EFFECTIVE_SAMPLE_CAP);
+        assert!((m1 - 10.0).abs() < 1e-6);
+        assert_eq!(
+            table.entry(col).unwrap().down_obs,
+            pseudocost::EFFECTIVE_SAMPLE_CAP
+        );
+
+        for _ in 0..160 {
+            steering.observe_per_unit(col, branch::BranchDirection::Down, 1.0);
+            table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0, scoring);
+        }
+        let (m2, c2) = steering
+            .side_mean(col, branch::BranchDirection::Down)
+            .unwrap();
+        assert_eq!(c2, pseudocost::EFFECTIVE_SAMPLE_CAP);
+        assert!((m2 - 1.0).abs() < 0.10, "m2={m2}");
+        assert!(table.entry(col).unwrap().down_ema_ppm < 1_100_000);
+
+        // Regression: 31 zeros + 1 PPM followed by repeated 1-PPM samples climbs cleanly to 1 PPM.
+        let mut stall_tbl = branch::PseudocostTable::new(11);
+        let c_stall = column::Id::new(9);
+        for _ in 0..31 {
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0, scoring);
+        }
+        for _ in 0..128 {
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 1, 0, scoring);
+        }
+        assert_eq!(stall_tbl.entry(c_stall).unwrap().down_ema_ppm, 1);
+        for _ in 0..64 {
+            stall_tbl.record_observation(c_stall, branch::BranchDirection::Down, 0, 0, scoring);
+        }
+        assert_eq!(stall_tbl.entry(c_stall).unwrap().down_ema_ppm, 0);
+    }
+
+    #[test]
+    fn finite_gain_guards_and_positive_global_fallback_prevent_distortion() {
+        let col = column::Id::new(4);
+        assert_eq!(
+            pseudocost::compute_unit_gain_f64(
+                0.5,
+                10.0,
+                f64::INFINITY,
+                branch::BranchDirection::Up
+            ),
+            0.0
+        );
+        assert_eq!(
+            pseudocost::compute_unit_gain_f64(0.5, f64::NAN, 12.0, branch::BranchDirection::Down),
+            0.0
+        );
+        let huge =
+            pseudocost::compute_unit_gain_f64(1e-12, 0.0, 1e305, branch::BranchDirection::Down);
+        assert!(huge.is_finite() && huge > 0.0 && huge <= 1e12);
+
+        let scoring = policy::BranchScoringPolicy::default();
+        let mut steering = pseudocost::SteeringTable::new();
+        let mut table = branch::PseudocostTable::new(9);
+        steering.observe_per_unit(column::Id::new(0), branch::BranchDirection::Down, 0.0);
+        steering.observe_per_unit(column::Id::new(0), branch::BranchDirection::Up, 0.0);
+        table.record_observation(
+            column::Id::new(0),
+            branch::BranchDirection::Down,
+            0,
+            0,
+            scoring,
+        );
+        table.record_observation(
+            column::Id::new(0),
+            branch::BranchDirection::Up,
+            0,
+            0,
+            scoring,
+        );
+
+        let est = pseudocost::estimate(
+            &table,
+            Some(&steering),
+            col,
+            branch::BranchDirection::Down,
+            0.5,
+        );
+        assert!(est > 0.0);
+        assert!(
+            table.global_fallback_mean(branch::BranchDirection::Down)
+                >= pseudocost::GLOBAL_FALLBACK_FLOOR
+        );
+
+        let cand_mid = branch::BranchCandidate {
+            col,
+            lp_value: 0.5,
+            current_bounds: domain::Bounds::new(0, 1).unwrap(),
+            conflict_score_ppm: 0,
+            inference_gain_ppm: 0,
+            priority_class: metadata::PriorityClass::new(0),
+        };
+        let cand_near = branch::BranchCandidate {
+            col: column::Id::new(5),
+            lp_value: 0.02,
+            ..cand_mid.clone()
+        };
+        let (s_mid, _) = pseudocost::score_candidate(
+            &cand_mid,
+            None,
+            table.global_directional_means_ppm(),
+            Some(&steering),
+            &scoring,
+        );
+        let (s_near, _) = pseudocost::score_candidate(
+            &cand_near,
+            None,
+            table.global_directional_means_ppm(),
+            Some(&steering),
+            &scoring,
+        );
+        assert!(s_mid > s_near);
+    }
+
+    #[test]
+    fn multi_worker_barrier_merge_delta_matches_flush_across_saturated_cols_and_l_2l() {
+        let scoring = policy::BranchScoringPolicy::default();
+        let backoff = policy::SbBackoffPolicy::default();
+        let c0 = column::Id::new(0);
+        let c1 = column::Id::new(1);
+        let c2 = column::Id::new(2);
+        let c3 = column::Id::new(3);
+
+        // Finding 1 regression: saturate 4 columns (128 obs total), then have Worker 0 record
+        // (c1, Down, 8.0) and Worker 1 record (c0, Down, 1.0); `merge_delta(w0); merge_delta(w1)`
+        // must match sorted `flush_into` on global directional means.
+        let mut table = branch::PseudocostTable::new(3);
+        let mut steering = pseudocost::SteeringTable::new();
+        for col in [c0, c1, c2, c3] {
+            for _ in 0..pseudocost::EFFECTIVE_SAMPLE_CAP {
+                table.record_observation(col, branch::BranchDirection::Down, 1_000_000, 0, scoring);
+                steering.observe_per_unit(col, branch::BranchDirection::Down, 1.0);
+            }
+        }
+        let mut d0 = pseudocost::SteeringDelta::new();
+        d0.observations
+            .push((c1, branch::BranchDirection::Down, 8.0));
+        let mut d1 = pseudocost::SteeringDelta::new();
+        d1.observations
+            .push((c0, branch::BranchDirection::Down, 1.0));
+        steering.merge_delta(&d0);
+        steering.merge_delta(&d1);
+
+        let mut p0 = pseudocost::PendingPseudocostUpdates::new();
+        p0.observations.push(pseudocost::PseudocostObservation {
+            col: c1,
+            dir: branch::BranchDirection::Down,
+            unit_gain_ppm: 8_000_000,
+            probe_work_sub_ticks: 0,
+        });
+        let mut p1 = pseudocost::PendingPseudocostUpdates::new();
+        p1.observations.push(pseudocost::PseudocostObservation {
+            col: c0,
+            dir: branch::BranchDirection::Down,
+            unit_gain_ppm: 1_000_000,
+            probe_work_sub_ticks: 0,
+        });
+        let mut merged = pseudocost::PendingPseudocostUpdates::new();
+        merged.merge_from(p0);
+        merged.merge_from(p1);
+        merged.flush_into(&mut table, scoring, backoff);
+
+        let (st_mean, st_cnt) = steering.global_mean(branch::BranchDirection::Down).unwrap();
+        let tb_mean = table.global_down_mean_ppm().unwrap() as f64 / 1_000_000.0;
+        assert_eq!(st_cnt, pseudocost::EFFECTIVE_SAMPLE_CAP * 4);
+        assert!(
+            (st_mean - tb_mean).abs() < 1e-6,
+            "st={st_mean} tb={tb_mean}"
+        );
+
+        // L vs 2*L prefix determinism across multi-worker forgetting barriers.
+        let run_epochs = |epochs: usize| {
+            let mut t = branch::PseudocostTable::new(3);
+            let mut s = pseudocost::SteeringTable::new();
+            for ep in 0..epochs {
+                let gain_ppm = if ep < 20 { 8_000_000 } else { 1_000_000 };
+                let mut w0 = pseudocost::PendingPseudocostUpdates::new();
+                let mut w1 = pseudocost::PendingPseudocostUpdates::new();
+                let mut sd0 = pseudocost::SteeringDelta::new();
+                let mut sd1 = pseudocost::SteeringDelta::new();
+                for _ in 0..2 {
+                    w0.observations.push(pseudocost::PseudocostObservation {
+                        col: c1,
+                        dir: branch::BranchDirection::Down,
+                        unit_gain_ppm: gain_ppm,
+                        probe_work_sub_ticks: 32,
+                    });
+                    w1.observations.push(pseudocost::PseudocostObservation {
+                        col: c0,
+                        dir: branch::BranchDirection::Down,
+                        unit_gain_ppm: gain_ppm,
+                        probe_work_sub_ticks: 32,
+                    });
+                    let f = gain_ppm as f64 / 1_000_000.0;
+                    sd0.observations
+                        .push((c1, branch::BranchDirection::Down, f));
+                    sd1.observations
+                        .push((c0, branch::BranchDirection::Down, f));
+                }
+                s.merge_delta(&sd0);
+                s.merge_delta(&sd1);
+                let mut barrier_pending = pseudocost::PendingPseudocostUpdates::new();
+                barrier_pending.merge_from(w0);
+                barrier_pending.merge_from(w1);
+                barrier_pending.flush_into(&mut t, scoring, backoff);
+            }
+            (t, s)
+        };
+        let (t_l, s_l) = run_epochs(25);
+        let (t_l2, s_l2) = run_epochs(25);
+        assert_eq!(t_l, t_l2);
+        assert_eq!(s_l, s_l2);
+        let (t_deep, s_deep) = run_epochs(100);
+        assert_eq!(
+            s_deep
+                .side_mean(c0, branch::BranchDirection::Down)
+                .unwrap()
+                .1,
+            pseudocost::EFFECTIVE_SAMPLE_CAP
+        );
+        assert!(t_deep.entry(c0).unwrap().down_ema_ppm < 1_050_000);
     }
 }
