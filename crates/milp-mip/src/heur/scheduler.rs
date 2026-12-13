@@ -1,0 +1,996 @@
+//! Deterministic credit-account and ROI-driven primal heuristic scheduler.
+//!
+//! Replaces static rule rings and discrete phase-budget step walls with a
+//! unified per-family credit account and empirical ROI estimator coupled to
+//! [`regime::SearchRegime`]. Credit replenishes smoothly in proportion to
+//! deterministic `DetClock` LP work (never wall clock or remaining budget) and
+//! throttles via exponential miss backoff and continuous gap decay without
+//! abrupt count cliffs or table resets.
+//!
+//! Ranking uses `f64::total_cmp` on cost-normalized, regime-weighted ROI scores
+//! with canonical [`policy::HeuristicSlot`] tie-breaking to guarantee strict
+//! prefix and thread-count determinism. Follows Berthold (2006), *Primal
+//! Heuristics for Mixed Integer Programs*, TU Berlin, and Hendel, Miltenberger,
+//! and Witzig (2018), *Adaptive Algorithmic Behavior for Solving Mixed Integer
+//! Programs Using Bandit Algorithms*, Operations Research Proceedings.
+
+use std::cmp::Ordering;
+
+use milp_core::clock;
+
+use crate::heur::{self, ledger};
+use crate::kernel::{metrics, regime};
+use crate::policy;
+
+const DEFAULT_STD_LP_SHARE_MIN: f64 = 0.0625;
+const DEFAULT_STD_LP_SHARE_MAX: f64 = 0.22;
+const DEFAULT_LNS_LP_SHARE_MIN: f64 = 0.12;
+const DEFAULT_LNS_LP_SHARE_MAX: f64 = 0.25;
+const DEFAULT_STD_INIT_WU: u64 = 16_384;
+const DEFAULT_LNS_INIT_WU: u64 = 262_144;
+const DEFAULT_LIVE_DIVE_LP_SHARE: f64 = 0.125;
+const DEFAULT_LIVE_DIVE_MIN_WU: u64 = 2_048;
+const DEFAULT_LIVE_DIVE_MAX_WU: u64 = 65_536;
+const DEFAULT_ROI_EMA_ALPHA: f64 = 0.30;
+const DEFAULT_GAP_DECAY_RATE: f64 = 1.50;
+const DEFAULT_ROI_PRIOR: f64 = 0.20;
+const DEFAULT_MAX_MISS_BACKOFF_SHIFT: u32 = 6;
+const DEFAULT_MAX_LNS_BACKOFF_SHIFT: u32 = 3;
+
+/// Whether a heuristic invocation discovered or improved a verified incumbent.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IncumbentOutcome {
+    /// No verified improving solution was discovered.
+    #[default]
+    NoImprovement,
+    /// At least one verified primal solution was discovered or improved.
+    FoundIncumbent,
+}
+
+impl IncumbentOutcome {
+    /// Converts an optional incumbent candidate into [`IncumbentOutcome`].
+    #[must_use]
+    pub const fn from_option<T>(candidate: Option<&T>) -> Self {
+        if candidate.is_some() {
+            Self::FoundIncumbent
+        } else {
+            Self::NoImprovement
+        }
+    }
+
+    /// Maps into [`heur::SlotOutcome`] for 49-slot ledger accounting.
+    #[must_use]
+    pub const fn to_slot_outcome(self) -> heur::SlotOutcome {
+        match self {
+            Self::NoImprovement => heur::SlotOutcome::NoSolution,
+            Self::FoundIncumbent => heur::SlotOutcome::FoundSolution,
+        }
+    }
+}
+
+/// Whether a fresh fractional tree-node snapshot has arrived since the previous check.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SnapshotFreshness {
+    /// No new fractional tree snapshot is available.
+    #[default]
+    Stale,
+    /// At least one fresh fractional snapshot is ready.
+    Fresh,
+}
+
+/// Structural applicability class of a heuristic rule family.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuleEligibility {
+    /// Lightweight constructive rule applicable with or without an incumbent.
+    Constructive,
+    /// Exploratory discovery rule boosted when [`regime::IncumbentState::Absent`].
+    Discovery,
+    /// Incumbent-improving rule requiring [`regime::IncumbentState::Present`].
+    Improvement,
+    /// Post-search polishing rule excluded from live tree scheduling.
+    PostSearchOnly,
+}
+
+impl RuleEligibility {
+    /// Classifies `rule` uniformly without static rule-ring slices.
+    #[must_use]
+    pub const fn of(rule: ledger::RuleFamily) -> Self {
+        use ledger::RuleFamily as RF;
+        match rule {
+            RF::Rounding
+            | RF::LockFixing
+            | RF::Shift
+            | RF::DepGraph
+            | RF::RapidClique
+            | RF::IntervalSweep
+            | RF::SetCover => Self::Constructive,
+            RF::FeasibilityJump | RF::FeasibilityPump | RF::Dive(_) | RF::Rens => Self::Discovery,
+            RF::CutoffJump
+            | RF::Rins
+            | RF::Dins
+            | RF::LocalBranching
+            | RF::Proximity
+            | RF::Crossover => Self::Improvement,
+            RF::Polish => Self::PostSearchOnly,
+        }
+    }
+
+    /// Returns `true` when `rule` is structurally eligible under `incumbent`.
+    #[must_use]
+    pub const fn is_eligible(self, incumbent: regime::IncumbentState) -> bool {
+        match self {
+            Self::Constructive | Self::Discovery => true,
+            Self::Improvement => incumbent.is_present(),
+            Self::PostSearchOnly => false,
+        }
+    }
+}
+
+/// Deterministic `DetClock`-normalized parameters governing [`HeurScheduler`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SchedulerConfig {
+    /// Minimum LP work share accrued to Standard heuristics at near-closed gaps.
+    pub std_lp_share_min: f64,
+    /// Maximum LP work share accrued to Standard heuristics at open gaps.
+    pub std_lp_share_max: f64,
+    /// Minimum LP work share accrued to LNS sub-MIP heuristics at tight gaps.
+    pub lns_lp_share_min: f64,
+    /// Maximum LP work share accrued to LNS sub-MIP heuristics at open gaps.
+    pub lns_lp_share_max: f64,
+    /// Initial setup credit allowance for Standard rules in sub-ticks.
+    pub std_initial_credit_sub_ticks: u64,
+    /// Initial setup credit allowance for LNS rules in sub-ticks.
+    pub lns_initial_credit_sub_ticks: u64,
+    /// Fraction of node LP work accrued to live-node warm-basis diving.
+    pub live_dive_lp_share: f64,
+    /// Minimum `DetClock` budget for one live-node warm-basis dive.
+    pub live_dive_min_sub_ticks: u64,
+    /// Maximum `DetClock` budget for one live-node warm-basis dive.
+    pub live_dive_max_sub_ticks: u64,
+    /// Smoothing factor `alpha` in `(0, 1]` for empirical ROI EMA updates.
+    pub roi_ema_alpha: f64,
+    /// Exponential decay rate throttling discovery rules as relative gap closes.
+    pub gap_decay_rate: f64,
+    /// Maximum shift exponent for consecutive miss backoff on Standard rules.
+    pub max_miss_backoff_shift: u32,
+    /// Maximum shift exponent for consecutive miss backoff on LNS rules.
+    pub max_lns_backoff_shift: u32,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        Self {
+            std_lp_share_min: DEFAULT_STD_LP_SHARE_MIN,
+            std_lp_share_max: DEFAULT_STD_LP_SHARE_MAX,
+            lns_lp_share_min: DEFAULT_LNS_LP_SHARE_MIN,
+            lns_lp_share_max: DEFAULT_LNS_LP_SHARE_MAX,
+            std_initial_credit_sub_ticks: wu(DEFAULT_STD_INIT_WU),
+            lns_initial_credit_sub_ticks: wu(DEFAULT_LNS_INIT_WU),
+            live_dive_lp_share: DEFAULT_LIVE_DIVE_LP_SHARE,
+            live_dive_min_sub_ticks: wu(DEFAULT_LIVE_DIVE_MIN_WU),
+            live_dive_max_sub_ticks: wu(DEFAULT_LIVE_DIVE_MAX_WU),
+            roi_ema_alpha: DEFAULT_ROI_EMA_ALPHA,
+            gap_decay_rate: DEFAULT_GAP_DECAY_RATE,
+            max_miss_backoff_shift: DEFAULT_MAX_MISS_BACKOFF_SHIFT,
+            max_lns_backoff_shift: DEFAULT_MAX_LNS_BACKOFF_SHIFT,
+        }
+    }
+}
+
+/// Per-family deterministic ROI and invocation tracking state.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FamilyAccount {
+    /// Exponential moving average of empirical gap/primal ROI per log-work unit.
+    pub ema_roi: f64,
+    /// Total invocations recorded on this slot.
+    pub calls: u64,
+    /// Total invocations producing a verified improving incumbent.
+    pub successes: u64,
+    /// Consecutive invocations without improvement (throttles smoothly via `2^-misses`).
+    pub consecutive_misses: u32,
+    /// Cumulative `DetClock` sub-ticks spent by this family.
+    pub work_spent_sub_ticks: u64,
+    /// LP work axis checkpoint at the most recent invocation.
+    pub last_lp_axis_sub_ticks: u64,
+}
+
+impl Default for FamilyAccount {
+    fn default() -> Self {
+        Self {
+            ema_roi: DEFAULT_ROI_PRIOR,
+            calls: 0,
+            successes: 0,
+            consecutive_misses: 0,
+            work_spent_sub_ticks: 0,
+            last_lp_axis_sub_ticks: 0,
+        }
+    }
+}
+
+/// Inputs reconstructing [`HeurScheduler`] deterministically from coordinator/worker state.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct SchedulerSeed<'a> {
+    /// Committed 49-slot heuristic ROI ledger.
+    pub ledger: &'a heur::HeuristicLedger,
+    /// Committed cumulative search metrics.
+    pub search_metrics: &'a metrics::Metrics,
+    /// Deterministic regime snapshot.
+    pub regime: &'a regime::SearchRegime,
+    /// Heuristic policy parameters.
+    pub heur_policy: &'a policy::HeurPolicy,
+    /// Sub-MIP work already attributed to the root stage.
+    pub root_sub_mip_sub_ticks: u64,
+    /// Cumulative `DetClock` sub-ticks already spent in inline live-node diving on this worker.
+    pub live_dive_spent_sub_ticks: u64,
+}
+
+/// Outcome report recorded into [`HeurScheduler::record_outcome`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeuristicOutcome {
+    /// Target heuristic rule slot (`1..=48`).
+    pub slot: policy::HeuristicSlot,
+    /// Whether the invocation discovered/improved an incumbent.
+    pub outcome: IncumbentOutcome,
+    /// Relative gap closed in `[0.0, 1.0]` (`1.0` on first discovery when applicable).
+    pub gap_closed_frac: f64,
+    /// Honest `DetClock` sub-ticks consumed by the call.
+    pub work_spent_sub_ticks: u64,
+    /// Cumulative LP axis sub-ticks at invocation completion.
+    pub lp_axis_sub_ticks: u64,
+}
+
+impl HeuristicOutcome {
+    /// Builds a deterministic outcome record for `slot`.
+    #[must_use]
+    pub fn new(
+        slot: policy::HeuristicSlot,
+        outcome: IncumbentOutcome,
+        gap_closed_frac: f64,
+        work_spent_sub_ticks: u64,
+        lp_axis_sub_ticks: u64,
+    ) -> Self {
+        let clamped_gap = if gap_closed_frac.is_finite() {
+            gap_closed_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            slot,
+            outcome,
+            gap_closed_frac: clamped_gap,
+            work_spent_sub_ticks,
+            lp_axis_sub_ticks,
+        }
+    }
+}
+
+/// Model-size and history cost query passed to [`HeurScheduler::select_best_tree_rule`].
+pub trait TreeCostModel {
+    /// Smallest useful `DetClock` budget in sub-ticks for a Standard rule.
+    fn min_useful_sub_ticks(&self, rule: ledger::RuleFamily) -> u64;
+
+    /// Work in sub-ticks needed for one useful call of an LNS rule.
+    fn lns_need_sub_ticks(&self, rule: ledger::RuleFamily) -> u64;
+}
+
+/// Inputs governing deterministic tree-epoch rule selection.
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct TreeSelectionRequest<'a> {
+    /// Zero-based coordinator epoch index.
+    pub epoch_index: u64,
+    /// Optional class restriction (`Standard` vs `Lns`).
+    pub class_filter: Option<heur::LnsClass>,
+    /// Cumulative node LP work in sub-ticks.
+    pub node_lp_sub_ticks: u64,
+    /// Cumulative root LP work in sub-ticks.
+    pub root_lp_sub_ticks: u64,
+    /// Total search work in sub-ticks (excluding `NodeOverhead`).
+    pub total_search_work_sub_ticks: u64,
+    /// Total branch-and-bound nodes explored.
+    pub tree_nodes_explored: u64,
+    /// Whether a fresh fractional tree-node snapshot has arrived since the last RENS pass.
+    pub frac_snapshot_freshness: SnapshotFreshness,
+    /// Current deterministic [`regime::SearchRegime`].
+    pub regime: &'a regime::SearchRegime,
+    /// Shared 49-slot ROI ledger.
+    pub ledger: &'a heur::HeuristicLedger,
+    /// Validated heuristic policy.
+    pub heur_policy: &'a policy::HeurPolicy,
+    /// Model-size useful cost oracle.
+    pub cost_model: &'a dyn TreeCostModel,
+}
+
+/// Selected tree heuristic slot and its bounded deterministic budget.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlannedTreeRule {
+    /// Selected heuristic rule family.
+    pub rule: ledger::RuleFamily,
+    /// Ledger slot owning `rule`.
+    pub slot: policy::HeuristicSlot,
+    /// Maximum sub-tick cap admitted from remaining pool credit.
+    pub cap_sub_ticks: u64,
+    /// Cost-normalized, regime-weighted empirical ROI score used to rank `rule`.
+    pub score: f64,
+}
+
+/// Credit-gated authorization for an inline live-node warm-basis dive.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveDiveGrant {
+    /// Selected diving arm (`Guided`, `Pseudocost`, `Fractional`, ...).
+    pub arm: ledger::DiveArm,
+    /// Ledger slot owning `arm`.
+    pub slot: policy::HeuristicSlot,
+    /// Bounded `DetClock` sub-tick budget for the dive.
+    pub budget_sub_ticks: u64,
+}
+
+/// Cost and LP-freshness context passed into [`HeurScheduler::score_rule`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleScoreContext {
+    /// Cumulative LP axis work in sub-ticks.
+    pub lp_axis_sub_ticks: u64,
+    /// Active LP cooldown for the evaluated rule in sub-ticks (`0` if unthrottled).
+    pub cooldown_sub_ticks: u64,
+    /// Expected cost of one invocation in sub-ticks (`>= 1`).
+    pub expected_cost_sub_ticks: u64,
+}
+
+/// Unified deterministic credit-account and ROI scheduler across all 49 heuristic slots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeurScheduler {
+    config: SchedulerConfig,
+    accounts: [FamilyAccount; policy::HEURISTIC_SLOT_COUNT],
+    std_pool_credit_sub_ticks: u64,
+    lns_pool_credit_sub_ticks: u64,
+    live_dive_credit_sub_ticks: u64,
+    last_live_dive_lp_sub_ticks: u64,
+}
+
+impl Default for HeurScheduler {
+    fn default() -> Self {
+        Self::new(SchedulerConfig::default())
+    }
+}
+
+impl HeurScheduler {
+    /// Constructs a fresh scheduler seeded with initial setup credit allowances.
+    #[must_use]
+    pub fn new(config: SchedulerConfig) -> Self {
+        Self {
+            config,
+            accounts: [FamilyAccount::default(); policy::HEURISTIC_SLOT_COUNT],
+            std_pool_credit_sub_ticks: config.std_initial_credit_sub_ticks,
+            lns_pool_credit_sub_ticks: config.lns_initial_credit_sub_ticks,
+            live_dive_credit_sub_ticks: config.live_dive_min_sub_ticks,
+            last_live_dive_lp_sub_ticks: 0,
+        }
+    }
+
+    /// Reconstructs a deterministic credit-account snapshot from committed state.
+    #[must_use]
+    pub fn from_ledger_and_metrics(seed: SchedulerSeed<'_>, config: SchedulerConfig) -> Self {
+        let mut sched = Self::new(config);
+        if seed.heur_policy.enabled.is_off() || seed.regime.is_gap_closed() {
+            sched.std_pool_credit_sub_ticks = 0;
+            sched.lns_pool_credit_sub_ticks = 0;
+            sched.live_dive_credit_sub_ticks = 0;
+            return sched;
+        }
+
+        let node_lp_sub = seed.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp);
+        let root_lp_sub = seed.search_metrics.phase_sub_ticks(metrics::Phase::RootLp);
+        let tree_heur_sub = seed
+            .search_metrics
+            .phase_sub_ticks(metrics::Phase::TreeHeuristics);
+        let tree_sub_mip_sub = seed
+            .search_metrics
+            .phase_sub_ticks(metrics::Phase::SubMip)
+            .saturating_sub(seed.root_sub_mip_sub_ticks);
+
+        let w = seed.regime.steering();
+        let root_weight = 0.25 + 0.25 * w.normalized_gap;
+        let lp_ref = node_lp_sub.saturating_add(scale_sub_ticks(root_lp_sub, root_weight));
+
+        let urgency_blend = (0.5 * w.normalized_gap + 0.5 * w.primal_urgency).clamp(0.0, 1.0);
+        let std_share = config.std_lp_share_min
+            + (config.std_lp_share_max - config.std_lp_share_min) * urgency_blend;
+        let lns_share = config.lns_lp_share_min
+            + (config.lns_lp_share_max - config.lns_lp_share_min) * urgency_blend;
+
+        let std_init = scale_sub_ticks(
+            config.std_initial_credit_sub_ticks,
+            0.35 + 0.65 * w.normalized_gap,
+        );
+        let lns_init = scale_sub_ticks(
+            config.lns_initial_credit_sub_ticks,
+            0.50 + 0.50 * w.normalized_gap,
+        );
+
+        let std_pool_cap = std_init.saturating_add(scale_sub_ticks(lp_ref, std_share));
+        let lns_pool_cap = lns_init.saturating_add(scale_sub_ticks(lp_ref, lns_share));
+        sched.std_pool_credit_sub_ticks = std_pool_cap.saturating_sub(tree_heur_sub);
+        sched.lns_pool_credit_sub_ticks = lns_pool_cap.saturating_sub(tree_sub_mip_sub);
+
+        let live_share = config.live_dive_lp_share * (0.5 + 0.75 * w.primal_urgency);
+        let live_cap = config
+            .live_dive_min_sub_ticks
+            .saturating_add(scale_sub_ticks(node_lp_sub, live_share));
+        sched.live_dive_credit_sub_ticks = live_cap
+            .saturating_sub(seed.live_dive_spent_sub_ticks)
+            .min(config.live_dive_max_sub_ticks.saturating_mul(2));
+        sched.last_live_dive_lp_sub_ticks = node_lp_sub;
+
+        for desc in ledger::RULE_DESCRIPTORS {
+            let stat = seed.ledger.slot(desc.slot);
+            if let Some(acc) = sched.accounts.get_mut(desc.slot.index()) {
+                acc.calls = stat.calls;
+                acc.successes = stat.successes;
+                acc.consecutive_misses = stat.consecutive_misses;
+                acc.work_spent_sub_ticks = stat.work_spent_sub_ticks;
+                acc.last_lp_axis_sub_ticks = stat.tree_lp_checkpoint_sub_ticks;
+                acc.ema_roi = empirical_roi_from_stats(stat);
+            }
+        }
+
+        sched
+    }
+
+    /// Records an honest heuristic invocation outcome, updating ROI EMA, misses, and pool spend.
+    pub fn record_outcome(&mut self, outcome: HeuristicOutcome) {
+        let idx = outcome.slot.index();
+        match ledger::slot_lns_class(outcome.slot) {
+            heur::LnsClass::Standard => {
+                self.std_pool_credit_sub_ticks = self
+                    .std_pool_credit_sub_ticks
+                    .saturating_sub(outcome.work_spent_sub_ticks);
+            }
+            heur::LnsClass::Lns => {
+                self.lns_pool_credit_sub_ticks = self
+                    .lns_pool_credit_sub_ticks
+                    .saturating_sub(outcome.work_spent_sub_ticks);
+            }
+        }
+
+        let Some(acc) = self.accounts.get_mut(idx) else {
+            return;
+        };
+        acc.calls = acc.calls.saturating_add(1);
+        acc.work_spent_sub_ticks = acc
+            .work_spent_sub_ticks
+            .saturating_add(outcome.work_spent_sub_ticks);
+        acc.last_lp_axis_sub_ticks = acc.last_lp_axis_sub_ticks.max(outcome.lp_axis_sub_ticks);
+
+        let inst_roi = match outcome.outcome {
+            IncumbentOutcome::FoundIncumbent => {
+                acc.successes = acc.successes.saturating_add(1);
+                acc.consecutive_misses = 0;
+                let work_wu = clock::DetClock::sub_ticks_to_work_units(outcome.work_spent_sub_ticks)
+                    .max(1) as f64;
+                ((1.0 + 2.0 * outcome.gap_closed_frac.clamp(0.0, 1.0))
+                    / (1.0 + 0.15 * work_wu.log2().max(1.0)))
+                .clamp(0.25, 4.0)
+            }
+            IncumbentOutcome::NoImprovement => {
+                acc.consecutive_misses = acc.consecutive_misses.saturating_add(1);
+                0.0
+            }
+        };
+        let alpha = self.config.roi_ema_alpha.clamp(0.01, 1.0);
+        acc.ema_roi = (1.0 - alpha) * acc.ema_roi + alpha * inst_roi;
+    }
+
+    /// Returns the account record for `slot`.
+    #[must_use]
+    pub fn account(&self, slot: policy::HeuristicSlot) -> FamilyAccount {
+        self.accounts.get(slot.index()).copied().unwrap_or_default()
+    }
+
+    /// Remaining Standard-class credit pool in sub-ticks.
+    #[must_use]
+    pub const fn std_pool_credit_sub_ticks(&self) -> u64 {
+        self.std_pool_credit_sub_ticks
+    }
+
+    /// Remaining LNS-class credit pool in sub-ticks.
+    #[must_use]
+    pub const fn lns_pool_credit_sub_ticks(&self) -> u64 {
+        self.lns_pool_credit_sub_ticks
+    }
+
+    /// Remaining live-node warm-basis dive credit in sub-ticks.
+    #[must_use]
+    pub const fn live_dive_credit_sub_ticks(&self) -> u64 {
+        self.live_dive_credit_sub_ticks
+    }
+
+    /// Computes the deterministic, cost-normalized, regime-weighted ROI score for `rule`.
+    #[must_use]
+    pub fn score_rule(
+        &self,
+        rule: ledger::RuleFamily,
+        regime: &regime::SearchRegime,
+        ctx: RuleScoreContext,
+    ) -> f64 {
+        let acc = self.account(rule.slot());
+        let w = regime.steering();
+        let elig = RuleEligibility::of(rule);
+
+        let role_weight = match elig {
+            RuleEligibility::Constructive => 0.55 + 0.45 * w.primal_urgency,
+            RuleEligibility::Discovery => {
+                let gap_decay = if regime.incumbent_state().is_absent() {
+                    1.0
+                } else {
+                    (-self.config.gap_decay_rate * (1.0 - w.normalized_gap)).exp()
+                };
+                (0.65 + 0.75 * w.primal_urgency) * gap_decay
+            }
+            RuleEligibility::Improvement => {
+                if regime.incumbent_state().is_absent() {
+                    return 0.0;
+                }
+                let aggr_norm = w.aggressiveness.clamp(0.25, 1.5);
+                0.60 + 0.55 * w.normalized_gap + 0.25 * aggr_norm * w.dual_urgency
+            }
+            RuleEligibility::PostSearchOnly => return 0.0,
+        };
+
+        let explore_bonus = 0.20 / ((acc.calls as f64) + 1.0).sqrt();
+        let laplace_rate =
+            ((acc.successes.saturating_add(1)) as f64) / ((acc.calls.saturating_add(2)) as f64);
+        let cost_wu = clock::DetClock::sub_ticks_to_work_units(ctx.expected_cost_sub_ticks.max(1))
+            .max(1) as f64;
+        let cost_norm = 1.0 / (1.0 + 0.05 * cost_wu.log2().max(1.0));
+        let base_roi = (0.65 * acc.ema_roi + 0.35 * laplace_rate + explore_bonus) * cost_norm;
+
+        let max_shift = match rule.lns_class() {
+            heur::LnsClass::Standard => self.config.max_miss_backoff_shift,
+            heur::LnsClass::Lns => self.config.max_lns_backoff_shift,
+        };
+        let shift = i32::try_from(acc.consecutive_misses.min(max_shift)).unwrap_or(6);
+        let backoff = 0.5_f64.powi(shift);
+
+        let idle_lp = ctx
+            .lp_axis_sub_ticks
+            .saturating_sub(acc.last_lp_axis_sub_ticks);
+        let freshness = if ctx.cooldown_sub_ticks > 0 {
+            1.0 + 0.20 * ((idle_lp as f64) / (ctx.cooldown_sub_ticks as f64)).min(4.0)
+        } else {
+            1.0
+        };
+
+        (base_roi * role_weight * backoff * freshness).max(0.0)
+    }
+
+    /// Selects the highest-ranked due and affordable tree heuristic rule without static ring slices.
+    #[must_use]
+    pub fn select_best_tree_rule(&self, req: &TreeSelectionRequest<'_>) -> Option<PlannedTreeRule> {
+        if req.heur_policy.enabled.is_off() || req.regime.is_gap_closed() {
+            return None;
+        }
+        let incumbent_state = req.regime.incumbent_state();
+        let has_incumbent = incumbent_state.is_present();
+        let gap_status = gap_status_from_regime(req.regime, &req.heur_policy.ledger);
+
+        let mut best: Option<PlannedTreeRule> = None;
+
+        for desc in ledger::RULE_DESCRIPTORS {
+            let rule = desc.rule;
+            let slot = desc.slot;
+            let lns_class = desc.lns_class;
+            if req.class_filter.is_some_and(|filter| lns_class != filter) {
+                continue;
+            }
+            if !RuleEligibility::of(rule).is_eligible(incumbent_state) {
+                continue;
+            }
+            if rule == ledger::RuleFamily::Rens
+                && (!has_incumbent || req.epoch_index == 1)
+                && req.frac_snapshot_freshness != SnapshotFreshness::Fresh
+            {
+                continue;
+            }
+
+            let due_lp_sub = ledger::tree_lp_axis_sub_ticks(
+                lns_class == heur::LnsClass::Lns,
+                req.node_lp_sub_ticks,
+                req.root_lp_sub_ticks,
+            );
+            if !req.ledger.is_tree_slot_due(
+                slot,
+                due_lp_sub,
+                has_incumbent,
+                &req.heur_policy.ledger,
+            ) {
+                continue;
+            }
+
+            let lns_need = if lns_class == heur::LnsClass::Lns {
+                req.cost_model.lns_need_sub_ticks(rule)
+            } else {
+                0
+            };
+            let allowance = req.ledger.stage_allowance(
+                heur::AllowanceRequest {
+                    slot,
+                    stage: heur::ExecutionStage::Tree,
+                    gap: gap_status,
+                    total_node_work_sub_ticks: req.total_search_work_sub_ticks,
+                    cumulative_lp_work_sub_ticks: req
+                        .node_lp_sub_ticks
+                        .saturating_add(req.root_lp_sub_ticks),
+                    tree_nodes_explored: req.tree_nodes_explored,
+                    integer_density_per_mille: policy::PerMille::default(),
+                    dual_stagnated: heur::DualStagnationState::Nominal,
+                    lns_class,
+                    lns_useful_sub_ticks: lns_need,
+                    tree_lp_axis_sub_ticks: due_lp_sub,
+                },
+                req.heur_policy,
+            );
+
+            let (cap_sub_ticks, expected_cost_sub_ticks) = match lns_class {
+                heur::LnsClass::Lns => {
+                    let rem = self.lns_pool_credit_sub_ticks;
+                    if allowance.sub_ticks() < lns_need || rem < lns_need {
+                        continue;
+                    }
+                    (rem, lns_need.max(1))
+                }
+                heur::LnsClass::Standard => {
+                    let rem = self.std_pool_credit_sub_ticks;
+                    let floor = req.cost_model.min_useful_sub_ticks(rule);
+                    if rem < floor {
+                        continue;
+                    }
+                    (rem.min(allowance.sub_ticks().max(floor)), floor.max(1))
+                }
+            };
+
+            let cooldown =
+                req.ledger
+                    .tree_cooldown_sub_ticks(slot, has_incumbent, &req.heur_policy.ledger);
+            let score = self.score_rule(
+                rule,
+                req.regime,
+                RuleScoreContext {
+                    lp_axis_sub_ticks: due_lp_sub,
+                    cooldown_sub_ticks: cooldown,
+                    expected_cost_sub_ticks,
+                },
+            );
+            let candidate = PlannedTreeRule {
+                rule,
+                slot,
+                cap_sub_ticks,
+                score,
+            };
+            if best.is_none_or(|cur| {
+                candidate.score.total_cmp(&cur.score) == Ordering::Greater
+                    || (candidate.score.total_cmp(&cur.score) == Ordering::Equal
+                        && candidate.slot < cur.slot)
+            }) {
+                best = Some(candidate);
+            }
+        }
+
+        best
+    }
+
+    /// Evaluates whether live-node warm-basis diving is credit-funded at the current node.
+    #[must_use]
+    pub fn grant_live_dive_credit(
+        &mut self,
+        node_lp_sub_ticks: u64,
+        regime: &regime::SearchRegime,
+        heur_policy: &policy::HeurPolicy,
+    ) -> Option<LiveDiveGrant> {
+        if heur_policy.enabled.is_off() || regime.is_gap_closed() {
+            return None;
+        }
+        let w = regime.steering();
+        let lp_delta = node_lp_sub_ticks.saturating_sub(self.last_live_dive_lp_sub_ticks);
+        if lp_delta > 0 {
+            let live_share = self.config.live_dive_lp_share * (0.5 + 0.75 * w.primal_urgency);
+            self.live_dive_credit_sub_ticks = self
+                .live_dive_credit_sub_ticks
+                .saturating_add(scale_sub_ticks(lp_delta, live_share))
+                .min(self.config.live_dive_max_sub_ticks.saturating_mul(2));
+            self.last_live_dive_lp_sub_ticks = node_lp_sub_ticks;
+        }
+
+        let mut best_arm: Option<(ledger::DiveArm, f64)> = None;
+        for arm in ledger::DiveArm::ALL {
+            let rule = ledger::RuleFamily::Dive(arm);
+            let ctx = RuleScoreContext {
+                lp_axis_sub_ticks: node_lp_sub_ticks,
+                cooldown_sub_ticks: 0,
+                expected_cost_sub_ticks: self.config.live_dive_min_sub_ticks,
+            };
+            let mut score = self.score_rule(rule, regime, ctx);
+            if regime.incumbent_state().is_present() && arm == ledger::DiveArm::Guided {
+                score *= 1.15;
+            } else if regime.incumbent_state().is_absent()
+                && matches!(
+                    arm,
+                    ledger::DiveArm::Fractional
+                        | ledger::DiveArm::Coefficient
+                        | ledger::DiveArm::Pseudocost
+                )
+            {
+                score *= 1.10;
+            }
+            if best_arm.is_none_or(|(b_arm, b_score)| {
+                score.total_cmp(&b_score).is_gt()
+                    || (score.total_cmp(&b_score).is_eq()
+                        && rule.slot() < ledger::RuleFamily::Dive(b_arm).slot())
+            }) {
+                best_arm = Some((arm, score));
+            }
+        }
+        let (arm, _) = best_arm?;
+        let slot = ledger::RuleFamily::Dive(arm).slot();
+        let miss_shift = self.account(slot).consecutive_misses.min(3);
+        let min_cost = self
+            .config
+            .live_dive_min_sub_ticks
+            .checked_shl(miss_shift)
+            .unwrap_or(self.config.live_dive_max_sub_ticks)
+            .min(self.config.live_dive_max_sub_ticks);
+        if self.live_dive_credit_sub_ticks < min_cost {
+            return None;
+        }
+        let desired = scale_sub_ticks(
+            self.live_dive_credit_sub_ticks,
+            (0.40 + 0.40 * w.primal_urgency).clamp(0.25, 0.85),
+        )
+        .clamp(min_cost, self.config.live_dive_max_sub_ticks);
+        let budget = desired.min(self.live_dive_credit_sub_ticks);
+        self.live_dive_credit_sub_ticks = self.live_dive_credit_sub_ticks.saturating_sub(budget);
+        Some(LiveDiveGrant {
+            arm,
+            slot,
+            budget_sub_ticks: budget,
+        })
+    }
+}
+
+fn gap_status_from_regime(
+    regime: &regime::SearchRegime,
+    ledger_policy: &policy::LedgerPolicy,
+) -> heur::GapStatus {
+    if regime.incumbent_state().is_absent() {
+        return heur::GapStatus::NoIncumbent;
+    }
+    let Some(rel) = regime.relative_gap() else {
+        return heur::GapStatus::Wide;
+    };
+    let signed_pm = (rel * 1_000.0)
+        .round()
+        .clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+    heur::GapStatus::from_signed_gap_per_mille(signed_pm, ledger_policy)
+}
+
+fn empirical_roi_from_stats(stat: heur::SlotStats) -> f64 {
+    if stat.calls == 0 {
+        return DEFAULT_ROI_PRIOR;
+    }
+    let hit_rate = (stat.successes as f64) / (stat.calls as f64);
+    let imp_bonus = ((stat.best_improvement_ppm as f64) / 1_000_000.0).clamp(0.0, 1.0);
+    let work_wu = clock::DetClock::sub_ticks_to_work_units(stat.work_spent_sub_ticks).max(1) as f64;
+    let scale = 1.0 + 0.15 * work_wu.log2().max(1.0);
+    if stat.successes > 0 {
+        ((0.6 + 1.5 * hit_rate + imp_bonus * hit_rate) / scale).clamp(0.10, 4.0)
+    } else {
+        (0.25 * DEFAULT_ROI_PRIOR / scale).clamp(0.01, DEFAULT_ROI_PRIOR)
+    }
+}
+
+fn scale_sub_ticks(sub_ticks: u64, factor: f64) -> u64 {
+    if sub_ticks == 0 || !factor.is_finite() || factor <= 0.0 {
+        return 0;
+    }
+    ((sub_ticks as f64) * factor)
+        .round()
+        .clamp(0.0, u64::MAX as f64) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use milp_core::clock;
+
+    use crate::heur::{self, ledger, scheduler};
+    use crate::kernel::{metrics, regime};
+    use crate::policy;
+
+    struct StaticCostModel(u64, u64);
+
+    impl scheduler::TreeCostModel for StaticCostModel {
+        fn min_useful_sub_ticks(&self, _rule: ledger::RuleFamily) -> u64 {
+            self.0
+        }
+
+        fn lns_need_sub_ticks(&self, _rule: ledger::RuleFamily) -> u64 {
+            self.1
+        }
+    }
+
+    fn regime_f64(
+        ub: Option<f64>,
+        lb: Option<f64>,
+        m: &metrics::Metrics,
+        hl: &heur::HeuristicLedger,
+    ) -> regime::SearchRegime {
+        regime::SearchRegime::from_f64_bounds_and_metrics(
+            ub,
+            ub.map(|_| 0),
+            lb,
+            m,
+            hl,
+            regime::RegimeConfig::default(),
+        )
+    }
+
+    fn make_sched(
+        hl: &heur::HeuristicLedger,
+        m: &metrics::Metrics,
+        r: &regime::SearchRegime,
+        cfg: scheduler::SchedulerConfig,
+    ) -> scheduler::HeurScheduler {
+        scheduler::HeurScheduler::from_ledger_and_metrics(
+            scheduler::SchedulerSeed {
+                ledger: hl,
+                search_metrics: m,
+                regime: r,
+                heur_policy: &policy::HeurPolicy::default(),
+                root_sub_mip_sub_ticks: 0,
+                live_dive_spent_sub_ticks: 0,
+            },
+            cfg,
+        )
+    }
+
+    #[test]
+    fn credit_replenishes_proportionally_to_node_lp_work_and_stays_prefix_deterministic() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let cfg = scheduler::SchedulerConfig::default();
+        let heur_pol = policy::HeurPolicy::default();
+        let ledger = heur::HeuristicLedger::new();
+        let r_open = regime::SearchRegime::default();
+
+        for l_wu in [4_096_u64, 16_384, 65_536] {
+            let mut two = scheduler::HeurScheduler::new(cfg);
+            let _ = two.grant_live_dive_credit(wu(l_wu), &r_open, &heur_pol);
+            let g_two = two.grant_live_dive_credit(wu(l_wu.saturating_mul(2)), &r_open, &heur_pol);
+
+            let mut one = scheduler::HeurScheduler::new(cfg);
+            let _ = one.grant_live_dive_credit(0, &r_open, &heur_pol);
+            let g_one = one.grant_live_dive_credit(wu(l_wu.saturating_mul(2)), &r_open, &heur_pol);
+
+            assert_eq!(g_two.map(|g| g.arm), g_one.map(|g| g.arm));
+
+            let mut m = metrics::Metrics::new();
+            m.record_phase(metrics::Phase::NodeLp, wu(l_wu));
+            let s = make_sched(&ledger, &m, &r_open, cfg);
+            assert!(s.std_pool_credit_sub_ticks() > cfg.std_initial_credit_sub_ticks);
+            assert!(s.lns_pool_credit_sub_ticks() > cfg.lns_initial_credit_sub_ticks);
+        }
+    }
+
+    #[test]
+    fn misses_throttle_smoothly_without_zeroing_out_past_k_calls() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut sched = scheduler::HeurScheduler::default();
+        let r = regime_f64(
+            None,
+            Some(10.0),
+            &metrics::Metrics::new(),
+            &heur::HeuristicLedger::new(),
+        );
+        let rule = ledger::RuleFamily::FeasibilityJump;
+        let slot = rule.slot();
+        let ctx_at = |lp_wu: u64| scheduler::RuleScoreContext {
+            lp_axis_sub_ticks: wu(lp_wu),
+            cooldown_sub_ticks: wu(16_384),
+            expected_cost_sub_ticks: wu(1_024),
+        };
+        let mut prev_score = sched.score_rule(rule, &r, ctx_at(16_384));
+
+        for k in 1_u64..=12 {
+            sched.record_outcome(scheduler::HeuristicOutcome::new(
+                slot,
+                scheduler::IncumbentOutcome::NoImprovement,
+                0.0,
+                wu(1_024),
+                wu(16_384 * k),
+            ));
+            let score = sched.score_rule(rule, &r, ctx_at(16_384 * k));
+            assert!(score > 0.0, "k={k}: smooth throttling must never hit zero");
+            assert!(score < prev_score, "k={k}: miss must throttle smoothly");
+            prev_score = score;
+        }
+    }
+
+    #[test]
+    fn pool_credits_and_selection_vary_continuously_across_gap_and_incumbent_transition() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let cfg = scheduler::SchedulerConfig::default();
+        let heur_pol = policy::HeurPolicy::default();
+        let hl = heur::HeuristicLedger::new();
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::RootLp, wu(32_768));
+        m.record_phase(metrics::Phase::NodeLp, wu(32_768));
+
+        let r_absent = regime_f64(None, Some(100.0), &m, &hl);
+        let sched_absent = make_sched(&hl, &m, &r_absent, cfg);
+
+        let r_wide = regime_f64(Some(10_000.0), Some(100.0), &m, &hl);
+        let sched_wide = make_sched(&hl, &m, &r_wide, cfg);
+        assert!(
+            sched_wide.lns_pool_credit_sub_ticks() * 10
+                >= sched_absent.lns_pool_credit_sub_ticks() * 9,
+            "transition from Absent to very wide gap must not drop LNS credit by a 50% step cliff"
+        );
+
+        let cost_model = StaticCostModel(wu(1_024), wu(16_384));
+        let mut prev_lns = sched_absent.lns_pool_credit_sub_ticks();
+        for ub in [10_000.0_f64, 500.0, 200.0, 120.0, 102.0, 100.1] {
+            let r = regime_f64(Some(ub), Some(100.0), &m, &hl);
+            let s = make_sched(&hl, &m, &r, cfg);
+            assert!(s.lns_pool_credit_sub_ticks() <= prev_lns);
+            prev_lns = s.lns_pool_credit_sub_ticks();
+            let picked = s.select_best_tree_rule(&scheduler::TreeSelectionRequest {
+                epoch_index: 2,
+                class_filter: Some(heur::LnsClass::Lns),
+                node_lp_sub_ticks: wu(32_768),
+                root_lp_sub_ticks: wu(32_768),
+                total_search_work_sub_ticks: wu(65_536),
+                tree_nodes_explored: 16,
+                frac_snapshot_freshness: scheduler::SnapshotFreshness::Fresh,
+                regime: &r,
+                ledger: &hl,
+                heur_policy: &heur_pol,
+                cost_model: &cost_model,
+            });
+            assert!(picked.is_some());
+        }
+    }
+
+    #[test]
+    fn live_dive_credit_grants_and_isolates_from_periodic_dive_spend() {
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let heur_pol = policy::HeurPolicy::default();
+        let cfg = scheduler::SchedulerConfig::default();
+        let mut hl = heur::HeuristicLedger::new();
+        hl.record_tree_call(
+            ledger::RuleFamily::Dive(ledger::DiveArm::Fractional).slot(),
+            wu(500_000),
+        );
+        let m = metrics::Metrics::new();
+        let r_open = regime_f64(None, Some(10.0), &m, &hl);
+        let mut sched = make_sched(&hl, &m, &r_open, cfg);
+        let g1 = sched
+            .grant_live_dive_credit(wu(32_768), &r_open, &heur_pol)
+            .expect("live dive credit must stay isolated from periodic Dive spend");
+        assert!(g1.budget_sub_ticks >= cfg.live_dive_min_sub_ticks);
+
+        let r_closed = regime_f64(Some(10.0), Some(10.0), &m, &hl);
+        assert!(
+            sched
+                .grant_live_dive_credit(wu(65_536), &r_closed, &heur_pol)
+                .is_none()
+        );
+    }
+}

@@ -48,6 +48,8 @@ use crate::policy;
 use crate::search;
 use crate::search::node_tasks;
 
+const PRE_LP_SUBLINEAR_PIVOT_WU: u64 = 32_768;
+
 /// Canonical pre-LP primal stages, executed in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PreLpStage {
@@ -197,14 +199,18 @@ impl BeforeLpGate {
         let nnz = u64::try_from(km.total_nnz()).unwrap_or(u64::MAX);
         let stages = PreLpStage::CANONICAL.map(|stage| PreLpStagePlan {
             stage,
-            limit_sub_ticks: stage.limit(gate_policy).sub_ticks(nnz, integers).max(1),
+            limit_sub_ticks: smooth_sublinear_stage_sub_ticks(
+                stage.limit(gate_policy).sub_ticks(nnz, integers),
+            ),
         });
         let race_workers = available_workers
             .min(usize::from(gate_policy.max_race_workers.get()))
             .max(1);
 
         GateDecision::Run(PreLpPlan {
-            propagation_sub_ticks: gate_policy.propagation.sub_ticks(nnz, integers).max(1),
+            propagation_sub_ticks: smooth_sublinear_stage_sub_ticks(
+                gate_policy.propagation.sub_ticks(nnz, integers),
+            ),
             stages,
             race_workers,
         })
@@ -242,7 +248,7 @@ impl BeforeLpGate {
             plan.propagation_sub_ticks,
             outer_remaining(req.outer_cap_sub_ticks, main_clk.spent_sub_ticks()),
         );
-        let prop_res = {
+        let (prop_res, implied_fixings) = {
             let mut frame = main_clk.push_bounded_frame_sub_ticks(
                 prop_cap,
                 search::remaining_work_sub_ticks(mip_policy, global_clock),
@@ -255,8 +261,24 @@ impl BeforeLpGate {
                 frame.clock_mut(),
             );
             let _ = frame.finish();
+            let mut fixings = Vec::new();
+            if !matches!(out, propagation::PropagateOutcome::Conflict { .. }) {
+                let entries = root_trail.entries();
+                main_clk.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(entries.len()).unwrap_or(u64::MAX),
+                );
+                for entry in entries {
+                    if let Some(col_spec) = km.columns().get(entry.column.slot())
+                        && col_spec.integrality == problem::column::Integrality::Integer
+                    {
+                        let is_lower = matches!(entry.side, domain::Side::Lower);
+                        fixings.push((entry.column, is_lower, entry.applied));
+                    }
+                }
+            }
             delta.record_phase_elapsed(metrics::Phase::PropagationConflict, t0, &main_clk);
-            out
+            (out, fixings)
         };
         let mut pipeline_spent = main_clk.spent_sub_ticks();
         global_clock.merge_deltas([main_clk.take_delta()]);
@@ -265,16 +287,6 @@ impl BeforeLpGate {
                 proved_infeasible: true,
                 ..BeforeLpOutcome::empty(ledger, delta, Vec::new())
             });
-        }
-
-        let mut implied_fixings = Vec::new();
-        for entry in root_trail.entries() {
-            if let Some(col_spec) = km.columns().get(entry.column.slot())
-                && col_spec.integrality == problem::column::Integrality::Integer
-            {
-                let is_lower = matches!(entry.side, domain::Side::Lower);
-                implied_fixings.push((entry.column, is_lower, entry.applied));
-            }
         }
 
         if mip_policy.heur.enabled.is_off() || mip_policy.heur.pre_lp_enabled.is_off() {
@@ -320,6 +332,25 @@ impl BeforeLpGate {
 
         Ok(BeforeLpOutcome::empty(ledger, delta, implied_fixings))
     }
+}
+
+/// Concave strictly continuous sub-tick damping above `PRE_LP_SUBLINEAR_PIVOT_WU`:
+/// identity (`f(x) = x`) up to `pivot`, then `pivot + sqrt(pivot^2 + 2*pivot*(x - pivot)) - pivot`,
+/// which is `C^1`-continuous (`f'(pivot) = 1`, zero jump at `pivot + 1`), bounded by `<= raw`,
+/// and asymptotically `O(sqrt(raw))` for large `nnz` models.
+fn smooth_sublinear_stage_sub_ticks(raw_sub_ticks: u64) -> u64 {
+    let pivot =
+        u128::from(clock::DetClock::work_units_to_sub_ticks(PRE_LP_SUBLINEAR_PIVOT_WU).max(1));
+    let raw = u128::from(raw_sub_ticks.max(1));
+    if raw <= pivot {
+        return raw as u64;
+    }
+    let excess = raw.saturating_sub(pivot);
+    let radicand = pivot
+        .saturating_mul(pivot)
+        .saturating_add(pivot.saturating_mul(excess).saturating_mul(2));
+    let damped = radicand.isqrt().saturating_sub(pivot);
+    u64::try_from(pivot.saturating_add(damped)).unwrap_or(u64::MAX)
 }
 
 /// Remaining outer (root stage) cap after `pipeline_spent`. The root stage cap is a policy
@@ -1297,5 +1328,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_nnz_damping_is_continuous_sublinear_and_seeds_search_regime() {
+        let pivot = clock::DetClock::work_units_to_sub_ticks(super::PRE_LP_SUBLINEAR_PIVOT_WU);
+        // Zero discontinuity at pivot + 1 and never inflates above raw.
+        let at_pivot = super::smooth_sublinear_stage_sub_ticks(pivot);
+        let at_pivot_plus_one = super::smooth_sublinear_stage_sub_ticks(pivot.saturating_add(1));
+        assert_eq!(at_pivot, pivot);
+        assert!(at_pivot_plus_one.saturating_sub(at_pivot) <= 1);
+        let mut prev_damped = 0_u64;
+        for raw in [
+            1_u64,
+            pivot / 2,
+            pivot.saturating_sub(1),
+            pivot,
+            pivot.saturating_add(1),
+            pivot.saturating_mul(5) / 4,
+            pivot.saturating_mul(2),
+            pivot.saturating_mul(8),
+            pivot.saturating_mul(64),
+            pivot.saturating_mul(512),
+        ] {
+            let damped = super::smooth_sublinear_stage_sub_ticks(raw);
+            assert!(damped <= raw, "raw={raw}: damping must never exceed raw");
+            assert!(damped >= prev_damped, "raw={raw}: damping must be monotone");
+            prev_damped = damped;
+        }
+        assert!(
+            super::smooth_sublinear_stage_sub_ticks(pivot.saturating_mul(64))
+                < pivot.saturating_mul(16),
+            "large inputs must remain strictly sublinear"
+        );
+
+        let mut prev_walk = 0_u64;
+        for scale in [16_usize, 64, 256, 1_024, 4_096] {
+            let km = model::Model::from_problem(&cover_model(
+                scale,
+                scale.saturating_mul(2),
+                scale.saturating_mul(12),
+            ))
+            .unwrap();
+            let before_lp::GateDecision::Run(plan) = before_lp::BeforeLpGate::decide(
+                &policy::BeforeLpGatePolicy::default(),
+                &km,
+                false,
+                1,
+            ) else {
+                panic!("expected pre-LP plan");
+            };
+            let walk_limit = plan
+                .stages
+                .iter()
+                .find(|s| s.stage == before_lp::PreLpStage::WalkRepair)
+                .map_or(0, |s| s.limit_sub_ticks);
+            assert!(
+                walk_limit > prev_walk,
+                "scale={scale}: must stay strictly increasing"
+            );
+            prev_walk = walk_limit;
+        }
+
+        let mip_policy = policy::MipPolicy::default();
+        let prob = build_cond_card_cover_level0_problem(30, 12, 2, 0);
+        let ctx = level_ctx(prob, &mip_policy);
+        let out = execute_gate(&ctx, &mip_policy, 1, false).expect("gate runs");
+        let mut m = crate::kernel::metrics::Metrics::new();
+        m.merge_delta(&out.delta);
+        let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+            out.best_candidate.as_ref(),
+            None,
+            &m,
+            &out.suite_ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        );
+        assert_eq!(
+            reg.incumbent_state(),
+            if out.best_candidate.is_some() {
+                crate::kernel::regime::IncumbentState::Present
+            } else {
+                crate::kernel::regime::IncumbentState::Absent
+            }
+        );
     }
 }

@@ -7,16 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use milp_core::problem::{column, objective};
-use milp_core::space::{self, node as space_node, validity};
+use milp_core::space::{self, lazy, node as space_node, validity};
 use milp_core::{clock, domain, row_origin};
 use milp_exact::number;
 use milp_simplex::session as simplex_session;
 
 use crate::branch::{
-    self, eval, explain, learn, probe, pseudocost, reduced_costs, select, spawn, state, store,
-    trail,
+    self, candidate, eval, explain, learn, probe, pseudocost, reduced_costs, select, spawn, state,
+    store, trail,
 };
 use crate::cuts::{cut, pool, scheduler};
+use crate::heur::{ledger, verify};
 use crate::kernel::{conflict, metrics, model, propagation, structure, trail as kernel_trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
@@ -347,6 +348,64 @@ fn collect_valid_global_fixings(spec: &NodeRunSpec<'_>) -> Vec<(column::Id, doma
         .collect()
 }
 
+/// Inputs configuring a credit-gated live-node warm-basis dive on [`WorkerState`].
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub struct LiveNodeDiveRequest<'a> {
+    /// Active node execution context and exact bounds/holds.
+    pub spec: &'a NodeRunSpec<'a>,
+    /// Fractional node just branched upon.
+    pub node: &'a store::StoredNode,
+    /// Optimal LP relaxation vector solved at `node`.
+    pub initial_primals: &'a [f64],
+    /// Optional best-known incumbent coordinate vector in kernel column order.
+    pub incumbent_f64: Option<&'a [f64]>,
+    /// Selected diving arm guiding fixing order and direction.
+    pub arm: ledger::DiveArm,
+    /// Deterministic `DetClock` sub-tick budget granted by [`crate::heur::scheduler::HeurScheduler`].
+    pub budget_sub_ticks: u64,
+    /// Cooperative cancellation flag.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Outcome returned by [`WorkerState::run_live_node_dive`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct LiveNodeDiveResult {
+    /// Verified incumbent candidate discovered by the live-node dive, if any.
+    pub candidate: Option<state::IncumbentState>,
+    /// Honest deterministic sub-ticks spent by the dive (including rollback/restore).
+    pub spent_sub_ticks: u64,
+    /// Sub-ticks attributed to simplex LP solves/updates during the dive.
+    pub lp_sub_ticks: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveDiveChoice {
+    score: f64,
+    col: usize,
+    primary_side: domain::Side,
+    primary_val: i64,
+    alt_side: domain::Side,
+    alt_val: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeReplayMode {
+    InPlaceTip,
+    ReplayFromRoot,
+}
+
+struct LiveDiveChoiceContext<'a> {
+    spec: &'a NodeRunSpec<'a>,
+    branch_trail: &'a trail::BranchTrail,
+    primal: &'a [f64],
+    obj_coeffs: &'a [f64],
+    incumbent_f64: Option<&'a [f64]>,
+    pc_table: &'a branch::PseudocostTable,
+    arm: ledger::DiveArm,
+}
+
 impl WorkerState {
     /// Initializes a [`WorkerState`] for `ctx` and `mip` bound to `worker_id`.
     pub fn from_context(
@@ -504,6 +563,700 @@ impl WorkerState {
             emitted_cuts: std::mem::take(&mut self.pending.emitted_cuts),
         }
     }
+
+    /// Executes a short `DetClock`-bounded guided dive directly on the worker's already-factored
+    /// warm [`session::LpSession`] and [`trail::BranchTrail`], restoring both trail and hot basis
+    /// cleanly before returning.
+    pub fn run_live_node_dive(
+        &mut self,
+        req: LiveNodeDiveRequest<'_>,
+    ) -> Result<LiveNodeDiveResult, branch::BranchError> {
+        let km = &req.spec.ctx.problems.kernel_model;
+        let ncols = km.num_cols();
+        if req.budget_sub_ticks == 0
+            || ncols == 0
+            || req.initial_primals.len() != ncols
+            || clock::CancelToken::flag_cancelled(req.cancel)
+        {
+            return Ok(LiveNodeDiveResult {
+                candidate: None,
+                spent_sub_ticks: 0,
+                lp_sub_ticks: 0,
+            });
+        }
+
+        let start_sub = self.runtime.clock.spent_sub_ticks();
+        let start_stats = self.runtime.clock.stats();
+        let replay_mode = if self
+            .active_path
+            .frames
+            .last()
+            .is_some_and(|f| f.node_id == req.node.id)
+        {
+            NodeReplayMode::InPlaceTip
+        } else {
+            NodeReplayMode::ReplayFromRoot
+        };
+
+        if replay_mode == NodeReplayMode::ReplayFromRoot {
+            let scan_ops = req
+                .spec
+                .global_fixings
+                .len()
+                .saturating_add(req.node.payload.deltas.len());
+            if scan_ops > 0 {
+                self.runtime.clock.record(
+                    clock::CounterFamily::Scan,
+                    u64::try_from(scan_ops).unwrap_or(u64::MAX),
+                );
+            }
+            let incoming_global = collect_valid_global_fixings(req.spec);
+            self.active_path.rewind_to_lca(
+                &mut self.relaxation,
+                req.spec,
+                &incoming_global,
+                req.node,
+            )?;
+            self.relaxation
+                .propagator
+                .record_pending_work(&mut self.runtime.clock);
+        }
+
+        let prev_synced = self.active_path.lp_trail_synced_len;
+        let lp_hold = self.relaxation.lp.hold();
+        let t_mark = self.relaxation.trail.mark();
+        let p_mark = self.relaxation.propagator.mark();
+        let lp_mark = self.relaxation.lp.mark();
+
+        let dive_res = self.run_live_node_dive_inner(&req, replay_mode);
+
+        self.relaxation.trail.rollback_to(t_mark);
+        self.relaxation.propagator.rollback_to(p_mark);
+        self.relaxation.lp.undo(lp_mark)?;
+        self.relaxation.lp.resume(&lp_hold)?;
+        self.relaxation.lp.settle_owed(&mut self.runtime.clock);
+        self.active_path.lp_trail_synced_len = prev_synced;
+        self.active_path.restore_active_tip(&mut self.relaxation)?;
+        self.relaxation
+            .propagator
+            .record_pending_work(&mut self.runtime.clock);
+
+        let candidate = dive_res?;
+        let spent_sub_ticks = self
+            .runtime
+            .clock
+            .spent_sub_ticks()
+            .saturating_sub(start_sub);
+        let diff = self.runtime.clock.stats().diff(&start_stats);
+        let mut lp_counts = [0_u64; clock::CounterFamily::COUNT];
+        for fam in [
+            clock::CounterFamily::Engine,
+            clock::CounterFamily::Factorisation,
+            clock::CounterFamily::Update,
+        ] {
+            if let Some(dst) = lp_counts.get_mut(fam.index()) {
+                *dst = diff.get(fam);
+            }
+        }
+        let lp_sub_ticks = self
+            .runtime
+            .clock
+            .weights()
+            .price(&lp_counts)
+            .min(spent_sub_ticks);
+
+        Ok(LiveNodeDiveResult {
+            candidate,
+            spent_sub_ticks,
+            lp_sub_ticks,
+        })
+    }
+
+    fn run_live_node_dive_inner(
+        &mut self,
+        req: &LiveNodeDiveRequest<'_>,
+        replay_mode: NodeReplayMode,
+    ) -> Result<Option<state::IncumbentState>, branch::BranchError> {
+        let km = &req.spec.ctx.problems.kernel_model;
+        let st = &req.spec.ctx.problems.structure;
+        let level_id = req.spec.ctx.objective.active_level;
+        let active_slot = req.spec.ctx.objective.active_slot;
+        let ncols = km.num_cols();
+
+        let mut frame = self
+            .runtime
+            .clock
+            .push_frame_sub_ticks(req.budget_sub_ticks);
+        let mut local_synced_len = self.active_path.lp_trail_synced_len;
+        if replay_mode == NodeReplayMode::ReplayFromRoot {
+            let start_delta = self
+                .active_path
+                .deltas
+                .len()
+                .min(req.node.payload.deltas.len());
+            let mut replay_pending = PendingWorkerOutput::default();
+            let prop_ok =
+                if start_delta == 0 {
+                    let mut prop_st = build_propagate_state(
+                        req.spec,
+                        req.node,
+                        &mut self.relaxation,
+                        self.policies.mip,
+                        &mut replay_pending,
+                        None,
+                    );
+                    explain::tighten_and_propagate_node(&mut prop_st, frame.clock_mut())?
+                } else {
+                    let node_depth = req.node.tree.depth;
+                    let mut prev_depth = 0_u32;
+                    let mut delta_ok = true;
+                    for (idx, &delta) in req.node.payload.deltas.iter().enumerate() {
+                        let target_depth = delta.resolved_depth(idx, prev_depth, node_depth);
+                        prev_depth = target_depth;
+                        if idx < start_delta {
+                            continue;
+                        }
+                        if target_depth > self.relaxation.trail.depth() {
+                            let lit =
+                                kernel_trail::Literal::new(delta.column, delta.side, delta.value);
+                            let out = self
+                                .relaxation
+                                .trail
+                                .push_decision(lit, delta.origin)
+                                .map_err(|_| branch::BranchError::InvalidDomainBound {
+                                    col: delta.column,
+                                    lower: delta.value,
+                                    upper: delta.value,
+                                })?;
+                            if out == kernel_trail::TightenOutcome::Conflict {
+                                delta_ok = false;
+                                break;
+                            }
+                            if out == kernel_trail::TightenOutcome::Tightened {
+                                if self.relaxation.lp.column_bounds(delta.column).is_some_and(
+                                    |cur| match delta.side {
+                                        domain::Side::Lower => delta.value > cur.upper(),
+                                        domain::Side::Upper => delta.value < cur.lower(),
+                                    },
+                                ) {
+                                    delta_ok = false;
+                                    break;
+                                }
+                                let _ = self
+                                    .relaxation
+                                    .lp
+                                    .tighten_column(delta.column, delta.side, delta.value)
+                                    .map_err(branch::BranchError::Session)?;
+                            }
+                        } else if !trail::tighten_trail_and_lp(
+                            &mut self.relaxation.trail,
+                            &mut self.relaxation.lp,
+                            &mut replay_pending.metrics.tightenings,
+                            (delta.column, delta.side, delta.value),
+                            kernel_trail::TrailReason::Decision,
+                            delta.origin,
+                        )? {
+                            delta_ok = false;
+                            break;
+                        }
+                    }
+                    if !delta_ok {
+                        false
+                    } else {
+                        let mut prop_st = build_propagate_state(
+                            req.spec,
+                            req.node,
+                            &mut self.relaxation,
+                            self.policies.mip,
+                            &mut replay_pending,
+                            None,
+                        );
+                        explain::propagate_remaining_fixpoints(&mut prop_st, frame.clock_mut())?
+                    }
+                };
+            if !prop_ok {
+                let _ = frame.finish();
+                return Ok(None);
+            }
+            local_synced_len = self.relaxation.trail.kernel().len();
+        }
+
+        let obj_coeffs = verify::objective_coeffs_f64_at(km, active_slot);
+        frame.record(
+            clock::CounterFamily::Scan,
+            verify::objective_coeffs_ops(km, active_slot)
+                .saturating_add(u64::try_from(ncols.saturating_mul(2)).unwrap_or(u64::MAX)),
+        );
+        let mut cur_primal = req.initial_primals.to_vec();
+        let mut open_int_cols: Vec<usize> = km
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, col_spec)| {
+                col_spec.integrality == column::Integrality::Integer
+                    && self
+                        .relaxation
+                        .trail
+                        .bounds(col_spec.id)
+                        .is_some_and(|b| b.lower() < b.upper())
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let reserve_sub = if verify::has_continuous_columns(km) {
+            (req.budget_sub_ticks / 6).max(1)
+        } else {
+            0
+        };
+        let search_cap_sub = req.budget_sub_ticks.saturating_sub(reserve_sub).max(1);
+        let lp_cutoff = req.spec.incumbent_bound.and_then(|inc| {
+            req.spec
+                .ctx
+                .objective
+                .safe_lp_cutoff(&req.spec.ctx.problems.problem, inc)
+        });
+        let dive_pivots = u32::try_from(ncols).unwrap_or(u32::MAX).clamp(256, 2_048);
+        let lp_policy = &self.policies.mip.lp_bridge;
+        let base_lp_req = session::LpRequest::from_policy(lp_policy)
+            .with_bound_mode(policy::BoundEvalMode::SteeringOnly)
+            .with_cutoff(lp_cutoff);
+
+        let mut backtracks_left = 2_usize;
+        let mut found_candidate: Option<state::IncumbentState> = None;
+
+        for _depth in 0_usize.. {
+            if frame.is_expired() || clock::CancelToken::flag_cancelled(req.cancel) {
+                break;
+            }
+
+            let choices = {
+                let choice_ctx = LiveDiveChoiceContext {
+                    spec: req.spec,
+                    branch_trail: &self.relaxation.trail,
+                    primal: &cur_primal,
+                    obj_coeffs: &obj_coeffs,
+                    incumbent_f64: req.incumbent_f64,
+                    pc_table: self.policies.branch_selector.table(),
+                    arm: req.arm,
+                };
+                collect_live_dive_choices(&choice_ctx, &mut open_int_cols, frame.clock_mut())
+            };
+
+            if choices.is_empty() {
+                found_candidate = verify_live_dive_integral(
+                    req.spec,
+                    &self.policies.mip.lp_bridge,
+                    &self.relaxation.trail,
+                    &cur_primal,
+                    req.cancel,
+                    frame.clock_mut(),
+                );
+                break;
+            }
+
+            if frame.is_expired() || frame.elapsed_sub_ticks() >= search_cap_sub {
+                break;
+            }
+
+            let mut batch_size = if choices.len() <= 1 {
+                1
+            } else {
+                (choices.len() / 8).clamp(1, 8).min(choices.len())
+            };
+            let mut step_ok = false;
+
+            loop {
+                if frame.is_expired()
+                    || frame.elapsed_sub_ticks() >= search_cap_sub
+                    || clock::CancelToken::flag_cancelled(req.cancel)
+                {
+                    break;
+                }
+
+                let step_t_mark = self.relaxation.trail.mark();
+                let step_p_mark = self.relaxation.propagator.mark();
+                let step_lp_mark = self.relaxation.lp.mark();
+                let step_synced = local_synced_len;
+
+                let mut push_ok = true;
+                for choice in choices.iter().take(batch_size) {
+                    let Some(col_spec) = km.columns().get(choice.col) else {
+                        push_ok = false;
+                        break;
+                    };
+                    let lit = kernel_trail::Literal::new(
+                        col_spec.id,
+                        choice.primary_side,
+                        choice.primary_val,
+                    );
+                    if self
+                        .relaxation
+                        .trail
+                        .push_decision(lit, trail::BoxOrigin::Exact)
+                        == Ok(kernel_trail::TightenOutcome::Conflict)
+                    {
+                        push_ok = false;
+                        break;
+                    }
+                }
+
+                let rem_search = search_cap_sub.saturating_sub(frame.elapsed_sub_ticks());
+                let prop_ok = push_ok
+                    && propagate_live_dive_step(
+                        &mut self.relaxation,
+                        st,
+                        level_id,
+                        rem_search,
+                        frame.clock_mut(),
+                    );
+                let mut synced_tight = 0_u64;
+                let sync_ok = prop_ok
+                    && trail::sync_trail_entries_to_lp(
+                        &self.relaxation.trail,
+                        local_synced_len,
+                        &mut self.relaxation.lp,
+                        &mut synced_tight,
+                    )?;
+                if sync_ok {
+                    local_synced_len = self.relaxation.trail.kernel().len();
+                    let rem_lp = search_cap_sub
+                        .saturating_sub(frame.elapsed_sub_ticks())
+                        .max(1);
+                    let step_req = base_lp_req.with_budget(
+                        policy::PositiveCount::new(dive_pivots, "live_dive_pivots")
+                            .unwrap_or(lp_policy.max_node_pivots),
+                        policy::DetBudget::from_sub_ticks(rem_lp).min(lp_policy.node_work_cap),
+                    );
+                    if let session::LpOutcome::Optimal { primal, .. } =
+                        self.relaxation
+                            .lp
+                            .solve(step_req, req.cancel, frame.clock_mut())?
+                    {
+                        cur_primal = primal;
+                        step_ok = true;
+                        break;
+                    }
+                }
+
+                self.relaxation.trail.rollback_to(step_t_mark);
+                self.relaxation.propagator.rollback_to(step_p_mark);
+                self.relaxation.lp.undo(step_lp_mark)?;
+                local_synced_len = step_synced;
+
+                if batch_size > 1 {
+                    batch_size = (batch_size / 2).max(1);
+                    continue;
+                }
+                if backtracks_left == 0 || frame.elapsed_sub_ticks() >= search_cap_sub {
+                    break;
+                }
+                let Some(top) = choices.first().copied() else {
+                    break;
+                };
+                if top.alt_side == top.primary_side && top.alt_val == top.primary_val {
+                    break;
+                }
+                let Some(col_spec) = km.columns().get(top.col) else {
+                    break;
+                };
+                backtracks_left = backtracks_left.saturating_sub(1);
+
+                let alt_t_mark = self.relaxation.trail.mark();
+                let alt_p_mark = self.relaxation.propagator.mark();
+                let alt_lp_mark = self.relaxation.lp.mark();
+                let alt_synced = local_synced_len;
+                let alt_lit = kernel_trail::Literal::new(col_spec.id, top.alt_side, top.alt_val);
+                let alt_push = self
+                    .relaxation
+                    .trail
+                    .push_decision(alt_lit, trail::BoxOrigin::Exact)
+                    != Ok(kernel_trail::TightenOutcome::Conflict);
+                let alt_rem = search_cap_sub.saturating_sub(frame.elapsed_sub_ticks());
+                let alt_prop = alt_push
+                    && propagate_live_dive_step(
+                        &mut self.relaxation,
+                        st,
+                        level_id,
+                        alt_rem,
+                        frame.clock_mut(),
+                    );
+                let mut alt_tight = 0_u64;
+                if alt_prop
+                    && trail::sync_trail_entries_to_lp(
+                        &self.relaxation.trail,
+                        local_synced_len,
+                        &mut self.relaxation.lp,
+                        &mut alt_tight,
+                    )?
+                {
+                    local_synced_len = self.relaxation.trail.kernel().len();
+                    let rem_lp = search_cap_sub
+                        .saturating_sub(frame.elapsed_sub_ticks())
+                        .max(1);
+                    let step_req = base_lp_req.with_budget(
+                        policy::PositiveCount::new(dive_pivots, "live_dive_pivots")
+                            .unwrap_or(lp_policy.max_node_pivots),
+                        policy::DetBudget::from_sub_ticks(rem_lp).min(lp_policy.node_work_cap),
+                    );
+                    if let session::LpOutcome::Optimal { primal, .. } =
+                        self.relaxation
+                            .lp
+                            .solve(step_req, req.cancel, frame.clock_mut())?
+                    {
+                        cur_primal = primal;
+                        step_ok = true;
+                        break;
+                    }
+                }
+
+                self.relaxation.trail.rollback_to(alt_t_mark);
+                self.relaxation.propagator.rollback_to(alt_p_mark);
+                self.relaxation.lp.undo(alt_lp_mark)?;
+                local_synced_len = alt_synced;
+                break;
+            }
+
+            if !step_ok {
+                break;
+            }
+        }
+
+        let _ = frame.finish();
+        Ok(found_candidate)
+    }
+}
+
+fn propagate_live_dive_step(
+    relax: &mut WorkerRelaxation,
+    st: &structure::Structure,
+    level_id: objective::LevelId,
+    rem_sub_ticks: u64,
+    clock: &mut clock::DetClock,
+) -> bool {
+    let prop_cap = (rem_sub_ticks / 8)
+        .min(clock::DetClock::work_units_to_sub_ticks(2_048))
+        .max(1);
+    let trail_before = relax.trail.kernel().len();
+    let prop_out = {
+        let mut pframe = clock.push_frame_sub_ticks(prop_cap);
+        let out = relax.propagator.propagate(
+            relax.trail.kernel_mut(),
+            st,
+            level_id,
+            None,
+            pframe.clock_mut(),
+        );
+        let _ = pframe.finish();
+        out
+    };
+    relax
+        .trail
+        .sync_propagated_entries_from(trail_before, trail::BoxOrigin::Exact);
+
+    match prop_out {
+        propagation::PropagateOutcome::Consistent { .. } => true,
+        propagation::PropagateOutcome::BudgetExpired { .. } => {
+            relax.propagator.sync_from_trail(relax.trail.kernel());
+            true
+        }
+        propagation::PropagateOutcome::Conflict { .. } => false,
+    }
+}
+
+fn collect_live_dive_choices(
+    ctx: &LiveDiveChoiceContext<'_>,
+    open_int_cols: &mut Vec<usize>,
+    clock: &mut clock::DetClock,
+) -> Vec<LiveDiveChoice> {
+    let km = &ctx.spec.ctx.problems.kernel_model;
+    let st = &ctx.spec.ctx.problems.structure;
+    let branch_trail = ctx.branch_trail;
+    let columns = km.columns();
+    let inspected = open_int_cols.len();
+    open_int_cols.retain(|&c| {
+        columns.get(c).is_some_and(|spec| {
+            branch_trail
+                .bounds(spec.id)
+                .is_some_and(|b| b.lower() < b.upper())
+        })
+    });
+
+    let mut choices = Vec::new();
+    for &c in open_int_cols.iter() {
+        let Some(spec) = columns.get(c) else {
+            continue;
+        };
+        let Some(cbox) = branch_trail.box_of(spec.id) else {
+            continue;
+        };
+        let x = ctx.primal.get(c).copied().unwrap_or(0.0);
+        if !x.is_finite() {
+            continue;
+        }
+        let nearest = verify::round_f64_in_box(cbox.lower, cbox.upper, x);
+        let frac = (x - (nearest as f64)).abs();
+        if frac <= 1e-6 {
+            continue;
+        }
+        let (lo, hi) = verify::box_bounds_i64(&cbox);
+        if lo >= hi {
+            continue;
+        }
+        let (fl, ce) = probe::split_bounds_around_lp(x, lo, hi);
+        let down_frac = (x - (fl as f64)).clamp(1e-6, 1.0);
+        let up_frac = ((ce as f64) - x).clamp(1e-6, 1.0);
+        let closer_up = x - (fl as f64) > 0.5;
+        let locks = st.locks.get(spec.id);
+        let obj_c = ctx.obj_coeffs.get(c).copied().unwrap_or(0.0);
+
+        let (up_pc, down_pc) = ctx.pc_table.entry(spec.id).map_or((1.0, 1.0), |e| {
+            let u = if e.up_obs > 0 {
+                (e.up_ema_ppm as f64) / 1_000_000.0
+            } else {
+                1.0
+            };
+            let d = if e.down_obs > 0 {
+                (e.down_ema_ppm as f64) / 1_000_000.0
+            } else {
+                1.0
+            };
+            (u, d)
+        });
+
+        let (score, prefer_up) = match ctx.arm {
+            ledger::DiveArm::Fractional => (frac, closer_up),
+            ledger::DiveArm::Coefficient => {
+                let lock_w = f64::from(locks.down.min(locks.up)) + 1.0;
+                (
+                    (obj_c.abs() + 1.0) * lock_w * frac,
+                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
+                )
+            }
+            ledger::DiveArm::Guided => {
+                if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied()) {
+                    ((x - inc_x).abs(), inc_x >= x)
+                } else {
+                    let du = up_pc * up_frac;
+                    let dd = down_pc * down_frac;
+                    (du.min(dd), du < dd)
+                }
+            }
+            ledger::DiveArm::Pseudocost => {
+                let du = up_pc * up_frac;
+                let dd = down_pc * down_frac;
+                (du.min(dd), du < dd)
+            }
+            ledger::DiveArm::VectorLength => {
+                let deg = km.col_linear_entries(spec.id).len().max(1) as f64;
+                (deg * (obj_c.abs() + 1.0) * frac, locks.up < locks.down)
+            }
+            ledger::DiveArm::BasisRoom => {
+                let span = (hi - lo).max(1) as f64;
+                let margin = (x - (lo as f64)).min((hi as f64) - x) / span;
+                let lock_pen = f64::from(locks.down.min(locks.up)) + 1.0;
+                (
+                    lock_pen * (1.0 - margin) * (1.0 + obj_c.abs() * 0.01),
+                    locks.up < locks.down || (locks.up == locks.down && obj_c < 0.0),
+                )
+            }
+            ledger::DiveArm::Conflict => {
+                let conf_deg = st.cliques.cliques_of(spec.id).len()
+                    + st.implications.edges_of(spec.id).len()
+                    + km.col_cardinality_slots(spec.id).len();
+                (frac / ((conf_deg as f64) + 1.0), closer_up)
+            }
+            ledger::DiveArm::Linesearch => {
+                if let Some(inc_x) = ctx.incumbent_f64.and_then(|inc| inc.get(c).copied())
+                    && (x - inc_x).abs() > 1e-6
+                {
+                    let ray = (x - inc_x).abs();
+                    (frac / ray.max(0.05), inc_x >= x)
+                } else {
+                    (frac, closer_up)
+                }
+            }
+        };
+
+        let (primary_side, primary_val, alt_side, alt_val) = if prefer_up {
+            (domain::Side::Lower, ce, domain::Side::Upper, fl)
+        } else {
+            (domain::Side::Upper, fl, domain::Side::Lower, ce)
+        };
+        choices.push(LiveDiveChoice {
+            score,
+            col: c,
+            primary_side,
+            primary_val,
+            alt_side,
+            alt_val,
+        });
+    }
+
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(inspected.saturating_add(choices.len()).max(1)).unwrap_or(u64::MAX),
+    );
+    choices.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.col.cmp(&b.col)));
+
+    choices
+}
+
+fn verify_live_dive_integral(
+    spec: &NodeRunSpec<'_>,
+    lp_policy: &policy::LpBridgePolicy,
+    branch_trail: &trail::BranchTrail,
+    primal: &[f64],
+    cancel: Option<&AtomicBool>,
+    clock: &mut clock::DetClock,
+) -> Option<state::IncumbentState> {
+    let km = &spec.ctx.problems.kernel_model;
+    let ncols = km.num_cols();
+    clock.record(
+        clock::CounterFamily::Scan,
+        u64::try_from(ncols.max(1)).unwrap_or(u64::MAX),
+    );
+
+    let mut int_vals = Vec::with_capacity(ncols);
+    for (idx, col_spec) in km.columns().iter().enumerate() {
+        let val = if col_spec.integrality == column::Integrality::Integer {
+            let x = primal.get(idx).copied().unwrap_or(0.0);
+            if let Some(cbox) = branch_trail.box_of(col_spec.id) {
+                verify::round_f64_in_box(cbox.lower, cbox.upper, x)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        int_vals.push(val);
+    }
+
+    let cutoff_rule = if spec.ctx.objective.position == objective::Position::Earlier
+        || spec.ctx.objective.active_slot.saturating_add(1)
+            < spec.ctx.problems.problem.objectives().levels().count()
+    {
+        candidate::CutoffRule::AtMost
+    } else {
+        candidate::CutoffRule::StrictlyLess
+    };
+
+    let eval_req = candidate::EvalRequest {
+        ctx: spec.ctx,
+        lp_policy,
+        incumbent_bound: spec.incumbent_bound,
+        incumbent_rank: spec.incumbent_rank,
+        held_limits: spec.held_limits,
+        cutoff_rule,
+        source: lazy::Source::Heuristic,
+    };
+    let res = candidate::CandidateEvaluator::evaluate(
+        eval_req,
+        candidate::CandidatePoint::ReducedIntegral(space::Point::new(int_vals)),
+        cancel,
+        clock,
+    );
+
+    res.incumbent
 }
 
 /// Immutable per-invocation node execution configuration passed into [`run_node_step`].
@@ -2360,5 +3113,363 @@ mod tests {
         let mut obj_cont = obj_last;
         obj_cont.all_integer_objective = false;
         assert_eq!(obj_cont.strict_rc_cutoff(&prob, &inc), inc);
+    }
+
+    #[test]
+    fn live_node_dive_finds_incumbent_and_restores_trail_and_warm_lp() {
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..6).map(|_| mb.add_binary().unwrap()).collect();
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+            mb.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().unwrap(), 1),
+                    (vars.get(b).copied().unwrap(), 1),
+                ],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 11, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut cpool = pool::CutPool::with_capacity(32);
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: Some(&mut cpool),
+            cancel: None,
+        };
+        let step = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+        let worker::NodeStepKind::Branched { .. } = step.kind else {
+            panic!("expected fractional root to branch");
+        };
+        let primals = step.last_primals.expect("branching primals");
+        let bounds_before = w.relaxation.trail.all_finite_bounds();
+        let trail_len_before = w.relaxation.trail.kernel().len();
+        let lp_bounds_before: Vec<_> = ctx
+            .problems
+            .kernel_model
+            .columns()
+            .iter()
+            .map(|c| w.relaxation.lp.column_bounds(c.id))
+            .collect();
+
+        let dive_res = w
+            .run_live_node_dive(worker::LiveNodeDiveRequest {
+                spec: &spec,
+                node: &root,
+                initial_primals: &primals,
+                incumbent_f64: None,
+                arm: crate::heur::ledger::DiveArm::Fractional,
+                budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                cancel: None,
+            })
+            .expect("live dive ok");
+
+        assert!(dive_res.spent_sub_ticks > 0);
+        assert!(
+            dive_res.candidate.is_some(),
+            "warm-basis live-node dive must find a verified incumbent"
+        );
+        assert_eq!(w.relaxation.trail.all_finite_bounds(), bounds_before);
+        assert_eq!(w.relaxation.trail.kernel().len(), trail_len_before);
+        let lp_bounds_after: Vec<_> = ctx
+            .problems
+            .kernel_model
+            .columns()
+            .iter()
+            .map(|c| w.relaxation.lp.column_bounds(c.id))
+            .collect();
+        assert_eq!(lp_bounds_after, lp_bounds_before);
+    }
+
+    #[test]
+    fn live_node_dive_verifies_mixed_integer_completion_with_reserve() {
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..3).map(|_| mb.add_binary().unwrap()).collect();
+        let y = mb.add_continuous(0_i64, 10_i64).unwrap();
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0)] {
+            mb.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().unwrap(), 1),
+                    (vars.get(b).copied().unwrap(), 1),
+                ],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        }
+        // 2*y - x0 - x1 - x2 >= 1 forces fractional continuous completion y = 3/2 at optimum.
+        mb.add_linear_domain(
+            vec![
+                (y, 2),
+                (vars.first().copied().unwrap(), -1),
+                (vars.get(1).copied().unwrap(), -1),
+                (vars.get(2).copied().unwrap(), -1),
+            ],
+            domain::Range::AtLeast(1),
+            constraint::Origin::Model(constraint::Tag::new(0)),
+        )
+        .unwrap();
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter()
+                .map(|&v| (v, 1_i64))
+                .chain(std::iter::once((y, 1_i64))),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 13, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: None,
+            cancel: None,
+        };
+        let step = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+        let worker::NodeStepKind::Branched { .. } = step.kind else {
+            panic!("expected fractional root on mixed-integer model");
+        };
+        let primals = step.last_primals.expect("branching primals");
+        let dive_res = w
+            .run_live_node_dive(worker::LiveNodeDiveRequest {
+                spec: &spec,
+                node: &root,
+                initial_primals: &primals,
+                incumbent_f64: None,
+                arm: crate::heur::ledger::DiveArm::Fractional,
+                budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                cancel: None,
+            })
+            .expect("mixed-integer live dive ok");
+        let cand = dive_res
+            .candidate
+            .expect("mixed-integer completion reserve must verify continuous completion");
+        assert!(
+            cand.candidate.active_value >= number::Rational::new(7_i128, 2_i128).unwrap(),
+            "verified incumbent objective {} must satisfy exact MILP constraints",
+            cand.candidate.active_value
+        );
+    }
+
+    #[test]
+    fn live_node_dive_replays_global_fixings_and_deltas_cleanly_after_lp_rebuild() {
+        let mut mb = builder::Builder::new();
+        let vars: Vec<_> = (0..6).map(|_| mb.add_binary().unwrap()).collect();
+        for &(a, b) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+            mb.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().unwrap(), 1),
+                    (vars.get(b).copied().unwrap(), 1),
+                ],
+                domain::Range::AtLeast(1),
+                constraint::Origin::Model(constraint::Tag::new(0)),
+            )
+            .unwrap();
+        }
+        mb.add_level(
+            objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)),
+            0_i64,
+            objective::HoldRule::exact(),
+        )
+        .unwrap();
+        let prob = Arc::new(mb.build().unwrap());
+        let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+        let ctx = state::LevelContext::new(bundle, 0, None);
+        let mip = policy::MipPolicy::default();
+        let mut w =
+            worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 17, 0).unwrap();
+        let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+        let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+        let root_spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &[],
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let mut tables = worker::NodeStepTables {
+            clauses: Some(&mut clauses),
+            cut_pool: None,
+            cancel: None,
+        };
+        let step = worker::run_node_step(&root_spec, &mut root, &mut w, &mut tables).unwrap();
+        let worker::NodeStepKind::Branched { children, .. } = step.kind else {
+            panic!("expected root branch");
+        };
+        let child = children.into_iter().next().expect("child node");
+        let primals = step.last_primals.expect("root primals");
+
+        // Simulate cut compaction clearing active_path.frames while a valid global fixing exists.
+        w.on_lp_rebuilt();
+        assert!(w.active_path.frames.is_empty());
+
+        let fixed_col = vars.get(5).copied().expect("v5");
+        let global_fixings = [crate::branch::reduced_costs::GlobalFixing {
+            column: fixed_col,
+            side: domain::Side::Upper,
+            value: 0,
+            validity: ctx.objective.base_validity,
+        }];
+        let replay_spec = worker::NodeRunSpec {
+            ctx: &ctx,
+            global_fixings: &global_fixings,
+            incumbent_bound: None,
+            incumbent_rank: None,
+            held_limits: &[],
+            topology: worker::ExecutionTopology::SingleWorker,
+            tree_cuts_enabled: policy::Switch::Off,
+            metrics: None,
+        };
+        let trail_len_before = w.relaxation.trail.kernel().len();
+
+        let dive_res = w
+            .run_live_node_dive(worker::LiveNodeDiveRequest {
+                spec: &replay_spec,
+                node: &child,
+                initial_primals: &primals,
+                incumbent_f64: None,
+                arm: crate::heur::ledger::DiveArm::Fractional,
+                budget_sub_ticks: clock::DetClock::work_units_to_sub_ticks(65_536),
+                cancel: None,
+            })
+            .expect("replay live dive ok");
+
+        let cand = dive_res
+            .candidate
+            .expect("replay live dive must find valid incumbent");
+        let v5_val = cand
+            .candidate
+            .rational_values
+            .get(fixed_col.slot())
+            .cloned()
+            .expect("v5");
+        assert_eq!(
+            v5_val,
+            number::Rational::zero(),
+            "replay live dive must honor valid spec.global_fixings"
+        );
+        // Active path must not be mutated or left with stale frames/deltas.
+        assert!(w.active_path.frames.is_empty());
+        assert_eq!(w.relaxation.trail.kernel().len(), trail_len_before);
+    }
+
+    #[test]
+    fn live_node_dive_prefix_determinism_under_l_and_2l_budgets() {
+        let build = || {
+            let mut mb = builder::Builder::new();
+            let vars: Vec<_> = (0..6).map(|_| mb.add_binary().unwrap()).collect();
+            for &(a, b) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+                mb.add_linear_domain(
+                    vec![
+                        (vars.get(a).copied().unwrap(), 1),
+                        (vars.get(b).copied().unwrap(), 1),
+                    ],
+                    domain::Range::AtLeast(1),
+                    constraint::Origin::Model(constraint::Tag::new(0)),
+                )
+                .unwrap();
+            }
+            mb.add_level(
+                objective::Sense::Minimize,
+                vars.iter().map(|&v| (v, 1_i64)),
+                0_i64,
+                objective::HoldRule::exact(),
+            )
+            .unwrap();
+            let prob = Arc::new(mb.build().unwrap());
+            let bundle = state::ProblemBundle::unreduced(prob).unwrap();
+            state::LevelContext::new(bundle, 0, None)
+        };
+        let mip = policy::MipPolicy::default();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+
+        let run_with_budget = |budget_wu: u64| {
+            let ctx = build();
+            let mut w =
+                worker::WorkerState::from_context(&ctx, mip, clock::WorkerId::MAIN, 19, 0).unwrap();
+            let mut clauses = conflict::ConflictStore::from_policy(&mip.kernel);
+            let mut root = store::StoredNode::root(space_node::NodeId::new(0, 0), 0);
+            let spec = worker::NodeRunSpec {
+                ctx: &ctx,
+                global_fixings: &[],
+                incumbent_bound: None,
+                incumbent_rank: None,
+                held_limits: &[],
+                topology: worker::ExecutionTopology::SingleWorker,
+                tree_cuts_enabled: policy::Switch::Off,
+                metrics: None,
+            };
+            let mut tables = worker::NodeStepTables {
+                clauses: Some(&mut clauses),
+                cut_pool: None,
+                cancel: None,
+            };
+            let step = worker::run_node_step(&spec, &mut root, &mut w, &mut tables).unwrap();
+            let primals = step.last_primals.expect("primals");
+            w.run_live_node_dive(worker::LiveNodeDiveRequest {
+                spec: &spec,
+                node: &root,
+                initial_primals: &primals,
+                incumbent_f64: None,
+                arm: crate::heur::ledger::DiveArm::Fractional,
+                budget_sub_ticks: wu(budget_wu),
+                cancel: None,
+            })
+            .expect("dive ok")
+        };
+
+        let r_l = run_with_budget(65_536);
+        let r_2l = run_with_budget(131_072);
+        assert_eq!(
+            r_l.candidate.as_ref().map(|c| &c.candidate.rational_values),
+            r_2l.candidate
+                .as_ref()
+                .map(|c| &c.candidate.rational_values)
+        );
+        assert_eq!(r_l.spent_sub_ticks, r_2l.spent_sub_ticks);
     }
 }

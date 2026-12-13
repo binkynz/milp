@@ -28,6 +28,7 @@ pub mod pump_lp;
 pub mod rapid_clique;
 pub mod rounding;
 pub mod row_eval;
+pub mod scheduler;
 pub mod set_cover;
 pub mod shift;
 pub mod submip;

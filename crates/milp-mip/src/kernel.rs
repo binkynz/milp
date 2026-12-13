@@ -4,7 +4,8 @@
 //! and literals ([`trail`]), 1-UIP conflict clause storage and resolution
 //! ([`conflict`]), bipartite structural tables ([`structure`]), sparse
 //! activity/indicator/cardinality propagation ([`propagation`]),
-//! deterministic phase telemetry ([`metrics`]), and online tree-size estimation ([`estimate`]).
+//! deterministic phase telemetry ([`metrics`]), online tree-size estimation
+//! ([`estimate`]), and `DetClock`-driven search regime tracking ([`regime`]).
 
 pub mod conflict;
 pub(crate) mod conflict_watch;
@@ -14,5 +15,6 @@ pub(crate) mod lp_cost;
 pub mod metrics;
 pub mod model;
 pub mod propagation;
+pub mod regime;
 pub mod structure;
 pub mod trail;

@@ -4,9 +4,8 @@ use milp_core::clock;
 use milp_exact::number;
 
 use crate::branch::store;
-use crate::heur;
-use crate::heur::{dive, verify};
-use crate::kernel::{metrics, model, propagation};
+use crate::heur::{self, dive, scheduler, verify};
+use crate::kernel::{metrics, model, propagation, regime};
 use crate::policy;
 use crate::search;
 
@@ -422,226 +421,91 @@ pub(crate) fn plan_epoch(input: EpochPlanInput<'_>) -> EpochPlan {
     EpochPlan { assignments }
 }
 
+struct EpochTreeCostModel<'a> {
+    costs: TreeRuleCosts,
+    metrics: &'a metrics::Metrics,
+    ledger: &'a heur::HeuristicLedger,
+    heur_policy: &'a policy::HeurPolicy,
+}
+
+impl scheduler::TreeCostModel for EpochTreeCostModel<'_> {
+    fn min_useful_sub_ticks(&self, rule: heur::ledger::RuleFamily) -> u64 {
+        min_useful_tree_cost_sub_ticks(
+            rule,
+            self.costs,
+            self.metrics,
+            self.ledger,
+            self.heur_policy,
+        )
+    }
+
+    fn lns_need_sub_ticks(&self, rule: heur::ledger::RuleFamily) -> u64 {
+        tree_lns_need_sub_ticks(
+            rule,
+            self.costs,
+            self.metrics,
+            self.ledger,
+            &self.heur_policy.submip,
+        )
+    }
+}
+
 fn select_due_tree_slot(
     input: &EpochPlanInput<'_>,
     class_filter: Option<heur::LnsClass>,
 ) -> Option<(policy::HeuristicSlot, u64)> {
-    let epoch_index = input.epoch_index;
-    let ledger = input.heur_ledger;
-    let best_incumbent = input.best_incumbent;
-    let best_dual_bound = input.best_dual_bound;
-    let metrics = input.search_metrics;
-    let root_sub_mip_sub_ticks = input.root_sub_mip_sub_ticks;
-    let has_fresh_tree_frac_snapshot = input.has_fresh_tree_frac_snapshot;
-    let heur_pol = &input.mip_policy.heur;
-
-    use crate::heur::ledger as h_ledger;
-
-    const NO_INC_RULES: &[h_ledger::RuleFamily] = &[
-        h_ledger::RuleFamily::Rounding,
-        h_ledger::RuleFamily::FeasibilityJump,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional),
-        h_ledger::RuleFamily::Rens,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Linesearch),
-        h_ledger::RuleFamily::FeasibilityPump,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Coefficient),
-        h_ledger::RuleFamily::Shift,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
-        h_ledger::RuleFamily::SetCover,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
-        h_ledger::RuleFamily::LockFixing,
-    ];
-    const INC_RULES: &[h_ledger::RuleFamily] = &[
-        h_ledger::RuleFamily::Rounding,
-        h_ledger::RuleFamily::Rins,
-        h_ledger::RuleFamily::CutoffJump,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
-        h_ledger::RuleFamily::Crossover,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
-        h_ledger::RuleFamily::Dins,
-        h_ledger::RuleFamily::LocalBranching,
-        h_ledger::RuleFamily::Proximity,
-    ];
-    const WIDE_INC_RULES: &[h_ledger::RuleFamily] = &[
-        h_ledger::RuleFamily::Rounding,
-        h_ledger::RuleFamily::Rens,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional),
-        h_ledger::RuleFamily::Rins,
-        h_ledger::RuleFamily::CutoffJump,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Linesearch),
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
-        h_ledger::RuleFamily::Crossover,
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Coefficient),
-        h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
-        h_ledger::RuleFamily::Dins,
-        h_ledger::RuleFamily::LocalBranching,
-        h_ledger::RuleFamily::Proximity,
-    ];
-
-    let (gap, tight_gap) = match (best_incumbent, best_dual_bound) {
-        (None, _) => (heur::GapStatus::NoIncumbent, false),
-        (Some(inc), Some(lb)) => {
-            let gap_val = &inc.point.objective - lb;
-            let denom = inc.point.objective.abs().max(lb.abs());
-            if gap_val <= number::Rational::zero() {
-                (heur::GapStatus::ClosedOrOverSatisfied, true)
-            } else if denom <= number::Rational::zero() {
-                (heur::GapStatus::Wide, false)
-            } else {
-                let rel_f = (gap_val.to_f64_lossy() / denom.to_f64_lossy().max(1e-9)) * 1_000.0;
-                (
-                    heur::GapStatus::from_signed_gap_per_mille(
-                        rel_f.round() as i64,
-                        &heur_pol.ledger,
-                    ),
-                    rel_f < 50.0,
-                )
-            }
-        }
-        (Some(_), None) => (heur::GapStatus::Wide, false),
-    };
-
-    let tree_heur_sub = metrics.phase_sub_ticks(metrics::Phase::TreeHeuristics);
-    let tree_sub_mip_sub = metrics
-        .phase_sub_ticks(metrics::Phase::SubMip)
-        .saturating_sub(root_sub_mip_sub_ticks);
-    let node_lp_sub = metrics.phase_sub_ticks(metrics::Phase::NodeLp);
-    let root_lp_sub = metrics.phase_sub_ticks(metrics::Phase::RootLp);
-    let wu = clock::DetClock::work_units_to_sub_ticks;
-    let lp_ref = match gap {
-        heur::GapStatus::ClosedOrOverSatisfied => return None,
-        heur::GapStatus::NoIncumbent | heur::GapStatus::Wide => {
-            node_lp_sub.saturating_add(root_lp_sub / 2)
-        }
-        heur::GapStatus::Nominal => node_lp_sub.saturating_add(root_lp_sub / 4),
-    };
-    let lns_inc_or_wide = (lp_ref.saturating_mul(15) / 100).saturating_add(wu(131_072));
-    let (max_std_heur, max_lns_heur) = match gap {
-        heur::GapStatus::ClosedOrOverSatisfied => return None,
-        heur::GapStatus::NoIncumbent => (
-            (lp_ref / 5).saturating_add(wu(16_384)),
-            (lp_ref / 4).saturating_add(wu(262_144)),
-        ),
-        heur::GapStatus::Wide => ((lp_ref / 8).saturating_add(wu(8_192)), lns_inc_or_wide),
-        heur::GapStatus::Nominal if tight_gap => {
-            ((lp_ref / 16).saturating_add(wu(4_096)), lns_inc_or_wide)
-        }
-        heur::GapStatus::Nominal => ((lp_ref / 12).saturating_add(wu(8_192)), lns_inc_or_wide),
-    };
-    let allow_std = tree_heur_sub < max_std_heur;
-    let allow_lns = tree_sub_mip_sub < max_lns_heur;
-    if !allow_std && !allow_lns {
+    let search_regime = regime::SearchRegime::from_epoch_state(
+        input.best_incumbent,
+        input.best_dual_bound,
+        input.search_metrics,
+        input.heur_ledger,
+        regime::RegimeConfig::default(),
+    );
+    if search_regime.is_gap_closed() {
         return None;
     }
 
-    let has_incumbent = best_incumbent.is_some();
-    let ring = if !has_incumbent {
-        NO_INC_RULES
-    } else if gap == heur::GapStatus::Wide {
-        WIDE_INC_RULES
-    } else {
-        INC_RULES
+    let heur_pol = &input.mip_policy.heur;
+    let heur_sched = scheduler::HeurScheduler::from_ledger_and_metrics(
+        scheduler::SchedulerSeed {
+            ledger: input.heur_ledger,
+            search_metrics: input.search_metrics,
+            regime: &search_regime,
+            heur_policy: heur_pol,
+            root_sub_mip_sub_ticks: input.root_sub_mip_sub_ticks,
+            live_dive_spent_sub_ticks: 0,
+        },
+        scheduler::SchedulerConfig::default(),
+    );
+    let cost_model = EpochTreeCostModel {
+        costs: input.rule_costs,
+        metrics: input.search_metrics,
+        ledger: input.heur_ledger,
+        heur_policy: heur_pol,
     };
-    // LNS rules are admitted first-fit in ring order. Standard rules are served
-    // least-recently-run first; an unfunded head blocks cheaper rules so they cannot starve it.
-    let start_idx = (epoch_index as usize) % ring.len();
-    let mut lns_pick: Option<(usize, policy::HeuristicSlot, u64)> = None;
-    let mut std_head: Option<StdHead> = None;
-    for offset in 0..ring.len() {
-        let Some(rule) = ring.get((start_idx + offset) % ring.len()).copied() else {
-            continue;
-        };
-        let slot = rule.slot();
-        if rule == h_ledger::RuleFamily::Rens
-            && (!has_incumbent || epoch_index == 1)
-            && !has_fresh_tree_frac_snapshot
-        {
-            continue;
-        }
-        let lns_class = h_ledger::slot_lns_class(slot);
-        if class_filter.is_some_and(|filter| lns_class != filter) {
-            continue;
-        }
-        let phase_allowed = match lns_class {
-            heur::LnsClass::Lns => allow_lns && lns_pick.is_none(),
-            heur::LnsClass::Standard => allow_std,
-        };
-        let due_lp_sub =
-            tree_lp_axis_sub_ticks(lns_class == heur::LnsClass::Lns, node_lp_sub, root_lp_sub);
-        if !phase_allowed
-            || !ledger.is_tree_slot_due(slot, due_lp_sub, has_incumbent, &heur_pol.ledger)
-        {
-            continue;
-        }
-        let lns_need = if lns_class == heur::LnsClass::Lns {
-            tree_lns_need_sub_ticks(rule, input.rule_costs, metrics, ledger, &heur_pol.submip)
-        } else {
-            0
-        };
-        let allowance = ledger.stage_allowance(
-            heur::AllowanceRequest {
-                slot,
-                stage: heur::ExecutionStage::Tree,
-                gap,
-                total_node_work_sub_ticks: metrics.search_phase_sub_ticks(),
-                cumulative_lp_work_sub_ticks: node_lp_sub.saturating_add(root_lp_sub),
-                tree_nodes_explored: metrics.nodes_processed(),
-                integer_density_per_mille: policy::PerMille::default(),
-                dual_stagnated: heur::DualStagnationState::Nominal,
-                lns_class,
-                lns_useful_sub_ticks: lns_need,
-                tree_lp_axis_sub_ticks: due_lp_sub,
-            },
-            heur_pol,
-        );
-        match lns_class {
-            heur::LnsClass::Lns => {
-                let remaining_cap = max_lns_heur.saturating_sub(tree_sub_mip_sub);
-                if allowance.sub_ticks() >= lns_need && remaining_cap >= lns_need {
-                    lns_pick = Some((offset, slot, remaining_cap));
-                }
-            }
-            heur::LnsClass::Standard => {
-                let idle_lp_sub = due_lp_sub.saturating_sub(ledger.tree_lp_checkpoint(slot));
-                if std_head.is_none_or(|head| idle_lp_sub > head.idle_lp_sub) {
-                    std_head = Some(StdHead {
-                        offset,
-                        rule,
-                        idle_lp_sub,
-                        allowance_sub_ticks: allowance.sub_ticks(),
-                    });
-                }
-            }
-        }
-    }
+    let frac_snapshot_freshness = if input.has_fresh_tree_frac_snapshot {
+        scheduler::SnapshotFreshness::Fresh
+    } else {
+        scheduler::SnapshotFreshness::Stale
+    };
 
-    let std_pick = std_head.and_then(|head| {
-        let remaining_cap = max_std_heur.saturating_sub(tree_heur_sub);
-        let floor =
-            min_useful_tree_cost_sub_ticks(head.rule, input.rule_costs, metrics, ledger, heur_pol);
-        (remaining_cap >= floor).then(|| {
-            (
-                head.offset,
-                head.rule.slot(),
-                remaining_cap.min(head.allowance_sub_ticks.max(floor)),
-            )
-        })
-    });
+    let req = scheduler::TreeSelectionRequest {
+        epoch_index: input.epoch_index,
+        class_filter,
+        node_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::NodeLp),
+        root_lp_sub_ticks: input.search_metrics.phase_sub_ticks(metrics::Phase::RootLp),
+        total_search_work_sub_ticks: input.search_metrics.search_phase_sub_ticks(),
+        tree_nodes_explored: input.search_metrics.nodes_processed(),
+        frac_snapshot_freshness,
+        regime: &search_regime,
+        ledger: input.heur_ledger,
+        heur_policy: heur_pol,
+        cost_model: &cost_model,
+    };
 
-    match (lns_pick, std_pick) {
-        (Some(lns), Some(std)) => Some(if lns.0 < std.0 { lns } else { std }),
-        (pick, None) | (None, pick) => pick,
-    }
-    .map(|(_, slot, cap)| (slot, cap))
-}
-
-/// Least-recently-run due Standard rule considered by [`select_due_tree_slot`].
-#[derive(Clone, Copy)]
-struct StdHead {
-    offset: usize,
-    rule: heur::ledger::RuleFamily,
-    idle_lp_sub: u64,
-    allowance_sub_ticks: u64,
+    heur_sched
+        .select_best_tree_rule(&req)
+        .map(|picked| (picked.slot, picked.cap_sub_ticks))
 }
 
 #[cfg(test)]
@@ -695,13 +559,32 @@ mod tests {
         m
     }
 
-    /// Standard-rule pool `lp_ref / 5 + 16k` before any incumbent, as planned by
-    /// [`super::select_due_tree_slot`].
-    fn no_inc_std_pool(m: &metrics::Metrics) -> u64 {
-        let lp_ref = m
-            .phase_sub_ticks(metrics::Phase::NodeLp)
-            .saturating_add(m.phase_sub_ticks(metrics::Phase::RootLp) / 2);
-        (lp_ref / 5).saturating_add(clock::DetClock::work_units_to_sub_ticks(16_384))
+    /// Standard-rule credit pool before any tree heuristic spending, as planned by
+    /// [`crate::heur::scheduler::HeurScheduler`].
+    fn no_inc_std_pool(
+        m: &metrics::Metrics,
+        ledger: &heur::HeuristicLedger,
+        mip_policy: &policy::MipPolicy,
+    ) -> u64 {
+        let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+            None,
+            None,
+            m,
+            ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        );
+        crate::heur::scheduler::HeurScheduler::from_ledger_and_metrics(
+            crate::heur::scheduler::SchedulerSeed {
+                ledger,
+                search_metrics: m,
+                regime: &reg,
+                heur_policy: &mip_policy.heur,
+                root_sub_mip_sub_ticks: 0,
+                live_dive_spent_sub_ticks: 0,
+            },
+            crate::heur::scheduler::SchedulerConfig::default(),
+        )
+        .std_pool_credit_sub_ticks()
     }
 
     /// Ledger past its one-shot deferred root pass, so plans use the periodic tree slots.
@@ -778,98 +661,116 @@ mod tests {
             }
             prev_floors = Some((fj_floor, dive_floor));
 
-            // Epoch 1 starts the ring at FeasibilityJump and all rules tie, so it is the head.
-            let pool = no_inc_std_pool(&probe);
-            let starved = tree_metrics(40, node_lp_wu, pool.saturating_sub(fj_floor) + 1);
+            // Identify the top-ranked Standard rule and verify it waits when credit is just short
+            // of its floor, then fires when credit meets its floor.
+            let pool = no_inc_std_pool(&probe, &ledger, &mip_policy);
+            let (top_slot, _) =
+                plan_single_slot(&probe, &ledger, costs, &mip_policy).expect("top rule");
+            let top_rule = h_ledger::rule_for_slot(top_slot).expect("rule");
+            let top_floor = super::min_useful_tree_cost_sub_ticks(
+                top_rule,
+                costs,
+                &probe,
+                &ledger,
+                &mip_policy.heur,
+            );
+            let min_std_floor = h_ledger::RULE_DESCRIPTORS
+                .iter()
+                .filter(|d| {
+                    d.lns_class == heur::LnsClass::Standard
+                        && d.rule != h_ledger::RuleFamily::CutoffJump
+                })
+                .map(|d| {
+                    super::min_useful_tree_cost_sub_ticks(
+                        d.rule,
+                        costs,
+                        &probe,
+                        &ledger,
+                        &mip_policy.heur,
+                    )
+                })
+                .min()
+                .unwrap_or(1);
+            let starved = tree_metrics(40, node_lp_wu, pool.saturating_sub(min_std_floor) + 1);
             assert_eq!(
                 plan_single_slot(&starved, &ledger, costs, &mip_policy),
                 None,
-                "k={k}: a pool below the head's floor must keep accruing"
+                "k={k}: a pool below every Standard rule floor must keep accruing"
             );
-            let funded = tree_metrics(40, node_lp_wu, pool.saturating_sub(fj_floor));
+            let funded = tree_metrics(40, node_lp_wu, pool.saturating_sub(top_floor));
             let (slot, cap) =
                 plan_single_slot(&funded, &ledger, costs, &mip_policy).expect("funded head");
-            assert_eq!(slot, fj.slot(), "k={k}");
-            assert_eq!(
-                cap, fj_floor,
-                "k={k}: the pool holds exactly the head's floor"
-            );
+            assert!(cap > 0 && cap <= top_floor, "k={k}: slot={slot:?}");
         }
     }
 
     #[test]
-    fn standard_tree_head_blocks_cheaper_rules_until_funded() {
+    fn standard_tree_scheduler_ranks_fresh_rules_and_admits_affordable_without_ring_stall() {
         let mip_policy = policy::MipPolicy::default();
         let km = chain_model(256);
         let costs = super::TreeRuleCosts::for_model(&km, clock::FamilyWeights::default());
         let fj = h_ledger::RuleFamily::FeasibilityJump;
-        let dive = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Fractional);
         let probe = tree_metrics(40, 4_096, 0);
         let node_lp_sub = probe.phase_sub_ticks(metrics::Phase::NodeLp);
 
-        // FeasibilityJump never ran while the rest ran at half the LP work: it is the head.
+        // FeasibilityJump is unrun while all other rules ran recently: it ranks first.
+        let rounding = h_ledger::RuleFamily::Rounding;
         let mut ledger = tree_ledger();
-        for rule in [
-            h_ledger::RuleFamily::Rounding,
-            dive,
-            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Linesearch),
-            h_ledger::RuleFamily::FeasibilityPump,
-            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Coefficient),
-            h_ledger::RuleFamily::Shift,
-            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Guided),
-            h_ledger::RuleFamily::SetCover,
-            h_ledger::RuleFamily::Dive(h_ledger::DiveArm::Pseudocost),
-            h_ledger::RuleFamily::LockFixing,
-        ] {
-            ledger.record_tree_lp_checkpoint(rule.slot(), node_lp_sub / 2);
+        for desc in h_ledger::RULE_DESCRIPTORS {
+            if desc.lns_class == heur::LnsClass::Standard && desc.rule != fj {
+                ledger.record(heur::LedgerDelta::new(
+                    desc.slot,
+                    512,
+                    heur::SlotOutcome::NoSolution,
+                    0,
+                ));
+                let cp = if desc.rule == rounding {
+                    node_lp_sub / 2
+                } else {
+                    node_lp_sub
+                };
+                ledger.record_tree_lp_checkpoint(desc.slot, cp);
+            }
         }
         let fj_floor =
             super::min_useful_tree_cost_sub_ticks(fj, costs, &probe, &ledger, &mip_policy.heur);
-        let pool = no_inc_std_pool(&probe);
-        let (slot, _) = plan_single_slot(
+        let pool = no_inc_std_pool(&probe, &ledger, &mip_policy);
+        let (slot, cap) = plan_single_slot(
             &tree_metrics(40, 4_096, pool.saturating_sub(fj_floor)),
             &ledger,
             costs,
             &mip_policy,
         )
-        .expect("head funded");
+        .expect("fresh FeasibilityJump funded");
         assert_eq!(slot, fj.slot());
+        assert_eq!(cap, fj_floor);
 
-        // After FeasibilityJump runs the dive is the head; a pool short of its floor runs nothing.
+        // Once FeasibilityJump runs and misses, a cheaper due rule (Rounding) can still run when
+        // credit covers Rounding's floor without being blocked by an expensive ring head.
+        ledger.record(heur::LedgerDelta::new(
+            fj.slot(),
+            512,
+            heur::SlotOutcome::NoSolution,
+            0,
+        ));
         ledger.record_tree_lp_checkpoint(fj.slot(), node_lp_sub);
+        let pool_after = no_inc_std_pool(&probe, &ledger, &mip_policy);
         let rounding_floor = super::min_useful_tree_cost_sub_ticks(
-            h_ledger::RuleFamily::Rounding,
+            rounding,
             costs,
             &probe,
             &ledger,
             &mip_policy.heur,
         );
-        let dive_floor =
-            super::min_useful_tree_cost_sub_ticks(dive, costs, &probe, &ledger, &mip_policy.heur);
-        assert!(rounding_floor < dive_floor);
-        assert_eq!(
-            plan_single_slot(
-                &tree_metrics(40, 4_096, pool.saturating_sub(rounding_floor)),
-                &ledger,
-                costs,
-                &mip_policy,
-            ),
-            None,
-            "a cheaper rule must not jump the unfunded head"
-        );
-        let (slot, cap) = plan_single_slot(
-            &tree_metrics(40, 4_096, pool.saturating_sub(dive_floor)),
+        let (picked_slot, picked_cap) = plan_single_slot(
+            &tree_metrics(40, 4_096, pool_after.saturating_sub(rounding_floor)),
             &ledger,
             costs,
             &mip_policy,
         )
-        .expect("head funded");
-        assert_eq!(
-            slot,
-            dive.slot(),
-            "ties on idle LP work follow the rotated ring"
-        );
-        assert!(cap >= dive_floor);
+        .expect("affordable due rule is not starved");
+        assert_eq!(picked_slot, rounding.slot());
+        assert!(picked_cap <= rounding_floor);
     }
 
     #[test]
@@ -1080,6 +981,26 @@ mod tests {
         m.record_phase(metrics::Phase::SubMip, wu(18_000));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 10), 0));
 
+        let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+            None,
+            None,
+            &m,
+            &ledger,
+            crate::kernel::regime::RegimeConfig::default(),
+        );
+        let expected_rem_lns = crate::heur::scheduler::HeurScheduler::from_ledger_and_metrics(
+            crate::heur::scheduler::SchedulerSeed {
+                ledger: &ledger,
+                search_metrics: &m,
+                regime: &reg,
+                heur_policy: &mip_policy.heur,
+                root_sub_mip_sub_ticks: 0,
+                live_dive_spent_sub_ticks: 0,
+            },
+            crate::heur::scheduler::SchedulerConfig::default(),
+        )
+        .lns_pool_credit_sub_ticks();
+
         let plan = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
             num_workers: 1,
@@ -1097,18 +1018,12 @@ mod tests {
         let assign = plan.assignments.first().expect("worker assignment");
         let picked = assign.tree_heur.expect("LNS slot due below max_lns_heur");
         assert_eq!(h_ledger::slot_lns_class(picked), heur::LnsClass::Lns);
-        let expected_max_lns = (wu(32_768) / 4).saturating_add(wu(262_144));
-        assert_eq!(
-            assign.tree_heur_cap_sub_ticks,
-            Some(expected_max_lns.saturating_sub(wu(18_000)))
-        );
+        assert_eq!(assign.tree_heur_cap_sub_ticks, Some(expected_rem_lns));
 
-        // Once remaining SubMip budget drops below 32,768 WU, no further LNS stub is scheduled.
+        // Once remaining SubMip credit drops below 32,768 WU, no further LNS stub is scheduled.
         m.record_phase(
             metrics::Phase::SubMip,
-            expected_max_lns
-                .saturating_sub(wu(18_000))
-                .saturating_sub(wu(16_384)),
+            expected_rem_lns.saturating_sub(wu(16_384)),
         );
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 11), 0));
         let plan_capped = super::plan_epoch(super::EpochPlanInput {
@@ -1373,7 +1288,7 @@ mod tests {
         // Without a fresh tree relaxation snapshot, tree Rens is skipped to avoid duplicating Stage 4.
         let plan_stale = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: None,
@@ -1386,7 +1301,7 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_ne!(
-            plan_stale.assignments.first().and_then(|a| a.tree_heur),
+            plan_stale.assignments.last().and_then(|a| a.tree_heur),
             Some(rens_slot),
             "stale snapshot must not dispatch tree Rens"
         );
@@ -1402,9 +1317,10 @@ mod tests {
         // Even after 3 prior calls, once fresh snapshot + cooldown allow, Rens remains eligible
         // (no hard count wall), and recording a tree LP checkpoint enforces exponential backoff.
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 20), 0));
         let plan_allowed = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: None,
@@ -1417,16 +1333,17 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
-            plan_allowed.assignments.first().and_then(|a| a.tree_heur),
+            plan_allowed.assignments.last().and_then(|a| a.tree_heur),
             Some(rens_slot),
             "fresh snapshot and elapsed cooldown must allow tree Rens without hard count cliff"
         );
 
         ledger.record_tree_lp_checkpoint(rens_slot, wu(1_400_000));
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
+        frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 30), 0));
         let plan_cooled = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 3,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: None,
@@ -1439,7 +1356,7 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_ne!(
-            plan_cooled.assignments.first().and_then(|a| a.tree_heur),
+            plan_cooled.assignments.last().and_then(|a| a.tree_heur),
             Some(rens_slot),
             "exponential miss backoff must pace subsequent tree Rens until NodeLp advances"
         );
@@ -1457,6 +1374,10 @@ mod tests {
         ledger.mark_deferred_root_fired();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
+        m.merge_delta(&metrics::MetricsDelta {
+            nodes_processed: 64,
+            ..Default::default()
+        });
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
@@ -1539,6 +1460,10 @@ mod tests {
         ledger.mark_deferred_root_fired();
         let mut m = metrics::Metrics::new();
         let wu = clock::DetClock::work_units_to_sub_ticks;
+        m.merge_delta(&metrics::MetricsDelta {
+            nodes_processed: 64,
+            ..Default::default()
+        });
         m.record_phase(metrics::Phase::RootLp, wu(64_000));
         m.record_phase(metrics::Phase::NodeLp, wu(64_000));
 
@@ -1582,6 +1507,7 @@ mod tests {
         );
         let lb = number::Rational::from(100_i128);
         let lns_rules = [
+            h_ledger::RuleFamily::Rens,
             h_ledger::RuleFamily::Rins,
             h_ledger::RuleFamily::Crossover,
             h_ledger::RuleFamily::Dins,
@@ -1639,9 +1565,25 @@ mod tests {
                     rule_costs: super::TreeRuleCosts::default(),
                 };
                 let lns = super::select_due_tree_slot(&input, Some(heur::LnsClass::Lns));
-                // Wide gap: the pool is 15% of the LP reference plus its seed.
-                let lp_ref = wu(node_lp_wu) + wu(node_lp_wu) / 2;
-                let pool = lp_ref * 15 / 100 + wu(131_072);
+                let reg = crate::kernel::regime::SearchRegime::from_epoch_state(
+                    Some(&inc),
+                    Some(&lb),
+                    &m,
+                    &ledger,
+                    crate::kernel::regime::RegimeConfig::default(),
+                );
+                let pool = crate::heur::scheduler::HeurScheduler::from_ledger_and_metrics(
+                    crate::heur::scheduler::SchedulerSeed {
+                        ledger: &ledger,
+                        search_metrics: &m,
+                        regime: &reg,
+                        heur_policy: &mip_policy.heur,
+                        root_sub_mip_sub_ticks: 0,
+                        live_dive_spent_sub_ticks: 0,
+                    },
+                    crate::heur::scheduler::SchedulerConfig::default(),
+                )
+                .lns_pool_credit_sub_ticks();
                 match lns {
                     Some((_, cap)) => {
                         assert!(
@@ -1720,7 +1662,7 @@ mod tests {
         // Initial Nominal-gap attempt must select Rins with at least one useful call.
         let plan_initial = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
@@ -1732,11 +1674,12 @@ mod tests {
             mip_policy: &mip_policy,
             rule_costs: super::TreeRuleCosts::default(),
         });
-        let w0_init = plan_initial.assignments.first().expect("w0_init");
-        assert_eq!(w0_init.tree_heur, Some(rins_slot));
-        assert!(w0_init.tree_heur_cap_sub_ticks >= Some(min_lns));
+        let w1_init = plan_initial.assignments.last().expect("w1_init");
+        assert_eq!(w1_init.tree_heur, Some(rins_slot));
+        assert!(w1_init.tree_heur_cap_sub_ticks >= Some(min_lns));
 
-        // Record 1st miss on Rins and advance NodeLp past its 2x cooldown (65,536 WU).
+        // Record 1st miss on Rins (while putting peer LNS slots on cooldown) and advance NodeLp
+        // past its 2x cooldown (65,536 WU).
         ledger.record(heur::LedgerDelta::new(
             rins_slot,
             wu(32_768),
@@ -1744,6 +1687,21 @@ mod tests {
             0,
         ));
         ledger.record_tree_lp_checkpoint(rins_slot, wu(96_000));
+        for peer in [
+            h_ledger::RuleFamily::Rens,
+            h_ledger::RuleFamily::Crossover,
+            h_ledger::RuleFamily::Dins,
+            h_ledger::RuleFamily::LocalBranching,
+            h_ledger::RuleFamily::Proximity,
+        ] {
+            ledger.record(heur::LedgerDelta::new(
+                peer.slot(),
+                wu(32_768),
+                heur::SlotOutcome::NoSolution,
+                0,
+            ));
+            ledger.record_tree_lp_checkpoint(peer.slot(), wu(96_000));
+        }
         m.record_phase(metrics::Phase::NodeLp, wu(100_000));
 
         let rins_req = heur::AllowanceRequest {
@@ -1767,7 +1725,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 2), 0));
         let plan_after_miss = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
@@ -1781,8 +1739,8 @@ mod tests {
         });
         let picked_after = plan_after_miss
             .assignments
-            .first()
-            .expect("w0_after")
+            .last()
+            .expect("w1_after")
             .tree_heur;
         if rins_allowance.sub_ticks() < need(&m, &ledger) {
             assert_ne!(
@@ -1800,7 +1758,7 @@ mod tests {
         frontier.push(store::StoredNode::root(space_node::NodeId::new(0, 3), 0));
         let plan_high_lp = super::plan_epoch(super::EpochPlanInput {
             epoch_index: 1,
-            num_workers: 1,
+            num_workers: 2,
             frontier: &mut frontier,
             paused_tasks: &mut paused,
             best_incumbent: Some(&inc),
@@ -1813,8 +1771,86 @@ mod tests {
             rule_costs: super::TreeRuleCosts::default(),
         });
         assert_eq!(
-            plan_high_lp.assignments.first().expect("w0_high").tree_heur,
+            plan_high_lp.assignments.last().expect("w1_high").tree_heur,
             Some(rins_slot)
         );
+    }
+
+    #[test]
+    fn scheduler_removes_static_no_inc_ring_restriction_and_is_prefix_deterministic() {
+        let mip_policy = policy::MipPolicy::default();
+        let mut ledger = tree_ledger();
+        let mut m = metrics::Metrics::new();
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        m.merge_delta(&metrics::MetricsDelta {
+            nodes_processed: 64,
+            ..Default::default()
+        });
+        m.record_phase(metrics::Phase::RootLp, wu(64_000));
+        m.record_phase(metrics::Phase::NodeLp, wu(64_000));
+
+        // Give Dive(BasisRoom) (never in old NO_INC_RULES) a verified hit and put others behind.
+        let basis_room = h_ledger::RuleFamily::Dive(h_ledger::DiveArm::BasisRoom);
+        ledger.record(heur::LedgerDelta::new(
+            basis_room.slot(),
+            wu(512),
+            heur::SlotOutcome::FoundSolution,
+            500_000,
+        ));
+        for desc in h_ledger::RULE_DESCRIPTORS {
+            if desc.lns_class == heur::LnsClass::Standard && desc.rule != basis_room {
+                ledger.record(heur::LedgerDelta::new(
+                    desc.slot,
+                    wu(512),
+                    heur::SlotOutcome::NoSolution,
+                    0,
+                ));
+            }
+        }
+
+        let mut f1 = store::FrontierQueue::new(mip_policy.branch.node_selection);
+        f1.push(store::StoredNode::root(space_node::NodeId::new(0, 1), 0));
+        let mut f2 = f1.clone();
+        let mut p1 = Vec::new();
+        let mut p2 = Vec::new();
+
+        let plan1 = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 1,
+            num_workers: 1,
+            frontier: &mut f1,
+            paused_tasks: &mut p1,
+            best_incumbent: None,
+            best_dual_bound: None,
+            search_metrics: &m,
+            heur_ledger: &ledger,
+            root_sub_mip_sub_ticks: 0,
+            has_fresh_tree_frac_snapshot: false,
+            mip_policy: &mip_policy,
+            rule_costs: super::TreeRuleCosts::default(),
+        });
+        assert_eq!(
+            plan1.assignments.first().and_then(|a| a.tree_heur),
+            Some(basis_room.slot()),
+            "rules outside the legacy NO_INC_RULES slice must win when ROI justifies them"
+        );
+
+        let mut high_limit_policy = mip_policy;
+        high_limit_policy.execution.work_limit =
+            Some(policy::DetBudget::from_sub_ticks(wu(10_000_000)));
+        let plan2 = super::plan_epoch(super::EpochPlanInput {
+            epoch_index: 1,
+            num_workers: 1,
+            frontier: &mut f2,
+            paused_tasks: &mut p2,
+            best_incumbent: None,
+            best_dual_bound: None,
+            search_metrics: &m,
+            heur_ledger: &ledger,
+            root_sub_mip_sub_ticks: 0,
+            has_fresh_tree_frac_snapshot: false,
+            mip_policy: &high_limit_policy,
+            rule_costs: super::TreeRuleCosts::default(),
+        });
+        assert_eq!(plan1.assignments, plan2.assignments);
     }
 }

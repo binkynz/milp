@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use milp_core::problem::column;
+use milp_core::problem::{column, objective};
 use milp_core::{check, clock, domain, problem, row_origin, space};
 use milp_exact::number;
 
@@ -13,8 +13,8 @@ use crate::branch::{self, candidate, eval, reduced_costs, state, store, worker};
 #[cfg(feature = "vipr")]
 use crate::cert::{self, leaf as cert_leaf, stitch};
 use crate::cuts::{cut, pool};
-use crate::heur::{self, dive, ledger, suite};
-use crate::kernel::{conflict, estimate, metrics, model, trail};
+use crate::heur::{self, dive, ledger, scheduler, suite, verify};
+use crate::kernel::{conflict, estimate, metrics, model, regime, trail};
 use crate::lp_bridge::{basis, direct, session};
 use crate::policy;
 use crate::search;
@@ -202,6 +202,7 @@ pub(crate) struct WorkerSlot {
     pub(crate) synced_incumbent_pool_len: usize,
     pub(crate) synced_heur_rev: u64,
     pub(crate) last_dual_bound_f64: Option<f64>,
+    pub(crate) live_dive_spent_sub_ticks: u64,
     pub(crate) deferred_root_fired: bool,
 }
 
@@ -250,6 +251,7 @@ impl WorkerSlot {
             synced_incumbent_pool_len: 0,
             synced_heur_rev: 0,
             last_dual_bound_f64: None,
+            live_dive_spent_sub_ticks: 0,
             deferred_root_fired: false,
         })
     }
@@ -340,6 +342,7 @@ pub(crate) fn execute_worker_assignment(
                 let mut local_queue = vec![root_node];
                 let mut first_node_in_batch = true;
                 let mut tree_heur_ran = false;
+                let mut live_sched = build_worker_live_scheduler(slot, view);
 
                 while let Some(mut node) = local_queue.pop() {
                     let cuts_on_node = view.mip_policy.cuts.enabled.is_on()
@@ -532,8 +535,13 @@ pub(crate) fn execute_worker_assignment(
                         });
                     }
 
+                    let mut ran_dive_on_this_node = false;
                     if !tree_heur_ran && is_branched && !step_paused {
                         tree_heur_ran = true;
+                        ran_dive_on_this_node = assignment
+                            .tree_heur
+                            .and_then(ledger::rule_for_slot)
+                            .is_some_and(|r| matches!(r, ledger::RuleFamily::Dive(_)));
                         let live_lp = if assignment.kind == search::EpochTaskKind::NodeBatch {
                             LiveLpAccess::ReuseWorkerLp
                         } else {
@@ -555,6 +563,30 @@ pub(crate) fn execute_worker_assignment(
                         )?;
                         heur_ledger.merge_barrier_delta(&out.ledger);
                         candidates.append(&mut out.candidates);
+                    }
+
+                    if !ran_dive_on_this_node
+                        && is_branched
+                        && !step_paused
+                        && !found_candidate
+                        && view.mip_policy.heur.enabled.is_on()
+                        && view.mip_policy.cert.mode != policy::CertifiedMode::Vipr
+                        && let Some(ref node_primals) = last_primals
+                    {
+                        let live_out = maybe_run_live_node_dive(
+                            slot,
+                            view,
+                            &spec,
+                            &node,
+                            node_primals,
+                            &mut live_sched,
+                            cancel,
+                        )?;
+                        heur_ledger.merge_barrier_delta(&live_out.ledger);
+                        if !live_out.candidates.is_empty() {
+                            found_candidate = true;
+                            candidates.extend(live_out.candidates);
+                        }
                     }
 
                     #[cfg(feature = "vipr")]
@@ -656,6 +688,185 @@ pub(crate) fn execute_worker_assignment(
 struct TreeHeurOutput {
     ledger: heur::HeuristicLedger,
     candidates: Vec<search::IncumbentRecord>,
+}
+
+fn global_dual_bound_for_live_dive(view: &EpochSharedView) -> Option<&number::Rational> {
+    let allow_tie_improvement = view.ctx.objective.position == objective::Position::Earlier
+        || view.ctx.objective.active_slot.saturating_add(1)
+            < view.ctx.problems.problem.objectives().levels().count();
+    if allow_tie_improvement {
+        return None;
+    }
+    view.frac_snapshot
+        .as_ref()
+        .filter(|s| s.depth == 0)
+        .and_then(|s| s.lower_bound.as_ref())
+}
+
+fn build_worker_live_scheduler(
+    slot: &WorkerSlot,
+    view: &EpochSharedView,
+) -> scheduler::HeurScheduler {
+    let dual_bound = global_dual_bound_for_live_dive(view);
+    let search_regime = regime::SearchRegime::from_bounds_and_metrics(
+        view.incumbent_bound.as_ref(),
+        None,
+        dual_bound,
+        &view.metrics,
+        &slot.heur_suite.ledger,
+        regime::RegimeConfig::default(),
+    );
+
+    scheduler::HeurScheduler::from_ledger_and_metrics(
+        scheduler::SchedulerSeed {
+            ledger: &slot.heur_suite.ledger,
+            search_metrics: &view.metrics,
+            regime: &search_regime,
+            heur_policy: &view.mip_policy.heur,
+            root_sub_mip_sub_ticks: 0,
+            live_dive_spent_sub_ticks: slot.live_dive_spent_sub_ticks,
+        },
+        scheduler::SchedulerConfig::default(),
+    )
+}
+
+fn maybe_run_live_node_dive(
+    slot: &mut WorkerSlot,
+    view: &EpochSharedView,
+    spec: &worker::NodeRunSpec<'_>,
+    node: &store::StoredNode,
+    node_primals: &[f64],
+    live_sched: &mut scheduler::HeurScheduler,
+    cancel: Option<&clock::CancelToken>,
+) -> Result<TreeHeurOutput, search::SearchError> {
+    let mut out = TreeHeurOutput {
+        ledger: heur::HeuristicLedger::new(),
+        candidates: Vec::new(),
+    };
+    let node_lp_sub = cumulative_node_lp_sub(slot, view);
+    let dual_bound = global_dual_bound_for_live_dive(view);
+    let search_regime = regime::SearchRegime::from_bounds_and_metrics(
+        view.incumbent_bound.as_ref(),
+        None,
+        dual_bound,
+        &view.metrics,
+        &slot.heur_suite.ledger,
+        regime::RegimeConfig::default(),
+    );
+    let Some(grant) =
+        live_sched.grant_live_dive_credit(node_lp_sub, &search_regime, &view.mip_policy.heur)
+    else {
+        return Ok(out);
+    };
+
+    let inc_f64: Option<Vec<f64>> = slot.heur_suite.pool.best().map(|entry| {
+        let vals: Vec<f64> = entry
+            .candidate
+            .values
+            .iter()
+            .map(|r| verify::rational_to_f64(r).unwrap_or(0.0))
+            .collect();
+        slot.state.runtime.clock.record(
+            clock::CounterFamily::Scan,
+            u64::try_from(vals.len().max(1)).unwrap_or(u64::MAX),
+        );
+        vals
+    });
+
+    let dive_res = slot.state.run_live_node_dive(worker::LiveNodeDiveRequest {
+        spec,
+        node,
+        initial_primals: node_primals,
+        incumbent_f64: inc_f64.as_deref(),
+        arm: grant.arm,
+        budget_sub_ticks: grant.budget_sub_ticks,
+        cancel: cancel.map(clock::CancelToken::as_atomic),
+    })?;
+
+    slot.live_dive_spent_sub_ticks = slot
+        .live_dive_spent_sub_ticks
+        .saturating_add(dive_res.spent_sub_ticks);
+
+    if dive_res.spent_sub_ticks > 0 {
+        record_tree_heur_metrics(
+            slot,
+            metrics::Phase::TreeHeuristics,
+            dive_res.spent_sub_ticks,
+            suite::StageWorkSummary {
+                total_sub_ticks: dive_res.spent_sub_ticks,
+                sub_mip_sub_ticks: 0,
+                heur_lp_sub_ticks: dive_res.lp_sub_ticks,
+            },
+        );
+    }
+
+    if let Some(inc_state) = dive_res.candidate
+        && let Some(rec) = incumbent_from_eval_candidate(
+            &view.ctx,
+            &inc_state.candidate,
+            heur::CandidateSource::Diving,
+            grant.slot,
+            view.nodes_explored,
+            view.level_sub_ticks_at_epoch_start,
+            search::Discovery::new(
+                heur::ExecutionStage::Tree,
+                metrics::Phase::TreeHeuristics,
+                view.cumulative_sub_ticks_at_epoch_start,
+            )
+            .refined_for_slot(grant.slot),
+        )
+    {
+        if let Some(crushed) = super::commit::crush_incumbent_for_pool(&view.ctx, &rec) {
+            let _ = slot
+                .heur_suite
+                .pool
+                .insert(&view.ctx.problems.kernel_model, crushed);
+        }
+        out.candidates.push(rec);
+    }
+
+    let inc_outcome = scheduler::IncumbentOutcome::from_option(out.candidates.first());
+    let (gap_closed_frac, gap_closed_ppm) = if let Some(accepted) = out.candidates.first() {
+        let new_ub = accepted.point.objective.to_f64_lossy();
+        match (
+            view.incumbent_bound
+                .as_ref()
+                .map(number::Rational::to_f64_lossy),
+            dual_bound.map(number::Rational::to_f64_lossy),
+        ) {
+            (None, _) => (1.0, 1_000_000_u64),
+            (Some(old_ub), Some(lb)) if old_ub > lb + 1e-9 => {
+                let frac = ((old_ub - new_ub) / (old_ub - lb)).clamp(0.0, 1.0);
+                let ppm = (frac * 1_000_000.0).round() as u64;
+                (frac, ppm.clamp(1, 1_000_000))
+            }
+            (Some(old_ub), _) if new_ub < old_ub => {
+                let denom = old_ub.abs().max(1.0);
+                let frac = ((old_ub - new_ub) / denom).clamp(0.01, 1.0);
+                let ppm = (frac * 1_000_000.0).round() as u64;
+                (frac, ppm.clamp(1, 1_000_000))
+            }
+            _ => (0.1, 100_000),
+        }
+    } else {
+        (0.0, 0)
+    };
+    live_sched.record_outcome(scheduler::HeuristicOutcome::new(
+        grant.slot,
+        inc_outcome,
+        gap_closed_frac,
+        dive_res.spent_sub_ticks,
+        node_lp_sub,
+    ));
+    out.ledger.record(heur::LedgerDelta::new(
+        grant.slot,
+        dive_res.spent_sub_ticks,
+        inc_outcome.to_slot_outcome(),
+        gap_closed_ppm,
+    ));
+    out.ledger.record_tree_work(dive_res.spent_sub_ticks);
+
+    Ok(out)
 }
 
 fn sync_worker_local_pool_if_self_written(slot: &mut WorkerSlot, view: &EpochSharedView) {
@@ -1273,14 +1484,23 @@ fn compute_tree_heur_budget(
     let root_lp_sub = view.metrics.phase_sub_ticks(metrics::Phase::RootLp);
     let lp_ref = node_lp_sub.saturating_add(root_lp_sub.min(node_lp_sub));
     if ledger::slot_lns_class(heur_slot) == heur::LnsClass::Lns {
-        // A quarter of the LP reference (half again without an incumbent), never below one
-        // useful call.
+        // Smoothly scale LNS share in [0.25, 0.375] of the LP reference from SearchRegime
+        // normalized gap (no step cliff at incumbent presence), never below one useful call.
+        let dual_bound = view
+            .frac_snapshot
+            .as_ref()
+            .and_then(|s| s.lower_bound.as_ref());
+        let search_regime = regime::SearchRegime::from_bounds_and_metrics(
+            view.incumbent_bound.as_ref(),
+            None,
+            dual_bound,
+            &view.metrics,
+            &view.heur_ledger,
+            regime::RegimeConfig::default(),
+        );
         let lns_cap = view.mip_policy.heur.submip.submip_work_cap.sub_ticks();
-        let share = if view.incumbent_bound.is_none() {
-            (lp_ref / 4).saturating_mul(3) / 2
-        } else {
-            lp_ref / 4
-        };
+        let share_frac = 0.25 + 0.125 * search_regime.normalized_gap();
+        let share = ((lp_ref as f64) * share_frac).round() as u64;
         let raw = share.max(lns_need_sub_ticks).min(lns_cap);
         return Some(phase_rem_cap_sub_ticks.map_or(raw, |cap| raw.min(cap).max(1)));
     }
@@ -2445,5 +2665,213 @@ mod tests {
             &primals,
         );
         assert!((val - 8.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn node_batch_executes_credit_gated_live_node_dive_without_tree_heur_slot() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("x")).collect();
+        for &(a, b_idx) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+            b.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().expect("a"), 1),
+                    (vars.get(b_idx).copied().expect("b"), 1),
+                ],
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+        }
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("obj");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        let root_node = super::store::StoredNode::root(super::space::node::NodeId::new(0, 1), 0);
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::NodeLp, wu(64_000));
+
+        let view = super::EpochSharedView {
+            ctx: Arc::clone(&ctx),
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(8))),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: None,
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: None,
+            nodes_explored: 4,
+            epoch_index: 1,
+            metrics: m,
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+        let assign = super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: super::search::EpochTaskKind::NodeBatch,
+            node: Some(root_node),
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            heur_mode: super::epoch::TreeHeurMode::SingleSlot,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
+        };
+
+        let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+            .expect("node batch with live dive ok");
+        assert!(
+            !res.candidates.is_empty(),
+            "live-node warm-basis dive must discover an incumbent even when assignment.tree_heur is None"
+        );
+        assert!(res.heur_ledger.global().calls > 0);
+        assert!(res.heur_ledger.global().successes > 0);
+        assert!(slot.live_dive_spent_sub_ticks > 0);
+        for arm in super::ledger::DiveArm::ALL {
+            assert_eq!(
+                res.heur_ledger
+                    .tree_family_average_work_sub_ticks(super::ledger::RuleFamily::Dive(arm)),
+                0,
+                "live-node dive must not contaminate periodic offline Dive average work"
+            );
+        }
+        assert!(
+            res.epoch_delta
+                .metrics
+                .phase_sub_ticks
+                .get(metrics::Phase::TreeHeuristics.index())
+                .copied()
+                .unwrap_or(0)
+                > 0
+        );
+    }
+
+    #[test]
+    fn live_node_dive_not_suppressed_by_tie_bound_on_earlier_lex_level() {
+        let mut b = problem::builder::Builder::new();
+        let vars: Vec<_> = (0..6).map(|_| b.add_binary().expect("x")).collect();
+        for &(a, b_idx) in &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)] {
+            b.add_linear_domain(
+                vec![
+                    (vars.get(a).copied().expect("a"), 1),
+                    (vars.get(b_idx).copied().expect("b"), 1),
+                ],
+                domain::Range::AtLeast(1),
+                problem::constraint::Origin::Model(problem::constraint::Tag::new(0)),
+            )
+            .expect("row");
+        }
+        // Level 0 and Level 1: tie on Level 0 does not close lexicographic search!
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, 1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("l0");
+        b.add_level(
+            problem::objective::Sense::Minimize,
+            vars.iter().map(|&v| (v, -1_i64)),
+            0_i64,
+            problem::objective::HoldRule::Exact,
+        )
+        .expect("l1");
+        let prob = Arc::new(b.build().expect("prob"));
+        let bundle = state::ProblemBundle::unreduced(Arc::clone(&prob)).expect("bundle");
+        let ctx = Arc::new(state::LevelContext::new(bundle, 0, None));
+        let mip = policy::MipPolicy::default();
+
+        let mut slot = super::WorkerSlot::new(clock::WorkerId::MAIN, &ctx, &mip, 0).expect("slot");
+        // Simulate a worker having previously seen a higher local lower bound equal to incumbent.
+        let root_node = super::store::StoredNode::root(super::space::node::NodeId::new(0, 1), 0);
+        let inc_bound = milp_exact::number::Rational::from(4_i128);
+        slot.last_dual_bound_f64 = Some(4.0);
+        let wu = clock::DetClock::work_units_to_sub_ticks;
+        let mut m = metrics::Metrics::new();
+        m.record_phase(metrics::Phase::NodeLp, wu(64_000));
+
+        let view = super::EpochSharedView {
+            ctx: Arc::clone(&ctx),
+            mip_policy: mip,
+            shared_pool: Some(Arc::new(pool::CutPool::with_capacity(8))),
+            pool_rev: 1,
+            pool_last_writer: None,
+            shared_clauses: Some(Arc::new(conflict::ConflictStore::from_policy(&mip.kernel))),
+            clauses_rev: 1,
+            clauses_last_writer: None,
+            shared_pseudocosts: Some(Arc::new(super::branch::PseudocostTable::new(1))),
+            pseudocost_rev: 1,
+            pseudocost_last_writer: None,
+            global_fixings: Arc::new(Vec::<reduced_costs::GlobalFixing>::new()),
+            incumbent_bound: Some(inc_bound),
+            incumbent_kernel_pool: Arc::new(Vec::new()),
+            incumbent_rev: 0,
+            incumbent_rank: None,
+            held_limits: Arc::new(Vec::new()),
+            heur_ledger: Arc::new(super::heur::HeuristicLedger::new()),
+            heur_ledger_rev: 1,
+            topology: worker::ExecutionTopology::SingleWorker,
+            root_primals: None,
+            frac_snapshot: Some(Arc::new(super::FractionalNodeSnapshot {
+                depth: 0,
+                primals: vec![0.5; 6],
+                lower_bound: Some(milp_exact::number::Rational::from(4_i128)),
+                local_boxes: super::LazyNodeBoxes::from_parts(
+                    &ctx.problems.kernel_model,
+                    slot.state.relaxation.trail.kernel(),
+                    &Arc::new(Vec::new()),
+                    &[],
+                    &mut slot.state.runtime.clock,
+                ),
+            })),
+            nodes_explored: 4,
+            epoch_index: 1,
+            metrics: m,
+            level_sub_ticks_at_epoch_start: 0,
+            cumulative_sub_ticks_at_epoch_start: 0,
+            #[cfg(feature = "vipr")]
+            vipr_snapshot: None,
+        };
+        let assign = super::epoch::WorkerEpochAssignment {
+            worker_id: clock::WorkerId::MAIN,
+            kind: super::search::EpochTaskKind::NodeBatch,
+            node: Some(root_node),
+            tree_heur: None,
+            tree_heur_cap_sub_ticks: None,
+            heur_mode: super::epoch::TreeHeurMode::SingleSlot,
+            apply_tree_cuts: false,
+            work_cap_sub_ticks: mip.search.epoch.epoch_work_budget.sub_ticks(),
+        };
+
+        let res = super::execute_worker_assignment(&mut slot, &assign, &view, None)
+            .expect("earlier lex tie node batch ok");
+        assert!(
+            res.heur_ledger.global().calls > 0,
+            "local/tie dual bound on Earlier lex level must not suppress live-node diving"
+        );
     }
 }
